@@ -722,3 +722,196 @@ async fn fakekube_rbac_ssar_shortcut_ssrr_lru_cache_control_plane_and_metrics_pr
             .all(|h| h.as_deref() == Some("tenant-prod-eu"))
     );
 }
+
+#[tokio::test]
+async fn fakekube_dcgm_gpu_utilization_and_hubble_istio_traffic_edges() {
+    let server = FakeKubeServer::start().await.unwrap();
+    let pool = ClusterPool::new();
+    let cid = ClusterId::from("gpu-mesh-cluster");
+    pool.connect_with_kube_config(cid.clone(), server.kube_config().unwrap())
+        .await
+        .unwrap();
+
+    let gpu = pool
+        .query_dcgm_gpu_utilization(&cid, Some("gpu-node-1"), Some("ml"), Some("trainer-0"))
+        .await
+        .unwrap();
+    assert_eq!(gpu.gpu_utilization.len(), 1);
+    assert_eq!(gpu.gpu_utilization[0].label, "ml/trainer-0");
+    assert_eq!(gpu.gpu_utilization[0].unit, MetricUnit::Percent);
+    assert!((gpu.gpu_utilization[0].points[0].value - 84.5).abs() < 1e-6);
+    assert_eq!(gpu.fb_used_bytes.len(), 1);
+    assert_eq!(gpu.fb_free_bytes.len(), 1);
+
+    let edges = pool
+        .query_hubble_istio_edges(&cid, Some("default"))
+        .await
+        .unwrap();
+    assert_eq!(edges.len(), 2);
+
+    let fe_api = edges
+        .iter()
+        .find(|e| e.source_workload == "frontend" && e.target_workload == "api")
+        .unwrap();
+    assert_eq!(
+        fe_api.source,
+        clustivo_types::TrafficOverlaySource::Combined
+    );
+    assert!((fe_api.requests_per_sec - 80.0).abs() < 1e-6);
+    assert!((fe_api.error_rate_percent - 5.0).abs() < 1e-6);
+    assert_eq!(fe_api.p95_latency_ms, Some(64.5));
+
+    let api_pay = edges
+        .iter()
+        .find(|e| e.source_workload == "api" && e.target_workload == "payments")
+        .unwrap();
+    assert_eq!(api_pay.source, clustivo_types::TrafficOverlaySource::Istio);
+    assert!((api_pay.requests_per_sec - 25.0).abs() < 1e-6);
+    assert_eq!(api_pay.protocol, "grpc");
+    assert_eq!(api_pay.p95_latency_ms, Some(19.0));
+
+    let recorded = server.recorded_prom_queries();
+    assert!(recorded.iter().any(|q| q.contains("DCGM_FI_DEV_GPU_UTIL")));
+    assert!(recorded.iter().any(|q| q.contains("DCGM_FI_DEV_FB_USED")));
+    assert!(recorded.iter().any(|q| q.contains("DCGM_FI_DEV_FB_FREE")));
+    assert!(
+        recorded
+            .iter()
+            .any(|q| q.contains("hubble_flows_processed_total"))
+    );
+    assert!(recorded.iter().any(|q| q.contains("istio_requests_total")));
+}
+
+#[tokio::test]
+async fn fakekube_fetch_admission_webhooks_and_graceful_vap_404_403_fallback() {
+    let server = FakeKubeServer::start().await.unwrap();
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/mutatingwebhookconfigurations",
+        serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "MutatingWebhookConfiguration",
+            "metadata": { "name": "sidecar-injector" },
+            "webhooks": [{
+                "name": "inject.istio.io",
+                "failurePolicy": "Ignore",
+                "clientConfig": {
+                    "service": { "namespace": "istio-system", "name": "istiod", "port": 443 }
+                }
+            }]
+        }),
+    );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "kyverno-validate" },
+            "webhooks": [{
+                "name": "validate.kyverno.svc",
+                "failurePolicy": "Fail",
+                "clientConfig": {
+                    "service": { "namespace": "kyverno", "name": "kyverno-svc", "port": 443 }
+                }
+            }]
+        }),
+    );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+        serde_json::json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": "deny-latest-tag" },
+            "spec": { "failurePolicy": "Fail" }
+        }),
+    );
+
+    let pool = ClusterPool::new();
+    let cid = ClusterId::from("webhook-cluster");
+    pool.connect_with_kube_config(cid.clone(), server.kube_config().unwrap())
+        .await
+        .unwrap();
+
+    // 1. All three admission resources present.
+    let snap = pool.fetch_admission_webhooks(&cid).await.unwrap();
+    assert_eq!(snap.mutating_webhooks.len(), 1);
+    assert_eq!(snap.validating_webhooks.len(), 1);
+    assert_eq!(snap.validating_admission_policies.len(), 1);
+    assert!(!snap.vap_unavailable);
+    assert!(snap.warnings.is_empty());
+
+    // 2. Older cluster returning 404 for ValidatingAdmissionPolicy (v1 + v1beta1).
+    server.set_vap_status_code(Some(404));
+    let snap_404 = pool.fetch_admission_webhooks(&cid).await.unwrap();
+    assert_eq!(snap_404.mutating_webhooks.len(), 1);
+    assert_eq!(snap_404.validating_webhooks.len(), 1);
+    assert!(snap_404.validating_admission_policies.is_empty());
+    assert!(snap_404.vap_unavailable);
+    assert!(!snap_404.warnings.is_empty());
+
+    // 3. RBAC-restricted cluster returning 403 for ValidatingAdmissionPolicy.
+    server.set_vap_status_code(Some(403));
+    let snap_403 = pool.fetch_admission_webhooks(&cid).await.unwrap();
+    assert_eq!(snap_403.mutating_webhooks.len(), 1);
+    assert_eq!(snap_403.validating_webhooks.len(), 1);
+    assert!(snap_403.validating_admission_policies.is_empty());
+    assert!(snap_403.vap_unavailable);
+
+    // 4. 401 Unauthorized still propagates as SignInNeeded.
+    server.set_vap_status_code(None);
+    server.set_force_unauthorized(true);
+    let err = pool.fetch_admission_webhooks(&cid).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::SignInNeeded);
+}
+
+#[tokio::test]
+async fn fakekube_cluster_pool_ca_bundle_path_override_and_interactive_sign_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let kc_path = dir.path().join("sso-kc.yaml");
+    let script = r#"
+echo "Open https://device.sso.us-west-2.amazonaws.com/ and enter code QWER-5678" >&2
+printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"pool-sso-tok"}}'
+"#;
+    let kc_yaml = format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: sso-ctx\nclusters:\n- name: sso-c\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: sso-ctx\n  context:\n    cluster: sso-c\n    user: sso-u\nusers:\n- name: sso-u\n  user:\n    exec:\n      apiVersion: client.authentication.k8s.io/v1beta1\n      command: sh\n      args:\n        - -c\n        - {script:?}\n"
+    );
+    std::fs::write(&kc_path, kc_yaml).unwrap();
+
+    let catalog = KubeconfigCatalog::from_paths([&kc_path]);
+    let pool = ClusterPool::new();
+    let contexts = pool.reload_from_catalog(&catalog).unwrap();
+    let cid = contexts[0].entry.cluster_id.clone();
+
+    let ca_path = dir.path().join("corp-root.pem");
+    pool.set_cluster_ca_bundle_path(&cid, Some(ca_path.clone()));
+    assert_eq!(
+        pool.cluster_tls_override(&cid)
+            .and_then(|o| o.ca_bundle_path),
+        Some(ca_path)
+    );
+    pool.set_cluster_ca_bundle_path(&cid, None);
+    assert!(
+        pool.cluster_tls_override(&cid)
+            .and_then(|o| o.ca_bundle_path)
+            .is_none()
+    );
+
+    let mut streamed_url = None;
+    let outcome = pool
+        .wait_for_interactive_sign_in(
+            &cid,
+            Duration::from_secs(10),
+            CancellationToken::new(),
+            |ev| {
+                if let Some(hint) = ev.device_code {
+                    streamed_url = Some(hint.verification_url);
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(outcome.token.as_deref(), Some("pool-sso-tok"));
+    assert_eq!(
+        streamed_url.as_deref(),
+        Some("https://device.sso.us-west-2.amazonaws.com/")
+    );
+}

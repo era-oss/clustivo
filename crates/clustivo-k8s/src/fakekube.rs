@@ -74,6 +74,8 @@ struct FakeKubeState {
     recorded_apply_order: Vec<String>,
     /// Recorded TTY resize JSON payloads received over `/exec` WebSocket channel 4.
     recorded_exec_resizes: Vec<Value>,
+    /// Optional HTTP error code override for `ValidatingAdmissionPolicy` endpoints (e.g. 404/403).
+    vap_status_override: Option<u16>,
     /// Monotonic resourceVersion counter.
     next_rv: u64,
 }
@@ -391,6 +393,14 @@ impl FakeKubeServer {
     /// Toggles disabling `/openapi/v3` (tests `/openapi/v2` fallback).
     pub fn set_disable_openapi_v3(&self, disabled: bool) {
         self.disable_openapi_v3.store(disabled, Ordering::SeqCst);
+    }
+
+    /// Configures an optional HTTP status code (e.g. `Some(404)` or `Some(403)`) returned for
+    /// `ValidatingAdmissionPolicy` requests to simulate older clusters or restricted RBAC.
+    pub fn set_vap_status_code(&self, code: Option<u16>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.vap_status_override = code;
+        }
     }
 
     #[must_use]
@@ -981,7 +991,7 @@ fn handle_prometheus_proxy(
         guard.recorded_prom_org_ids.push(org_id);
         guard.recorded_prom_auth_headers.push(auth);
         if !query.is_empty() {
-            guard.recorded_prom_queries.push(query);
+            guard.recorded_prom_queries.push(query.clone());
         }
     }
 
@@ -1015,6 +1025,10 @@ fn handle_prometheus_proxy(
         );
     }
 
+    if let Some(special) = match_specialized_promql_vector(&query, now_secs) {
+        return json_ok(200, &special);
+    }
+
     json_ok(
         200,
         &json!({
@@ -1028,6 +1042,158 @@ fn handle_prometheus_proxy(
             }
         }),
     )
+}
+
+fn match_specialized_promql_vector(query: &str, now_secs: i64) -> Option<Value> {
+    if query.contains("DCGM_FI_DEV_GPU_UTIL") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "node": "gpu-node-1",
+                        "namespace": "ml",
+                        "pod": "trainer-0",
+                        "gpu": "0"
+                    },
+                    "value": [now_secs, "84.5"]
+                }]
+            }
+        }));
+    }
+    if query.contains("DCGM_FI_DEV_FB_USED") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "node": "gpu-node-1",
+                        "namespace": "ml",
+                        "pod": "trainer-0",
+                        "gpu": "0"
+                    },
+                    "value": [now_secs, "17179869184"]
+                }]
+            }
+        }));
+    }
+    if query.contains("DCGM_FI_DEV_FB_FREE") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "node": "gpu-node-1",
+                        "namespace": "ml",
+                        "pod": "trainer-0",
+                        "gpu": "0"
+                    },
+                    "value": [now_secs, "68719476736"]
+                }]
+            }
+        }));
+    }
+    if query.contains("hubble_flows_processed_total") {
+        let is_err = query.contains("DROPPED");
+        let val = if is_err { "1.5" } else { "75.0" };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "default",
+                        "source_workload": "frontend",
+                        "destination_namespace": "default",
+                        "destination_workload": "api",
+                        "protocol": "http"
+                    },
+                    "value": [now_secs, val]
+                }]
+            }
+        }));
+    }
+    if query.contains("hubble_http_request_duration_seconds_bucket") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "default",
+                        "source_workload": "frontend",
+                        "destination_namespace": "default",
+                        "destination_workload": "api"
+                    },
+                    "value": [now_secs, "31.2"]
+                }]
+            }
+        }));
+    }
+    if query.contains("istio_requests_total") {
+        let is_err = query.contains("response_code");
+        let val = if is_err { "4.0" } else { "80.0" };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    {
+                        "metric": {
+                            "source_workload_namespace": "default",
+                            "source_workload": "frontend",
+                            "destination_workload_namespace": "default",
+                            "destination_workload": "api",
+                            "request_protocol": "http"
+                        },
+                        "value": [now_secs, val]
+                    },
+                    {
+                        "metric": {
+                            "source_workload_namespace": "default",
+                            "source_workload": "api",
+                            "destination_workload_namespace": "default",
+                            "destination_workload": "payments",
+                            "request_protocol": "grpc"
+                        },
+                        "value": [now_secs, if is_err { "0.0" } else { "25.0" }]
+                    }
+                ]
+            }
+        }));
+    }
+    if query.contains("istio_request_duration_milliseconds_bucket") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    {
+                        "metric": {
+                            "source_workload_namespace": "default",
+                            "source_workload": "frontend",
+                            "destination_workload_namespace": "default",
+                            "destination_workload": "api"
+                        },
+                        "value": [now_secs, "64.5"]
+                    },
+                    {
+                        "metric": {
+                            "source_workload_namespace": "default",
+                            "source_workload": "api",
+                            "destination_workload_namespace": "default",
+                            "destination_workload": "payments"
+                        },
+                        "value": [now_secs, "19.0"]
+                    }
+                ]
+            }
+        }));
+    }
+    None
 }
 
 fn handle_prometheus_alerts(
@@ -1416,6 +1582,25 @@ fn handle_resource_crud(
 
     match (req.method.as_str(), &route.name) {
         ("GET", None) => {
+            if route
+                .collection_key
+                .ends_with("/validatingadmissionpolicies")
+                && let Some(code) = ctx.state.read().ok().and_then(|g| g.vap_status_override)
+            {
+                let reason = match code {
+                    403 => "Forbidden",
+                    404 => "NotFound",
+                    _ => "Failure",
+                };
+                return json_ok(
+                    code,
+                    &status_json(
+                        code,
+                        reason,
+                        "validatingadmissionpolicies unavailable in fakekube",
+                    ),
+                );
+            }
             let label_sel = req.query_param("labelSelector");
             let field_sel = req.query_param("fieldSelector");
             let (items, rv) = ctx

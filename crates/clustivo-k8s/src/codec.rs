@@ -160,6 +160,63 @@ pub fn strip_volatile_metadata_in_place(value: &mut Value) {
     }
 }
 
+/// Strips cluster-assigned and ephemeral fields in place for clean GitOps-ready `Neat` YAML
+/// export (`F-06.10`):
+/// - top-level `status`
+/// - `metadata.uid`, `metadata.resourceVersion`, `metadata.generation`,
+///   `metadata.creationTimestamp`, `metadata.managedFields`, `metadata.selfLink`
+/// - `metadata.annotations["kubectl.kubernetes.io/last-applied-configuration"]` (removing
+///   `metadata.annotations` entirely if it becomes empty)
+/// - ephemeral `spec.clusterIP` and `spec.clusterIPs`, **preserving** `spec.clusterIP: "None"`
+///   on headless `Service` objects.
+pub fn strip_neat_gitops_fields_in_place(value: &mut Value) {
+    strip_volatile_metadata_in_place(value);
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+            let empty_annotations = meta
+                .get("annotations")
+                .and_then(Value::as_object)
+                .is_some_and(Map::is_empty);
+            if empty_annotations {
+                meta.remove("annotations");
+            }
+        }
+
+        if let Some(spec) = obj.get_mut("spec").and_then(Value::as_object_mut) {
+            let is_headless = spec
+                .get("clusterIP")
+                .and_then(Value::as_str)
+                .is_some_and(|ip| ip.eq_ignore_ascii_case("None"));
+            if !is_headless {
+                spec.remove("clusterIP");
+            }
+            spec.remove("clusterIPs");
+        }
+    }
+}
+
+/// Returns a cloned Kubernetes JSON object with cluster-assigned and ephemeral fields stripped
+/// for clean GitOps-ready `Neat` YAML export (`F-06.10`), preserving `clusterIP: None` on
+/// headless Services.
+#[must_use]
+pub fn strip_neat_gitops_fields(value: &Value) -> Value {
+    let mut cleaned = value.clone();
+    strip_neat_gitops_fields_in_place(&mut cleaned);
+    cleaned
+}
+
+/// Parses single- or multi-document Kubernetes YAML, applies [`strip_neat_gitops_fields_in_place`]
+/// to each object, and renders clean GitOps-ready YAML (`F-06.10`).
+pub fn strip_neat_gitops_yaml(yaml: &str) -> Result<String, AppError> {
+    let mut docs = parse_yaml_documents(yaml)?;
+    let mut rendered = Vec::with_capacity(docs.len());
+    for doc in &mut docs {
+        strip_neat_gitops_fields_in_place(doc);
+        rendered.push(json_to_yaml(doc)?.trim_end().to_owned());
+    }
+    Ok(rendered.join("\n---\n"))
+}
+
 /// Decodes a Kubernetes `Secret` `.data` map from Base64 into UTF-8 strings (non-UTF-8 binary
 /// values are preserved as `<binary: N bytes>` with hex/base64 indicator so nothing panics).
 pub fn decode_secret_data_map(secret_json: &Value) -> Result<BTreeMap<String, String>, AppError> {
@@ -481,5 +538,113 @@ metadata:
         let rendered = json_to_yaml(&docs[0]).unwrap();
         assert!(rendered.contains("cm-a"));
         assert!(!rendered.contains("managedFields"));
+    }
+
+    #[test]
+    fn strip_neat_gitops_fields_cleans_volatile_and_ephemeral_service_ips() {
+        let svc = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "web",
+                "namespace": "prod",
+                "uid": "1234-5678",
+                "resourceVersion": "9981",
+                "generation": 3,
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "selfLink": "/api/v1/namespaces/prod/services/web",
+                "managedFields": [{ "manager": "kubectl" }],
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{\"kind\":\"Service\"}",
+                    "service.beta.kubernetes.io/aws-load-balancer-type": "nlb"
+                }
+            },
+            "spec": {
+                "type": "ClusterIP",
+                "clusterIP": "10.96.42.10",
+                "clusterIPs": ["10.96.42.10"],
+                "ports": [{ "port": 80, "targetPort": 8080 }],
+                "selector": { "app": "web" }
+            },
+            "status": {
+                "loadBalancer": {}
+            }
+        });
+
+        let cleaned = strip_neat_gitops_fields(&svc);
+        assert!(cleaned.get("status").is_none());
+        let meta = cleaned["metadata"].as_object().unwrap();
+        assert_eq!(meta.get("name").and_then(Value::as_str), Some("web"));
+        assert_eq!(meta.get("namespace").and_then(Value::as_str), Some("prod"));
+        for removed in [
+            "uid",
+            "resourceVersion",
+            "generation",
+            "creationTimestamp",
+            "managedFields",
+            "selfLink",
+        ] {
+            assert!(meta.get(removed).is_none(), "expected {removed} stripped");
+        }
+        let ann = meta["annotations"].as_object().unwrap();
+        assert!(
+            !ann.contains_key("kubectl.kubernetes.io/last-applied-configuration"),
+            "last-applied-configuration must be stripped"
+        );
+        assert_eq!(
+            ann.get("service.beta.kubernetes.io/aws-load-balancer-type")
+                .and_then(Value::as_str),
+            Some("nlb")
+        );
+
+        let spec = cleaned["spec"].as_object().unwrap();
+        assert!(spec.get("clusterIP").is_none());
+        assert!(spec.get("clusterIPs").is_none());
+        assert_eq!(spec.get("type").and_then(Value::as_str), Some("ClusterIP"));
+    }
+
+    #[test]
+    fn strip_neat_gitops_fields_preserves_headless_service_cluster_ip_none() {
+        let headless = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {
+                "name": "postgres-headless",
+                "namespace": "db",
+                "uid": "abc",
+                "resourceVersion": "42",
+                "annotations": {
+                    "kubectl.kubernetes.io/last-applied-configuration": "{}"
+                }
+            },
+            "spec": {
+                "clusterIP": "None",
+                "clusterIPs": ["None"],
+                "selector": { "app": "postgres" },
+                "ports": [{ "port": 5432 }]
+            },
+            "status": { "loadBalancer": {} }
+        });
+
+        let cleaned = strip_neat_gitops_fields(&headless);
+        assert!(cleaned.get("status").is_none());
+        // Empty annotations map should be removed completely once last-applied is stripped.
+        assert!(cleaned["metadata"].get("annotations").is_none());
+        assert_eq!(
+            cleaned["spec"].get("clusterIP").and_then(Value::as_str),
+            Some("None"),
+            "headless service clusterIP: None MUST be preserved"
+        );
+        assert!(cleaned["spec"].get("clusterIPs").is_none());
+        assert_eq!(
+            cleaned["spec"]["selector"]["app"].as_str(),
+            Some("postgres")
+        );
+
+        let yaml = json_to_yaml(&headless).unwrap();
+        let neat_yaml = strip_neat_gitops_yaml(&yaml).unwrap();
+        assert!(neat_yaml.contains("clusterIP: None"));
+        assert!(!neat_yaml.contains("resourceVersion"));
+        assert!(!neat_yaml.contains("last-applied-configuration"));
     }
 }

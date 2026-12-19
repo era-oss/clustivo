@@ -1,0 +1,637 @@
+//! Pure-Rust Admission Webhooks & `ValidatingAdmissionPolicy` Inspector (`F-05.8`).
+//!
+//! Analyzes `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`, and
+//! `ValidatingAdmissionPolicy` objects alongside cluster `Service`, `EndpointSlice`, and
+//! `Endpoints` records to highlight cluster-bricking risks such as:
+//! - `failurePolicy: Fail` backed by a missing `Service` or a `Service` with 0 ready endpoints
+//! - Wildcard `*/*` interception rules
+//! - Interception of `kube-system` without an explicit `namespaceSelector` exclusion
+//! - Webhook `timeoutSeconds` exceeding the recommended 10-second limit
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use clustivo_types::{
+    ClusterId, ClusterSnapshot, WebhookAuditEntry, WebhookAuditReport, WebhookKind,
+    WebhookRiskLevel, WebhookRuleSummary,
+};
+use serde_json::Value;
+
+use crate::helpers::{json_at, json_i64, json_str, resources_of_kind};
+
+/// Recommended maximum admission webhook timeout in seconds before warning.
+pub const DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS: i32 = 10;
+
+#[derive(Clone, Debug, Default)]
+struct ServiceEndpointInfo {
+    exists: bool,
+    is_external_name: bool,
+    ready_endpoints: u32,
+    has_endpoint_slice: bool,
+}
+
+/// Audits all admission webhook configurations and `ValidatingAdmissionPolicy` objects inside
+/// a [`ClusterSnapshot`] (`F-05.8`).
+#[must_use]
+pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> WebhookAuditReport {
+    let mut webhook_objs = Vec::new();
+    for kind in [
+        "MutatingWebhookConfiguration",
+        "ValidatingWebhookConfiguration",
+        "ValidatingAdmissionPolicy",
+    ] {
+        for rec in resources_of_kind(snapshot, kind) {
+            if let Some(json) = &rec.summary_json {
+                let mut obj = json.clone();
+                ensure_kind_and_name(&mut obj, &rec.key.kind.kind, &rec.key.name, None);
+                webhook_objs.push(obj);
+            }
+        }
+    }
+
+    let mut services = Vec::new();
+    for rec in resources_of_kind(snapshot, "Service") {
+        let mut obj = rec
+            .summary_json
+            .clone()
+            .unwrap_or_else(|| Value::Object(Default::default()));
+        ensure_kind_and_name(
+            &mut obj,
+            "Service",
+            &rec.key.name,
+            rec.key.namespace.as_deref(),
+        );
+        services.push(obj);
+    }
+
+    let mut endpoint_slices = Vec::new();
+    for rec in resources_of_kind(snapshot, "EndpointSlice") {
+        if let Some(json) = &rec.summary_json {
+            let mut obj = json.clone();
+            ensure_kind_and_name(
+                &mut obj,
+                "EndpointSlice",
+                &rec.key.name,
+                rec.key.namespace.as_deref(),
+            );
+            endpoint_slices.push(obj);
+        }
+    }
+
+    let mut endpoints = Vec::new();
+    for rec in resources_of_kind(snapshot, "Endpoints") {
+        if let Some(json) = &rec.summary_json {
+            let mut obj = json.clone();
+            ensure_kind_and_name(
+                &mut obj,
+                "Endpoints",
+                &rec.key.name,
+                rec.key.namespace.as_deref(),
+            );
+            endpoints.push(obj);
+        }
+    }
+
+    analyze_webhook_objects(
+        &snapshot.cluster_id,
+        &webhook_objs,
+        &services,
+        &endpoint_slices,
+        &endpoints,
+        now_epoch_ms,
+    )
+}
+
+/// Audits raw Kubernetes admission webhook JSON objects against raw `Service`, `EndpointSlice`,
+/// and `Endpoints` objects (`F-05.8`).
+#[must_use]
+pub fn analyze_webhook_objects(
+    cluster_id: &ClusterId,
+    webhook_configs: &[Value],
+    services: &[Value],
+    endpoint_slices: &[Value],
+    endpoints: &[Value],
+    now_epoch_ms: i64,
+) -> WebhookAuditReport {
+    let svc_index = build_service_index(services, endpoint_slices, endpoints);
+    let mut entries = Vec::new();
+
+    for obj in webhook_configs {
+        let kind = match json_str(obj, &["kind"]).unwrap_or("") {
+            "MutatingWebhookConfiguration" => WebhookKind::MutatingWebhookConfiguration,
+            "ValidatingWebhookConfiguration" => WebhookKind::ValidatingWebhookConfiguration,
+            "ValidatingAdmissionPolicy" => WebhookKind::ValidatingAdmissionPolicy,
+            _ => continue,
+        };
+
+        match kind {
+            WebhookKind::MutatingWebhookConfiguration
+            | WebhookKind::ValidatingWebhookConfiguration => {
+                audit_webhook_config(obj, kind, &svc_index, &mut entries);
+            }
+            WebhookKind::ValidatingAdmissionPolicy => {
+                audit_validating_admission_policy(obj, &mut entries);
+            }
+        }
+    }
+
+    entries.sort_by(|a, b| {
+        b.risk
+            .cmp(&a.risk)
+            .then_with(|| a.config_name.cmp(&b.config_name))
+            .then_with(|| a.webhook_name.cmp(&b.webhook_name))
+    });
+
+    let critical_count = entries
+        .iter()
+        .filter(|e| e.risk == WebhookRiskLevel::Critical)
+        .count();
+    let warning_count = entries
+        .iter()
+        .filter(|e| e.risk == WebhookRiskLevel::Warning)
+        .count();
+
+    WebhookAuditReport {
+        cluster_id: cluster_id.clone(),
+        entries,
+        critical_count,
+        warning_count,
+        scanned_at_epoch_ms: now_epoch_ms,
+    }
+}
+
+fn ensure_kind_and_name(obj: &mut Value, kind: &str, name: &str, namespace: Option<&str>) {
+    let Some(map) = obj.as_object_mut() else {
+        return;
+    };
+    map.entry("kind".to_owned())
+        .or_insert_with(|| Value::String(kind.to_owned()));
+    let meta = map
+        .entry("metadata".to_owned())
+        .or_insert_with(|| Value::Object(Default::default()));
+    if let Some(meta_map) = meta.as_object_mut() {
+        meta_map
+            .entry("name".to_owned())
+            .or_insert_with(|| Value::String(name.to_owned()));
+        if let Some(ns) = namespace {
+            meta_map
+                .entry("namespace".to_owned())
+                .or_insert_with(|| Value::String(ns.to_owned()));
+        }
+    }
+}
+
+fn build_service_index(
+    services: &[Value],
+    endpoint_slices: &[Value],
+    endpoints: &[Value],
+) -> HashMap<(String, String), ServiceEndpointInfo> {
+    let mut index: HashMap<(String, String), ServiceEndpointInfo> = HashMap::new();
+
+    for svc in services {
+        let Some(name) = json_str(svc, &["metadata", "name"]) else {
+            continue;
+        };
+        let ns = json_str(svc, &["metadata", "namespace"])
+            .unwrap_or("default")
+            .to_owned();
+        let is_external_name = json_str(svc, &["spec", "type"])
+            .is_some_and(|t| t.eq_ignore_ascii_case("ExternalName"));
+        index.insert(
+            (ns, name.to_owned()),
+            ServiceEndpointInfo {
+                exists: true,
+                is_external_name,
+                ready_endpoints: 0,
+                has_endpoint_slice: false,
+            },
+        );
+    }
+
+    // Track deduplicated ready endpoint addresses per service across EndpointSlices.
+    let mut slice_seen: HashMap<(String, String), HashSet<String>> = HashMap::new();
+    let mut slice_anon_ready: HashMap<(String, String), u32> = HashMap::new();
+    let mut services_with_slices: HashSet<(String, String)> = HashSet::new();
+
+    for slice in endpoint_slices {
+        let ns = json_str(slice, &["metadata", "namespace"])
+            .unwrap_or("default")
+            .to_owned();
+        let Some(svc_name) = json_str(slice, &["metadata", "labels", "kubernetes.io/service-name"])
+        else {
+            continue;
+        };
+        let key = (ns, svc_name.to_owned());
+        services_with_slices.insert(key.clone());
+
+        if let Some(eps) = slice.get("endpoints").and_then(Value::as_array) {
+            for ep in eps {
+                // Per Kubernetes EndpointSlice API, omitted `conditions.ready` defaults to `true`.
+                let ready = json_at(ep, &["conditions", "ready"])
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                if !ready {
+                    continue;
+                }
+                if let Some(addrs) = ep.get("addresses").and_then(Value::as_array)
+                    && !addrs.is_empty()
+                {
+                    let seen = slice_seen.entry(key.clone()).or_default();
+                    for addr in addrs.iter().filter_map(Value::as_str) {
+                        seen.insert(addr.to_owned());
+                    }
+                } else {
+                    *slice_anon_ready.entry(key.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+
+    for key in &services_with_slices {
+        let unique_addrs = slice_seen
+            .get(key)
+            .map_or(0u32, |s| u32::try_from(s.len()).unwrap_or(u32::MAX));
+        let anon = slice_anon_ready.get(key).copied().unwrap_or(0);
+        let entry = index.entry(key.clone()).or_default();
+        entry.has_endpoint_slice = true;
+        entry.ready_endpoints = unique_addrs.saturating_add(anon);
+    }
+
+    // Legacy Endpoints fallback when no EndpointSlice exists for the service.
+    for ep in endpoints {
+        let Some(name) = json_str(ep, &["metadata", "name"]) else {
+            continue;
+        };
+        let ns = json_str(ep, &["metadata", "namespace"])
+            .unwrap_or("default")
+            .to_owned();
+        let key = (ns, name.to_owned());
+        if services_with_slices.contains(&key) {
+            continue;
+        }
+        let mut ready_count = 0u32;
+        if let Some(subsets) = ep.get("subsets").and_then(Value::as_array) {
+            for subset in subsets {
+                if let Some(addrs) = subset.get("addresses").and_then(Value::as_array) {
+                    let count = u32::try_from(addrs.len()).unwrap_or(u32::MAX);
+                    ready_count = ready_count.saturating_add(count);
+                }
+            }
+        }
+        let entry = index.entry(key).or_default();
+        if !entry.has_endpoint_slice {
+            entry.ready_endpoints = ready_count;
+        }
+    }
+
+    index
+}
+
+fn audit_webhook_config(
+    obj: &Value,
+    kind: WebhookKind,
+    svc_index: &HashMap<(String, String), ServiceEndpointInfo>,
+    entries: &mut Vec<WebhookAuditEntry>,
+) {
+    let config_name = json_str(obj, &["metadata", "name"])
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let Some(webhooks) = obj.get("webhooks").and_then(Value::as_array) else {
+        return;
+    };
+
+    for wh in webhooks {
+        let webhook_name = wh
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("<unnamed>")
+            .to_owned();
+        // Per admissionregistration.k8s.io/v1, omitted failurePolicy defaults to "Fail".
+        let failure_policy = wh
+            .get("failurePolicy")
+            .and_then(Value::as_str)
+            .unwrap_or("Fail")
+            .to_owned();
+        let timeout_seconds = json_i64(wh, &["timeoutSeconds"]).and_then(|t| i32::try_from(t).ok());
+        let is_fail_policy = failure_policy.eq_ignore_ascii_case("Fail");
+
+        let service_namespace =
+            json_str(wh, &["clientConfig", "service", "namespace"]).map(str::to_owned);
+        let service_name = json_str(wh, &["clientConfig", "service", "name"]).map(str::to_owned);
+        let service_port =
+            json_i64(wh, &["clientConfig", "service", "port"]).and_then(|p| i32::try_from(p).ok());
+
+        let (service_exists, ready_endpoints, is_external_name) =
+            match (&service_namespace, &service_name) {
+                (Some(ns), Some(name)) => svc_index
+                    .get(&(ns.clone(), name.clone()))
+                    .map_or((false, 0, false), |info| {
+                        (info.exists, info.ready_endpoints, info.is_external_name)
+                    }),
+                _ => (false, 0, false),
+            };
+
+        let rules = parse_webhook_rules(wh.get("rules").and_then(Value::as_array));
+        let mut risk = WebhookRiskLevel::Healthy;
+        let mut findings = Vec::new();
+        let mut remediations = Vec::new();
+
+        // 1. Backing Service & ready endpoints check (cluster-bricking risk when failurePolicy: Fail).
+        if let (Some(ns), Some(name)) = (&service_namespace, &service_name) {
+            if !service_exists {
+                if is_fail_policy {
+                    escalate(&mut risk, WebhookRiskLevel::Critical);
+                    findings.push(format!(
+                        "failurePolicy: Fail backed by missing Service {ns}/{name} (risks blocking matching API writes)"
+                    ));
+                    remediations.push(format!(
+                        "Restore Service {ns}/{name} or temporarily switch failurePolicy to Ignore"
+                    ));
+                } else {
+                    escalate(&mut risk, WebhookRiskLevel::Warning);
+                    findings.push(format!(
+                        "Backing Service {ns}/{name} does not exist (webhook inactive; failurePolicy: {failure_policy})"
+                    ));
+                    remediations.push(format!(
+                        "Restore Service {ns}/{name} or remove stale webhook configuration {config_name}"
+                    ));
+                }
+            } else if !is_external_name && ready_endpoints == 0 {
+                if is_fail_policy {
+                    escalate(&mut risk, WebhookRiskLevel::Critical);
+                    findings.push(format!(
+                        "failurePolicy: Fail backed by Service {ns}/{name} with 0 ready endpoints (cluster-bricking risk)"
+                    ));
+                    remediations.push(format!(
+                        "Restore healthy pods behind Service {ns}/{name} or set failurePolicy: Ignore"
+                    ));
+                } else {
+                    escalate(&mut risk, WebhookRiskLevel::Warning);
+                    findings.push(format!(
+                        "Service {ns}/{name} has 0 ready endpoints (failurePolicy: {failure_policy})"
+                    ));
+                    remediations.push(format!(
+                        "Check pods/readiness probes for Service {ns}/{name}"
+                    ));
+                }
+            }
+        }
+
+        // 2. Wildcard */* rules check.
+        if has_wildcard_rule(&rules) {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+            findings.push("Wildcard */* rule intercepts all API groups and resources".to_owned());
+            remediations.push(
+                "Scope webhook rules to explicit apiGroups, apiVersions, and resources".to_owned(),
+            );
+        }
+
+        // 3. kube-system interception without namespaceSelector exclusion.
+        if intercepts_kube_system(wh.get("namespaceSelector"), &rules, wh.get("rules")) {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+            findings.push(
+                "May intercept kube-system resources without explicit namespaceSelector exclusion"
+                    .to_owned(),
+            );
+            remediations.push(
+                "Add namespaceSelector.matchExpressions excluding kubernetes.io/metadata.name NotIn [\"kube-system\"]"
+                    .to_owned(),
+            );
+        }
+
+        // 4. Timeout > 10s check.
+        if let Some(timeout) = timeout_seconds
+            && timeout > DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS
+        {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+            findings.push(format!(
+                "timeoutSeconds ({timeout}s) exceeds recommended {DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS}s limit"
+            ));
+            remediations.push(format!(
+                "Reduce timeoutSeconds to <= {DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS}s or optimize webhook latency"
+            ));
+        }
+
+        let finding = if findings.is_empty() {
+            "Healthy admission webhook".to_owned()
+        } else {
+            findings.join("; ")
+        };
+        let remediation = remediations.join("; ");
+
+        entries.push(WebhookAuditEntry {
+            config_name: config_name.clone(),
+            webhook_name,
+            kind,
+            failure_policy,
+            timeout_seconds,
+            service_namespace,
+            service_name,
+            service_port,
+            service_exists,
+            ready_endpoints,
+            rules,
+            risk,
+            finding,
+            remediation,
+        });
+    }
+}
+
+fn audit_validating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAuditEntry>) {
+    let config_name = json_str(obj, &["metadata", "name"])
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let failure_policy = json_str(obj, &["spec", "failurePolicy"])
+        .unwrap_or("Fail")
+        .to_owned();
+    let raw_rules =
+        json_at(obj, &["spec", "matchConstraints", "resourceRules"]).and_then(Value::as_array);
+    let rules = parse_webhook_rules(raw_rules);
+    let ns_selector = json_at(obj, &["spec", "matchConstraints", "namespaceSelector"]);
+
+    let mut risk = WebhookRiskLevel::Healthy;
+    let mut findings = Vec::new();
+    let mut remediations = Vec::new();
+
+    if has_wildcard_rule(&rules) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push("Wildcard */* resourceRule matches all API groups and resources".to_owned());
+        remediations.push(
+            "Restrict spec.matchConstraints.resourceRules to explicit groups and resources"
+                .to_owned(),
+        );
+    }
+
+    if intercepts_kube_system(
+        ns_selector,
+        &rules,
+        json_at(obj, &["spec", "matchConstraints", "resourceRules"]),
+    ) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(
+            "May evaluate against kube-system without explicit namespaceSelector exclusion"
+                .to_owned(),
+        );
+        remediations.push(
+            "Add matchConstraints.namespaceSelector excluding kubernetes.io/metadata.name NotIn [\"kube-system\"]"
+                .to_owned(),
+        );
+    }
+
+    let validations_empty = json_at(obj, &["spec", "validations"])
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty);
+    if validations_empty {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push("ValidatingAdmissionPolicy defines no CEL validations".to_owned());
+        remediations.push("Add at least one expression under spec.validations".to_owned());
+    }
+
+    let finding = if findings.is_empty() {
+        "Healthy in-process ValidatingAdmissionPolicy".to_owned()
+    } else {
+        findings.join("; ")
+    };
+
+    entries.push(WebhookAuditEntry {
+        config_name: config_name.clone(),
+        webhook_name: config_name,
+        kind: WebhookKind::ValidatingAdmissionPolicy,
+        failure_policy,
+        timeout_seconds: None,
+        service_namespace: None,
+        service_name: None,
+        service_port: None,
+        service_exists: false,
+        ready_endpoints: 0,
+        rules,
+        risk,
+        finding,
+        remediation: remediations.join("; "),
+    });
+}
+
+fn parse_webhook_rules(raw_rules: Option<&Vec<Value>>) -> Vec<WebhookRuleSummary> {
+    let Some(arr) = raw_rules else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|r| WebhookRuleSummary {
+            api_groups: string_array(r, "apiGroups"),
+            api_versions: string_array(r, "apiVersions"),
+            resources: string_array(r, "resources"),
+            operations: string_array(r, "operations"),
+        })
+        .collect()
+}
+
+fn string_array(obj: &Value, key: &str) -> Vec<String> {
+    obj.get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn has_wildcard_rule(rules: &[WebhookRuleSummary]) -> bool {
+    rules.iter().any(|r| {
+        let all_groups = r.api_groups.iter().any(|g| g == "*");
+        let all_resources = r.resources.iter().any(|res| res == "*" || res == "*/*");
+        (all_groups && all_resources) || r.resources.iter().any(|res| res == "*/*")
+    })
+}
+
+fn intercepts_kube_system(
+    namespace_selector: Option<&Value>,
+    rules: &[WebhookRuleSummary],
+    raw_rules: Option<&Value>,
+) -> bool {
+    if rules.is_empty() {
+        return false;
+    }
+
+    // If every rule explicitly sets `scope: Cluster`, namespace interception doesn't apply.
+    if let Some(arr) = raw_rules.and_then(Value::as_array)
+        && !arr.is_empty()
+        && arr.iter().all(|r| {
+            r.get("scope")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("Cluster"))
+        })
+    {
+        return false;
+    }
+
+    !excludes_kube_system(namespace_selector)
+}
+
+fn excludes_kube_system(namespace_selector: Option<&Value>) -> bool {
+    let Some(sel) = namespace_selector.and_then(Value::as_object) else {
+        return false;
+    };
+
+    // Check matchLabels targeting a specific namespace other than kube-system.
+    if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
+        for ns_key in ["kubernetes.io/metadata.name", "name"] {
+            if let Some(val) = ml.get(ns_key).and_then(Value::as_str)
+                && val != "kube-system"
+            {
+                return true;
+            }
+        }
+    }
+
+    // Check matchExpressions excluding kube-system via NotIn.
+    if let Some(exprs) = sel.get("matchExpressions").and_then(Value::as_array) {
+        for expr in exprs {
+            let key = expr.get("key").and_then(Value::as_str).unwrap_or("");
+            let op = expr.get("operator").and_then(Value::as_str).unwrap_or("");
+            if (key == "kubernetes.io/metadata.name" || key == "name") && op == "NotIn" {
+                let excludes = expr
+                    .get("values")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vals| vals.iter().any(|v| v.as_str() == Some("kube-system")));
+                if excludes {
+                    return true;
+                }
+            }
+            if (key == "kubernetes.io/metadata.name" || key == "name")
+                && op == "In"
+                && let Some(vals) = expr.get("values").and_then(Value::as_array)
+                && !vals.is_empty()
+                && vals.iter().all(|v| v.as_str() != Some("kube-system"))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn escalate(current: &mut WebhookRiskLevel, next: WebhookRiskLevel) {
+    if next > *current {
+        *current = next;
+    }
+}
+
+/// Counts webhooks grouped by `(config_name, risk)` for compact summaries.
+#[must_use]
+pub fn summarize_webhooks_by_config(
+    report: &WebhookAuditReport,
+) -> BTreeMap<String, (usize, usize, usize)> {
+    let mut out: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
+    for entry in &report.entries {
+        let counts = out.entry(entry.config_name.clone()).or_insert((0, 0, 0));
+        match entry.risk {
+            WebhookRiskLevel::Critical => counts.0 += 1,
+            WebhookRiskLevel::Warning => counts.1 += 1,
+            WebhookRiskLevel::Healthy => counts.2 += 1,
+        }
+    }
+    out
+}

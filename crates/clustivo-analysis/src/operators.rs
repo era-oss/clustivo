@@ -1,0 +1,1130 @@
+//! Pure-Rust Auto-Activated Ecosystem Operator Micro-Views (`F-05.6`).
+//!
+//! Automatically detects and extracts tailored status columns, health rollups, and contextual
+//! quick actions for all 8 major Kubernetes ecosystem operators when their CRDs or resources
+//! are present in a [`ClusterSnapshot`]:
+//! 1. `cert-manager` (`Certificate`, `ClusterIssuer`, `Issuer`, `CertificateRequest`)
+//! 2. `KEDA` (`ScaledObject`, `ScaledJob`)
+//! 3. `Karpenter` (`NodePool`, `NodeClaim`, `EC2NodeClass`)
+//! 4. `CloudNativePG (CNPG)` (`Cluster`, `Backup`, `ScheduledBackup`)
+//! 5. `External Secrets Operator (ESO)` (`ExternalSecret`, `ClusterSecretStore`, `SecretStore`)
+//! 6. `KubeVirt` (`VirtualMachine`, `VirtualMachineInstance`)
+//! 7. `OLM` (`ClusterServiceVersion`, `Subscription`, `InstallPlan`)
+//! 8. `Prometheus Operator` (`Prometheus`, `ServiceMonitor`, `PodMonitor`, `PrometheusRule`, `Alertmanager`)
+
+use std::collections::BTreeSet;
+
+use clustivo_types::{
+    ClusterSnapshot, HealthLevel, OperatorKind, OperatorMicroViewSummary, OperatorResourceRow,
+    ResourceRecord,
+};
+use serde_json::Value;
+
+use crate::helpers::{json_at, json_bool, json_i64, json_str, json_u64, parse_rfc3339_epoch_ms};
+
+const MS_PER_DAY: i64 = 86_400_000;
+const CERT_WARN_DAYS: i64 = 14;
+
+/// Auto-detects all installed ecosystem operators in `snapshot` and produces tailored
+/// [`OperatorMicroViewSummary`] cards (`F-05.6`).
+#[must_use]
+pub fn detect_operators(
+    snapshot: &ClusterSnapshot,
+    now_epoch_ms: i64,
+) -> Vec<OperatorMicroViewSummary> {
+    let mut summaries = Vec::new();
+    for operator in OperatorKind::ALL {
+        if let Some(summary) = extract_operator_summary(operator, snapshot, now_epoch_ms) {
+            summaries.push(summary);
+        }
+    }
+    summaries
+}
+
+/// Extracts an [`OperatorMicroViewSummary`] for a single [`OperatorKind`], returning `None`
+/// when neither its CRDs nor its resources exist in `snapshot`.
+#[must_use]
+pub fn extract_operator_summary(
+    operator: OperatorKind,
+    snapshot: &ClusterSnapshot,
+    now_epoch_ms: i64,
+) -> Option<OperatorMicroViewSummary> {
+    let detected_crds = collect_detected_crds(operator, snapshot);
+    let mut rows = Vec::new();
+
+    for rec in matching_resources(operator, snapshot) {
+        let row = match operator {
+            OperatorKind::CertManager => extract_cert_manager_row(rec, now_epoch_ms),
+            OperatorKind::Keda => extract_keda_row(rec),
+            OperatorKind::Karpenter => extract_karpenter_row(rec),
+            OperatorKind::CloudNativePg => extract_cnpg_row(rec),
+            OperatorKind::ExternalSecrets => extract_eso_row(rec),
+            OperatorKind::KubeVirt => extract_kubevirt_row(rec),
+            OperatorKind::Olm => extract_olm_row(rec),
+            OperatorKind::PrometheusOperator => extract_prometheus_operator_row(rec),
+        };
+        rows.push(row);
+    }
+
+    if detected_crds.is_empty() && rows.is_empty() {
+        return None;
+    }
+
+    rows.sort_by(|a, b| {
+        health_severity_rank(b.health)
+            .cmp(&health_severity_rank(a.health))
+            .then_with(|| a.key.kind.kind.cmp(&b.key.kind.kind))
+            .then_with(|| a.key.namespace.cmp(&b.key.namespace))
+            .then_with(|| a.key.name.cmp(&b.key.name))
+    });
+
+    let total_resources = rows.len();
+    let healthy_count = rows
+        .iter()
+        .filter(|r| r.health == HealthLevel::Healthy)
+        .count();
+    let unhealthy_count = rows
+        .iter()
+        .filter(|r| matches!(r.health, HealthLevel::Error | HealthLevel::Warning))
+        .count();
+    let health = rollup_health(&rows);
+    let summary = build_operator_summary_text(operator, &rows, healthy_count, total_resources);
+
+    Some(OperatorMicroViewSummary {
+        operator,
+        display_name: operator.display_name().to_owned(),
+        detected_crds,
+        total_resources,
+        healthy_count,
+        unhealthy_count,
+        health,
+        summary,
+        rows,
+    })
+}
+
+fn operator_matches_group_and_kind(operator: OperatorKind, group: &str, kind: &str) -> bool {
+    let g = group.to_ascii_lowercase();
+    match operator {
+        OperatorKind::CertManager => {
+            g.contains("cert-manager.io")
+                && matches!(
+                    kind,
+                    "Certificate" | "ClusterIssuer" | "Issuer" | "CertificateRequest"
+                )
+        }
+        OperatorKind::Keda => g.contains("keda.sh") && matches!(kind, "ScaledObject" | "ScaledJob"),
+        OperatorKind::Karpenter => {
+            (g.contains("karpenter.sh")
+                || g.contains("karpenter.k8s.aws")
+                || g.contains("karpenter.azure.com"))
+                && matches!(kind, "NodePool" | "NodeClaim" | "EC2NodeClass")
+        }
+        OperatorKind::CloudNativePg => {
+            g.contains("postgresql.cnpg.io")
+                && matches!(kind, "Cluster" | "Backup" | "ScheduledBackup")
+        }
+        OperatorKind::ExternalSecrets => {
+            g.contains("external-secrets.io")
+                && matches!(
+                    kind,
+                    "ExternalSecret" | "ClusterSecretStore" | "SecretStore"
+                )
+        }
+        OperatorKind::KubeVirt => {
+            g.contains("kubevirt.io") && matches!(kind, "VirtualMachine" | "VirtualMachineInstance")
+        }
+        OperatorKind::Olm => {
+            g.contains("operators.coreos.com")
+                && matches!(
+                    kind,
+                    "ClusterServiceVersion" | "Subscription" | "InstallPlan"
+                )
+        }
+        OperatorKind::PrometheusOperator => {
+            g.contains("monitoring.coreos.com")
+                && matches!(
+                    kind,
+                    "Prometheus"
+                        | "ServiceMonitor"
+                        | "PodMonitor"
+                        | "PrometheusRule"
+                        | "Alertmanager"
+                )
+        }
+    }
+}
+
+fn operator_matches_discovered_group(operator: OperatorKind, group: &str) -> bool {
+    let g = group.to_ascii_lowercase();
+    match operator {
+        OperatorKind::CertManager => g.contains("cert-manager.io"),
+        OperatorKind::Keda => g.contains("keda.sh"),
+        OperatorKind::Karpenter => {
+            g.contains("karpenter.sh")
+                || g.contains("karpenter.k8s.aws")
+                || g.contains("karpenter.azure.com")
+        }
+        OperatorKind::CloudNativePg => g.contains("postgresql.cnpg.io"),
+        OperatorKind::ExternalSecrets => g.contains("external-secrets.io"),
+        OperatorKind::KubeVirt => g.contains("kubevirt.io"),
+        OperatorKind::Olm => g.contains("operators.coreos.com"),
+        OperatorKind::PrometheusOperator => g.contains("monitoring.coreos.com"),
+    }
+}
+
+fn collect_detected_crds(operator: OperatorKind, snapshot: &ClusterSnapshot) -> Vec<String> {
+    let mut crds = BTreeSet::new();
+
+    for kind_ref in &snapshot.discovered_kinds {
+        if operator_matches_discovered_group(operator, &kind_ref.group) {
+            let plural = if kind_ref.plural.is_empty() {
+                format!("{}s", kind_ref.kind.to_ascii_lowercase())
+            } else {
+                kind_ref.plural.clone()
+            };
+            crds.insert(format!("{plural}.{}", kind_ref.group));
+        }
+    }
+
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            if operator_matches_group_and_kind(operator, &rec.key.kind.group, &rec.key.kind.kind) {
+                let plural = if rec.key.kind.plural.is_empty() {
+                    format!("{}s", rec.key.kind.kind.to_ascii_lowercase())
+                } else {
+                    rec.key.kind.plural.clone()
+                };
+                crds.insert(format!("{plural}.{}", rec.key.kind.group));
+            }
+        }
+    }
+
+    crds.into_iter().collect()
+}
+
+fn matching_resources(operator: OperatorKind, snapshot: &ClusterSnapshot) -> Vec<&ResourceRecord> {
+    let mut out = Vec::new();
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            if operator_matches_group_and_kind(operator, &rec.key.kind.group, &rec.key.kind.kind) {
+                out.push(rec);
+            }
+        }
+    }
+    out
+}
+
+fn find_condition<'a>(
+    json: &'a Value,
+    cond_type: &str,
+) -> Option<(Option<&'a str>, Option<&'a str>, Option<&'a str>)> {
+    let arr = json_at(json, &["status", "conditions"])?.as_array()?;
+    for c in arr {
+        if c.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case(cond_type))
+        {
+            return Some((
+                c.get("status").and_then(Value::as_str),
+                c.get("reason").and_then(Value::as_str),
+                c.get("message").and_then(Value::as_str),
+            ));
+        }
+    }
+    None
+}
+
+fn health_severity_rank(health: HealthLevel) -> u8 {
+    match health {
+        HealthLevel::Error => 4,
+        HealthLevel::Warning => 3,
+        HealthLevel::Pending => 2,
+        HealthLevel::Unknown => 1,
+        HealthLevel::Healthy => 0,
+    }
+}
+
+fn rollup_health(rows: &[OperatorResourceRow]) -> HealthLevel {
+    if rows.is_empty() {
+        return HealthLevel::Unknown;
+    }
+    if rows.iter().any(|r| r.health == HealthLevel::Error) {
+        HealthLevel::Error
+    } else if rows.iter().any(|r| r.health == HealthLevel::Warning) {
+        HealthLevel::Warning
+    } else if rows.iter().any(|r| r.health == HealthLevel::Pending) {
+        HealthLevel::Pending
+    } else if rows.iter().all(|r| r.health == HealthLevel::Healthy) {
+        HealthLevel::Healthy
+    } else {
+        HealthLevel::Unknown
+    }
+}
+
+fn build_operator_summary_text(
+    operator: OperatorKind,
+    rows: &[OperatorResourceRow],
+    healthy_count: usize,
+    total_resources: usize,
+) -> String {
+    if total_resources == 0 {
+        return format!("{} CRDs detected (0 resources)", operator.display_name());
+    }
+    match operator {
+        OperatorKind::CertManager => {
+            let certs = rows
+                .iter()
+                .filter(|r| r.key.kind.kind == "Certificate")
+                .count();
+            let certs_ready = rows
+                .iter()
+                .filter(|r| r.key.kind.kind == "Certificate" && r.health == HealthLevel::Healthy)
+                .count();
+            if certs > 0 {
+                format!(
+                    "{certs_ready}/{certs} Certificates Ready ({healthy_count}/{total_resources} total healthy)"
+                )
+            } else {
+                format!("{healthy_count}/{total_resources} cert-manager resources Ready")
+            }
+        }
+        OperatorKind::Keda => {
+            let paused = rows
+                .iter()
+                .filter(|r| r.status.to_ascii_lowercase().contains("paused"))
+                .count();
+            if paused > 0 {
+                format!("{healthy_count}/{total_resources} KEDA scalers Ready ({paused} paused)")
+            } else {
+                format!("{healthy_count}/{total_resources} KEDA scalers Ready")
+            }
+        }
+        OperatorKind::Karpenter => {
+            format!("{healthy_count}/{total_resources} Karpenter pools/claims Ready")
+        }
+        OperatorKind::CloudNativePg => {
+            let clusters = rows.iter().filter(|r| r.key.kind.kind == "Cluster").count();
+            let clusters_ok = rows
+                .iter()
+                .filter(|r| r.key.kind.kind == "Cluster" && r.health == HealthLevel::Healthy)
+                .count();
+            if clusters > 0 {
+                format!(
+                    "{clusters_ok}/{clusters} CNPG Clusters Healthy ({healthy_count}/{total_resources} total)"
+                )
+            } else {
+                format!("{healthy_count}/{total_resources} CNPG resources Healthy")
+            }
+        }
+        OperatorKind::ExternalSecrets => {
+            let synced = rows
+                .iter()
+                .filter(|r| r.key.kind.kind == "ExternalSecret" && r.health == HealthLevel::Healthy)
+                .count();
+            let es_total = rows
+                .iter()
+                .filter(|r| r.key.kind.kind == "ExternalSecret")
+                .count();
+            if es_total > 0 {
+                format!(
+                    "{synced}/{es_total} ExternalSecrets Synced ({healthy_count}/{total_resources} total)"
+                )
+            } else {
+                format!("{healthy_count}/{total_resources} ESO stores Ready")
+            }
+        }
+        OperatorKind::KubeVirt => {
+            let running = rows
+                .iter()
+                .filter(|r| r.status.eq_ignore_ascii_case("Running"))
+                .count();
+            format!("{running}/{total_resources} KubeVirt VMs/VMIs Running")
+        }
+        OperatorKind::Olm => {
+            let upgrades = rows
+                .iter()
+                .filter(|r| {
+                    r.details
+                        .iter()
+                        .any(|(k, v)| k == "Upgrade Pending" && v == "Yes")
+                })
+                .count();
+            if upgrades > 0 {
+                format!(
+                    "{healthy_count}/{total_resources} OLM resources Healthy ({upgrades} upgrade pending)"
+                )
+            } else {
+                format!("{healthy_count}/{total_resources} OLM resources Healthy")
+            }
+        }
+        OperatorKind::PrometheusOperator => {
+            format!("{healthy_count}/{total_resources} Prometheus Operator resources Healthy")
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. cert-manager
+// ---------------------------------------------------------------------------
+fn extract_cert_manager_row(rec: &ResourceRecord, now_epoch_ms: i64) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let ready_cond = json.and_then(|j| find_condition(j, "Ready"));
+    let ready_flag = ready_cond.and_then(|(s, _, _)| s);
+    let ready_reason = ready_cond.and_then(|(_, r, _)| r);
+
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let mut health = match ready_flag {
+        Some("True") => HealthLevel::Healthy,
+        Some("False") => HealthLevel::Error,
+        _ if !rec.status_phase.is_empty() => fallback_health(&rec.status_phase, rec.health),
+        _ => HealthLevel::Pending,
+    };
+
+    let status = match (ready_flag, ready_reason) {
+        (Some("True"), _) => "Ready".to_owned(),
+        (Some("False"), Some(r)) if !r.is_empty() => format!("NotReady ({r})"),
+        (Some("False"), _) => "NotReady".to_owned(),
+        _ if !rec.status_phase.is_empty() => rec.status_phase.clone(),
+        _ => "Pending".to_owned(),
+    };
+
+    details.push(("Ready".to_owned(), status.clone()));
+
+    let mut quick_actions = vec!["inspect".to_owned()];
+
+    if let Some(j) = json {
+        if let Some(issuer) = json_str(j, &["spec", "issuerRef", "name"]) {
+            let issuer_kind = json_str(j, &["spec", "issuerRef", "kind"]).unwrap_or("Issuer");
+            details.push(("Issuer".to_owned(), format!("{issuer_kind}/{issuer}")));
+        }
+
+        if kind == "Certificate" {
+            quick_actions.push("renew".to_owned());
+            if let Some(secret_name) = json_str(j, &["spec", "secretName"]) {
+                details.push(("Secret".to_owned(), secret_name.to_owned()));
+            }
+            if let Some(not_after) = json_str(j, &["status", "notAfter"]) {
+                if let Some(exp_ms) = parse_rfc3339_epoch_ms(not_after) {
+                    let days = (exp_ms - now_epoch_ms) / MS_PER_DAY;
+                    details.push(("Expiry".to_owned(), format!("{days}d ({not_after})")));
+                    if days <= 0 {
+                        health = HealthLevel::Error;
+                    } else if days < CERT_WARN_DAYS && health == HealthLevel::Healthy {
+                        health = HealthLevel::Warning;
+                    }
+                } else {
+                    details.push(("Expiry".to_owned(), not_after.to_owned()));
+                }
+            }
+            if let Some(renewal) = json_str(j, &["status", "renewalTime"]) {
+                details.push(("Renewal".to_owned(), renewal.to_owned()));
+            }
+        } else if kind == "CertificateRequest"
+            && let Some(approved) = find_condition(j, "Approved").and_then(|(s, _, _)| s)
+        {
+            details.push(("Approved".to_owned(), approved.to_owned()));
+        }
+    }
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. KEDA
+// ---------------------------------------------------------------------------
+fn extract_keda_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+
+    let paused_ann = rec.annotations.contains_key("autoscaling.keda.sh/paused")
+        || rec
+            .annotations
+            .contains_key("autoscaling.keda.sh/paused-replicas");
+    let paused_cond = json
+        .and_then(|j| find_condition(j, "Paused"))
+        .and_then(|(s, _, _)| s)
+        == Some("True");
+    let is_paused = paused_ann || paused_cond;
+
+    let ready_flag = json
+        .and_then(|j| find_condition(j, "Ready"))
+        .and_then(|(s, _, _)| s);
+    let active_flag = json
+        .and_then(|j| find_condition(j, "Active"))
+        .and_then(|(s, _, _)| s);
+
+    let (status, health) = if is_paused {
+        ("Paused".to_owned(), HealthLevel::Warning)
+    } else if ready_flag == Some("False") {
+        ("NotReady".to_owned(), HealthLevel::Error)
+    } else if ready_flag == Some("True") && active_flag == Some("True") {
+        ("Active".to_owned(), HealthLevel::Healthy)
+    } else if ready_flag == Some("True") {
+        ("Ready (Idle)".to_owned(), HealthLevel::Healthy)
+    } else if !rec.status_phase.is_empty() {
+        (
+            rec.status_phase.clone(),
+            fallback_health(&rec.status_phase, rec.health),
+        )
+    } else {
+        ("Pending".to_owned(), HealthLevel::Pending)
+    };
+
+    if let Some(j) = json {
+        if let Some(target) = json_str(j, &["spec", "scaleTargetRef", "name"])
+            .or_else(|| json_str(j, &["spec", "jobTargetRef", "template", "metadata", "name"]))
+        {
+            details.push(("Target".to_owned(), target.to_owned()));
+        }
+
+        let min = json_i64(j, &["spec", "minReplicaCount"]).unwrap_or(0);
+        let max = json_i64(j, &["spec", "maxReplicaCount"]).unwrap_or(100);
+        details.push(("Min/Max".to_owned(), format!("{min}/{max}")));
+
+        if let Some(triggers) = json_at(j, &["spec", "triggers"]).and_then(Value::as_array) {
+            let types: Vec<&str> = triggers
+                .iter()
+                .filter_map(|t| t.get("type").and_then(Value::as_str))
+                .collect();
+            let trigger_summary = if types.is_empty() {
+                triggers.len().to_string()
+            } else {
+                format!("{} ({})", triggers.len(), types.join(", "))
+            };
+            details.push(("Triggers".to_owned(), trigger_summary));
+        }
+
+        if let Some(active) = active_flag {
+            details.push(("Active".to_owned(), active.to_owned()));
+        }
+    }
+
+    details.push((
+        "Paused".to_owned(),
+        if is_paused { "Yes" } else { "No" }.to_owned(),
+    ));
+
+    let quick_actions = if is_paused {
+        vec!["inspect".to_owned(), "resume".to_owned()]
+    } else {
+        vec!["inspect".to_owned(), "pause".to_owned()]
+    };
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Karpenter
+// ---------------------------------------------------------------------------
+fn extract_karpenter_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+
+    let ready_cond = json.and_then(|j| find_condition(j, "Ready"));
+    let (status, health) = match ready_cond {
+        Some((Some("True"), _, _)) => ("Ready".to_owned(), HealthLevel::Healthy),
+        Some((Some("False"), Some(r), _)) if !r.is_empty() => {
+            (format!("NotReady ({r})"), HealthLevel::Error)
+        }
+        Some((Some("False"), _, _)) => ("NotReady".to_owned(), HealthLevel::Error),
+        _ if !rec.status_phase.is_empty() => (
+            rec.status_phase.clone(),
+            fallback_health(&rec.status_phase, rec.health),
+        ),
+        _ => ("Pending".to_owned(), HealthLevel::Pending),
+    };
+
+    if let Some(j) = json {
+        match kind {
+            "NodePool" => {
+                if let Some(nc) = json_str(j, &["spec", "template", "spec", "nodeClassRef", "name"])
+                {
+                    details.push(("NodeClass".to_owned(), nc.to_owned()));
+                }
+                if let Some(cpu_lim) = json_str(j, &["spec", "limits", "cpu"])
+                    .or_else(|| json_str(j, &["status", "resources", "cpu"]))
+                {
+                    let mem = json_str(j, &["spec", "limits", "memory"])
+                        .or_else(|| json_str(j, &["status", "resources", "memory"]))
+                        .unwrap_or("-");
+                    details.push(("Capacity".to_owned(), format!("cpu={cpu_lim}, mem={mem}")));
+                }
+                if let Some(policy) = json_str(j, &["spec", "disruption", "consolidationPolicy"]) {
+                    let after = json_str(j, &["spec", "disruption", "consolidateAfter"])
+                        .unwrap_or("default");
+                    details.push(("Disruption".to_owned(), format!("{policy} ({after})")));
+                }
+                if let Some(nodes) = json_u64(j, &["status", "resources", "nodes"]) {
+                    details.push(("Nodes".to_owned(), nodes.to_string()));
+                }
+            }
+            "NodeClaim" => {
+                if let Some(node_name) = json_str(j, &["status", "nodeName"]) {
+                    details.push(("Node".to_owned(), node_name.to_owned()));
+                }
+                if let Some(cpu) = json_str(j, &["status", "capacity", "cpu"]) {
+                    let mem = json_str(j, &["status", "capacity", "memory"]).unwrap_or("-");
+                    details.push(("Capacity".to_owned(), format!("cpu={cpu}, mem={mem}")));
+                }
+                if let Some(pool) = rec.labels.get("karpenter.sh/nodepool") {
+                    details.push(("NodePool".to_owned(), pool.clone()));
+                }
+            }
+            "EC2NodeClass" => {
+                if let Some(role) = json_str(j, &["spec", "role"]) {
+                    details.push(("IAM Role".to_owned(), role.to_owned()));
+                }
+                if let Some(subnets) = json_at(j, &["status", "subnets"]).and_then(Value::as_array)
+                {
+                    details.push(("Subnets".to_owned(), subnets.len().to_string()));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions: vec!["inspect".to_owned(), "yaml".to_owned()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. CloudNativePG (CNPG)
+// ---------------------------------------------------------------------------
+fn extract_cnpg_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let mut quick_actions = vec!["inspect".to_owned()];
+
+    let (status, health) = match kind {
+        "Cluster" => {
+            quick_actions.push("switchover".to_owned());
+            quick_actions.push("backup".to_owned());
+            let phase = json
+                .and_then(|j| json_str(j, &["status", "phase"]))
+                .or((!rec.status_phase.is_empty()).then_some(rec.status_phase.as_str()))
+                .unwrap_or("Unknown");
+            let ready = json
+                .and_then(|j| json_u64(j, &["status", "readyInstances"]))
+                .unwrap_or(0);
+            let total = json
+                .and_then(|j| {
+                    json_u64(j, &["status", "instances"])
+                        .or_else(|| json_u64(j, &["spec", "instances"]))
+                })
+                .unwrap_or(0);
+
+            details.push(("Phase".to_owned(), phase.to_owned()));
+            details.push(("Ready".to_owned(), format!("{ready}/{total}")));
+            if let Some(primary) = json.and_then(|j| json_str(j, &["status", "currentPrimary"])) {
+                details.push(("Primary".to_owned(), primary.to_owned()));
+            }
+            if let Some(image) = json.and_then(|j| json_str(j, &["spec", "imageName"])) {
+                details.push(("Image".to_owned(), image.to_owned()));
+            }
+
+            let lower = phase.to_ascii_lowercase();
+            let health = if lower.contains("healthy") || (total > 0 && ready == total) {
+                HealthLevel::Healthy
+            } else if lower.contains("fail")
+                || lower.contains("error")
+                || lower.contains("unhealthy")
+            {
+                HealthLevel::Error
+            } else if lower.contains("upgrad")
+                || lower.contains("switchover")
+                || lower.contains("reconcil")
+                || (total > 0 && ready > 0 && ready < total)
+            {
+                HealthLevel::Warning
+            } else {
+                HealthLevel::Pending
+            };
+            (phase.to_owned(), health)
+        }
+        "Backup" => {
+            let phase = json
+                .and_then(|j| json_str(j, &["status", "phase"]))
+                .unwrap_or("Pending");
+            details.push(("Phase".to_owned(), phase.to_owned()));
+            if let Some(cluster) = json.and_then(|j| json_str(j, &["spec", "cluster", "name"])) {
+                details.push(("Cluster".to_owned(), cluster.to_owned()));
+            }
+            let lower = phase.to_ascii_lowercase();
+            let health = if lower == "completed" {
+                HealthLevel::Healthy
+            } else if lower.contains("fail") || lower.contains("error") {
+                HealthLevel::Error
+            } else {
+                HealthLevel::Pending
+            };
+            (phase.to_owned(), health)
+        }
+        "ScheduledBackup" => {
+            let suspended = json
+                .and_then(|j| json_bool(j, &["spec", "suspend"]))
+                .unwrap_or(false);
+            if let Some(schedule) = json.and_then(|j| json_str(j, &["spec", "schedule"])) {
+                details.push(("Schedule".to_owned(), schedule.to_owned()));
+            }
+            if let Some(cluster) = json.and_then(|j| json_str(j, &["spec", "cluster", "name"])) {
+                details.push(("Cluster".to_owned(), cluster.to_owned()));
+            }
+            if suspended {
+                ("Suspended".to_owned(), HealthLevel::Warning)
+            } else {
+                ("Scheduled".to_owned(), HealthLevel::Healthy)
+            }
+        }
+        _ => (
+            rec.status_phase.clone(),
+            fallback_health(&rec.status_phase, rec.health),
+        ),
+    };
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. External Secrets Operator (ESO)
+// ---------------------------------------------------------------------------
+fn extract_eso_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let mut quick_actions = vec!["inspect".to_owned()];
+
+    let ready_cond = json.and_then(|j| find_condition(j, "Ready"));
+    let (status, health) = match ready_cond {
+        Some((Some("True"), Some(r), _)) if !r.is_empty() => (r.to_owned(), HealthLevel::Healthy),
+        Some((Some("True"), _, _)) => ("Synced".to_owned(), HealthLevel::Healthy),
+        Some((Some("False"), Some(r), _)) if !r.is_empty() => (r.to_owned(), HealthLevel::Error),
+        Some((Some("False"), _, _)) => ("SyncError".to_owned(), HealthLevel::Error),
+        _ if !rec.status_phase.is_empty() => (
+            rec.status_phase.clone(),
+            fallback_health(&rec.status_phase, rec.health),
+        ),
+        _ => ("Pending".to_owned(), HealthLevel::Pending),
+    };
+
+    details.push(("Sync Status".to_owned(), status.clone()));
+
+    if let Some(j) = json {
+        if kind == "ExternalSecret" {
+            quick_actions.push("force-sync".to_owned());
+            if let Some(store) = json_str(j, &["spec", "secretStoreRef", "name"]) {
+                let store_kind =
+                    json_str(j, &["spec", "secretStoreRef", "kind"]).unwrap_or("SecretStore");
+                details.push(("Store".to_owned(), format!("{store_kind}/{store}")));
+            }
+            if let Some(refresh) = json_str(j, &["spec", "refreshInterval"]) {
+                details.push(("Refresh".to_owned(), refresh.to_owned()));
+            }
+            if let Some(target) = json_str(j, &["spec", "target", "name"]) {
+                details.push(("Target".to_owned(), target.to_owned()));
+            }
+            if let Some(last_sync) = json_str(j, &["status", "refreshTime"]) {
+                details.push(("Last Sync".to_owned(), last_sync.to_owned()));
+            }
+        } else if let Some(provider) = json_at(j, &["spec", "provider"]).and_then(Value::as_object)
+            && let Some(first) = provider.keys().next()
+        {
+            details.push(("Provider".to_owned(), first.clone()));
+        }
+    }
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. KubeVirt
+// ---------------------------------------------------------------------------
+fn extract_kubevirt_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+
+    let printable_status = json
+        .and_then(|j| {
+            json_str(j, &["status", "printableStatus"])
+                .or_else(|| json_str(j, &["status", "phase"]))
+        })
+        .or((!rec.status_phase.is_empty()).then_some(rec.status_phase.as_str()))
+        .unwrap_or("Unknown")
+        .to_owned();
+
+    details.push(("Printable Status".to_owned(), printable_status.clone()));
+
+    let lower = printable_status.to_ascii_lowercase();
+    let health = if lower == "running" || lower == "healthy" {
+        HealthLevel::Healthy
+    } else if lower.contains("error")
+        || lower.contains("crash")
+        || lower.contains("fail")
+        || lower.contains("unschedulable")
+    {
+        HealthLevel::Error
+    } else if lower == "paused" || lower == "stopped" || lower == "halted" {
+        HealthLevel::Warning
+    } else {
+        HealthLevel::Pending
+    };
+
+    if let Some(j) = json {
+        if let Some(strategy) = json_str(j, &["spec", "runStrategy"]) {
+            details.push(("Run Strategy".to_owned(), strategy.to_owned()));
+        } else if let Some(running) = json_bool(j, &["spec", "running"]) {
+            details.push((
+                "Run Strategy".to_owned(),
+                if running { "Always" } else { "Halted" }.to_owned(),
+            ));
+        }
+
+        if let Some(node) = json_str(j, &["status", "nodeName"]) {
+            details.push(("Node".to_owned(), node.to_owned()));
+        }
+        if let Some(ip) = json_at(j, &["status", "interfaces"])
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|iface| iface.get("ipAddress"))
+            .and_then(Value::as_str)
+        {
+            details.push(("IP".to_owned(), ip.to_owned()));
+        }
+    }
+
+    let quick_actions = if kind == "VirtualMachine" {
+        if lower == "running" {
+            vec![
+                "stop".to_owned(),
+                "restart".to_owned(),
+                "pause".to_owned(),
+                "inspect".to_owned(),
+            ]
+        } else if lower == "stopped" || lower == "halted" {
+            vec!["start".to_owned(), "inspect".to_owned()]
+        } else if lower == "paused" {
+            vec![
+                "unpause".to_owned(),
+                "stop".to_owned(),
+                "restart".to_owned(),
+                "inspect".to_owned(),
+            ]
+        } else {
+            vec![
+                "start".to_owned(),
+                "stop".to_owned(),
+                "restart".to_owned(),
+                "inspect".to_owned(),
+            ]
+        }
+    } else {
+        vec!["restart".to_owned(), "inspect".to_owned()]
+    };
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status: printable_status,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. OLM (Operator Lifecycle Manager)
+// ---------------------------------------------------------------------------
+fn extract_olm_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let mut quick_actions = vec!["inspect".to_owned()];
+
+    let (status, health) = match kind {
+        "ClusterServiceVersion" => {
+            let phase = json
+                .and_then(|j| json_str(j, &["status", "phase"]))
+                .or((!rec.status_phase.is_empty()).then_some(rec.status_phase.as_str()))
+                .unwrap_or("Unknown");
+            if let Some(version) = json.and_then(|j| json_str(j, &["spec", "version"])) {
+                details.push(("Version".to_owned(), version.to_owned()));
+            }
+            details.push(("Phase".to_owned(), phase.to_owned()));
+            let lower = phase.to_ascii_lowercase();
+            let health = if lower == "succeeded" {
+                HealthLevel::Healthy
+            } else if lower.contains("fail") {
+                HealthLevel::Error
+            } else {
+                HealthLevel::Pending
+            };
+            (phase.to_owned(), health)
+        }
+        "Subscription" => {
+            let state = json
+                .and_then(|j| json_str(j, &["status", "state"]))
+                .unwrap_or("Unknown");
+            let current = json
+                .and_then(|j| json_str(j, &["status", "currentCSV"]))
+                .unwrap_or("");
+            let installed = json
+                .and_then(|j| json_str(j, &["status", "installedCSV"]))
+                .unwrap_or("");
+            let upgrade_pending =
+                (!current.is_empty() && !installed.is_empty() && current != installed)
+                    || state.eq_ignore_ascii_case("UpgradePending")
+                    || state.eq_ignore_ascii_case("UpgradeAvailable");
+            details.push((
+                "Upgrade Pending".to_owned(),
+                if upgrade_pending { "Yes" } else { "No" }.to_owned(),
+            ));
+            if !installed.is_empty() {
+                details.push(("Installed CSV".to_owned(), installed.to_owned()));
+            }
+            if let Some(channel) = json.and_then(|j| json_str(j, &["spec", "channel"])) {
+                details.push(("Channel".to_owned(), channel.to_owned()));
+            }
+            let lower = state.to_ascii_lowercase();
+            let health = if lower == "atlatestknown" && !upgrade_pending {
+                HealthLevel::Healthy
+            } else if upgrade_pending {
+                HealthLevel::Warning
+            } else if lower.contains("fail") || lower.contains("unhealthy") {
+                HealthLevel::Error
+            } else {
+                HealthLevel::Pending
+            };
+            (state.to_owned(), health)
+        }
+        "InstallPlan" => {
+            let phase = json
+                .and_then(|j| json_str(j, &["status", "phase"]))
+                .unwrap_or("Unknown");
+            let approved = json
+                .and_then(|j| json_bool(j, &["spec", "approved"]))
+                .unwrap_or(false);
+            let pending_approval = phase.eq_ignore_ascii_case("RequiresApproval") || !approved;
+            if pending_approval {
+                quick_actions.push("approve".to_owned());
+            }
+            details.push((
+                "Upgrade Pending".to_owned(),
+                if pending_approval { "Yes" } else { "No" }.to_owned(),
+            ));
+            details.push(("Phase".to_owned(), phase.to_owned()));
+            let lower = phase.to_ascii_lowercase();
+            let health = if lower == "complete" {
+                HealthLevel::Healthy
+            } else if lower.contains("fail") {
+                HealthLevel::Error
+            } else if pending_approval {
+                HealthLevel::Warning
+            } else {
+                HealthLevel::Pending
+            };
+            (phase.to_owned(), health)
+        }
+        _ => (
+            rec.status_phase.clone(),
+            fallback_health(&rec.status_phase, rec.health),
+        ),
+    };
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Prometheus Operator
+// ---------------------------------------------------------------------------
+fn extract_prometheus_operator_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+
+    let (status, health) = match kind {
+        "Prometheus" | "Alertmanager" => {
+            let desired = json
+                .and_then(|j| json_u64(j, &["spec", "replicas"]))
+                .unwrap_or(1);
+            let available = json
+                .and_then(|j| json_u64(j, &["status", "availableReplicas"]))
+                .or_else(|| json.and_then(|j| json_u64(j, &["status", "updatedReplicas"])))
+                .unwrap_or(0);
+            let reconciled = json
+                .and_then(|j| find_condition(j, "Reconciled"))
+                .and_then(|(s, _, _)| s);
+            details.push(("Replicas".to_owned(), format!("{available}/{desired}")));
+            if let Some(version) = json.and_then(|j| json_str(j, &["spec", "version"])) {
+                details.push(("Version".to_owned(), version.to_owned()));
+            }
+            if let Some(retention) = json.and_then(|j| json_str(j, &["spec", "retention"])) {
+                details.push(("Retention".to_owned(), retention.to_owned()));
+            }
+            if let Some(sel) = json.and_then(|j| {
+                compact_selector_summary(
+                    json_at(j, &["spec", "serviceMonitorSelector"])
+                        .or_else(|| json_at(j, &["spec", "alertmanagerConfigSelector"])),
+                )
+            }) {
+                details.push(("Selector".to_owned(), sel));
+            }
+            if reconciled == Some("False") {
+                ("ReconcileError".to_owned(), HealthLevel::Error)
+            } else if desired > 0 && available == 0 {
+                (format!("Unavailable (0/{desired})"), HealthLevel::Error)
+            } else if available < desired {
+                (
+                    format!("Degraded ({available}/{desired})"),
+                    HealthLevel::Warning,
+                )
+            } else {
+                (
+                    format!("Ready ({available}/{desired})"),
+                    HealthLevel::Healthy,
+                )
+            }
+        }
+        "ServiceMonitor" | "PodMonitor" => {
+            if let Some(sel) =
+                json.and_then(|j| compact_selector_summary(json_at(j, &["spec", "selector"])))
+            {
+                details.push(("Selector".to_owned(), sel));
+            } else {
+                details.push(("Selector".to_owned(), "<empty>".to_owned()));
+            }
+            let ep_key = if kind == "ServiceMonitor" {
+                "endpoints"
+            } else {
+                "podMetricsEndpoints"
+            };
+            let ep_count = json
+                .and_then(|j| json_at(j, &["spec", ep_key]))
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            details.push(("Endpoints".to_owned(), ep_count.to_string()));
+            if ep_count == 0 {
+                ("NoEndpoints".to_owned(), HealthLevel::Warning)
+            } else {
+                ("Active".to_owned(), HealthLevel::Healthy)
+            }
+        }
+        "PrometheusRule" => {
+            let groups = json
+                .and_then(|j| json_at(j, &["spec", "groups"]))
+                .and_then(Value::as_array);
+            let group_count = groups.map_or(0, Vec::len);
+            let rule_count: usize = groups.map_or(0, |gs| {
+                gs.iter()
+                    .filter_map(|g| g.get("rules").and_then(Value::as_array))
+                    .map(Vec::len)
+                    .sum()
+            });
+            details.push(("Groups".to_owned(), group_count.to_string()));
+            details.push(("Rules".to_owned(), rule_count.to_string()));
+            if rule_count == 0 {
+                ("Empty".to_owned(), HealthLevel::Warning)
+            } else {
+                ("Loaded".to_owned(), HealthLevel::Healthy)
+            }
+        }
+        _ => (
+            rec.status_phase.clone(),
+            fallback_health(&rec.status_phase, rec.health),
+        ),
+    };
+
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions: vec!["inspect".to_owned(), "yaml".to_owned()],
+    }
+}
+
+fn compact_selector_summary(val: Option<&Value>) -> Option<String> {
+    let obj = val?.as_object()?;
+    let mut parts = Vec::new();
+    if let Some(ml) = obj.get("matchLabels").and_then(Value::as_object) {
+        for (k, v) in ml {
+            if let Some(s) = v.as_str() {
+                parts.push(format!("{k}={s}"));
+            }
+        }
+    }
+    if let Some(exprs) = obj.get("matchExpressions").and_then(Value::as_array) {
+        for expr in exprs {
+            if let (Some(k), Some(op)) = (
+                expr.get("key").and_then(Value::as_str),
+                expr.get("operator").and_then(Value::as_str),
+            ) {
+                parts.push(format!("{k} {op}"));
+            }
+        }
+    }
+    if parts.is_empty() {
+        Some("*".to_owned())
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn fallback_health(status: &str, existing: HealthLevel) -> HealthLevel {
+    if existing != HealthLevel::Unknown {
+        return existing;
+    }
+    let lower = status.to_ascii_lowercase();
+    if lower.contains("ready")
+        || lower.contains("healthy")
+        || lower.contains("running")
+        || lower.contains("succeeded")
+        || lower.contains("complete")
+    {
+        HealthLevel::Healthy
+    } else if lower.contains("fail") || lower.contains("error") || lower.contains("crash") {
+        HealthLevel::Error
+    } else if lower.contains("warn") || lower.contains("degrad") || lower.contains("paused") {
+        HealthLevel::Warning
+    } else {
+        HealthLevel::Pending
+    }
+}

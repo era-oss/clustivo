@@ -1,7 +1,7 @@
 //! Named HTTP/HTTPS/SOCKS5 proxy, managed SSH bastion tunnel lifecycle, client-side QPS/burst
 //! rate limiting, and per-cluster TLS CA override helpers for `kube::Config`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,7 +14,7 @@ use tokio::time::Instant;
 use url::Url;
 
 use crate::codec::base64_decode;
-use crate::error::{detect_encrypted_client_key, parse_pem_ca_bundle};
+use crate::error::{detect_encrypted_client_key, encrypted_client_key_error, parse_pem_ca_bundle};
 
 /// Endpoint resolution result produced when applying a [`NetworkProfile`] to a target cluster URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,7 +32,10 @@ pub struct ResolvedNetworkEndpoint {
 pub struct TlsOverrideOptions {
     /// Inline PEM-encoded X.509 CA bundle bytes.
     pub custom_ca_pem: Option<Vec<u8>>,
-    /// Path to a PEM-encoded X.509 CA bundle file on disk.
+    /// Per-cluster custom CA bundle file path override (`F-01.8`). Takes precedence over
+    /// `custom_ca_path` when both are set.
+    pub ca_bundle_path: Option<PathBuf>,
+    /// Legacy alias for a PEM-encoded X.509 CA bundle file on disk.
     pub custom_ca_path: Option<PathBuf>,
     /// Explicit override for `accept_invalid_certs` (`None` keeps kubeconfig setting).
     pub insecure_skip_tls_verify: Option<bool>,
@@ -40,40 +43,73 @@ pub struct TlsOverrideOptions {
     pub merge_with_existing_roots: bool,
 }
 
+impl TlsOverrideOptions {
+    /// Constructs a [`TlsOverrideOptions`] overriding TLS roots from a custom CA bundle file path.
+    #[must_use]
+    pub fn from_ca_bundle_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            ca_bundle_path: Some(path.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Returns the effective custom CA bundle file path (`ca_bundle_path` preferred over
+    /// `custom_ca_path`), ignoring empty/whitespace-only paths.
+    #[must_use]
+    pub fn effective_ca_path(&self) -> Option<&Path> {
+        self.ca_bundle_path
+            .as_deref()
+            .or(self.custom_ca_path.as_deref())
+            .filter(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
+    }
+}
+
 /// Validates that any kubeconfig client private key (`client-key-data` or `client-key` file) is
 /// not passphrase-encrypted, returning actionable guidance instead of a generic TLS parse failure.
 pub fn validate_client_key_not_encrypted(auth: &AuthInfo) -> Result<(), AppError> {
+    validate_client_key_not_encrypted_with_base_dir(auth, None)
+}
+
+/// Validates that any kubeconfig client private key (`client-key-data` or `client-key` file,
+/// resolving relative paths against `base_dir` when provided) is not PEM/PKCS#8 passphrase-encrypted.
+pub fn validate_client_key_not_encrypted_with_base_dir(
+    auth: &AuthInfo,
+    base_dir: Option<&Path>,
+) -> Result<(), AppError> {
     if auth.client_key_data.is_some()
         && let Ok(val) = serde_json::to_value(auth)
         && let Some(b64_key) = val
             .get("client-key-data")
             .and_then(serde_json::Value::as_str)
-        && let Ok(raw) = base64_decode(b64_key)
-        && detect_encrypted_client_key(&raw)
     {
-        return Err(AppError::new(
-            ErrorKind::Auth,
-            "kubeconfig client-key-data is passphrase-encrypted (PKCS#8/PEM encrypted private key)",
-        )
-        .with_detail(
-            "Decrypt the client private key with `openssl pkcs8` / `openssl rsa` or switch to an exec credential plugin; Clustivo never prompts for raw key passphrases in plaintext.",
-        ));
+        if detect_encrypted_client_key(b64_key.as_bytes()) {
+            return Err(encrypted_client_key_error("client-key-data"));
+        }
+        if let Ok(raw) = base64_decode(b64_key)
+            && detect_encrypted_client_key(&raw)
+        {
+            return Err(encrypted_client_key_error("client-key-data"));
+        }
     }
 
-    if let Some(ref key_path) = auth.client_key
-        && !key_path.trim().is_empty()
-        && let Ok(bytes) = std::fs::read(key_path)
-        && detect_encrypted_client_key(&bytes)
-    {
-        return Err(AppError::new(
-            ErrorKind::Auth,
-            format!(
-                "kubeconfig client-key `{key_path}` is passphrase-encrypted (PKCS#8/PEM encrypted private key)"
-            ),
-        )
-        .with_detail(
-            "Decrypt the client private key or configure an exec credential plugin / unencrypted client certificate.",
-        ));
+    if let Some(ref key_path) = auth.client_key {
+        let trimmed = key_path.trim();
+        if !trimmed.is_empty() {
+            let candidate = Path::new(trimmed);
+            let resolved = if candidate.is_relative() {
+                base_dir.map_or_else(|| candidate.to_path_buf(), |dir| dir.join(candidate))
+            } else {
+                candidate.to_path_buf()
+            };
+            if let Ok(bytes) = std::fs::read(&resolved)
+                && detect_encrypted_client_key(&bytes)
+            {
+                return Err(encrypted_client_key_error(&format!(
+                    "client-key `{}`",
+                    resolved.display()
+                )));
+            }
+        }
     }
 
     Ok(())
@@ -90,11 +126,14 @@ pub fn apply_tls_override_to_kube_config(
 
     let pem_bytes = if let Some(ref pem) = tls.custom_ca_pem {
         Some(pem.clone())
-    } else if let Some(ref path) = tls.custom_ca_path {
+    } else if let Some(path) = tls.effective_ca_path() {
         let bytes = std::fs::read(path).map_err(|err| {
             AppError::new(
                 ErrorKind::Kubeconfig,
-                format!("failed to read custom CA file `{}`: {err}", path.display()),
+                format!(
+                    "failed to read custom CA bundle `{}`: {err}",
+                    path.display()
+                ),
             )
         })?;
         Some(bytes)
@@ -768,5 +807,66 @@ mod tests {
         let err = validate_client_key_not_encrypted(&auth).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Auth);
         assert!(err.message.contains("passphrase-encrypted"));
+        assert!(err.detail.unwrap_or_default().contains("openssl pkey"));
+
+        // Also validate Proc-Type: 4,ENCRYPTED referenced via relative client-key file path.
+        let dir = tempfile::tempdir().unwrap();
+        let key_path = dir.path().join("encrypted.key");
+        std::fs::write(
+            &key_path,
+            "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,AABB\n...\n-----END RSA PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        let file_auth = AuthInfo {
+            client_key: Some("encrypted.key".to_owned()),
+            ..AuthInfo::default()
+        };
+        let file_err =
+            validate_client_key_not_encrypted_with_base_dir(&file_auth, Some(dir.path()))
+                .unwrap_err();
+        assert_eq!(file_err.kind, ErrorKind::Auth);
+        assert!(file_err.message.contains("Proc-Type: 4,ENCRYPTED"));
+    }
+
+    #[test]
+    fn applies_per_cluster_ca_bundle_path_override_and_rejects_missing_file() {
+        const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBdjCCARygAwIBAgIUA9lca8hM/BVf4JROvpeknZvWj7cwCgYIKoZIzj0EAwIw\n\
+IDEeMBwGA1UEAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxOTIwNDY0\n\
+MVoYDzIxMjYxMTI1MjA0NjQxWjAgMR4wHAYDVQQDDBVjbHVzdGl2by11bml0LXRl\n\
+c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNxX7djcJOCXJ3Gd9JlcH3\n\
+62BXV8qCjXhJoY9QWsaA/5g6vAKSW8kW1CEZUVCjGqWkXKFGQ3WAUYi1tW6CQUyV\n\
+ozIwMDAdBgNVHQ4EFgQUpWnVsssF+OHlxGVzIVUlbRvWJ60wDwYDVR0TAQH/BAUw\n\
+AwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxbnmFJxVUyfx6DdskJWECeIuw78JOYxT\n\
+yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n\
+-----END CERTIFICATE-----\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("corp-ca.pem");
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+
+        let uri: Uri = "https://k8s.corp.local:6443".parse().unwrap();
+        let mut cfg = kube::Config::new(uri);
+        assert!(cfg.root_cert.is_none());
+
+        let opts = TlsOverrideOptions::from_ca_bundle_path(&ca_path);
+        assert_eq!(opts.effective_ca_path(), Some(ca_path.as_path()));
+        apply_tls_override_to_kube_config(&mut cfg, &opts).unwrap();
+        assert_eq!(cfg.root_cert.as_ref().map(Vec::len), Some(1));
+
+        // Merge appends a second cert onto existing roots.
+        let merge_opts = TlsOverrideOptions {
+            ca_bundle_path: Some(ca_path.clone()),
+            merge_with_existing_roots: true,
+            ..TlsOverrideOptions::default()
+        };
+        apply_tls_override_to_kube_config(&mut cfg, &merge_opts).unwrap();
+        assert_eq!(cfg.root_cert.as_ref().map(Vec::len), Some(2));
+
+        // Missing file surfaces a clear Kubeconfig error.
+        let missing_opts = TlsOverrideOptions::from_ca_bundle_path(dir.path().join("nope.pem"));
+        let err = apply_tls_override_to_kube_config(&mut cfg, &missing_opts).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Kubeconfig);
+        assert!(err.message.contains("custom CA bundle"));
     }
 }

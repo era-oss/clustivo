@@ -14,15 +14,18 @@ use clustivo_types::{
 };
 use kube::config::{AuthInfo, KubeConfigOptions, Kubeconfig};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::{
-    SignInRequired, ensure_rustls_provider, looks_like_sign_in_failure, parse_device_code_hint,
+    DeviceCodeHint, SignInRequired, ensure_rustls_provider, looks_like_sign_in_failure,
+    parse_device_code_hint,
 };
 use crate::network::{
     ResolvedNetworkEndpoint, SshTunnelEndpointHook, TlsOverrideOptions,
     apply_network_profile_to_kube_config, apply_tls_override_to_kube_config,
-    validate_client_key_not_encrypted,
+    validate_client_key_not_encrypted_with_base_dir,
 };
 
 /// Maximum wait window for interactive device-code SSO exec plugins (15 minutes).
@@ -516,17 +519,53 @@ pub fn detect_auth_provider(
     )
 }
 
-/// Runs an exec credential plugin preflight using `clustivo_platform::command_no_window`
-/// (ensuring `CREATE_NO_WINDOW` on Windows) with bounded wait and incremental stdout/stderr
-/// capture. Any expired-session or interactive device-code prompt (`aws sso`, `az login`,
-/// `kubelogin`, `gcloud`) is surfaced as structured [`SignInRequired`] details (including
-/// verification URL, user code, and quoted stderr) even if the plugin blocks until `timeout`.
-pub async fn probe_exec_plugin(
+/// Live stdout/stderr progress event emitted while waiting on an interactive exec credential
+/// plugin (`aws sso`, `az login`, `kubelogin`, `gcloud`, OIDC) (`F-01.8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractiveExecProgress {
+    pub provider: String,
+    pub stream_line: String,
+    pub is_stderr: bool,
+    pub device_code: Option<DeviceCodeHint>,
+}
+
+/// Completed output of [`wait_for_interactive_exec_plugin`] (`F-01.8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InteractiveExecOutcome {
+    pub token: Option<String>,
+    pub device_code: Option<DeviceCodeHint>,
+    pub stderr: String,
+}
+
+/// Clamps an interactive exec-plugin timeout into the supported `(1ms..=MAX_INTERACTIVE_EXEC_WAIT)`
+/// window (up to 15 minutes for interactive user SSO device-code approval).
+#[must_use]
+pub fn clamp_interactive_exec_timeout(timeout: Duration) -> Duration {
+    timeout
+        .max(Duration::from_millis(1))
+        .min(MAX_INTERACTIVE_EXEC_WAIT)
+}
+
+/// Runs an interactive exec credential plugin (`aws sso`, `az login`, `kubelogin`, `gcloud`, OIDC)
+/// via `clustivo_platform::command_no_window` with a configurable bounded wait (clamped to
+/// [`MAX_INTERACTIVE_EXEC_WAIT`] = 15 min), cooperative [`CancellationToken`], and a live
+/// stdout/stderr streaming callback that surfaces parsed [`DeviceCodeHint`] URL + user code as
+/// soon as it appears on either stream (`F-01.8`).
+pub async fn wait_for_interactive_exec_plugin<F>(
     ctx: &ResolvedKubeContext,
     timeout: Duration,
-) -> Result<Option<String>, AppError> {
+    cancel: CancellationToken,
+    mut on_progress: F,
+) -> Result<InteractiveExecOutcome, AppError>
+where
+    F: FnMut(InteractiveExecProgress) + Send,
+{
     let Some(command) = ctx.exec_command.as_deref() else {
-        return Ok(None);
+        return Ok(InteractiveExecOutcome {
+            token: None,
+            device_code: None,
+            stderr: String::new(),
+        });
     };
     if command.trim().is_empty() {
         return Err(AppError::new(
@@ -535,7 +574,7 @@ pub async fn probe_exec_plugin(
         ));
     }
 
-    let bounded_timeout = timeout.min(MAX_INTERACTIVE_EXEC_WAIT);
+    let bounded_timeout = clamp_interactive_exec_timeout(timeout);
     let mut cmd = command_no_window(command);
     cmd.args(&ctx.exec_args)
         .envs(&ctx.exec_env)
@@ -553,13 +592,87 @@ pub async fn probe_exec_plugin(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_task = tokio::spawn(async move { read_bounded_pipe(stdout_pipe).await });
-    let stderr_task = tokio::spawn(async move { read_bounded_pipe(stderr_pipe).await });
+    let (line_tx, mut line_rx) = mpsc::channel::<(bool, String)>(128);
 
-    let status_res = tokio::time::timeout(bounded_timeout, child.wait()).await;
+    let stdout_tx = line_tx.clone();
+    let stdout_task =
+        tokio::spawn(async move { stream_bounded_lines(stdout_pipe, false, stdout_tx).await });
+    let stderr_tx = line_tx.clone();
+    let stderr_task =
+        tokio::spawn(async move { stream_bounded_lines(stderr_pipe, true, stderr_tx).await });
+    drop(line_tx);
 
-    match status_res {
-        Err(_) => {
+    let mut streamed_combined = String::new();
+    let mut last_hint: Option<DeviceCodeHint> = None;
+
+    let mut handle_line = |is_stderr: bool, line: String| {
+        if !streamed_combined.is_empty() {
+            streamed_combined.push('\n');
+        }
+        streamed_combined.push_str(&line);
+        if let Some(hint) = parse_device_code_hint(&streamed_combined) {
+            last_hint = Some(hint);
+        }
+        on_progress(InteractiveExecProgress {
+            provider: command.to_owned(),
+            stream_line: line,
+            is_stderr,
+            device_code: last_hint.clone(),
+        });
+    };
+
+    let deadline = tokio::time::sleep(bounded_timeout);
+    tokio::pin!(deadline);
+
+    enum WaitExit {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+        TimedOut,
+    }
+
+    let exit = loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                break WaitExit::Cancelled;
+            }
+            maybe_line = line_rx.recv() => {
+                if let Some((is_stderr, line)) = maybe_line {
+                    handle_line(is_stderr, line);
+                } else {
+                    // Both pipes reached EOF; now await process exit or cancel/timeout.
+                    break tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => WaitExit::Cancelled,
+                        () = &mut deadline => WaitExit::TimedOut,
+                        status = child.wait() => WaitExit::Exited(status),
+                    };
+                }
+            }
+            () = &mut deadline => {
+                break WaitExit::TimedOut;
+            }
+            status = child.wait() => {
+                break WaitExit::Exited(status);
+            }
+        }
+    };
+
+    match exit {
+        WaitExit::Cancelled => {
+            drop(child.kill().await);
+            drop(child.wait().await);
+            drop(tokio::time::timeout(Duration::from_millis(200), stdout_task).await);
+            drop(tokio::time::timeout(Duration::from_millis(200), stderr_task).await);
+            while let Ok((is_stderr, line)) = line_rx.try_recv() {
+                handle_line(is_stderr, line);
+            }
+            Err(AppError::new(
+                ErrorKind::Cancelled,
+                format!("interactive sign-in cancelled for `{command}`"),
+            ))
+        }
+        WaitExit::TimedOut => {
             // Timed out waiting (often an interactive device-code prompt waiting on browser auth).
             drop(child.kill().await);
             drop(child.wait().await);
@@ -573,6 +686,9 @@ pub async fn probe_exec_plugin(
                 .ok()
                 .and_then(Result::ok)
                 .unwrap_or_default();
+            while let Ok((is_stderr, line)) = line_rx.try_recv() {
+                handle_line(is_stderr, line);
+            }
             let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
             let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
             let combined = combine_plugin_streams(&stderr, &stdout);
@@ -585,24 +701,27 @@ pub async fn probe_exec_plugin(
             } else {
                 combined
             };
-            let hint = parse_device_code_hint(&detail_text);
+            let hint = parse_device_code_hint(&detail_text).or(last_hint);
             let sign_in = SignInRequired::new(command, detail_text).with_device_code(hint);
             Err(sign_in.into_app_error())
         }
-        Ok(Err(err)) => Err(AppError::new(
+        WaitExit::Exited(Err(err)) => Err(AppError::new(
             ErrorKind::Auth,
             format!("failed waiting on exec plugin `{command}`: {err}"),
         )),
-        Ok(Ok(status)) => {
+        WaitExit::Exited(Ok(status)) => {
             let stdout_bytes = stdout_task.await.unwrap_or_default();
             let stderr_bytes = stderr_task.await.unwrap_or_default();
+            while let Some((is_stderr, line)) = line_rx.recv().await {
+                handle_line(is_stderr, line);
+            }
             let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
             let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
 
             if !status.success() {
                 let combined = combine_plugin_streams(&stderr, stdout.trim());
                 let lower = combined.to_ascii_lowercase();
-                let hint = parse_device_code_hint(&combined);
+                let hint = parse_device_code_hint(&combined).or(last_hint);
                 let sign_in = SignInRequired::new(command, combined)
                     .with_exit_code(status.code())
                     .with_device_code(hint);
@@ -617,7 +736,7 @@ pub async fn probe_exec_plugin(
 
             let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|err| {
                 let combined = combine_plugin_streams(&stderr, stdout.trim());
-                if let Some(hint) = parse_device_code_hint(&combined) {
+                if let Some(hint) = parse_device_code_hint(&combined).or(last_hint.clone()) {
                     return SignInRequired::new(command, combined)
                         .with_device_code(Some(hint))
                         .into_app_error();
@@ -631,32 +750,61 @@ pub async fn probe_exec_plugin(
                 .pointer("/status/token")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned);
-            Ok(token)
+            Ok(InteractiveExecOutcome {
+                token,
+                device_code: last_hint,
+                stderr,
+            })
         }
     }
 }
 
-async fn read_bounded_pipe<R>(pipe: Option<R>) -> Vec<u8>
+/// Runs an exec credential plugin preflight using `clustivo_platform::command_no_window`
+/// (ensuring `CREATE_NO_WINDOW` on Windows) with bounded wait and incremental stdout/stderr
+/// capture. Any expired-session or interactive device-code prompt (`aws sso`, `az login`,
+/// `kubelogin`, `gcloud`) is surfaced as structured [`SignInRequired`] details (including
+/// verification URL, user code, and quoted stderr) even if the plugin blocks until `timeout`.
+pub async fn probe_exec_plugin(
+    ctx: &ResolvedKubeContext,
+    timeout: Duration,
+) -> Result<Option<String>, AppError> {
+    let outcome =
+        wait_for_interactive_exec_plugin(ctx, timeout, CancellationToken::new(), |_| {}).await?;
+    Ok(outcome.token)
+}
+
+async fn stream_bounded_lines<R>(
+    pipe: Option<R>,
+    is_stderr: bool,
+    tx: mpsc::Sender<(bool, String)>,
+) -> Vec<u8>
 where
     R: tokio::io::AsyncRead + Unpin,
 {
-    use tokio::io::AsyncReadExt;
-
-    let Some(mut reader) = pipe else {
+    let Some(reader) = pipe else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    while out.len() < MAX_EXEC_PROBE_CAPTURE_BYTES {
-        match reader.read(&mut chunk).await {
+    let mut buf_reader = BufReader::new(reader);
+    let mut captured = Vec::new();
+    let mut line_buf = Vec::new();
+
+    while captured.len() < MAX_EXEC_PROBE_CAPTURE_BYTES {
+        line_buf.clear();
+        match buf_reader.read_until(b'\n', &mut line_buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
-                let remaining = MAX_EXEC_PROBE_CAPTURE_BYTES - out.len();
-                out.extend_from_slice(&chunk[..n.min(remaining)]);
+                let remaining = MAX_EXEC_PROBE_CAPTURE_BYTES - captured.len();
+                captured.extend_from_slice(&line_buf[..n.min(remaining)]);
+                let line = String::from_utf8_lossy(&line_buf)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned();
+                if !line.is_empty() && tx.send((is_stderr, line)).await.is_err() {
+                    break;
+                }
             }
         }
     }
-    out
+    captured
 }
 
 fn combine_plugin_streams(stderr: &str, stdout: &str) -> String {
@@ -706,7 +854,7 @@ pub async fn build_kube_config_with_options(
             )
         })?;
 
-    validate_client_key_not_encrypted(&cfg.auth_info)?;
+    validate_client_key_not_encrypted_with_base_dir(&cfg.auth_info, ctx.kubeconfig_path.parent())?;
     if let Some(tls) = tls_override {
         apply_tls_override_to_kube_config(&mut cfg, tls)?;
     }
@@ -928,5 +1076,162 @@ users:
         // Verify source files were never mutated.
         assert_eq!(std::fs::read_to_string(&file_a).unwrap(), content_a);
         assert_eq!(std::fs::read_to_string(&file_b).unwrap(), content_b);
+    }
+
+    #[test]
+    fn clamps_interactive_exec_timeout_to_15_min_ceiling() {
+        assert_eq!(
+            clamp_interactive_exec_timeout(Duration::from_secs(60 * 60)),
+            MAX_INTERACTIVE_EXEC_WAIT
+        );
+        assert_eq!(
+            clamp_interactive_exec_timeout(Duration::from_secs(300)),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            clamp_interactive_exec_timeout(Duration::ZERO),
+            Duration::from_millis(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_interactive_exec_plugin_streams_device_code_and_returns_token() {
+        let script = r#"
+echo "To sign in, open https://device.sso.us-east-1.amazonaws.com/ and enter code WXYZ-1234" >&2
+printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"sso-live-token"}}'
+"#;
+        let ctx = ResolvedKubeContext {
+            entry: ClusterCatalogEntry::default(),
+            kubeconfig_path: PathBuf::from("/tmp/kc"),
+            context_name: "prod-sso".to_owned(),
+            cluster_name: "prod".to_owned(),
+            user_name: Some("sso-user".to_owned()),
+            detected_auth: DetectedAuthProvider::AwsEks {
+                binary: "sh".to_owned(),
+            },
+            exec_command: Some("sh".to_owned()),
+            exec_args: vec!["-c".to_owned(), script.to_owned()],
+            exec_env: BTreeMap::new(),
+        };
+
+        let mut progress_events = Vec::new();
+        let outcome = wait_for_interactive_exec_plugin(
+            &ctx,
+            Duration::from_secs(10),
+            CancellationToken::new(),
+            |ev| progress_events.push(ev),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.token.as_deref(), Some("sso-live-token"));
+        let hint = outcome.device_code.expect("device code hint expected");
+        assert_eq!(
+            hint.verification_url,
+            "https://device.sso.us-east-1.amazonaws.com/"
+        );
+        assert_eq!(hint.user_code.as_deref(), Some("WXYZ-1234"));
+        assert!(
+            progress_events.iter().any(|ev| {
+                ev.is_stderr
+                    && ev.device_code.as_ref().and_then(|h| h.user_code.as_deref())
+                        == Some("WXYZ-1234")
+            }),
+            "callback should have observed streamed device code"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_interactive_exec_plugin_streams_live_before_exit_and_honors_cancel() {
+        // Multi-line AWS SSO style prompt followed by a long wait; the callback cancels
+        // immediately once the URL + code stream in, proving live streaming and cooperative cancel.
+        let script = r#"
+echo "Open the following URL:" >&2
+echo "https://microsoft.com/devicelogin" >&2
+echo "Enter the code: ABCD-9876" >&2
+sleep 30
+"#;
+        let ctx = ResolvedKubeContext {
+            entry: ClusterCatalogEntry::default(),
+            kubeconfig_path: PathBuf::from("/tmp/kc"),
+            context_name: "aks-sso".to_owned(),
+            cluster_name: "aks".to_owned(),
+            user_name: Some("aks-user".to_owned()),
+            detected_auth: DetectedAuthProvider::AzureAks {
+                binary: "sh".to_owned(),
+            },
+            exec_command: Some("sh".to_owned()),
+            exec_args: vec!["-c".to_owned(), script.to_owned()],
+            exec_env: BTreeMap::new(),
+        };
+
+        let cancel = CancellationToken::new();
+        let cancel_cb = cancel.clone();
+        let mut seen_code = None;
+        let err = wait_for_interactive_exec_plugin(&ctx, MAX_INTERACTIVE_EXEC_WAIT, cancel, |ev| {
+            if let Some(ref hint) = ev.device_code
+                && hint.user_code.is_some()
+            {
+                seen_code = hint.user_code.clone();
+                cancel_cb.cancel();
+            }
+        })
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert_eq!(seen_code.as_deref(), Some("ABCD-9876"));
+    }
+
+    #[tokio::test]
+    async fn build_kube_config_rejects_encrypted_key_and_applies_ca_bundle_path() {
+        const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+MIIBdjCCARygAwIBAgIUA9lca8hM/BVf4JROvpeknZvWj7cwCgYIKoZIzj0EAwIw\n\
+IDEeMBwGA1UEAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxOTIwNDY0\n\
+MVoYDzIxMjYxMTI1MjA0NjQxWjAgMR4wHAYDVQQDDBVjbHVzdGl2by11bml0LXRl\n\
+c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNxX7djcJOCXJ3Gd9JlcH3\n\
+62BXV8qCjXhJoY9QWsaA/5g6vAKSW8kW1CEZUVCjGqWkXKFGQ3WAUYi1tW6CQUyV\n\
+ozIwMDAdBgNVHQ4EFgQUpWnVsssF+OHlxGVzIVUlbRvWJ60wDwYDVR0TAQH/BAUw\n\
+AwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxbnmFJxVUyfx6DdskJWECeIuw78JOYxT\n\
+yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n\
+-----END CERTIFICATE-----\n";
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("custom-ca.pem");
+        std::fs::write(&ca_path, TEST_CA_PEM).unwrap();
+
+        let kc_plain = dir.path().join("plain.yaml");
+        std::fs::write(
+            &kc_plain,
+            "apiVersion: v1\nkind: Config\ncurrent-context: dev\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: dev\n  context:\n    cluster: c\n    user: u\nusers:\n- name: u\n  user:\n    token: test-token\n",
+        )
+        .unwrap();
+        let ctx_plain = parse_kubeconfig_file(&kc_plain).unwrap().remove(0);
+        let tls = TlsOverrideOptions::from_ca_bundle_path(&ca_path);
+        let (cfg, _) = build_kube_config_with_options(&ctx_plain, None, None, None, Some(&tls))
+            .await
+            .unwrap();
+        assert_eq!(cfg.root_cert.as_ref().map(Vec::len), Some(1));
+
+        let enc_b64 = crate::codec::base64_encode(
+            b"-----BEGIN ENCRYPTED PRIVATE KEY-----\nMII...\n-----END ENCRYPTED PRIVATE KEY-----\n",
+        );
+        let kc_enc = dir.path().join("encrypted.yaml");
+        std::fs::write(
+            &kc_enc,
+            format!(
+                "apiVersion: v1\nkind: Config\ncurrent-context: enc\nclusters:\n- name: c\n  cluster:\n    server: https://127.0.0.1:6443\ncontexts:\n- name: enc\n  context:\n    cluster: c\n    user: u\nusers:\n- name: u\n  user:\n    client-certificate-data: {}\n    client-key-data: {}\n",
+                crate::codec::base64_encode(TEST_CA_PEM.as_bytes()),
+                enc_b64
+            ),
+        )
+        .unwrap();
+        let ctx_enc = parse_kubeconfig_file(&kc_enc).unwrap().remove(0);
+        let err = build_kube_config_with_options(&ctx_enc, None, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Auth);
+        assert!(err.message.contains("passphrase-encrypted"));
+        assert!(err.detail.unwrap_or_default().contains("openssl pkey"));
     }
 }

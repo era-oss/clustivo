@@ -283,9 +283,25 @@ fn infer_device_code_provider(url: &str, text: &str) -> Option<String> {
 #[must_use]
 pub fn detect_encrypted_client_key(pem_bytes: &[u8]) -> bool {
     let text = String::from_utf8_lossy(pem_bytes);
-    text.contains("-----BEGIN ENCRYPTED PRIVATE KEY-----")
+    text.contains("ENCRYPTED PRIVATE KEY")
         || text.contains("Proc-Type: 4,ENCRYPTED")
+        || text.contains("Proc-Type: 4, ENCRYPTED")
         || text.contains("DEK-Info:")
+}
+
+/// Builds a clear, user-facing authentication error when a kubeconfig client private key is
+/// PEM/PKCS#8 passphrase-encrypted (`F-01.8`).
+#[must_use]
+pub fn encrypted_client_key_error(source_label: &str) -> AppError {
+    AppError::new(
+        ErrorKind::Auth,
+        format!(
+            "client private key ({source_label}) is passphrase-encrypted (PEM ENCRYPTED PRIVATE KEY / Proc-Type: 4,ENCRYPTED) and cannot be loaded directly"
+        ),
+    )
+    .with_detail(
+        "Decrypt a local copy with `openssl pkey -in <key.pem> -out <key.unencrypted.pem>` (or `openssl pkcs8` / `openssl rsa`) and point your kubeconfig context to it, or switch to an exec credential plugin (OIDC / cloud SSO). Clustivo never mutates kubeconfig files or prompts for raw key passphrases in plaintext.",
+    )
 }
 
 impl From<SignInRequired> for AppError {

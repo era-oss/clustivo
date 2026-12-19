@@ -23,10 +23,14 @@ pub mod portforward;
 pub mod projection;
 pub mod rbac;
 pub mod watch;
+pub mod webhooks;
 
 pub use benchmark::{
     MAX_BENCHMARK_CONCURRENCY, MAX_BENCHMARK_DURATION, MAX_BENCHMARK_REQUESTS,
     build_latency_histogram, compute_percentile, run_http_benchmark_for_endpoint,
+};
+pub use codec::{
+    strip_neat_gitops_fields, strip_neat_gitops_fields_in_place, strip_neat_gitops_yaml,
 };
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
 pub use discovery::{
@@ -34,29 +38,32 @@ pub use discovery::{
     sweep_all_resources,
 };
 pub use error::{
-    DeviceCodeHint, SignInRequired, detect_encrypted_client_key, ensure_rustls_provider,
-    is_sign_in_error, map_kube_error, parse_device_code_hint, parse_pem_ca_bundle,
-    quote_stderr_for_display,
+    DeviceCodeHint, SignInRequired, detect_encrypted_client_key, encrypted_client_key_error,
+    ensure_rustls_provider, is_sign_in_error, map_kube_error, parse_device_code_hint,
+    parse_pem_ca_bundle, quote_stderr_for_display,
 };
 pub use exec::{
     NodeDebugPodSpec, PodExecIoParts, PodExecOptions, PodExecSession, attach_ephemeral_container,
     attach_pod, create_node_debug_pod, delete_node_debug_pod, exec_pod,
 };
 pub use kubeconfig::{
-    DetectedAuthProvider, KubeconfigCatalog, KubeconfigWatcher, MAX_INTERACTIVE_EXEC_WAIT,
-    ResolvedKubeContext, build_kube_config_for_context, build_kube_config_with_options,
+    DetectedAuthProvider, InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog,
+    KubeconfigWatcher, MAX_INTERACTIVE_EXEC_WAIT, ResolvedKubeContext,
+    build_kube_config_for_context, build_kube_config_with_options, clamp_interactive_exec_timeout,
     detect_auth_provider, parse_kubeconfig_file, parse_kubeconfig_str, probe_exec_plugin,
-    stable_cluster_id,
+    stable_cluster_id, wait_for_interactive_exec_plugin,
 };
 pub use logs::{
     DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, fetch_pod_logs_once, stream_logs,
     stream_logs_watching_rollout,
 };
 pub use metrics::{
-    CfsAndOomMetrics, DiscoveredPrometheusService, ExternalPrometheusClient,
-    ExternalPrometheusClientCert, MetricsClient, inject_cluster_label_into_promql,
-    parse_kubelet_stats_summary, parse_prometheus_alerts_response, parse_prometheus_response,
-    promql_cpu_cfs_throttling, promql_node_psi, promql_oom_kills,
+    CfsAndOomMetrics, DcgmGpuMetrics, DcgmGpuQueries, DiscoveredPrometheusService,
+    ExternalPrometheusClient, ExternalPrometheusClientCert, MetricsClient,
+    TrafficEdgePromqlQueries, build_hubble_istio_promql, inject_cluster_label_into_promql,
+    parse_hubble_istio_traffic_edges, parse_kubelet_stats_summary,
+    parse_prometheus_alerts_response, parse_prometheus_response, promql_cpu_cfs_throttling,
+    promql_dcgm_gpu_utilization, promql_hubble_istio_edges, promql_node_psi, promql_oom_kills,
 };
 pub use mutations::{
     ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES, SSA_FIELD_MANAGER,
@@ -71,7 +78,7 @@ pub use network::{
     ApiRateLimiter, DefaultSshTunnelHook, ResolvedNetworkEndpoint, SshTunnelEndpointHook,
     SshTunnelHandle, SshTunnelSpec, TlsOverrideOptions, apply_network_profile_to_kube_config,
     apply_tls_override_to_kube_config, matches_no_proxy, resolve_network_endpoint,
-    validate_client_key_not_encrypted,
+    validate_client_key_not_encrypted, validate_client_key_not_encrypted_with_base_dir,
 };
 pub use openapi::{
     DEFAULT_OPENAPI_CACHE_CAPACITY, OpenApiSchemaCache, group_version_index_key,
@@ -84,3 +91,4 @@ pub use rbac::{RbacEvaluator, rules_allow};
 pub use watch::{
     INITIAL_CHUNK_SIZE, MAX_CONCURRENT_NAMESPACE_LISTS, WatchBatch, WatchKey, WatchManager,
 };
+pub use webhooks::{AdmissionWebhookSnapshot, fetch_admission_webhooks};

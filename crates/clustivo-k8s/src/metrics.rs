@@ -12,7 +12,7 @@ use clustivo_types::{
     AppError, ClusterId, ErrorKind, ExternalPrometheusConfig, KubeletNodeStats, KubeletVolumeStat,
     MetricPoint, MetricUnit, MetricsSeries, MetricsSourceKind, NetworkProfile, PromQlQueryKind,
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PrometheusAuthKind,
-    PrometheusConfig,
+    PrometheusConfig, TrafficEdgeMetric, TrafficOverlaySource,
 };
 use http::{HeaderName, HeaderValue, Request, Uri};
 use k8s_metrics::v1beta1::{NodeMetrics, PodMetrics};
@@ -302,6 +302,44 @@ impl MetricsClient {
             oom_kills,
         })
     }
+
+    /// Queries NVIDIA `dcgm-exporter` GPU utilization (`DCGM_FI_DEV_GPU_UTIL`) and framebuffer
+    /// memory (`DCGM_FI_DEV_FB_USED`, `DCGM_FI_DEV_FB_FREE`) broken down by node & pod (`F-04.4`).
+    pub async fn query_dcgm_gpu_utilization(
+        &self,
+        client: &Client,
+        service: &DiscoveredPrometheusService,
+        node: Option<&str>,
+        namespace: Option<&str>,
+        pod: Option<&str>,
+    ) -> Result<DcgmGpuMetrics, AppError> {
+        let queries = promql_dcgm_gpu_utilization(node, namespace, pod);
+        let gpu_utilization = self
+            .query_prometheus_instant(client, service, &queries.gpu_util, MetricUnit::Percent)
+            .await?;
+        let fb_used_bytes = self
+            .query_prometheus_instant(client, service, &queries.fb_used, MetricUnit::Bytes)
+            .await?;
+        let fb_free_bytes = self
+            .query_prometheus_instant(client, service, &queries.fb_free, MetricUnit::Bytes)
+            .await?;
+        Ok(DcgmGpuMetrics {
+            gpu_utilization,
+            fb_used_bytes,
+            fb_free_bytes,
+        })
+    }
+
+    /// Queries Cilium Hubble (`hubble_flows_processed_total`) and Istio (`istio_requests_total`)
+    /// source→destination RPS, error rate %, and p99 latency via in-cluster Prometheus (`F-11.10`).
+    pub async fn query_hubble_istio_edges(
+        &self,
+        client: &Client,
+        service: &DiscoveredPrometheusService,
+        namespace: Option<&str>,
+    ) -> Result<Vec<TrafficEdgeMetric>, AppError> {
+        promql_hubble_istio_edges(client, service, namespace).await
+    }
 }
 
 /// Combined CPU CFS throttling percentage and OOMKill container event series (`F-10.5`).
@@ -309,6 +347,37 @@ impl MetricsClient {
 pub struct CfsAndOomMetrics {
     pub cfs_throttling: Vec<MetricsSeries>,
     pub oom_kills: Vec<MetricsSeries>,
+}
+
+/// PromQL query bundle for NVIDIA `dcgm-exporter` GPU utilization and framebuffer memory
+/// broken down by node & pod (`F-04.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DcgmGpuQueries {
+    /// `DCGM_FI_DEV_GPU_UTIL` (0..100%) grouped by node & pod.
+    pub gpu_util: String,
+    /// `DCGM_FI_DEV_FB_USED` (bytes, converted from MiB) grouped by node & pod.
+    pub fb_used: String,
+    /// `DCGM_FI_DEV_FB_FREE` (bytes, converted from MiB) grouped by node & pod.
+    pub fb_free: String,
+}
+
+/// Live NVIDIA `dcgm-exporter` GPU utilization & framebuffer memory time-series (`F-04.4`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DcgmGpuMetrics {
+    pub gpu_utilization: Vec<MetricsSeries>,
+    pub fb_used_bytes: Vec<MetricsSeries>,
+    pub fb_free_bytes: Vec<MetricsSeries>,
+}
+
+/// PromQL query bundle for Hubble & Istio topology traffic overlay metrics (`F-11.10`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficEdgePromqlQueries {
+    pub hubble_rps: String,
+    pub hubble_error_rps: String,
+    pub hubble_p99_latency_ms: String,
+    pub istio_rps: String,
+    pub istio_error_rps: String,
+    pub istio_p99_latency_ms: String,
 }
 
 /// Optional mTLS client certificate + key PEM material for external Prometheus / Mimir / Thanos.
@@ -401,13 +470,15 @@ impl ExternalPrometheusClient {
         let mut kube_cfg = kube::Config::new(origin_uri);
         kube_cfg.default_retry = false;
 
+        let ca_path = config
+            .ca_cert_path
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .map(PathBuf::from);
         let tls_opts = TlsOverrideOptions {
             custom_ca_pem: None,
-            custom_ca_path: config
-                .ca_cert_path
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .map(PathBuf::from),
+            ca_bundle_path: ca_path.clone(),
+            custom_ca_path: ca_path,
             insecure_skip_tls_verify: Some(config.insecure_skip_tls_verify),
             merge_with_existing_roots: false,
         };
@@ -577,6 +648,486 @@ impl ExternalPrometheusClient {
         let body = self.get_path("/api/v1/alerts").await?;
         parse_prometheus_alerts_response(&body)
     }
+
+    async fn query_instant_raw(&self, promql: &str) -> Result<String, AppError> {
+        let query = self.effective_promql(promql);
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("query", &query)
+            .finish();
+        self.get_path(&format!("/api/v1/query?{encoded}")).await
+    }
+
+    /// Queries NVIDIA `dcgm-exporter` GPU utilization and framebuffer memory from an external
+    /// Prometheus / Mimir / Thanos endpoint (`F-04.4`).
+    pub async fn query_dcgm_gpu_utilization(
+        &self,
+        node: Option<&str>,
+        namespace: Option<&str>,
+        pod: Option<&str>,
+    ) -> Result<DcgmGpuMetrics, AppError> {
+        let queries = promql_dcgm_gpu_utilization(node, namespace, pod);
+        let gpu_utilization = self
+            .query_instant(&queries.gpu_util, MetricUnit::Percent)
+            .await?;
+        let fb_used_bytes = self
+            .query_instant(&queries.fb_used, MetricUnit::Bytes)
+            .await?;
+        let fb_free_bytes = self
+            .query_instant(&queries.fb_free, MetricUnit::Bytes)
+            .await?;
+        Ok(DcgmGpuMetrics {
+            gpu_utilization,
+            fb_used_bytes,
+            fb_free_bytes,
+        })
+    }
+
+    /// Queries Hubble & Istio source→destination RPS, error rate %, and p99 latency from an
+    /// external Prometheus / Mimir / Thanos endpoint (`F-11.10`).
+    pub async fn query_hubble_istio_edges(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<Vec<TrafficEdgeMetric>, AppError> {
+        let q = build_hubble_istio_promql(namespace);
+        let hubble_rps = self.query_instant_raw(&q.hubble_rps).await?;
+        let hubble_err = self.query_instant_raw(&q.hubble_error_rps).await?;
+        let hubble_lat = self.query_instant_raw(&q.hubble_p99_latency_ms).await?;
+        let istio_rps = self.query_instant_raw(&q.istio_rps).await?;
+        let istio_err = self.query_instant_raw(&q.istio_error_rps).await?;
+        let istio_lat = self.query_instant_raw(&q.istio_p99_latency_ms).await?;
+
+        parse_hubble_istio_traffic_edges(
+            Some(&hubble_rps),
+            Some(&hubble_err),
+            Some(&hubble_lat),
+            Some(&istio_rps),
+            Some(&istio_err),
+            Some(&istio_lat),
+        )
+    }
+}
+
+/// Builds PromQL queries for NVIDIA `dcgm-exporter` GPU utilization (`DCGM_FI_DEV_GPU_UTIL`),
+/// framebuffer memory used (`DCGM_FI_DEV_FB_USED`), and framebuffer memory free
+/// (`DCGM_FI_DEV_FB_FREE`) grouped by node and pod (`F-04.4`).
+#[must_use]
+pub fn promql_dcgm_gpu_utilization(
+    node: Option<&str>,
+    namespace: Option<&str>,
+    pod: Option<&str>,
+) -> DcgmGpuQueries {
+    let mut parts = Vec::new();
+    if let Some(n) = node.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(r#"node="{}""#, escape_promql_label_value(n)));
+    }
+    if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(r#"namespace="{}""#, escape_promql_label_value(ns)));
+    }
+    if let Some(p) = pod.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!(r#"pod="{}""#, escape_promql_label_value(p)));
+    }
+    let filter = parts.join(",");
+    DcgmGpuQueries {
+        gpu_util: format!(
+            "avg by (node, Hostname, namespace, pod, gpu) (DCGM_FI_DEV_GPU_UTIL{{{filter}}})"
+        ),
+        fb_used: format!(
+            "sum by (node, Hostname, namespace, pod, gpu) (DCGM_FI_DEV_FB_USED{{{filter}}}) * 1048576"
+        ),
+        fb_free: format!(
+            "sum by (node, Hostname, namespace, pod, gpu) (DCGM_FI_DEV_FB_FREE{{{filter}}}) * 1048576"
+        ),
+    }
+}
+
+/// Builds Hubble (`hubble_flows_processed_total`, `hubble_http_request_duration_seconds_bucket`)
+/// and Istio (`istio_requests_total`, `istio_request_duration_milliseconds_bucket`) PromQL queries
+/// for source→destination RPS, error rate %, and p99 latency (`F-11.10`).
+#[must_use]
+pub fn build_hubble_istio_promql(namespace: Option<&str>) -> TrafficEdgePromqlQueries {
+    let ns_opt = namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_promql_label_value);
+
+    let (hubble_rps, hubble_error_rps, hubble_p99_latency_ms) = match &ns_opt {
+        Some(ns) => (
+            format!(
+                r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{{source_namespace="{ns}"}}[5m]) or rate(hubble_flows_processed_total{{destination_namespace="{ns}"}}[5m]))"#
+            ),
+            format!(
+                r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{{source_namespace="{ns}",verdict=~"DROPPED|ERROR"}}[5m]) or rate(hubble_flows_processed_total{{destination_namespace="{ns}",verdict=~"DROPPED|ERROR"}}[5m]))"#
+            ),
+            format!(
+                r#"histogram_quantile(0.99, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{{source_namespace="{ns}"}}[5m]) or rate(hubble_http_request_duration_seconds_bucket{{destination_namespace="{ns}"}}[5m]))) * 1000"#
+            ),
+        ),
+        None => (
+            "sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{}[5m]))".to_owned(),
+            r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{verdict=~"DROPPED|ERROR"}[5m]))"#.to_owned(),
+            "histogram_quantile(0.99, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{}[5m]))) * 1000".to_owned(),
+        ),
+    };
+
+    let (istio_rps, istio_error_rps, istio_p99_latency_ms) = match &ns_opt {
+        Some(ns) => (
+            format!(
+                r#"sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{{source_workload_namespace="{ns}"}}[5m]) or rate(istio_requests_total{{destination_workload_namespace="{ns}"}}[5m]))"#
+            ),
+            format!(
+                r#"sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{{source_workload_namespace="{ns}",response_code=~"5.."}}[5m]) or rate(istio_requests_total{{destination_workload_namespace="{ns}",response_code=~"5.."}}[5m]))"#
+            ),
+            format!(
+                r#"histogram_quantile(0.99, sum by (le, source_workload_namespace, source_workload, destination_workload_namespace, destination_workload) (rate(istio_request_duration_milliseconds_bucket{{source_workload_namespace="{ns}"}}[5m]) or rate(istio_request_duration_milliseconds_bucket{{destination_workload_namespace="{ns}"}}[5m])))"#
+            ),
+        ),
+        None => (
+            "sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{}[5m]))".to_owned(),
+            r#"sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{response_code=~"5.."}[5m]))"#.to_owned(),
+            "histogram_quantile(0.99, sum by (le, source_workload_namespace, source_workload, destination_workload_namespace, destination_workload) (rate(istio_request_duration_milliseconds_bucket{}[5m])))".to_owned(),
+        ),
+    };
+
+    TrafficEdgePromqlQueries {
+        hubble_rps,
+        hubble_error_rps,
+        hubble_p99_latency_ms,
+        istio_rps,
+        istio_error_rps,
+        istio_p99_latency_ms,
+    }
+}
+
+/// Queries in-cluster Prometheus via Kubernetes API Service Proxy for Cilium Hubble
+/// (`hubble_flows_processed_total`) and Istio (`istio_requests_total`) source→destination RPS,
+/// error rate %, and p99 latency, returning normalized [`TrafficEdgeMetric`] rows (`F-11.10`).
+pub async fn promql_hubble_istio_edges(
+    client: &Client,
+    service: &DiscoveredPrometheusService,
+    namespace: Option<&str>,
+) -> Result<Vec<TrafficEdgeMetric>, AppError> {
+    let q = build_hubble_istio_promql(namespace);
+    let hubble_rps = execute_prom_instant_query(client, service, &q.hubble_rps).await?;
+    let hubble_err = execute_prom_instant_query(client, service, &q.hubble_error_rps).await?;
+    let hubble_lat = execute_prom_instant_query(client, service, &q.hubble_p99_latency_ms).await?;
+    let istio_rps = execute_prom_instant_query(client, service, &q.istio_rps).await?;
+    let istio_err = execute_prom_instant_query(client, service, &q.istio_error_rps).await?;
+    let istio_lat = execute_prom_instant_query(client, service, &q.istio_p99_latency_ms).await?;
+
+    parse_hubble_istio_traffic_edges(
+        Some(&hubble_rps),
+        Some(&hubble_err),
+        Some(&hubble_lat),
+        Some(&istio_rps),
+        Some(&istio_err),
+        Some(&istio_lat),
+    )
+}
+
+async fn execute_prom_instant_query(
+    client: &Client,
+    service: &DiscoveredPrometheusService,
+    promql: &str,
+) -> Result<String, AppError> {
+    let encoded = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", promql)
+        .finish();
+    let uri = format!("{}/api/v1/query?{encoded}", service.api_proxy_base_path());
+    execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await
+}
+
+type EdgeKey = (Option<String>, String, Option<String>, String);
+
+#[derive(Default)]
+struct RawEdgeAccum {
+    rps: f64,
+    error_rps: f64,
+    latency_ms: Option<f64>,
+    protocol: String,
+}
+
+/// Parses raw Prometheus `/api/v1/query` vector JSON responses for Hubble and Istio traffic metrics
+/// into merged, deterministically ordered [`TrafficEdgeMetric`] rows (`F-11.10`).
+///
+/// The p99 tail latency in milliseconds is stored in [`TrafficEdgeMetric::p95_latency_ms`].
+pub fn parse_hubble_istio_traffic_edges(
+    hubble_rps_json: Option<&str>,
+    hubble_err_json: Option<&str>,
+    hubble_p99_json: Option<&str>,
+    istio_rps_json: Option<&str>,
+    istio_err_json: Option<&str>,
+    istio_p99_json: Option<&str>,
+) -> Result<Vec<TrafficEdgeMetric>, AppError> {
+    let mut hubble_map: BTreeMap<EdgeKey, RawEdgeAccum> = BTreeMap::new();
+    let mut istio_map: BTreeMap<EdgeKey, RawEdgeAccum> = BTreeMap::new();
+
+    if let Some(body) = hubble_rps_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, proto)) = extract_hubble_edge_key(&sample.labels) {
+                let entry = hubble_map.entry(key).or_default();
+                entry.rps += sample.value.max(0.0);
+                if entry.protocol.is_empty() && !proto.is_empty() {
+                    entry.protocol = proto;
+                }
+            }
+        }
+    }
+    if let Some(body) = hubble_err_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, proto)) = extract_hubble_edge_key(&sample.labels) {
+                let entry = hubble_map.entry(key).or_default();
+                entry.error_rps += sample.value.max(0.0);
+                if entry.protocol.is_empty() && !proto.is_empty() {
+                    entry.protocol = proto;
+                }
+            }
+        }
+    }
+    if let Some(body) = hubble_p99_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, _)) = extract_hubble_edge_key(&sample.labels)
+                && sample.value >= 0.0
+            {
+                let entry = hubble_map.entry(key).or_default();
+                entry.latency_ms = Some(
+                    entry
+                        .latency_ms
+                        .map_or(sample.value, |prev| prev.max(sample.value)),
+                );
+            }
+        }
+    }
+
+    if let Some(body) = istio_rps_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, proto)) = extract_istio_edge_key(&sample.labels) {
+                let entry = istio_map.entry(key).or_default();
+                entry.rps += sample.value.max(0.0);
+                if entry.protocol.is_empty() && !proto.is_empty() {
+                    entry.protocol = proto;
+                }
+            }
+        }
+    }
+    if let Some(body) = istio_err_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, proto)) = extract_istio_edge_key(&sample.labels) {
+                let entry = istio_map.entry(key).or_default();
+                entry.error_rps += sample.value.max(0.0);
+                if entry.protocol.is_empty() && !proto.is_empty() {
+                    entry.protocol = proto;
+                }
+            }
+        }
+    }
+    if let Some(body) = istio_p99_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, _)) = extract_istio_edge_key(&sample.labels)
+                && sample.value >= 0.0
+            {
+                let entry = istio_map.entry(key).or_default();
+                entry.latency_ms = Some(
+                    entry
+                        .latency_ms
+                        .map_or(sample.value, |prev| prev.max(sample.value)),
+                );
+            }
+        }
+    }
+
+    let mut all_keys: Vec<EdgeKey> = hubble_map.keys().chain(istio_map.keys()).cloned().collect();
+    all_keys.sort();
+    all_keys.dedup();
+
+    let mut edges = Vec::with_capacity(all_keys.len());
+    for key in all_keys {
+        let hubble = hubble_map.remove(&key);
+        let istio = istio_map.remove(&key);
+        let (source_namespace, source_workload, target_namespace, target_workload) = key;
+
+        let metric = match (hubble, istio) {
+            (Some(h), None) => {
+                let total = h.rps.max(h.error_rps);
+                let error_rate_percent = compute_error_rate_percent(h.error_rps, total);
+                TrafficEdgeMetric {
+                    source_workload,
+                    target_workload,
+                    source_namespace,
+                    target_namespace,
+                    requests_per_sec: total,
+                    error_rate_percent,
+                    p95_latency_ms: h.latency_ms,
+                    protocol: if h.protocol.is_empty() {
+                        "tcp".to_owned()
+                    } else {
+                        h.protocol
+                    },
+                    source: TrafficOverlaySource::Hubble,
+                }
+            }
+            (None, Some(i)) => {
+                let total = i.rps.max(i.error_rps);
+                let error_rate_percent = compute_error_rate_percent(i.error_rps, total);
+                TrafficEdgeMetric {
+                    source_workload,
+                    target_workload,
+                    source_namespace,
+                    target_namespace,
+                    requests_per_sec: total,
+                    error_rate_percent,
+                    p95_latency_ms: i.latency_ms,
+                    protocol: if i.protocol.is_empty() {
+                        "http".to_owned()
+                    } else {
+                        i.protocol
+                    },
+                    source: TrafficOverlaySource::Istio,
+                }
+            }
+            (Some(h), Some(i)) => {
+                let h_total = h.rps.max(h.error_rps);
+                let i_total = i.rps.max(i.error_rps);
+                let h_err_pct = compute_error_rate_percent(h.error_rps, h_total);
+                let i_err_pct = compute_error_rate_percent(i.error_rps, i_total);
+                let protocol = if !i.protocol.is_empty() {
+                    i.protocol
+                } else if !h.protocol.is_empty() {
+                    h.protocol
+                } else {
+                    "http".to_owned()
+                };
+                TrafficEdgeMetric {
+                    source_workload,
+                    target_workload,
+                    source_namespace,
+                    target_namespace,
+                    requests_per_sec: i_total.max(h_total),
+                    error_rate_percent: i_err_pct.max(h_err_pct),
+                    p95_latency_ms: i.latency_ms.or(h.latency_ms),
+                    protocol,
+                    source: TrafficOverlaySource::Combined,
+                }
+            }
+            (None, None) => continue,
+        };
+        edges.push(metric);
+    }
+
+    Ok(edges)
+}
+
+fn compute_error_rate_percent(error_rps: f64, total_rps: f64) -> f64 {
+    if total_rps > 0.0 && error_rps.is_finite() && total_rps.is_finite() {
+        ((error_rps / total_rps) * 100.0).clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
+struct PromVectorSample {
+    labels: BTreeMap<String, String>,
+    value: f64,
+}
+
+fn parse_prom_vector_samples(json_str: &str) -> Result<Vec<PromVectorSample>, AppError> {
+    let parsed: Value = serde_json::from_str(json_str)?;
+    let status = parsed
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+    if status != "success" {
+        let err_msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown Prometheus query error");
+        return Err(AppError::new(
+            ErrorKind::Internal,
+            format!("Prometheus query failed: {err_msg}"),
+        ));
+    }
+
+    let results = parsed
+        .pointer("/data/result")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut out = Vec::with_capacity(results.len());
+    for item in results {
+        let labels = extract_metric_labels(item.get("metric"));
+        let sample = item.get("value").and_then(parse_prom_sample).or_else(|| {
+            item.get("values")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(parse_prom_sample)
+        });
+        if let Some(pt) = sample {
+            out.push(PromVectorSample {
+                labels,
+                value: pt.value,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn extract_hubble_edge_key(labels: &BTreeMap<String, String>) -> Option<(EdgeKey, String)> {
+    let src = non_empty_label(labels, &["source_workload", "source_app", "source"])?;
+    let dst = non_empty_label(
+        labels,
+        &["destination_workload", "destination_app", "destination"],
+    )?;
+    let src_ns = non_empty_label(labels, &["source_namespace"]);
+    let dst_ns = non_empty_label(labels, &["destination_namespace"]);
+    let proto = non_empty_label(labels, &["protocol", "subtype"])
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
+    Some(((src_ns, src, dst_ns, dst), proto))
+}
+
+fn extract_istio_edge_key(labels: &BTreeMap<String, String>) -> Option<(EdgeKey, String)> {
+    let src = non_empty_label(
+        labels,
+        &["source_workload", "source_canonical_service", "source_app"],
+    )?;
+    let dst = non_empty_label(
+        labels,
+        &[
+            "destination_workload",
+            "destination_canonical_service",
+            "destination_service_name",
+            "destination_app",
+        ],
+    )?;
+    let src_ns = non_empty_label(labels, &["source_workload_namespace", "source_namespace"]);
+    let dst_ns = non_empty_label(
+        labels,
+        &[
+            "destination_workload_namespace",
+            "destination_service_namespace",
+            "destination_namespace",
+        ],
+    );
+    let proto = non_empty_label(labels, &["request_protocol", "connection_security_policy"])
+        .map(|p| p.to_ascii_lowercase())
+        .unwrap_or_default();
+    Some(((src_ns, src, dst_ns, dst), proto))
+}
+
+fn non_empty_label(labels: &BTreeMap<String, String>, keys: &[&str]) -> Option<String> {
+    for k in keys {
+        if let Some(val) = labels.get(*k) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unknown") {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn escape_promql_label_value(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 /// Builds a PromQL query computing CPU CFS throttling percentage (`0..100`) per Pod/Namespace.
@@ -1064,7 +1615,11 @@ fn format_metric_label(labels: &BTreeMap<String, String>, idx: usize) -> String 
         }
         return pod.clone();
     }
-    if let Some(node) = labels.get("node").or_else(|| labels.get("instance")) {
+    if let Some(node) = labels
+        .get("node")
+        .or_else(|| labels.get("instance"))
+        .or_else(|| labels.get("Hostname"))
+    {
         return node.clone();
     }
     if let Some(name) = labels.get("__name__") {
@@ -1227,5 +1782,205 @@ mod tests {
         assert_eq!(stats.volumes.len(), 1);
         assert_eq!(stats.volumes[0].pvc_name, "pg-data");
         assert_eq!(stats.volumes[0].inodes_used, Some(42));
+    }
+
+    #[test]
+    fn builds_dcgm_gpu_utilization_promql_for_cluster_node_and_pod() {
+        let cluster_wide = promql_dcgm_gpu_utilization(None, None, None);
+        assert!(cluster_wide.gpu_util.contains("DCGM_FI_DEV_GPU_UTIL{}"));
+        assert!(cluster_wide.fb_used.contains("DCGM_FI_DEV_FB_USED{}"));
+        assert!(cluster_wide.fb_free.contains("DCGM_FI_DEV_FB_FREE{}"));
+        assert!(
+            cluster_wide
+                .gpu_util
+                .contains("by (node, Hostname, namespace, pod, gpu)")
+        );
+
+        let scoped = promql_dcgm_gpu_utilization(Some("gpu-node-1"), Some("ml"), Some("train-0"));
+        assert!(
+            scoped.gpu_util.contains(
+                r#"DCGM_FI_DEV_GPU_UTIL{node="gpu-node-1",namespace="ml",pod="train-0"}"#
+            )
+        );
+        assert!(
+            scoped
+                .fb_used
+                .contains(r#"DCGM_FI_DEV_FB_USED{node="gpu-node-1",namespace="ml",pod="train-0"}"#)
+        );
+        assert!(
+            scoped
+                .fb_free
+                .contains(r#"DCGM_FI_DEV_FB_FREE{node="gpu-node-1",namespace="ml",pod="train-0"}"#)
+        );
+
+        // Verify cluster label injection integrates cleanly with DCGM queries.
+        let injected = inject_cluster_label_into_promql(&cluster_wide.gpu_util, "prod-gpu");
+        assert!(injected.contains(r#"DCGM_FI_DEV_GPU_UTIL{cluster="prod-gpu"}"#));
+    }
+
+    #[test]
+    fn builds_and_parses_hubble_and_istio_traffic_edge_metrics() {
+        let q = build_hubble_istio_promql(Some("payments"));
+        assert!(q.hubble_rps.contains("hubble_flows_processed_total"));
+        assert!(q.hubble_rps.contains(r#"source_namespace="payments""#));
+        assert!(q.istio_rps.contains("istio_requests_total"));
+        assert!(q.istio_error_rps.contains(r#"response_code=~"5..""#));
+        assert!(q.istio_p99_latency_ms.contains("histogram_quantile(0.99"));
+
+        let hubble_rps = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    {
+                        "metric": {
+                            "source_namespace": "payments",
+                            "source_workload": "gateway",
+                            "destination_namespace": "payments",
+                            "destination_workload": "checkout",
+                            "protocol": "HTTP"
+                        },
+                        "value": [1710000000, "100.0"]
+                    },
+                    {
+                        "metric": {
+                            "source_namespace": "payments",
+                            "source_workload": "checkout",
+                            "destination_namespace": "db",
+                            "destination_workload": "postgres",
+                            "protocol": "TCP"
+                        },
+                        "value": [1710000000, "40.0"]
+                    }
+                ]
+            }
+        }"#;
+        let hubble_err = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "payments",
+                        "source_workload": "checkout",
+                        "destination_namespace": "db",
+                        "destination_workload": "postgres",
+                        "protocol": "TCP"
+                    },
+                    "value": [1710000000, "2.0"]
+                }]
+            }
+        }"#;
+        let hubble_lat = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "payments",
+                        "source_workload": "gateway",
+                        "destination_namespace": "payments",
+                        "destination_workload": "checkout"
+                    },
+                    "value": [1710000000, "42.5"]
+                }]
+            }
+        }"#;
+        let istio_rps = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    {
+                        "metric": {
+                            "source_workload_namespace": "payments",
+                            "source_workload": "gateway",
+                            "destination_workload_namespace": "payments",
+                            "destination_workload": "checkout",
+                            "request_protocol": "http"
+                        },
+                        "value": [1710000000, "120.0"]
+                    },
+                    {
+                        "metric": {
+                            "source_workload_namespace": "payments",
+                            "source_workload": "checkout",
+                            "destination_workload_namespace": "payments",
+                            "destination_workload": "ledger",
+                            "request_protocol": "grpc"
+                        },
+                        "value": [1710000000, "50.0"]
+                    }
+                ]
+            }
+        }"#;
+        let istio_err = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_workload_namespace": "payments",
+                        "source_workload": "gateway",
+                        "destination_workload_namespace": "payments",
+                        "destination_workload": "checkout",
+                        "request_protocol": "http"
+                    },
+                    "value": [1710000000, "6.0"]
+                }]
+            }
+        }"#;
+        let istio_lat = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_workload_namespace": "payments",
+                        "source_workload": "gateway",
+                        "destination_workload_namespace": "payments",
+                        "destination_workload": "checkout"
+                    },
+                    "value": [1710000000, "88.25"]
+                }]
+            }
+        }"#;
+
+        let edges = parse_hubble_istio_traffic_edges(
+            Some(hubble_rps),
+            Some(hubble_err),
+            Some(hubble_lat),
+            Some(istio_rps),
+            Some(istio_err),
+            Some(istio_lat),
+        )
+        .unwrap();
+        assert_eq!(edges.len(), 3);
+
+        let checkout_db = edges
+            .iter()
+            .find(|e| e.source_workload == "checkout" && e.target_workload == "postgres")
+            .unwrap();
+        assert_eq!(checkout_db.source, TrafficOverlaySource::Hubble);
+        assert!((checkout_db.requests_per_sec - 40.0).abs() < 1e-6);
+        assert!((checkout_db.error_rate_percent - 5.0).abs() < 1e-6);
+        assert_eq!(checkout_db.protocol, "tcp");
+
+        let checkout_ledger = edges
+            .iter()
+            .find(|e| e.source_workload == "checkout" && e.target_workload == "ledger")
+            .unwrap();
+        assert_eq!(checkout_ledger.source, TrafficOverlaySource::Istio);
+        assert!((checkout_ledger.requests_per_sec - 50.0).abs() < 1e-6);
+        assert_eq!(checkout_ledger.protocol, "grpc");
+
+        let gw_checkout = edges
+            .iter()
+            .find(|e| e.source_workload == "gateway" && e.target_workload == "checkout")
+            .unwrap();
+        assert_eq!(gw_checkout.source, TrafficOverlaySource::Combined);
+        assert!((gw_checkout.requests_per_sec - 120.0).abs() < 1e-6);
+        assert!((gw_checkout.error_rate_percent - 5.0).abs() < 1e-6);
+        assert_eq!(gw_checkout.p95_latency_ms, Some(88.25));
     }
 }
