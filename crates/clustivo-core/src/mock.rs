@@ -2745,6 +2745,162 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::StartMcpServer => self.mock_start_mcp_server(&events).await,
             CoreCommand::StopMcpServer => self.mock_stop_mcp_server(&events).await,
             CoreCommand::McpServerStatus => self.mock_mcp_server_status(&events).await,
+
+            // --- Auto-Updater (F-17 Mock Flow) ---
+            CoreCommand::CheckForUpdates { force } => {
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(
+                            clustivo_types::UpdateState::Checking,
+                        )))
+                        .await,
+                );
+                let cfg = self.config();
+                let now_ms = current_epoch_ms();
+                let latest = "0.2.0".to_owned();
+                let state = if !force && !cfg.update_settings.auto_check {
+                    clustivo_types::UpdateState::Idle
+                } else if cfg.update_settings.is_version_skipped(&latest) {
+                    clustivo_types::UpdateState::UpToDate {
+                        current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        checked_at_epoch_ms: Some(now_ms),
+                        from_cache: !force,
+                    }
+                } else {
+                    clustivo_types::UpdateState::Available(Box::new(
+                        clustivo_types::UpdateReleaseInfo {
+                            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            latest_version: latest,
+                            update_available: true,
+                            channel: cfg.update_settings.channel,
+                            release_url: format!(
+                                "https://github.com/{}/releases/tag/v0.2.0",
+                                clustivo_types::DEFAULT_UPDATE_REPO
+                            ),
+                            asset_name: Some(
+                                "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz".to_owned(),
+                            ),
+                            asset_url: Some(format!(
+                                "https://github.com/{}/releases/download/v0.2.0/clustivo-gui-x86_64-unknown-linux-gnu.tar.xz",
+                                clustivo_types::DEFAULT_UPDATE_REPO
+                            )),
+                            sha256_url: Some(format!(
+                                "https://github.com/{}/releases/download/v0.2.0/SHA256SUMS",
+                                clustivo_types::DEFAULT_UPDATE_REPO
+                            )),
+                            minisig_url: Some(format!(
+                                "https://github.com/{}/releases/download/v0.2.0/SHA256SUMS.minisig",
+                                clustivo_types::DEFAULT_UPDATE_REPO
+                            )),
+                            asset_size: Some(18_432_000),
+                            notes_excerpt: Some(
+                                "## Highlights\n- Fail-closed Ed25519 Minisign auto-updater\n- Pure-Rust trampoline with 3s crash rollback"
+                                    .to_owned(),
+                            ),
+                            checked_at_epoch_ms: Some(now_ms),
+                            next_check_at_epoch_ms: Some(
+                                now_ms + i64::from(cfg.update_settings.check_interval_hours) * 3_600_000,
+                            ),
+                            from_cache: !force,
+                            etag: Some("\"mock-etag-v020\"".to_owned()),
+                            assets: Vec::new(),
+                        },
+                    ))
+                };
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::DownloadAndStageUpdate => {
+                for (downloaded, stage, detail) in [
+                    (
+                        0_u64,
+                        clustivo_types::UpdateStage::Downloading,
+                        "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz",
+                    ),
+                    (
+                        18_432_000_u64,
+                        clustivo_types::UpdateStage::Verifying,
+                        "Verifying Minisign + SHA-256",
+                    ),
+                    (
+                        18_432_000_u64,
+                        clustivo_types::UpdateStage::Completed,
+                        "v0.1.0 -> v0.2.0",
+                    ),
+                ] {
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateDownloadProgress(
+                                clustivo_types::UpdateProgress {
+                                    stage,
+                                    downloaded_bytes: downloaded,
+                                    total_bytes: Some(18_432_000),
+                                    detail: detail.to_owned(),
+                                },
+                            ))
+                            .await,
+                    );
+                }
+                let handoff = self.paths.state_dir.join("update_handoff.json");
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(
+                            clustivo_types::UpdateState::StagedReady {
+                                target_version: "0.2.0".to_owned(),
+                                handoff_path: handoff.to_string_lossy().into_owned(),
+                                sha256_verified: "a".repeat(64),
+                                restart_required: true,
+                            },
+                        )))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::ApplyStagedUpdate => {
+                let active_terms = self.terminals.read().map(|g| g.len()).unwrap_or(0);
+                let active_pfs = self.port_forwards.read().map(|g| g.len()).unwrap_or(0);
+                let handoff = self.paths.state_dir.join("update_handoff.json");
+                drop(
+                    events
+                        .send(CoreEvent::UpdateReadyToRelaunch {
+                            handoff_path: handoff.to_string_lossy().into_owned(),
+                            active_sessions_warning: crate::updater::build_active_sessions_warning(
+                                active_terms,
+                                active_pfs,
+                            ),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::SkipUpdateVersion { version } => {
+                let norm = crate::updater::strip_v_prefix(&version).to_owned();
+                if let Ok(mut cfg) = self.config.write() {
+                    cfg.update_settings.skipped_version = (!norm.is_empty()).then_some(norm);
+                }
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(
+                            clustivo_types::UpdateState::UpToDate {
+                                current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                checked_at_epoch_ms: Some(current_epoch_ms()),
+                                from_cache: true,
+                            },
+                        )))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::SetUpdateSettings { settings } => {
+                if let Ok(mut cfg) = self.config.write() {
+                    cfg.update_settings = settings;
+                }
+                Ok(())
+            }
         }
     }
 

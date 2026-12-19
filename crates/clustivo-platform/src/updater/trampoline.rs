@@ -1,0 +1,1393 @@
+//! Pure-Rust self-updating trampoline, atomic `0o600` handoff manifest (`update_handoff.json`),
+//! 3-OS atomic swap/rollback, 3-second crash-rollback watchdog, and single-instance retry helper
+//! (`F-17.4`). Zero `/bin/sh -c` or Windows `.ps1` scripts.
+
+use std::ffi::OsString;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clustivo_types::{AppError, ErrorKind, InstallOrigin, RollbackState, UpdateHandoffManifest};
+
+use crate::StandardPaths;
+use crate::process::std_command_no_window;
+use crate::updater::crypto::validate_app_bundle;
+use crate::updater::origin::enclosing_app_bundle;
+use crate::updater::plist::plist_string_values_bytes;
+
+/// Filename inside `state_dir` holding the atomic self-update handoff manifest.
+pub const UPDATE_HANDOFF_FILENAME: &str = "update_handoff.json";
+
+/// Maximum duration waiting for `parent_pid` to exit gracefully before escalating signals.
+pub const DEFAULT_PARENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Post-launch crash watchdog duration (`3 seconds`): non-zero exits inside this window trigger
+/// automatic `.old` rollback.
+pub const DEFAULT_CRASH_WATCHDOG_DURATION: Duration = Duration::from_secs(3);
+
+/// Single-instance lock retry budget for normal launches (`3 seconds`).
+pub const NORMAL_LAUNCH_LOCK_RETRY_MAX: Duration = Duration::from_secs(3);
+
+/// Widened single-instance lock retry budget when launched with `--post-update-handoff` (`5 seconds`).
+pub const POST_UPDATE_LOCK_RETRY_MAX: Duration = Duration::from_secs(5);
+
+const LOCK_RETRY_BACKOFF_INITIAL_MS: u64 = 50;
+const LOCK_RETRY_BACKOFF_MAX_MS: u64 = 250;
+const LOCK_RETRY_BACKOFF_STEP_MS: u64 = 50;
+const SMOKE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const STALE_UPDATE_DIR_MAX_AGE: Duration = Duration::from_secs(24 * 3600);
+const STALE_BUNDLE_BACKUP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+/// Request parameters passed to [`stage_and_verify_update`].
+#[derive(Clone, Debug)]
+pub struct StageUpdateRequest {
+    pub state_dir: PathBuf,
+    pub previous_version: String,
+    pub target_version: String,
+    pub sha256_verified: String,
+    pub origin: InstallOrigin,
+    pub staged_binary: PathBuf,
+    pub target_binary: PathBuf,
+    pub relaunch_target: Option<PathBuf>,
+    pub relaunch_args: Vec<String>,
+    pub pending_msi: Option<PathBuf>,
+    pub pending_dmg: Option<PathBuf>,
+    pub macos_app_bundle: Option<PathBuf>,
+    pub run_smoke_probe: bool,
+    pub already_swapped: bool,
+}
+
+/// Tunable runtime knobs for [`run_staged_update_trampoline_with_options`].
+#[derive(Clone, Copy, Debug)]
+pub struct TrampolineOptions {
+    pub parent_wait_timeout: Duration,
+    pub crash_watchdog_duration: Duration,
+}
+
+impl Default for TrampolineOptions {
+    fn default() -> Self {
+        Self {
+            parent_wait_timeout: DEFAULT_PARENT_WAIT_TIMEOUT,
+            crash_watchdog_duration: DEFAULT_CRASH_WATCHDOG_DURATION,
+        }
+    }
+}
+
+/// Outcome returned when [`run_staged_update_trampoline_with_options`] finishes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrampolineOutcome {
+    pub state: RollbackState,
+    pub backup_path: Option<PathBuf>,
+    pub launched_pid: Option<u32>,
+    pub detail: String,
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Returns `state_dir/update_handoff.json`.
+#[must_use]
+pub fn handoff_manifest_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(UPDATE_HANDOFF_FILENAME)
+}
+
+/// Reads and validates [`UpdateHandoffManifest`] from `manifest_path`, refusing symlinks.
+pub fn read_handoff_manifest(
+    manifest_path: &Path,
+) -> Result<Option<UpdateHandoffManifest>, AppError> {
+    let Ok(meta) = std::fs::symlink_metadata(manifest_path) else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing non-regular or symlinked update handoff manifest `{}`",
+            manifest_path.display()
+        )));
+    }
+    let raw = std::fs::read_to_string(manifest_path)?;
+    let parsed: UpdateHandoffManifest = serde_json::from_str(&raw)
+        .map_err(|e| AppError::validation(format!("corrupt update handoff manifest JSON: {e}")))?;
+    Ok(Some(parsed))
+}
+
+/// Atomically persists [`UpdateHandoffManifest`] with restrictive `0o600` file permissions
+/// (`0o700` parent dir) on Unix, rejecting symlink paths.
+pub fn write_handoff_manifest_atomic(
+    manifest_path: &Path,
+    manifest: &UpdateHandoffManifest,
+) -> Result<(), AppError> {
+    if let Ok(meta) = std::fs::symlink_metadata(manifest_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::validation(format!(
+            "refusing to overwrite symlink `{}`",
+            manifest_path.display()
+        )));
+    }
+    let parent = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AppError::validation("manifest path missing parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    clamp_dir_0700(parent);
+
+    let json = serde_json::to_vec_pretty(manifest)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".clustivo-handoff-")
+        .suffix(".tmp")
+        .tempfile_in(parent)?;
+    tmp.write_all(&json)?;
+    tmp.as_file().sync_all()?;
+    clamp_file_0600(tmp.path());
+    tmp.persist(manifest_path)
+        .map_err(|e| AppError::from(e.error))?;
+    clamp_file_0600(manifest_path);
+    Ok(())
+}
+
+/// Stages an already-verified update, optionally runs a pre-quit `--version` smoke probe on the
+/// staged binary, and atomically writes `update_handoff.json`.
+pub fn stage_and_verify_update(
+    req: &StageUpdateRequest,
+) -> Result<UpdateHandoffManifest, AppError> {
+    ensure_regular_non_symlink(&req.staged_binary, "staged_binary")?;
+    #[cfg(unix)]
+    ensure_executable_mode(&req.staged_binary)?;
+
+    if req.run_smoke_probe {
+        run_version_smoke_probe(&req.staged_binary)?;
+    }
+
+    let now_ms = now_epoch_ms();
+    let backup_binary = if req.already_swapped {
+        default_backup_path(&req.target_binary).map(|p| p.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let manifest = UpdateHandoffManifest {
+        schema_version: 1,
+        state: if req.already_swapped {
+            RollbackState::AppliedUnverified
+        } else {
+            RollbackState::PendingSwap
+        },
+        created_at_ms: now_ms,
+        updated_at_ms: now_ms,
+        parent_pid: std::process::id(),
+        previous_version: req.previous_version.clone(),
+        target_version: req.target_version.clone(),
+        sha256_verified: req.sha256_verified.clone(),
+        origin: req.origin.clone(),
+        staged_binary: req.staged_binary.to_string_lossy().into_owned(),
+        target_binary: req.target_binary.to_string_lossy().into_owned(),
+        backup_binary,
+        relaunch_target: req
+            .relaunch_target
+            .as_ref()
+            .or(Some(&req.target_binary))
+            .map(|p| p.to_string_lossy().into_owned()),
+        relaunch_args: req.relaunch_args.clone(),
+        pending_msi: req
+            .pending_msi
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        pending_dmg: req
+            .pending_dmg
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        macos_app_bundle: req
+            .macos_app_bundle
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        already_swapped: req.already_swapped,
+        failure_reason: None,
+    };
+
+    let mpath = handoff_manifest_path(&req.state_dir);
+    write_handoff_manifest_atomic(&mpath, &manifest)?;
+    Ok(manifest)
+}
+
+/// Runs a bounded `5s` pre-quit `--version` smoke probe against `staged_bin`.
+pub fn run_version_smoke_probe(staged_bin: &Path) -> Result<(), AppError> {
+    let mut child = std_command_no_window(staged_bin)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| {
+            AppError::internal(format!(
+                "pre-quit smoke probe failed spawning `{}` --version: {err}",
+                staged_bin.display()
+            ))
+        })?;
+
+    let deadline = Instant::now() + SMOKE_PROBE_TIMEOUT;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let output = child.wait_with_output()?;
+            if !status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(AppError::validation(format!(
+                    "staged binary `{}` failed pre-quit `--version` smoke probe (exit {:?}): {}",
+                    staged_bin.display(),
+                    status.code(),
+                    stderr.trim()
+                )));
+            }
+            if output.stdout.is_empty() {
+                return Err(AppError::validation(format!(
+                    "staged binary `{}` emitted empty stdout on `--version` smoke probe",
+                    staged_bin.display()
+                )));
+            }
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(AppError::internal(format!(
+                "staged binary `{}` timed out during `--version` smoke probe",
+                staged_bin.display()
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Spawns the detached pure-Rust trampoline (`<staged_binary> --apply-staged-update --manifest <path>`)
+/// with zero shell scripts and `CREATE_NO_WINDOW` on Windows.
+pub fn spawn_staged_update_trampoline(
+    manifest_path: &Path,
+    staged_binary: &Path,
+) -> Result<(), AppError> {
+    ensure_regular_non_symlink(staged_binary, "staged_binary")?;
+    ensure_regular_non_symlink(manifest_path, "manifest_path")?;
+
+    let mut cmd = Command::new(staged_binary);
+    cmd.arg("--apply-staged-update")
+        .arg("--manifest")
+        .arg(manifest_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_detached(&mut cmd);
+
+    cmd.spawn().map(|_| ()).map_err(|err| {
+        AppError::internal(format!(
+            "failed spawning staged update trampoline `{}`: {err}",
+            staged_binary.display()
+        ))
+    })
+}
+
+/// Executes the pure-Rust staged-update trampoline lifecycle using production timeouts.
+pub fn run_staged_update_trampoline(manifest_path: &Path) -> Result<TrampolineOutcome, AppError> {
+    run_staged_update_trampoline_with_options(manifest_path, TrampolineOptions::default())
+}
+
+/// Executes the pure-Rust staged-update trampoline with configurable timeouts:
+/// 1. Waits for `parent_pid` to exit cleanly (`kill(0)` → `SIGTERM` → `SIGKILL` on Unix;
+///    `WaitForSingleObject` → `TerminateProcess` on Windows).
+/// 2. Applies 3-OS atomic swap (`.old` backup) or Windows MSI (`/passive /norestart`).
+/// 3. Persists `AppliedUnverified` to `update_handoff.json` (`0o600`).
+/// 4. Relaunches the updated binary and watches 3 seconds for early non-zero exit; any crash
+///    automatically rolls back `.old` and marks `RolledBack`.
+pub fn run_staged_update_trampoline_with_options(
+    manifest_path: &Path,
+    opts: TrampolineOptions,
+) -> Result<TrampolineOutcome, AppError> {
+    let mut manifest = read_handoff_manifest(manifest_path)?.ok_or_else(|| {
+        AppError::not_found(format!(
+            "update handoff manifest not found at `{}`",
+            manifest_path.display()
+        ))
+    })?;
+
+    if !matches!(
+        manifest.state,
+        RollbackState::PendingSwap | RollbackState::AppliedUnverified
+    ) {
+        return Ok(TrampolineOutcome {
+            state: manifest.state,
+            backup_path: manifest.backup_binary.as_ref().map(PathBuf::from),
+            launched_pid: None,
+            detail: format!("handoff manifest already finalized in {:?}", manifest.state),
+        });
+    }
+
+    if manifest.parent_pid != 0 && manifest.parent_pid != std::process::id() {
+        wait_and_stop_parent_pid(manifest.parent_pid, opts.parent_wait_timeout)?;
+    }
+
+    if !manifest.already_swapped {
+        let staged_path = PathBuf::from(&manifest.staged_binary);
+        let target_path = PathBuf::from(&manifest.target_binary);
+        ensure_regular_non_symlink(&staged_path, "staged_binary")?;
+        if let Some(ref msi_str) = manifest.pending_msi {
+            #[cfg(windows)]
+            run_windows_msi_direct(Path::new(msi_str))?;
+            #[cfg(not(windows))]
+            return Err(AppError::unsupported(format!(
+                "Windows MSI `{msi_str}` can only be installed on Windows"
+            )));
+        } else if let Some(ref dmg_str) = manifest.pending_dmg {
+            let bundle_str = manifest.macos_app_bundle.as_deref().ok_or_else(|| {
+                AppError::validation(
+                    "macOS .dmg handoff manifest missing `macos_app_bundle` target",
+                )
+            })?;
+            let exe_name = match &manifest.origin {
+                InstallOrigin::MacAppBundle { exe_name, .. } if !exe_name.is_empty() => {
+                    exe_name.as_str()
+                }
+                _ => "clustivo",
+            };
+            let backup =
+                install_macos_dmg_bundle(Path::new(dmg_str), Path::new(bundle_str), exe_name)?;
+            manifest.backup_binary = backup.map(|p| p.to_string_lossy().into_owned());
+        } else if manifest.macos_app_bundle.is_some()
+            || matches!(manifest.origin, InstallOrigin::MacAppBundle { .. })
+        {
+            return Err(AppError::validation(
+                "macOS .app bundle update manifest missing verified `pending_dmg` payload; refusing self-copy",
+            ));
+        } else {
+            let staged_can =
+                std::fs::canonicalize(&staged_path).unwrap_or_else(|_| staged_path.clone());
+            let target_can =
+                std::fs::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone());
+            if staged_can == target_can {
+                return Err(AppError::validation(format!(
+                    "refusing no-op self-copy where staged_binary equals target_binary (`{}`)",
+                    target_path.display()
+                )));
+            }
+            let backup = atomic_swap_file_from_path(&staged_path, &target_path)?;
+            manifest.backup_binary = backup.map(|p| p.to_string_lossy().into_owned());
+        }
+        manifest.state = RollbackState::AppliedUnverified;
+        manifest.updated_at_ms = now_epoch_ms();
+        write_handoff_manifest_atomic(manifest_path, &manifest)?;
+    } else if let Some(ref msi_str) = manifest.pending_msi {
+        #[cfg(windows)]
+        run_windows_msi_direct(Path::new(msi_str))?;
+        #[cfg(not(windows))]
+        return Err(AppError::unsupported(format!(
+            "Windows MSI `{msi_str}` can only be installed on Windows"
+        )));
+    }
+
+    let Some(relaunch_str) = manifest
+        .relaunch_target
+        .clone()
+        .or_else(|| Some(manifest.target_binary.clone()))
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(TrampolineOutcome {
+            state: manifest.state,
+            backup_path: manifest.backup_binary.as_ref().map(PathBuf::from),
+            launched_pid: None,
+            detail: "swapped successfully (no relaunch target configured)".to_owned(),
+        });
+    };
+
+    let relaunch_exe = PathBuf::from(&relaunch_str);
+    let mut child = spawn_relaunched_target(&relaunch_exe, &manifest.relaunch_args)?;
+    let launched_pid = Some(child.id());
+
+    match monitor_post_launch_watchdog(&mut child, opts.crash_watchdog_duration)? {
+        WatchdogVerdict::Healthy => {
+            manifest.updated_at_ms = now_epoch_ms();
+            write_handoff_manifest_atomic(manifest_path, &manifest)?;
+            Ok(TrampolineOutcome {
+                state: RollbackState::AppliedUnverified,
+                backup_path: manifest.backup_binary.as_ref().map(PathBuf::from),
+                launched_pid,
+                detail: format!(
+                    "updated binary `{}` passed {}ms post-launch watchdog",
+                    relaunch_exe.display(),
+                    opts.crash_watchdog_duration.as_millis()
+                ),
+            })
+        }
+        WatchdogVerdict::Crashed(reason) => {
+            if let Some(ref bkp_str) = manifest.backup_binary {
+                let bkp = Path::new(bkp_str);
+                let target = Path::new(&manifest.target_binary);
+                if bkp.exists() {
+                    drop(atomic_swap_file_from_path(bkp, target)?);
+                }
+            }
+            manifest.state = RollbackState::RolledBack;
+            manifest.updated_at_ms = now_epoch_ms();
+            manifest.failure_reason = Some(reason.clone());
+            write_handoff_manifest_atomic(manifest_path, &manifest)?;
+            Ok(TrampolineOutcome {
+                state: RollbackState::RolledBack,
+                backup_path: manifest.backup_binary.as_ref().map(PathBuf::from),
+                launched_pid,
+                detail: format!(
+                    "updated binary crashed during watchdog ({reason}); rolled back from .old backup"
+                ),
+            })
+        }
+    }
+}
+
+/// Confirms clean boot of an updated binary (`AppliedUnverified -> Confirmed`) and cleans up `.old`.
+pub fn confirm_post_update_boot(
+    state_dir: &Path,
+) -> Result<Option<UpdateHandoffManifest>, AppError> {
+    let mpath = handoff_manifest_path(state_dir);
+    let Some(mut manifest) = read_handoff_manifest(&mpath)? else {
+        return Ok(None);
+    };
+    if manifest.state != RollbackState::AppliedUnverified {
+        return Ok(Some(manifest));
+    }
+
+    manifest.state = RollbackState::Confirmed;
+    manifest.updated_at_ms = now_epoch_ms();
+    write_handoff_manifest_atomic(&mpath, &manifest)?;
+
+    if let Some(ref bkp_str) = manifest.backup_binary {
+        let bkp = Path::new(bkp_str);
+        if bkp.exists()
+            && std::fs::symlink_metadata(bkp).is_ok_and(|m| m.is_file())
+            && let Err(err) = std::fs::remove_file(bkp)
+        {
+            tracing::debug!(?bkp, %err, "best-effort cleanup of .old backup failed");
+        }
+    }
+    Ok(Some(manifest))
+}
+
+/// Retries single-instance lock acquisition with bounded backoff (`3s` normal / `5s` post-update).
+pub fn acquire_single_instance_with_retry<F, S>(
+    max_wait: Duration,
+    mut try_acquire: F,
+    mut sleep_fn: S,
+) -> bool
+where
+    F: FnMut() -> bool,
+    S: FnMut(Duration),
+{
+    if try_acquire() {
+        return true;
+    }
+    if max_wait.is_zero() {
+        return false;
+    }
+    let start = Instant::now();
+    let mut delay_ms = LOCK_RETRY_BACKOFF_INITIAL_MS;
+    loop {
+        let elapsed = start.elapsed();
+        if elapsed >= max_wait {
+            return false;
+        }
+        let remaining = max_wait.saturating_sub(elapsed);
+        let sleep_dur = Duration::from_millis(delay_ms).min(remaining);
+        if sleep_dur.is_zero() {
+            return false;
+        }
+        sleep_fn(sleep_dur);
+        if try_acquire() {
+            return true;
+        }
+        delay_ms = (delay_ms + LOCK_RETRY_BACKOFF_STEP_MS).min(LOCK_RETRY_BACKOFF_MAX_MS);
+    }
+}
+
+/// Atomically replaces `current_exe` with the verified regular file `new_file` using `<exe>.old`
+/// backup, same-filesystem randomized staging, `sync_all()`, and rollback on swap failure.
+pub fn atomic_swap_file_from_path(
+    new_file: &Path,
+    current_exe: &Path,
+) -> Result<Option<PathBuf>, AppError> {
+    let new_meta = std::fs::symlink_metadata(new_file)?;
+    if new_meta.file_type().is_symlink() || !new_meta.file_type().is_file() || new_meta.len() == 0 {
+        return Err(AppError::validation(format!(
+            "staged update payload `{}` is not a non-empty regular file",
+            new_file.display()
+        )));
+    }
+    let orig_meta = std::fs::symlink_metadata(current_exe)?;
+    if orig_meta.file_type().is_symlink() || !orig_meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing to replace symlinked or non-regular executable `{}`",
+            current_exe.display()
+        )));
+    }
+
+    let parent = current_exe
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let backup_path = append_path_suffix(current_exe, ".old");
+
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    {
+        let mut src = std::fs::File::open(new_file)?;
+        std::io::copy(&mut src, staged.as_file_mut())?;
+    }
+    staged.as_file().sync_all()?;
+    let staged_path = staged.into_temp_path();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = (orig_meta.permissions().mode() & 0o755) | 0o755;
+        std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    {
+        drop(std::fs::set_permissions(
+            &staged_path,
+            orig_meta.permissions(),
+        ));
+    }
+
+    if std::fs::symlink_metadata(&backup_path).is_ok() {
+        drop(std::fs::remove_file(&backup_path));
+    }
+
+    #[cfg(unix)]
+    {
+        if std::fs::hard_link(current_exe, &backup_path).is_err() {
+            std::fs::copy(current_exe, &backup_path)?;
+        }
+        if let Err(err) = std::fs::rename(&staged_path, current_exe) {
+            drop(std::fs::remove_file(&backup_path));
+            return Err(AppError::internal(format!(
+                "failed swapping binary into `{}` (preserved original): {err}",
+                current_exe.display()
+            )));
+        }
+        drop(staged_path.keep());
+        Ok(Some(backup_path))
+    }
+
+    #[cfg(not(unix))]
+    {
+        std::fs::rename(current_exe, &backup_path)?;
+        if let Err(err) = std::fs::rename(&staged_path, current_exe) {
+            if let Err(rb_err) = std::fs::rename(&backup_path, current_exe) {
+                tracing::error!(%rb_err, path = %current_exe.display(), "rollback from .old binary failed");
+            }
+            return Err(AppError::internal(format!(
+                "failed swapping binary into `{}` (rolled back from .old): {err}",
+                current_exe.display()
+            )));
+        }
+        drop(staged_path.keep());
+        Ok(Some(backup_path))
+    }
+}
+
+/// Parses the mount point from `hdiutil attach -plist` output (XML or binary `bplist00`).
+#[must_use]
+pub fn parse_hdiutil_mount_point_bytes(plist_bytes: &[u8]) -> Option<PathBuf> {
+    plist_string_values_bytes(plist_bytes, "mount-point")
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .find(|s| s.starts_with('/'))
+        .map(PathBuf::from)
+}
+
+/// Locates the `*.app` bundle at the top level of a mounted DMG directory, refusing symlinks.
+pub fn find_app_bundle_in_dir(
+    dir: &Path,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, AppError> {
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.to_ascii_lowercase().ends_with(".app") {
+            continue;
+        }
+        let meta = std::fs::symlink_metadata(entry.path())?;
+        if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+            candidates.push(entry.path());
+        }
+    }
+    if let Some(pref) = preferred_name
+        && let Some(hit) = candidates
+            .iter()
+            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy() == pref))
+    {
+        return Ok(hit.clone());
+    }
+    match candidates.len() {
+        1 => Ok(candidates.remove(0)),
+        0 => Err(AppError::not_found(format!(
+            "no .app bundle found in `{}`",
+            dir.display()
+        ))),
+        _ => Err(AppError::validation(format!(
+            "ambiguous update image: multiple .app bundles in `{}`",
+            dir.display()
+        ))),
+    }
+}
+
+/// Atomically swaps a macOS `.app` bundle with sibling staging and automatic rollback on failure.
+pub fn swap_app_bundle_with<C, R>(
+    new_bundle_src: &Path,
+    current_bundle: &Path,
+    exe_name: &str,
+    expected_id: &str,
+    mut copy_fn: C,
+    mut rename_fn: R,
+) -> Result<Option<PathBuf>, AppError>
+where
+    C: FnMut(&Path, &Path) -> Result<(), AppError>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    validate_app_bundle(new_bundle_src, exe_name, expected_id)?;
+    let cur_meta = std::fs::symlink_metadata(current_bundle)?;
+    if cur_meta.file_type().is_symlink() || !cur_meta.file_type().is_dir() {
+        return Err(AppError::validation(format!(
+            "refusing to replace non-directory or symlinked bundle `{}`",
+            current_bundle.display()
+        )));
+    }
+    let parent = current_bundle
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| AppError::validation("current bundle has no parent directory"))?;
+    let name = current_bundle
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| AppError::validation("current bundle has no file name"))?;
+    let suffix = format!("{}-{:x}", std::process::id(), now_epoch_ms());
+    let staged = parent.join(format!(".{name}.update-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+
+    std::fs::create_dir(&staged)?;
+    if let Err(err) = copy_fn(new_bundle_src, &staged) {
+        drop(std::fs::remove_dir_all(&staged));
+        return Err(err);
+    }
+    if let Err(err) = validate_app_bundle(&staged, exe_name, expected_id) {
+        drop(std::fs::remove_dir_all(&staged));
+        return Err(err);
+    }
+
+    if let Err(err) = rename_fn(current_bundle, &backup) {
+        drop(std::fs::remove_dir_all(&staged));
+        return Err(AppError::new(
+            if err.kind() == std::io::ErrorKind::PermissionDenied {
+                ErrorKind::Forbidden
+            } else {
+                ErrorKind::Internal
+            },
+            format!("failed moving current bundle aside: {err}"),
+        ));
+    }
+    if let Err(err) = rename_fn(&staged, current_bundle) {
+        drop(std::fs::rename(&backup, current_bundle));
+        drop(std::fs::remove_dir_all(&staged));
+        return Err(AppError::internal(format!(
+            "failed installing new bundle into `{}` (rolled back): {err}",
+            current_bundle.display()
+        )));
+    }
+
+    match std::fs::remove_dir_all(&backup) {
+        Ok(()) => Ok(None),
+        Err(_) => Ok(Some(backup)),
+    }
+}
+
+/// Best-effort startup cleanup pruning `<exe>.old`, stale `.Clustivo.app.old-*` backups,
+/// and aged `<cache_dir>/updates/clustivo-update-*` staging directories.
+pub fn cleanup_stale_update_artifacts(paths: &StandardPaths, current_exe: Option<&Path>) -> usize {
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+
+    if let Some(exe) = current_exe
+        && let Some(exe_name) = exe.file_name().and_then(|n| n.to_str())
+        && exe_name.to_ascii_lowercase().starts_with("clustivo")
+    {
+        let old_path = append_path_suffix(exe, ".old");
+        if let Ok(meta) = std::fs::symlink_metadata(&old_path)
+            && meta.file_type().is_file()
+            && std::fs::remove_file(&old_path).is_ok()
+        {
+            removed += 1;
+        }
+        if let Some(bundle) = enclosing_app_bundle(exe)
+            && let Some(parent) = bundle.parent()
+            && let Some(bname) = bundle.file_name().and_then(|n| n.to_str())
+        {
+            let old_prefix = format!(".{bname}.old-");
+            let stage_prefix = format!(".{bname}.update-");
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    if (fname.starts_with(&old_prefix) || fname.starts_with(&stage_prefix))
+                        && let Ok(meta) = entry.metadata()
+                        && meta.is_dir()
+                        && is_older_than(&meta, STALE_BUNDLE_BACKUP_MAX_AGE, now)
+                        && std::fs::remove_dir_all(entry.path()).is_ok()
+                    {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let updates_dir = paths.cache_dir.join("updates");
+    if let Ok(entries) = std::fs::read_dir(&updates_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_dir()
+                && (name.starts_with("clustivo-update-") || name.starts_with("clustivo-app-stage-"))
+                && is_older_than(&meta, STALE_UPDATE_DIR_MAX_AGE, now)
+                && std::fs::remove_dir_all(&path).is_ok()
+            {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn is_older_than(meta: &std::fs::Metadata, max_age: Duration, now: SystemTime) -> bool {
+    meta.modified()
+        .ok()
+        .is_some_and(|m| now.duration_since(m).is_ok_and(|age| age >= max_age))
+}
+
+enum WatchdogVerdict {
+    Healthy,
+    Crashed(String),
+}
+
+fn monitor_post_launch_watchdog(
+    child: &mut Child,
+    watchdog_duration: Duration,
+) -> Result<WatchdogVerdict, AppError> {
+    if watchdog_duration.is_zero() {
+        return Ok(WatchdogVerdict::Healthy);
+    }
+    let deadline = Instant::now() + watchdog_duration;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if status.success() {
+                return Ok(WatchdogVerdict::Healthy);
+            }
+            return Ok(WatchdogVerdict::Crashed(format!("exit status {status}")));
+        }
+        if Instant::now() >= deadline {
+            return Ok(WatchdogVerdict::Healthy);
+        }
+        std::thread::sleep(Duration::from_millis(25).min(deadline - Instant::now()));
+    }
+}
+
+fn spawn_relaunched_target(exe: &Path, args: &[String]) -> Result<Child, AppError> {
+    let mut cmd = if cfg!(target_os = "macos")
+        && exe
+            .to_string_lossy()
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .ends_with(".app")
+    {
+        let mut c = Command::new("/usr/bin/open");
+        c.arg("-n").arg(exe);
+        if !args.is_empty() {
+            c.arg("--args").args(args);
+        }
+        c
+    } else {
+        ensure_regular_non_symlink(exe, "relaunch_target")?;
+        let mut c = Command::new(exe);
+        c.args(args);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    configure_detached(&mut cmd);
+    cmd.spawn().map_err(|err| {
+        AppError::internal(format!(
+            "failed launching updated executable `{}`: {err}",
+            exe.display()
+        ))
+    })
+}
+
+#[cfg(unix)]
+fn wait_and_stop_parent_pid(pid: u32, timeout: Duration) -> Result<(), AppError> {
+    let Ok(raw_pid) = i32::try_from(pid) else {
+        return Ok(());
+    };
+    let term_at = Instant::now() + (timeout / 2);
+    let kill_at = Instant::now() + timeout;
+    let mut sent_term = false;
+
+    loop {
+        // SAFETY: `kill(pid, 0)` performs a POSIX liveness probe with no signal delivered.
+        let rc = unsafe { libc::kill(raw_pid, 0) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+        }
+        let now = Instant::now();
+        if !sent_term && now >= term_at {
+            // SAFETY: Escalating graceful termination to parent PID after half wait timeout.
+            unsafe {
+                let _ = libc::kill(raw_pid, libc::SIGTERM);
+            }
+            sent_term = true;
+        } else if now >= kill_at {
+            // SAFETY: Parent failed to exit within timeout; force-kill before file swap.
+            unsafe {
+                let _ = libc::kill(raw_pid, libc::SIGKILL);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(windows)]
+fn wait_and_stop_parent_pid(pid: u32, timeout: Duration) -> Result<(), AppError> {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    // SAFETY: OpenProcess opens the parent PID solely to wait for exit and terminate if hung.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+    if handle.is_null() {
+        return Ok(());
+    }
+    let wait_ms = u32::try_from(timeout.as_millis()).unwrap_or(10_000);
+    // SAFETY: `handle` is valid with PROCESS_SYNCHRONIZE access.
+    let rc = unsafe { WaitForSingleObject(handle, wait_ms) };
+    if rc != WAIT_OBJECT_0 {
+        // SAFETY: `handle` has PROCESS_TERMINATE access and timed out exiting gracefully.
+        unsafe {
+            TerminateProcess(handle, 1);
+        }
+    }
+    // SAFETY: Close valid Win32 handle before returning.
+    unsafe {
+        CloseHandle(handle);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+struct DmgMount {
+    mount_point: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DmgMount {
+    fn drop(&mut self) {
+        let mp = self.mount_point.to_string_lossy().into_owned();
+        for extra in [None, Some("-force")] {
+            let mut cmd = std_command_no_window("/usr/bin/hdiutil");
+            cmd.args(["detach", mp.as_str(), "-quiet"]);
+            if let Some(flag) = extra {
+                cmd.arg(flag);
+            }
+            if cmd.output().is_ok_and(|o| o.status.success()) {
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg_bundle(
+    dmg: &Path,
+    bundle: &Path,
+    exe_name: &str,
+) -> Result<Option<PathBuf>, AppError> {
+    use clustivo_types::CLUSTIVO_BUNDLE_ID;
+
+    ensure_regular_non_symlink(dmg, "pending_dmg")?;
+    let mount_root = tempfile::Builder::new().prefix("clustivo-dmg-").tempdir()?;
+    let attach_out = std_command_no_window("/usr/bin/hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-noautoopen",
+            "-mountrandom",
+        ])
+        .arg(mount_root.path())
+        .arg("-plist")
+        .arg(dmg)
+        .output()
+        .map_err(|e| AppError::internal(format!("failed running hdiutil attach: {e}")))?;
+    if !attach_out.status.success() {
+        return Err(AppError::internal(format!(
+            "hdiutil attach failed: {}",
+            String::from_utf8_lossy(&attach_out.stderr).trim()
+        )));
+    }
+    let mount_point = parse_hdiutil_mount_point_bytes(&attach_out.stdout)
+        .ok_or_else(|| AppError::validation("hdiutil attach returned no mount-point"))?;
+    let mount = DmgMount { mount_point };
+
+    let preferred = bundle.file_name().map(|n| n.to_string_lossy().into_owned());
+    let new_app = find_app_bundle_in_dir(&mount.mount_point, preferred.as_deref())
+        .or_else(|_| find_app_bundle_in_dir(&mount.mount_point, Some("Clustivo.app")))?;
+    validate_app_bundle(&new_app, exe_name, CLUSTIVO_BUNDLE_ID)?;
+
+    let ditto_copy = |src: &Path, dst: &Path| -> Result<(), AppError> {
+        let out = std_command_no_window("/usr/bin/ditto")
+            .arg("--")
+            .arg(src)
+            .arg(dst)
+            .output()
+            .map_err(|e| AppError::internal(format!("failed running ditto: {e}")))?;
+        if !out.status.success() {
+            return Err(AppError::internal(format!(
+                "ditto failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            )));
+        }
+        Ok(())
+    };
+
+    let swap_res = swap_app_bundle_with(
+        &new_app,
+        bundle,
+        exe_name,
+        CLUSTIVO_BUNDLE_ID,
+        ditto_copy,
+        |a, b| std::fs::rename(a, b),
+    );
+    let backup = match swap_res {
+        Ok(b) => b,
+        Err(err) if err.kind == ErrorKind::Forbidden => {
+            swap_app_bundle_privileged(&new_app, bundle)?;
+            validate_app_bundle(bundle, exe_name, CLUSTIVO_BUNDLE_ID)?;
+            None
+        }
+        Err(err) => return Err(err),
+    };
+    drop(mount);
+    drop(
+        std_command_no_window("/usr/bin/xattr")
+            .args(["-dr", "com.apple.quarantine"])
+            .arg(bundle)
+            .output(),
+    );
+    Ok(backup)
+}
+
+#[cfg(target_os = "macos")]
+fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), AppError> {
+    let parent = bundle
+        .parent()
+        .ok_or_else(|| AppError::validation("app bundle has no parent directory"))?;
+    let name = bundle
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| AppError::validation("app bundle has no file name"))?;
+    let suffix = format!("{}-{:x}", std::process::id(), now_epoch_ms());
+    let staged = parent.join(format!(".{name}.update-{suffix}"));
+    let backup = parent.join(format!(".{name}.old-{suffix}"));
+    let script = [
+        "on run argv",
+        "set srcApp to quoted form of (item 1 of argv)",
+        "set dstApp to quoted form of (item 2 of argv)",
+        "set stageApp to quoted form of (item 3 of argv)",
+        "set backupApp to quoted form of (item 4 of argv)",
+        "do shell script \"/usr/bin/ditto \" & srcApp & \" \" & stageApp & \" || { /bin/rm -rf \" & stageApp & \"; exit 1; }; /bin/mv \" & dstApp & \" \" & backupApp & \" || { /bin/rm -rf \" & stageApp & \"; exit 1; }; if /bin/mv \" & stageApp & \" \" & dstApp & \"; then /bin/rm -rf \" & backupApp & \"; else /bin/mv \" & backupApp & \" \" & dstApp & \"; /bin/rm -rf \" & stageApp & \"; exit 1; fi\" with prompt \"Clustivo needs administrator access to install the update.\" with administrator privileges",
+        "end run",
+    ];
+    let mut cmd = std_command_no_window("/usr/bin/osascript");
+    for line in script {
+        cmd.arg("-e").arg(line);
+    }
+    cmd.arg("--")
+        .arg(new_app)
+        .arg(bundle)
+        .arg(&staged)
+        .arg(&backup);
+    let out = cmd
+        .output()
+        .map_err(|e| AppError::internal(format!("failed launching osascript: {e}")))?;
+    if !out.status.success() {
+        return Err(AppError::forbidden(format!(
+            "administrator authorization for updating `{}` failed: {}",
+            bundle.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn install_macos_dmg_bundle(
+    dmg: &Path,
+    _bundle: &Path,
+    _exe_name: &str,
+) -> Result<Option<PathBuf>, AppError> {
+    Err(AppError::unsupported(format!(
+        "macOS .dmg `{}` can only be installed on macOS",
+        dmg.display()
+    )))
+}
+
+#[cfg(windows)]
+fn run_windows_msi_direct(msi: &Path) -> Result<(), AppError> {
+    let status = std_command_no_window("msiexec.exe")
+        .arg("/i")
+        .arg(msi)
+        .arg("/passive")
+        .arg("/norestart")
+        .status()
+        .map_err(|e| AppError::internal(format!("failed launching msiexec.exe: {e}")))?;
+    let code = status.code().unwrap_or(-1);
+    if code == 0 || code == 3010 {
+        Ok(())
+    } else {
+        Err(AppError::internal(format!(
+            "msiexec.exe exited with code {code}"
+        )))
+    }
+}
+
+#[cfg(unix)]
+fn configure_detached(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+}
+
+#[cfg(windows)]
+fn configure_detached(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut os: OsString = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn default_backup_path(target: &Path) -> Option<PathBuf> {
+    let name = target.file_name()?.to_string_lossy();
+    let mut backup = target.to_path_buf();
+    backup.set_file_name(format!("{name}.old"));
+    Some(backup)
+}
+
+fn ensure_regular_non_symlink(path: &Path, role: &str) -> Result<(), AppError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|err| {
+        AppError::validation(format!("{role} `{}` unavailable: {err}", path.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing non-regular or symlinked {role} `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_executable_mode(path: &Path) -> Result<(), AppError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(path)?.permissions().mode();
+    if (mode & 0o111) == 0 {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o755))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn clamp_file_0600(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    drop(std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(0o600),
+    ));
+}
+
+#[cfg(not(unix))]
+fn clamp_file_0600(_path: &Path) {}
+
+#[cfg(unix)]
+fn clamp_dir_0700(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    drop(std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(0o700),
+    ));
+}
+
+#[cfg(not(unix))]
+fn clamp_dir_0700(_path: &Path) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn compile_mock_bin(dir: &Path, name: &str, ver: &str, exit_code: i32) -> PathBuf {
+        let rs = dir.join(format!("{name}.rs"));
+        let exe_name = if cfg!(windows) {
+            format!("{name}.exe")
+        } else {
+            name.to_owned()
+        };
+        let out_bin = dir.join(exe_name);
+        let src = format!(
+            r#"
+fn main() {{
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {{
+        println!("clustivo {ver}");
+        return;
+    }}
+    let code: i32 = {exit_code};
+    if code != 0 {{
+        std::process::exit(code);
+    }}
+}}
+"#
+        );
+        std::fs::write(&rs, src).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+        let out = Command::new(rustc)
+            .args(["--edition", "2021"])
+            .arg(&rs)
+            .arg("-o")
+            .arg(&out_bin)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out_bin
+    }
+
+    #[test]
+    fn trampoline_healthy_swap_confirm_and_crash_rollback_state_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let bin_dir = tmp.path().join("bin");
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let v1_bin = compile_mock_bin(&bin_dir, "clustivo", "0.1.0", 0);
+        let v2_good = compile_mock_bin(&stage_dir, "clustivo_good", "0.2.0", 0);
+
+        // 1. Healthy swap -> AppliedUnverified -> confirm_post_update_boot -> Confirmed
+        let manifest = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: state_dir.clone(),
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: "a".repeat(64),
+            origin: InstallOrigin::StandaloneBinary {
+                exe_path: v1_bin.to_string_lossy().into_owned(),
+            },
+            staged_binary: v2_good,
+            target_binary: v1_bin.clone(),
+            relaunch_target: Some(v1_bin.clone()),
+            relaunch_args: vec!["--post-update-handoff".to_owned()],
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: None,
+            run_smoke_probe: true,
+            already_swapped: false,
+        })
+        .unwrap();
+        assert_eq!(manifest.state, RollbackState::PendingSwap);
+
+        let mpath = handoff_manifest_path(&state_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&mpath).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "handoff manifest must be 0o600");
+        }
+
+        // Clear parent_pid to 0 so trampoline skips waiting on current test process
+        let mut m_no_parent = read_handoff_manifest(&mpath).unwrap().unwrap();
+        m_no_parent.parent_pid = 0;
+        write_handoff_manifest_atomic(&mpath, &m_no_parent).unwrap();
+
+        let outcome = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(200),
+                crash_watchdog_duration: Duration::from_millis(150),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.state, RollbackState::AppliedUnverified);
+
+        let ver_out = Command::new(&v1_bin).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&ver_out.stdout).contains("0.2.0"));
+
+        let confirmed = confirm_post_update_boot(&state_dir).unwrap().unwrap();
+        assert_eq!(confirmed.state, RollbackState::Confirmed);
+
+        // 2. Crash-on-boot triggers automatic .old rollback -> RolledBack (back to 0.2.0!)
+        let v3_crash = compile_mock_bin(&stage_dir, "clustivo_crash", "0.3.0", 42);
+        let mut crash_manifest = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: state_dir.clone(),
+            previous_version: "0.2.0".to_owned(),
+            target_version: "0.3.0".to_owned(),
+            sha256_verified: "b".repeat(64),
+            origin: InstallOrigin::StandaloneBinary {
+                exe_path: v1_bin.to_string_lossy().into_owned(),
+            },
+            staged_binary: v3_crash,
+            target_binary: v1_bin.clone(),
+            relaunch_target: Some(v1_bin.clone()),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: None,
+            run_smoke_probe: true,
+            already_swapped: false,
+        })
+        .unwrap();
+        crash_manifest.parent_pid = 0;
+        write_handoff_manifest_atomic(&mpath, &crash_manifest).unwrap();
+
+        let rolled = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(200),
+                crash_watchdog_duration: Duration::from_millis(400),
+            },
+        )
+        .unwrap();
+        assert_eq!(rolled.state, RollbackState::RolledBack);
+
+        let restored_out = Command::new(&v1_bin).arg("--version").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&restored_out.stdout).contains("0.2.0"),
+            "binary should be restored to v0.2.0 after v0.3.0 crash"
+        );
+    }
+
+    #[test]
+    fn single_instance_lock_retry_succeeds_after_backoff() {
+        let mut attempts = 0usize;
+        let mut slept = Vec::new();
+        let acquired = acquire_single_instance_with_retry(
+            POST_UPDATE_LOCK_RETRY_MAX,
+            || {
+                attempts += 1;
+                attempts >= 3
+            },
+            |d| slept.push(d),
+        );
+        assert!(acquired);
+        assert_eq!(attempts, 3);
+        assert_eq!(slept.len(), 2);
+    }
+
+    #[test]
+    fn trampoline_fails_closed_on_missing_dmg_or_self_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let target_bin = bin_dir.join("clustivo");
+        std::fs::write(&target_bin, b"original-v1").unwrap();
+
+        // 1. MacAppBundle without pending_dmg must fail closed rather than self-copying target_bin
+        let mut mac_manifest = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: state_dir.clone(),
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: "c".repeat(64),
+            origin: InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            staged_binary: target_bin.clone(),
+            target_binary: target_bin.clone(),
+            relaunch_target: Some(PathBuf::from("/Applications/Clustivo.app")),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: Some(PathBuf::from("/Applications/Clustivo.app")),
+            run_smoke_probe: false,
+            already_swapped: false,
+        })
+        .unwrap();
+        mac_manifest.parent_pid = 0;
+        let mpath = handoff_manifest_path(&state_dir);
+        write_handoff_manifest_atomic(&mpath, &mac_manifest).unwrap();
+        let err = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(50),
+                crash_watchdog_duration: Duration::from_millis(50),
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("pending_dmg"), "got: {err}");
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"original-v1");
+
+        // 2. StandaloneBinary where staged_binary == target_binary fails closed
+        let mut self_copy = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: state_dir.clone(),
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: "d".repeat(64),
+            origin: InstallOrigin::StandaloneBinary {
+                exe_path: target_bin.to_string_lossy().into_owned(),
+            },
+            staged_binary: target_bin.clone(),
+            target_binary: target_bin.clone(),
+            relaunch_target: Some(target_bin.clone()),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: None,
+            run_smoke_probe: false,
+            already_swapped: false,
+        })
+        .unwrap();
+        self_copy.parent_pid = 0;
+        write_handoff_manifest_atomic(&mpath, &self_copy).unwrap();
+        let err = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(50),
+                crash_watchdog_duration: Duration::from_millis(50),
+            },
+        )
+        .unwrap_err();
+        assert!(err.message.contains("self-copy"), "got: {err}");
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"original-v1");
+    }
+}

@@ -14,13 +14,27 @@ workspace = true
 [dependencies]
 clustivo-types = { workspace = true }
 directories = { workspace = true }
+ed25519-dalek = { workspace = true }
+flate2 = { workspace = true }
 keyring = { workspace = true }
+lzma-rust2 = { workspace = true }
 rusqlite = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+tar = { workspace = true }
 tempfile = { workspace = true }
+thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "rt", "time"] }
+tokio-util = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
+ureq = { workspace = true }
 which = { workspace = true }
 zeroize = { workspace = true }
+zip = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true }

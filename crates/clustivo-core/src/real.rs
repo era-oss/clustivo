@@ -49,6 +49,7 @@ use crate::real_helpers::{
     load_sanitizer_suppressions, strip_volatile_yaml_fields,
 };
 use crate::safety::{MutationAction, SafetyGuard};
+use crate::updater::UpdateEngine;
 
 type HelmCacheKey = (String, String, u32);
 
@@ -82,6 +83,7 @@ pub struct RealCoreBackend {
     pf_cancels: RwLock<BTreeMap<PortForwardId, CancellationToken>>,
     term_cancels: RwLock<BTreeMap<TerminalSessionId, CancellationToken>>,
     debug_pods: RwLock<BTreeMap<TerminalSessionId, DebugPodCleanup>>,
+    updater: Arc<UpdateEngine>,
 }
 
 impl Drop for RealCoreBackend {
@@ -110,6 +112,7 @@ impl RealCoreBackend {
         let config = load_config_or_default(&paths)?;
         let store = Arc::new(LocalStore::open(&paths)?);
         let profile = detect_platform_profile();
+        let updater = Arc::new(UpdateEngine::new(&profile));
         let pool = ClusterPool::with_rate_limit(config.api_qps, config.api_burst);
         Ok(Self {
             paths,
@@ -133,6 +136,7 @@ impl RealCoreBackend {
             pf_cancels: RwLock::new(BTreeMap::new()),
             term_cancels: RwLock::new(BTreeMap::new()),
             debug_pods: RwLock::new(BTreeMap::new()),
+            updater,
         })
     }
 
@@ -2382,6 +2386,96 @@ impl CoreBackend for RealCoreBackend {
             CoreCommand::StartMcpServer => self.handle_start_mcp_server(&events).await,
             CoreCommand::StopMcpServer => self.handle_stop_mcp_server(&events).await,
             CoreCommand::McpServerStatus => self.handle_mcp_server_status(&events).await,
+
+            // --- Auto-Updater (F-17) ---
+            CoreCommand::CheckForUpdates { force } => {
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(
+                            clustivo_types::UpdateState::Checking,
+                        )))
+                        .await,
+                );
+                let updater = Arc::clone(&self.updater);
+                let paths = self.paths.clone();
+                let profile = self.profile.clone();
+                let settings = self.config().update_settings;
+                let cancel_bg = cancel.clone();
+                let state = tokio::task::spawn_blocking(move || {
+                    updater.check_for_updates(&paths, &profile, &settings, force, &cancel_bg)
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("update check task join error: {e}")))??;
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::DownloadAndStageUpdate => {
+                let updater = Arc::clone(&self.updater);
+                let paths = self.paths.clone();
+                let profile = self.profile.clone();
+                let cancel_bg = cancel.clone();
+                let events_bg = events.clone();
+                let state = tokio::task::spawn_blocking(move || {
+                    let mut on_progress = |progress: clustivo_types::UpdateProgress| {
+                        drop(events_bg.blocking_send(CoreEvent::UpdateDownloadProgress(progress)));
+                    };
+                    updater.download_and_stage(&paths, &profile, &cancel_bg, &mut on_progress)
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("update stage task join error: {e}")))??;
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::ApplyStagedUpdate => {
+                let active_terms = self.term_cancels.read().map(|g| g.len()).unwrap_or(0);
+                let active_pfs = self.pf_cancels.read().map(|g| g.len()).unwrap_or(0);
+                let (handoff_path, active_sessions_warning) =
+                    self.updater
+                        .apply_staged_update(&self.paths, active_terms, active_pfs)?;
+                drop(
+                    events
+                        .send(CoreEvent::UpdateReadyToRelaunch {
+                            handoff_path,
+                            active_sessions_warning,
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::SkipUpdateVersion { version } => {
+                let mut next_cfg = self.config();
+                let norm = crate::updater::strip_v_prefix(&version).to_owned();
+                next_cfg.update_settings.skipped_version = (!norm.is_empty()).then_some(norm);
+                save_config_atomic(&self.paths, &next_cfg)?;
+                self.replace_in_memory_config(next_cfg);
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(
+                            clustivo_types::UpdateState::UpToDate {
+                                current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                checked_at_epoch_ms: Some(current_epoch_ms()),
+                                from_cache: true,
+                            },
+                        )))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::SetUpdateSettings { settings } => {
+                let mut next_cfg = self.config();
+                next_cfg.update_settings = settings;
+                save_config_atomic(&self.paths, &next_cfg)?;
+                self.replace_in_memory_config(next_cfg);
+                Ok(())
+            }
         }
     }
 

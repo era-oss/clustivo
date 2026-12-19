@@ -800,6 +800,11 @@ pub struct GuiState {
     /// Optional fixed clock timestamp used by deterministic preview scenes & tests.
     pub reference_now_ms: Option<i64>,
 
+    // Auto-Updater (F-17)
+    pub update_state: clustivo_types::UpdateState,
+    pub update_progress: Option<clustivo_types::UpdateProgress>,
+    pub pending_update_relaunch: Option<(String, Option<String>)>,
+
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
@@ -873,6 +878,9 @@ impl GuiState {
             active_task_count: 0,
             state_revision: 1,
             reference_now_ms: None,
+            update_state: clustivo_types::UpdateState::Idle,
+            update_progress: None,
+            pending_update_relaunch: None,
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -2396,6 +2404,18 @@ impl GuiState {
             CoreEvent::MetricsUpdated { cluster_id, series } => {
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.metrics = series;
+            }
+            CoreEvent::UpdateStateChanged(state) => {
+                self.update_state = *state;
+            }
+            CoreEvent::UpdateDownloadProgress(progress) => {
+                self.update_progress = Some(progress);
+            }
+            CoreEvent::UpdateReadyToRelaunch {
+                handoff_path,
+                active_sessions_warning,
+            } => {
+                self.pending_update_relaunch = Some((handoff_path, active_sessions_warning));
             }
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);

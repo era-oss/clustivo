@@ -20,6 +20,7 @@ pub mod resource;
 pub mod sanitizer;
 pub mod terminal;
 pub mod topology;
+pub mod update;
 
 pub use command::{CoreCommand, CoreEvent};
 pub use config::{
@@ -91,6 +92,12 @@ pub use topology::{
     ReachabilityCell, ReachabilityMatrix, ReachabilityVerdict, RegionTopologyGroup, ResourceRatio,
     TopologyEdge, TopologyGraph, TopologyGroupBox, TopologyLayoutKind, TopologyNode,
     TopologyRelationKind, XRayTreeNode, ZoneTopologyGroup,
+};
+pub use update::{
+    CLUSTIVO_BUNDLE_ID, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
+    DEFAULT_UPDATE_REPO, InstallOrigin, ReleaseAsset, RollbackState, UpdateChannel,
+    UpdateHandoffManifest, UpdateProgress, UpdateReleaseInfo, UpdateSettings, UpdateStage,
+    UpdateState,
 };
 
 #[cfg(test)]

@@ -24,7 +24,14 @@ clustivo-platform = { workspace = true }
 clustivo-terminal = { workspace = true }
 clustivo-types = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process"] }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "sync",
+  "time",
+  "net",
+  "io-util",
+  "process",
+] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
 

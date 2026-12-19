@@ -22,6 +22,7 @@ pub enum ErrorKind {
     Terminal,
     Storage,
     Keychain,
+    UpdateCheckUnavailable,
     Cancelled,
     Unsupported,
     #[default]
@@ -92,6 +93,11 @@ impl AppError {
     #[must_use]
     pub fn keychain(msg: impl Into<String>) -> Self {
         Self::new(ErrorKind::Keychain, msg)
+    }
+
+    #[must_use]
+    pub fn update_check_unavailable(msg: impl Into<String>) -> Self {
+        Self::new(ErrorKind::UpdateCheckUnavailable, msg)
     }
 
     #[must_use]

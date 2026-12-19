@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::ClusterId;
 use crate::ops::AppProject;
+use crate::update::UpdateSettings;
 
 /// Supported UI languages (Layer 2.5 `clustivo-i18n` guarantees 100% key parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -414,6 +415,8 @@ pub struct AppConfig {
     pub kube_binary_overrides: BTreeMap<ClusterId, KubeBinaryOverride>,
     #[serde(default)]
     pub app_projects: Vec<AppProject>,
+    #[serde(default)]
+    pub update_settings: UpdateSettings,
 }
 
 impl Default for AppConfig {
@@ -458,6 +461,7 @@ impl Default for AppConfig {
             tray_enabled: false,
             kube_binary_overrides: BTreeMap::new(),
             app_projects: Vec::new(),
+            update_settings: UpdateSettings::default(),
         }
     }
 }

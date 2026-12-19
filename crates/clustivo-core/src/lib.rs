@@ -18,6 +18,7 @@ mod real_helpers;
 mod real_ops;
 pub mod safety;
 pub mod security;
+pub mod updater;
 pub mod wasm_abi;
 
 use async_trait::async_trait;
@@ -53,6 +54,13 @@ pub use safety::{ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,
     parse_trivy_cli_json, parse_trivy_operator_crd, run_trivy_cli_scan,
+};
+pub use updater::{
+    ConditionalReleaseFetch, UpdateEngine, UpdateInstallPlan, build_active_sessions_warning,
+    check_github_release_cached_with, host_dist_target_triple, interpret_github_http_response,
+    is_newer_version, parse_github_releases_json_for_channel, plan_update_install,
+    select_bundle_asset, select_checksum_url, select_minisig_url,
+    strip_release_install_boilerplate, strip_v_prefix,
 };
 pub use wasm_abi::{
     CLUSTIVO_WASM_ABI_VERSION, LoadedWasmExtension, MAX_WASM_MODULE_BYTES, WASM_BINARY_VERSION_1,

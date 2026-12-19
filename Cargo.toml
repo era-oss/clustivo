@@ -16,8 +16,8 @@ members = [
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-license = "Apache-2.0"
-repository = "https://github.com/clustivo/clustivo"
+license = "GPL-3.0-only"
+repository = "https://github.com/era-oss/clustivo"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
@@ -67,6 +67,14 @@ rustls = { version = "0.23.49", default-features = false, features = [
   "tls12",
 ] }
 rustls-pki-types = { version = "1.16", features = ["std", "alloc"] }
+ed25519-dalek = { version = "3.0.0", default-features = false, features = [
+  "alloc",
+  "zeroize",
+] }
+ureq = { version = "3.6.0", default-features = false, features = [
+  "rustls",
+  "platform-verifier",
+] }
 keyring = "4.2.0"
 zeroize = "1.9.2"
 
@@ -82,9 +90,12 @@ bytes = "1.12.1"
 dashmap = "6.2.1"
 lru = "0.19.0"
 
-# Helm / YAML / JSON / Diff / Search / Graph
+# Helm / YAML / JSON / Diff / Search / Graph / Archives
 base64 = "0.23.1"
 flate2 = "1.1.11"
+lzma-rust2 = "0.26.1"
+tar = { version = "0.4.47", default-features = false }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 serde-saphyr = "3.1.0"
@@ -100,6 +111,11 @@ memchr = "2.8.4"
 regex = "1.13.2"
 
 # Local State, OS, Errors & Observability
+libc = "0.2.191"
+windows-sys = { version = "0.101.0", features = [
+  "Win32_Foundation",
+  "Win32_System_Threading",
+] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 toml = "1.2.3"
 directories = "6.0.0"

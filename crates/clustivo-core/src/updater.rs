@@ -1,0 +1,1612 @@
+//! Layer 2 cross-platform fail-closed auto-updater engine (`F-17`):
+//! - GitHub Releases discovery (`era-oss/clustivo`) with SemVer 2.0.0 §11.4.3 `Stable`/`Beta` channels
+//! - 12-hour atomic JSON cache + HTTP `If-None-Match` (`304 Not Modified`) + rate-limit formatting
+//! - Silent offline throttling (`ErrorKind::UpdateCheckUnavailable`) & `CLUSTIVO_NO_UPDATE_CHECK` opt-out
+//! - Fail-closed Ed25519 Minisign + streaming SHA-256 + safe archive extraction + pure-Rust trampoline handoff
+//! - K8s active-session warning check before restart (terminals & port-forwards)
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use clustivo_platform::updater::crypto::{
+    MAX_SELF_UPDATE_DOWNLOAD_BYTES, Sha256Hasher, compiled_release_minisign_pubkey,
+    extract_binary_from_archive_file_to_path, is_elf_payload, is_msi_payload,
+    parse_sha256_checksum, read_file_head, verify_download, verify_sha256sums_minisig,
+};
+use clustivo_platform::updater::http::{
+    HttpClientError, HttpRequestOptions, execute as http_execute,
+    stream_to_writer as http_stream_to_writer, validate_https_update_url,
+};
+use clustivo_platform::updater::origin::detect_install_origin;
+use clustivo_platform::updater::trampoline::{
+    StageUpdateRequest, handoff_manifest_path, read_handoff_manifest,
+    spawn_staged_update_trampoline, stage_and_verify_update,
+};
+use clustivo_platform::{StandardPaths, write_export_file_atomic};
+use clustivo_types::{
+    AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin, OsKind,
+    PlatformProfile, ReleaseAsset, UpdateChannel, UpdateProgress, UpdateReleaseInfo,
+    UpdateSettings, UpdateStage, UpdateState,
+};
+use tokio_util::sync::CancellationToken;
+
+const UPDATE_CHECK_CACHE_FILENAME: &str = "update_check_cache.json";
+const MAX_NOTES_EXCERPT_CHARS: usize = 4096;
+const GITHUB_API_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const CHECKSUM_DOC_MAX_BYTES: u64 = 1024 * 1024;
+const MINISIG_DOC_MAX_BYTES: u64 = 64 * 1024;
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+
+/// Strips a single leading `v`/`V` prefix and outer whitespace from a version string.
+#[must_use]
+pub fn strip_v_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+struct ParsedSemver<'a> {
+    triple: (u64, u64, u64),
+    prerelease: Option<&'a str>,
+}
+
+fn split_semver_parts(raw: &str) -> Option<ParsedSemver<'_>> {
+    let without_v = strip_v_prefix(raw);
+    let without_build = without_v.split('+').next().unwrap_or(without_v);
+    let (core, prerelease) = match without_build.split_once('-') {
+        Some((c, p)) => {
+            let trimmed = p.trim();
+            (c, (!trimmed.is_empty()).then_some(trimmed))
+        }
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(ParsedSemver {
+        triple: (major, minor, patch),
+        prerelease,
+    })
+}
+
+fn compare_prerelease_ident(a: &str, b: &str) -> Ordering {
+    match (a.parse::<u64>(), b.parse::<u64>()) {
+        (Ok(na), Ok(nb)) => na.cmp(&nb),
+        // SemVer 2.0.0 §11.4.3: numeric identifiers always have lower precedence than non-numeric.
+        (Ok(_), Err(_)) => Ordering::Less,
+        (Err(_), Ok(_)) => Ordering::Greater,
+        (Err(_), Err(_)) => a.cmp(b),
+    }
+}
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(pa), Some(pb)) => {
+            let mut ia = pa.split('.');
+            let mut ib = pb.split('.');
+            loop {
+                match (ia.next(), ib.next()) {
+                    (None, None) => return Ordering::Equal,
+                    (None, Some(_)) => return Ordering::Less,
+                    (Some(_), None) => return Ordering::Greater,
+                    (Some(sa), Some(sb)) => {
+                        let ord = compare_prerelease_ident(sa, sb);
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Parses a SemVer `major.minor.patch` triple from `raw`.
+#[must_use]
+pub fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    split_semver_parts(raw).map(|p| p.triple)
+}
+
+/// Returns `true` if `latest` is strictly newer than `current` per SemVer 2.0.0 §11.4.3.
+#[must_use]
+pub fn is_newer_version(current: &str, latest: &str) -> bool {
+    let Some(cur) = split_semver_parts(current) else {
+        return false;
+    };
+    let Some(lat) = split_semver_parts(latest) else {
+        return false;
+    };
+    match lat.triple.cmp(&cur.triple) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => compare_prerelease(lat.prerelease, cur.prerelease) == Ordering::Greater,
+    }
+}
+
+/// Maps the detected [`PlatformProfile`] OS & CPU arch to a `cargo-dist` target triple.
+#[must_use]
+pub fn host_dist_target_triple(profile: &PlatformProfile) -> Option<&'static str> {
+    let is_arm64 = match profile.arch.to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" | "x64" => false,
+        "aarch64" | "arm64" => true,
+        _ => return None,
+    };
+    match profile.os {
+        OsKind::Linux => Some(if is_arm64 {
+            "aarch64-unknown-linux-gnu"
+        } else {
+            "x86_64-unknown-linux-gnu"
+        }),
+        OsKind::MacOs => Some(if is_arm64 {
+            "aarch64-apple-darwin"
+        } else {
+            "x86_64-apple-darwin"
+        }),
+        OsKind::Windows => Some(if is_arm64 {
+            "aarch64-pc-windows-msvc"
+        } else {
+            "x86_64-pc-windows-msvc"
+        }),
+        OsKind::Other => None,
+    }
+}
+
+fn is_checksum_or_sig_asset(lower: &str) -> bool {
+    lower.ends_with(".sha256")
+        || lower.ends_with(".sha256sum")
+        || lower.ends_with(".sha512")
+        || lower.ends_with(".sig")
+        || lower.ends_with(".minisig")
+        || lower.ends_with(".asc")
+        || lower.ends_with(".cosign.bundle")
+        || lower.ends_with(".pub")
+        || lower.ends_with(".spdx.json")
+        || lower.ends_with(".cdx.json")
+}
+
+fn is_archive_asset(lower: &str) -> bool {
+    lower.ends_with(".tar.xz")
+        || lower.ends_with(".txz")
+        || lower.ends_with(".tar.gz")
+        || lower.ends_with(".tgz")
+        || lower.ends_with(".tar")
+        || lower.ends_with(".zip")
+}
+
+fn is_installer_script(lower: &str) -> bool {
+    lower.ends_with(".sh") || lower.ends_with(".ps1")
+}
+
+fn is_desktop_bundle_asset(lower: &str) -> bool {
+    lower.ends_with(".dmg")
+        || lower.ends_with(".appimage")
+        || lower.ends_with(".msi")
+        || lower.ends_with(".pkg")
+        || lower.ends_with(".deb")
+        || lower.ends_with(".rpm")
+}
+
+fn is_manifest_checksum_name(lower: &str) -> bool {
+    matches!(
+        lower,
+        "sha256sums"
+            | "sha256sums.txt"
+            | "sha256sum.txt"
+            | "sha256.sum"
+            | "sha256.txt"
+            | "checksums.txt"
+    )
+}
+
+/// Returns `true` when `assets` publishes `<checksum_name>.minisig` (case-insensitive).
+#[must_use]
+pub fn has_matching_minisig_asset(assets: &[ReleaseAsset], checksum_name: &str) -> bool {
+    let trimmed = checksum_name.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let expected = format!("{}.minisig", trimmed.to_ascii_lowercase());
+    assets
+        .iter()
+        .any(|a| a.name.trim().to_ascii_lowercase() == expected)
+}
+
+/// Returns the `.minisig` asset URL strictly paired with the exact checksum filename in `sha256_url`.
+#[must_use]
+pub fn select_minisig_url(assets: &[ReleaseAsset], sha256_url: &str) -> Option<String> {
+    let checksum_file = sha256_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .rsplit('/')
+        .next()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if checksum_file.is_empty() {
+        return None;
+    }
+    let exact = format!("{checksum_file}.minisig");
+    assets
+        .iter()
+        .find(|a| a.name.trim().to_ascii_lowercase() == exact)
+        .map(|a| a.url.clone())
+}
+
+/// Selects the best checksum URL for `asset_name`, preferring checksum documents that publish a
+/// matching `.minisig` signature before falling back to unsigned checksums.
+#[must_use]
+pub fn select_checksum_url(assets: &[ReleaseAsset], asset_name: &str) -> Option<String> {
+    let exact_sha = format!("{asset_name}.sha256");
+    let exact_sum = format!("{asset_name}.sha256sum");
+    let find_matching = |require_minisig: bool| -> Option<String> {
+        let sig_ok = |name: &str| !require_minisig || has_matching_minisig_asset(assets, name);
+        assets
+            .iter()
+            .find(|a| (a.name == exact_sha || a.name == exact_sum) && sig_ok(&a.name))
+            .or_else(|| {
+                assets.iter().find(|a| {
+                    is_manifest_checksum_name(&a.name.to_ascii_lowercase()) && sig_ok(&a.name)
+                })
+            })
+            .map(|a| a.url.clone())
+    };
+    find_matching(true).or_else(|| find_matching(false))
+}
+
+/// Selects a desktop bundle asset (`.dmg`, `.AppImage`, `.msi`) matching `target_triple` and `ext`.
+#[must_use]
+pub fn select_bundle_asset<'a>(
+    assets: &'a [ReleaseAsset],
+    prefixes: &[&str],
+    target_triple: &str,
+    extension: &str,
+) -> Option<&'a ReleaseAsset> {
+    let ext = extension.to_ascii_lowercase();
+    for prefix in prefixes {
+        if let Some(hit) = assets.iter().find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            lower.starts_with(prefix)
+                && a.name.contains(target_triple)
+                && lower.ends_with(&ext)
+                && !is_checksum_or_sig_asset(&lower)
+        }) {
+            return Some(hit);
+        }
+    }
+    None
+}
+
+/// Strips CI-appended installation/supply-chain boilerplate from release notes before UI rendering.
+#[must_use]
+pub fn strip_release_install_boilerplate(raw: &str) -> &str {
+    let mut offset = 0usize;
+    let mut last_non_empty: Option<(usize, &str)> = None;
+    for segment in raw.split_inclusive('\n') {
+        let line_start = offset;
+        offset += segment.len();
+        let trimmed = segment.trim_end_matches(['\r', '\n']).trim();
+        if trimmed.starts_with("## Installation, License & Supply-Chain Verification Notes")
+            || trimmed.starts_with("## Desktop GUI Installation")
+        {
+            let cut = match last_non_empty {
+                Some((hr_start, "---" | "***" | "___")) => hr_start,
+                _ => line_start,
+            };
+            return raw[..cut].trim();
+        }
+        if !trimmed.is_empty() {
+            last_non_empty = Some((line_start, trimmed));
+        }
+    }
+    raw.trim()
+}
+
+fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
+    let trimmed = strip_release_install_boilerplate(body?);
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= MAX_NOTES_EXCERPT_CHARS {
+        return Some(trimmed.to_owned());
+    }
+    let mut prefix: String = trimmed.chars().take(MAX_NOTES_EXCERPT_CHARS).collect();
+    if let Some(last_nl) = prefix.rfind('\n')
+        && last_nl >= prefix.len() / 2
+    {
+        prefix.truncate(last_nl);
+    }
+    Some(format!("{}\n\n...", prefix.trim_end()))
+}
+
+/// Parses GitHub Releases JSON (single release object or releases array) honoring `channel`.
+pub fn parse_github_releases_json_for_channel(
+    raw: &str,
+    current_version: &str,
+    target_triple: &str,
+    channel: UpdateChannel,
+) -> Result<UpdateReleaseInfo, AppError> {
+    let val: serde_json::Value = serde_json::from_str(raw.trim())
+        .map_err(|e| AppError::validation(format!("failed parsing GitHub release JSON: {e}")))?;
+    match val {
+        serde_json::Value::Object(ref obj) => {
+            if obj.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+                return Err(AppError::validation("GitHub release is marked as draft"));
+            }
+            if channel == UpdateChannel::Stable
+                && obj.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+            {
+                return Err(AppError::validation(
+                    "GitHub release is a prerelease and channel is Stable",
+                ));
+            }
+            parse_single_release_object(obj, current_version, target_triple, channel)
+        }
+        serde_json::Value::Array(items) => {
+            let mut best: Option<UpdateReleaseInfo> = None;
+            for item in items {
+                let Some(obj) = item.as_object() else {
+                    continue;
+                };
+                if obj.get("draft").and_then(serde_json::Value::as_bool) == Some(true) {
+                    continue;
+                }
+                if channel == UpdateChannel::Stable
+                    && obj.get("prerelease").and_then(serde_json::Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                let Ok(parsed) =
+                    parse_single_release_object(obj, current_version, target_triple, channel)
+                else {
+                    continue;
+                };
+                let replace = match &best {
+                    None => true,
+                    Some(prev) => is_newer_version(&prev.latest_version, &parsed.latest_version),
+                };
+                if replace {
+                    best = Some(parsed);
+                }
+            }
+            best.ok_or_else(|| {
+                AppError::not_found(format!(
+                    "no matching non-draft GitHub releases found for {channel:?} channel"
+                ))
+            })
+        }
+        _ => Err(AppError::validation(
+            "expected JSON object or array from GitHub Releases API",
+        )),
+    }
+}
+
+fn parse_single_release_object(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    current_version: &str,
+    target_triple: &str,
+    channel: UpdateChannel,
+) -> Result<UpdateReleaseInfo, AppError> {
+    let raw_tag = obj
+        .get("tag_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("GitHub release JSON missing `tag_name`"))?;
+    let latest_version = strip_v_prefix(raw_tag).to_owned();
+    let update_available = is_newer_version(current_version, &latest_version);
+    let release_url = obj
+        .get("html_url")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let notes_excerpt = excerpt_release_notes(obj.get("body").and_then(serde_json::Value::as_str));
+
+    let mut all_assets = Vec::new();
+    if let Some(arr) = obj.get("assets").and_then(serde_json::Value::as_array) {
+        for item in arr {
+            let Some(name) = item
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let Some(url) = item
+                .get("browser_download_url")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            all_assets.push(ReleaseAsset {
+                name: name.to_owned(),
+                url: url.to_owned(),
+                size: item.get("size").and_then(serde_json::Value::as_u64),
+            });
+        }
+    }
+
+    let selected = all_assets
+        .iter()
+        .find(|a| {
+            let lower = a.name.to_ascii_lowercase();
+            (lower.starts_with("clustivo-gui-") || lower.starts_with("clustivo-"))
+                && a.name.contains(target_triple)
+                && is_archive_asset(&lower)
+        })
+        .or_else(|| {
+            all_assets.iter().find(|a| {
+                let lower = a.name.to_ascii_lowercase();
+                (lower.starts_with("clustivo-gui-") || lower.starts_with("clustivo-"))
+                    && a.name.contains(target_triple)
+                    && !is_checksum_or_sig_asset(&lower)
+                    && !is_installer_script(&lower)
+                    && !is_desktop_bundle_asset(&lower)
+            })
+        });
+
+    let asset_name = selected.map(|a| a.name.clone());
+    let asset_url = selected.map(|a| a.url.clone());
+    let asset_size = selected.and_then(|a| a.size);
+    let sha256_url = asset_name
+        .as_deref()
+        .and_then(|name| select_checksum_url(&all_assets, name));
+    let minisig_url = sha256_url
+        .as_deref()
+        .and_then(|u| select_minisig_url(&all_assets, u));
+
+    Ok(UpdateReleaseInfo {
+        current_version: strip_v_prefix(current_version).to_owned(),
+        latest_version,
+        update_available,
+        channel,
+        release_url,
+        asset_name,
+        asset_url,
+        sha256_url,
+        minisig_url,
+        asset_size,
+        notes_excerpt,
+        checked_at_epoch_ms: None,
+        next_check_at_epoch_ms: None,
+        from_cache: false,
+        etag: None,
+        assets: all_assets,
+    })
+}
+
+/// Validates a plain release asset filename (no traversal, separators, or leading `-`/`.`).
+#[must_use]
+pub fn is_safe_asset_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name != "."
+        && name != ".."
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+'))
+}
+
+/// Resolved download & verification plan for an in-app self-update.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateInstallPlan {
+    pub asset_name: String,
+    pub asset_url: String,
+    pub sha256_url: String,
+    pub minisig_url: Option<String>,
+    pub asset_size: Option<u64>,
+}
+
+/// Resolves the exact release asset, checksum manifest, and paired `.minisig` for `origin`.
+pub fn plan_update_install(
+    info: &UpdateReleaseInfo,
+    origin: &InstallOrigin,
+    target_triple: &str,
+) -> Result<UpdateInstallPlan, AppError> {
+    if !info.update_available {
+        return Err(AppError::validation(format!(
+            "no update available (current={}, latest={})",
+            info.current_version, info.latest_version
+        )));
+    }
+    if !origin.is_self_updatable() {
+        let mgr = origin.manager_name().unwrap_or("external package manager");
+        let cmd = origin
+            .guided_upgrade_command()
+            .unwrap_or_else(|| info.release_url.clone());
+        return Err(AppError::unsupported(format!(
+            "installation is managed by {mgr} and cannot be swapped in place; run `{cmd}`"
+        )));
+    }
+    if matches!(origin, InstallOrigin::HomebrewFormula { .. }) {
+        return Ok(UpdateInstallPlan {
+            asset_name: String::new(),
+            asset_url: String::new(),
+            sha256_url: String::new(),
+            minisig_url: None,
+            asset_size: None,
+        });
+    }
+
+    let (asset_name, asset_url, sha256_url, asset_size) = match origin {
+        InstallOrigin::StandaloneBinary { .. } => {
+            let name = info
+                .asset_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "release v{} publishes no standalone archive for `{target_triple}`; download manually from {}",
+                        info.latest_version, info.release_url
+                    ))
+                })?;
+            let url = info
+                .asset_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    AppError::validation("missing `asset_url`; refusing unverified update")
+                })?;
+            let sha = select_checksum_url(&info.assets, name)
+                .or_else(|| info.sha256_url.clone())
+                .ok_or_else(|| {
+                    AppError::validation("missing SHA-256 checksum URL; refusing unverified update")
+                })?;
+            let size = info
+                .assets
+                .iter()
+                .find(|a| a.name == name)
+                .and_then(|a| a.size)
+                .or(info.asset_size);
+            (name.to_owned(), url.to_owned(), sha, size)
+        }
+        InstallOrigin::MacAppBundle { .. }
+        | InstallOrigin::LinuxAppImage { .. }
+        | InstallOrigin::WindowsInstaller { .. } => {
+            let (prefixes, ext): (&[&str], &str) = match origin {
+                InstallOrigin::MacAppBundle { .. } => (&["clustivo-gui-", "clustivo-"], ".dmg"),
+                InstallOrigin::LinuxAppImage { .. } => {
+                    (&["clustivo-gui-", "clustivo-"], ".appimage")
+                }
+                _ => (&["clustivo-gui-", "clustivo-"], ".msi"),
+            };
+            let asset = select_bundle_asset(&info.assets, prefixes, target_triple, ext).ok_or_else(
+                || {
+                    AppError::not_found(format!(
+                        "release v{} publishes no `*{target_triple}*{ext}` asset; download manually from {}",
+                        info.latest_version, info.release_url
+                    ))
+                },
+            )?;
+            let sha = select_checksum_url(&info.assets, &asset.name).ok_or_else(|| {
+                AppError::validation(format!(
+                    "release v{} publishes no SHA-256 checksum for `{}`; refusing unverified update",
+                    info.latest_version, asset.name
+                ))
+            })?;
+            (asset.name.clone(), asset.url.clone(), sha, asset.size)
+        }
+        _ => {
+            return Err(AppError::unsupported("unsupported self-update origin"));
+        }
+    };
+
+    validate_https_update_url(&asset_url, "asset").map_err(map_http_err)?;
+    validate_https_update_url(&sha256_url, "sha256").map_err(map_http_err)?;
+    if !is_safe_asset_file_name(&asset_name) {
+        return Err(AppError::validation(format!(
+            "refusing release asset with unsafe filename `{asset_name}`"
+        )));
+    }
+    let minisig_url = select_minisig_url(&info.assets, &sha256_url);
+    if let Some(ref sig_u) = minisig_url {
+        validate_https_update_url(sig_u, "minisig").map_err(map_http_err)?;
+    }
+
+    Ok(UpdateInstallPlan {
+        asset_name,
+        asset_url,
+        sha256_url,
+        minisig_url,
+        asset_size,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// 12-Hour Persistent Cache + Conditional ETag (`304 Not Modified`) + Rate-Limit Handling
+// ---------------------------------------------------------------------------------------------
+
+type UpdateCheckCacheMap = BTreeMap<String, UpdateReleaseInfo>;
+
+/// Outcome of a conditional GitHub Releases HTTP fetch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConditionalReleaseFetch {
+    NotModified { etag: Option<String> },
+    Fresh(Box<UpdateReleaseInfo>),
+}
+
+fn cache_path(paths: &StandardPaths) -> PathBuf {
+    paths.state_dir.join(UPDATE_CHECK_CACHE_FILENAME)
+}
+
+fn cache_key(repo: &str, channel: UpdateChannel) -> String {
+    match channel {
+        UpdateChannel::Stable => format!("gui:{}", repo.trim()),
+        UpdateChannel::Beta => format!("gui:{}:beta", repo.trim()),
+    }
+}
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+fn sanitize_etag(etag: Option<&str>) -> Option<String> {
+    etag.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+        .map(ToOwned::to_owned)
+}
+
+fn is_no_update_check_env_set() -> bool {
+    std::env::var(CLUSTIVO_NO_UPDATE_CHECK_ENV)
+        .ok()
+        .is_some_and(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
+
+fn load_cached_entry_any_age(
+    paths: &StandardPaths,
+    repo: &str,
+    channel: UpdateChannel,
+) -> Option<UpdateReleaseInfo> {
+    let raw = std::fs::read_to_string(cache_path(paths)).ok()?;
+    let store: UpdateCheckCacheMap = serde_json::from_str(&raw).ok()?;
+    store.get(&cache_key(repo, channel)).cloned()
+}
+
+fn save_cached_entry(
+    paths: &StandardPaths,
+    repo: &str,
+    channel: UpdateChannel,
+    info: &UpdateReleaseInfo,
+) -> Result<(), AppError> {
+    let path = cache_path(paths);
+    let mut store: UpdateCheckCacheMap = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    store.insert(cache_key(repo, channel), info.clone());
+    let serialized = serde_json::to_vec_pretty(&store)?;
+    write_export_file_atomic(&path, &serialized)
+}
+
+/// Interprets HTTP status, headers, and body from GitHub Releases into [`ConditionalReleaseFetch`].
+#[allow(clippy::too_many_arguments)]
+pub fn interpret_github_http_response(
+    status: u16,
+    headers: &[(String, String)],
+    body: &str,
+    current_version: &str,
+    target_triple: &str,
+    channel: UpdateChannel,
+    prior_etag: Option<&str>,
+    now_ms: i64,
+) -> Result<ConditionalReleaseFetch, AppError> {
+    let header_val = |name: &str| {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.trim())
+    };
+    let etag = sanitize_etag(header_val("etag"));
+    match status {
+        304 => Ok(ConditionalReleaseFetch::NotModified {
+            etag: etag.or_else(|| sanitize_etag(prior_etag)),
+        }),
+        200..=299 => {
+            let mut info = parse_github_releases_json_for_channel(
+                body,
+                current_version,
+                target_triple,
+                channel,
+            )?;
+            info.etag = etag;
+            Ok(ConditionalReleaseFetch::Fresh(Box::new(info)))
+        }
+        403 | 429 => {
+            let remaining = header_val("x-ratelimit-remaining").and_then(|v| v.parse::<u64>().ok());
+            let reset_epoch = header_val("x-ratelimit-reset").and_then(|v| v.parse::<i64>().ok());
+            let retry_after = header_val("retry-after").and_then(|v| v.parse::<u64>().ok());
+            let is_rl = status == 429
+                || remaining == Some(0)
+                || body.to_ascii_lowercase().contains("rate limit");
+            if is_rl {
+                let now_secs = now_ms / 1000;
+                let wait_secs = retry_after
+                    .filter(|s| *s > 0)
+                    .or_else(|| reset_epoch.map(|ep| (ep - now_secs).max(1) as u64));
+                let wait = match wait_secs {
+                    Some(s) if s < 60 => format!("in {s} sec"),
+                    Some(s) => format!("in {} min", s.div_ceil(60)),
+                    None => "later".to_owned(),
+                };
+                return Err(AppError::update_check_unavailable(format!(
+                    "GitHub release check rate-limited; try again {wait}"
+                )));
+            }
+            Err(AppError::internal(format!(
+                "GitHub release check returned HTTP {status}"
+            )))
+        }
+        other => Err(AppError::internal(format!(
+            "GitHub release check returned HTTP {other}"
+        ))),
+    }
+}
+
+/// Checks GitHub Releases with 12h atomic caching, `If-None-Match` (`304`), and `CLUSTIVO_NO_UPDATE_CHECK`.
+#[allow(clippy::too_many_arguments)]
+pub fn check_github_release_cached_with<F>(
+    paths: &StandardPaths,
+    repo: &str,
+    current_version: &str,
+    channel: UpdateChannel,
+    interval_secs: u64,
+    force: bool,
+    no_update_check: bool,
+    now_ms: i64,
+    fetch_fn: F,
+) -> Result<UpdateReleaseInfo, AppError>
+where
+    F: FnOnce(Option<&str>) -> Result<ConditionalReleaseFetch, AppError>,
+{
+    let interval_ms = i64::try_from(interval_secs.saturating_mul(1000)).unwrap_or(i64::MAX);
+    let prior_entry = load_cached_entry_any_age(paths, repo, channel);
+
+    if !force {
+        if let Some(mut entry) = prior_entry.clone()
+            && strip_v_prefix(&entry.current_version) == strip_v_prefix(current_version)
+            && let Some(checked_at) = entry.checked_at_epoch_ms
+        {
+            let age_ms = now_ms.saturating_sub(checked_at);
+            if age_ms >= 0 && age_ms < interval_ms {
+                entry.from_cache = true;
+                entry.next_check_at_epoch_ms = Some(checked_at.saturating_add(interval_ms));
+                return Ok(entry);
+            }
+        }
+        if no_update_check {
+            let ver = strip_v_prefix(current_version).to_owned();
+            return Ok(UpdateReleaseInfo {
+                current_version: ver.clone(),
+                latest_version: ver,
+                update_available: false,
+                channel,
+                release_url: format!("https://github.com/{}/releases", repo.trim()),
+                ..UpdateReleaseInfo::default()
+            });
+        }
+    }
+
+    let prior_etag = prior_entry
+        .as_ref()
+        .and_then(|e| sanitize_etag(e.etag.as_deref()));
+
+    let mut result = match fetch_fn(prior_etag.as_deref())? {
+        ConditionalReleaseFetch::Fresh(info) => *info,
+        ConditionalReleaseFetch::NotModified { etag } => {
+            let mut reused = prior_entry.ok_or_else(|| {
+                AppError::internal("GitHub returned HTTP 304 without a prior cached entry")
+            })?;
+            reused.current_version = strip_v_prefix(current_version).to_owned();
+            reused.update_available = is_newer_version(current_version, &reused.latest_version);
+            if etag.is_some() {
+                reused.etag = etag;
+            }
+            reused
+        }
+    };
+
+    result.checked_at_epoch_ms = Some(now_ms);
+    result.from_cache = false;
+    result.next_check_at_epoch_ms = Some(now_ms.saturating_add(interval_ms));
+    if let Err(err) = save_cached_entry(paths, repo, channel, &result) {
+        tracing::warn!(%err, "failed persisting update check cache");
+    }
+    Ok(result)
+}
+
+fn map_http_err(err: HttpClientError) -> AppError {
+    if matches!(err, HttpClientError::Cancelled) {
+        AppError::cancelled()
+    } else if err.is_network_unavailable() {
+        AppError::update_check_unavailable(err.to_string())
+    } else {
+        AppError::internal(err.to_string())
+    }
+}
+
+fn fetch_live_github_release(
+    repo: &str,
+    current_version: &str,
+    profile: &PlatformProfile,
+    channel: UpdateChannel,
+    if_none_match: Option<&str>,
+    cancel: &CancellationToken,
+) -> Result<ConditionalReleaseFetch, AppError> {
+    let url = match channel {
+        UpdateChannel::Stable => format!("https://api.github.com/repos/{repo}/releases/latest"),
+        UpdateChannel::Beta => format!("https://api.github.com/repos/{repo}/releases?per_page=10"),
+    };
+    validate_https_update_url(&url, "release API").map_err(map_http_err)?;
+    let triple = host_dist_target_triple(profile).ok_or_else(|| {
+        AppError::unsupported(format!(
+            "unsupported CPU architecture `{}` for self-update",
+            profile.arch
+        ))
+    })?;
+    let mut opts = HttpRequestOptions::updater_get(url, GITHUB_API_MAX_BYTES);
+    opts.timeout = Duration::from_secs(15);
+    opts.headers = vec![
+        (
+            "Accept".to_owned(),
+            "application/vnd.github+json".to_owned(),
+        ),
+        ("X-GitHub-Api-Version".to_owned(), "2022-11-28".to_owned()),
+    ];
+    if let Some(etag) = sanitize_etag(if_none_match) {
+        opts.headers.push(("If-None-Match".to_owned(), etag));
+    } else {
+        opts.headers
+            .push(("Cache-Control".to_owned(), "no-cache".to_owned()));
+    }
+    let resp = http_execute(&opts, cancel).map_err(map_http_err)?;
+    let body = String::from_utf8_lossy(&resp.body);
+    interpret_github_http_response(
+        resp.status,
+        &resp.headers,
+        &body,
+        current_version,
+        triple,
+        channel,
+        if_none_match,
+        now_epoch_ms(),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Stateful UpdateEngine (held inside RealCoreBackend)
+// ---------------------------------------------------------------------------------------------
+
+struct HashingProgressWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: Sha256Hasher,
+    total_bytes: u64,
+    expected_size: Option<u64>,
+    last_emit: Option<Instant>,
+    on_progress: &'a mut dyn FnMut(UpdateProgress),
+}
+
+impl<W: Write> Write for HashingProgressWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write_all(buf)?;
+        self.hasher.update(buf);
+        self.total_bytes = self.total_bytes.saturating_add(buf.len() as u64);
+        if self
+            .last_emit
+            .is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL)
+        {
+            self.last_emit = Some(Instant::now());
+            (self.on_progress)(UpdateProgress {
+                stage: UpdateStage::Downloading,
+                downloaded_bytes: self.total_bytes,
+                total_bytes: self.expected_size,
+                detail: String::new(),
+            });
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[derive(Default)]
+struct UpdaterRuntimeState {
+    last_release: Option<UpdateReleaseInfo>,
+    staged_handoff_path: Option<PathBuf>,
+    last_auto_attempt: Option<Instant>,
+}
+
+/// Thread-safe auto-updater engine composed inside [`crate::RealCoreBackend`].
+pub struct UpdateEngine {
+    repo: String,
+    origin: InstallOrigin,
+    inner: RwLock<UpdaterRuntimeState>,
+}
+
+impl UpdateEngine {
+    /// Creates an updater engine targeting `era-oss/clustivo` and detecting the current install origin.
+    #[must_use]
+    pub fn new(profile: &PlatformProfile) -> Self {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("clustivo"));
+        let origin = detect_install_origin(&exe, profile);
+        Self {
+            repo: DEFAULT_UPDATE_REPO.to_owned(),
+            origin,
+            inner: RwLock::new(UpdaterRuntimeState::default()),
+        }
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> InstallOrigin {
+        self.origin.clone()
+    }
+
+    /// Runs a rate-limited, ETag-cached GitHub Releases check (or forced refresh).
+    pub fn check_for_updates(
+        &self,
+        paths: &StandardPaths,
+        profile: &PlatformProfile,
+        settings: &UpdateSettings,
+        force: bool,
+        cancel: &CancellationToken,
+    ) -> Result<UpdateState, AppError> {
+        let current_ver = env!("CARGO_PKG_VERSION");
+
+        // Throttle automatic offline retries cleanly
+        if !force {
+            if !settings.auto_check {
+                return Ok(UpdateState::Idle);
+            }
+            if let Ok(guard) = self.inner.read()
+                && let Some(prev) = guard.last_auto_attempt
+                && prev.elapsed() < Duration::from_secs(settings.check_interval_secs())
+                && let Some(rel) = &guard.last_release
+            {
+                return Ok(self.state_from_release(rel.clone(), settings));
+            }
+            if let Ok(mut guard) = self.inner.write() {
+                guard.last_auto_attempt = Some(Instant::now());
+            }
+        }
+
+        let res = check_github_release_cached_with(
+            paths,
+            &self.repo,
+            current_ver,
+            settings.channel,
+            settings.check_interval_secs(),
+            force,
+            is_no_update_check_env_set(),
+            now_epoch_ms(),
+            |prior_etag| {
+                fetch_live_github_release(
+                    &self.repo,
+                    current_ver,
+                    profile,
+                    settings.channel,
+                    prior_etag,
+                    cancel,
+                )
+            },
+        );
+
+        match res {
+            Ok(info) => {
+                if let Ok(mut guard) = self.inner.write() {
+                    guard.last_release = Some(info.clone());
+                }
+                Ok(self.state_from_release(info, settings))
+            }
+            Err(err) if err.kind == clustivo_types::ErrorKind::UpdateCheckUnavailable => {
+                tracing::debug!(%err, "update check unavailable (offline or rate-limited)");
+                Ok(UpdateState::Unavailable {
+                    reason: err.message,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn state_from_release(
+        &self,
+        info: UpdateReleaseInfo,
+        settings: &UpdateSettings,
+    ) -> UpdateState {
+        if !self.origin.is_self_updatable() {
+            return UpdateState::ExternallyManaged {
+                origin: self.origin.clone(),
+                release: Some(Box::new(info)),
+            };
+        }
+        if info.update_available && !settings.is_version_skipped(&info.latest_version) {
+            UpdateState::Available(Box::new(info))
+        } else {
+            UpdateState::UpToDate {
+                current_version: info.current_version,
+                checked_at_epoch_ms: info.checked_at_epoch_ms,
+                from_cache: info.from_cache,
+            }
+        }
+    }
+
+    /// Downloads, cryptographically verifies, extracts, smoke-probes, and stages the update.
+    pub fn download_and_stage(
+        &self,
+        paths: &StandardPaths,
+        profile: &PlatformProfile,
+        cancel: &CancellationToken,
+        on_progress: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<UpdateState, AppError> {
+        if !self.origin.is_self_updatable() {
+            let rel = self.inner.read().ok().and_then(|g| g.last_release.clone());
+            return Ok(UpdateState::ExternallyManaged {
+                origin: self.origin.clone(),
+                release: rel.map(Box::new),
+            });
+        }
+        let info = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|g| g.last_release.clone())
+            .ok_or_else(|| {
+                AppError::validation("no cached update release found; run CheckForUpdates first")
+            })?;
+        let triple = host_dist_target_triple(profile).ok_or_else(|| {
+            AppError::unsupported(format!("unsupported CPU architecture `{}`", profile.arch))
+        })?;
+        let plan = plan_update_install(&info, &self.origin, triple)?;
+
+        if let InstallOrigin::HomebrewFormula {
+            formula,
+            relaunch_exe,
+        } = &self.origin
+        {
+            on_progress(UpdateProgress::stage(
+                UpdateStage::Installing,
+                format!("brew upgrade --formula {formula}"),
+            ));
+            let brew = [
+                "/opt/homebrew/bin/brew",
+                "/usr/local/bin/brew",
+                "/home/linuxbrew/.linuxbrew/bin/brew",
+            ]
+            .into_iter()
+            .find(|p| Path::new(p).is_file())
+            .unwrap_or("brew");
+            let out = clustivo_platform::std_command_no_window(brew)
+                .args(["upgrade", "--formula", formula.as_str()])
+                .output()
+                .map_err(|e| AppError::internal(format!("failed running `{brew}`: {e}")))?;
+            if !out.status.success() {
+                return Err(AppError::internal(format!(
+                    "brew upgrade failed: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                )));
+            }
+            let target_exe = PathBuf::from(relaunch_exe);
+            let staged_bin = if target_exe.is_file() {
+                target_exe.clone()
+            } else {
+                std::env::current_exe().unwrap_or_else(|_| target_exe.clone())
+            };
+            let manifest = stage_and_verify_update(&StageUpdateRequest {
+                state_dir: paths.state_dir.clone(),
+                previous_version: info.current_version.clone(),
+                target_version: info.latest_version.clone(),
+                sha256_verified: String::new(),
+                origin: self.origin.clone(),
+                staged_binary: staged_bin,
+                target_binary: target_exe.clone(),
+                relaunch_target: Some(target_exe),
+                relaunch_args: vec!["--post-update-handoff".to_owned()],
+                pending_msi: None,
+                pending_dmg: None,
+                macos_app_bundle: None,
+                run_smoke_probe: false,
+                already_swapped: true,
+            })?;
+            let mpath = handoff_manifest_path(&paths.state_dir);
+            if let Ok(mut guard) = self.inner.write() {
+                guard.staged_handoff_path = Some(mpath.clone());
+            }
+            on_progress(UpdateProgress::stage(
+                UpdateStage::Completed,
+                format!(
+                    "v{} -> v{}",
+                    manifest.previous_version, manifest.target_version
+                ),
+            ));
+            return Ok(UpdateState::StagedReady {
+                target_version: manifest.target_version,
+                handoff_path: mpath.to_string_lossy().into_owned(),
+                sha256_verified: String::new(),
+                restart_required: true,
+            });
+        }
+
+        on_progress(UpdateProgress::stage(
+            UpdateStage::Verifying,
+            format!("Fetching checksum manifest for {}", plan.asset_name),
+        ));
+
+        let sha_opts = HttpRequestOptions::updater_get(&plan.sha256_url, CHECKSUM_DOC_MAX_BYTES);
+        let sha_resp = http_execute(&sha_opts, cancel).map_err(map_http_err)?;
+        if !(200..300).contains(&sha_resp.status) {
+            return Err(AppError::internal(format!(
+                "checksum manifest fetch returned HTTP {}",
+                sha_resp.status
+            )));
+        }
+        let sha_text = String::from_utf8_lossy(&sha_resp.body);
+        let expected_sha = parse_sha256_checksum(&sha_text, &plan.asset_name).ok_or_else(|| {
+            AppError::validation(format!(
+                "checksum document missing valid SHA-256 digest for `{}`",
+                plan.asset_name
+            ))
+        })?;
+
+        // Fail-closed Minisign verification whenever a release pubkey is compiled in
+        let compiled_pk = compiled_release_minisign_pubkey()?;
+        if let Some(ref pubkey) = compiled_pk {
+            let sig_url = plan.minisig_url.as_deref().ok_or_else(|| {
+                AppError::validation(format!(
+                    "release v{} publishes no paired `.minisig` signature for `{}`; refusing unverified update",
+                    info.latest_version, plan.asset_name
+                ))
+            })?;
+            let sig_opts = HttpRequestOptions::updater_get(sig_url, MINISIG_DOC_MAX_BYTES);
+            let sig_resp = http_execute(&sig_opts, cancel).map_err(map_http_err)?;
+            if !(200..300).contains(&sig_resp.status) {
+                return Err(AppError::validation(format!(
+                    "Minisign signature fetch returned HTTP {}",
+                    sig_resp.status
+                )));
+            }
+            let sig_text = String::from_utf8(sig_resp.body)
+                .map_err(|e| AppError::validation(format!("invalid UTF-8 in .minisig: {e}")))?;
+            verify_sha256sums_minisig(&sha_resp.body, &sig_text, Some(pubkey))?;
+        }
+
+        let staging_root = paths.cache_dir.join("updates");
+        std::fs::create_dir_all(&staging_root)?;
+        let stage_dir = staging_root.join(format!(
+            "clustivo-update-{}-{}",
+            info.latest_version,
+            std::process::id()
+        ));
+        if stage_dir.exists() {
+            drop(std::fs::remove_dir_all(&stage_dir));
+        }
+        std::fs::create_dir_all(&stage_dir)?;
+        let download_path = stage_dir.join(&plan.asset_name);
+
+        on_progress(UpdateProgress {
+            stage: UpdateStage::Downloading,
+            downloaded_bytes: 0,
+            total_bytes: plan.asset_size,
+            detail: plan.asset_name.clone(),
+        });
+
+        let mut dl_opts =
+            HttpRequestOptions::updater_get(&plan.asset_url, MAX_SELF_UPDATE_DOWNLOAD_BYTES);
+        dl_opts.timeout = DOWNLOAD_TIMEOUT;
+        let mut dl_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&download_path)?;
+        let mut writer = HashingProgressWriter {
+            inner: &mut dl_file,
+            hasher: Sha256Hasher::new(),
+            total_bytes: 0,
+            expected_size: plan.asset_size,
+            last_emit: None,
+            on_progress,
+        };
+        let summary = http_stream_to_writer(&dl_opts, &mut writer, cancel).map_err(map_http_err)?;
+        let actual_sha = writer.hasher.finalize_hex();
+        dl_file.sync_all()?;
+
+        on_progress(UpdateProgress {
+            stage: UpdateStage::Verifying,
+            downloaded_bytes: summary.bytes_written,
+            total_bytes: Some(summary.bytes_written),
+            detail: format!("SHA-256 {expected_sha}"),
+        });
+        if let Err(err) = verify_download(
+            &plan.asset_name,
+            summary.bytes_written,
+            &actual_sha,
+            plan.asset_size,
+            &expected_sha,
+        ) {
+            drop(std::fs::remove_file(&download_path));
+            return Err(err);
+        }
+
+        let target_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("clustivo"));
+        let (staged_binary, pending_msi, pending_dmg, macos_bundle, run_smoke) = match &self.origin
+        {
+            InstallOrigin::StandaloneBinary { .. } => {
+                let extracted = stage_dir.join(if cfg!(windows) {
+                    "clustivo.exe"
+                } else {
+                    "clustivo"
+                });
+                extract_binary_from_archive_file_to_path(
+                    &download_path,
+                    &plan.asset_name,
+                    "clustivo",
+                    &extracted,
+                )?;
+                (extracted, None, None, None, true)
+            }
+            InstallOrigin::LinuxAppImage { .. } => {
+                let head = read_file_head(&download_path, 4)?;
+                if !is_elf_payload(&head) {
+                    return Err(AppError::validation(format!(
+                        "verified asset `{}` is not an ELF AppImage",
+                        plan.asset_name
+                    )));
+                }
+                (download_path.clone(), None, None, None, true)
+            }
+            InstallOrigin::WindowsInstaller { .. } => {
+                let head = read_file_head(&download_path, 8)?;
+                if !is_msi_payload(&head) {
+                    return Err(AppError::validation(format!(
+                        "verified asset `{}` is not a Windows MSI package",
+                        plan.asset_name
+                    )));
+                }
+                (
+                    target_exe.clone(),
+                    Some(download_path.clone()),
+                    None,
+                    None,
+                    false,
+                )
+            }
+            InstallOrigin::MacAppBundle { bundle_path, .. } => (
+                target_exe.clone(),
+                None,
+                Some(download_path.clone()),
+                Some(PathBuf::from(bundle_path)),
+                false,
+            ),
+            other => {
+                return Err(AppError::unsupported(format!(
+                    "in-app staging is unsupported for install origin `{}`",
+                    other.method_label()
+                )));
+            }
+        };
+
+        on_progress(UpdateProgress::stage(
+            UpdateStage::Finalizing,
+            "Writing atomic update handoff manifest",
+        ));
+
+        let manifest = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: paths.state_dir.clone(),
+            previous_version: info.current_version.clone(),
+            target_version: info.latest_version.clone(),
+            sha256_verified: expected_sha.clone(),
+            origin: self.origin.clone(),
+            staged_binary,
+            target_binary: target_exe.clone(),
+            relaunch_target: macos_bundle.clone().or(Some(target_exe)),
+            relaunch_args: vec!["--post-update-handoff".to_owned()],
+            pending_msi,
+            pending_dmg,
+            macos_app_bundle: macos_bundle,
+            run_smoke_probe: run_smoke,
+            already_swapped: false,
+        })?;
+        let mpath = handoff_manifest_path(&paths.state_dir);
+        if let Ok(mut guard) = self.inner.write() {
+            guard.staged_handoff_path = Some(mpath.clone());
+        }
+
+        on_progress(UpdateProgress {
+            stage: UpdateStage::Completed,
+            downloaded_bytes: summary.bytes_written,
+            total_bytes: Some(summary.bytes_written),
+            detail: format!(
+                "v{} -> v{}",
+                manifest.previous_version, manifest.target_version
+            ),
+        });
+
+        Ok(UpdateState::StagedReady {
+            target_version: manifest.target_version,
+            handoff_path: mpath.to_string_lossy().into_owned(),
+            sha256_verified: expected_sha,
+            restart_required: true,
+        })
+    }
+
+    /// Spawns the detached pure-Rust trampoline for the staged manifest and returns the
+    /// manifest path plus any K8s active-session warning string.
+    pub fn apply_staged_update(
+        &self,
+        paths: &StandardPaths,
+        active_terminals: usize,
+        active_port_forwards: usize,
+    ) -> Result<(String, Option<String>), AppError> {
+        let mpath = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|g| g.staged_handoff_path.clone())
+            .unwrap_or_else(|| handoff_manifest_path(&paths.state_dir));
+        let manifest = read_handoff_manifest(&mpath)?.ok_or_else(|| {
+            AppError::not_found(format!(
+                "no staged update handoff manifest at `{}`",
+                mpath.display()
+            ))
+        })?;
+        spawn_staged_update_trampoline(&mpath, Path::new(&manifest.staged_binary))?;
+        let warning = build_active_sessions_warning(active_terminals, active_port_forwards);
+        Ok((mpath.to_string_lossy().into_owned(), warning))
+    }
+}
+
+/// Builds a concise K8s active-session restart warning when live terminals or port-forwards exist.
+#[must_use]
+pub fn build_active_sessions_warning(
+    active_terminals: usize,
+    active_port_forwards: usize,
+) -> Option<String> {
+    match (active_terminals, active_port_forwards) {
+        (0, 0) => None,
+        (t, 0) => Some(format!(
+            "{t} active terminal session(s) will disconnect when Clustivo restarts."
+        )),
+        (0, p) => Some(format!(
+            "{p} active port-forward tunnel(s) will disconnect when Clustivo restarts."
+        )),
+        (t, p) => Some(format!(
+            "{t} active terminal session(s) and {p} active port-forward tunnel(s) will disconnect when Clustivo restarts."
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_comparison_handles_prerelease_precedence() {
+        assert!(is_newer_version("0.1.0", "0.2.0"));
+        assert!(is_newer_version("0.1.0", "v0.1.1"));
+        assert!(is_newer_version("0.2.0-beta.2", "0.2.0-beta.10"));
+        assert!(is_newer_version("0.2.0-1", "0.2.0-alpha"));
+        assert!(is_newer_version("0.2.0-rc.1", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0"));
+        assert!(!is_newer_version("0.2.0", "0.2.0-rc.1"));
+        assert!(!is_newer_version("0.2.0", "0.1.9"));
+        assert_eq!(parse_semver_triple("v1.2.3+build.9"), Some((1, 2, 3)));
+    }
+
+    #[test]
+    fn channel_discovery_separates_stable_and_beta_and_strips_boilerplate() {
+        let json = r###"[
+            {
+                "tag_name": "v0.3.0-beta.1",
+                "prerelease": true,
+                "draft": false,
+                "html_url": "https://github.com/era-oss/clustivo/releases/tag/v0.3.0-beta.1",
+                "body": "## Beta Highlights\n- New topology zoom\n\n---\n\n## Installation, License & Supply-Chain Verification Notes\nLong boilerplate",
+                "assets": [
+                    {"name": "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.3.0-beta.1/clustivo-gui-x86_64-unknown-linux-gnu.tar.xz", "size": 1024},
+                    {"name": "SHA256SUMS", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.3.0-beta.1/SHA256SUMS"},
+                    {"name": "SHA256SUMS.minisig", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.3.0-beta.1/SHA256SUMS.minisig"}
+                ]
+            },
+            {
+                "tag_name": "v0.2.0",
+                "prerelease": false,
+                "draft": false,
+                "html_url": "https://github.com/era-oss/clustivo/releases/tag/v0.2.0",
+                "body": "## What's New\n- Auto-updater\n\n---\n\n## Installation, License & Supply-Chain Verification Notes\nBoilerplate",
+                "assets": [
+                    {"name": "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.2.0/clustivo-gui-x86_64-unknown-linux-gnu.tar.xz", "size": 2048},
+                    {"name": "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz.sha256", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.2.0/clustivo-gui-x86_64-unknown-linux-gnu.tar.xz.sha256"},
+                    {"name": "SHA256SUMS", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.2.0/SHA256SUMS"},
+                    {"name": "SHA256SUMS.minisig", "browser_download_url": "https://github.com/era-oss/clustivo/releases/download/v0.2.0/SHA256SUMS.minisig"}
+                ]
+            }
+        ]"###;
+
+        let stable = parse_github_releases_json_for_channel(
+            json,
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            UpdateChannel::Stable,
+        )
+        .unwrap();
+        assert_eq!(stable.latest_version, "0.2.0");
+        assert!(stable.update_available);
+        // Must prefer signed SHA256SUMS + SHA256SUMS.minisig over unsigned per-asset .sha256!
+        assert!(
+            stable
+                .sha256_url
+                .as_deref()
+                .unwrap()
+                .ends_with("/SHA256SUMS")
+        );
+        assert!(
+            stable
+                .minisig_url
+                .as_deref()
+                .unwrap()
+                .ends_with("/SHA256SUMS.minisig")
+        );
+        assert!(
+            !stable
+                .notes_excerpt
+                .as_deref()
+                .unwrap()
+                .contains("Boilerplate")
+        );
+
+        let beta = parse_github_releases_json_for_channel(
+            json,
+            "0.2.0",
+            "x86_64-unknown-linux-gnu",
+            UpdateChannel::Beta,
+        )
+        .unwrap();
+        assert_eq!(beta.latest_version, "0.3.0-beta.1");
+        assert!(beta.update_available);
+    }
+
+    #[test]
+    fn cache_ttl_etag_304_and_rate_limit_formatting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let now_ms = 1_760_000_000_000i64;
+        let mut fetch_calls = 0usize;
+
+        // 1. Initial fresh fetch persists ETag
+        let first = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.0",
+            UpdateChannel::Stable,
+            12 * 3600,
+            false,
+            false,
+            now_ms,
+            |etag| {
+                fetch_calls += 1;
+                assert!(etag.is_none());
+                Ok(ConditionalReleaseFetch::Fresh(Box::new(
+                    UpdateReleaseInfo {
+                        current_version: "0.1.0".to_owned(),
+                        latest_version: "0.2.0".to_owned(),
+                        update_available: true,
+                        etag: Some("\"etag-v020\"".to_owned()),
+                        ..UpdateReleaseInfo::default()
+                    },
+                )))
+            },
+        )
+        .unwrap();
+        assert!(!first.from_cache);
+        assert_eq!(fetch_calls, 1);
+
+        // 2. Within 12h returns cached result with 0 network calls
+        let second = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.0",
+            UpdateChannel::Stable,
+            12 * 3600,
+            false,
+            false,
+            now_ms + 60_000,
+            |_| panic!("should not hit network while cache is fresh"),
+        )
+        .unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.latest_version, "0.2.0");
+
+        // 3. Forced refresh sends If-None-Match and reuses entry on 304 Not Modified
+        let third = check_github_release_cached_with(
+            &paths,
+            DEFAULT_UPDATE_REPO,
+            "0.1.0",
+            UpdateChannel::Stable,
+            12 * 3600,
+            true,
+            false,
+            now_ms + 120_000,
+            |etag| {
+                assert_eq!(etag, Some("\"etag-v020\""));
+                Ok(ConditionalReleaseFetch::NotModified {
+                    etag: Some("\"etag-v020\"".to_owned()),
+                })
+            },
+        )
+        .unwrap();
+        assert!(!third.from_cache);
+        assert_eq!(third.latest_version, "0.2.0");
+
+        // 4. HTTP 403 rate limit parses X-RateLimit-Reset cleanly
+        let rl_err = interpret_github_http_response(
+            403,
+            &[
+                ("X-RateLimit-Remaining".to_owned(), "0".to_owned()),
+                (
+                    "X-RateLimit-Reset".to_owned(),
+                    ((now_ms / 1000) + 600).to_string(),
+                ),
+            ],
+            "API rate limit exceeded",
+            "0.1.0",
+            "x86_64-unknown-linux-gnu",
+            UpdateChannel::Stable,
+            None,
+            now_ms,
+        )
+        .unwrap_err();
+        assert_eq!(
+            rl_err.kind,
+            clustivo_types::ErrorKind::UpdateCheckUnavailable
+        );
+        assert!(rl_err.message.contains("10 min"));
+    }
+
+    #[test]
+    fn active_sessions_warning_formats_correctly() {
+        assert!(build_active_sessions_warning(0, 0).is_none());
+        assert!(
+            build_active_sessions_warning(2, 0)
+                .unwrap()
+                .contains("2 active terminal")
+        );
+        assert!(
+            build_active_sessions_warning(0, 3)
+                .unwrap()
+                .contains("3 active port-forward")
+        );
+        assert!(
+            build_active_sessions_warning(1, 2)
+                .unwrap()
+                .contains("1 active terminal")
+        );
+    }
+}

@@ -343,11 +343,115 @@ jobs:
             }
           }
 
+      - name: Pre-build & sign Windows binary before archive/MSI packing (Phase 1)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          CLUSTIVO_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+          CLUSTIVO_RELEASE_MINISIGN_PUBKEY: ${{ vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY }}
+          WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+        run: |
+          cargo build --locked --profile dist --target $env:TARGET -p clustivo-gui
+          if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+            if ($env:CLUSTIVO_SIGNING_POLICY -eq 'required') {
+              throw "CLUSTIVO_SIGNING_POLICY=required but WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PASSWORD are unset."
+            }
+            Write-Host "warning: Windows Authenticode secrets unset; leaving pre-built clustivo.exe unsigned (CLUSTIVO_SIGNING_POLICY=$($env:CLUSTIVO_SIGNING_POLICY))."
+            exit 0
+          }
+          $pfxPath = Join-Path ([System.IO.Path]::GetTempPath()) ("clustivo-sign-bin-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
+          try {
+            [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String(($env:WINDOWS_SIGN_PFX_BASE64 -replace '\s', '')))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1
+            if (-not $signtool) { throw "signtool.exe not found on runner" }
+            $exePath = "target/$env:TARGET/dist/clustivo.exe"
+            if (-not (Test-Path -LiteralPath $exePath)) { throw "Expected built binary at $exePath" }
+            & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfxPath /p $env:WINDOWS_SIGN_PASSWORD $exePath
+            if ($LASTEXITCODE -ne 0) { throw "signtool failed for $exePath" }
+          } finally {
+            if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
+          }
+
       - name: Build artifacts with cargo-dist
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ needs.plan.outputs.tag }}
+          CLUSTIVO_RELEASE_MINISIGN_PUBKEY: ${{ vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY }}
         run: dist build --artifacts=local --target="$TARGET" --tag="$TAG"
+
+      - name: Package Linux AppImage (pinned appimagetool, SHA-256 verified)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          APPIMAGETOOL_VERSION: "1.9.1"
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          case "$TARGET" in
+            x86_64-*)
+              APPIMAGE_ARCH="x86_64"
+              APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+              ;;
+            aarch64-*)
+              APPIMAGE_ARCH="aarch64"
+              APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+              ;;
+            *)
+              echo "error: unsupported Linux target for AppImage: ${TARGET}" >&2
+              exit 1
+              ;;
+          esac
+
+          APPIMAGETOOL_BIN="$STAGE/appimagetool-${APPIMAGE_ARCH}.AppImage"
+          curl --proto '=https' --tlsv1.2 -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_VERSION}/appimagetool-${APPIMAGE_ARCH}.AppImage" \
+            -o "$APPIMAGETOOL_BIN"
+          echo "${APPIMAGETOOL_SHA256}  ${APPIMAGETOOL_BIN}" | sha256sum -c -
+          chmod +x "$APPIMAGETOOL_BIN"
+
+          GUI_ARCHIVE="$(find target/distrib -maxdepth 1 -type f -name "clustivo-gui-*${TARGET}.tar.*" ! -name "*.sha256" | head -n1)"
+          if [[ -z "$GUI_ARCHIVE" ]]; then
+            echo "error: expected clustivo-gui archive in target/distrib for ${TARGET}" >&2
+            exit 1
+          fi
+          mkdir -p "$STAGE/extract" "$STAGE/AppDir/usr/bin" "$STAGE/AppDir/usr/share/icons/hicolor/scalable/apps"
+          tar -xf "$GUI_ARCHIVE" -C "$STAGE/extract"
+          GUI_BIN="$(find "$STAGE/extract" -maxdepth 3 -type f -name "clustivo" | head -n1)"
+          if [[ -z "$GUI_BIN" ]]; then
+            echo "error: extracted clustivo binary missing from ${GUI_ARCHIVE}" >&2
+            exit 1
+          fi
+          cp "$GUI_BIN" "$STAGE/AppDir/usr/bin/clustivo"
+          chmod +x "$STAGE/AppDir/usr/bin/clustivo"
+          cat <<'EOF' > "$STAGE/AppDir/AppRun"
+          #!/bin/sh
+          HERE="$(dirname "$(readlink -f "$0")")"
+          exec "$HERE/usr/bin/clustivo" "$@"
+          EOF
+          chmod +x "$STAGE/AppDir/AppRun"
+          cp packaging/linux/dev.clustivo.app.desktop "$STAGE/AppDir/dev.clustivo.app.desktop"
+          cp assets/clustivo.svg "$STAGE/AppDir/clustivo.svg"
+          cp assets/clustivo.svg "$STAGE/AppDir/usr/share/icons/hicolor/scalable/apps/clustivo.svg"
+
+          OUT_APPIMAGE="target/distrib/clustivo-gui-${TAG}-${TARGET}.AppImage"
+          ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL_BIN" "$STAGE/AppDir" "$OUT_APPIMAGE"
+          if [[ ! -s "$OUT_APPIMAGE" ]]; then
+            echo "error: ${OUT_APPIMAGE} was not produced." >&2
+            exit 1
+          fi
+          (
+            cd target/distrib
+            sha256sum "$(basename "$OUT_APPIMAGE")" > "$(basename "$OUT_APPIMAGE").sha256"
+          )
+          ls -la "$OUT_APPIMAGE"
 
       - name: Package & sign macOS .app bundle and DMG
         if: runner.os == 'macOS'
@@ -398,9 +502,28 @@ jobs:
           cp "$GUI_BIN" "$APP/Contents/MacOS/clustivo"
           chmod +x "$APP/Contents/MacOS/clustivo"
           cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          APP_VER="${TAG#v}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VER}" "$APP/Contents/Info.plist"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VER}" "$APP/Contents/Info.plist"
           cp assets/clustivo.svg "$APP/Contents/Resources/clustivo.svg"
+          if [[ -f assets/clustivo.icns ]]; then
+            cp assets/clustivo.icns "$APP/Contents/Resources/clustivo.icns"
+          elif command -v qlmanage >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
+            ICON_STAGE="$STAGE/icon"
+            ICONSET="$ICON_STAGE/clustivo.iconset"
+            mkdir -p "$ICONSET"
+            if qlmanage -t -s 1024 -o "$ICON_STAGE" assets/clustivo.svg >/dev/null 2>&1 && [[ -f "$ICON_STAGE/clustivo.svg.png" ]]; then
+              BASE_PNG="$ICON_STAGE/clustivo.svg.png"
+              for sz in 16 32 128 256 512; do
+                sips -z "$sz" "$sz" "$BASE_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
+                sz2=$((sz * 2))
+                sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
+              done
+              iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/clustivo.icns" || true
+            fi
+          fi
 
-          DMG="target/distrib/clustivo-${TAG}-${TARGET}.dmg"
+          DMG="target/distrib/clustivo-gui-${TAG}-${TARGET}.dmg"
           use_dev_id="0"
           if [[ "$MACOS_SIGNING_MODE" != "adhoc" && -n "${APPLE_CERTIFICATE_BASE64:-}" && -n "${APPLE_CERTIFICATE_PASSWORD:-}" && -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
             use_dev_id="1"
@@ -427,11 +550,11 @@ jobs:
             done < <(security list-keychains -d user)
             security list-keychains -d user -s "$KEYCHAIN_PATH" "${existing_keychains[@]}"
 
-            codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$APP"
+            codesign --force --deep --options runtime --timestamp -i dev.clustivo.app --sign "$APPLE_SIGNING_IDENTITY" "$APP"
             codesign --verify --deep --strict --verbose=2 "$APP"
           else
             echo "warning: signing Clustivo.app ad-hoc (CLUSTIVO_SIGNING_POLICY=${CLUSTIVO_SIGNING_POLICY}, MACOS_SIGNING_MODE=${MACOS_SIGNING_MODE})." >&2
-            codesign --force --deep --sign - "$APP"
+            codesign --force --deep -i dev.clustivo.app --sign - "$APP"
           fi
 
           ln -s /Applications "$STAGE/Applications"
@@ -486,9 +609,12 @@ jobs:
               Select-Object -First 1
             if (-not $signtool) { throw "signtool.exe not found on runner" }
             $files = Get-ChildItem -Path "target/distrib" -File | Where-Object { $_.Extension -in '.exe', '.msi' }
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             foreach ($f in $files) {
               & $signtool.FullName sign /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 /f $pfxPath /p $env:WINDOWS_SIGN_PASSWORD $f.FullName
               if ($LASTEXITCODE -ne 0) { throw "signtool failed for $($f.FullName)" }
+              $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $f.FullName).Hash.ToLowerInvariant()
+              [System.IO.File]::WriteAllText("$($f.FullName).sha256", "$hash  $($f.Name)`n", $utf8NoBom)
             }
           } finally {
             if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
@@ -624,8 +750,10 @@ jobs:
               -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
 
             for pattern in \
-              "clustivo-${TAG}-aarch64-apple-darwin.dmg" \
-              "clustivo-${TAG}-x86_64-apple-darwin.dmg" \
+              "clustivo-gui-${TAG}-aarch64-apple-darwin.dmg" \
+              "clustivo-gui-${TAG}-x86_64-apple-darwin.dmg" \
+              "clustivo-gui-${TAG}-aarch64-unknown-linux-gnu.AppImage" \
+              "clustivo-gui-${TAG}-x86_64-unknown-linux-gnu.AppImage" \
               "clustivo-gui-aarch64-apple-darwin.tar.xz" \
               "clustivo-gui-x86_64-apple-darwin.tar.xz" \
               "clustivo-gui-aarch64-unknown-linux-gnu.tar.xz" \
@@ -850,8 +978,8 @@ jobs:
 
           Clustivo is licensed under **GPL-3.0-only**. This release provides native Desktop IDE binaries for macOS, Linux, and Windows, along with CycloneDX + SPDX SBOMs (`*.cdx.json`, `*.spdx.json`), vendored Cargo sources (`*-vendor.tar.xz`), unified `SHA256SUMS`, and SLSA build provenance (`gh attestation verify`).
 
-          - **macOS (`.dmg`)**: Open `clustivo-<tag>-<target>.dmg` and drag `Clustivo.app` into `Applications`. Unsigned builds are ad-hoc signed, so macOS prompts on first launch; when `CLUSTIVO_SIGNING_POLICY=required` is enabled, bundles are Developer ID signed and notarized.
-          - **Linux (`.tar.xz` / installer)**: Download `clustivo-gui-<target>.tar.xz` or run `clustivo-gui-installer.sh`.
+          - **macOS (`.dmg`)**: Open `clustivo-gui-<tag>-<target>.dmg` and drag `Clustivo.app` into `Applications`. Unsigned builds are ad-hoc signed, so macOS prompts on first launch; when `CLUSTIVO_SIGNING_POLICY=required` is enabled, bundles are Developer ID signed and notarized.
+          - **Linux (`.AppImage` / `.tar.xz` / installer)**: Download `clustivo-gui-<tag>-<target>.AppImage` (`chmod +x`), `clustivo-gui-<target>.tar.xz`, or run `clustivo-gui-installer.sh`.
           - **Windows (`.msi` / `.zip` — `x64` & `arm64`)**: Run `clustivo-gui-<target>.msi` or `clustivo-gui-installer.ps1`.
           - **Verification**: Verify SHA-256 (`sha256sum -c SHA256SUMS`), SLSA provenance (`gh attestation verify <artifact> -R era-oss/clustivo`), and—when signing is enabled—Minisign (`minisign -Vm SHA256SUMS -p clustivo-release-signing-key.minisign.pub`), GPG (`gpg --import clustivo-release-signing-key.asc && gpg --verify <artifact>.asc <artifact>`), and Cosign (`cosign verify-blob --bundle <artifact>.cosign.bundle ... <artifact>`).
           EOF

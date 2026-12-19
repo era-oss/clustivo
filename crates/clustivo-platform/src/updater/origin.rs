@@ -1,0 +1,877 @@
+//! 14-origin cross-platform installation origin & package-manager detection (`F-17.1`).
+//!
+//! Canonicalizes `current_exe()` so symlinked launchers resolve to their true backing origin,
+//! and exposes [`detect_install_origin_with_probes`] for deterministic cross-OS unit tests.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use clustivo_types::{CLUSTIVO_BUNDLE_ID, InstallOrigin, OsKind, PlatformProfile};
+
+use crate::process::std_command_no_window;
+
+/// Detects how the executable at `exe` was installed on the current host.
+#[must_use]
+pub fn detect_install_origin(exe: &Path, profile: &PlatformProfile) -> InstallOrigin {
+    let appimage_env = std::env::var_os("APPIMAGE").map(|v| v.to_string_lossy().into_owned());
+    let flatpak_id = live_flatpak_id();
+    let snap_active = std::env::var_os("SNAP").is_some_and(|v| !v.is_empty());
+    let canonical = std::fs::canonicalize(exe).unwrap_or_else(|_| exe.to_path_buf());
+    detect_install_origin_with_probes(
+        &canonical,
+        profile,
+        appimage_env.as_deref(),
+        flatpak_id.as_deref(),
+        snap_active,
+        live_homebrew_cask_for_bundle,
+        is_live_readonly_macos_volume,
+        |can| probe_linux_package_owner(exe, can),
+    )
+}
+
+/// Full injectable-probe variant of [`detect_install_origin`] for deterministic cross-OS tests.
+#[allow(clippy::too_many_arguments)]
+#[must_use]
+pub fn detect_install_origin_with_probes<C, V, F>(
+    exe: &Path,
+    profile: &PlatformProfile,
+    appimage_env: Option<&str>,
+    flatpak_id: Option<&str>,
+    snap_active: bool,
+    mut homebrew_cask_probe: C,
+    mut readonly_volume_probe: V,
+    mut linux_pkg_probe: F,
+) -> InstallOrigin
+where
+    C: FnMut(&Path) -> Option<String>,
+    V: FnMut(&Path) -> bool,
+    F: FnMut(&Path) -> Option<(String, String, String)>,
+{
+    // 1. Homebrew Cellar formula (macOS & Linuxbrew)
+    if profile.os != OsKind::Windows
+        && let Some((formula, relaunch_exe)) = homebrew_formula_for_exe(exe)
+    {
+        return InstallOrigin::HomebrewFormula {
+            formula,
+            relaunch_exe: relaunch_exe.to_string_lossy().into_owned(),
+        };
+    }
+
+    match profile.os {
+        OsKind::MacOs => {
+            if let Some(bundle) = enclosing_app_bundle(exe) {
+                let norm_bundle = bundle.to_string_lossy().replace('\\', "/");
+                let norm_lower = norm_bundle.to_ascii_lowercase();
+                // 2. macOS App Translocation
+                if norm_lower.contains("/apptranslocation/") {
+                    return InstallOrigin::MacAppTranslocation {
+                        bundle_path: norm_bundle,
+                    };
+                }
+                // 3. Read-only mounted DMG under /Volumes/*
+                if norm_lower.starts_with("/volumes/") && readonly_volume_probe(&bundle) {
+                    return InstallOrigin::MacReadOnlyDmg {
+                        bundle_path: norm_bundle,
+                    };
+                }
+                // 4. Homebrew Cask
+                if let Some(cask) =
+                    homebrew_cask_for_bundle_path(&bundle).or_else(|| homebrew_cask_probe(&bundle))
+                {
+                    return InstallOrigin::HomebrewCask { cask };
+                }
+                // 5. Mutable macOS .app bundle
+                let exe_name = exe
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "clustivo".to_owned());
+                return InstallOrigin::MacAppBundle {
+                    bundle_path: norm_bundle,
+                    exe_name,
+                };
+            }
+        }
+        OsKind::Linux => {
+            let norm = exe.to_string_lossy().replace('\\', "/");
+            // 6. Flatpak
+            if let Some(app_id) = flatpak_package_for_exe(&norm, flatpak_id) {
+                return InstallOrigin::LinuxFlatpak { app_id };
+            }
+            // 7. Snap
+            if snap_active || norm.starts_with("/snap/") {
+                return InstallOrigin::LinuxSnap {
+                    package: "clustivo".to_owned(),
+                };
+            }
+            // 8. Nix store
+            if norm.starts_with("/nix/store/") {
+                let pkg = exe
+                    .file_stem()
+                    .or_else(|| exe.file_name())
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "clustivo".to_owned());
+                return InstallOrigin::LinuxNix { package: pkg };
+            }
+            // 9. Linux AppImage (must be absolute path!)
+            if let Some(raw) = appimage_env.map(str::trim).filter(|v| !v.is_empty())
+                && raw.starts_with('/')
+            {
+                return InstallOrigin::LinuxAppImage {
+                    appimage_path: raw.to_owned(),
+                };
+            }
+        }
+        OsKind::Windows => {
+            // 10. Windows Scoop
+            if let Some(pkg) = detect_scoop_install(exe) {
+                return InstallOrigin::WindowsScoop { package: pkg };
+            }
+            // 11. Windows MSI / Program Files (UNC `\\?\` aware)
+            if is_windows_program_files_path(exe) {
+                return InstallOrigin::WindowsInstaller {
+                    exe_path: exe.to_string_lossy().into_owned(),
+                };
+            }
+        }
+        OsKind::Other => {}
+    }
+
+    // 12. Cargo install (`~/.cargo/bin/...`)
+    if let Some(crate_name) = detect_cargo_install(exe) {
+        return InstallOrigin::CargoInstall { crate_name };
+    }
+
+    // 13 & 14. Linux distro packages (AUR/pacman, apt/dpkg, dnf/zypper/rpm) & `/usr/bin/*` fallback
+    if profile.os == OsKind::Linux {
+        if let Some((manager, package, upgrade_command)) = linux_pkg_probe(exe) {
+            return InstallOrigin::LinuxDistroPackage {
+                manager,
+                package,
+                upgrade_command,
+            };
+        }
+        if is_linux_system_bin_path(exe) {
+            let package = exe
+                .file_stem()
+                .or_else(|| exe.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "clustivo".to_owned());
+            return InstallOrigin::LinuxDistroPackage {
+                manager: "system package".to_owned(),
+                package,
+                upgrade_command: "Upgrade via your Linux distribution package manager or download from GitHub Releases.".to_owned(),
+            };
+        }
+    }
+
+    InstallOrigin::StandaloneBinary {
+        exe_path: exe.to_string_lossy().into_owned(),
+    }
+}
+
+/// Returns the outermost `*.app` ancestor directory of `exe`, if any.
+#[must_use]
+pub fn enclosing_app_bundle(exe: &Path) -> Option<PathBuf> {
+    let mut acc = PathBuf::new();
+    for comp in exe.components() {
+        acc.push(comp.as_os_str());
+        if comp
+            .as_os_str()
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".app")
+            && acc != exe
+        {
+            return Some(acc);
+        }
+    }
+    None
+}
+
+fn is_valid_formula_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'@' | b'+'))
+}
+
+fn is_valid_linux_pkg_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('-')
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'@'))
+}
+
+/// Parses `<prefix>/Cellar/<formula>/<version>/bin/<exe>` into `(formula, <prefix>/opt/<formula>/bin/<exe>)`.
+#[must_use]
+pub fn homebrew_formula_for_exe(exe: &Path) -> Option<(String, PathBuf)> {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    let idx = norm.find("/Cellar/")?;
+    let prefix = &norm[..idx];
+    let rest = &norm[idx + "/Cellar/".len()..];
+    let formula = rest.split('/').next()?;
+    if !is_valid_formula_name(formula) || prefix.is_empty() {
+        return None;
+    }
+    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
+    let relaunch = PathBuf::from(prefix)
+        .join("opt")
+        .join(formula)
+        .join("bin")
+        .join(exe_name);
+    Some((formula.to_owned(), relaunch))
+}
+
+fn homebrew_cask_for_bundle_path(bundle: &Path) -> Option<String> {
+    let norm = bundle.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    let idx = lower.find("/caskroom/")?;
+    let rest = &norm[idx + "/Caskroom/".len()..];
+    let cask = rest.split('/').next()?;
+    is_valid_formula_name(cask).then(|| cask.to_owned())
+}
+
+fn has_visible_cask_version_dir(root: &Path) -> bool {
+    root.is_dir()
+        && std::fs::read_dir(root).ok().is_some_and(|mut entries| {
+            entries.any(|entry| {
+                entry
+                    .ok()
+                    .is_some_and(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            })
+        })
+}
+
+fn live_homebrew_cask_for_bundle(bundle: &Path) -> Option<String> {
+    let file_name = bundle.file_name()?.to_string_lossy();
+    if !file_name.eq_ignore_ascii_case("Clustivo.app") {
+        return None;
+    }
+    let norm = bundle.to_string_lossy().replace('\\', "/");
+    if !norm.starts_with("/Applications/") && !norm.contains("/Applications/Clustivo.app") {
+        return None;
+    }
+    for cask_root in [
+        "/opt/homebrew/Caskroom/clustivo",
+        "/usr/local/Caskroom/clustivo",
+    ] {
+        if has_visible_cask_version_dir(Path::new(cask_root)) {
+            return Some("clustivo".to_owned());
+        }
+    }
+    None
+}
+
+fn live_flatpak_id() -> Option<String> {
+    if let Some(raw) = std::env::var_os("FLATPAK_ID") {
+        let trimmed = raw.to_string_lossy().trim().to_owned();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if Path::new("/.flatpak-info").exists() {
+        return Some(CLUSTIVO_BUNDLE_ID.to_owned());
+    }
+    None
+}
+
+fn flatpak_package_for_exe(norm_exe: &str, flatpak_id: Option<&str>) -> Option<String> {
+    let explicit = flatpak_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && is_valid_linux_pkg_name(id));
+    if explicit.is_some() || norm_exe.starts_with("/app/bin/") {
+        return Some(explicit.unwrap_or(CLUSTIVO_BUNDLE_ID).to_owned());
+    }
+    None
+}
+
+/// Detects Windows Scoop installations (`...\scoop\apps\clustivo\...`).
+#[must_use]
+pub fn detect_scoop_install(exe: &Path) -> Option<String> {
+    let norm_lower = exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let idx = norm_lower.find("/scoop/apps/")?;
+    let rest = &norm_lower[idx + "/scoop/apps/".len()..];
+    let pkg = rest.split('/').next()?.trim();
+    if pkg == "clustivo" || pkg == "clustivo-gui" {
+        Some(pkg.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when `exe` is located under Windows `Program Files` (normalizing `\` and `\\?\`).
+#[must_use]
+pub fn is_windows_program_files_path(exe: &Path) -> bool {
+    let norm = exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let trimmed = norm.strip_prefix("//?/").unwrap_or(&norm);
+    let after_drive = if trimmed.as_bytes().get(1).is_some_and(|&b| b == b':') {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    if after_drive.starts_with("/program files/")
+        || after_drive.starts_with("/program files (x86)/")
+    {
+        return true;
+    }
+    ["ProgramFiles", "ProgramFiles(x86)", "ProgramW6432"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .map(|v| {
+            v.to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        })
+        .filter(|p| !p.is_empty())
+        .any(|pf| trimmed == pf || trimmed.starts_with(&format!("{pf}/")))
+}
+
+/// Detects binaries installed via Cargo (`~/.cargo/bin/...`).
+#[must_use]
+pub fn detect_cargo_install(exe: &Path) -> Option<String> {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    if !norm.to_ascii_lowercase().contains("/.cargo/bin/") {
+        return None;
+    }
+    Some("clustivo-gui".to_owned())
+}
+
+/// Returns `true` when `exe` sits inside a root-owned Linux system bin directory.
+#[must_use]
+pub fn is_linux_system_bin_path(exe: &Path) -> bool {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    norm.starts_with("/usr/bin/")
+        || norm.starts_with("/usr/sbin/")
+        || norm.starts_with("/bin/")
+        || norm.starts_with("/sbin/")
+}
+
+/// Parses `<path> is owned by <pkg> <ver>` from `pacman -Qo`.
+#[must_use]
+pub fn parse_pacman_qo_package(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let idx = line.find(" is owned by ")?;
+    let rest = &line[idx + " is owned by ".len()..];
+    let pkg = rest.split_whitespace().next()?.trim();
+    is_valid_linux_pkg_name(pkg).then(|| pkg.to_owned())
+}
+
+/// Parses `<pkg>[:arch]: <path>` from `dpkg -S` / `dpkg-query -S`.
+#[must_use]
+pub fn parse_dpkg_s_package(stdout: &str) -> Option<String> {
+    let line = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let (lhs, _) = line.split_once(':')?;
+    let first_entry = lhs.split(',').next()?.trim();
+    let pkg = first_entry.split(':').next()?.trim();
+    is_valid_linux_pkg_name(pkg).then(|| pkg.to_owned())
+}
+
+/// Parses `<pkg>` from `rpm -qf --queryformat '%{NAME}\n'`.
+#[must_use]
+pub fn parse_rpm_qf_package(stdout: &str) -> Option<String> {
+    let pkg = stdout.lines().map(str::trim).find(|l| !l.is_empty())?;
+    if pkg.contains(' ') {
+        return None;
+    }
+    is_valid_linux_pkg_name(pkg).then(|| pkg.to_owned())
+}
+
+/// Returns `true` if a file can be created in `dir` by the current user.
+#[must_use]
+pub fn is_dir_writable(dir: &Path) -> bool {
+    tempfile::Builder::new()
+        .prefix(".clustivo-write-probe-")
+        .tempfile_in(dir)
+        .is_ok()
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_mount_readonly(path: &Path) -> Option<bool> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let probe_path = if path.exists() {
+        path
+    } else if let Some(parent) = path.parent() {
+        parent
+    } else {
+        path
+    };
+    let cstr = CString::new(probe_path.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+    // SAFETY: `cstr` is a valid NUL-terminated path and `stat` is a valid stack buffer.
+    let rc = unsafe { libc::statfs(cstr.as_ptr(), stat.as_mut_ptr()) };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: `statfs` returned 0, guaranteeing `stat` was initialized by the kernel.
+    let stat = unsafe { stat.assume_init() };
+    Some((u64::from(stat.f_flags) & (libc::MNT_RDONLY as u64)) != 0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_mount_readonly(_path: &Path) -> Option<bool> {
+    None
+}
+
+fn is_live_readonly_macos_volume(bundle: &Path) -> bool {
+    match is_macos_mount_readonly(bundle) {
+        Some(readonly) => readonly,
+        None => bundle
+            .parent()
+            .is_some_and(|parent| parent.exists() && !is_dir_writable(parent)),
+    }
+}
+
+fn probe_command_output(program: &str, args: &[&str], timeout: Duration) -> Option<(bool, String)> {
+    let mut child = std_command_no_window(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => {
+                let out = child.wait_with_output().ok()?;
+                return Some((
+                    out.status.success(),
+                    String::from_utf8_lossy(&out.stdout).into_owned(),
+                ));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn probe_linux_package_owner(
+    orig_exe: &Path,
+    canonical_exe: &Path,
+) -> Option<(String, String, String)> {
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+    let mut probe_paths = Vec::with_capacity(2);
+    let can_str = canonical_exe.to_string_lossy().into_owned();
+    probe_paths.push(can_str.clone());
+    let orig_str = orig_exe.to_string_lossy().into_owned();
+    if orig_str != can_str {
+        probe_paths.push(orig_str);
+    }
+
+    if which::which("pacman").is_ok() {
+        for p in &probe_paths {
+            if let Some((true, stdout)) =
+                probe_command_output("pacman", &["-Qo", p.as_str()], PROBE_TIMEOUT)
+                && let Some(pkg) = parse_pacman_qo_package(&stdout)
+            {
+                let is_foreign =
+                    probe_command_output("pacman", &["-Qm", pkg.as_str()], PROBE_TIMEOUT)
+                        .is_some_and(|(ok, _)| ok);
+                if is_foreign {
+                    let cmd = if which::which("paru").is_ok() {
+                        format!("paru -Syu {pkg}")
+                    } else if which::which("yay").is_ok() {
+                        format!("yay -Syu {pkg}")
+                    } else {
+                        format!("paru -Syu {pkg}")
+                    };
+                    return Some(("AUR (pacman)".to_owned(), pkg, cmd));
+                }
+                return Some((
+                    "pacman".to_owned(),
+                    pkg.clone(),
+                    format!("sudo pacman -Syu {pkg}"),
+                ));
+            }
+        }
+    }
+
+    let dpkg_bin = if which::which("dpkg-query").is_ok() {
+        Some("dpkg-query")
+    } else if which::which("dpkg").is_ok() {
+        Some("dpkg")
+    } else {
+        None
+    };
+    if let Some(bin) = dpkg_bin {
+        for p in &probe_paths {
+            if let Some((true, stdout)) =
+                probe_command_output(bin, &["-S", p.as_str()], PROBE_TIMEOUT)
+                && let Some(pkg) = parse_dpkg_s_package(&stdout)
+            {
+                return Some((
+                    "apt / dpkg".to_owned(),
+                    pkg.clone(),
+                    format!("sudo apt update && sudo apt install --only-upgrade {pkg}"),
+                ));
+            }
+        }
+    }
+
+    if which::which("rpm").is_ok() {
+        for p in &probe_paths {
+            if let Some((true, stdout)) = probe_command_output(
+                "rpm",
+                &["-qf", "--queryformat", "%{NAME}\\n", p.as_str()],
+                PROBE_TIMEOUT,
+            ) && let Some(pkg) = parse_rpm_qf_package(&stdout)
+            {
+                let cmd = if which::which("dnf").is_ok() {
+                    format!("sudo dnf upgrade {pkg}")
+                } else if which::which("zypper").is_ok() {
+                    format!("sudo zypper update {pkg}")
+                } else {
+                    format!("sudo rpm -Uvh {pkg}")
+                };
+                return Some(("dnf / rpm".to_owned(), pkg, cmd));
+            }
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile(os: OsKind, arch: &str) -> PlatformProfile {
+        PlatformProfile {
+            os,
+            arch: arch.to_owned(),
+            hostname: "test-host".to_owned(),
+            has_helm_cli: false,
+            has_kubectl_cli: false,
+        }
+    }
+
+    #[test]
+    fn detects_all_14_install_origins_deterministically() {
+        let mac = profile(OsKind::MacOs, "aarch64");
+        let linux = profile(OsKind::Linux, "x86_64");
+        let win = profile(OsKind::Windows, "x86_64");
+
+        // 1. Homebrew Formula
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/opt/homebrew/Cellar/clustivo/0.1.0/bin/clustivo"),
+                &mac,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::HomebrewFormula {
+                formula: "clustivo".to_owned(),
+                relaunch_exe: "/opt/homebrew/opt/clustivo/bin/clustivo".to_owned(),
+            }
+        );
+
+        // 2. macOS App Translocation
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new(
+                    "/private/var/folders/xx/T/AppTranslocation/ABC/d/Clustivo.app/Contents/MacOS/clustivo"
+                ),
+                &mac,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::MacAppTranslocation { .. }
+        ));
+
+        // 3. macOS read-only DMG (/Volumes/*)
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new("/Volumes/Clustivo/Clustivo.app/Contents/MacOS/clustivo"),
+                &mac,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| true,
+                |_| None,
+            ),
+            InstallOrigin::MacReadOnlyDmg { .. }
+        ));
+
+        // 4. Homebrew Cask (via Caskroom path or probe)
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/Applications/Clustivo.app/Contents/MacOS/clustivo"),
+                &mac,
+                None,
+                None,
+                false,
+                |_| Some("clustivo".to_owned()),
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::HomebrewCask {
+                cask: "clustivo".to_owned(),
+            }
+        );
+
+        // 5. Mutable macOS .app bundle
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/Applications/Clustivo.app/Contents/MacOS/clustivo"),
+                &mac,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            }
+        );
+
+        // 6. Flatpak
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/app/bin/clustivo"),
+                &linux,
+                None,
+                Some("dev.clustivo.app"),
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::LinuxFlatpak {
+                app_id: "dev.clustivo.app".to_owned(),
+            }
+        );
+
+        // 7. Snap
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/snap/clustivo/current/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                true,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::LinuxSnap {
+                package: "clustivo".to_owned(),
+            }
+        );
+
+        // 8. Nix
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/nix/store/abc123-clustivo-0.1.0/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::LinuxNix {
+                package: "clustivo".to_owned(),
+            }
+        );
+
+        // 9. AppImage (absolute accepted, relative ignored fail-safe)
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/tmp/.mount_ClustiXYZ/usr/bin/clustivo"),
+                &linux,
+                Some("/home/dev/Apps/clustivo.AppImage"),
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::LinuxAppImage {
+                appimage_path: "/home/dev/Apps/clustivo.AppImage".to_owned(),
+            }
+        );
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new("/home/dev/.local/bin/clustivo"),
+                &linux,
+                Some("relative.AppImage"),
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::StandaloneBinary { .. }
+        ));
+
+        // 10. Windows Scoop
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new(r"C:\Users\dev\scoop\apps\clustivo\current\clustivo.exe"),
+                &win,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::WindowsScoop {
+                package: "clustivo".to_owned(),
+            }
+        );
+
+        // 11. Windows Installer / Program Files (with \\?\ UNC prefix)
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new(r"\\?\C:\Program Files\Clustivo\bin\clustivo.exe"),
+                &win,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::WindowsInstaller { .. }
+        ));
+
+        // 12. Cargo install
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/home/dev/.cargo/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::CargoInstall {
+                crate_name: "clustivo-gui".to_owned(),
+            }
+        );
+
+        // 13. Linux Distro Packages (AUR/pacman, apt/dpkg, dnf/rpm) + `/usr/bin/*` fallback
+        assert_eq!(
+            detect_install_origin_with_probes(
+                Path::new("/usr/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| Some((
+                    "AUR (pacman)".to_owned(),
+                    "clustivo-bin".to_owned(),
+                    "paru -Syu clustivo-bin".to_owned(),
+                )),
+            ),
+            InstallOrigin::LinuxDistroPackage {
+                manager: "AUR (pacman)".to_owned(),
+                package: "clustivo-bin".to_owned(),
+                upgrade_command: "paru -Syu clustivo-bin".to_owned(),
+            }
+        );
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new("/usr/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::LinuxDistroPackage { .. }
+        ));
+
+        // 14. Standalone Binary (Linux ~/.local/bin & Windows portable)
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new("/home/dev/.local/bin/clustivo"),
+                &linux,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::StandaloneBinary { .. }
+        ));
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new(r"C:\Users\dev\AppData\Local\Programs\clustivo\clustivo.exe"),
+                &win,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::StandaloneBinary { .. }
+        ));
+    }
+
+    #[test]
+    fn parses_linux_pkg_manager_outputs_and_rejects_bad_names() {
+        assert_eq!(
+            parse_pacman_qo_package("/usr/bin/clustivo is owned by clustivo-bin 0.1.0-1\n"),
+            Some("clustivo-bin".to_owned())
+        );
+        assert_eq!(
+            parse_dpkg_s_package("clustivo:amd64: /usr/bin/clustivo\n"),
+            Some("clustivo".to_owned())
+        );
+        assert_eq!(
+            parse_rpm_qf_package("clustivo-gui\n"),
+            Some("clustivo-gui".to_owned())
+        );
+        assert_eq!(
+            homebrew_formula_for_exe(Path::new("/opt/homebrew/Cellar/-evil/1.0/bin/x")),
+            None
+        );
+    }
+}

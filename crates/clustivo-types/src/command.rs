@@ -41,6 +41,7 @@ use crate::topology::{
     ChangeTimelineEntry, NodeTopology, RbacSubjectTree, ReachabilityMatrix, TopologyGraph,
     TopologyLayoutKind, XRayTreeNode,
 };
+use crate::update::{UpdateProgress, UpdateSettings, UpdateState};
 
 /// Command dispatched from thin frontends (`clustivo-gui`, tests) into `CoreBackend`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -466,6 +467,19 @@ pub enum CoreCommand {
     StopMcpServer,
     McpServerStatus,
 
+    // Auto-Updater (F-17)
+    CheckForUpdates {
+        force: bool,
+    },
+    DownloadAndStageUpdate,
+    ApplyStagedUpdate,
+    SkipUpdateVersion {
+        version: String,
+    },
+    SetUpdateSettings {
+        settings: UpdateSettings,
+    },
+
     // Config Persistence
     SaveConfig(AppConfig),
 }
@@ -631,6 +645,11 @@ impl CoreCommand {
             | Self::StartMcpServer
             | Self::StopMcpServer
             | Self::McpServerStatus
+            | Self::CheckForUpdates { .. }
+            | Self::DownloadAndStageUpdate
+            | Self::ApplyStagedUpdate
+            | Self::SkipUpdateVersion { .. }
+            | Self::SetUpdateSettings { .. }
             | Self::SaveConfig(_) => None,
         }
     }
@@ -836,6 +855,15 @@ pub enum CoreEvent {
     AiAgentsListed(Vec<AiAgentInfo>),
     AiEvent(AiEvent),
     McpServerStatus(McpServerState),
+
+    // Auto-Updater (F-17)
+    UpdateStateChanged(Box<UpdateState>),
+    UpdateDownloadProgress(UpdateProgress),
+    UpdateReadyToRelaunch {
+        handoff_path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_sessions_warning: Option<String>,
+    },
 
     WarningToast(String),
     Error(AppError),

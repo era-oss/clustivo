@@ -8,6 +8,7 @@ pub mod paths;
 pub mod process;
 pub mod ssh_config;
 pub mod store;
+pub mod updater;
 
 pub use keychain::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, MockKeychainBackend, OsKeychainBackend,
