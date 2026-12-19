@@ -2404,6 +2404,9 @@ impl GuiState {
                 self.status_message = err.to_string();
                 self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
             }
+            _ => {
+                // Round 1 events wired in Waves 4A/4B.
+            }
         }
         self.bump_revision();
         true

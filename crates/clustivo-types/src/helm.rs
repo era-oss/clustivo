@@ -113,3 +113,116 @@ pub struct GitOpsAppSummary {
     pub suspended: bool,
     pub message: Option<String>,
 }
+
+/// Configured Helm chart repository entry (`helm repo list` / `helm repo add`) (`F-12.2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmRepoEntry {
+    pub name: String,
+    pub url: String,
+    #[serde(default)]
+    pub is_oci: bool,
+}
+
+/// Search match returned by `helm search repo` (`F-12.2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmChartSearchHit {
+    pub repo_name: String,
+    pub chart_name: String,
+    pub chart_version: String,
+    pub app_version: String,
+    pub description: String,
+}
+
+/// Fetched chart README, default values, and optional `values.schema.json` (`F-12.2`, `F-12.5`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HelmChartReadme {
+    pub chart_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub readme_markdown: String,
+    pub default_values_yaml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values_schema_json: Option<serde_json::Value>,
+}
+
+/// Parameters for installing a Helm chart via scoped local `helm` CLI (`F-12.2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmInstallSpec {
+    pub cluster_id: ClusterId,
+    pub namespace: String,
+    pub release_name: String,
+    pub chart_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub values_yaml: String,
+    #[serde(default)]
+    pub create_namespace: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Parameters for upgrading an existing Helm release via scoped local `helm` CLI (`F-12.2`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmUpgradeSpec {
+    pub cluster_id: ClusterId,
+    pub namespace: String,
+    pub release_name: String,
+    pub chart_ref: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub values_yaml: String,
+    #[serde(default)]
+    pub atomic: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// Rendered manifest output from a local `helm template` dry-run preview (`F-12.2`, `F-06.9`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelmTemplateDryRunResult {
+    pub release_name: String,
+    pub rendered_yaml: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Options for triggering an Argo CD Application Sync (`F-12.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoSyncOptions {
+    #[serde(default)]
+    pub prune: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub apply_only: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+}
+
+/// Single `(app, cluster)` cell inside a multi-cluster GitOps Fleet matrix (`F-12.4`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOpsFleetCell {
+    pub cluster_id: ClusterId,
+    pub app_name: String,
+    pub namespace: String,
+    pub tool: GitOpsTool,
+    pub sync_status: String,
+    pub health_status: String,
+    pub revision: String,
+    pub suspended: bool,
+}
+
+/// Cross-cluster Apps x Clusters GitOps sync status matrix (`F-12.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOpsFleetMatrix {
+    #[serde(default)]
+    pub clusters: Vec<ClusterId>,
+    #[serde(default)]
+    pub apps: Vec<String>,
+    #[serde(default)]
+    pub cells: Vec<GitOpsFleetCell>,
+}

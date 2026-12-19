@@ -207,3 +207,78 @@ pub struct ChangeTimelineEntry {
     pub detail: Option<String>,
     pub health: HealthLevel,
 }
+
+/// Allocatable vs requested vs actual utilization ratio for a scalar resource (`F-11.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResourceRatio {
+    pub allocatable: u64,
+    pub requested: u64,
+    pub actual: Option<u64>,
+    /// `requested / allocatable` (may exceed `1.0` if overcommitted).
+    pub requested_ratio: f32,
+    /// `actual / allocatable` when actual metrics are present.
+    pub actual_ratio: Option<f32>,
+}
+
+/// Compact Pod representation inside a [`NodeTopologyCard`] (`F-11.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodePodSummary {
+    pub key: ObjectKey,
+    pub status: String,
+    pub health: HealthLevel,
+    pub cpu_request_m: u64,
+    pub mem_request_bytes: u64,
+    pub gpu_request: u32,
+}
+
+/// Aggregated Node card inside an availability Zone group (`F-11.5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NodeTopologyCard {
+    pub key: ObjectKey,
+    pub node_name: String,
+    pub node_pool: String,
+    pub health: HealthLevel,
+    pub status: String,
+    pub schedulable: bool,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub taints: Vec<String>,
+    pub cpu: ResourceRatio,
+    pub memory: ResourceRatio,
+    pub pods_ratio: ResourceRatio,
+    pub gpu_allocatable: u32,
+    pub gpu_requested: u32,
+    pub dra_slices: u32,
+    pub dra_devices: u32,
+    #[serde(default)]
+    pub pods: Vec<NodePodSummary>,
+}
+
+/// Availability zone containing Node cards (`F-11.5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ZoneTopologyGroup {
+    pub zone: String,
+    #[serde(default)]
+    pub nodes: Vec<NodeTopologyCard>,
+}
+
+/// Cloud region containing availability Zone groups (`F-11.5`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RegionTopologyGroup {
+    pub region: String,
+    #[serde(default)]
+    pub zones: Vec<ZoneTopologyGroup>,
+}
+
+/// Full `Region -> Zone -> Node -> Pods` hierarchy for a cluster (`F-11.5`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeTopology {
+    pub cluster_id: ClusterId,
+    #[serde(default)]
+    pub regions: Vec<RegionTopologyGroup>,
+    pub total_nodes: usize,
+    pub total_pods: usize,
+    pub total_gpus: u32,
+    pub total_dra_devices: u32,
+}

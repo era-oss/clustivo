@@ -5,12 +5,25 @@ pub mod tables;
 
 pub use clustivo_types::Language;
 pub use format::{format_age, format_bytes, format_millicores, format_number};
+pub use tables::MsgKey;
 
 const fn unknown_sentinel(lang: Language) -> &'static str {
     match lang {
         Language::En => "Unknown",
         Language::Vi => "Không rõ",
     }
+}
+
+/// Looks up a localized string for a strongly-typed [`MsgKey`] in O(1).
+#[must_use]
+pub const fn tr_key(lang: Language, key: MsgKey) -> &'static str {
+    key.translate(lang)
+}
+
+/// Looks up a localized template via [`tr_key`] and substitutes `{name}` named placeholders.
+#[must_use]
+pub fn tr_key_fmt(lang: Language, key: MsgKey, args: &[(&str, &str)]) -> String {
+    format_template(tr_key(lang, key), args)
 }
 
 /// Looks up a localized string for `(lang, key)`, falling back to English if empty.
@@ -33,7 +46,10 @@ pub fn has_key(key: &str) -> bool {
 /// Looks up a localized template via [`tr`] and substitutes `{name}` named placeholders.
 #[must_use]
 pub fn tr_fmt(lang: Language, key: &str, args: &[(&str, &str)]) -> String {
-    let tmpl = tr(lang, key);
+    format_template(tr(lang, key), args)
+}
+
+fn format_template(tmpl: &str, args: &[(&str, &str)]) -> String {
     if args.is_empty() || !tmpl.contains('{') {
         return tmpl.to_owned();
     }
@@ -67,9 +83,24 @@ pub fn tr_plural(lang: Language, singular_key: &str, plural_key: &str, count: us
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashSet;
+    use std::collections::{BTreeSet, HashSet};
 
     use super::*;
+
+    fn extract_placeholders(tmpl: &str) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut rest = tmpl;
+        while let Some(start) = rest.find('{') {
+            let after_open = &rest[start + 1..];
+            if let Some(end) = after_open.find('}') {
+                out.insert(after_open[..end].to_owned());
+                rest = &after_open[end + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
 
     #[test]
     fn all_keys_are_unique_and_non_empty_in_every_locale() {
@@ -78,11 +109,44 @@ mod tests {
             assert!(seen.insert(key), "duplicate i18n key: {key}");
             assert!(!en.trim().is_empty(), "empty EN translation for {key}");
             assert!(!vi.trim().is_empty(), "empty VI translation for {key}");
+            assert_eq!(
+                extract_placeholders(en),
+                extract_placeholders(vi),
+                "placeholder mismatch between EN and VI for {key}"
+            );
             assert!(has_key(key));
             assert_eq!(tr(Language::En, key), en);
             assert_eq!(tr(Language::Vi, key), vi);
         }
-        assert!(seen.len() >= 80);
+        assert_eq!(seen.len(), MsgKey::ALL.len());
+        assert!(seen.len() >= 200);
+    }
+
+    #[test]
+    fn msg_key_enum_matches_string_table_100_percent() {
+        let mut seen_keys = HashSet::new();
+        for &msg_key in MsgKey::ALL {
+            let key_str = msg_key.as_str();
+            assert!(seen_keys.insert(key_str), "duplicate MsgKey: {key_str}");
+            assert_eq!(tr_key(Language::En, msg_key), tr(Language::En, key_str));
+            assert_eq!(tr_key(Language::Vi, msg_key), tr(Language::Vi, key_str));
+        }
+        assert_eq!(
+            tr_key_fmt(
+                Language::En,
+                MsgKey::McpRunning,
+                &[("addr", "127.0.0.1:3847")]
+            ),
+            "Listening on 127.0.0.1:3847"
+        );
+        assert_eq!(
+            tr_key_fmt(
+                Language::Vi,
+                MsgKey::SecretClipboardAutoClear,
+                &[("seconds", "30")]
+            ),
+            "Đã sao chép — bộ nhớ tạm tự xóa sau 30 giây"
+        );
     }
 
     #[test]

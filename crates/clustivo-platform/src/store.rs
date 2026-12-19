@@ -6,16 +6,18 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use clustivo_types::{
-    AppConfig, AppError, ClusterId, PortForwardId, PortForwardSpec, PortForwardTarget,
+    AppConfig, AppError, AppProject, AppProjectSelector, ChangeTimelineEntry, ChangeTimelineKind,
+    ClusterId, ConfigSnapshotMeta, HealthLevel, KeymapEntry, PluginActionDef, PolicyPack,
+    PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 use crate::paths::StandardPaths;
 
 /// Monotonic SQLite schema version stored in `PRAGMA user_version`.
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 2;
 
 /// Recorded mutation audit entry stored in SQLite (`audit_log` table).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +149,56 @@ impl LocalStore {
             .map_err(|e| AppError::storage(format!("schema v1 migration failed: {e}")))?;
             tx.commit()
                 .map_err(|e| AppError::storage(format!("schema v1 commit failed: {e}")))?;
+        }
+
+        if current_version < 2 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::storage(format!("migration v2 tx start failed: {e}")))?;
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS timeline_events (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    namespace TEXT,
+                    target_uid TEXT,
+                    target_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    timestamp_epoch_ms INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    detail TEXT,
+                    health TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_timeline_events_cluster_time
+                    ON timeline_events (cluster_id, timestamp_epoch_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS config_snapshots (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    resource_count INTEGER NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at_epoch_ms INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_config_snapshots_cluster_time
+                    ON config_snapshots (cluster_id, created_at_epoch_ms DESC);
+
+                CREATE TABLE IF NOT EXISTS app_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    color_hex TEXT,
+                    selectors_json TEXT NOT NULL,
+                    created_at_epoch_ms INTEGER NOT NULL,
+                    updated_at_epoch_ms INTEGER NOT NULL
+                );
+
+                PRAGMA user_version = 2;
+                ",
+            )
+            .map_err(|e| AppError::storage(format!("schema v2 migration failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| AppError::storage(format!("schema v2 commit failed: {e}")))?;
         }
 
         Ok(())
@@ -427,6 +479,396 @@ impl LocalStore {
         .optional()
         .map_err(|e| AppError::storage(format!("get_kv_json failed: {e}")))
     }
+
+    // --- Schema v2: Timeline Events (survives K8s 1-hour Event TTL) ---
+
+    /// Upserts one or more [`ChangeTimelineEntry`] rows into `timeline_events`.
+    pub fn upsert_timeline_events(
+        &self,
+        entries: &[ChangeTimelineEntry],
+    ) -> Result<usize, AppError> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::storage(format!("timeline upsert tx start failed: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO timeline_events
+                        (id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                        namespace = excluded.namespace,
+                        target_uid = excluded.target_uid,
+                        target_name = excluded.target_name,
+                        kind = excluded.kind,
+                        timestamp_epoch_ms = excluded.timestamp_epoch_ms,
+                        summary = excluded.summary,
+                        detail = excluded.detail,
+                        health = excluded.health",
+                )
+                .map_err(|e| AppError::storage(format!("timeline upsert prepare failed: {e}")))?;
+            for entry in entries {
+                let kind_str = timeline_kind_to_str(entry.kind);
+                let health_str = health_level_to_str(entry.health);
+                stmt.execute(params![
+                    entry.id,
+                    entry.cluster_id.as_str(),
+                    entry.namespace.as_deref(),
+                    entry.target_uid.as_ref().map(ResourceUid::as_str),
+                    entry.target_name,
+                    kind_str,
+                    entry.timestamp_epoch_ms,
+                    entry.summary,
+                    entry.detail.as_deref(),
+                    health_str,
+                ])
+                .map_err(|e| AppError::storage(format!("timeline upsert exec failed: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| AppError::storage(format!("timeline upsert commit failed: {e}")))?;
+        Ok(entries.len())
+    }
+
+    /// Lists persisted timeline events for `cluster_id`, optionally filtered by namespace and
+    /// `since_epoch_ms`, ordered newest-first.
+    pub fn list_timeline_events(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+        since_epoch_ms: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<ChangeTimelineEntry>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(500);
+        let since = since_epoch_ms.unwrap_or(i64::MIN);
+        let mut out = Vec::new();
+        if let Some(ns) = namespace {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
+                     FROM timeline_events
+                     WHERE cluster_id = ?1 AND namespace = ?2 AND timestamp_epoch_ms >= ?3
+                     ORDER BY timestamp_epoch_ms DESC, id DESC LIMIT ?4",
+                )
+                .map_err(|e| AppError::storage(format!("timeline query prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map(
+                    params![cluster_id.as_str(), ns, since, limit_i64],
+                    map_timeline_row,
+                )
+                .map_err(|e| AppError::storage(format!("timeline query failed: {e}")))?;
+            for row in rows {
+                out.push(
+                    row.map_err(|e| AppError::storage(format!("timeline row decode failed: {e}")))?,
+                );
+            }
+        } else {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
+                     FROM timeline_events
+                     WHERE cluster_id = ?1 AND timestamp_epoch_ms >= ?2
+                     ORDER BY timestamp_epoch_ms DESC, id DESC LIMIT ?3",
+                )
+                .map_err(|e| AppError::storage(format!("timeline query prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map(
+                    params![cluster_id.as_str(), since, limit_i64],
+                    map_timeline_row,
+                )
+                .map_err(|e| AppError::storage(format!("timeline query failed: {e}")))?;
+            for row in rows {
+                out.push(
+                    row.map_err(|e| AppError::storage(format!("timeline row decode failed: {e}")))?,
+                );
+            }
+        }
+        Ok(out)
+    }
+
+    /// Prunes persisted timeline events older than `cutoff_epoch_ms` and returns rows deleted.
+    pub fn prune_timeline_events_before(&self, cutoff_epoch_ms: i64) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute(
+            "DELETE FROM timeline_events WHERE timestamp_epoch_ms < ?1",
+            params![cutoff_epoch_ms],
+        )
+        .map_err(|e| AppError::storage(format!("prune_timeline_events_before failed: {e}")))
+    }
+
+    // --- Schema v2: Point-in-Time Config Snapshots (Time-Machine) ---
+
+    /// Saves or replaces a point-in-time sanitized cluster config snapshot.
+    pub fn save_config_snapshot(
+        &self,
+        meta: &ConfigSnapshotMeta,
+        snapshot_json: &str,
+    ) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let count_i64 = i64::try_from(meta.resource_count).unwrap_or(0);
+        conn.execute(
+            "INSERT INTO config_snapshots (id, cluster_id, label, resource_count, snapshot_json, created_at_epoch_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                label = excluded.label,
+                resource_count = excluded.resource_count,
+                snapshot_json = excluded.snapshot_json,
+                created_at_epoch_ms = excluded.created_at_epoch_ms",
+            params![
+                meta.id,
+                meta.cluster_id.as_str(),
+                meta.label,
+                count_i64,
+                snapshot_json,
+                meta.created_at_epoch_ms,
+            ],
+        )
+        .map_err(|e| AppError::storage(format!("save_config_snapshot failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Lists saved snapshot metadata for `cluster_id`, newest first.
+    pub fn list_config_snapshots(
+        &self,
+        cluster_id: &ClusterId,
+        limit: usize,
+    ) -> Result<Vec<ConfigSnapshotMeta>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let limit_i64 = i64::try_from(limit).unwrap_or(100);
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, cluster_id, label, resource_count, created_at_epoch_ms
+                 FROM config_snapshots WHERE cluster_id = ?1
+                 ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
+            )
+            .map_err(|e| AppError::storage(format!("list_config_snapshots prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map(params![cluster_id.as_str(), limit_i64], |row| {
+                let count_i64: i64 = row.get(3)?;
+                Ok(ConfigSnapshotMeta {
+                    id: row.get(0)?,
+                    cluster_id: ClusterId(row.get(1)?),
+                    label: row.get(2)?,
+                    resource_count: usize::try_from(count_i64).unwrap_or(0),
+                    created_at_epoch_ms: row.get(4)?,
+                })
+            })
+            .map_err(|e| AppError::storage(format!("list_config_snapshots query failed: {e}")))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(
+                row.map_err(|e| AppError::storage(format!("config_snapshot row error: {e}")))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// Fetches a snapshot's metadata and serialized JSON payload by `id`.
+    pub fn get_config_snapshot(
+        &self,
+        id: &str,
+    ) -> Result<Option<(ConfigSnapshotMeta, String)>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.query_row(
+            "SELECT id, cluster_id, label, resource_count, snapshot_json, created_at_epoch_ms
+             FROM config_snapshots WHERE id = ?1",
+            params![id],
+            |row| {
+                let count_i64: i64 = row.get(3)?;
+                let meta = ConfigSnapshotMeta {
+                    id: row.get(0)?,
+                    cluster_id: ClusterId(row.get(1)?),
+                    label: row.get(2)?,
+                    resource_count: usize::try_from(count_i64).unwrap_or(0),
+                    created_at_epoch_ms: row.get(5)?,
+                };
+                let payload: String = row.get(4)?;
+                Ok((meta, payload))
+            },
+        )
+        .optional()
+        .map_err(|e| AppError::storage(format!("get_config_snapshot failed: {e}")))
+    }
+
+    /// Deletes a stored config snapshot by `id`.
+    pub fn delete_config_snapshot(&self, id: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute("DELETE FROM config_snapshots WHERE id = ?1", params![id])
+            .map_err(|e| AppError::storage(format!("delete_config_snapshot failed: {e}")))?;
+        Ok(())
+    }
+
+    // --- Schema v2: Application Projects (Cross-Namespace / Multi-Cluster Grouping) ---
+
+    /// Upserts an [`AppProject`] into `app_projects`.
+    pub fn upsert_app_project(&self, project: &AppProject) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let selectors_json = serde_json::to_string(&project.selectors)?;
+        conn.execute(
+            "INSERT INTO app_projects (id, name, description, color_hex, selectors_json, created_at_epoch_ms, updated_at_epoch_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                description = excluded.description,
+                color_hex = excluded.color_hex,
+                selectors_json = excluded.selectors_json,
+                updated_at_epoch_ms = excluded.updated_at_epoch_ms",
+            params![
+                project.id,
+                project.name,
+                project.description,
+                project.color_hex.as_deref(),
+                selectors_json,
+                project.created_at_epoch_ms,
+                project.updated_at_epoch_ms,
+            ],
+        )
+        .map_err(|e| AppError::storage(format!("upsert_app_project failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Lists all saved [`AppProject`]s ordered by name.
+    pub fn list_app_projects(&self) -> Result<Vec<AppProject>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, description, color_hex, selectors_json, created_at_epoch_ms, updated_at_epoch_ms
+                 FROM app_projects ORDER BY name ASC, id ASC",
+            )
+            .map_err(|e| AppError::storage(format!("list_app_projects prepare failed: {e}")))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                ))
+            })
+            .map_err(|e| AppError::storage(format!("list_app_projects query failed: {e}")))?;
+
+        let mut out = Vec::new();
+        for row in rows {
+            let (id, name, description, color_hex, selectors_raw, created, updated) =
+                row.map_err(|e| AppError::storage(format!("app_project row error: {e}")))?;
+            let selectors: Vec<AppProjectSelector> = serde_json::from_str(&selectors_raw)?;
+            out.push(AppProject {
+                id,
+                name,
+                description,
+                color_hex,
+                selectors,
+                created_at_epoch_ms: created,
+                updated_at_epoch_ms: updated,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Deletes an [`AppProject`] by `project_id`.
+    pub fn delete_app_project(&self, project_id: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute(
+            "DELETE FROM app_projects WHERE id = ?1",
+            params![project_id],
+        )
+        .map_err(|e| AppError::storage(format!("delete_app_project failed: {e}")))?;
+        Ok(())
+    }
+}
+
+const fn timeline_kind_to_str(kind: ChangeTimelineKind) -> &'static str {
+    match kind {
+        ChangeTimelineKind::Rollout => "rollout",
+        ChangeTimelineKind::HelmRevision => "helm_revision",
+        ChangeTimelineKind::ConfigChange => "config_change",
+        ChangeTimelineKind::KubernetesEvent => "kubernetes_event",
+    }
+}
+
+fn timeline_kind_from_str(raw: &str) -> ChangeTimelineKind {
+    match raw {
+        "rollout" => ChangeTimelineKind::Rollout,
+        "helm_revision" => ChangeTimelineKind::HelmRevision,
+        "config_change" => ChangeTimelineKind::ConfigChange,
+        _ => ChangeTimelineKind::KubernetesEvent,
+    }
+}
+
+const fn health_level_to_str(health: HealthLevel) -> &'static str {
+    match health {
+        HealthLevel::Healthy => "healthy",
+        HealthLevel::Warning => "warning",
+        HealthLevel::Error => "error",
+        HealthLevel::Pending => "pending",
+        HealthLevel::Unknown => "unknown",
+    }
+}
+
+fn health_level_from_str(raw: &str) -> HealthLevel {
+    match raw {
+        "healthy" => HealthLevel::Healthy,
+        "warning" => HealthLevel::Warning,
+        "error" => HealthLevel::Error,
+        "pending" => HealthLevel::Pending,
+        _ => HealthLevel::Unknown,
+    }
+}
+
+fn map_timeline_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ChangeTimelineEntry> {
+    let kind_raw: String = row.get(5)?;
+    let health_raw: String = row.get(9)?;
+    let uid_opt: Option<String> = row.get(3)?;
+    Ok(ChangeTimelineEntry {
+        id: row.get(0)?,
+        cluster_id: ClusterId(row.get(1)?),
+        namespace: row.get(2)?,
+        target_uid: uid_opt.map(ResourceUid),
+        target_name: row.get(4)?,
+        kind: timeline_kind_from_str(&kind_raw),
+        timestamp_epoch_ms: row.get(6)?,
+        summary: row.get(7)?,
+        detail: row.get(8)?,
+        health: health_level_from_str(&health_raw),
+    })
 }
 
 fn map_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLogEntry> {
@@ -489,6 +931,77 @@ pub fn load_config_or_default(paths: &StandardPaths) -> Result<AppConfig, AppErr
 /// Atomically saves [`AppConfig`] to `paths.config_toml_path()`.
 pub fn save_config_atomic(paths: &StandardPaths, config: &AppConfig) -> Result<(), AppError> {
     write_toml_atomic(&paths.config_toml_path(), config)
+}
+
+/// Root TOML document persisted to `plugins.toml` (`F-15.1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginsFile {
+    #[serde(default)]
+    pub plugins: Vec<PluginActionDef>,
+}
+
+/// Root TOML document persisted to `promql.toml` (`F-10.7`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromQlFile {
+    #[serde(default)]
+    pub snippets: Vec<SavedPromQlSnippet>,
+}
+
+/// Root TOML document persisted to `keymaps.toml` (`F-02.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeymapsFile {
+    #[serde(default)]
+    pub keymaps: Vec<KeymapEntry>,
+}
+
+/// Root TOML document persisted to `policies.toml` (`F-13.7`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PoliciesFile {
+    #[serde(default)]
+    pub packs: Vec<PolicyPack>,
+}
+
+/// Loads declarative action plugins from `paths.plugins_toml_path()`, defaulting to empty.
+pub fn load_plugins_or_default(paths: &StandardPaths) -> Result<PluginsFile, AppError> {
+    read_toml_or_default(&paths.plugins_toml_path())
+}
+
+/// Atomically saves declarative action plugins to `paths.plugins_toml_path()`.
+pub fn save_plugins_atomic(paths: &StandardPaths, file: &PluginsFile) -> Result<(), AppError> {
+    write_toml_atomic(&paths.plugins_toml_path(), file)
+}
+
+/// Loads saved PromQL snippets from `paths.promql_toml_path()`, defaulting to empty.
+pub fn load_promql_snippets_or_default(paths: &StandardPaths) -> Result<PromQlFile, AppError> {
+    read_toml_or_default(&paths.promql_toml_path())
+}
+
+/// Atomically saves PromQL snippets to `paths.promql_toml_path()`.
+pub fn save_promql_snippets_atomic(
+    paths: &StandardPaths,
+    file: &PromQlFile,
+) -> Result<(), AppError> {
+    write_toml_atomic(&paths.promql_toml_path(), file)
+}
+
+/// Loads custom keyboard shortcuts from `paths.keymaps_toml_path()`, defaulting to empty.
+pub fn load_keymaps_or_default(paths: &StandardPaths) -> Result<KeymapsFile, AppError> {
+    read_toml_or_default(&paths.keymaps_toml_path())
+}
+
+/// Atomically saves custom keyboard shortcuts to `paths.keymaps_toml_path()`.
+pub fn save_keymaps_atomic(paths: &StandardPaths, file: &KeymapsFile) -> Result<(), AppError> {
+    write_toml_atomic(&paths.keymaps_toml_path(), file)
+}
+
+/// Loads custom guardrail policy packs from `paths.policies_toml_path()`, defaulting to empty.
+pub fn load_policies_or_default(paths: &StandardPaths) -> Result<PoliciesFile, AppError> {
+    read_toml_or_default(&paths.policies_toml_path())
+}
+
+/// Atomically saves custom guardrail policy packs to `paths.policies_toml_path()`.
+pub fn save_policies_atomic(paths: &StandardPaths, file: &PoliciesFile) -> Result<(), AppError> {
+    write_toml_atomic(&paths.policies_toml_path(), file)
 }
 
 #[cfg(test)]
@@ -575,5 +1088,220 @@ mod tests {
         assert_eq!(reloaded.theme, ThemeKind::K9sDense);
         assert!(reloaded.global_read_only);
         assert!((reloaded.ui_font_scale - 1.15).abs() < 0.001);
+    }
+
+    #[test]
+    fn sqlite_v1_to_v2_migration_preserves_v1_data_and_supports_v2_crud() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_v1.db");
+
+        // Seed a realistic schema v1 database directly via rusqlite.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE saved_port_forwards (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    target_json TEXT NOT NULL,
+                    local_host TEXT NOT NULL,
+                    local_port INTEGER NOT NULL,
+                    friendly_alias TEXT,
+                    auto_reconnect INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE sanitizer_suppressions (
+                    cluster_id TEXT NOT NULL,
+                    rule_id TEXT NOT NULL,
+                    object_uid TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at_epoch_ms INTEGER NOT NULL,
+                    PRIMARY KEY (cluster_id, rule_id, object_uid)
+                );
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    object_ref TEXT NOT NULL,
+                    diff_summary TEXT NOT NULL,
+                    created_at_epoch_ms INTEGER NOT NULL
+                );
+                CREATE TABLE kv_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at_epoch_ms INTEGER NOT NULL
+                );
+                INSERT INTO audit_log (cluster_id, action, object_ref, diff_summary, created_at_epoch_ms)
+                VALUES ('prod-1', 'restart', 'default/api', 'restarted', 1700000000);
+                PRAGMA user_version = 1;
+                ",
+            )
+            .unwrap();
+        }
+
+        // Opening via LocalStore must upgrade v1 -> v2 while preserving audit_log.
+        let store = LocalStore::open_path(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+
+        let cid = ClusterId::from("prod-1");
+        let existing_audit = store.list_audit_entries(Some(&cid), 10).unwrap();
+        assert_eq!(existing_audit.len(), 1);
+        assert_eq!(existing_audit[0].object_ref, "default/api");
+
+        // Timeline events CRUD + prune
+        let events = vec![
+            ChangeTimelineEntry {
+                id: "ev-1".to_owned(),
+                cluster_id: cid.clone(),
+                namespace: Some("payments".to_owned()),
+                target_uid: Some(ResourceUid::from("uid-1")),
+                target_name: "checkout-api".to_owned(),
+                kind: ChangeTimelineKind::Rollout,
+                timestamp_epoch_ms: 1_750_000_100,
+                summary: "Image bumped v1 -> v2".to_owned(),
+                detail: Some("image: api:v2".to_owned()),
+                health: HealthLevel::Healthy,
+            },
+            ChangeTimelineEntry {
+                id: "ev-2".to_owned(),
+                cluster_id: cid.clone(),
+                namespace: Some("default".to_owned()),
+                target_uid: None,
+                target_name: "worker-1".to_owned(),
+                kind: ChangeTimelineKind::KubernetesEvent,
+                timestamp_epoch_ms: 1_750_000_500,
+                summary: "OOMKilled".to_owned(),
+                detail: None,
+                health: HealthLevel::Error,
+            },
+        ];
+        assert_eq!(store.upsert_timeline_events(&events).unwrap(), 2);
+        let all_tl = store.list_timeline_events(&cid, None, None, 20).unwrap();
+        assert_eq!(all_tl.len(), 2);
+        assert_eq!(all_tl[0].id, "ev-2");
+        let ns_tl = store
+            .list_timeline_events(&cid, Some("payments"), None, 20)
+            .unwrap();
+        assert_eq!(ns_tl.len(), 1);
+        assert_eq!(ns_tl[0].kind, ChangeTimelineKind::Rollout);
+        assert_eq!(
+            store.prune_timeline_events_before(1_750_000_200).unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_timeline_events(&cid, None, None, 20)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Config snapshots CRUD
+        let snap_meta = ConfigSnapshotMeta {
+            id: "snap-1".to_owned(),
+            cluster_id: cid.clone(),
+            label: "Pre-upgrade baseline".to_owned(),
+            resource_count: 42,
+            created_at_epoch_ms: 1_750_001_000,
+        };
+        store
+            .save_config_snapshot(&snap_meta, r#"{"resources":[]}"#)
+            .unwrap();
+        let listed = store.list_config_snapshots(&cid, 10).unwrap();
+        assert_eq!(listed, vec![snap_meta.clone()]);
+        let fetched = store.get_config_snapshot("snap-1").unwrap().unwrap();
+        assert_eq!(fetched.0, snap_meta);
+        assert_eq!(fetched.1, r#"{"resources":[]}"#);
+        store.delete_config_snapshot("snap-1").unwrap();
+        assert!(store.get_config_snapshot("snap-1").unwrap().is_none());
+
+        // App projects CRUD
+        let project = AppProject {
+            id: "proj-payments".to_owned(),
+            name: "Payments".to_owned(),
+            description: "Checkout & billing workloads".to_owned(),
+            color_hex: Some("#3b82f6".to_owned()),
+            selectors: vec![AppProjectSelector {
+                cluster_id: cid,
+                namespaces: vec!["payments".to_owned(), "billing".to_owned()],
+                label_selector: Some("team=payments".to_owned()),
+            }],
+            created_at_epoch_ms: 1_750_002_000,
+            updated_at_epoch_ms: 1_750_002_000,
+        };
+        store.upsert_app_project(&project).unwrap();
+        assert_eq!(store.list_app_projects().unwrap(), vec![project]);
+        store.delete_app_project("proj-payments").unwrap();
+        assert!(store.list_app_projects().unwrap().is_empty());
+    }
+
+    #[test]
+    fn typed_toml_files_round_trip_for_plugins_promql_keymaps_and_policies() {
+        use clustivo_types::{
+            MetricUnit, PluginScope, PolicyRule, PolicyRuleKind, SanitizerSeverity,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let plugins = PluginsFile {
+            plugins: vec![PluginActionDef {
+                id: "neat".to_owned(),
+                name: "kubectl neat".to_owned(),
+                description: "Strip noisy fields".to_owned(),
+                shortcut: Some("ctrl+n".to_owned()),
+                scope: PluginScope::Resource,
+                kinds: vec!["Pod".to_owned()],
+                command: "kubectl".to_owned(),
+                args: vec!["neat".to_owned()],
+                confirm: false,
+                background: false,
+            }],
+        };
+        save_plugins_atomic(&paths, &plugins).unwrap();
+        assert_eq!(load_plugins_or_default(&paths).unwrap(), plugins);
+
+        let promql = PromQlFile {
+            snippets: vec![SavedPromQlSnippet {
+                id: "cfs".to_owned(),
+                name: "CPU Throttling %".to_owned(),
+                category: "CPU".to_owned(),
+                query: "rate(container_cpu_cfs_throttled_periods_total[5m])".to_owned(),
+                description: "CFS throttling ratio".to_owned(),
+                unit: MetricUnit::Percent,
+            }],
+        };
+        save_promql_snippets_atomic(&paths, &promql).unwrap();
+        assert_eq!(load_promql_snippets_or_default(&paths).unwrap(), promql);
+
+        let keymaps = KeymapsFile {
+            keymaps: vec![KeymapEntry {
+                action: "open_palette".to_owned(),
+                chord: "mod+k".to_owned(),
+            }],
+        };
+        save_keymaps_atomic(&paths, &keymaps).unwrap();
+        assert_eq!(load_keymaps_or_default(&paths).unwrap(), keymaps);
+
+        let policies = PoliciesFile {
+            packs: vec![PolicyPack {
+                id: "corp-baseline".to_owned(),
+                name: "Corporate Baseline".to_owned(),
+                version: "1.0.0".to_owned(),
+                enabled: true,
+                rules: vec![PolicyRule {
+                    id: "CORP-001".to_owned(),
+                    name: "Require owner label".to_owned(),
+                    description: "Every workload must specify team owner".to_owned(),
+                    severity: SanitizerSeverity::Warn,
+                    kind: PolicyRuleKind::RequireLabel,
+                    target_kinds: vec!["Deployment".to_owned()],
+                    param: "team".to_owned(),
+                    remediation: "Add metadata.labels.team".to_owned(),
+                }],
+            }],
+        };
+        save_policies_atomic(&paths, &policies).unwrap();
+        assert_eq!(load_policies_or_default(&paths).unwrap(), policies);
     }
 }

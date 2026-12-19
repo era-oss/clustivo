@@ -2186,6 +2186,9 @@ impl CoreBackend for MockCoreBackend {
                 );
                 Ok(())
             }
+            _ => Err(AppError::unsupported(
+                "Round 1 command handler pending Wave 3 wiring in MockCoreBackend",
+            )),
         }
     }
 

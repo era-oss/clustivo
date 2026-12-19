@@ -1714,6 +1714,9 @@ impl CoreBackend for RealCoreBackend {
                     .await
             }
             CoreCommand::SaveConfig(next_cfg) => self.handle_save_config(next_cfg, &events).await,
+            _ => Err(AppError::unsupported(
+                "Round 1 command handler pending Wave 3 wiring in RealCoreBackend",
+            )),
         }
     }
 

@@ -1,20 +1,34 @@
-//! Layer 0.5 OS paths, keychain backend, bundled SQLite WAL + atomic TOML persistence, and
-//! cross-platform process helpers for Clustivo.
+//! Layer 0.5 OS paths, keychain backend, bundled SQLite WAL + atomic TOML persistence,
+//! read-only SSH config host discovery, cross-platform OS clipboard/browser/export helpers,
+//! and process helpers for Clustivo.
 
 pub mod keychain;
+pub mod os_utils;
 pub mod paths;
 pub mod process;
+pub mod ssh_config;
 pub mod store;
 
 pub use keychain::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, MockKeychainBackend, OsKeychainBackend,
+};
+pub use os_utils::{
+    ClipboardBackend, InMemoryClipboard, OsClipboardBackend, copy_to_clipboard,
+    copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using, open_external_url,
+    validate_external_url, write_export_file_atomic,
 };
 pub use paths::{CLUSTIVO_HOME_ENV, StandardPaths};
 pub use process::{
     command_no_window, detect_platform_profile, resolve_login_shell_path, split_kubeconfig_env,
     split_kubeconfig_env_for_mode, std_command_no_window,
 };
+pub use ssh_config::{
+    discover_vscode_ssh_config_paths, parse_ssh_config_hosts, parse_ssh_config_str,
+};
 pub use store::{
-    AuditLogEntry, LATEST_SCHEMA_VERSION, LocalStore, SanitizerSuppression, load_config_or_default,
-    read_toml_or_default, save_config_atomic, write_toml_atomic,
+    AuditLogEntry, KeymapsFile, LATEST_SCHEMA_VERSION, LocalStore, PluginsFile, PoliciesFile,
+    PromQlFile, SanitizerSuppression, load_config_or_default, load_keymaps_or_default,
+    load_plugins_or_default, load_policies_or_default, load_promql_snippets_or_default,
+    read_toml_or_default, save_config_atomic, save_keymaps_atomic, save_plugins_atomic,
+    save_policies_atomic, save_promql_snippets_atomic, write_toml_atomic,
 };

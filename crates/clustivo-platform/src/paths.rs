@@ -151,6 +151,21 @@ impl StandardPaths {
     }
 
     #[must_use]
+    pub fn plugins_toml_path(&self) -> PathBuf {
+        self.config_dir.join("plugins.toml")
+    }
+
+    #[must_use]
+    pub fn promql_toml_path(&self) -> PathBuf {
+        self.config_dir.join("promql.toml")
+    }
+
+    #[must_use]
+    pub fn policies_toml_path(&self) -> PathBuf {
+        self.config_dir.join("policies.toml")
+    }
+
+    #[must_use]
     pub fn sqlite_db_path(&self) -> PathBuf {
         self.data_dir.join("clustivo.db")
     }

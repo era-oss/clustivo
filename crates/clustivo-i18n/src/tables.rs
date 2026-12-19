@@ -1,221 +1,590 @@
-//! Compile-time static EN/VI localization tables with 100% parity enforced by tests.
+//! Compile-time static EN/VI localization catalog and strongly-typed [`MsgKey`] enum
+//! with 100% EN/VI parity enforced by tests.
 
 use clustivo_types::Language;
 
-/// Canonical `(key, en, vi)` table covering all core Clustivo IDE surfaces and actions.
-pub const ENTRIES: &[(&str, &str, &str)] = &[
-    // App & shell
-    ("app.name", "Clustivo", "Clustivo"),
+macro_rules! define_i18n_catalog {
     (
+        $( $variant:ident => ($key:literal, $en:literal, $vi:literal) ),+ $(,)?
+    ) => {
+        /// Strongly-typed localization message key covering all Clustivo M1/M2/M3 surfaces.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        pub enum MsgKey {
+            $( $variant, )+
+        }
+
+        impl MsgKey {
+            /// Exhaustive list of every registered [`MsgKey`] variant.
+            pub const ALL: &'static [Self] = &[
+                $( Self::$variant, )+
+            ];
+
+            /// Canonical dot-separated string key matching [`ENTRIES`].
+            #[must_use]
+            pub const fn as_str(self) -> &'static str {
+                match self {
+                    $( Self::$variant => $key, )+
+                }
+            }
+
+            /// O(1) compile-time lookup for `(self, lang)`.
+            #[must_use]
+            pub const fn translate(self, lang: Language) -> &'static str {
+                match self {
+                    $(
+                        Self::$variant => match lang {
+                            Language::En => $en,
+                            Language::Vi => $vi,
+                        },
+                    )+
+                }
+            }
+        }
+
+        /// Canonical `(key, en, vi)` table covering all Clustivo IDE surfaces and actions.
+        pub const ENTRIES: &[(&str, &str, &str)] = &[
+            $( ($key, $en, $vi), )+
+        ];
+    };
+}
+
+define_i18n_catalog! {
+    // App & shell
+    AppName => ("app.name", "Clustivo", "Clustivo"),
+    AppTagline => (
         "app.tagline",
         "Native Kubernetes Desktop IDE",
-        "IDE Kubernetes Desktop Thuần Native",
+        "IDE Kubernetes Desktop Thuần Native"
     ),
-    ("shell.hotbar", "Clusters", "Cụm"),
-    ("shell.all_namespaces", "All Namespaces", "Tất cả Namespace"),
-    ("shell.read_only_badge", "READ-ONLY", "CHỈ ĐỌC"),
-    ("shell.prod_badge", "PROD", "SẢN XUẤT"),
-    (
-        "shell.toggle_sidebar",
-        "Toggle Sidebar",
-        "Ẩn/Hiện Thanh Bên",
-    ),
-    (
-        "shell.toggle_dock",
-        "Toggle Bottom Dock",
-        "Ẩn/Hiện Khay Dưới",
-    ),
-    ("shell.command_palette", "Command Palette", "Bảng Lệnh"),
-    (
+    ShellHotbar => ("shell.hotbar", "Clusters", "Cụm"),
+    ShellAllNamespaces => ("shell.all_namespaces", "All Namespaces", "Tất cả Namespace"),
+    ShellReadOnlyBadge => ("shell.read_only_badge", "READ-ONLY", "CHỈ ĐỌC"),
+    ShellProdBadge => ("shell.prod_badge", "PROD", "SẢN XUẤT"),
+    ShellToggleSidebar => ("shell.toggle_sidebar", "Toggle Sidebar", "Ẩn/Hiện Thanh Bên"),
+    ShellToggleDock => ("shell.toggle_dock", "Toggle Bottom Dock", "Ẩn/Hiện Khay Dưới"),
+    ShellCommandPalette => ("shell.command_palette", "Command Palette", "Bảng Lệnh"),
+    ShellCommandPalettePlaceholder => (
         "shell.command_palette_placeholder",
         "Jump to cluster, resource, or action…",
-        "Đi tới cụm, tài nguyên hoặc thao tác…",
+        "Đi tới cụm, tài nguyên hoặc thao tác…"
     ),
-    (
+    ShellCommandModePlaceholder => (
         "shell.command_mode_placeholder",
         ":po, :dp, :ns, :ctx, :helm, :topo, :pf, :cap",
-        ":po, :dp, :ns, :ctx, :helm, :topo, :pf, :cap",
+        ":po, :dp, :ns, :ctx, :helm, :topo, :pf, :cap"
     ),
-    (
+    ShellFilterPlaceholder => (
         "shell.filter_placeholder",
         "Filter: status = Running restarts > 0 age < 1h",
-        "Lọc: status = Running restarts > 0 age < 1h",
+        "Lọc: status = Running restarts > 0 age < 1h"
     ),
-    ("shell.error_zoom", "Error Zoom", "Chỉ Hiện Lỗi"),
-    ("shell.refresh", "Refresh", "Làm mới"),
-    ("shell.shortcuts_title", "Keyboard Shortcuts", "Phím Tắt"),
-    // Navigation sections
-    ("nav.catalog", "Cluster Catalog", "Danh Mục Cụm"),
-    ("nav.pulse", "Cluster Pulse", "Tổng Quan Cụm"),
-    ("nav.workloads", "Workloads", "Khối Lượng Công Việc"),
-    ("nav.pods", "Pods", "Pods"),
-    ("nav.deployments", "Deployments", "Deployments"),
-    ("nav.statefulsets", "StatefulSets", "StatefulSets"),
-    ("nav.daemonsets", "DaemonSets", "DaemonSets"),
-    ("nav.jobs", "Jobs & CronJobs", "Jobs & CronJobs"),
-    ("nav.networking", "Networking", "Mạng"),
-    ("nav.services", "Services", "Services"),
-    (
-        "nav.ingresses",
-        "Ingresses & Gateways",
-        "Ingresses & Gateways",
+    ShellErrorZoom => ("shell.error_zoom", "Error Zoom", "Chỉ Hiện Lỗi"),
+    ShellRefresh => ("shell.refresh", "Refresh", "Làm mới"),
+    ShellShortcutsTitle => ("shell.shortcuts_title", "Keyboard Shortcuts", "Phím Tắt"),
+    ShellSplitPane => ("shell.split_pane", "Split Pane", "Chia Khung"),
+    ShellIconRail => ("shell.icon_rail", "Compact Icon Rail", "Thanh Biểu Tượng Gọn"),
+    ShellTrayQuickSwitcher => (
+        "shell.tray_quick_switcher",
+        "Tray Quick-Switcher",
+        "Chuyển Nhanh Khay Hệ Thống"
     ),
-    ("nav.reachability", "Reachability Matrix", "Ma Trận Kết Nối"),
-    ("nav.storage", "Storage", "Lưu Trữ"),
-    ("nav.config", "Config & Secrets", "Cấu Hình & Secrets"),
-    ("nav.rbac", "Access Control (RBAC)", "Phân Quyền (RBAC)"),
-    ("nav.cluster", "Cluster & Nodes", "Cụm & Nodes"),
-    (
-        "nav.crds",
-        "Custom Resources (CRDs)",
-        "Tài Nguyên Tùy Biến (CRDs)",
-    ),
-    ("nav.helm", "Helm Releases", "Bản Phát Hành Helm"),
-    ("nav.gitops", "GitOps (Argo / Flux)", "GitOps (Argo / Flux)"),
-    ("nav.topology", "Resource Map", "Bản Đồ Tài Nguyên"),
-    ("nav.xray", "XRay Tree", "Cây XRay"),
-    ("nav.sanitizer", "Cluster Sanitizer", "Kiểm Toán Cụm"),
-    ("nav.capacity", "Capacity Matrix", "Ma Trận Tài Nguyên"),
-    ("nav.port_forwards", "Port Forwards", "Chuyển Tiếp Cổng"),
-    ("nav.logs", "Logs", "Nhật Ký"),
-    ("nav.terminal", "Terminal", "Thiết Bị Đầu Cuối"),
-    ("nav.settings", "Settings", "Cài Đặt"),
-    // Connection states
-    ("cluster.connected", "Connected", "Đã kết nối"),
-    ("cluster.connecting", "Connecting…", "Đang kết nối…"),
-    ("cluster.disconnected", "Disconnected", "Đã ngắt kết nối"),
-    (
-        "cluster.sign_in_needed",
-        "Sign-in needed",
-        "Cần đăng nhập lại",
-    ),
-    (
-        "cluster.reauth",
-        "Sign In / Re-authenticate",
-        "Đăng Nhập Lại",
-    ),
-    ("cluster.connect", "Connect", "Kết nối"),
-    ("cluster.disconnect", "Disconnect", "Ngắt kết nối"),
-    (
-        "cluster.control_plane",
-        "Control Plane",
-        "Mặt Phẳng Điều Khiển",
-    ),
-    (
+
+    // Navigation sections (M1 + M2 + M3)
+    NavCatalog => ("nav.catalog", "Cluster Catalog", "Danh Mục Cụm"),
+    NavFleet => ("nav.fleet", "Fleet Overview", "Tổng Quan Đội Cụm"),
+    NavPulse => ("nav.pulse", "Cluster Pulse", "Tổng Quan Cụm"),
+    NavWorkloads => ("nav.workloads", "Workloads", "Khối Lượng Công Việc"),
+    NavPods => ("nav.pods", "Pods", "Pods"),
+    NavDeployments => ("nav.deployments", "Deployments", "Deployments"),
+    NavStatefulSets => ("nav.statefulsets", "StatefulSets", "StatefulSets"),
+    NavDaemonSets => ("nav.daemonsets", "DaemonSets", "DaemonSets"),
+    NavJobs => ("nav.jobs", "Jobs & CronJobs", "Jobs & CronJobs"),
+    NavNetworking => ("nav.networking", "Networking", "Mạng"),
+    NavServices => ("nav.services", "Services", "Services"),
+    NavIngresses => ("nav.ingresses", "Ingresses & Gateways", "Ingresses & Gateways"),
+    NavReachability => ("nav.reachability", "Reachability Matrix", "Ma Trận Kết Nối"),
+    NavStorage => ("nav.storage", "Storage", "Lưu Trữ"),
+    NavConfig => ("nav.config", "Config & Secrets", "Cấu Hình & Secrets"),
+    NavRbac => ("nav.rbac", "Access Control (RBAC)", "Phân Quyền (RBAC)"),
+    NavCluster => ("nav.cluster", "Cluster & Nodes", "Cụm & Nodes"),
+    NavCrds => ("nav.crds", "Custom Resources (CRDs)", "Tài Nguyên Tùy Biến (CRDs)"),
+    NavHelm => ("nav.helm", "Helm Releases", "Bản Phát Hành Helm"),
+    NavGitOps => ("nav.gitops", "GitOps (Argo / Flux)", "GitOps (Argo / Flux)"),
+    NavTopology => ("nav.topology", "Resource Map", "Bản Đồ Tài Nguyên"),
+    NavNodeTopology => ("nav.node_topology", "Node Topology", "Sơ Đồ Node"),
+    NavHeatmap => ("nav.heatmap", "Pod Heatmap", "Bản Đồ Nhiệt Pod"),
+    NavXRay => ("nav.xray", "XRay Tree", "Cây XRay"),
+    NavTimeline => ("nav.timeline", "Change Timeline", "Dòng Thời Gian Biến Động"),
+    NavEvents => ("nav.events", "Live Events", "Sự Kiện Trực Tiếp"),
+    NavPromQl => ("nav.promql", "PromQL Explorer", "Trình Truy Vấn PromQL"),
+    NavAlerts => ("nav.alerts", "Prometheus Alerts", "Cảnh Báo Prometheus"),
+    NavSanitizer => ("nav.sanitizer", "Cluster Sanitizer", "Kiểm Toán Cụm"),
+    NavUpgrade => ("nav.upgrade", "Upgrade Readiness", "Sẵn Sàng Nâng Cấp"),
+    NavSecurity => ("nav.security", "Security Center", "Trung Tâm Bảo Mật"),
+    NavCapacity => ("nav.capacity", "Capacity Matrix", "Ma Trận Tài Nguyên"),
+    NavRightsizing => ("nav.rightsizing", "FinOps & Rightsizing", "FinOps & Tối Ưu Cỡ"),
+    NavPortForwards => ("nav.port_forwards", "Port Forwards", "Chuyển Tiếp Cổng"),
+    NavLogs => ("nav.logs", "Logs", "Nhật Ký"),
+    NavTerminal => ("nav.terminal", "Terminal", "Thiết Bị Đầu Cuối"),
+    NavProjects => ("nav.projects", "App Projects", "Dự Án Ứng Dụng"),
+    NavSnapshots => ("nav.snapshots", "Snapshot Time-Machine", "Ảnh Chụp Cấu Hình"),
+    NavAiAgent => ("nav.ai_agent", "AI Agent", "Trợ Lý AI"),
+    NavSettings => ("nav.settings", "Settings", "Cài Đặt"),
+
+    // Connection states & Catalog
+    ClusterConnected => ("cluster.connected", "Connected", "Đã kết nối"),
+    ClusterConnecting => ("cluster.connecting", "Connecting…", "Đang kết nối…"),
+    ClusterDisconnected => ("cluster.disconnected", "Disconnected", "Đã ngắt kết nối"),
+    ClusterSignInNeeded => ("cluster.sign_in_needed", "Sign-in needed", "Cần đăng nhập lại"),
+    ClusterReauth => ("cluster.reauth", "Sign In / Re-authenticate", "Đăng Nhập Lại"),
+    ClusterConnect => ("cluster.connect", "Connect", "Kết nối"),
+    ClusterDisconnect => ("cluster.disconnect", "Disconnect", "Ngắt kết nối"),
+    ClusterControlPlane => ("cluster.control_plane", "Control Plane", "Mặt Phẳng Điều Khiển"),
+    ClusterNotVisible => (
         "cluster.not_visible",
         "Not visible (managed or restricted)",
-        "Không khả dụng (quản trị hoặc hạn chế quyền)",
+        "Không khả dụng (quản trị hoặc hạn chế quyền)"
     ),
+    CatalogSearchPlaceholder => (
+        "catalog.search_placeholder",
+        "Search clusters, folders, or contexts…",
+        "Tìm cụm, thư mục hoặc context…"
+    ),
+    CatalogExecPluginBadge => ("catalog.exec_plugin_badge", "Exec plugin", "Plugin xác thực"),
+    CatalogTlsInsecureBadge => (
+        "catalog.tls_insecure_badge",
+        "TLS not verified",
+        "TLS chưa xác minh"
+    ),
+    CatalogLocalDevBadge => ("catalog.local_dev_badge", "Local Dev", "Cụm Cục Bộ"),
+    CatalogFolders => ("catalog.folders", "Folders", "Thư mục"),
+    FleetHealthyClusters => (
+        "fleet.healthy_clusters",
+        "{healthy} of {total} clusters healthy",
+        "{healthy} trên {total} cụm ổn định"
+    ),
+    FleetGitOpsMatrix => ("fleet.gitops_matrix", "GitOps Fleet Matrix", "Ma Trận GitOps Đội Cụm"),
+
     // Table columns
-    ("col.name", "Name", "Tên"),
-    ("col.namespace", "Namespace", "Namespace"),
-    ("col.cluster", "Cluster", "Cụm"),
-    ("col.status", "Status", "Trạng thái"),
-    ("col.ready", "Ready", "Sẵn sàng"),
-    ("col.restarts", "Restarts", "Khởi động lại"),
-    ("col.node", "Node", "Node"),
-    ("col.ip", "IP", "IP"),
-    ("col.cpu", "CPU", "CPU"),
-    ("col.memory", "Memory", "Bộ nhớ"),
-    ("col.age", "Age", "Tuổi"),
-    // Inspector & actions
-    ("inspector.overview", "Overview", "Tổng quan"),
-    ("inspector.yaml", "YAML", "YAML"),
-    ("inspector.diff", "Diff", "So sánh"),
-    ("inspector.events", "Events", "Sự kiện"),
-    ("inspector.used_by", "Used By", "Được dùng bởi"),
-    (
+    ColName => ("col.name", "Name", "Tên"),
+    ColNamespace => ("col.namespace", "Namespace", "Namespace"),
+    ColCluster => ("col.cluster", "Cluster", "Cụm"),
+    ColStatus => ("col.status", "Status", "Trạng thái"),
+    ColReady => ("col.ready", "Ready", "Sẵn sàng"),
+    ColRestarts => ("col.restarts", "Restarts", "Khởi động lại"),
+    ColNode => ("col.node", "Node", "Node"),
+    ColIp => ("col.ip", "IP", "IP"),
+    ColCpu => ("col.cpu", "CPU", "CPU"),
+    ColMemory => ("col.memory", "Memory", "Bộ nhớ"),
+    ColAge => ("col.age", "Age", "Tuổi"),
+
+    // Inspector & core actions
+    InspectorOverview => ("inspector.overview", "Overview", "Tổng quan"),
+    InspectorYaml => ("inspector.yaml", "YAML", "YAML"),
+    InspectorDiff => ("inspector.diff", "Diff", "So sánh"),
+    InspectorEvents => ("inspector.events", "Events", "Sự kiện"),
+    InspectorUsedBy => ("inspector.used_by", "Used By", "Được dùng bởi"),
+    InspectorEgoMap => ("inspector.ego_map", "Object Map", "Sơ Đồ Quan Hệ"),
+    InspectorTlsCert => ("inspector.tls_cert", "TLS Certificate", "Chứng Chỉ TLS"),
+    InspectorMinimizeToDock => (
         "inspector.minimize_to_dock",
         "Minimize to Dock",
-        "Thu gọn xuống Khay",
+        "Thu gọn xuống Khay"
     ),
-    (
+    InspectorOpenAsDrawer => (
+        "inspector.open_as_drawer",
+        "Open as Drawer",
+        "Mở dạng Ngăn Kéo"
+    ),
+    InspectorHideManagedFields => (
         "inspector.hide_managed_fields",
         "Hide managedFields",
-        "Ẩn managedFields",
+        "Ẩn managedFields"
     ),
-    ("action.scale", "Scale", "Điều chỉnh số bản sao"),
-    ("action.restart", "Rollout Restart", "Khởi động lại Rollout"),
-    ("action.delete", "Delete", "Xóa"),
-    (
-        "action.force_finalize",
-        "Force Finalize",
-        "Gỡ Finalizer Cưỡng Bức",
+    ActionScale => ("action.scale", "Scale", "Điều chỉnh số bản sao"),
+    ActionRestart => ("action.restart", "Rollout Restart", "Khởi động lại Rollout"),
+    ActionRolloutPause => ("action.rollout_pause", "Pause Rollout", "Tạm Dừng Rollout"),
+    ActionRolloutResume => ("action.rollout_resume", "Resume Rollout", "Tiếp Tục Rollout"),
+    ActionRolloutRollback => ("action.rollout_rollback", "Rollback Rollout", "Hoàn Tác Rollout"),
+    ActionTriggerCronJob => ("action.trigger_cronjob", "Trigger Now", "Chạy Ngay"),
+    ActionSuspend => ("action.suspend", "Suspend", "Tạm Ngừng"),
+    ActionResume => ("action.resume", "Resume", "Khôi Phục"),
+    ActionEvictPod => ("action.evict_pod", "Evict Pod", "Trục Xuất Pod"),
+    ActionSetDefaultIngressClass => (
+        "action.set_default_ingress_class",
+        "Set as Default",
+        "Đặt Làm Mặc Định"
     ),
-    ("action.edit_yaml", "Edit YAML", "Sửa YAML"),
-    ("action.dry_run", "Dry-Run Diff", "Chạy Thử & So Sánh"),
-    ("action.apply", "Apply", "Áp dụng"),
-    ("action.logs", "Stream Logs", "Xem Nhật Ký"),
-    ("action.exec", "Exec Shell", "Mở Shell"),
-    ("action.port_forward", "Port Forward", "Chuyển Tiếp Cổng"),
-    (
-        "action.reveal_secret",
-        "Reveal Secret",
-        "Hiện Giá Trị Secret",
+    ActionDelete => ("action.delete", "Delete", "Xóa"),
+    ActionForceFinalize => ("action.force_finalize", "Force Finalize", "Gỡ Finalizer Cưỡng Bức"),
+    ActionEditYaml => ("action.edit_yaml", "Edit YAML", "Sửa YAML"),
+    ActionSaveYaml => ("action.save_yaml", "Save YAML…", "Lưu YAML…"),
+    ActionDryRun => ("action.dry_run", "Dry-Run Diff", "Chạy Thử & So Sánh"),
+    ActionApply => ("action.apply", "Apply", "Áp dụng"),
+    ActionLogs => ("action.logs", "Stream Logs", "Xem Nhật Ký"),
+    ActionExec => ("action.exec", "Exec Shell", "Mở Shell"),
+    ActionAttachPod => ("action.attach_pod", "Attach", "Gắn Kết Terminal"),
+    ActionDebugEphemeral => (
+        "action.debug_ephemeral",
+        "Debug Container",
+        "Gắn Container Gỡ Lỗi"
     ),
-    ("action.hide_secret", "Mask Secret", "Che Giá Trị Secret"),
-    ("action.cancel", "Cancel", "Hủy"),
-    ("action.confirm", "Confirm", "Xác nhận"),
-    ("action.copy", "Copy", "Sao chép"),
-    ("action.close", "Close", "Đóng"),
-    // Safety & dialogs
-    (
+    ActionPortForward => ("action.port_forward", "Port Forward", "Chuyển Tiếp Cổng"),
+    ActionOpenBrowser => ("action.open_browser", "Open in Browser", "Mở Trình Duyệt"),
+    ActionRevealSecret => ("action.reveal_secret", "Reveal Secret", "Hiện Giá Trị Secret"),
+    ActionHideSecret => ("action.hide_secret", "Mask Secret", "Che Giá Trị Secret"),
+    ActionSweepAll => ("action.sweep_all", "Sweep All Resources", "Quét Toàn Bộ Tài Nguyên"),
+    ActionJsonPathQuery => ("action.jsonpath_query", "JSONPath Query", "Truy Vấn JSONPath"),
+    ActionExport => ("action.export", "Export…", "Xuất Tệp…"),
+    ActionCancel => ("action.cancel", "Cancel", "Hủy"),
+    ActionConfirm => ("action.confirm", "Confirm", "Xác nhận"),
+    ActionCopy => ("action.copy", "Copy", "Sao chép"),
+    ActionClose => ("action.close", "Close", "Đóng"),
+
+    // Node Cordon / Drain / Taints & PVC Resize & Secret Edit
+    NodeCordon => ("node.cordon", "Cordon Node", "Chặn Lập Lịch Node"),
+    NodeUncordon => ("node.uncordon", "Uncordon Node", "Mở Lập Lịch Node"),
+    NodeDrain => ("node.drain", "Drain Node", "Rút Pod Khỏi Node"),
+    NodeDrainDialogTitle => (
+        "node.drain_dialog_title",
+        "Drain Node `{name}`",
+        "Rút Pod Khỏi Node `{name}`"
+    ),
+    NodeDrainIgnoreDaemonSets => (
+        "node.drain_ignore_daemonsets",
+        "Ignore DaemonSets",
+        "Bỏ Qua DaemonSets"
+    ),
+    NodeDrainDeleteEmptyDir => (
+        "node.drain_delete_emptydir",
+        "Delete emptyDir Data",
+        "Xóa Dữ Liệu emptyDir"
+    ),
+    NodeDrainGracePeriod => (
+        "node.drain_grace_period",
+        "Grace Period (s)",
+        "Thời Gian Chờ (giây)"
+    ),
+    NodeDrainPreview => ("node.drain_preview", "Preview PDB Impact", "Xem Trước Tác Động PDB"),
+    NodeDrainPdbRisk => (
+        "node.drain_pdb_risk",
+        "PDB / Single-Replica Risk",
+        "Rủi Ro PDB / Bản Sao Đơn"
+    ),
+    NodeTaintsLabels => ("node.taints_labels", "Taints & Labels", "Taints & Nhãn"),
+
+    PvcResize => ("pvc.resize", "Resize PVC", "Mở Rộng PVC"),
+    PvcResizeDialogTitle => (
+        "pvc.resize_dialog_title",
+        "Resize PersistentVolumeClaim `{name}`",
+        "Mở Rộng PersistentVolumeClaim `{name}`"
+    ),
+    PvcCurrentCapacity => ("pvc.current_capacity", "Current Capacity", "Dung Lượng Hiện Tại"),
+    PvcNewSize => ("pvc.new_size", "Requested New Size", "Dung Lượng Mới"),
+    PvcExpansionUnsupported => (
+        "pvc.expansion_unsupported",
+        "StorageClass does not allow volume expansion",
+        "StorageClass không hỗ trợ mở rộng ổ đĩa"
+    ),
+
+    SecretEdit => ("secret.edit", "Edit Secret", "Sửa Secret"),
+    SecretRawUtf8 => ("secret.raw_utf8", "UTF-8 Text", "Văn Bản UTF-8"),
+    SecretBase64 => ("secret.base64", "Base64", "Base64"),
+    SecretAddKey => ("secret.add_key", "Add Key", "Thêm Khóa"),
+    SecretUndoDelete => ("secret.undo_delete", "Undo Delete", "Hoàn Tác Xóa"),
+    SecretClipboardAutoClear => (
+        "secret.clipboard_auto_clear",
+        "Copied — clipboard clears automatically in {seconds}s",
+        "Đã sao chép — bộ nhớ tạm tự xóa sau {seconds} giây"
+    ),
+
+    // Container File Browser & HTTP Benchmark
+    FilesTitle => ("files.title", "Container File Browser", "Trình Duyệt Tệp Container"),
+    FilesDownload => ("files.download", "Download File", "Tải Tệp Về"),
+    FilesExecNotice => (
+        "files.exec_notice",
+        "Opt-in via Pod exec (requires pods/exec RBAC)",
+        "Tùy chọn qua Pod exec (yêu cầu quyền pods/exec)"
+    ),
+    FilesTruncated => (
+        "files.truncated",
+        "Preview truncated ({bytes} bytes total)",
+        "Bản xem trước bị cắt gọn (tổng {bytes} byte)"
+    ),
+
+    BenchmarkTitle => ("benchmark.title", "HTTP Burst Benchmark", "Đo Hiệu Năng HTTP"),
+    BenchmarkRun => ("benchmark.run", "Run Benchmark", "Chạy Đo Hiệu Năng"),
+    BenchmarkRequests => ("benchmark.requests", "Total Requests", "Tổng Yêu Cầu"),
+    BenchmarkConcurrency => ("benchmark.concurrency", "Concurrency", "Đồng Thời"),
+    BenchmarkRps => ("benchmark.rps", "Requests / sec", "Yêu cầu / giây"),
+    BenchmarkLatencyPercentiles => (
+        "benchmark.latency_percentiles",
+        "Latency p50 / p95 / p99",
+        "Độ trễ p50 / p95 / p99"
+    ),
+
+    // Safety, RBAC & Audit
+    SafetyReadOnlyBlocked => (
         "safety.read_only_blocked",
         "Blocked: cluster or global Read-Only mode is active",
-        "Đã chặn: chế độ Chỉ Đọc đang bật",
+        "Đã chặn: chế độ Chỉ Đọc đang bật"
     ),
-    (
+    SafetyConfirmProdDelete => (
         "safety.confirm_prod_delete",
         "Type `{name}` to confirm deleting this Production resource",
-        "Nhập `{name}` để xác nhận xóa tài nguyên Sản Xuất này",
+        "Nhập `{name}` để xác nhận xóa tài nguyên Sản Xuất này"
     ),
-    // Logs, Terminal, Topology, Helm, Sanitizer
-    ("logs.follow", "Follow", "Theo dõi"),
-    ("logs.previous", "Previous", "Container trước"),
-    ("logs.timestamps", "Timestamps", "Mốc thời gian"),
-    ("logs.wrap", "Wrap", "Xuống dòng"),
-    (
+    SafetyRbacDenied => (
+        "safety.rbac_denied",
+        "Disabled: insufficient Kubernetes RBAC permission",
+        "Đã vô hiệu: không đủ quyền Kubernetes RBAC"
+    ),
+    AuditHistoryTitle => ("audit.history_title", "Write-Audit History", "Lịch Sử Ghi Kiểm Toán"),
+    AuditEmpty => ("audit.empty", "No recorded mutations yet", "Chưa có chỉnh sửa nào được ghi"),
+
+    // Logs, Terminal, Topology, Heatmap, PromQL, Alerts, Snapshots
+    LogsFollow => ("logs.follow", "Follow", "Theo dõi"),
+    LogsPrevious => ("logs.previous", "Previous", "Container trước"),
+    LogsTimestamps => ("logs.timestamps", "Timestamps", "Mốc thời gian"),
+    LogsWrap => ("logs.wrap", "Wrap", "Xuống dòng"),
+    LogsCopyRaw => ("logs.copy_raw", "Copy Raw Lines", "Sao Chép Dòng Thô"),
+    LogsExcludeRegex => ("logs.exclude_regex", "Exclude regex…", "Loại trừ regex…"),
+    LogsStreamsCapped => (
         "logs.streams_capped",
         "{active} of {total} pods streaming",
-        "Đang xem {active} trên {total} pod",
+        "Đang xem {active} trên {total} pod"
     ),
-    ("topology.layout.architecture", "Architecture", "Kiến trúc"),
-    ("topology.layout.lanes", "Lanes", "Làn"),
-    ("topology.layout.grouped", "Grouped", "Nhóm"),
-    ("topology.layout.force", "Force", "Lực"),
-    ("topology.ego_1hop", "1-Hop Ego", "Vùng 1 bước"),
-    ("topology.ego_2hop", "2-Hop Ego", "Vùng 2 bước"),
-    ("topology.blast_radius", "Blast Radius", "Phạm Vi Ảnh Hưởng"),
-    ("helm.revision", "Revision", "Phiên bản"),
-    ("helm.values", "Values", "Giá trị"),
-    ("helm.manifest", "Manifest", "Bản kê"),
-    ("helm.diff_revisions", "Diff Revisions", "So Sánh Phiên Bản"),
-    ("sanitizer.score", "Health Score", "Điểm Sức Khỏe"),
-    ("sanitizer.run", "Run Sanitizer", "Chạy Kiểm Toán"),
+
+    TopologyLayoutArchitecture => ("topology.layout.architecture", "Architecture", "Kiến trúc"),
+    TopologyLayoutLanes => ("topology.layout.lanes", "Lanes", "Làn"),
+    TopologyLayoutGrouped => ("topology.layout.grouped", "Grouped", "Nhóm"),
+    TopologyLayoutForce => ("topology.layout.force", "Force", "Lực"),
+    TopologyEgo1Hop => ("topology.ego_1hop", "1-Hop Ego", "Vùng 1 bước"),
+    TopologyEgo2Hop => ("topology.ego_2hop", "2-Hop Ego", "Vùng 2 bước"),
+    TopologyBlastRadius => ("topology.blast_radius", "Blast Radius", "Phạm Vi Ảnh Hưởng"),
+    TopologyExportPng => ("topology.export_png", "Export PNG", "Xuất PNG"),
+    TopologyExportPdf => ("topology.export_pdf", "Export PDF", "Xuất PDF"),
+
+    HeatmapTitle => ("heatmap.title", "Pod & Node Tile Heatmap", "Bản Đồ Nhiệt Pod & Node"),
+    HeatmapGroupBy => ("heatmap.group_by", "Group By", "Nhóm Theo"),
+    HeatmapColorBy => ("heatmap.color_by", "Color By", "Tô Màu Theo"),
+
+    PromQlTitle => ("promql.title", "PromQL Metrics Explorer", "Trình Truy Vấn PromQL"),
+    PromQlRun => ("promql.run", "Run Query", "Chạy Truy Vấn"),
+    PromQlInstant => ("promql.instant", "Instant", "Tức Thời"),
+    PromQlRange => ("promql.range", "Range", "Khoảng Thời Gian"),
+    PromQlSnippets => ("promql.snippets", "Saved Snippets", "Mẫu Truy Vấn Đã Lưu"),
+    PromQlEmptySamples => (
+        "promql.empty_samples",
+        "Query succeeded with zero samples",
+        "Truy vấn thành công nhưng không có mẫu dữ liệu"
+    ),
+    PromQlAccessibleTable => (
+        "promql.accessible_table",
+        "Accessible Table View",
+        "Chế Độ Bảng Trợ Năng"
+    ),
+    AlertsTitle => ("alerts.title", "Active Prometheus Alerts", "Cảnh Báo Prometheus Đang Bật"),
+    AlertsFiring => ("alerts.firing", "Firing", "Đang Cảnh Báo"),
+    AlertsPending => ("alerts.pending", "Pending", "Đang Chờ"),
+
+    SnapshotsTitle => (
+        "snapshots.title",
+        "Config Snapshot Time-Machine",
+        "Máy Thời Gian Ảnh Chụp Cấu Hình"
+    ),
+    SnapshotsSave => ("snapshots.save", "Capture Snapshot", "Lưu Ảnh Chụp"),
+    SnapshotsDiff => ("snapshots.diff", "Diff Snapshots", "So Sánh Ảnh Chụp"),
+    SnapshotsAdded => ("snapshots.added", "Added", "Đã Thêm"),
+    SnapshotsRemoved => ("snapshots.removed", "Removed", "Đã Xóa"),
+    SnapshotsModified => ("snapshots.modified", "Modified", "Đã Sửa"),
+
+    // Helm & GitOps
+    HelmRevision => ("helm.revision", "Revision", "Phiên bản"),
+    HelmValues => ("helm.values", "Values", "Giá trị"),
+    HelmManifest => ("helm.manifest", "Manifest", "Bản kê"),
+    HelmDiffRevisions => ("helm.diff_revisions", "Diff Revisions", "So Sánh Phiên Bản"),
+    HelmRepos => ("helm.repos", "Chart Repositories", "Kho Biểu Đồ Helm"),
+    HelmAddRepo => ("helm.add_repo", "Add Repo", "Thêm Kho"),
+    HelmUpdateRepos => ("helm.update_repos", "Update Repos", "Cập Nhật Kho"),
+    HelmInstall => ("helm.install", "Install Chart", "Cài Đặt Biểu Đồ"),
+    HelmUpgrade => ("helm.upgrade", "Upgrade Release", "Nâng Cấp Bản Phát Hành"),
+    HelmRollback => ("helm.rollback", "Rollback Release", "Hoàn Tác Bản Phát Hành"),
+    HelmUninstall => ("helm.uninstall", "Uninstall Release", "Gỡ Cài Đặt"),
+    HelmReadme => ("helm.readme", "Chart README", "Tài Liệu README"),
+    GitOpsSync => ("gitops.sync", "Sync Application", "Đồng Bộ Ứng Dụng"),
+    GitOpsReconcile => ("gitops.reconcile", "Reconcile Now", "Đối Chiếu Ngay"),
+    GitOpsSuspend => ("gitops.suspend", "Suspend Sync", "Tạm Ngừng Đồng Bộ"),
+    GitOpsSyncPrune => ("gitops.sync_prune", "Prune Resources", "Dọn Tài Nguyên Dư"),
+    GitOpsSyncDryRun => ("gitops.sync_dry_run", "Dry-Run", "Chạy Thử"),
+    GitOpsSyncApplyOnly => ("gitops.sync_apply_only", "Apply Only", "Chỉ Áp Dụng"),
+    GitOpsSyncForce => ("gitops.sync_force", "Force Replace", "Ghi Đè Cưỡng Bức"),
+
+    // Sanitizer, Upgrade Readiness, Security/Trivy, OpenAPI, Templates, FinOps
+    SanitizerScore => ("sanitizer.score", "Health Score", "Điểm Sức Khỏe"),
+    SanitizerRun => ("sanitizer.run", "Run Sanitizer", "Chạy Kiểm Toán"),
+
+    UpgradeTitle => ("upgrade.title", "Upgrade Readiness Scanner", "Kiểm Tra Sẵn Sàng Nâng Cấp"),
+    UpgradeTargetVersion => ("upgrade.target_version", "Target Version", "Phiên Bản Đích"),
+    UpgradeRunScan => ("upgrade.run_scan", "Scan Cluster", "Quét Cụm"),
+    UpgradeReady => ("upgrade.ready", "Ready to Upgrade", "Sẵn Sàng Nâng Cấp"),
+    UpgradeBlocked => ("upgrade.blocked", "Blockers Found", "Phát Hiện Vật Cản"),
+    UpgradeApiRemoved => ("upgrade.api_removed", "Removed API", "API Đã Bị Gỡ"),
+    UpgradeApiDeprecated => ("upgrade.api_deprecated", "Deprecated API", "API Sắp Ngừng Hỗ Trợ"),
+    UpgradeKubeletSkew => ("upgrade.kubelet_skew", "Kubelet Skew", "Lệch Phiên Bản Kubelet"),
+
+    SecurityTitle => ("security.title", "Security & Trivy Center", "Trung Tâm Bảo Mật & Trivy"),
+    SecurityRunTrivy => ("security.run_trivy", "Run Trivy Scan", "Chạy Quét Trivy"),
+    SecurityCloudIam => ("security.cloud_iam", "Cloud IAM Insights", "Liên Kết Cloud IAM"),
+    SecurityExportSaKubeconfig => (
+        "security.export_sa_kubeconfig",
+        "Export SA Kubeconfig",
+        "Xuất Kubeconfig ServiceAccount"
+    ),
+    SecurityPolicyPacks => ("security.policy_packs", "Policy Packs", "Gói Chính Sách"),
+    SecurityExportSarif => ("security.export_sarif", "Export SARIF", "Xuất Báo Cáo SARIF"),
+    SecuritySbom => ("security.sbom", "SBOM Components", "Thành Phần SBOM"),
+
+    OpenApiTitle => ("openapi.title", "OpenAPI Field Docs", "Tài Liệu Trường OpenAPI"),
+    OpenApiSearchPlaceholder => (
+        "openapi.search_placeholder",
+        "Search schema fields…",
+        "Tìm trường lược đồ…"
+    ),
+    OpenApiRequired => ("openapi.required", "Required", "Bắt buộc"),
+    OpenApiDeprecated => ("openapi.deprecated", "Deprecated", "Ngừng khuyến nghị"),
+
+    TemplatesTitle => ("templates.title", "YAML Templates", "Mẫu YAML Có Sẵn"),
+    TemplatesUnsupported => (
+        "templates.unsupported",
+        "API not served by this cluster",
+        "Cụm này không hỗ trợ API này"
+    ),
+    TemplatesInsert => ("templates.insert", "Insert Template", "Chèn Mẫu"),
+
+    RightsizingTitle => (
+        "rightsizing.title",
+        "Rightsizing Recommendations",
+        "Gợi Ý Tối Ưu Tài Nguyên"
+    ),
+    RightsizingCopyPatch => (
+        "rightsizing.copy_patch",
+        "Copy Strategic-Merge Patch",
+        "Sao Chép Bản Vá YAML"
+    ),
+    FinOpsEstimatedBadge => ("finops.estimated_badge", "Estimated", "Ước Tính"),
+    OpenCostTitle => ("opencost.title", "OpenCost Allocation", "Phân Bổ Chi Phí OpenCost"),
+
+    // Cloud Wizards, Network Profiles, SSH Picker, Plugins, Presets, Projects
+    CloudWizardsTitle => ("cloud.wizards_title", "Cloud Cluster Import", "Nhập Cụm Đám Mây"),
+    CloudDiscover => ("cloud.discover", "Discover Clusters", "Tìm Cụm"),
+    CloudImport => ("cloud.import", "Import to Kubeconfig", "Nhập Vào Kubeconfig"),
+    CloudEks => ("cloud.eks", "AWS EKS", "AWS EKS"),
+    CloudAks => ("cloud.aks", "Azure AKS", "Azure AKS"),
+    CloudGke => ("cloud.gke", "GCP GKE", "GCP GKE"),
+
+    NetworkProfilesTitle => (
+        "network.profiles_title",
+        "Proxy & SSH Bastion Profiles",
+        "Hồ Sơ Proxy & SSH Bastion"
+    ),
+    NetworkAddProfile => ("network.add_profile", "Add Profile", "Thêm Hồ Sơ"),
+    NetworkDirect => ("network.direct", "Direct Connection", "Kết Nối Trực Tiếp"),
+    NetworkHttpProxy => ("network.http_proxy", "HTTP / HTTPS Proxy", "Proxy HTTP / HTTPS"),
+    NetworkSocks5 => ("network.socks5", "SOCKS5 Proxy", "Proxy SOCKS5"),
+    NetworkSshBastion => ("network.ssh_bastion", "SSH Bastion / Coder", "SSH Bastion / Coder"),
+
+    SshPickerTitle => ("ssh.picker_title", "Choose an SSH Host", "Chọn Máy Chủ SSH"),
+    SshPickerEmpty => (
+        "ssh.picker_empty",
+        "No hosts found in ~/.ssh/config or VS Code Remote-SSH",
+        "Không tìm thấy máy chủ trong ~/.ssh/config hoặc VS Code Remote-SSH"
+    ),
+
+    PluginsTitle => ("plugins.title", "Action Plugins", "Tiện Ích Hành Động"),
+    PluginsRun => ("plugins.run", "Run Plugin", "Chạy Tiện Ích"),
+    PluginsReload => ("plugins.reload", "Reload plugins.toml", "Tải Lại plugins.toml"),
+
+    PresetsTitle => ("presets.title", "Workspace Presets", "Gói Cấu Hình Làm Việc"),
+    PresetsExport => (
+        "presets.export",
+        "Export Sanitized Preset",
+        "Xuất Gói Đã Lọc Bí Mật"
+    ),
+    PresetsImport => ("presets.import", "Import Preset", "Nhập Gói Cấu Hình"),
+    PresetsSanitizedNote => (
+        "presets.sanitized_note",
+        "Secrets, tokens, and kubeconfig paths are never exported",
+        "Bí mật, token và đường dẫn kubeconfig không bao giờ được xuất"
+    ),
+
+    ProjectsTitle => ("projects.title", "Application Projects", "Dự Án Ứng Dụng"),
+    ProjectsNew => ("projects.new", "New Project", "Tạo Dự Án"),
+
+    // AI Agent ("Ask First") & Local Read-Only MCP Server
+    AiTitle => ("ai.title", "AI Troubleshooting Agent", "Trợ Lý Chẩn Đoán AI"),
+    AiAskFirstBadge => ("ai.ask_first_badge", "Ask First", "Hỏi Trước Khi Chạy"),
+    AiDisabledNotice => (
+        "ai.disabled_notice",
+        "Opt-in only: enable an ACP CLI, Ollama, or BYOK key in Settings",
+        "Tùy chọn bật: cấu hình ACP CLI, Ollama hoặc khóa BYOK trong Cài Đặt"
+    ),
+    AiPromptPlaceholder => (
+        "ai.prompt_placeholder",
+        "Ask about failing pods, YAML diffs, or cluster health…",
+        "Hỏi về pod lỗi, chênh lệch YAML hoặc sức khỏe cụm…"
+    ),
+    AiSend => ("ai.send", "Send", "Gửi"),
+    AiApproveAction => ("ai.approve_action", "Approve Action", "Chấp Thuận Thao Tác"),
+    AiDenyAction => ("ai.deny_action", "Deny Action", "Từ Chối Thao Tác"),
+    AiRedactedDiffTitle => (
+        "ai.redacted_diff_title",
+        "Proposed Diff (Secrets Redacted)",
+        "Bản So Sánh Đề Xuất (Đã Che Bí Mật)"
+    ),
+
+    McpTitle => ("mcp.title", "Local Read-Only MCP Server", "Máy Chủ MCP Chỉ Đọc Cục Bộ"),
+    McpStart => ("mcp.start", "Start MCP Server", "Khởi Động MCP"),
+    McpStop => ("mcp.stop", "Stop MCP Server", "Dừng MCP"),
+    McpRunning => ("mcp.running", "Listening on {addr}", "Đang lắng nghe tại {addr}"),
+    McpStopped => ("mcp.stopped", "Stopped", "Đã dừng"),
+    McpReadOnlyBadge => ("mcp.read_only_badge", "127.0.0.1 Read-Only", "127.0.0.1 Chỉ Đọc"),
+
     // Themes & Settings
-    ("theme.adaptive", "Adaptive Dark", "Tối Thích Ứng"),
-    ("theme.studio_light", "Studio Light", "Sáng Studio"),
-    (
-        "theme.high_contrast",
-        "High Contrast (AAA)",
-        "Tương Phản Cao (AAA)",
-    ),
-    ("theme.k9s_dense", "k9s Dense", "Siêu Gọn k9s"),
-    ("settings.language", "Language", "Ngôn ngữ"),
-    ("settings.theme", "Theme", "Giao diện"),
-    ("settings.font_scale", "Font Scale", "Cỡ chữ"),
-    (
+    ThemeAdaptive => ("theme.adaptive", "Adaptive Dark", "Tối Thích Ứng"),
+    ThemeStudioLight => ("theme.studio_light", "Studio Light", "Sáng Studio"),
+    ThemeHighContrast => ("theme.high_contrast", "High Contrast (AAA)", "Tương Phản Cao (AAA)"),
+    ThemeK9sDense => ("theme.k9s_dense", "k9s Dense", "Siêu Gọn k9s"),
+    SettingsLanguage => ("settings.language", "Language", "Ngôn ngữ"),
+    SettingsTheme => ("settings.theme", "Theme", "Giao diện"),
+    SettingsFontScale => ("settings.font_scale", "Font Scale", "Cỡ chữ"),
+    SettingsGlobalReadOnly => (
         "settings.global_read_only",
         "Global Read-Only Mode",
-        "Chế Độ Chỉ Đọc Toàn Cục",
+        "Chế Độ Chỉ Đọc Toàn Cục"
     ),
-    (
+    SettingsReducedMotion => (
         "settings.reduced_motion",
         "Reduce Motion",
-        "Giảm Hiệu Ứng Chuyển Động",
+        "Giảm Hiệu Ứng Chuyển Động"
     ),
-    ("settings.save", "Save Settings", "Lưu Cài Đặt"),
-];
+    SettingsPersona => ("settings.persona", "Sidebar Persona", "Chế Độ Thanh Bên"),
+    SettingsPersonaOperator => ("settings.persona.operator", "Operator", "Vận Hành"),
+    SettingsPersonaDeveloper => ("settings.persona.developer", "Developer", "Phát Triển"),
+    SettingsPricing => ("settings.pricing", "Cloud Pricing Sheet", "Bảng Giá Đám Mây"),
+    SettingsExternalLinks => (
+        "settings.external_links",
+        "External Tracing & Log Links",
+        "Liên Kết Tracing & Nhật Ký Ngoài"
+    ),
+    SettingsKeymaps => ("settings.keymaps", "Custom Keymaps", "Tùy Chỉnh Phím Tắt"),
+    SettingsTrayEnabled => (
+        "settings.tray_enabled",
+        "Enable System Tray Quick-Switcher",
+        "Bật Khay Hệ Thống Chuyển Cụm Nhanh"
+    ),
+    SettingsSave => ("settings.save", "Save Settings", "Lưu Cài Đặt"),
+}
 
 /// Looks up a static localized string by key.
 #[must_use]

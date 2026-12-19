@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::ClusterId;
+use crate::ops::AppProject;
 
 /// Supported UI languages (Layer 2.5 `clustivo-i18n` guarantees 100% key parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -169,6 +170,205 @@ fn default_api_burst() -> u32 {
     100
 }
 
+/// Sidebar persona preset controlling default navigation focus (`F-02.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarPersona {
+    #[default]
+    Operator,
+    Developer,
+}
+
+/// External tracing / log platform targeted by deep-link URL templates (`F-07.4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalLinkKind {
+    #[default]
+    Grafana,
+    Jaeger,
+    Loki,
+    Kibana,
+    Datadog,
+    Custom,
+}
+
+/// Configurable URL template linking workloads/pods/namespaces into external observability tools (`F-07.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalLinkTemplate {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub kind: ExternalLinkKind,
+    /// Supports `{cluster}`, `{namespace}`, `{pod}`, `{workload}`, `{from}`, `{to}` placeholders.
+    pub url_template: String,
+}
+
+/// Configurable local pricing assumptions for rough FinOps savings estimates (`F-14.2`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LocalPricingConfig {
+    /// Cost per vCPU-hour in USD.
+    pub cpu_per_core_hour_usd: f64,
+    /// Cost per GiB-hour in USD.
+    pub memory_per_gib_hour_usd: f64,
+    /// Cost per GPU-hour in USD.
+    pub gpu_per_hour_usd: f64,
+    /// Hours per billing month (default 730).
+    pub hours_per_month: f64,
+}
+
+impl Default for LocalPricingConfig {
+    fn default() -> Self {
+        Self {
+            cpu_per_core_hour_usd: 0.042,
+            memory_per_gib_hour_usd: 0.005,
+            gpu_per_hour_usd: 1.15,
+            hours_per_month: 730.0,
+        }
+    }
+}
+
+/// Authentication method for external Prometheus / Mimir / Thanos endpoints (`F-10.4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrometheusAuthKind {
+    #[default]
+    None,
+    BearerToken,
+    BasicAuth,
+    ClientCert,
+}
+
+/// Rich external Prometheus / Mimir / Thanos connection configuration (`F-10.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExternalPrometheusConfig {
+    pub external_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
+    /// Multi-tenant Mimir / Cortex `X-Scope-OrgID` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tenant_org_id: Option<String>,
+    /// Optional `cluster` PromQL label injected into queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_label: Option<String>,
+    #[serde(default)]
+    pub auth_kind: PrometheusAuthKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Keychain secret reference storing bearer token or password (never plaintext in TOML).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_secret_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert_path: Option<String>,
+    #[serde(default)]
+    pub insecure_skip_tls_verify: bool,
+}
+
+/// Provider kind for the opt-in "Ask First" AI Agent Panel (`F-15.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProviderKind {
+    #[default]
+    AcpCli,
+    OpenAiCompatible,
+    Anthropic,
+    Ollama,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Opt-in BYOK / ACP / Ollama configuration for the AI troubleshooting panel (`F-15.2`).
+///
+/// Disabled by default; API keys are referenced strictly via OS Keychain (`keychain_api_key_ref`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AiConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub provider: AiProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keychain_api_key_ref: Option<String>,
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+    #[serde(default = "default_true")]
+    pub require_diff_approval: bool,
+    #[serde(default)]
+    pub allowed_namespaces: Vec<String>,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            provider: AiProviderKind::AcpCli,
+            acp_agent_id: None,
+            endpoint_url: None,
+            model: None,
+            keychain_api_key_ref: None,
+            redact_secrets: true,
+            require_diff_approval: true,
+            allowed_namespaces: Vec::new(),
+        }
+    }
+}
+
+fn default_mcp_bind_address() -> String {
+    "127.0.0.1".to_owned()
+}
+
+const fn default_mcp_port() -> u16 {
+    3847
+}
+
+/// Opt-in localhost-only read-only MCP server settings (`F-15.3`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_bind_address")]
+    pub bind_address: String,
+    #[serde(default = "default_mcp_port")]
+    pub port: u16,
+    #[serde(default = "default_true")]
+    pub read_only: bool,
+    #[serde(default)]
+    pub allowed_clusters: Vec<ClusterId>,
+    #[serde(default)]
+    pub allowed_namespaces: Vec<String>,
+    #[serde(default = "default_true")]
+    pub redact_secrets: bool,
+}
+
+impl Default for McpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind_address: default_mcp_bind_address(),
+            port: default_mcp_port(),
+            read_only: true,
+            allowed_clusters: Vec::new(),
+            allowed_namespaces: Vec::new(),
+            redact_secrets: true,
+        }
+    }
+}
+
+/// Per-cluster managed `kubectl` / `helm` binary path override (`F-08.5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KubeBinaryOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kubectl_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub helm_path: Option<String>,
+}
+
 /// Top-level user configuration persisted atomically to `config.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -196,6 +396,24 @@ pub struct AppConfig {
     pub api_burst: u32,
     #[serde(default)]
     pub reduced_motion: bool,
+    #[serde(default)]
+    pub persona: SidebarPersona,
+    #[serde(default)]
+    pub custom_label_columns: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub external_links: Vec<ExternalLinkTemplate>,
+    #[serde(default)]
+    pub pricing: LocalPricingConfig,
+    #[serde(default)]
+    pub ai_config: AiConfig,
+    #[serde(default)]
+    pub mcp_config: McpConfig,
+    #[serde(default)]
+    pub tray_enabled: bool,
+    #[serde(default)]
+    pub kube_binary_overrides: BTreeMap<ClusterId, KubeBinaryOverride>,
+    #[serde(default)]
+    pub app_projects: Vec<AppProject>,
 }
 
 impl Default for AppConfig {
@@ -231,6 +449,15 @@ impl Default for AppConfig {
             api_qps: default_api_qps(),
             api_burst: default_api_burst(),
             reduced_motion: false,
+            persona: SidebarPersona::Operator,
+            custom_label_columns: BTreeMap::new(),
+            external_links: Vec::new(),
+            pricing: LocalPricingConfig::default(),
+            ai_config: AiConfig::default(),
+            mcp_config: McpConfig::default(),
+            tray_enabled: false,
+            kube_binary_overrides: BTreeMap::new(),
+            app_projects: Vec::new(),
         }
     }
 }

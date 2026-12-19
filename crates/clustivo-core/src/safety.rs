@@ -81,6 +81,32 @@ impl MutationAction {
                 Some(Self::DeleteResource { force: *force })
             }
             CoreCommand::ForceFinalize { .. } => Some(Self::ForceFinalize),
+            CoreCommand::CordonNode { .. }
+            | CoreCommand::UncordonNode { .. }
+            | CoreCommand::PatchNodeTaintsLabels { .. } => Some(Self::CordonNode),
+            CoreCommand::DrainNode { options, .. } if !options.dry_run => Some(Self::DrainNode),
+            CoreCommand::EvictPod { .. } => Some(Self::EvictPod),
+            CoreCommand::PatchSecretData { .. } => Some(Self::SecretEdit),
+            CoreCommand::RolloutPause { .. }
+            | CoreCommand::RolloutResume { .. }
+            | CoreCommand::RolloutRollback { .. }
+            | CoreCommand::TriggerCronJob { .. }
+            | CoreCommand::SuspendJobOrCronJob { .. } => Some(Self::RolloutRestart),
+            CoreCommand::ResizePvc { .. }
+            | CoreCommand::SetDefaultIngressClass { .. }
+            | CoreCommand::AttachEphemeralContainer { .. } => Some(Self::ApplyYaml {
+                force_conflicts: false,
+            }),
+            CoreCommand::HelmInstall(spec) if !spec.dry_run => Some(Self::HelmInstall),
+            CoreCommand::HelmUpgrade(spec) if !spec.dry_run => Some(Self::HelmUpgrade),
+            CoreCommand::HelmRollback { .. } => Some(Self::HelmRollback),
+            CoreCommand::HelmUninstall { .. } => Some(Self::HelmUninstall),
+            CoreCommand::GitOpsSync { options, .. } if !options.dry_run => {
+                Some(Self::GitOpsReconcile)
+            }
+            CoreCommand::GitOpsReconcile { .. } | CoreCommand::GitOpsSuspend { .. } => {
+                Some(Self::GitOpsReconcile)
+            }
             _ => None,
         }
     }
@@ -165,6 +191,16 @@ impl SafetyGuard {
                 key,
                 confirmation_name,
             } => (Some(key.name.as_str()), confirmation_name.as_deref()),
+            CoreCommand::DrainNode {
+                node_name,
+                confirmation_name,
+                ..
+            } => (Some(node_name.as_str()), confirmation_name.as_deref()),
+            CoreCommand::HelmUninstall {
+                release_name,
+                confirmation_name,
+                ..
+            } => (Some(release_name.as_str()), confirmation_name.as_deref()),
             CoreCommand::ScaleWorkload { key, .. } | CoreCommand::RolloutRestart { key } => {
                 (Some(key.name.as_str()), None)
             }
