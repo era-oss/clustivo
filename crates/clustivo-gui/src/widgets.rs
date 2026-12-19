@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use rune::TextEdit;
 use rune_kit::diff::DiffState;
 use rune_kit::shell::PaneState;
+use rune_kit::zoom_pan::ZoomPan;
 use rune_kit::{TableState, ToastStack};
 use zeroize::Zeroize;
 
@@ -21,9 +22,15 @@ pub struct GuiWidgets {
     pub palette_edit: TextEdit,
     pub yaml_editor_edit: TextEdit,
     pub yaml_diff: DiffState,
+    pub helm_diff_state: DiffState,
+    pub topology_zoom: ZoomPan,
     pub confirm_input_edit: TextEdit,
     pub log_search_edit: TextEdit,
     pub terminal_input_edit: TextEdit,
+    pub rbac_query_edit: TextEdit,
+    pub pf_target_edit: TextEdit,
+    pub pf_remote_port_edit: TextEdit,
+    pub pf_local_port_edit: TextEdit,
     /// Secret scratch buffer zeroized on drop.
     pub secret_edit_scratch: String,
     pub toast_stack: ToastStack<u64>,
@@ -43,9 +50,15 @@ impl Default for GuiWidgets {
             palette_edit: TextEdit::new(""),
             yaml_editor_edit: TextEdit::new(""),
             yaml_diff: DiffState::default(),
+            helm_diff_state: DiffState::default(),
+            topology_zoom: ZoomPan::new(),
             confirm_input_edit: TextEdit::new(""),
             log_search_edit: TextEdit::new(""),
             terminal_input_edit: TextEdit::new(""),
+            rbac_query_edit: TextEdit::new(""),
+            pf_target_edit: TextEdit::new(""),
+            pf_remote_port_edit: TextEdit::new("8080"),
+            pf_local_port_edit: TextEdit::new("0"),
             secret_edit_scratch: String::new(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),

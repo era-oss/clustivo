@@ -96,7 +96,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         PaletteMode::CommandPalette => tr(lang, "shell.command_palette_placeholder"),
     };
     let title = match mode {
-        PaletteMode::K9sCommand => "k9s Command Mode (`:`)",
+        PaletteMode::K9sCommand => "k9s Command Mode (:)",
         PaletteMode::CommandPalette => tr(lang, "shell.command_palette"),
     };
 

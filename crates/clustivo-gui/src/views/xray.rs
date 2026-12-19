@@ -1,13 +1,14 @@
-//! XRay OwnerReferences & Reference Tree view (Track F upgradeable module).
+//! XRay OwnerReferences & Selector Hierarchy Tree view with expand/collapse,
+//! health rollups, inline status pills, pod restart counts, and click-to-inspect.
 
 use clustivo_i18n::tr;
-use clustivo_types::XRayTreeNode;
-use rune::{El, ScrollSpec, Tx, col, row, text};
+use clustivo_types::{HealthLevel, XRayTreeNode};
+use rune::{El, ScrollSpec, Tx, col, el, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, InspectorTab};
-use crate::views::{ViewRenderCtx, empty_state, status_pill, view_header};
+use crate::views::{ViewRenderCtx, chip_pill, empty_state, status_pill, view_header};
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -16,13 +17,36 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let refresh_btn = Button::new(tr(lang, "shell.refresh"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::RefreshXRay);
-        })
-        .build(k);
+    let trailing = row()
+        .gap(6.0)
+        .shrink_by(0.0)
+        .child(
+            Button::new("Expand All")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetXRayAllExpanded(true));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Collapse All")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetXRayAllExpanded(false));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "shell.refresh"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshXRay);
+                })
+                .build(k),
+        );
 
     let roots = gui
         .active_cluster_state()
@@ -35,8 +59,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(10.0)
         .child(view_header(
             tr(lang, "nav.xray"),
-            "Recursive ownerReferences and workload dependency hierarchy",
-            Some(refresh_btn),
+            "Expandable ownerReferences & selector tree with health rollups and restart counts",
+            Some(trailing),
             theme,
         ));
 
@@ -48,9 +72,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     }
 
+    let (total_nodes, total_err, total_warn) = summarize_forest(roots);
+    content = content.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .child(chip_pill(&format!("{total_nodes} nodes"), theme))
+            .child(status_pill(
+                &format!(
+                    "{} healthy",
+                    total_nodes.saturating_sub(total_err + total_warn)
+                ),
+                theme.k8s.running,
+                theme,
+            ))
+            .child(status_pill(
+                &format!("{total_warn} warn/pending"),
+                theme.k8s.pending,
+                theme,
+            ))
+            .child(status_pill(
+                &format!("{total_err} error"),
+                theme.k8s.failed,
+                theme,
+            )),
+    );
+
+    let mut tree_col = col().w_full().min_w(0.0).gap(4.0);
     for node in roots {
-        content = content.child(render_node(node, 0, ctx));
+        tree_col = tree_col.child(render_node(node, 0, ctx));
     }
+    content = content.child(tree_col);
 
     col()
         .key("xray-view")
@@ -65,26 +120,113 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .scroll_bar(k)
 }
 
+fn summarize_forest(nodes: &[XRayTreeNode]) -> (usize, usize, usize) {
+    let mut total = 0usize;
+    let mut err = 0usize;
+    let mut warn = 0usize;
+    for n in nodes {
+        let (t, e, w) = rollup_counts(n);
+        total += t;
+        err += e;
+        warn += w;
+    }
+    (total, err, warn)
+}
+
+fn rollup_counts(node: &XRayTreeNode) -> (usize, usize, usize) {
+    let mut total = 1usize;
+    let mut err = usize::from(node.health == HealthLevel::Error);
+    let mut warn = usize::from(matches!(
+        node.health,
+        HealthLevel::Warning | HealthLevel::Pending
+    ));
+    for c in &node.children {
+        let (ct, ce, cw) = rollup_counts(c);
+        total += ct;
+        err += ce;
+        warn += cw;
+    }
+    (total, err, warn)
+}
+
 fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let dispatch = ctx.dispatch;
     let nav_key = node.key.clone();
+    let toggle_id = node.id.clone();
+    let has_children = !node.children.is_empty();
+    let collapsed = gui.xray_collapsed.contains(&node.id);
     let colors = theme.status_colors(&node.status, node.health);
-    let indent = (depth as f32 * 18.0).min(126.0);
+    let indent = (depth as f32 * 20.0).min(140.0);
 
-    let mut branch = col().w_full().min_w(0.0).gap(4.0).child(
-        row()
-            .w_full()
+    let (desc_total, desc_err, desc_warn) = rollup_counts(node);
+    let restarts = gui
+        .find_record(&node.key)
+        .and_then(|r| r.restarts)
+        .unwrap_or(0);
+
+    let mut line = row()
+        .key(format!("xray-node-{}", node.id))
+        .w_full()
+        .min_w(0.0)
+        .pl(indent + 8.0)
+        .pr(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .center_y()
+        .radius(6.0)
+        .fill(if depth == 0 {
+            k.c.layer_01
+        } else {
+            k.c.bg_base.mix(k.c.layer_01, 0.72)
+        })
+        .border(
+            1.0,
+            if node.health == HealthLevel::Error {
+                theme.k8s.failed.border
+            } else {
+                k.c.border_muted
+            },
+        );
+
+    if depth > 0 {
+        line = line.child(
+            el().size(10.0, 1.5)
+                .fill(k.c.border_strong)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        );
+    }
+
+    if has_children {
+        line = line.child(
+            Button::new(if collapsed { "▸" } else { "▾" })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleXRayNode(toggle_id.clone()));
+                })
+                .build(k),
+        );
+    } else {
+        line = line.child(
+            el().size(8.0, 8.0)
+                .radius(4.0)
+                .fill(colors.fg)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        );
+    }
+
+    line = line.child(chip_pill(&node.key.kind.kind, theme)).child(
+        text(node.label.clone())
+            .font(theme.ty_mono_num)
+            .color(k.c.text_base)
+            .truncate()
+            .grow(1.0)
             .min_w(0.0)
-            .pl(indent + 8.0)
-            .pr(8.0)
-            .py(5.0)
-            .gap(8.0)
-            .center_y()
-            .radius(6.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_muted)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
@@ -94,20 +236,47 @@ fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCt
                         tab: InspectorTab::Overview,
                     },
                 );
-            })
-            .child(
-                text(node.label.clone())
-                    .font(theme.ty_mono_num)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(status_pill(&node.status, colors, theme)),
+            }),
     );
 
-    for child in &node.children {
-        branch = branch.child(render_node(child, depth + 1, ctx));
+    if restarts > 0 {
+        line = line.child(status_pill(
+            &format!("{restarts} restarts"),
+            if restarts >= 3 {
+                theme.k8s.failed
+            } else {
+                theme.k8s.pending
+            },
+            theme,
+        ));
+    }
+
+    if has_children && desc_total > 1 {
+        let rollup_colors = if desc_err > 0 {
+            theme.k8s.failed
+        } else if desc_warn > 0 {
+            theme.k8s.pending
+        } else {
+            theme.k8s.running
+        };
+        line = line.child(status_pill(
+            &format!(
+                "{}/{} ok",
+                desc_total.saturating_sub(desc_err + desc_warn),
+                desc_total
+            ),
+            rollup_colors,
+            theme,
+        ));
+    }
+
+    line = line.child(status_pill(&node.status, colors, theme));
+
+    let mut branch = col().w_full().min_w(0.0).gap(3.0).child(line);
+    if !collapsed {
+        for child in &node.children {
+            branch = branch.child(render_node(child, depth + 1, ctx));
+        }
     }
     branch
 }

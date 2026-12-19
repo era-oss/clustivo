@@ -526,6 +526,10 @@ pub fn apply_action_local(
             gui.logs.follow = !gui.logs.follow;
             gui.bump_revision();
         }
+        GuiAction::ToggleLogPrevious => {
+            gui.logs.previous = !gui.logs.previous;
+            gui.bump_revision();
+        }
         GuiAction::ToggleLogTimestamps => {
             gui.logs.timestamps = !gui.logs.timestamps;
             gui.bump_revision();
@@ -537,6 +541,20 @@ pub fn apply_action_local(
         GuiAction::SetLogSearch(q) => {
             gui.logs.search_query = q;
             gui.bump_revision();
+        }
+        GuiAction::CycleLogSearchMode => {
+            gui.logs.search_mode = gui.logs.search_mode.next();
+            gui.bump_revision();
+        }
+        GuiAction::SetLogSeverityFilter(sev) => {
+            gui.logs.severity_filter = sev;
+            gui.bump_revision();
+        }
+        GuiAction::ExportLogs => {
+            let count = gui.logs.lines.len();
+            let msg = format!("Prepared {count} log lines for export");
+            gui.logs.exported_hint = Some(msg.clone());
+            gui.push_toast(GuiToastLevel::Success, "Logs Export", msg);
         }
         GuiAction::OpenTerminalForPod { key } => {
             let ns = key
@@ -589,6 +607,41 @@ pub fn apply_action_local(
                 ));
             }
         }
+        GuiAction::OpenNodeDebugShell { node_name } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let session_id = TerminalSessionId::new(format!("debug:{cid}:{node_name}"));
+                gui.terminal.active_session_id = Some(session_id.clone());
+                gui.terminal.target_label = format!("node-debug ({node_name})");
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Terminal;
+                gui.bump_revision();
+                cmds.push((
+                    TaskSlot::Terminal(session_id.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::OpenTerminal {
+                        session_id,
+                        target: TerminalTarget::NodeDebugShell {
+                            cluster_id: cid,
+                            node_name,
+                            image: "nicolaka/netshoot:latest".to_owned(),
+                        },
+                        size: TerminalSize::default(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SelectTerminalTab(session_id) => {
+            gui.terminal.active_session_id = Some(session_id.clone());
+            if let Some(meta) = gui
+                .terminal
+                .sessions
+                .iter()
+                .find(|s| s.session_id == session_id)
+            {
+                gui.terminal.target_label = meta.title.clone();
+            }
+            gui.bump_revision();
+        }
         GuiAction::SendTerminalCommand(line) => {
             if let Some(session_id) = gui.terminal.active_session_id.clone() {
                 let mut bytes = line.into_bytes();
@@ -604,6 +657,30 @@ pub fn apply_action_local(
                     },
                 ));
             }
+        }
+        GuiAction::SendTerminalControl(byte) => {
+            if let Some(session_id) = gui.terminal.active_session_id.clone() {
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::TerminalInput {
+                        session_id,
+                        data: vec![byte],
+                    },
+                ));
+            }
+        }
+        GuiAction::ClearTerminalView => {
+            if let Some(snap) = &mut gui.terminal.snapshot {
+                for row in &mut snap.rows {
+                    for cell in row {
+                        cell.ch = ' ';
+                    }
+                }
+                snap.cursor.row = 0;
+                snap.cursor.col = 0;
+            }
+            gui.bump_revision();
         }
         GuiAction::StartPortForwardForKey(key) => {
             let ns = key
@@ -640,6 +717,73 @@ pub fn apply_action_local(
                 }),
             ));
         }
+        GuiAction::StartQuickPortForward => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let raw_target = gui.widgets.pf_target_edit.text.trim().to_owned();
+                if raw_target.is_empty() {
+                    gui.push_toast(
+                        GuiToastLevel::Warn,
+                        "Port-Forward",
+                        "Enter a Pod or Service name (e.g. default/api-gateway)",
+                    );
+                } else {
+                    let (ns, name) = if let Some((n, rest)) = raw_target.split_once('/') {
+                        (n.to_owned(), rest.to_owned())
+                    } else {
+                        (
+                            gui.selected_single_namespace()
+                                .unwrap_or_else(|| "default".to_owned()),
+                            raw_target,
+                        )
+                    };
+                    let remote_port = gui
+                        .widgets
+                        .pf_remote_port_edit
+                        .text
+                        .trim()
+                        .parse::<u16>()
+                        .unwrap_or(8080);
+                    let local_port = gui
+                        .widgets
+                        .pf_local_port_edit
+                        .text
+                        .trim()
+                        .parse::<u16>()
+                        .unwrap_or(0);
+                    let id = PortForwardId::new(format!("pf:{cid}:{ns}:{name}:{remote_port}"));
+                    let target = if gui.pf_draft_is_service {
+                        PortForwardTarget::Service {
+                            name: name.clone(),
+                            service_port: remote_port,
+                        }
+                    } else {
+                        PortForwardTarget::Pod {
+                            name: name.clone(),
+                            remote_port,
+                        }
+                    };
+                    gui.widgets.pf_target_edit = rune::TextEdit::new("");
+                    cmds.push((
+                        TaskSlot::PortForward(id.clone()),
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::StartPortForward(PortForwardSpec {
+                            id,
+                            cluster_id: cid,
+                            namespace: ns,
+                            target,
+                            local_host: "127.0.0.1".to_owned(),
+                            local_port,
+                            friendly_alias: Some(name),
+                            auto_reconnect: true,
+                        }),
+                    ));
+                }
+            }
+        }
+        GuiAction::TogglePfTargetKind => {
+            gui.pf_draft_is_service = !gui.pf_draft_is_service;
+            gui.bump_revision();
+        }
         GuiAction::StopPortForward(id) => {
             cmds.push((
                 TaskSlot::PortForward(id.clone()),
@@ -647,10 +791,22 @@ pub fn apply_action_local(
                 CoreCommand::StopPortForward { id },
             ));
         }
+        GuiAction::CopyPortForwardUrl(url) => {
+            gui.push_toast(
+                GuiToastLevel::Info,
+                "Port-Forward",
+                format!("URL ready: {url}"),
+            );
+        }
         GuiAction::SetTopologyLayout(layout) => {
             gui.topology_layout = layout;
             gui.bump_revision();
             if let Some(cid) = gui.active_cluster.clone() {
+                let hidden_kinds = if gui.topology_kind_bridging {
+                    vec!["ReplicaSet".to_owned()]
+                } else {
+                    Vec::new()
+                };
                 cmds.push((
                     TaskSlot::TopologyBuild,
                     SpawnPolicy::ReplacePrevious,
@@ -658,11 +814,155 @@ pub fn apply_action_local(
                         cluster_id: cid,
                         namespace: gui.selected_single_namespace(),
                         layout,
-                        hidden_kinds: Vec::new(),
-                        ego_center: None,
-                        ego_hops: 1,
+                        hidden_kinds,
+                        ego_center: gui.topology_ego_center.clone(),
+                        ego_hops: gui.topology_ego_hops,
                     },
                 ));
+            }
+        }
+        GuiAction::ToggleTopologyKindBridging => {
+            gui.topology_kind_bridging = !gui.topology_kind_bridging;
+            gui.bump_revision();
+            if let Some(cid) = gui.active_cluster.clone() {
+                let hidden_kinds = if gui.topology_kind_bridging {
+                    vec!["ReplicaSet".to_owned()]
+                } else {
+                    Vec::new()
+                };
+                cmds.push((
+                    TaskSlot::TopologyBuild,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::BuildTopology {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                        layout: gui.topology_layout,
+                        hidden_kinds,
+                        ego_center: gui.topology_ego_center.clone(),
+                        ego_hops: gui.topology_ego_hops,
+                    },
+                ));
+            }
+        }
+        GuiAction::SetTopologyEgoHops(hops) => {
+            gui.topology_ego_hops = hops.min(2);
+            if hops == 0 {
+                gui.topology_ego_center = None;
+            } else if gui.topology_ego_center.is_none() {
+                gui.topology_ego_center = gui
+                    .active_cluster_state()
+                    .and_then(|c| c.topology.as_ref())
+                    .and_then(|g| g.nodes.first().map(|n| n.key.clone()));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SelectTopologyEgoCenter(key) => {
+            gui.topology_ego_center = key;
+            if gui.topology_ego_center.is_some() && gui.topology_ego_hops == 0 {
+                gui.topology_ego_hops = 1;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleTopologyBlastRadius => {
+            gui.topology_blast_radius = !gui.topology_blast_radius;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleXRayNode(id) => {
+            if !gui.xray_collapsed.remove(&id) {
+                gui.xray_collapsed.insert(id);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetXRayAllExpanded(expanded) => {
+            if expanded {
+                gui.xray_collapsed.clear();
+            } else if let Some(cs) = gui.active_cluster_state() {
+                fn collect_ids(
+                    nodes: &[clustivo_types::XRayTreeNode],
+                    out: &mut std::collections::BTreeSet<String>,
+                ) {
+                    for n in nodes {
+                        if !n.children.is_empty() {
+                            out.insert(n.id.clone());
+                            collect_ids(&n.children, out);
+                        }
+                    }
+                }
+                let mut ids = std::collections::BTreeSet::new();
+                collect_ids(&cs.xray_roots, &mut ids);
+                gui.xray_collapsed = ids;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetHelmSubTab(tab) => {
+            gui.helm_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::SetHelmDetailTab(tab) => {
+            gui.helm_detail_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::SetHelmDiffTarget(target) => {
+            gui.helm_diff_target = target;
+            if let Some(diff) = gui.active_cluster_state().and_then(|c| c.helm_diff.clone()) {
+                let (left, right) = match target {
+                    crate::state::HelmDiffTarget::Manifest => {
+                        crate::state::helm_diff_lines_to_texts(&diff.manifest_diff)
+                    }
+                    crate::state::HelmDiffTarget::Values => {
+                        crate::state::helm_diff_lines_to_texts(&diff.values_diff)
+                    }
+                };
+                gui.helm_diff_left = left.clone();
+                gui.helm_diff_right = right.clone();
+                let label = format!(
+                    "{} ({}: rev {} -> {})",
+                    diff.release_name,
+                    match target {
+                        crate::state::HelmDiffTarget::Manifest => "manifest",
+                        crate::state::HelmDiffTarget::Values => "values",
+                    },
+                    diff.from_revision,
+                    diff.to_revision
+                );
+                let file_diff = rune_kit::diff::FileDiff::from_texts(label, &left, &right);
+                gui.widgets.helm_diff_state.set_files(vec![file_diff]);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SelectHelmRelease {
+            namespace,
+            name,
+            revision,
+        } => {
+            gui.helm_selected_release = Some((namespace.clone(), name.clone()));
+            gui.helm_to_rev = revision;
+            gui.helm_from_rev = revision.saturating_sub(1).max(1);
+            gui.bump_revision();
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::HelmInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectHelmRelease {
+                        cluster_id: cid.clone(),
+                        namespace: namespace.clone(),
+                        name: name.clone(),
+                        revision,
+                    },
+                ));
+                if revision > 1 {
+                    cmds.push((
+                        TaskSlot::HelmInspect,
+                        SpawnPolicy::AlwaysRun,
+                        CoreCommand::DiffHelmRevisions {
+                            cluster_id: cid,
+                            namespace,
+                            name,
+                            from_rev: revision - 1,
+                            to_rev: revision,
+                        },
+                    ));
+                }
             }
         }
         GuiAction::RunSanitizer => {
@@ -673,6 +973,34 @@ pub fn apply_action_local(
                     CoreCommand::RunSanitizer { cluster_id: cid },
                 ));
             }
+        }
+        GuiAction::SetSanitizerSeverityFilter(sev) => {
+            gui.sanitizer_severity_filter = sev;
+            gui.bump_revision();
+        }
+        GuiAction::SetCapacityLevelFilter(level) => {
+            gui.capacity_level_filter = level;
+            gui.bump_revision();
+        }
+        GuiAction::SetRbacWhoCanQuery(q) => {
+            gui.rbac_who_can_query = q;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleRbacWildcardsOnly => {
+            gui.rbac_wildcards_only = !gui.rbac_wildcards_only;
+            gui.bump_revision();
+        }
+        GuiAction::SelectRbacSubject(subj) => {
+            gui.rbac_selected_subject = subj;
+            gui.bump_revision();
+        }
+        GuiAction::SelectReachabilityCell(cell) => {
+            gui.reachability_selected_cell = cell;
+            gui.bump_revision();
+        }
+        GuiAction::SetTimelineKindFilter(kind) => {
+            gui.timeline_kind_filter = kind;
+            gui.bump_revision();
         }
         GuiAction::InspectHelmRelease {
             namespace,
@@ -1424,16 +1752,58 @@ pub fn run_gui_headless_preview() -> ! {
     spec.min_size = Some((960.0, 620.0));
     spec.scenes = &[
         ("default", |s| {
-            crate::preview::apply_scene_preset(s, "workloads-inspector")
+            crate::preview::apply_scene_preset(s, "workloads")
+        }),
+        ("pulse", |s| crate::preview::apply_scene_preset(s, "pulse")),
+        ("pulse-dark", |s| {
+            crate::preview::apply_scene_preset(s, "pulse")
+        }),
+        ("workloads", |s| {
+            crate::preview::apply_scene_preset(s, "workloads")
         }),
         ("workloads-inspector", |s| {
-            crate::preview::apply_scene_preset(s, "workloads-inspector")
+            crate::preview::apply_scene_preset(s, "workloads")
+        }),
+        ("inspector_diff", |s| {
+            crate::preview::apply_scene_preset(s, "inspector_diff")
+        }),
+        ("palette", |s| {
+            crate::preview::apply_scene_preset(s, "palette")
         }),
         ("command-palette", |s| {
-            crate::preview::apply_scene_preset(s, "command-palette")
+            crate::preview::apply_scene_preset(s, "palette")
         }),
-        ("pulse-dark", |s| {
-            crate::preview::apply_scene_preset(s, "pulse-dark")
+        ("topology", |s| {
+            crate::preview::apply_scene_preset(s, "topology")
+        }),
+        ("node_topology", |s| {
+            crate::preview::apply_scene_preset(s, "node_topology")
+        }),
+        ("xray", |s| crate::preview::apply_scene_preset(s, "xray")),
+        ("helm_diff", |s| {
+            crate::preview::apply_scene_preset(s, "helm_diff")
+        }),
+        ("sanitizer", |s| {
+            crate::preview::apply_scene_preset(s, "sanitizer")
+        }),
+        ("capacity", |s| {
+            crate::preview::apply_scene_preset(s, "capacity")
+        }),
+        ("reachability_rbac_timeline", |s| {
+            crate::preview::apply_scene_preset(s, "reachability_rbac_timeline")
+        }),
+        ("rbac", |s| crate::preview::apply_scene_preset(s, "rbac")),
+        ("timeline", |s| {
+            crate::preview::apply_scene_preset(s, "timeline")
+        }),
+        ("logs_dock", |s| {
+            crate::preview::apply_scene_preset(s, "logs_dock")
+        }),
+        ("terminal_dock", |s| {
+            crate::preview::apply_scene_preset(s, "terminal_dock")
+        }),
+        ("port_forward_dock", |s| {
+            crate::preview::apply_scene_preset(s, "port_forward_dock")
         }),
         ("workloads-light", |s| {
             crate::preview::apply_scene_preset(s, "workloads-light")

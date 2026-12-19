@@ -3,18 +3,19 @@
 //! Compiles cleanly both with the default `rune-ui` feature and with `--no-default-features`
 //! for fast headless state/logic unit testing.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
 use clustivo_types::{
-    AppConfig, AppError, CapacityRow, ChangeTimelineEntry, ChangeTimelineKind, ClusterCatalogEntry,
-    ClusterConnectionState, ClusterEnvironment, ClusterId, ColumnFilterExpr, ControlPlaneHealth,
-    CoreCommand, CoreEvent, HealthLevel, HelmReleaseDetail, HelmReleaseSummary, HelmRevisionDiff,
-    Language, LogChunk, LogLine, LogStreamId, MetricsSeries, NamespaceScope, ObjectKey,
-    PlatformProfile, PodTriageCard, PortForwardId, PortForwardStatus, RbacEffectiveSummary,
-    RbacSubjectTree, ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
-    SanitizerReport, TerminalSessionId, ThemeKind, TopologyGraph, TopologyLayoutKind,
+    AppConfig, AppError, CapacityRow, CapacityRowLevel, ChangeTimelineEntry, ChangeTimelineKind,
+    ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId, ColumnFilterExpr,
+    ControlPlaneHealth, CoreCommand, CoreEvent, HealthLevel, HelmDiffLine, HelmDiffLineKind,
+    HelmReleaseDetail, HelmReleaseSummary, HelmRevisionDiff, Language, LogChunk, LogLine,
+    LogSeverity, LogStreamId, MetricsSeries, NamespaceScope, ObjectKey, PlatformProfile,
+    PodTriageCard, PortForwardId, PortForwardStatus, RbacEffectiveSummary, RbacSubjectTree,
+    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord, SanitizerReport,
+    SanitizerSeverity, TerminalSessionId, ThemeKind, TopologyGraph, TopologyLayoutKind,
     VtGridSnapshot, XRayTreeNode,
 };
 
@@ -437,6 +438,88 @@ impl Default for InspectorState {
     }
 }
 
+/// Search matching mode inside the Stern Multi-Pod Logs dock.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LogSearchMode {
+    #[default]
+    Substring,
+    Regex,
+    Fuzzy,
+}
+
+impl LogSearchMode {
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Substring => "Sub",
+            Self::Regex => "Regex",
+            Self::Fuzzy => "Fuzzy",
+        }
+    }
+
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Substring => Self::Regex,
+            Self::Regex => Self::Fuzzy,
+            Self::Fuzzy => Self::Substring,
+        }
+    }
+}
+
+/// Sub-tab inside the left pane of the Helm & GitOps workbench.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HelmSubTab {
+    #[default]
+    Releases,
+    GitOps,
+}
+
+/// Sub-tab inside the right detail pane of the Helm & GitOps workbench.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HelmDetailTab {
+    #[default]
+    Diff,
+    Values,
+    Manifest,
+    Notes,
+}
+
+/// Which Helm diff payload is mounted in the right `DiffView`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HelmDiffTarget {
+    #[default]
+    Manifest,
+    Values,
+}
+
+/// Metadata for an open terminal session tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalTabMeta {
+    pub session_id: TerminalSessionId,
+    pub title: String,
+    pub kind_badge: String,
+    pub context_label: String,
+}
+
+/// Reconstructs `(left, right)` texts from structured [`HelmDiffLine`]s so `DiffView` can render them.
+#[must_use]
+pub fn helm_diff_lines_to_texts(lines: &[HelmDiffLine]) -> (String, String) {
+    let mut left = Vec::with_capacity(lines.len());
+    let mut right = Vec::with_capacity(lines.len());
+    for line in lines {
+        match line.kind {
+            HelmDiffLineKind::Context => {
+                left.push(line.text.as_str());
+                right.push(line.text.as_str());
+            }
+            HelmDiffLineKind::Removed => left.push(line.text.as_str()),
+            HelmDiffLineKind::Added => right.push(line.text.as_str()),
+        }
+    }
+    (left.join("\n"), right.join("\n"))
+}
+
 /// Log streaming UI state in Bottom Dock.
 #[derive(Clone, Debug)]
 pub struct LogDockState {
@@ -451,7 +534,10 @@ pub struct LogDockState {
     pub timestamps: bool,
     pub wrap: bool,
     pub search_query: String,
+    pub search_mode: LogSearchMode,
+    pub severity_filter: Option<LogSeverity>,
     pub selected_json_line: Option<String>,
+    pub exported_hint: Option<String>,
 }
 
 impl Default for LogDockState {
@@ -468,7 +554,10 @@ impl Default for LogDockState {
             timestamps: true,
             wrap: false,
             search_query: String::new(),
+            search_mode: LogSearchMode::Substring,
+            severity_filter: None,
             selected_json_line: None,
+            exported_hint: None,
         }
     }
 }
@@ -477,6 +566,7 @@ impl Default for LogDockState {
 #[derive(Clone, Debug, Default)]
 pub struct TerminalDockState {
     pub active_session_id: Option<TerminalSessionId>,
+    pub sessions: Vec<TerminalTabMeta>,
     pub target_label: String,
     pub snapshot: Option<VtGridSnapshot>,
     pub closed_reason: Option<String>,
@@ -545,20 +635,54 @@ pub enum GuiAction {
         previous: bool,
     },
     ToggleLogFollow,
+    ToggleLogPrevious,
     ToggleLogTimestamps,
     ToggleLogWrap,
     SetLogSearch(String),
+    CycleLogSearchMode,
+    SetLogSeverityFilter(Option<LogSeverity>),
+    ExportLogs,
     OpenTerminalForPod {
         key: ObjectKey,
     },
     OpenLocalShell,
+    OpenNodeDebugShell {
+        node_name: String,
+    },
+    SelectTerminalTab(TerminalSessionId),
     SendTerminalCommand(String),
+    SendTerminalControl(u8),
+    ClearTerminalView,
     StartPortForwardForKey(ObjectKey),
+    StartQuickPortForward,
+    TogglePfTargetKind,
     StopPortForward(PortForwardId),
+    CopyPortForwardUrl(String),
 
     // Track F View Triggers
     SetTopologyLayout(TopologyLayoutKind),
+    ToggleTopologyKindBridging,
+    SetTopologyEgoHops(u8),
+    SelectTopologyEgoCenter(Option<ObjectKey>),
+    ToggleTopologyBlastRadius,
+    ToggleXRayNode(String),
+    SetXRayAllExpanded(bool),
+    SetHelmSubTab(HelmSubTab),
+    SetHelmDetailTab(HelmDetailTab),
+    SetHelmDiffTarget(HelmDiffTarget),
+    SelectHelmRelease {
+        namespace: String,
+        name: String,
+        revision: u32,
+    },
     RunSanitizer,
+    SetSanitizerSeverityFilter(Option<SanitizerSeverity>),
+    SetCapacityLevelFilter(Option<CapacityRowLevel>),
+    SetRbacWhoCanQuery(String),
+    ToggleRbacWildcardsOnly,
+    SelectRbacSubject(Option<String>),
+    SelectReachabilityCell(Option<(usize, usize)>),
+    SetTimelineKindFilter(Option<ChangeTimelineKind>),
     InspectHelmRelease {
         namespace: String,
         name: String,
@@ -636,9 +760,31 @@ pub struct GuiState {
     pub port_forwards: BTreeMap<PortForwardId, PortForwardStatus>,
     pub audit_log: VecDeque<AuditEntry>,
 
-    // Cross-cluster Capacity Matrix
+    // Cross-cluster Capacity Matrix & Track F interactive view states
     pub capacity_rows: Vec<CapacityRow>,
+    pub capacity_level_filter: Option<CapacityRowLevel>,
     pub topology_layout: TopologyLayoutKind,
+    pub topology_kind_bridging: bool,
+    pub topology_ego_hops: u8,
+    pub topology_ego_center: Option<ObjectKey>,
+    pub topology_blast_radius: bool,
+    pub xray_collapsed: BTreeSet<String>,
+    pub helm_sub_tab: HelmSubTab,
+    pub helm_detail_tab: HelmDetailTab,
+    pub helm_diff_target: HelmDiffTarget,
+    pub helm_selected_release: Option<(String, String)>,
+    pub helm_from_rev: u32,
+    pub helm_to_rev: u32,
+    pub helm_diff_left: String,
+    pub helm_diff_right: String,
+    pub sanitizer_severity_filter: Option<SanitizerSeverity>,
+    pub rbac_who_can_query: String,
+    pub rbac_wildcards_only: bool,
+    pub rbac_selected_subject: Option<String>,
+    pub reachability_selected_cell: Option<(usize, usize)>,
+    pub timeline_kind_filter: Option<ChangeTimelineKind>,
+    pub pf_draft_is_service: bool,
+    pub pulse_chart_hover: Option<usize>,
 
     // Overlays
     pub palette_mode: Option<PaletteMode>,
@@ -693,7 +839,29 @@ impl GuiState {
             port_forwards: BTreeMap::new(),
             audit_log: VecDeque::new(),
             capacity_rows: Vec::new(),
+            capacity_level_filter: None,
             topology_layout: TopologyLayoutKind::Architecture,
+            topology_kind_bridging: true,
+            topology_ego_hops: 0,
+            topology_ego_center: None,
+            topology_blast_radius: false,
+            xray_collapsed: BTreeSet::new(),
+            helm_sub_tab: HelmSubTab::Releases,
+            helm_detail_tab: HelmDetailTab::Diff,
+            helm_diff_target: HelmDiffTarget::Manifest,
+            helm_selected_release: None,
+            helm_from_rev: 1,
+            helm_to_rev: 2,
+            helm_diff_left: String::new(),
+            helm_diff_right: String::new(),
+            sanitizer_severity_filter: None,
+            rbac_who_can_query: String::new(),
+            rbac_wildcards_only: false,
+            rbac_selected_subject: None,
+            reachability_selected_cell: None,
+            timeline_kind_filter: None,
+            pf_draft_is_service: true,
+            pulse_chart_hover: None,
             palette_mode: None,
             palette_query: String::new(),
             palette_selected_idx: 0,
@@ -2102,6 +2270,35 @@ impl GuiState {
                 session_id,
                 snapshot,
             } => {
+                if !self
+                    .terminal
+                    .sessions
+                    .iter()
+                    .any(|s| s.session_id == session_id)
+                {
+                    let kind_badge = if session_id.0.starts_with("local:") {
+                        "local".to_owned()
+                    } else if session_id.0.starts_with("debug:") {
+                        "node".to_owned()
+                    } else {
+                        "exec".to_owned()
+                    };
+                    let title = if snapshot.title.is_empty() {
+                        session_id.0.clone()
+                    } else {
+                        snapshot.title.clone()
+                    };
+                    self.terminal.sessions.push(TerminalTabMeta {
+                        session_id: session_id.clone(),
+                        title,
+                        kind_badge,
+                        context_label: self
+                            .active_cluster
+                            .as_ref()
+                            .map(|c| c.0.clone())
+                            .unwrap_or_default(),
+                    });
+                }
                 self.terminal.active_session_id = Some(session_id);
                 self.terminal.snapshot = Some(snapshot);
                 self.terminal.closed_reason = None;
@@ -2131,6 +2328,41 @@ impl GuiState {
             }
             CoreEvent::HelmRevisionDiffReady(diff) => {
                 let cid = diff.cluster_id.clone();
+                let effective_target = if self.helm_diff_target == HelmDiffTarget::Manifest
+                    && diff.manifest_added == 0
+                    && diff.manifest_removed == 0
+                    && (diff.values_added > 0 || diff.values_removed > 0)
+                {
+                    HelmDiffTarget::Values
+                } else {
+                    self.helm_diff_target
+                };
+                self.helm_diff_target = effective_target;
+                let (left, right) = match effective_target {
+                    HelmDiffTarget::Manifest => helm_diff_lines_to_texts(&diff.manifest_diff),
+                    HelmDiffTarget::Values => helm_diff_lines_to_texts(&diff.values_diff),
+                };
+                self.helm_from_rev = diff.from_revision;
+                self.helm_to_rev = diff.to_revision;
+                self.helm_selected_release =
+                    Some((diff.namespace.clone(), diff.release_name.clone()));
+                self.helm_diff_left = left.clone();
+                self.helm_diff_right = right.clone();
+                #[cfg(feature = "rune-ui")]
+                {
+                    let label = format!(
+                        "{} ({}: rev {} -> {})",
+                        diff.release_name,
+                        match effective_target {
+                            HelmDiffTarget::Manifest => "manifest",
+                            HelmDiffTarget::Values => "values",
+                        },
+                        diff.from_revision,
+                        diff.to_revision
+                    );
+                    let file_diff = rune_kit::diff::FileDiff::from_texts(label, &left, &right);
+                    self.widgets.helm_diff_state.set_files(vec![file_diff]);
+                }
                 let cs = self.clusters.entry(cid).or_default();
                 cs.helm_diff = Some(diff);
             }
