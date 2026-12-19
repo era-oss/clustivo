@@ -11,7 +11,7 @@ Commands:
   - clustivo
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/clustivo/clustivo/releases/download/v0.1.0/clustivo-gui-x86_64-pc-windows-msvc.msi
+    InstallerUrl: https://github.com/era-oss/clustivo/releases/download/v0.1.0/clustivo-gui-x86_64-pc-windows-msvc.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     # ProductCode is generated per MSI build and populated post-build in release.yml; UpgradeCode stays stable.
     AppsAndFeaturesEntries:
@@ -21,7 +21,7 @@ Installers:
         UpgradeCode: "{C1A571F0-2026-4E00-A001-000000000001}"
         InstallerType: wix
   - Architecture: arm64
-    InstallerUrl: https://github.com/clustivo/clustivo/releases/download/v0.1.0/clustivo-gui-aarch64-pc-windows-msvc.msi
+    InstallerUrl: https://github.com/era-oss/clustivo/releases/download/v0.1.0/clustivo-gui-aarch64-pc-windows-msvc.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
     AppsAndFeaturesEntries:
       - DisplayName: Clustivo

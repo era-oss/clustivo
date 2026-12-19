@@ -11,12 +11,12 @@ description: |
   multi-pod Stern-style log streaming, embedded terminal & pod exec, resilient
   port-forwarding, native Helm v3 inspection & revision diffs, an agentless
   cluster sanitizer, and GPU-accelerated topology maps.
-license: Apache-2.0
+license: GPL-3.0-only
 grade: devel
 confinement: strict
-website: https://github.com/clustivo/clustivo
-issues: https://github.com/clustivo/clustivo/issues
-source-code: https://github.com/clustivo/clustivo
+website: https://github.com/era-oss/clustivo
+issues: https://github.com/era-oss/clustivo/issues
+source-code: https://github.com/era-oss/clustivo
 
 platforms:
   amd64:

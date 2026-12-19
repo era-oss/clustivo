@@ -36,8 +36,8 @@
           linuxGuiRuntimeLibs = lib.makeLibraryPath linuxGuiBuildInputs;
 
           commonMeta = {
-            homepage = "https://github.com/clustivo/clustivo";
-            license = lib.licenses.asl20;
+            homepage = "https://github.com/era-oss/clustivo";
+            license = lib.licenses.gpl3Only;
             platforms = lib.platforms.unix;
           };
 

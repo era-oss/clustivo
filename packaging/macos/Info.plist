@@ -31,6 +31,6 @@
     <key>NSSupportsAutomaticGraphicsSwitching</key>
     <true/>
     <key>NSHumanReadableCopyright</key>
-    <string>Copyright (c) Clustivo Contributors. Licensed under Apache-2.0.</string>
+    <string>Copyright (c) Clustivo Contributors. Licensed under GPL-3.0-only.</string>
 </dict>
 </plist>

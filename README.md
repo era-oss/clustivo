@@ -133,4 +133,4 @@ mise exec -- cargo run -p clustivo-gui -- --screenshot workloads-inspector targe
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](LICENSE).
+Licensed under the [GNU General Public License v3.0 (GPL-3.0-only)](LICENSE).

@@ -1,4 +1,4 @@
-# Flatpak manifest for Clustivo (Apache-2.0)
+# Flatpak manifest for Clustivo (GPL-3.0-only)
 id: dev.clustivo.app
 runtime: org.freedesktop.Platform
 runtime-version: '26.08'
@@ -35,10 +35,10 @@ modules:
       - install -Dm644 LICENSE /app/share/licenses/dev.clustivo.app/LICENSE
     sources:
       - type: archive
-        url: https://github.com/clustivo/clustivo/archive/refs/tags/v0.1.0.tar.gz
+        url: https://github.com/era-oss/clustivo/archive/refs/tags/v0.1.0.tar.gz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
       - type: archive
-        url: https://github.com/clustivo/clustivo/releases/download/v0.1.0/clustivo-v0.1.0-vendor.tar.xz
+        url: https://github.com/era-oss/clustivo/releases/download/v0.1.0/clustivo-v0.1.0-vendor.tar.xz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
         dest: vendor
       - type: inline

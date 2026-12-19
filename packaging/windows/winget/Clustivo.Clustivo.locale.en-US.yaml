@@ -3,12 +3,12 @@ PackageIdentifier: Clustivo.Clustivo
 PackageVersion: 0.1.0
 PackageLocale: en-US
 Publisher: Clustivo Contributors
-PublisherUrl: https://github.com/clustivo/clustivo
-PublisherSupportUrl: https://github.com/clustivo/clustivo/issues
+PublisherUrl: https://github.com/era-oss/clustivo
+PublisherSupportUrl: https://github.com/era-oss/clustivo/issues
 PackageName: Clustivo
-PackageUrl: https://github.com/clustivo/clustivo
-License: Apache-2.0
-LicenseUrl: https://github.com/clustivo/clustivo/blob/main/LICENSE
+PackageUrl: https://github.com/era-oss/clustivo
+License: GPL-3.0-only
+LicenseUrl: https://github.com/era-oss/clustivo/blob/main/LICENSE
 Copyright: Copyright (c) Clustivo Contributors
 ShortDescription: Local-first native GPU Kubernetes Desktop IDE built in Rust and Rune.
 Description: >-
@@ -26,6 +26,6 @@ Tags:
   - devops
   - cloud-native
   - rust
-ReleaseNotesUrl: https://github.com/clustivo/clustivo/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/era-oss/clustivo/releases/tag/v0.1.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
