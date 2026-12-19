@@ -794,3 +794,414 @@ async fn real_backend_safety_guard_blocks_ro_and_requires_prod_confirmation() {
     assert_eq!(err.kind, ErrorKind::SignInNeeded);
     assert_eq!(SafetyGuard::redact_secret_value("x"), "[REDACTED]");
 }
+
+#[tokio::test]
+async fn real_backend_e2e_round1_auto_prod_watcher_mutations_sqlite_v2_and_mcp() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    // 1. Auto-detect Production context into per-cluster RO on ReloadKubeconfigs!
+    let prod_tmp = tempfile::tempdir().unwrap();
+    let prod_paths = StandardPaths::for_home(prod_tmp.path().to_path_buf());
+    let prod_server = FakeKubeServer::start().await.unwrap();
+    let prod_kc = prod_tmp.path().join("prod-kubeconfig.yaml");
+    prod_server
+        .write_kubeconfig(&prod_kc, "acme-prod-us-east")
+        .unwrap();
+    let prod_cfg = AppConfig {
+        kubeconfig_paths: vec![prod_kc.to_string_lossy().into_owned()],
+        ..AppConfig::default()
+    };
+    save_config_atomic(&prod_paths, &prod_cfg).unwrap();
+    let prod_backend =
+        RealCoreBackend::new_with_paths(prod_paths, Arc::new(MockKeychainBackend::default()))
+            .unwrap();
+
+    let (watch_tx, mut watch_rx) = mpsc::channel(32);
+    prod_backend
+        .execute(
+            CoreCommand::ReloadKubeconfigs,
+            watch_tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = watch_rx.recv().await else {
+        panic!("expected initial CatalogUpdated");
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(
+        entries[0].read_only,
+        "prod context should auto-default to read_only=true"
+    );
+    let prod_cid = entries[0].cluster_id.clone();
+    assert!(SafetyGuard::is_effective_production(
+        &prod_cid,
+        &prod_backend.config()
+    ));
+    let blocked = prod_backend
+        .execute(
+            CoreCommand::CordonNode {
+                cluster_id: prod_cid,
+                node_name: "worker-1".to_owned(),
+            },
+            watch_tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(blocked.kind, ErrorKind::ReadOnlyBlocked);
+
+    // 2. Live KubeconfigWatcher emits CatalogUpdated automatically when kubeconfig file changes!
+    let updated_kc = std::fs::read_to_string(&prod_kc)
+        .unwrap()
+        .replace("acme-prod-us-east", "acme-prod-us-east-v2");
+    std::fs::write(&prod_kc, updated_kc).unwrap();
+    let live_reload = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match watch_rx.recv().await {
+                Some(CoreEvent::CatalogUpdated(ref list))
+                    if list
+                        .iter()
+                        .any(|e| e.context_name == "acme-prod-us-east-v2") =>
+                {
+                    break true;
+                }
+                Some(_) => continue,
+                None => break false,
+            }
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        live_reload,
+        "expected live KubeconfigWatcher CatalogUpdated"
+    );
+
+    // 3. Full Round 1 commands against writable FakeKubeServer!
+    let (_tmp, server, backend, cid) =
+        setup_backend_with_fakekube("fakekube-r1-dev", false, ClusterEnvironment::Development)
+            .await;
+
+    // Seed a CronJob + Secret so mutations & analysis exercise real fakekube objects
+    server.upsert_object(
+        "/apis/batch/v1/cronjobs",
+        json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": { "name": "nightly-sync", "namespace": "default", "uid": "cj-uid-1" },
+            "spec": {
+                "schedule": "0 2 * * *",
+                "suspend": false,
+                "jobTemplate": {
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "restartPolicy": "OnFailure",
+                                "containers": [{ "name": "sync", "image": "busybox:1.36" }]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    // Start a quick watch to populate snapshot cache for analysis, snapshots, JSONPath & MCP
+    let w_cancel = CancellationToken::new();
+    let (w_tx, mut w_rx) = mpsc::channel(64);
+    let b_clone = Arc::clone(&backend);
+    let c_clone = cid.clone();
+    let wc_clone = w_cancel.clone();
+    let w_task = tokio::spawn(async move {
+        drop(
+            b_clone
+                .execute(
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![c_clone],
+                        kind: ResourceKindRef::pod(),
+                        namespace: Some("default".to_owned()),
+                    },
+                    w_tx,
+                    wc_clone,
+                )
+                .await,
+        );
+    });
+    drop(tokio::time::timeout(Duration::from_secs(5), w_rx.recv()).await);
+    w_cancel.cancel();
+    drop(w_task.await);
+
+    let dep_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef::deployment(),
+        namespace: Some("default".to_owned()),
+        name: "web".to_owned(),
+        uid: ResourceUid::from("web-uid"),
+    };
+    let cj_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef {
+            group: "batch".to_owned(),
+            version: "v1".to_owned(),
+            kind: "CronJob".to_owned(),
+            plural: "cronjobs".to_owned(),
+            namespaced: true,
+            short_names: vec!["cj".to_owned()],
+            category: ResourceCategory::Workloads,
+        },
+        namespace: Some("default".to_owned()),
+        name: "nightly-sync".to_owned(),
+        uid: ResourceUid::from("cj-uid-1"),
+    };
+    let sec_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            short_names: vec!["sec".to_owned()],
+            category: ResourceCategory::Config,
+        },
+        namespace: Some("default".to_owned()),
+        name: "app-secret".to_owned(),
+        uid: ResourceUid::from("sec-uid"),
+    };
+
+    // RolloutPause, RolloutResume, TriggerCronJob, SuspendJobOrCronJob, PatchSecretData, Node Ops
+    for cmd in [
+        CoreCommand::RolloutPause {
+            key: dep_key.clone(),
+        },
+        CoreCommand::RolloutResume {
+            key: dep_key.clone(),
+        },
+        CoreCommand::TriggerCronJob {
+            key: cj_key.clone(),
+        },
+        CoreCommand::SuspendJobOrCronJob {
+            key: cj_key,
+            suspend: true,
+        },
+        CoreCommand::CordonNode {
+            cluster_id: cid.clone(),
+            node_name: "worker-1".to_owned(),
+        },
+        CoreCommand::DrainNode {
+            cluster_id: cid.clone(),
+            node_name: "worker-1".to_owned(),
+            options: DrainOptions {
+                dry_run: true,
+                ..DrainOptions::default()
+            },
+            confirmation_name: None,
+        },
+        CoreCommand::UncordonNode {
+            cluster_id: cid.clone(),
+            node_name: "worker-1".to_owned(),
+        },
+        CoreCommand::PatchNodeTaintsLabels {
+            cluster_id: cid.clone(),
+            node_name: "worker-1".to_owned(),
+            patch: clustivo_types::NodeTaintLabelPatch {
+                add_labels: BTreeMap::from([("env".to_owned(), "dev".to_owned())]),
+                ..clustivo_types::NodeTaintLabelPatch::default()
+            },
+        },
+        CoreCommand::PatchSecretData {
+            key: sec_key,
+            entries: vec![clustivo_types::SecretPatchEntry {
+                key: "api_key".to_owned(),
+                value_utf8: Some("LIVE_SECRET_DO_NOT_AUDIT".to_owned()),
+                value_base64: None,
+                delete: false,
+            }],
+        },
+    ] {
+        let (tx, _rx) = mpsc::channel(16);
+        backend
+            .execute(cmd, tx, CancellationToken::new())
+            .await
+            .unwrap();
+    }
+
+    // Verify SQLite audit history loaded via CoreCommand and redacted!
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::LoadAuditHistory {
+                cluster_id: Some(cid.clone()),
+                limit: 50,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::AuditHistoryReady { entries: audits }) = rx.recv().await else {
+        panic!("expected AuditHistoryReady");
+    };
+    assert!(audits.len() >= 5);
+    assert!(
+        audits
+            .iter()
+            .all(|a| !a.diff_summary.contains("LIVE_SECRET_DO_NOT_AUDIT"))
+    );
+
+    // SQLite v2: Config Snapshots, App Projects, Saved Port-Forwards, Timeline, Sweep, JSONPath, Analysis
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::SaveConfigSnapshot {
+                cluster_id: cid.clone(),
+                label: "baseline".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::ConfigSnapshotSaved(meta1)) = rx.recv().await else {
+        panic!("expected ConfigSnapshotSaved");
+    };
+
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::DiffConfigSnapshots {
+                left_id: meta1.id.clone(),
+                right_id: meta1.id.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::ConfigSnapshotDiffReady(_))
+    ));
+
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::ListYamlTemplates {
+                cluster_id: Some(cid.clone()),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::YamlTemplatesListed(tpls)) = rx.recv().await else {
+        panic!("expected YamlTemplatesListed");
+    };
+    assert_eq!(tpls.len(), 36);
+
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::RunJsonPathQuery {
+                cluster_id: cid.clone(),
+                kind: ResourceKindRef::pod(),
+                namespace: Some("default".to_owned()),
+                expression: "$.metadata.name".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::JsonPathQueryReady(ref r)) if r.matched_count >= 1
+    ));
+
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::RunUpgradeReadinessScan {
+                cluster_id: cid.clone(),
+                target_version: "1.34".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::UpgradeReadinessReady(_))
+    ));
+
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::ExportSarif {
+                cluster_id: cid.clone(),
+                pack_id: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::SarifExportReady { ref sarif_json, .. }) if sarif_json.contains("2.1.0")
+    ));
+
+    // 4. Live Loopback MCP Server over RealCoreBackend live snapshot!
+    let mut cfg = backend.config();
+    cfg.mcp_config.port = 0;
+    let (tx, _rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::StartMcpServer, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::McpServerStatus(mcp_state)) = rx.recv().await else {
+        panic!("expected McpServerStatus");
+    };
+    assert!(mcp_state.running);
+    assert_eq!(mcp_state.bind_address, "127.0.0.1");
+
+    let mut stream = TcpStream::connect(("127.0.0.1", mcp_state.port))
+        .await
+        .unwrap();
+    let body = json!({
+        "jsonrpc": "2.0",
+        "id": 42,
+        "method": "tools/call",
+        "params": { "name": "list_clusters", "arguments": {} }
+    })
+    .to_string();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&raw);
+    assert!(resp_str.contains(&cid.0));
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::StopMcpServer, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::McpServerStatus(ref s)) if !s.running
+    ));
+}

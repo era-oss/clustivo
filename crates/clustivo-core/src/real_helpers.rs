@@ -3,16 +3,26 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use clustivo_helm::{decode_helm_storage_object, parse_helm_storage_name};
+use clustivo_helm::{
+    HelmCliScope, decode_helm_storage_object, parse_argocd_app_project,
+    parse_argocd_application_set, parse_gitops_object, parse_helm_storage_name,
+};
+use clustivo_k8s::codec::base64_decode;
 use clustivo_k8s::{ClusterPool, KubeconfigCatalog, WatchBatch};
 use clustivo_platform::LocalStore;
+use clustivo_terminal::LogEngine;
 use clustivo_types::{
-    AppConfig, AppError, ClusterId, ClusterSnapshot, HelmReleaseDetail, ObjectKey,
-    ResourceCategory, ResourceKindRef, ResourceRecord,
+    AppConfig, AppError, ClusterId, ClusterSnapshot, GitOpsAppSummary, GitOpsTool,
+    HelmReleaseDetail, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord,
+    SecretPatchEntry,
 };
 use serde_json::Value;
+
+use crate::mcp::McpDataSource;
+use crate::safety::SafetyGuard;
 
 /// Returns current Unix epoch time in milliseconds.
 #[must_use]
@@ -292,4 +302,247 @@ pub fn strip_volatile_yaml_fields(yaml: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Converts [`SecretPatchEntry`] items into `(utf8_updates, remove_keys)` for `patch_secret_data`.
+pub fn secret_entries_to_updates_and_removals(
+    entries: &[SecretPatchEntry],
+) -> Result<(BTreeMap<String, String>, Vec<String>), AppError> {
+    let mut updates = BTreeMap::new();
+    let mut remove_keys = Vec::new();
+    for entry in entries {
+        let key = entry.key.trim();
+        if key.is_empty() {
+            return Err(AppError::validation("secret patch key must not be empty"));
+        }
+        if entry.delete {
+            remove_keys.push(key.to_owned());
+        } else if let Some(ref utf8) = entry.value_utf8 {
+            updates.insert(key.to_owned(), utf8.clone());
+        } else if let Some(ref b64) = entry.value_base64 {
+            let decoded = base64_decode(b64)?;
+            let text = String::from_utf8(decoded).map_err(|_| {
+                AppError::validation(format!(
+                    "secret key `{key}` base64 payload is not valid UTF-8"
+                ))
+            })?;
+            updates.insert(key.to_owned(), text);
+        }
+    }
+    Ok((updates, remove_keys))
+}
+
+/// Returns a copy of `snapshot` with all Kubernetes `Secret` payloads redacted prior to SQLite
+/// snapshot storage or external inspection.
+#[must_use]
+pub fn redact_snapshot_for_storage(snapshot: &ClusterSnapshot) -> ClusterSnapshot {
+    let mut copy = snapshot.clone();
+    for records in copy.resources_by_kind.values_mut() {
+        for rec in records.iter_mut() {
+            if let Some(ref json_val) = rec.summary_json {
+                rec.summary_json = Some(SafetyGuard::redact_json_secrets(json_val));
+            }
+        }
+    }
+    copy
+}
+
+/// Extracts GitOps applications (`Application`, `ApplicationSet`, `AppProject`, Flux `Kustomization`,
+/// Flux `HelmRelease`) cached inside `snapshot`.
+#[must_use]
+pub fn collect_gitops_apps_from_snapshot(snapshot: &ClusterSnapshot) -> Vec<GitOpsAppSummary> {
+    let mut out = Vec::new();
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            let Some(ref raw) = rec.summary_json else {
+                continue;
+            };
+            if let Ok(app) = parse_gitops_object(&snapshot.cluster_id, raw) {
+                out.push(app);
+                continue;
+            }
+            if rec.key.kind.kind == "ApplicationSet"
+                && let Ok(appset) = parse_argocd_application_set(&snapshot.cluster_id, raw)
+            {
+                let err_msg = appset
+                    .conditions
+                    .iter()
+                    .find(|c| c.condition_type.contains("Error"))
+                    .map(|c| c.message.clone());
+                out.push(GitOpsAppSummary {
+                    cluster_id: snapshot.cluster_id.clone(),
+                    tool: GitOpsTool::ArgoCd,
+                    namespace: appset.namespace,
+                    name: appset.name,
+                    sync_status: format!("{} generators", appset.generators.len()),
+                    health_status: if err_msg.is_none() {
+                        "Healthy".to_owned()
+                    } else {
+                        "Degraded".to_owned()
+                    },
+                    revision: appset.template_target_revision,
+                    source_url: appset.template_repo_url,
+                    suspended: false,
+                    message: err_msg,
+                });
+            } else if rec.key.kind.kind == "AppProject"
+                && let Ok(proj) = parse_argocd_app_project(&snapshot.cluster_id, raw)
+            {
+                out.push(GitOpsAppSummary {
+                    cluster_id: snapshot.cluster_id.clone(),
+                    tool: GitOpsTool::ArgoCd,
+                    namespace: proj.namespace,
+                    name: format!("project/{}", proj.name),
+                    sync_status: format!("{} repos", proj.source_repos.len()),
+                    health_status: "Healthy".to_owned(),
+                    revision: String::new(),
+                    source_url: proj.source_repos.first().cloned().unwrap_or_default(),
+                    suspended: false,
+                    message: (!proj.description.is_empty()).then_some(proj.description),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Builds a [`HelmCliScope`] pinned to the cluster's kubeconfig, context, and namespace.
+#[must_use]
+pub fn build_helm_cli_scope(
+    config: &AppConfig,
+    catalog_entries: &[clustivo_types::ClusterCatalogEntry],
+    cluster_id: &ClusterId,
+    namespace: &str,
+) -> HelmCliScope {
+    let entry = catalog_entries.iter().find(|e| &e.cluster_id == cluster_id);
+    let kubeconfig = entry
+        .map(|e| PathBuf::from(&e.kubeconfig_path))
+        .or_else(|| config.kubeconfig_paths.first().map(PathBuf::from));
+    let kube_context = entry
+        .map(|e| e.context_name.clone())
+        .or_else(|| Some(cluster_id.0.clone()));
+    HelmCliScope {
+        kubeconfig,
+        kube_context,
+        namespace: (!namespace.is_empty()).then(|| namespace.to_owned()),
+    }
+}
+
+/// Converts `clustivo_analysis::NodeTopology` into serializable `clustivo_types::NodeTopology`.
+#[must_use]
+pub fn convert_node_topology(src: clustivo_analysis::NodeTopology) -> clustivo_types::NodeTopology {
+    let conv_ratio = |r: clustivo_analysis::ResourceRatio| clustivo_types::ResourceRatio {
+        allocatable: r.allocatable,
+        requested: r.requested,
+        actual: r.actual,
+        requested_ratio: r.requested_ratio,
+        actual_ratio: r.actual_ratio,
+    };
+    clustivo_types::NodeTopology {
+        cluster_id: src.cluster_id,
+        regions: src
+            .regions
+            .into_iter()
+            .map(|rg| clustivo_types::RegionTopologyGroup {
+                region: rg.region,
+                zones: rg
+                    .zones
+                    .into_iter()
+                    .map(|zg| clustivo_types::ZoneTopologyGroup {
+                        zone: zg.zone,
+                        nodes: zg
+                            .nodes
+                            .into_iter()
+                            .map(|nc| clustivo_types::NodeTopologyCard {
+                                key: nc.key,
+                                node_name: nc.node_name,
+                                node_pool: nc.node_pool,
+                                health: nc.health,
+                                status: nc.status,
+                                schedulable: nc.schedulable,
+                                roles: nc.roles,
+                                taints: nc.taints,
+                                cpu: conv_ratio(nc.cpu),
+                                memory: conv_ratio(nc.memory),
+                                pods_ratio: conv_ratio(nc.pods_ratio),
+                                gpu_allocatable: nc.gpu_allocatable,
+                                gpu_requested: nc.gpu_requested,
+                                dra_slices: nc.dra_slices,
+                                dra_devices: nc.dra_devices,
+                                pods: nc
+                                    .pods
+                                    .into_iter()
+                                    .map(|p| clustivo_types::NodePodSummary {
+                                        key: p.key,
+                                        status: p.status,
+                                        health: p.health,
+                                        cpu_request_m: p.cpu_request_m,
+                                        mem_request_bytes: p.mem_request_bytes,
+                                        gpu_request: p.gpu_request,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        total_nodes: src.total_nodes,
+        total_pods: src.total_pods,
+        total_gpus: src.total_gpus,
+        total_dra_devices: src.total_dra_devices,
+    }
+}
+
+/// Resolves the current OS user's home directory without relying on external crates.
+#[must_use]
+pub fn resolve_user_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Shared map from `(cluster_id, namespace, pod_name)` to active `LogStreamId`.
+pub type LogStreamIndex =
+    Arc<RwLock<BTreeMap<(ClusterId, String, String), clustivo_types::LogStreamId>>>;
+
+/// Live [`McpDataSource`] backed by [`crate::real::RealCoreBackend`]'s snapshots & `LogEngine`.
+pub struct RealMcpDataSource {
+    pub snapshots: Arc<RwLock<BTreeMap<ClusterId, ClusterSnapshot>>>,
+    pub logs: Arc<LogEngine>,
+    pub log_streams: LogStreamIndex,
+}
+
+impl McpDataSource for RealMcpDataSource {
+    fn list_cluster_ids(&self) -> Vec<ClusterId> {
+        self.snapshots
+            .read()
+            .ok()
+            .map(|g| g.keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    fn get_snapshot(&self, cluster_id: &ClusterId) -> Option<ClusterSnapshot> {
+        self.snapshots
+            .read()
+            .ok()
+            .and_then(|g| g.get(cluster_id).cloned())
+    }
+
+    fn get_recent_logs(&self, cluster_id: &ClusterId, namespace: &str, pod: &str) -> Vec<String> {
+        let stream_id = self.log_streams.read().ok().and_then(|g| {
+            g.get(&(cluster_id.clone(), namespace.to_owned(), pod.to_owned()))
+                .cloned()
+        });
+        let Some(sid) = stream_id else {
+            return Vec::new();
+        };
+        self.logs
+            .merged_lines(&sid)
+            .into_iter()
+            .filter(|l| l.pod_name == pod)
+            .map(|l| l.plain_text)
+            .collect()
+    }
 }

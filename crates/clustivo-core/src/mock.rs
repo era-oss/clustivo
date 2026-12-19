@@ -2,6 +2,7 @@
 //! and demo/preview mode.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -9,19 +10,21 @@ use async_trait::async_trait;
 use clustivo_platform::{LocalStore, StandardPaths};
 use clustivo_types::{
     AppConfig, AppError, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, HealthLevel,
-    HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary, HelmRevisionDiff,
-    LogChunk, LogLine, LogSeverity, LogSpan, LogStreamId, LogStreamSpec, LogTarget, ObjectKey,
-    OsKind, PlatformProfile, PortForwardId, PortForwardState, PortForwardStatus, PortForwardTarget,
-    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, TerminalSessionId,
-    TerminalSize, TerminalTarget, TopologyEdge, TopologyGraph, TopologyGroupBox,
-    TopologyLayoutKind, TopologyNode, TopologyRelationKind, VtCell, VtCellFlags, VtColor, VtCursor,
-    VtGridSnapshot, XRayTreeNode,
+    HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
+    HelmRevisionDiff, LogChunk, LogLine, LogSeverity, LogSpan, LogStreamId, LogStreamSpec,
+    LogTarget, ObjectKey, OsKind, PlatformProfile, PortForwardId, PortForwardState,
+    PortForwardStatus, PortForwardTarget, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge, TopologyGraph,
+    TopologyGroupBox, TopologyLayoutKind, TopologyNode, TopologyRelationKind, VtCell, VtCellFlags,
+    VtColor, VtCursor, VtGridSnapshot, XRayTreeNode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
+use crate::ai_acp::AiApprovalStore;
+use crate::mcp::LocalMcpServer;
 use crate::mock_seed::{
     MockClusterState, MockWorld, b64_decode, build_mock_world, default_mock_config,
     mock_triage_for_pod,
@@ -236,15 +239,25 @@ impl MockTerminalState {
 pub struct MockCoreBackend {
     paths: StandardPaths,
     profile: PlatformProfile,
-    config: RwLock<AppConfig>,
-    world: RwLock<MockWorld>,
+    pub(crate) config: RwLock<AppConfig>,
+    pub(crate) world: RwLock<MockWorld>,
     store: Arc<LocalStore>,
     terminals: RwLock<BTreeMap<TerminalSessionId, MockTerminalState>>,
     log_cancels: RwLock<BTreeMap<LogStreamId, CancellationToken>>,
     port_forwards: RwLock<BTreeMap<PortForwardId, PortForwardStatus>>,
     next_local_port: RwLock<u16>,
+    helm_repos: RwLock<Vec<HelmRepoEntry>>,
+    ai_approvals: AiApprovalStore,
+    mcp_server: LocalMcpServer,
+    snapshot_seq: AtomicU64,
     /// Interval between follow-mode mock log ticks (short in tests if desired).
     log_follow_interval: Duration,
+}
+
+impl Drop for MockCoreBackend {
+    fn drop(&mut self) {
+        let _ = self.mcp_server.stop();
+    }
 }
 
 impl MockCoreBackend {
@@ -298,7 +311,52 @@ impl MockCoreBackend {
             log_cancels: RwLock::new(BTreeMap::new()),
             port_forwards: RwLock::new(BTreeMap::new()),
             next_local_port: RwLock::new(18_080),
+            helm_repos: RwLock::new(vec![
+                HelmRepoEntry {
+                    name: "bitnami".to_owned(),
+                    url: "https://charts.bitnami.com/bitnami".to_owned(),
+                    is_oci: false,
+                },
+                HelmRepoEntry {
+                    name: "prometheus-community".to_owned(),
+                    url: "https://prometheus-community.github.io/helm-charts".to_owned(),
+                    is_oci: false,
+                },
+            ]),
+            ai_approvals: AiApprovalStore::new(),
+            mcp_server: LocalMcpServer::new(),
+            snapshot_seq: AtomicU64::new(1),
             log_follow_interval: Duration::from_millis(600),
+        }
+    }
+
+    pub(crate) fn ai_approvals(&self) -> &AiApprovalStore {
+        &self.ai_approvals
+    }
+
+    pub(crate) fn mcp_server(&self) -> &LocalMcpServer {
+        &self.mcp_server
+    }
+
+    pub(crate) fn next_snapshot_seq(&self) -> u64 {
+        self.snapshot_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn mock_helm_repos_snapshot(&self) -> Vec<HelmRepoEntry> {
+        self.helm_repos
+            .read()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn add_mock_helm_repo(&self, entry: HelmRepoEntry) {
+        if let Ok(mut guard) = self.helm_repos.write() {
+            if let Some(existing) = guard.iter_mut().find(|r| r.name == entry.name) {
+                *existing = entry;
+            } else {
+                guard.push(entry);
+            }
         }
     }
 
@@ -342,7 +400,7 @@ impl MockCoreBackend {
         }
     }
 
-    fn audit(&self, cmd: &CoreCommand, summary: &str) {
+    pub(crate) fn audit(&self, cmd: &CoreCommand, summary: &str) {
         let now_ms = self
             .world
             .read()
@@ -2186,9 +2244,507 @@ impl CoreBackend for MockCoreBackend {
                 );
                 Ok(())
             }
-            _ => Err(AppError::unsupported(
-                "Round 1 command handler pending Wave 3 wiring in MockCoreBackend",
-            )),
+
+            // --- Round 1 Extended Resources, Mutations & Node Operations ---
+            CoreCommand::SweepAllResources { filter } => {
+                self.mock_sweep_all_resources(filter, &events).await
+            }
+            CoreCommand::RunJsonPathQuery {
+                cluster_id,
+                kind,
+                namespace,
+                expression,
+            } => {
+                self.mock_run_jsonpath_query(cluster_id, kind, namespace, expression, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::RolloutPause { ref key } => {
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "rollout_pause",
+                    format!("Paused rollout for {}", key.display_qualified()),
+                    ("clustivo.dev/rollout-paused", "true".to_owned()),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::RolloutResume { ref key } => {
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "rollout_resume",
+                    format!("Resumed rollout for {}", key.display_qualified()),
+                    ("clustivo.dev/rollout-paused", "false".to_owned()),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::RolloutRollback {
+                ref key,
+                to_revision,
+            } => {
+                let rev = to_revision.unwrap_or(1);
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "rollout_rollback",
+                    format!("Rolled back {} to revision {rev}", key.display_qualified()),
+                    ("deployment.kubernetes.io/revision", rev.to_string()),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::TriggerCronJob { ref key } => {
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "trigger_cronjob",
+                    format!("Triggered manual Job from {}", key.display_qualified()),
+                    (
+                        "clustivo.dev/last-triggered",
+                        self.mock_now_ms().to_string(),
+                    ),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::SuspendJobOrCronJob { ref key, suspend } => {
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "suspend_job_or_cronjob",
+                    format!(
+                        "{} {}",
+                        if suspend { "Suspended" } else { "Resumed" },
+                        key.display_qualified()
+                    ),
+                    ("clustivo.dev/suspended", suspend.to_string()),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::EvictPod { ref key, .. } => {
+                self.mock_evict_pod(cmd_ref, key, &events).await
+            }
+            ref cmd_ref @ CoreCommand::ResizePvc {
+                ref key,
+                ref new_size,
+            } => {
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "resize_pvc",
+                    format!("Resized PVC {} to {new_size}", key.display_qualified()),
+                    ("clustivo.dev/requested-storage", new_size.clone()),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::SetDefaultIngressClass { ref key } => {
+                self.mock_simple_workload_mutation(
+                    cmd_ref,
+                    key,
+                    "set_default_ingress_class",
+                    format!("Set IngressClass `{}` as default", key.name),
+                    (
+                        "ingressclass.kubernetes.io/is-default-class",
+                        "true".to_owned(),
+                    ),
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::PatchSecretData {
+                ref key,
+                ref entries,
+            } => {
+                self.mock_patch_secret_data(cmd_ref, key, entries, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::CordonNode {
+                ref cluster_id,
+                ref node_name,
+            } => {
+                self.mock_cordon_node(cmd_ref, cluster_id, node_name, true, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::UncordonNode {
+                ref cluster_id,
+                ref node_name,
+            } => {
+                self.mock_cordon_node(cmd_ref, cluster_id, node_name, false, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::DrainNode {
+                ref cluster_id,
+                ref node_name,
+                ref options,
+                ..
+            } => {
+                self.mock_drain_node(cmd_ref, cluster_id, node_name, options, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::PatchNodeTaintsLabels {
+                ref cluster_id,
+                ref node_name,
+                ref patch,
+            } => {
+                self.mock_patch_node_taints_labels(cmd_ref, cluster_id, node_name, patch, &events)
+                    .await
+            }
+
+            // --- Attach, Ephemeral Debug, File Browser, Saved Port-Forwards & Benchmark ---
+            CoreCommand::AttachPod {
+                session_id,
+                cluster_id,
+                namespace,
+                pod,
+                container,
+                size,
+            } => {
+                let target = TerminalTarget::PodAttach {
+                    cluster_id,
+                    namespace,
+                    pod,
+                    container,
+                };
+                let state = MockTerminalState::new(&target, size);
+                let snapshot = state.snapshot();
+                if let Ok(mut guard) = self.terminals.write() {
+                    guard.insert(session_id.clone(), state);
+                }
+                drop(
+                    events
+                        .send(CoreEvent::TerminalFrameUpdated {
+                            session_id,
+                            snapshot,
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            ref cmd_ref @ CoreCommand::AttachEphemeralContainer { ref key, ref spec } => {
+                self.mock_attach_ephemeral_container(cmd_ref, key, spec, &events)
+                    .await
+            }
+            CoreCommand::ListContainerFiles {
+                key,
+                container,
+                path,
+            } => {
+                self.mock_list_container_files(key, container, path, &events)
+                    .await
+            }
+            CoreCommand::ReadContainerFile {
+                key,
+                container,
+                path,
+                max_bytes,
+            } => {
+                self.mock_read_container_file(key, container, path, max_bytes, &events)
+                    .await
+            }
+            CoreCommand::SavePortForwardPreset(spec) => {
+                self.mock_save_port_forward_preset(spec, &events).await
+            }
+            CoreCommand::LoadSavedPortForwards => self.mock_load_saved_port_forwards(&events).await,
+            CoreCommand::RunHttpBenchmark(spec) => {
+                self.mock_run_http_benchmark(spec, &events).await
+            }
+
+            // --- Timeline, Node Topology, Audit, Config Snapshots & Application Projects ---
+            CoreCommand::BuildChangeTimeline {
+                cluster_id,
+                namespace,
+                since_epoch_ms,
+            } => {
+                self.mock_build_change_timeline(cluster_id, namespace, since_epoch_ms, &events)
+                    .await
+            }
+            CoreCommand::BuildNodeTopology { cluster_id } => {
+                self.mock_build_node_topology(cluster_id, &events).await
+            }
+            CoreCommand::LoadAuditHistory { cluster_id, limit } => {
+                self.mock_load_audit_history(cluster_id, limit, &events)
+                    .await
+            }
+            CoreCommand::SaveConfigSnapshot { cluster_id, label } => {
+                self.mock_save_config_snapshot(cluster_id, label, &events)
+                    .await
+            }
+            CoreCommand::ListConfigSnapshots { cluster_id } => {
+                self.mock_list_config_snapshots(cluster_id, &events).await
+            }
+            CoreCommand::DiffConfigSnapshots { left_id, right_id } => {
+                self.mock_diff_config_snapshots(left_id, right_id, &events)
+                    .await
+            }
+            CoreCommand::SaveAppProject(project) => {
+                self.mock_save_app_project(project, &events).await
+            }
+            CoreCommand::ListAppProjects => self.mock_list_app_projects(&events).await,
+            CoreCommand::DeleteAppProject { project_id } => {
+                self.mock_delete_app_project(project_id, &events).await
+            }
+
+            // --- Helm CLI & GitOps ---
+            CoreCommand::HelmListRepos => self.mock_helm_list_repos(&events).await,
+            CoreCommand::HelmAddRepo { name, url } => {
+                self.mock_helm_add_repo(name, url, &events).await
+            }
+            CoreCommand::HelmUpdateRepos => {
+                drop(
+                    events
+                        .send(CoreEvent::MutationCompleted {
+                            action: "helm_update_repos".to_owned(),
+                            summary: "Updated mock Helm repositories".to_owned(),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::HelmSearchCharts { query, repo } => {
+                self.mock_helm_search_charts(query, repo, &events).await
+            }
+            CoreCommand::HelmFetchChartReadme { chart_ref, version } => {
+                self.mock_helm_fetch_chart_readme(chart_ref, version, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::HelmInstall(ref spec) => {
+                self.mock_helm_install(cmd_ref, spec, &events).await
+            }
+            ref cmd_ref @ CoreCommand::HelmUpgrade(ref spec) => {
+                self.mock_helm_upgrade(cmd_ref, spec, &events).await
+            }
+            ref cmd_ref @ CoreCommand::HelmRollback {
+                ref cluster_id,
+                ref namespace,
+                ref release_name,
+                revision,
+            } => {
+                self.mock_helm_rollback(
+                    cmd_ref,
+                    cluster_id,
+                    namespace,
+                    release_name,
+                    revision,
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::HelmUninstall {
+                ref cluster_id,
+                ref namespace,
+                ref release_name,
+                ..
+            } => {
+                self.mock_helm_uninstall(cmd_ref, cluster_id, namespace, release_name, &events)
+                    .await
+            }
+            CoreCommand::HelmTemplateDryRun {
+                release_name,
+                namespace,
+                chart_ref,
+                values_yaml,
+            } => {
+                self.mock_helm_template_dry_run(
+                    release_name,
+                    namespace,
+                    chart_ref,
+                    values_yaml,
+                    &events,
+                )
+                .await
+            }
+            ref cmd_ref @ CoreCommand::GitOpsSync {
+                ref key,
+                ref options,
+            } => {
+                let summary = format!(
+                    "{} Argo CD Application {}",
+                    if options.dry_run {
+                        "Dry-run synced"
+                    } else {
+                        "Synced"
+                    },
+                    key.display_qualified()
+                );
+                self.mock_gitops_action(cmd_ref, key, "gitops_sync", summary, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::GitOpsReconcile { ref key, .. } => {
+                let summary = format!("Triggered GitOps reconcile on {}", key.display_qualified());
+                self.mock_gitops_action(cmd_ref, key, "gitops_reconcile", summary, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::GitOpsSuspend {
+                ref key, suspend, ..
+            } => {
+                let summary = format!(
+                    "{} GitOps resource {}",
+                    if suspend { "Suspended" } else { "Resumed" },
+                    key.display_qualified()
+                );
+                self.mock_gitops_action(cmd_ref, key, "gitops_suspend", summary, &events)
+                    .await
+            }
+            CoreCommand::BuildGitOpsFleetMatrix { cluster_ids } => {
+                self.mock_build_gitops_fleet_matrix(cluster_ids, &events)
+                    .await
+            }
+
+            // --- Observability, Upgrade, Security, Policy, OpenAPI, Templates & FinOps ---
+            CoreCommand::RunPromQlQuery(spec) => self.mock_run_promql_query(spec, &events).await,
+            CoreCommand::ListPrometheusAlerts { cluster_id } => {
+                self.mock_list_prometheus_alerts(cluster_id, &events).await
+            }
+            CoreCommand::FetchKubeletNodeStats {
+                cluster_id,
+                node_name,
+            } => {
+                self.mock_fetch_kubelet_node_stats(cluster_id, node_name, &events)
+                    .await
+            }
+            CoreCommand::ConfigureExternalPrometheus {
+                cluster_id, config, ..
+            } => {
+                self.mock_configure_external_prometheus(cluster_id, config, &events)
+                    .await
+            }
+            CoreCommand::RunUpgradeReadinessScan {
+                cluster_id,
+                target_version,
+            } => {
+                self.mock_run_upgrade_readiness_scan(cluster_id, target_version, &events)
+                    .await
+            }
+            CoreCommand::InspectTlsCerts {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_inspect_tls_certs(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::AnalyzeCloudIam { cluster_id } => {
+                self.mock_analyze_cloud_iam(cluster_id, &events).await
+            }
+            CoreCommand::ExportServiceAccountKubeconfig {
+                cluster_id,
+                namespace,
+                service_account,
+                expiration_seconds,
+            } => {
+                self.mock_export_sa_kubeconfig(
+                    cluster_id,
+                    namespace,
+                    service_account,
+                    expiration_seconds,
+                    &events,
+                )
+                .await
+            }
+            CoreCommand::RunTrivyScan {
+                cluster_id,
+                target_image,
+                include_sbom,
+                ..
+            } => {
+                self.mock_security_reports(cluster_id, target_image, include_sbom, &events)
+                    .await
+            }
+            CoreCommand::ListSecurityReports { cluster_id, .. } => {
+                self.mock_security_reports(cluster_id, None, false, &events)
+                    .await
+            }
+            CoreCommand::RunCustomPolicyPack {
+                cluster_id,
+                pack_id,
+            } => {
+                self.mock_run_custom_policy_pack(cluster_id, pack_id, &events)
+                    .await
+            }
+            CoreCommand::ExportSarif {
+                cluster_id,
+                pack_id,
+            } => self.mock_export_sarif(cluster_id, pack_id, &events).await,
+            CoreCommand::FetchOpenApiSchema {
+                cluster_id,
+                api_version,
+                kind,
+            } => {
+                self.mock_fetch_openapi_schema(cluster_id, api_version, kind, &events)
+                    .await
+            }
+            CoreCommand::ListYamlTemplates { cluster_id } => {
+                self.mock_list_yaml_templates(cluster_id, &events).await
+            }
+            CoreCommand::ComputeRightsizing {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_compute_rightsizing(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::FetchOpenCostAllocation { cluster_id, window } => {
+                self.mock_fetch_opencost_allocation(cluster_id, window, &events)
+                    .await
+            }
+
+            // --- Cloud Wizards, SSH, Local Dev, Plugins, Presets, AI & MCP ---
+            CoreCommand::DiscoverCloudClusters { provider, region } => {
+                self.mock_discover_cloud_clusters(provider, region, &events)
+                    .await
+            }
+            CoreCommand::ImportCloudCluster { cluster } => {
+                self.mock_import_cloud_cluster(cluster, &events).await
+            }
+            CoreCommand::ListSshConfigHosts => self.mock_list_ssh_config_hosts(&events).await,
+            CoreCommand::ListLocalDevClusters => self.mock_list_local_dev_clusters(&events).await,
+            CoreCommand::RunPluginAction {
+                plugin_id,
+                cluster_id,
+                target,
+                ..
+            } => {
+                self.mock_run_plugin_action(plugin_id, cluster_id, target, &events)
+                    .await
+            }
+            CoreCommand::ExportWorkspacePreset { name } => {
+                self.mock_export_workspace_preset(name, &events).await
+            }
+            CoreCommand::ImportWorkspacePreset { toml_content } => {
+                self.mock_import_workspace_preset(toml_content, &events)
+                    .await
+            }
+            CoreCommand::ListAiAgents => self.mock_list_ai_agents(&events).await,
+            CoreCommand::SendAiPrompt {
+                session_id,
+                agent_id,
+                cluster_id,
+                context_key,
+                prompt,
+            } => {
+                self.mock_send_ai_prompt(
+                    session_id,
+                    agent_id,
+                    cluster_id,
+                    context_key,
+                    prompt,
+                    &events,
+                )
+                .await
+            }
+            CoreCommand::ApproveAiAction { proposal_id } => {
+                self.mock_approve_ai_action(proposal_id, &events, cancel)
+                    .await
+            }
+            CoreCommand::DenyAiAction { proposal_id } => {
+                self.mock_deny_ai_action(proposal_id, &events).await
+            }
+            CoreCommand::StartMcpServer => self.mock_start_mcp_server(&events).await,
+            CoreCommand::StopMcpServer => self.mock_stop_mcp_server(&events).await,
+            CoreCommand::McpServerStatus => self.mock_mcp_server_status(&events).await,
         }
     }
 

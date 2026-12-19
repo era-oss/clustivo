@@ -4,7 +4,10 @@
 use std::collections::BTreeMap;
 
 use clustivo_platform::LocalStore;
-use clustivo_types::{AppConfig, AppError, ClusterId, CoreCommand};
+use clustivo_types::{
+    AppConfig, AppError, ClusterCatalogEntry, ClusterEnvironment, ClusterId, ClusterUserSettings,
+    CoreCommand,
+};
 use serde_json::Value;
 
 /// Placeholder replacing sensitive values after redaction.
@@ -145,6 +148,79 @@ impl MutationAction {
 pub struct SafetyGuard;
 
 impl SafetyGuard {
+    /// Returns `true` if a cluster/context name contains a production environment token
+    /// (`prod`, `production`, `prd`, or `live`) delimited by `-`, `_`, `.`, `/`, `:`, or whitespace.
+    #[must_use]
+    pub fn is_production_cluster_name(name: &str) -> bool {
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .any(|tok| {
+                tok.eq_ignore_ascii_case("prod")
+                    || tok.eq_ignore_ascii_case("production")
+                    || tok.eq_ignore_ascii_case("prd")
+                    || tok.eq_ignore_ascii_case("live")
+            })
+    }
+
+    /// Returns `true` when `cluster_id` is explicitly configured as Production, or has no
+    /// explicit override and its name matches [`Self::is_production_cluster_name`].
+    #[must_use]
+    pub fn is_effective_production(cluster_id: &ClusterId, config: &AppConfig) -> bool {
+        if let Some(ov) = config.cluster_overrides.get(cluster_id) {
+            ov.environment == ClusterEnvironment::Production
+        } else {
+            Self::is_production_cluster_name(cluster_id.as_str())
+        }
+    }
+
+    /// Returns `true` when mutations are blocked globally, explicitly locked read-only for
+    /// `cluster_id`, or auto-locked read-only because `cluster_id` is an unconfigured Production
+    /// cluster (keeping dev/local clusters writable by default).
+    #[must_use]
+    pub fn is_effective_read_only(cluster_id: &ClusterId, config: &AppConfig) -> bool {
+        if config.global_read_only {
+            return true;
+        }
+        if let Some(ov) = config.cluster_overrides.get(cluster_id) {
+            ov.read_only
+        } else {
+            Self::is_production_cluster_name(cluster_id.as_str())
+        }
+    }
+
+    /// Auto-detects Production clusters discovered in `entries` into per-cluster
+    /// `environment = Production` + `read_only = true` inside `config.cluster_overrides`
+    /// (without overwriting existing user overrides). Dev/local clusters remain writable by default.
+    ///
+    /// Returns `true` if `config` was modified.
+    pub fn apply_auto_prod_defaults(
+        config: &mut AppConfig,
+        entries: &[ClusterCatalogEntry],
+    ) -> bool {
+        let mut changed = false;
+        for entry in entries {
+            if config.cluster_overrides.contains_key(&entry.cluster_id) {
+                continue;
+            }
+            let looks_prod = Self::is_production_cluster_name(&entry.context_name)
+                || Self::is_production_cluster_name(&entry.cluster_name)
+                || Self::is_production_cluster_name(&entry.display_name)
+                || Self::is_production_cluster_name(entry.cluster_id.as_str());
+            if looks_prod {
+                config.cluster_overrides.insert(
+                    entry.cluster_id.clone(),
+                    ClusterUserSettings {
+                        environment: ClusterEnvironment::Production,
+                        read_only: true,
+                        ..ClusterUserSettings::default()
+                    },
+                );
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Classifies `cmd` into a [`ConfirmationLevel`] under `config`.
     #[must_use]
     pub fn classify_command(cmd: &CoreCommand, config: &AppConfig) -> ConfirmationLevel {
@@ -153,7 +229,7 @@ impl SafetyGuard {
         };
         let is_prod = cmd
             .target_cluster_id()
-            .is_some_and(|cid| config.is_cluster_production(cid));
+            .is_some_and(|cid| Self::is_effective_production(cid, config));
         if action.is_high_risk_in(is_prod) {
             ConfirmationLevel::HighRiskConfirmationRequired
         } else {
@@ -226,13 +302,13 @@ impl SafetyGuard {
                 action.as_str()
             )));
         }
-        if config.is_cluster_read_only(cluster_id) {
+        if Self::is_effective_read_only(cluster_id, config) {
             return Err(AppError::read_only_blocked(format!(
                 "mutation `{}` blocked: cluster `{cluster_id}` is in read-only mode",
                 action.as_str()
             )));
         }
-        if config.is_cluster_production(cluster_id)
+        if Self::is_effective_production(cluster_id, config)
             && matches!(
                 action,
                 MutationAction::DeleteResource { .. }
@@ -373,6 +449,45 @@ impl SafetyGuard {
         joined
     }
 
+    /// Scrubs YAML secrets, bearer tokens, JWTs, and common API token formats from free-form text
+    /// before sending to AI models, MCP clients, or persisting to audit logs.
+    #[must_use]
+    pub fn redact_text_secrets(text: &str) -> String {
+        let yaml_scrubbed = Self::redact_yaml_secrets(text);
+        let mut out_lines = Vec::new();
+        for line in yaml_scrubbed.lines() {
+            let scrubbed_words: Vec<String> = line
+                .split(' ')
+                .map(|token| {
+                    let clean = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
+                    if looks_like_inline_secret_token(clean) {
+                        REDACTED_MARKER.to_owned()
+                    } else {
+                        token.to_owned()
+                    }
+                })
+                .collect();
+            let mut joined = scrubbed_words.join(" ");
+            // Scrub `Bearer <anything>` case-insensitively
+            let lower = joined.to_ascii_lowercase();
+            if let Some(idx) = lower.find("bearer ") {
+                let after = idx + "bearer ".len();
+                let end = joined[after..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
+                    .map_or(joined.len(), |rel| after + rel);
+                if end > after {
+                    joined.replace_range(after..end, REDACTED_MARKER);
+                }
+            }
+            out_lines.push(joined);
+        }
+        let mut res = out_lines.join("\n");
+        if text.ends_with('\n') {
+            res.push('\n');
+        }
+        res
+    }
+
     /// Writes a redacted mutation audit record to `store` when `cmd` is a cluster mutation.
     /// Returns `Ok(Some(row_id))` when an entry was persisted, or `Ok(None)` for read commands.
     pub fn record_mutation_audit(
@@ -403,15 +518,93 @@ impl SafetyGuard {
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 format!("{summary} (target_replicas={replicas})"),
             ),
-            CoreCommand::RolloutRestart { key } => (
+            CoreCommand::RolloutRestart { key }
+            | CoreCommand::RolloutPause { key }
+            | CoreCommand::RolloutResume { key }
+            | CoreCommand::TriggerCronJob { key }
+            | CoreCommand::SetDefaultIngressClass { key }
+            | CoreCommand::ForceFinalize { key, .. } => (
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 Self::redact_yaml_secrets(summary),
             ),
+            CoreCommand::RolloutRollback { key, to_revision } => (
+                format!("{}/{}", key.kind.kind, key.display_qualified()),
+                format!("{summary} (to_revision={to_revision:?})"),
+            ),
+            CoreCommand::SuspendJobOrCronJob { key, suspend } => (
+                format!("{}/{}", key.kind.kind, key.display_qualified()),
+                format!("{summary} (suspend={suspend})"),
+            ),
+            CoreCommand::EvictPod { key, .. } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_yaml_secrets(summary),
+            ),
+            CoreCommand::ResizePvc { key, new_size } => (
+                format!("PersistentVolumeClaim/{}", key.display_qualified()),
+                format!("{summary} (new_size={new_size})"),
+            ),
+            CoreCommand::PatchSecretData { key, entries } => {
+                let updated_keys: Vec<&str> = entries
+                    .iter()
+                    .filter(|e| !e.delete)
+                    .map(|e| e.key.as_str())
+                    .collect();
+                let deleted_keys: Vec<&str> = entries
+                    .iter()
+                    .filter(|e| e.delete)
+                    .map(|e| e.key.as_str())
+                    .collect();
+                (
+                    format!("Secret/{}", key.display_qualified()),
+                    format!(
+                        "{summary} (updated_keys={updated_keys:?}, deleted_keys={deleted_keys:?}, values={REDACTED_MARKER})"
+                    ),
+                )
+            }
             CoreCommand::DeleteResource { key, force, .. } => (
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 format!("{summary} (force={force})"),
             ),
-            CoreCommand::ForceFinalize { key, .. } => (
+            CoreCommand::CordonNode { node_name, .. }
+            | CoreCommand::UncordonNode { node_name, .. }
+            | CoreCommand::DrainNode { node_name, .. }
+            | CoreCommand::PatchNodeTaintsLabels { node_name, .. } => (
+                format!("Node/{node_name}"),
+                Self::redact_yaml_secrets(summary),
+            ),
+            CoreCommand::AttachEphemeralContainer { key, spec } => (
+                format!("Pod/{}", key.display_qualified()),
+                format!("{summary} (container={}, image={})", spec.name, spec.image),
+            ),
+            CoreCommand::HelmInstall(spec) => (
+                format!("HelmRelease/{}/{}", spec.namespace, spec.release_name),
+                Self::redact_yaml_secrets(summary),
+            ),
+            CoreCommand::HelmUpgrade(spec) => (
+                format!("HelmRelease/{}/{}", spec.namespace, spec.release_name),
+                Self::redact_yaml_secrets(summary),
+            ),
+            CoreCommand::HelmRollback {
+                namespace,
+                release_name,
+                revision,
+                ..
+            } => (
+                format!("HelmRelease/{namespace}/{release_name}"),
+                format!("{summary} (revision={revision})"),
+            ),
+            CoreCommand::HelmUninstall {
+                namespace,
+                release_name,
+                keep_history,
+                ..
+            } => (
+                format!("HelmRelease/{namespace}/{release_name}"),
+                format!("{summary} (keep_history={keep_history})"),
+            ),
+            CoreCommand::GitOpsSync { key, .. }
+            | CoreCommand::GitOpsReconcile { key, .. }
+            | CoreCommand::GitOpsSuspend { key, .. } => (
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 Self::redact_yaml_secrets(summary),
             ),
@@ -508,4 +701,30 @@ fn extract_yaml_object_ref(yaml: &str) -> Option<String> {
         (Some(k), None, Some(n)) => Some(format!("{k}/{n}")),
         _ => None,
     }
+}
+
+fn looks_like_inline_secret_token(tok: &str) -> bool {
+    if tok.len() < 12 {
+        return false;
+    }
+    if tok.starts_with("sk-")
+        || tok.starts_with("sk_live_")
+        || tok.starts_with("sk_test_")
+        || tok.starts_with("ghp_")
+        || tok.starts_with("gho_")
+        || tok.starts_with("github_pat_")
+        || tok.starts_with("AKIA")
+        || tok.starts_with("xoxb-")
+        || tok.starts_with("xoxp-")
+    {
+        return true;
+    }
+    // JWT heuristic: `eyJ<b64>.<b64>.<b64>`
+    if tok.starts_with("eyJ") {
+        let parts: Vec<&str> = tok.split('.').collect();
+        if parts.len() == 3 && parts.iter().all(|p| p.len() >= 8) {
+            return true;
+        }
+    }
+    false
 }

@@ -1039,3 +1039,1685 @@ async fn mock_helm_sanitizer_topology_xray_capacity_reachability_rbac_metrics() 
     assert_eq!(series.len(), 2);
     assert_eq!(series[0].points.len(), 24);
 }
+
+#[test]
+fn safety_guard_auto_detects_production_read_only_and_keeps_dev_writable() {
+    assert!(SafetyGuard::is_production_cluster_name("prod-us-east-eks"));
+    assert!(SafetyGuard::is_production_cluster_name("eks_production_01"));
+    assert!(SafetyGuard::is_production_cluster_name("eu-prd-cluster"));
+    assert!(SafetyGuard::is_production_cluster_name("live/core"));
+    assert!(!SafetyGuard::is_production_cluster_name("local-k3d-dev"));
+    assert!(!SafetyGuard::is_production_cluster_name("staging-eu-west"));
+    assert!(!SafetyGuard::is_production_cluster_name("product-sandbox"));
+
+    let mut cfg = AppConfig::default();
+    let prod_id = ClusterId::from("acme-prod-01");
+    let dev_id = ClusterId::from("local-kind-dev");
+    let entries = vec![
+        clustivo_types::ClusterCatalogEntry {
+            cluster_id: prod_id.clone(),
+            context_name: "acme-prod-01".to_owned(),
+            cluster_name: "acme-prod-01".to_owned(),
+            display_name: "Acme Prod".to_owned(),
+            ..clustivo_types::ClusterCatalogEntry::default()
+        },
+        clustivo_types::ClusterCatalogEntry {
+            cluster_id: dev_id.clone(),
+            context_name: "local-kind-dev".to_owned(),
+            cluster_name: "local-kind-dev".to_owned(),
+            display_name: "Kind Dev".to_owned(),
+            ..clustivo_types::ClusterCatalogEntry::default()
+        },
+    ];
+
+    assert!(SafetyGuard::apply_auto_prod_defaults(&mut cfg, &entries));
+    assert!(SafetyGuard::is_effective_production(&prod_id, &cfg));
+    assert!(SafetyGuard::is_effective_read_only(&prod_id, &cfg));
+    assert!(!SafetyGuard::is_effective_production(&dev_id, &cfg));
+    assert!(!SafetyGuard::is_effective_read_only(&dev_id, &cfg));
+
+    // Unconfigured prod cluster ID is blocked automatically even without prior catalog load.
+    let unconfigured_prod = ClusterId::from("billing-prod-eu");
+    let blocked_cmd = CoreCommand::ScaleWorkload {
+        key: deploy_key("billing-prod-eu", "default", "api", "u-prod"),
+        replicas: 5,
+    };
+    let err = SafetyGuard::check_command(&blocked_cmd, &AppConfig::default()).unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ReadOnlyBlocked);
+    assert!(SafetyGuard::is_effective_read_only(
+        &unconfigured_prod,
+        &AppConfig::default()
+    ));
+
+    // Unconfigured dev cluster remains writable by default.
+    let dev_cmd = CoreCommand::ScaleWorkload {
+        key: deploy_key("local-kind-dev", "default", "api", "u-dev"),
+        replicas: 2,
+    };
+    assert!(SafetyGuard::check_command(&dev_cmd, &AppConfig::default()).is_ok());
+}
+
+#[test]
+fn safety_guard_redacts_text_tokens_and_new_mutation_audits() {
+    let raw = "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature123456\napi_key: sk_live_secret_token_99999\naws: AKIAIOSFODNN7EXAMPLE\n";
+    let scrubbed = SafetyGuard::redact_text_secrets(raw);
+    assert!(!scrubbed.contains("eyJhbGci"));
+    assert!(!scrubbed.contains("sk_live_secret_token_99999"));
+    assert!(!scrubbed.contains("AKIAIOSFODNN7EXAMPLE"));
+    assert!(scrubbed.contains(REDACTED_MARKER));
+
+    let store = LocalStore::open_in_memory().unwrap();
+    let sec_key = ObjectKey {
+        cluster_id: ClusterId::from(DEV_CLUSTER_ID),
+        kind: secret_kind(),
+        namespace: Some("default".to_owned()),
+        name: "app-creds".to_owned(),
+        uid: ResourceUid::from("sec-uid-1"),
+    };
+    let patch_cmd = CoreCommand::PatchSecretData {
+        key: sec_key,
+        entries: vec![clustivo_types::SecretPatchEntry {
+            key: "db_password".to_owned(),
+            value_utf8: Some("SuperSecretP@ssw0rd!".to_owned()),
+            value_base64: None,
+            delete: false,
+        }],
+    };
+    let row = SafetyGuard::record_mutation_audit(&store, &patch_cmd, "updated secret", 1000)
+        .unwrap()
+        .unwrap();
+    assert!(row > 0);
+    let entries = store
+        .list_audit_entries(Some(&ClusterId::from(DEV_CLUSTER_ID)), 10)
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].diff_summary.contains("SuperSecretP@ssw0rd!"));
+    assert!(entries[0].diff_summary.contains(REDACTED_MARKER));
+}
+
+#[tokio::test]
+async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
+    let backend = MockCoreBackend::with_now(FIXED_NOW_MS);
+    let dev = ClusterId::from(DEV_CLUSTER_ID);
+    let prod = ClusterId::from(PROD_CLUSTER_ID);
+
+    // Connect dev + prod
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::ConnectCluster {
+            cluster_id: dev.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::ConnectCluster {
+            cluster_id: prod.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+
+    // 1. :all Sweep & RFC 9535 JSONPath query
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::SweepAllResources {
+            filter: clustivo_types::SweepAllFilter {
+                cluster_ids: vec![dev.clone()],
+                ..clustivo_types::SweepAllFilter::default()
+            },
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::SweepAllResourcesReady(sweep) = &ev[0] else {
+        panic!("expected SweepAllResourcesReady");
+    };
+    assert!(!sweep.records.is_empty());
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunJsonPathQuery {
+            cluster_id: dev.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: None,
+            expression: "$.metadata.name".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::JsonPathQueryReady(jp) = &ev[0] else {
+        panic!("expected JsonPathQueryReady");
+    };
+    assert!(jp.matched_count >= 1);
+
+    // 2. Workload, CronJob, Pod, PVC, IngressClass, Secret & Node mutations on writable dev cluster
+    let dev_dep = deploy_key(DEV_CLUSTER_ID, "default", "demo-api", "dev-dep-api");
+    for cmd in [
+        CoreCommand::RolloutPause {
+            key: dev_dep.clone(),
+        },
+        CoreCommand::RolloutResume {
+            key: dev_dep.clone(),
+        },
+        CoreCommand::RolloutRollback {
+            key: dev_dep.clone(),
+            to_revision: Some(1),
+        },
+        CoreCommand::TriggerCronJob {
+            key: dev_dep.clone(),
+        },
+        CoreCommand::SuspendJobOrCronJob {
+            key: dev_dep.clone(),
+            suspend: true,
+        },
+        CoreCommand::ResizePvc {
+            key: dev_dep.clone(),
+            new_size: "20Gi".to_owned(),
+        },
+        CoreCommand::SetDefaultIngressClass {
+            key: dev_dep.clone(),
+        },
+        CoreCommand::CordonNode {
+            cluster_id: dev.clone(),
+            node_name: "k3d-dev-agent-0".to_owned(),
+        },
+        CoreCommand::UncordonNode {
+            cluster_id: dev.clone(),
+            node_name: "k3d-dev-agent-0".to_owned(),
+        },
+        CoreCommand::PatchNodeTaintsLabels {
+            cluster_id: dev.clone(),
+            node_name: "k3d-dev-agent-0".to_owned(),
+            patch: clustivo_types::NodeTaintLabelPatch {
+                add_labels: BTreeMap::from([("tier".to_owned(), "edge".to_owned())]),
+                ..clustivo_types::NodeTaintLabelPatch::default()
+            },
+        },
+    ] {
+        let (res, _) = run_cmd(&backend, cmd).await;
+        assert!(res.is_ok());
+    }
+
+    // DrainNode dry-run (allowed even on RO prod!) and live drain on dev
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::DrainNode {
+            cluster_id: prod.clone(),
+            node_name: "ip-10-0-1-10".to_owned(),
+            options: clustivo_types::DrainOptions {
+                dry_run: true,
+                ..clustivo_types::DrainOptions::default()
+            },
+            confirmation_name: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::DrainCompleted(ref d) if d.dry_run));
+
+    // PatchSecretData + EvictPod + AttachPod + EphemeralContainer + Container File Browser
+    let dev_sec = ObjectKey {
+        cluster_id: dev.clone(),
+        kind: secret_kind(),
+        namespace: Some("default".to_owned()),
+        name: "demo-secret".to_owned(),
+        uid: ResourceUid::from("dev-sec-demo"),
+    };
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::PatchSecretData {
+            key: dev_sec,
+            entries: vec![clustivo_types::SecretPatchEntry {
+                key: "token".to_owned(),
+                value_utf8: Some("top-secret-val".to_owned()),
+                value_base64: None,
+                delete: false,
+            }],
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(
+        ev.iter()
+            .any(|e| matches!(e, CoreEvent::SecretRevealed { .. }))
+    );
+
+    let dev_pod = pod_key(DEV_CLUSTER_ID, "default", "demo-api-0", "dev-pod-0");
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::AttachPod {
+            session_id: TerminalSessionId::new("att-1"),
+            cluster_id: dev.clone(),
+            namespace: "default".to_owned(),
+            pod: "demo-api-0".to_owned(),
+            container: "app".to_owned(),
+            size: TerminalSize::default(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::TerminalFrameUpdated { .. }));
+
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::AttachEphemeralContainer {
+            key: dev_pod.clone(),
+            spec: clustivo_types::EphemeralContainerSpec {
+                name: "debugger".to_owned(),
+                image: "busybox:1.36".to_owned(),
+                target_container: Some("app".to_owned()),
+                command: vec!["sh".to_owned()],
+            },
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ListContainerFiles {
+            key: dev_pod.clone(),
+            container: "app".to_owned(),
+            path: "/app".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::ContainerFilesListed { .. }));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ReadContainerFile {
+            key: dev_pod.clone(),
+            container: "app".to_owned(),
+            path: "/app/config.yaml".to_owned(),
+            max_bytes: 1024,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::ContainerFileLoaded { .. }));
+
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::EvictPod {
+            key: dev_pod,
+            grace_period_seconds: Some(5),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+
+    // 3. SQLite v2 Persistence: Saved Port-Forwards, Timeline, Audit History, Config Snapshots, App Projects
+    let pf_spec = PortForwardSpec {
+        id: PortForwardId::new("pf-saved-1"),
+        cluster_id: dev.clone(),
+        namespace: "default".to_owned(),
+        target: PortForwardTarget::Service {
+            name: "demo-svc".to_owned(),
+            service_port: 80,
+        },
+        local_host: "127.0.0.1".to_owned(),
+        local_port: 19090,
+        friendly_alias: Some("demo".to_owned()),
+        auto_reconnect: true,
+    };
+    let (r, ev) = run_cmd(&backend, CoreCommand::SavePortForwardPreset(pf_spec)).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::SavedPortForwardsLoaded(ref list) if list.len() == 1));
+    let (r, ev) = run_cmd(&backend, CoreCommand::LoadSavedPortForwards).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::SavedPortForwardsLoaded(ref list) if list.len() == 1));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunHttpBenchmark(clustivo_types::HttpBenchmarkSpec {
+            port_forward_id: PortForwardId::new("pf-saved-1"),
+            path: "/healthz".to_owned(),
+            method: "GET".to_owned(),
+            total_requests: 20,
+            concurrency: 4,
+            timeout_ms: 2000,
+            headers: BTreeMap::new(),
+        }),
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::HttpBenchmarkCompleted(ref b) if b.succeeded == 20));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::BuildChangeTimeline {
+            cluster_id: prod.clone(),
+            namespace: None,
+            since_epoch_ms: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::TimelineReady { ref entries, .. } if !entries.is_empty()));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::BuildNodeTopology {
+            cluster_id: prod.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::NodeTopologyReady(_)));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::LoadAuditHistory {
+            cluster_id: Some(dev.clone()),
+            limit: 50,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::AuditHistoryReady { ref entries } if !entries.is_empty()));
+
+    // Config Snapshot Time-Machine save + list + diff
+    let (r, ev1) = run_cmd(
+        &backend,
+        CoreCommand::SaveConfigSnapshot {
+            cluster_id: dev.clone(),
+            label: "before".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::ConfigSnapshotSaved(snap1) = &ev1[0] else {
+        panic!("expected ConfigSnapshotSaved");
+    };
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: dev.clone(),
+            yaml: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: drift-cm\n  namespace: default\n".to_owned(),
+            force_conflicts: false,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, ev2) = run_cmd(
+        &backend,
+        CoreCommand::SaveConfigSnapshot {
+            cluster_id: dev.clone(),
+            label: "after".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::ConfigSnapshotSaved(snap2) = &ev2[0] else {
+        panic!("expected ConfigSnapshotSaved");
+    };
+    let (r, ev_list) = run_cmd(
+        &backend,
+        CoreCommand::ListConfigSnapshots {
+            cluster_id: dev.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(
+        matches!(ev_list[0], CoreEvent::ConfigSnapshotsListed { ref snapshots, .. } if snapshots.len() == 2)
+    );
+    let (r, ev_diff) = run_cmd(
+        &backend,
+        CoreCommand::DiffConfigSnapshots {
+            left_id: snap1.id.clone(),
+            right_id: snap2.id.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(
+        matches!(ev_diff[0], CoreEvent::ConfigSnapshotDiffReady(ref d) if !d.entries.is_empty())
+    );
+
+    // App Projects CRUD
+    let proj = clustivo_types::AppProject {
+        id: "proj-payments".to_owned(),
+        name: "Payments Platform".to_owned(),
+        description: "Checkout + webhooks".to_owned(),
+        color_hex: Some("#2563eb".to_owned()),
+        selectors: vec![clustivo_types::AppProjectSelector {
+            cluster_id: prod.clone(),
+            namespaces: vec!["payments".to_owned()],
+            label_selector: Some("team=payments".to_owned()),
+        }],
+        created_at_epoch_ms: 0,
+        updated_at_epoch_ms: 0,
+    };
+    let (r, ev) = run_cmd(&backend, CoreCommand::SaveAppProject(proj)).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::AppProjectsUpdated(ref p) if p.len() == 1));
+    let (r, ev) = run_cmd(&backend, CoreCommand::ListAppProjects).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::AppProjectsUpdated(ref p) if p.len() == 1));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::DeleteAppProject {
+            project_id: "proj-payments".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::AppProjectsUpdated(ref p) if p.is_empty()));
+
+    // 4. Helm CLI & GitOps commands
+    let (r, ev) = run_cmd(&backend, CoreCommand::HelmListRepos).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::HelmReposListed(ref repos) if repos.len() >= 2));
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::HelmAddRepo {
+            name: "jetstack".to_owned(),
+            url: "https://charts.jetstack.io".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(&backend, CoreCommand::HelmUpdateRepos).await;
+    assert!(r.is_ok());
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::HelmSearchCharts {
+            query: "nginx".to_owned(),
+            repo: Some("bitnami".to_owned()),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::HelmChartsSearched { ref hits, .. } if !hits.is_empty()));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::HelmFetchChartReadme {
+            chart_ref: "bitnami/nginx".to_owned(),
+            version: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::HelmChartReadmeLoaded(_)));
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::HelmInstall(clustivo_types::HelmInstallSpec {
+            cluster_id: dev.clone(),
+            namespace: "default".to_owned(),
+            release_name: "web-rel".to_owned(),
+            chart_ref: "bitnami/nginx".to_owned(),
+            ..clustivo_types::HelmInstallSpec::default()
+        }),
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::HelmUpgrade(clustivo_types::HelmUpgradeSpec {
+            cluster_id: dev.clone(),
+            namespace: "default".to_owned(),
+            release_name: "web-rel".to_owned(),
+            chart_ref: "bitnami/nginx".to_owned(),
+            ..clustivo_types::HelmUpgradeSpec::default()
+        }),
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::HelmRollback {
+            cluster_id: dev.clone(),
+            namespace: "default".to_owned(),
+            release_name: "web-rel".to_owned(),
+            revision: 1,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::HelmUninstall {
+            cluster_id: dev.clone(),
+            namespace: "default".to_owned(),
+            release_name: "web-rel".to_owned(),
+            keep_history: false,
+            confirmation_name: Some("web-rel".to_owned()),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::HelmTemplateDryRun {
+            release_name: "preview".to_owned(),
+            namespace: "default".to_owned(),
+            chart_ref: "bitnami/nginx".to_owned(),
+            values_yaml: "replicaCount: 3\n".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::HelmTemplateDryRunReady(_)));
+
+    let argo_key = deploy_key(DEV_CLUSTER_ID, "argocd", "demo-app", "argo-1");
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::GitOpsSync {
+            key: argo_key.clone(),
+            options: clustivo_types::ArgoSyncOptions {
+                prune: true,
+                ..clustivo_types::ArgoSyncOptions::default()
+            },
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::GitOpsReconcile {
+            key: argo_key.clone(),
+            tool: clustivo_types::GitOpsTool::FluxKustomization,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::GitOpsSuspend {
+            key: argo_key,
+            tool: clustivo_types::GitOpsTool::FluxKustomization,
+            suspend: true,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::BuildGitOpsFleetMatrix {
+            cluster_ids: Vec::new(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::GitOpsFleetMatrixReady(_)));
+
+    // 5. Observability, Security, Upgrade, OpenAPI, Templates, FinOps, Cloud, SSH, LocalDev, Presets, AI, MCP
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunPromQlQuery(clustivo_types::PromQlQuerySpec {
+            cluster_id: prod.clone(),
+            query: "up".to_owned(),
+            ..clustivo_types::PromQlQuerySpec::default()
+        }),
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::PromQlQueryReady(_)));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ListPrometheusAlerts {
+            cluster_id: prod.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(
+        matches!(ev[0], CoreEvent::PrometheusAlertsReady { ref alerts, .. } if !alerts.is_empty())
+    );
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::FetchKubeletNodeStats {
+            cluster_id: prod.clone(),
+            node_name: "node-1".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::KubeletNodeStatsReady(_)));
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::ConfigureExternalPrometheus {
+            cluster_id: dev.clone(),
+            config: clustivo_types::ExternalPrometheusConfig {
+                external_url: "http://127.0.0.1:9090".to_owned(),
+                ..clustivo_types::ExternalPrometheusConfig::default()
+            },
+            secret_token: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunUpgradeReadinessScan {
+            cluster_id: prod.clone(),
+            target_version: "1.34".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::UpgradeReadinessReady(_)));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::InspectTlsCerts {
+            cluster_id: prod.clone(),
+            namespace: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::TlsCertsReady { .. }));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::AnalyzeCloudIam {
+            cluster_id: prod.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::CloudIamReady(_)));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ExportServiceAccountKubeconfig {
+            cluster_id: dev.clone(),
+            namespace: "default".to_owned(),
+            service_account: "deployer".to_owned(),
+            expiration_seconds: 3600,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(
+        ev[0],
+        CoreEvent::ServiceAccountKubeconfigExported { .. }
+    ));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunTrivyScan {
+            cluster_id: prod.clone(),
+            target_image: Some("nginx:1.27".to_owned()),
+            manifest_yaml: None,
+            include_sbom: true,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::SecurityReportsReady { .. }));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ListSecurityReports {
+            cluster_id: prod.clone(),
+            namespace: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::SecurityReportsReady { .. }));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunCustomPolicyPack {
+            cluster_id: prod.clone(),
+            pack_id: "default".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::PolicyEvaluationReady(_)));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ExportSarif {
+            cluster_id: prod.clone(),
+            pack_id: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(
+        matches!(ev[0], CoreEvent::SarifExportReady { ref sarif_json, .. } if sarif_json.contains("2.1.0"))
+    );
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::FetchOpenApiSchema {
+            cluster_id: prod.clone(),
+            api_version: "apps/v1".to_owned(),
+            kind: "Deployment".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::OpenApiSchemaReady(_)));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ListYamlTemplates {
+            cluster_id: Some(prod.clone()),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::YamlTemplatesListed(templates) = &ev[0] else {
+        panic!("expected YamlTemplatesListed");
+    };
+    assert_eq!(templates.len(), 36);
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ComputeRightsizing {
+            cluster_id: prod.clone(),
+            namespace: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::RightsizingReady { .. }));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::FetchOpenCostAllocation {
+            cluster_id: prod.clone(),
+            window: "24h".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::OpenCostReady { .. }));
+
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::DiscoverCloudClusters {
+            provider: clustivo_types::CloudProviderKind::AwsEks,
+            region: Some("us-east-1".to_owned()),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::CloudClustersDiscovered { clusters, .. } = &ev[0] else {
+        panic!("expected CloudClustersDiscovered");
+    };
+    let (r, _) = run_cmd(
+        &backend,
+        CoreCommand::ImportCloudCluster {
+            cluster: clusters[0].clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let (r, ev) = run_cmd(&backend, CoreCommand::ListSshConfigHosts).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::SshConfigHostsListed(ref h) if !h.is_empty()));
+    let (r, ev) = run_cmd(&backend, CoreCommand::ListLocalDevClusters).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::LocalDevClustersListed(ref l) if !l.is_empty()));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::RunPluginAction {
+            plugin_id: "demo-plugin".to_owned(),
+            cluster_id: Some(dev.clone()),
+            target: None,
+            container: None,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::PluginActionCompleted(_)));
+
+    // Workspace Preset export -> import
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ExportWorkspacePreset {
+            name: "team-sre".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let CoreEvent::WorkspacePresetExported { toml_content, .. } = &ev[0] else {
+        panic!("expected WorkspacePresetExported");
+    };
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ImportWorkspacePreset {
+            toml_content: toml_content.clone(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::WorkspacePresetImported { .. }));
+
+    // AI Ask-First flow: List -> SendAiPrompt -> ApprovalRequired -> Deny & Approve!
+    let (r, ev) = run_cmd(&backend, CoreCommand::ListAiAgents).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::AiAgentsListed(ref a) if !a.is_empty()));
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::SendAiPrompt {
+            session_id: clustivo_types::AiSessionId::new("ai-1"),
+            agent_id: "ollama".to_owned(),
+            cluster_id: Some(dev.clone()),
+            context_key: Some(dev_dep.clone()),
+            prompt: "Please scale demo-api to 4".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let prop_id = ev
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::AiEvent(clustivo_types::AiEvent::ApprovalRequired(p)) => {
+                Some(p.proposal_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected ApprovalRequired");
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::ApproveAiAction {
+            proposal_id: prop_id,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        CoreEvent::AiEvent(clustivo_types::AiEvent::ActionApproved { .. })
+    )));
+
+    // Deny flow
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::SendAiPrompt {
+            session_id: clustivo_types::AiSessionId::new("ai-2"),
+            agent_id: "ollama".to_owned(),
+            cluster_id: Some(dev.clone()),
+            context_key: Some(dev_dep),
+            prompt: "Restart demo-api".to_owned(),
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    let prop_id2 = ev
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::AiEvent(clustivo_types::AiEvent::ApprovalRequired(p)) => {
+                Some(p.proposal_id.clone())
+            }
+            _ => None,
+        })
+        .expect("expected second ApprovalRequired");
+    let (r, ev) = run_cmd(
+        &backend,
+        CoreCommand::DenyAiAction {
+            proposal_id: prop_id2,
+        },
+    )
+    .await;
+    assert!(r.is_ok());
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        CoreEvent::AiEvent(clustivo_types::AiEvent::ActionDenied { .. })
+    )));
+
+    // MCP Server start (port 0) -> status -> stop
+    let mut cfg = backend.config();
+    cfg.mcp_config.port = 0;
+    let (r, _) = run_cmd(&backend, CoreCommand::SaveConfig(cfg)).await;
+    assert!(r.is_ok());
+    let (r, ev) = run_cmd(&backend, CoreCommand::StartMcpServer).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::McpServerStatus(ref s) if s.running && s.port > 0));
+    let (r, ev) = run_cmd(&backend, CoreCommand::McpServerStatus).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::McpServerStatus(ref s) if s.running));
+    let (r, ev) = run_cmd(&backend, CoreCommand::StopMcpServer).await;
+    assert!(r.is_ok());
+    assert!(matches!(ev[0], CoreEvent::McpServerStatus(ref s) if !s.running));
+}
+
+#[tokio::test]
+async fn layer2_plugins_validation_shell_injection_block_and_safety_guard() {
+    use clustivo_core::plugins::{
+        PluginContext, execute_plugin_action, expand_plugin_arg, validate_plugin,
+    };
+    use clustivo_types::{PluginActionDef, PluginScope};
+
+    // Shell wrapper injection MUST be blocked.
+    let bad_sh = PluginActionDef {
+        id: "evil-sh".to_owned(),
+        name: "Evil".to_owned(),
+        command: "sh".to_owned(),
+        args: vec!["-c".to_owned(), "echo $NAME; rm -rf /".to_owned()],
+        scope: PluginScope::Resource,
+        ..PluginActionDef::default()
+    };
+    assert!(validate_plugin(&bad_sh).is_err());
+
+    let bad_meta = PluginActionDef {
+        id: "evil-meta".to_owned(),
+        name: "Evil".to_owned(),
+        command: "kubectl;id".to_owned(),
+        args: Vec::new(),
+        scope: PluginScope::Resource,
+        ..PluginActionDef::default()
+    };
+    assert!(validate_plugin(&bad_meta).is_err());
+
+    // Argument expansion without shell
+    let ctx = PluginContext {
+        context: Some("dev-ctx".to_owned()),
+        namespace: Some("payments".to_owned()),
+        name: Some("api-0".to_owned()),
+        kind: Some("Pod".to_owned()),
+        container: Some("web".to_owned()),
+        kubeconfig_path: None,
+    };
+    assert_eq!(
+        expand_plugin_arg(
+            "--context=$CONTEXT -n $NAMESPACE $KIND/$NAME -c $CONTAINER",
+            &ctx
+        ),
+        "--context=dev-ctx -n payments Pod/api-0 -c web"
+    );
+
+    // Mutating plugin (`confirm = true`) blocked on read-only prod cluster!
+    let mutating_plugin = PluginActionDef {
+        id: "mutate-it".to_owned(),
+        name: "Mutate".to_owned(),
+        command: "echo".to_owned(),
+        args: vec!["hello".to_owned(), "$NAME".to_owned()],
+        confirm: true,
+        scope: PluginScope::Resource,
+        ..PluginActionDef::default()
+    };
+    let prod_cfg = default_mock_config();
+    let err = execute_plugin_action(
+        &mutating_plugin,
+        &ctx,
+        &prod_cfg,
+        Some(&ClusterId::from(PROD_CLUSTER_ID)),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ReadOnlyBlocked);
+}
+
+#[tokio::test]
+async fn layer2_security_trivy_missing_and_operator_crds_parsing() {
+    use clustivo_core::security::{
+        TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_trivy_cli_json,
+        run_trivy_cli_scan,
+    };
+    use clustivo_types::{ClusterSnapshot, SecurityReportKind};
+
+    let cid = ClusterId::from("sec-cluster");
+    let err = run_trivy_cli_scan(
+        &cid,
+        Some("nginx:latest"),
+        None,
+        false,
+        Some(std::path::Path::new("clustivo-nonexistent-trivy-bin-xyz")),
+        1000,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.message.contains(TRIVY_NOT_INSTALLED_CODE));
+
+    // Parse Trivy CLI JSON output
+    let cli_json = json!({
+        "Results": [{
+            "Vulnerabilities": [{
+                "VulnerabilityID": "CVE-2026-9999",
+                "PkgName": "curl",
+                "InstalledVersion": "8.0.0",
+                "FixedVersion": "8.1.0",
+                "Severity": "CRITICAL",
+                "Title": "Critical heap overflow"
+            }],
+            "Misconfigurations": [{
+                "ID": "KSV001",
+                "Type": "Kubernetes",
+                "Status": "FAIL",
+                "Severity": "HIGH",
+                "Title": "Container runs as root"
+            }]
+        }]
+    })
+    .to_string();
+    let summary = parse_trivy_cli_json(
+        &cid,
+        "nginx:latest",
+        Some("nginx:latest"),
+        SecurityReportKind::TrivyCliImage,
+        &cli_json,
+        2000,
+    )
+    .unwrap();
+    assert_eq!(summary.critical, 1);
+    assert_eq!(summary.high, 1);
+    assert_eq!(summary.items.len(), 2);
+
+    // Parse Trivy Operator CRDs from ClusterSnapshot
+    let mut snap = ClusterSnapshot {
+        cluster_id: cid.clone(),
+        ..ClusterSnapshot::default()
+    };
+    let vuln_kind = ResourceKindRef {
+        group: "aquasecurity.github.io".to_owned(),
+        version: "v1alpha1".to_owned(),
+        kind: "VulnerabilityReport".to_owned(),
+        plural: "vulnerabilityreports".to_owned(),
+        namespaced: true,
+        short_names: Vec::new(),
+        category: ResourceCategory::Custom,
+    };
+    let sbom_kind = ResourceKindRef {
+        kind: "SbomReport".to_owned(),
+        plural: "sbomreports".to_owned(),
+        ..vuln_kind.clone()
+    };
+    snap.resources_by_kind.insert(
+        vuln_kind.canonical_key(),
+        vec![clustivo_types::ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: vuln_kind,
+                namespace: Some("payments".to_owned()),
+                name: "replicaset-checkout-app".to_owned(),
+                uid: ResourceUid::from("vr-1"),
+            },
+            summary_json: Some(json!({
+                "report": {
+                    "artifact": { "repository": "ghcr.io/acme/checkout", "tag": "1.2.3" },
+                    "summary": { "criticalCount": 2, "highCount": 3, "mediumCount": 1, "lowCount": 0, "unknownCount": 0 },
+                    "vulnerabilities": [{
+                        "vulnerabilityID": "CVE-2026-1111",
+                        "resource": "glibc",
+                        "installedVersion": "2.36",
+                        "severity": "CRITICAL",
+                        "title": "Test CVE"
+                    }]
+                }
+            })),
+            ..clustivo_types::ResourceRecord::default()
+        }],
+    );
+    snap.resources_by_kind.insert(
+        sbom_kind.canonical_key(),
+        vec![clustivo_types::ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid,
+                kind: sbom_kind,
+                namespace: Some("payments".to_owned()),
+                name: "sbom-checkout".to_owned(),
+                uid: ResourceUid::from("sb-1"),
+            },
+            summary_json: Some(json!({
+                "report": {
+                    "components": { "components": [{"name": "openssl"}, {"name": "zlib"}] }
+                }
+            })),
+            ..clustivo_types::ResourceRecord::default()
+        }],
+    );
+    let reports = extract_trivy_operator_reports(&snap, Some("payments"), 3000);
+    assert_eq!(reports.len(), 2);
+    assert_eq!(reports[0].critical, 2);
+    assert_eq!(reports[1].sbom_component_count, Some(2));
+}
+
+#[test]
+fn layer2_cloud_wizards_parsers_and_isolated_import_args() {
+    use clustivo_core::cloud_wizards::{
+        build_import_command_args, parse_aks_clusters_json, parse_eks_clusters_json,
+        parse_gke_clusters_json,
+    };
+    use std::collections::HashSet;
+
+    let existing = HashSet::from(["prod-eks".to_owned()]);
+    let eks = parse_eks_clusters_json(
+        r#"{"clusters":["prod-eks","staging-eks"]}"#,
+        "us-east-1",
+        "default",
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(eks.len(), 2);
+    assert!(eks[0].already_imported);
+    assert!(!eks[1].already_imported);
+
+    let aks = parse_aks_clusters_json(
+        r#"[{"name":"aks-eu","location":"westeurope","resourceGroup":"rg-k8s","kubernetesVersion":"1.31","fqdn":"aks.hcp.westeurope.azmk8s.io"}]"#,
+        None,
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(aks.len(), 1);
+    assert_eq!(aks[0].account_or_project, "rg-k8s");
+
+    let gke = parse_gke_clusters_json(
+        r#"[{"name":"gke-main","location":"us-central1","currentMasterVersion":"1.32.1","endpoint":"34.1.2.3","selfLink":"https://container.googleapis.com/v1/projects/my-proj/locations/us-central1/clusters/gke-main"}]"#,
+        None,
+        &existing,
+    )
+    .unwrap();
+    assert_eq!(gke.len(), 1);
+    assert_eq!(gke[0].account_or_project, "my-proj");
+
+    let isolated = std::path::Path::new("/tmp/clustivo-isolated-eks.yaml");
+    let (bin, args, _) = build_import_command_args(&eks[1], isolated);
+    assert_eq!(bin, "aws");
+    assert!(args.iter().any(|a| a == "--kubeconfig"));
+    assert!(
+        args.iter()
+            .any(|a| a.contains("clustivo-isolated-eks.yaml"))
+    );
+}
+
+#[test]
+fn layer2_workspace_presets_strip_all_secrets_and_round_trip() {
+    use clustivo_core::presets::{
+        contains_forbidden_secret_fields, export_workspace_preset, import_workspace_preset,
+        sanitize_url_template,
+    };
+    use clustivo_platform::StandardPaths;
+    use clustivo_types::{ExternalLinkKind, ExternalLinkTemplate};
+
+    assert_eq!(
+        sanitize_url_template(
+            "https://admin:hunter2@grafana.internal/explore?token=secret123&orgId=1&api_key=abc"
+        ),
+        "https://grafana.internal/explore?orgId=1"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let store = LocalStore::open(&paths).unwrap();
+
+    let mut cfg = AppConfig {
+        kubeconfig_paths: vec!["/Users/alice/.kube/secret-config".to_owned()],
+        ..AppConfig::default()
+    };
+    cfg.ai_config.keychain_api_key_ref = Some("openai-key".to_owned());
+    cfg.aliases
+        .insert("pay".to_owned(), "pods -n payments".to_owned());
+    cfg.external_links.push(ExternalLinkTemplate {
+        id: "grafana".to_owned(),
+        name: "Grafana".to_owned(),
+        kind: ExternalLinkKind::Grafana,
+        url_template: "https://ops:superpass@grafana.local/d?token=tok999&ns={namespace}"
+            .to_owned(),
+    });
+
+    let (bundle, toml_str) =
+        export_workspace_preset("platform-sre", &cfg, &paths, &store, 5000).unwrap();
+    assert!(bundle.sanitized);
+    assert!(!contains_forbidden_secret_fields(&toml_str));
+    assert!(!toml_str.contains("superpass"));
+    assert!(!toml_str.contains("tok999"));
+    assert!(!toml_str.contains("secret-config"));
+    assert!(!toml_str.contains("openai-key"));
+
+    let mut clean_cfg = AppConfig {
+        global_read_only: true,
+        ..AppConfig::default()
+    };
+    let (imported, summary) =
+        import_workspace_preset(&toml_str, &mut clean_cfg, &paths, &store, true).unwrap();
+    assert_eq!(imported.name, "platform-sre");
+    assert!(summary.contains("platform-sre"));
+    assert_eq!(
+        clean_cfg.aliases.get("pay").map(String::as_str),
+        Some("pods -n payments")
+    );
+    // Import MUST NOT weaken read-only posture!
+    assert!(clean_cfg.global_read_only);
+    assert_eq!(
+        clean_cfg.external_links[0].url_template,
+        "https://grafana.local/d?ns={namespace}"
+    );
+}
+
+#[tokio::test]
+async fn layer2_opencost_live_http_and_local_fallback() {
+    use clustivo_core::opencost::fetch_opencost_allocations;
+    use clustivo_types::{ClusterSnapshot, LocalPricingConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0_u8; 1024];
+        drop(stream.read(&mut req_buf).await);
+        let body = json!({
+            "code": 200,
+            "data": [{
+                "payments": {
+                    "name": "payments",
+                    "properties": { "namespace": "payments" },
+                    "cpuCost": 12.5,
+                    "ramCost": 4.25,
+                    "gpuCost": 0.0,
+                    "pvCost": 1.1,
+                    "networkCost": 0.5,
+                    "totalCost": 18.35,
+                    "totalEfficiency": 0.72
+                }
+            }]
+        })
+        .to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    let cid = ClusterId::from("finops-test");
+    let snap = ClusterSnapshot {
+        cluster_id: cid.clone(),
+        ..ClusterSnapshot::default()
+    };
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let rows = fetch_opencost_allocations(
+        &cid,
+        "24h",
+        Some(&endpoint),
+        &snap,
+        &LocalPricingConfig::default(),
+    )
+    .await
+    .unwrap();
+    server_task.await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].estimated);
+    assert_eq!(rows[0].name, "payments");
+    assert!((rows[0].total_cost_usd - 18.35).abs() < 0.01);
+}
+
+#[tokio::test]
+async fn layer2_ai_ask_first_redaction_and_ollama_loopback() {
+    use clustivo_core::ai_acp::{AiApprovalStore, outcome_to_events, run_ai_prompt};
+    use clustivo_platform::MockKeychainBackend;
+    use clustivo_types::{AiConfig, AiEvent, AiProviderKind, AiSessionId, ClusterSnapshot};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (captured_tx, mut captured_rx) = mpsc::channel::<String>(4);
+    tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut req_buf = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        let n = stream.read(&mut chunk).await.unwrap_or(0);
+        req_buf.extend_from_slice(&chunk[..n]);
+        drop(
+            captured_tx
+                .send(String::from_utf8_lossy(&req_buf).into_owned())
+                .await,
+        );
+        let body = json!({ "response": "Scaling recommendation ready for approval." }).to_string();
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        drop(stream.write_all(resp.as_bytes()).await);
+    });
+
+    let cid = ClusterId::from("ai-test");
+    let sec_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: secret_kind(),
+        namespace: Some("payments".to_owned()),
+        name: "stripe-key".to_owned(),
+        uid: ResourceUid::from("sec-1"),
+    };
+    let mut snap = ClusterSnapshot {
+        cluster_id: cid.clone(),
+        ..ClusterSnapshot::default()
+    };
+    snap.resources_by_kind.insert(
+        secret_kind().canonical_key(),
+        vec![clustivo_types::ResourceRecord {
+            key: sec_key.clone(),
+            summary_json: Some(json!({
+                "kind": "Secret",
+                "metadata": { "name": "stripe-key", "namespace": "payments" },
+                "data": { "apiKey": "c2tfbGl2ZV9TVVBFUl9TRUNSRVQ=" }
+            })),
+            ..clustivo_types::ResourceRecord::default()
+        }],
+    );
+
+    let ai_cfg = AiConfig {
+        enabled: true,
+        provider: AiProviderKind::Ollama,
+        endpoint_url: Some(format!("http://127.0.0.1:{port}")),
+        model: Some("llama3.2".to_owned()),
+        redact_secrets: true,
+        require_diff_approval: true,
+        ..AiConfig::default()
+    };
+    let kc = MockKeychainBackend::default();
+    let sid = AiSessionId::new("sess-1");
+    let outcome = run_ai_prompt(
+        &sid,
+        "ollama",
+        "Scale this to 5 using token sk_live_NEVER_LEAK_ME_123456",
+        Some(&cid),
+        Some(&snap),
+        Some(&sec_key),
+        &ai_cfg,
+        &kc,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let sent_http = tokio::time::timeout(Duration::from_secs(3), captured_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // Mandatory Secret redaction before sending to model!
+    assert!(!sent_http.contains("c2tfbGl2ZV9TVVBFUl9TRUNSRVQ="));
+    assert!(!sent_http.contains("sk_live_NEVER_LEAK_ME_123456"));
+    assert!(sent_http.contains(REDACTED_MARKER));
+
+    // Must produce PendingApproval (Ask First, never silent mutation!)
+    let store = AiApprovalStore::new();
+    let events = outcome_to_events(&sid, outcome, &store);
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AiEvent::ApprovalRequired(_)))
+    );
+    assert_eq!(store.list_pending().len(), 1);
+}
+
+#[tokio::test]
+async fn layer2_mcp_loopback_read_only_server_jsonrpc_and_redaction() {
+    use clustivo_core::mcp::{LocalMcpServer, StaticMcpDataSource};
+    use clustivo_types::{ClusterSnapshot, McpConfig};
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let server = LocalMcpServer::new();
+    let cid = ClusterId::from("mcp-cluster");
+    let mut snap = ClusterSnapshot {
+        cluster_id: cid.clone(),
+        ..ClusterSnapshot::default()
+    };
+    snap.resources_by_kind.insert(
+        secret_kind().canonical_key(),
+        vec![clustivo_types::ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: secret_kind(),
+                namespace: Some("allowed-ns".to_owned()),
+                name: "db-secret".to_owned(),
+                uid: ResourceUid::from("mcp-sec-1"),
+            },
+            summary_json: Some(json!({
+                "kind": "Secret",
+                "metadata": { "name": "db-secret", "namespace": "allowed-ns" },
+                "data": { "password": "RAW_PASSWORD_MUST_NOT_LEAK" }
+            })),
+            ..clustivo_types::ResourceRecord::default()
+        }],
+    );
+
+    snap.resources_by_kind.insert(
+        ResourceKindRef::pod().canonical_key(),
+        vec![
+            clustivo_types::ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("allowed-ns".to_owned()),
+                    name: "allowed-pod".to_owned(),
+                    uid: ResourceUid::from("mcp-pod-allowed"),
+                },
+                status_phase: "Running".to_owned(),
+                summary_json: Some(json!({
+                    "kind": "Pod",
+                    "metadata": { "name": "allowed-pod", "namespace": "allowed-ns" },
+                    "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] }
+                })),
+                ..clustivo_types::ResourceRecord::default()
+            },
+            clustivo_types::ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("forbidden-ns".to_owned()),
+                    name: "secret-admin-pod".to_owned(),
+                    uid: ResourceUid::from("mcp-pod-forbidden"),
+                },
+                status_phase: "Running".to_owned(),
+                summary_json: Some(json!({
+                    "kind": "Pod",
+                    "metadata": { "name": "secret-admin-pod", "namespace": "forbidden-ns" },
+                    "spec": { "containers": [{ "name": "app", "image": "nginx:latest" }] }
+                })),
+                ..clustivo_types::ResourceRecord::default()
+            },
+        ],
+    );
+
+    let mut ds = StaticMcpDataSource::default();
+    ds.snapshots.insert(cid.clone(), snap);
+    let ds = Arc::new(ds);
+
+    // Rejects non-loopback bind!
+    let bad_bind = McpConfig {
+        enabled: true,
+        bind_address: "0.0.0.0".to_owned(),
+        port: 0,
+        read_only: true,
+        ..McpConfig::default()
+    };
+    assert!(
+        server
+            .start(
+                bad_bind,
+                Arc::clone(&ds) as Arc<dyn clustivo_core::McpDataSource>
+            )
+            .await
+            .is_err()
+    );
+
+    // Start strictly on 127.0.0.1 with ephemeral port 0 + namespace allowlist
+    let good_cfg = McpConfig {
+        enabled: true,
+        bind_address: "127.0.0.1".to_owned(),
+        port: 0,
+        read_only: true,
+        allowed_clusters: vec![cid.clone()],
+        allowed_namespaces: vec!["allowed-ns".to_owned()],
+        redact_secrets: true,
+    };
+    let state = server.start(good_cfg, ds).await.unwrap();
+    assert!(state.running);
+    assert_eq!(state.bind_address, "127.0.0.1");
+    assert!(state.port > 0);
+
+    async fn post_rpc(port: u16, body: &serde_json::Value) -> serde_json::Value {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let payload = body.to_string();
+        let req = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        let (_, json_body) = text.split_once("\r\n\r\n").unwrap();
+        serde_json::from_str(json_body).unwrap()
+    }
+
+    // 1. initialize
+    let init = post_rpc(
+        state.port,
+        &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
+    )
+    .await;
+    assert_eq!(init["result"]["serverInfo"]["name"], "clustivo-mcp");
+
+    // 2. tools/list
+    let list = post_rpc(
+        state.port,
+        &json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    )
+    .await;
+    assert!(list["result"]["tools"].as_array().unwrap().len() >= 5);
+
+    // 3. tools/call get_resource on Secret -> MUST be redacted!
+    let secret_res = post_rpc(
+        state.port,
+        &json!({
+            "jsonrpc":"2.0","id":3,"method":"tools/call",
+            "params":{
+                "name":"get_resource",
+                "arguments":{"cluster_id":"mcp-cluster","kind":"Secret","namespace":"allowed-ns","name":"db-secret"}
+            }
+        }),
+    )
+    .await;
+    let body_text = secret_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!body_text.contains("RAW_PASSWORD_MUST_NOT_LEAK"));
+    assert!(body_text.contains(REDACTED_MARKER));
+
+    // 4. Disallowed namespace rejected
+    let forbidden_ns = post_rpc(
+        state.port,
+        &json!({
+            "jsonrpc":"2.0","id":4,"method":"tools/call",
+            "params":{
+                "name":"list_resources",
+                "arguments":{"cluster_id":"mcp-cluster","namespace":"kube-system"}
+            }
+        }),
+    )
+    .await;
+    assert!(forbidden_ns.get("error").is_some());
+
+    // 5. run_sanitizer & get_topology with namespace omitted MUST enforce allowed_namespaces!
+    let san_res = post_rpc(
+        state.port,
+        &json!({
+            "jsonrpc":"2.0","id":5,"method":"tools/call",
+            "params":{
+                "name":"run_sanitizer",
+                "arguments":{"cluster_id":"mcp-cluster"}
+            }
+        }),
+    )
+    .await;
+    let san_text = san_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!san_text.contains("forbidden-ns"));
+    assert!(!san_text.contains("secret-admin-pod"));
+
+    let topo_res = post_rpc(
+        state.port,
+        &json!({
+            "jsonrpc":"2.0","id":6,"method":"tools/call",
+            "params":{
+                "name":"get_topology",
+                "arguments":{"cluster_id":"mcp-cluster"}
+            }
+        }),
+    )
+    .await;
+    let topo_text = topo_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(topo_text.contains("allowed-pod"));
+    assert!(!topo_text.contains("forbidden-ns"));
+    assert!(!topo_text.contains("secret-admin-pod"));
+
+    // 6. Mutating tool name rejected
+    let bad_tool = post_rpc(
+        state.port,
+        &json!({
+            "jsonrpc":"2.0","id":7,"method":"tools/call",
+            "params":{"name":"delete_resource","arguments":{}}
+        }),
+    )
+    .await;
+    assert_eq!(bad_tool["error"]["code"], -32601);
+
+    let stopped = server.stop();
+    assert!(!stopped.running);
+    assert!(stopped.request_count >= 7);
+}
+
+#[test]
+fn layer2_wasm_abi_manifest_and_binary_validation() {
+    use clustivo_core::wasm_abi::{
+        WASM_BINARY_VERSION_1, WASM_MAGIC, WasmCapability, load_wasm_extension_dir,
+        parse_extension_manifest_toml, verify_wasm_binary_header,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let manifest_toml = r#"
+id = "acme.cost-badge"
+name = "Cost Badge Extension"
+version = "0.1.0"
+abi_version = 1
+entrypoint_wasm = "plugin.wasm"
+description = "Adds read-only cost column badges"
+capabilities = ["read_resources", "custom_column"]
+"#;
+    std::fs::write(tmp.path().join("clustivo-extension.toml"), manifest_toml).unwrap();
+
+    // Valid minimal WASM binary: \0asm + version 1 + empty custom section (id=0, len=0)
+    let mut wasm_bytes = Vec::new();
+    wasm_bytes.extend_from_slice(&WASM_MAGIC);
+    wasm_bytes.extend_from_slice(&WASM_BINARY_VERSION_1);
+    wasm_bytes.push(0x00);
+    wasm_bytes.push(0x00);
+    std::fs::write(tmp.path().join("plugin.wasm"), &wasm_bytes).unwrap();
+
+    let loaded = load_wasm_extension_dir(tmp.path()).unwrap();
+    assert_eq!(loaded.manifest.id, "acme.cost-badge");
+    assert_eq!(
+        loaded.manifest.capabilities,
+        vec![WasmCapability::ReadResources, WasmCapability::CustomColumn]
+    );
+    assert_eq!(loaded.binary_info.section_ids, vec![0]);
+
+    // Invalid magic rejected
+    assert!(verify_wasm_binary_header(b"NOT_WASM_BINARY").is_err());
+
+    // Privileged capability rejected
+    let bad_cap = r#"
+id = "evil.ext"
+name = "Evil"
+version = "0.1.0"
+abi_version = 1
+entrypoint_wasm = "evil.wasm"
+capabilities = ["read_secrets_raw"]
+"#;
+    assert!(parse_extension_manifest_toml(bad_cap).is_err());
+
+    // Path traversal entrypoint rejected
+    let bad_path = r#"
+id = "evil.path"
+name = "Evil"
+version = "0.1.0"
+abi_version = 1
+entrypoint_wasm = "../outside.wasm"
+capabilities = ["read_resources"]
+"#;
+    assert!(parse_extension_manifest_toml(bad_path).is_err());
+}
