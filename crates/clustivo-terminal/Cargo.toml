@@ -12,17 +12,14 @@ description = "Layer 1 alacritty_terminal VT grid, portable-pty local shell, rem
 workspace = true
 
 [dependencies]
-aho-corasick = { workspace = true }
 alacritty_terminal = { workspace = true }
 anstyle-parse = { workspace = true }
-clustivo-platform = { workspace = true }
 clustivo-types = { workspace = true }
 dashmap = { workspace = true }
 memchr = { workspace = true }
 nucleo-matcher = { workspace = true }
 portable-pty = { workspace = true }
 regex = { workspace = true }
-strip-ansi-escapes = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }

@@ -23,7 +23,7 @@ pub mod xray;
 
 use clustivo_i18n::format_age;
 use clustivo_types::{HealthLevel, Language};
-use rune::{Color, El, Tx, col, el, row, spacer, text};
+use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
 use rune_kit::StateColors;
 
 use crate::host::GuiHost;
@@ -250,4 +250,66 @@ pub fn health_dot_color(health: HealthLevel, theme: &ClustivoTheme) -> Color {
         HealthLevel::Error => theme.k8s.failed.fg,
         HealthLevel::Unknown => theme.k8s.neutral.fg,
     }
+}
+
+static SCORE_RING_TRACK: Icon = Icon {
+    name: "clustivo-score-ring-track",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#,
+};
+
+/// Returns a cached SVG arc icon quantized to 2% steps (at most 51 static entries).
+fn score_arc_icon(value: f32) -> &'static Icon {
+    use std::sync::Mutex;
+    static CACHE: Mutex<[Option<&'static Icon>; 51]> = Mutex::new([None; 51]);
+    let step = (value.clamp(0.0, 1.0) * 50.0).round() as usize;
+    let mut cache = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = cache[step] {
+        return existing;
+    }
+    let angle = (step as f32 / 50.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let (x, y) = (8.0 + 6.0 * angle.cos(), 8.0 + 6.0 * angle.sin());
+    let large_arc = usize::from(step > 25);
+    let body: &'static str = if step == 0 {
+        ""
+    } else if step == 50 {
+        r#"<circle cx="8" cy="8" r="6" stroke="currentColor" stroke-width="2" fill="none"/>"#
+    } else {
+        Box::leak(
+            format!(
+                r#"<path d="M8 2A6 6 0 {large_arc} 1 {x:.3} {y:.3}" stroke="currentColor" stroke-width="2" stroke-linecap="round" fill="none"/>"#
+            )
+            .into_boxed_str(),
+        )
+    };
+    let created: &'static Icon = Box::leak(Box::new(Icon {
+        name: "clustivo-score-ring-arc",
+        view: 16.0,
+        body,
+    }));
+    cache[step] = Some(created);
+    created
+}
+
+/// Renders a circular donut score gauge whose arc uses the caller's semantic `color`.
+#[must_use]
+pub fn score_ring(value: f32, size: f32, color: Color, track_color: Color, label: &str) -> El {
+    let clamped = value.clamp(0.0, 1.0);
+    el().role("progressbar")
+        .label(label.to_owned())
+        .size(size, size)
+        .shrink_by(0.0)
+        .child(
+            icon(&SCORE_RING_TRACK, size)
+                .absolute(0.0, 0.0)
+                .color(track_color)
+                .opacity(0.22),
+        )
+        .child(
+            icon(score_arc_icon(clamped), size)
+                .absolute(0.0, 0.0)
+                .color(color),
+        )
 }

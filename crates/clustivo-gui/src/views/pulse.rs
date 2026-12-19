@@ -3,15 +3,13 @@
 use clustivo_i18n::{format_bytes, format_millicores, tr};
 use clustivo_types::{ControlPlaneComponentStatus, HealthLevel, MetricUnit, MetricsSourceKind};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{
-    BarChart, Button, ButtonVariant, ControlSize, LineChart, Progress, ProgressCircle, ScrollBar,
-};
+use rune_kit::{BarChart, Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar};
 
 use crate::host::GuiHost;
 use crate::state::{ActiveView, GuiAction, InspectorTab, effective_status_label};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, status_pill,
-    view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, score_ring,
+    status_pill, view_header,
 };
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
@@ -315,7 +313,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ))
         .child(kpi_tile(
             "GPU / DRA",
-            &if gpu_total > 0 {
+            &if gpu_total == 1 {
+                "1 GPU".to_owned()
+            } else if gpu_total > 1 {
                 format!("{gpu_total} GPUs")
             } else {
                 "CPU Pool".to_owned()
@@ -456,12 +456,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .min_w(0.0)
             .gap(10.0)
             .center_y()
-            .child(
-                ProgressCircle::new(report.score as f32 / 100.0)
-                    .size(40.0)
-                    .label("Cluster Sanitizer Score")
-                    .build(k),
-            )
+            .child(score_ring(
+                report.score as f32 / 100.0,
+                40.0,
+                sc.fg,
+                k.c.icon_muted,
+                "Cluster Sanitizer Score",
+            ))
             .child(
                 col()
                     .grow(1.0)

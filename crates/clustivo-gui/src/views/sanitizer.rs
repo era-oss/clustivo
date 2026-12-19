@@ -4,11 +4,13 @@
 use clustivo_i18n::tr;
 use clustivo_types::SanitizerSeverity;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ProgressCircle, ScrollBar};
+use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar};
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, InspectorTab};
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, status_pill, view_header};
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, empty_state, score_ring, status_pill, view_header,
+};
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -95,12 +97,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .gap(14.0)
                     .center_y()
                     .shrink_by(0.0)
-                    .child(
-                        ProgressCircle::new(report.score as f32 / 100.0)
-                            .size(64.0)
-                            .label("Cluster Sanitizer Score")
-                            .build(k),
-                    )
+                    .child(score_ring(
+                        report.score as f32 / 100.0,
+                        64.0,
+                        score_colors.fg,
+                        k.c.icon_muted,
+                        "Cluster Sanitizer Score",
+                    ))
                     .child(
                         col()
                             .gap(4.0)

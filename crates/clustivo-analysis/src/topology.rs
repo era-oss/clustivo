@@ -793,18 +793,18 @@ fn place_tiered_namespace_box(
         }
         let mut y = start_y;
         for &idx in tier {
-            let nd = &graph[idx];
+            let node = &graph[idx];
             placed.push(TopologyNode {
-                id: nd.id.clone(),
-                key: nd.key.clone(),
+                id: node.id.clone(),
+                key: node.key.clone(),
                 x: col_x,
                 y,
                 w: NODE_W,
                 h: NODE_H,
                 group_id: Some(group_id.clone()),
-                health: nd.health,
-                badges: nd.badges.clone(),
-                in_blast_radius: nd.in_blast_radius,
+                health: node.health,
+                badges: node.badges.clone(),
+                in_blast_radius: node.in_blast_radius,
             });
             y += NODE_H + GAP_Y;
         }
@@ -871,9 +871,9 @@ fn layout_grouped(
 ) -> (Vec<TopologyNode>, Vec<TopologyGroupBox>) {
     let mut buckets: BTreeMap<String, Vec<NodeIndex>> = BTreeMap::new();
     for idx in graph.node_indices() {
-        let nd = &graph[idx];
-        let bucket = nd.gitops_owner.clone().unwrap_or_else(|| {
-            nd.key
+        let node = &graph[idx];
+        let bucket = node.gitops_owner.clone().unwrap_or_else(|| {
+            node.key
                 .namespace
                 .clone()
                 .map(|ns| format!("ns:{ns}"))
@@ -1036,18 +1036,18 @@ fn layout_force(
         .into_iter()
         .enumerate()
         .map(|(i, idx)| {
-            let nd = &graph[idx];
+            let node = &graph[idx];
             TopologyNode {
-                id: nd.id.clone(),
-                key: nd.key.clone(),
+                id: node.id.clone(),
+                key: node.key.clone(),
                 x: sanitize_coord(xs[i] + shift_x),
                 y: sanitize_coord(ys[i] + shift_y),
                 w: NODE_W,
                 h: NODE_H,
-                group_id: nd.key.namespace.clone().map(|ns| format!("ns:{ns}")),
-                health: nd.health,
-                badges: nd.badges.clone(),
-                in_blast_radius: nd.in_blast_radius,
+                group_id: node.key.namespace.clone().map(|ns| format!("ns:{ns}")),
+                health: node.health,
+                badges: node.badges.clone(),
+                in_blast_radius: node.in_blast_radius,
             }
         })
         .collect();
@@ -1075,18 +1075,18 @@ fn place_box_grid(
     for (pos, &idx) in idxs.iter().enumerate() {
         let col = pos % cols;
         let row = pos / cols;
-        let nd = &graph[idx];
+        let node = &graph[idx];
         placed.push(TopologyNode {
-            id: nd.id.clone(),
-            key: nd.key.clone(),
+            id: node.id.clone(),
+            key: node.key.clone(),
             x: start_x + (col as f32) * (NODE_W + GAP_X),
             y: start_y + (row as f32) * (NODE_H + GAP_Y),
             w: NODE_W,
             h: NODE_H,
             group_id: Some(group_id.to_owned()),
-            health: nd.health,
-            badges: nd.badges.clone(),
-            in_blast_radius: nd.in_blast_radius,
+            health: node.health,
+            badges: node.badges.clone(),
+            in_blast_radius: node.in_blast_radius,
         });
     }
 

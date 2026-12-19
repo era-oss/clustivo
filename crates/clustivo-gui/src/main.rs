@@ -173,6 +173,7 @@ fn main() {
     } else {
         match RealCoreBackend::new() {
             Ok(b) => {
+                b.apply_session_overrides(cli.kubeconfig.as_deref(), cli.read_only);
                 let gui = GuiState::new(b.profile(), b.config());
                 (Arc::new(b), gui)
             }
@@ -187,7 +188,7 @@ fn main() {
         }
     };
 
-    if let Some(kc) = cli.kubeconfig {
+    if use_demo && let Some(kc) = cli.kubeconfig {
         initial_gui
             .config
             .kubeconfig_paths

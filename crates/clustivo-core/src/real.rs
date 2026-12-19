@@ -111,6 +111,22 @@ impl RealCoreBackend {
         &self.store
     }
 
+    /// Applies transient CLI session overrides in memory (never persisted to disk or kubeconfig).
+    pub fn apply_session_overrides(
+        &self,
+        kubeconfig_path: Option<&std::path::Path>,
+        global_read_only: bool,
+    ) {
+        if let Ok(mut cfg) = self.config.write() {
+            if let Some(path) = kubeconfig_path {
+                cfg.kubeconfig_paths = vec![path.to_string_lossy().into_owned()];
+            }
+            if global_read_only {
+                cfg.global_read_only = true;
+            }
+        }
+    }
+
     #[must_use]
     pub fn keychain(&self) -> &Arc<dyn KeychainBackend> {
         &self.keychain
