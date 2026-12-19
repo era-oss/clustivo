@@ -7,7 +7,7 @@
 use clustivo_i18n::tr;
 use clustivo_types::{HealthLevel, SecurityReportKind};
 use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, SecuritySubTab};
@@ -29,13 +29,37 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .min_w(0.0)
         .child(
-            Button::new(tr(lang, "security.run_trivy"))
+            Button::new("Run Local Trivy CLI Scan")
                 .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let img = s
+                        .gui()
+                        .widgets
+                        .security_trivy_image_edit
+                        .text
+                        .trim()
+                        .to_owned();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RunLocalTrivyScan {
+                            target_image: (!img.is_empty()).then_some(img),
+                        },
+                    );
+                })
+                .build(k)
+                .key("security-run-trivy-cli-btn"),
+        )
+        .child(
+            Button::new("Refresh CRDs")
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunSecurityScan);
                 })
-                .build(k),
+                .build(k)
+                .key("security-refresh-crds-btn"),
         )
         .child(
             Button::new(tr(lang, "security.export_sarif"))
@@ -105,19 +129,65 @@ fn render_reports<S: GuiHost>(
     cs: Option<&crate::state::ClusterRuntimeState>,
     ctx: &ViewRenderCtx<'_, S>,
 ) -> El {
+    let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let dispatch = ctx.dispatch;
     let reports = cs.map(|c| c.security_reports.as_slice()).unwrap_or(&[]);
 
+    let scan_bar = card_shell(theme).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                TextInput::new(&gui.widgets.security_trivy_image_edit)
+                    .placeholder(
+                        "Container image (e.g. nginx:1.27) or leave blank to scan active YAML",
+                    )
+                    .label("Trivy CLI Image Target")
+                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.security_trivy_image_edit)
+                    .build(k)
+                    .grow(1.0)
+                    .min_w(200.0),
+            )
+            .child(
+                Button::new("Scan with Trivy CLI")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let img = s
+                            .gui()
+                            .widgets
+                            .security_trivy_image_edit
+                            .text
+                            .trim()
+                            .to_owned();
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RunLocalTrivyScan {
+                                target_image: (!img.is_empty()).then_some(img),
+                            },
+                        );
+                    })
+                    .build(k),
+            ),
+    );
+
     if reports.is_empty() {
-        return empty_state(
-            "No Security Reports Loaded",
-            "Click Run Trivy Scan or connect to a cluster with Trivy Operator CRDs.",
-            theme,
+        return col().w_full().min_w(0.0).gap(10.0).child(scan_bar).child(
+            empty_state(
+                "No Security Reports Loaded",
+                "Run a local Trivy CLI scan above or click Refresh CRDs to load Trivy Operator reports.",
+                theme,
+            ),
         );
     }
 
-    let mut list = col().w_full().min_w(0.0).gap(10.0);
+    let mut list = col().w_full().min_w(0.0).gap(10.0).child(scan_bar);
     for rep in reports {
         let health = if rep.critical > 0 {
             HealthLevel::Error

@@ -2,7 +2,9 @@
 //! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
 use clustivo_i18n::tr;
-use clustivo_types::{CloudProviderKind, Language, SidebarPersona, ThemeKind, UpdateChannel};
+use clustivo_types::{
+    CloudProviderKind, Language, SidebarPersona, ThemeKind, UpdateChannel, UpdateState,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
 
@@ -395,6 +397,19 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let k = &theme.kit;
     let dispatch = ctx.dispatch;
 
+    let mut proxy_list = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for p in &gui.config.network_profiles {
+        let secret_tag = if p.keychain_secret_ref.is_some() {
+            " · keychain"
+        } else {
+            ""
+        };
+        proxy_list = proxy_list.child(chip_pill(
+            &format!("{} [{}]{secret_tag}", p.name, p.id),
+            theme,
+        ));
+    }
+
     let proxy_card = card_shell(theme)
         .gap(8.0)
         .child(
@@ -419,6 +434,15 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(180.0),
                 )
                 .child(
+                    TextInput::new(&gui.widgets.settings_proxy_password_edit)
+                        .placeholder("Keychain password (optional)")
+                        .label("Proxy Keychain Password")
+                        .secure()
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_password_edit)
+                        .build(k)
+                        .w(180.0),
+                )
+                .child(
                     Button::new("Add Profile")
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
@@ -438,12 +462,100 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
         .child(
             text(format!(
-                "Configured profiles: {}",
+                "Configured profiles: {} (passwords stored via OS keychain refs, never plaintext TOML)",
                 gui.config.network_profiles.len()
             ))
             .font(k.ty.small)
-            .color(k.c.text_muted),
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        )
+        .child(proxy_list);
+
+    let mut cluster_net_card = card_shell(theme).gap(6.0).child(
+        text("Per-Cluster Network Profile Assignment")
+            .font(theme.ty_section)
+            .color(k.c.text_base),
+    );
+    if gui.cluster_order.is_empty() {
+        cluster_net_card = cluster_net_card.child(
+            text("Connect or load clusters to assign proxy/SSH profiles per cluster.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
         );
+    } else {
+        for cid in &gui.cluster_order {
+            let assigned = gui
+                .config
+                .cluster_overrides
+                .get(cid)
+                .and_then(|o| o.network_profile_id.as_deref());
+            let cid_direct = cid.clone();
+            let mut pills = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(gui.cluster_display_name(cid))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("Direct")
+                        .variant(if assigned.is_none() {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AssignClusterNetworkProfile {
+                                    cluster_id: cid_direct.clone(),
+                                    profile_id: None,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            for prof in &gui.config.network_profiles {
+                let cid_p = cid.clone();
+                let pid = prof.id.clone();
+                let is_sel = assigned == Some(prof.id.as_str());
+                pills = pills.child(
+                    Button::new(prof.name.clone())
+                        .variant(if is_sel {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AssignClusterNetworkProfile {
+                                    cluster_id: cid_p.clone(),
+                                    profile_id: Some(pid.clone()),
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            }
+            cluster_net_card = cluster_net_card.child(pills);
+        }
+    }
 
     let mut ssh_card = card_shell(theme).gap(6.0).child(
         row()
@@ -528,6 +640,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .w_full()
         .gap(10.0)
         .child(proxy_card)
+        .child(cluster_net_card)
         .child(ssh_card)
         .child(prom_card)
 }
@@ -538,7 +651,13 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let k = &theme.kit;
     let dispatch = ctx.dispatch;
 
-    let mut providers = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    let mut providers = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y();
     for (prov, label) in [
         (CloudProviderKind::AwsEks, "AWS EKS"),
         (CloudProviderKind::AzureAks, "Azure AKS"),
@@ -553,11 +672,22 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::DiscoverCloudClusters(prov));
+                    dispatch(s, tx, GuiAction::SetCloudProvider(prov));
                 })
                 .build(k),
         );
     }
+    let active_prov = gui.selected_cloud_provider;
+    providers = providers.child(spacer()).child(
+        Button::new("Discover Clusters")
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::DiscoverCloudClusters(active_prov));
+            })
+            .build(k)
+            .key("settings-cloud-discover-btn"),
+    );
 
     let mut card = card_shell(theme)
         .gap(8.0)
@@ -872,6 +1002,33 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         })
                         .build(k),
                 ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_preset_import_edit)
+                        .placeholder("/path/to/preset.toml or raw TOML")
+                        .label("Import Preset Path or TOML")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_preset_import_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Import Preset")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let input = s.gui().widgets.settings_preset_import_edit.text.clone();
+                            dispatch(s, tx, GuiAction::ImportWorkspacePreset(input));
+                        })
+                        .build(k)
+                        .key("settings-import-preset-btn"),
+                ),
         );
 
     let pricing_card = card_shell(theme)
@@ -973,13 +1130,108 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("settings-mcp-toggle-btn"),
                 ),
         )
+        .child(h_divider(k.c.border_muted))
         .child(
-            text(
-                "WASM Extensions: sandboxed capability-scoped ABI ready (0 extensions installed).",
-            )
-            .font(k.ty.small)
-            .color(k.c.text_muted),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(format!(
+                        "WASM Extensions ({} discovered)",
+                        gui.wasm_extensions.len()
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    Button::new("Refresh Extensions")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ListWasmExtensions);
+                        })
+                        .build(k)
+                        .key("settings-refresh-wasm-btn"),
+                ),
         );
+
+    let mut mcp_card = mcp_card;
+    if gui.wasm_extensions.is_empty() {
+        mcp_card = mcp_card.child(
+            text("No WASM extensions discovered under <config_dir>/extensions/.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for ext in &gui.wasm_extensions {
+            let mut caps = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+            caps = caps.child(status_pill(
+                &format!("ABI v{}", ext.abi_version),
+                if ext.valid {
+                    theme.k8s.running
+                } else {
+                    theme.k8s.failed
+                },
+                theme,
+            ));
+            for cap in &ext.capabilities {
+                caps = caps.child(chip_pill(cap, theme));
+            }
+            let mut ext_col = col()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            text(format!("{} v{}", ext.name, ext.version))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(120.0),
+                        )
+                        .child(status_pill(
+                            if ext.valid { "valid" } else { "invalid" },
+                            if ext.valid {
+                                theme.k8s.running
+                            } else {
+                                theme.k8s.failed
+                            },
+                            theme,
+                        )),
+                )
+                .child(caps);
+            if let Some(err) = &ext.error {
+                ext_col = ext_col.child(
+                    text(err.clone())
+                        .font(k.ty.small)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            mcp_card = mcp_card.child(ext_col);
+        }
+    }
 
     col()
         .w_full()
@@ -996,8 +1248,27 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let k = &theme.kit;
     let dispatch = ctx.dispatch;
     let us = &gui.config.update_settings;
+    let snap = &gui.update_status;
+    let is_downloading = matches!(gui.update_state, UpdateState::Downloading { .. });
 
-    card_shell(theme)
+    let fmt_ts = |ts: Option<i64>| -> String {
+        ts.map(|ms| format!("{}s ago", ((ctx.now_ms - ms).max(0)) / 1_000))
+            .unwrap_or_else(|| "never".to_owned())
+    };
+    let fmt_next = |ts: Option<i64>| -> String {
+        ts.map(|ms| {
+            let rem_mins = ((ms - ctx.now_ms).max(0)) / 60_000;
+            if rem_mins >= 60 {
+                format!("in {}h {}m", rem_mins / 60, rem_mins % 60)
+            } else {
+                format!("in {rem_mins}m")
+            }
+        })
+        .unwrap_or_else(|| "scheduled (12h)".to_owned())
+    };
+
+    let mut card = card_shell(theme)
+        .key("settings-updates-card")
         .gap(10.0)
         .child(
             row()
@@ -1013,6 +1284,21 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0),
                 )
                 .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
+                .child(status_pill(
+                    snap.install_origin.method_label(),
+                    k.c.info,
+                    theme,
+                ))
+                .child(
+                    Button::new("Open Update Modal")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenUpdateModal);
+                        })
+                        .build(k)
+                        .key("settings-open-update-modal-btn"),
+                )
                 .child(
                     Button::new("Check Now")
                         .variant(ButtonVariant::Submit)
@@ -1029,80 +1315,138 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .gap(6.0)
                 .flex_wrap()
                 .center_y()
-                .child(
-                    text("Channel:")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    Button::new("Stable")
-                        .variant(if us.channel == UpdateChannel::Stable {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Beta")
-                        .variant(if us.channel == UpdateChannel::Beta {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
-                        })
-                        .build(k),
-                ),
-        )
-        .child(
+                .child(chip_pill(
+                    &format!("Last checked: {}", fmt_ts(snap.last_checked_epoch_ms)),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!("Next check: {}", fmt_next(snap.next_check_epoch_ms)),
+                    theme,
+                )),
+        );
+
+    if let Some(warn) = &snap.signing_warning {
+        card = card.child(
             row()
                 .w_full()
-                .center_y()
-                .gap(8.0)
+                .min_w(0.0)
+                .padding(8.0)
+                .radius(6.0)
+                .fill(theme.k8s.pending.bg)
+                .border(1.0, theme.k8s.pending.border)
                 .child(
-                    text("Auto-Check Interval (12h ETag cache)")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base),
-                )
-                .child(spacer())
-                .child(
-                    Switch::new(us.auto_check)
-                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
-                        })
-                        .build(k)
-                        .label("Auto-check updates"),
+                    text(format!("Signing Warning: {warn}"))
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                 ),
-        )
-        .child(
+        );
+    }
+
+    if is_downloading {
+        card = card.child(
             row()
                 .w_full()
                 .gap(8.0)
                 .flex_wrap()
                 .center_y()
-                .child(chip_pill(
-                    &format!(
-                        "Skipped: {}",
-                        us.skipped_version.as_deref().unwrap_or("none")
-                    ),
-                    theme,
-                ))
+                .child(status_pill("Downloading update…", k.c.info, theme))
+                .child(spacer())
                 .child(
-                    Button::new("Reset Skipped")
-                        .variant(ButtonVariant::Ghost)
+                    Button::new("Cancel Download")
+                        .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .disabled(us.skipped_version.is_none())
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SkipUpdateVersion(String::new()));
+                            dispatch(s, tx, GuiAction::CancelUpdate);
                         })
-                        .build(k),
+                        .build(k)
+                        .key("settings-cancel-update-btn"),
                 ),
-        )
+        );
+    }
+
+    card.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text("Channel:")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(
+                Button::new("Stable")
+                    .variant(if us.channel == UpdateChannel::Stable {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new("Beta")
+                    .variant(if us.channel == UpdateChannel::Beta {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
+                    })
+                    .build(k),
+            ),
+    )
+    .child(
+        row()
+            .w_full()
+            .center_y()
+            .gap(8.0)
+            .child(
+                text("Auto-Check Interval (12h ETag cache)")
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base),
+            )
+            .child(spacer())
+            .child(
+                Switch::new(us.auto_check)
+                    .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+                    })
+                    .build(k)
+                    .label("Auto-check updates"),
+            ),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(chip_pill(
+                &format!(
+                    "Skipped: {}",
+                    us.skipped_version.as_deref().unwrap_or("none")
+                ),
+                theme,
+            ))
+            .child(
+                Button::new("Reset Skipped")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(us.skipped_version.is_none())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SkipUpdateVersion(String::new()));
+                    })
+                    .build(k),
+            ),
+    )
 }

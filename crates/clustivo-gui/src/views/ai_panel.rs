@@ -245,6 +245,101 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         msgs
     };
 
+    let active_agent_id = gui
+        .ai_selected_agent_id
+        .clone()
+        .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
+        .unwrap_or_else(|| "default".to_owned());
+    let remembered_model = gui
+        .ai_agent_models
+        .get(&active_agent_id)
+        .or(gui.config.ai_config.model.as_ref())
+        .cloned()
+        .unwrap_or_else(|| "default".to_owned());
+
+    let mut model_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(
+            &format!("Model ({active_agent_id}): {remembered_model}"),
+            theme,
+        ));
+    for preset in [
+        "default",
+        "claude-sonnet-4",
+        "gpt-4o",
+        "gemini-2.5-pro",
+        "llama3.2",
+    ] {
+        let is_active = remembered_model == preset;
+        let aid = active_agent_id.clone();
+        let m = preset.to_owned();
+        model_bar = model_bar.child(
+            Button::new(preset)
+                .variant(if is_active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SelectAiAgentModel {
+                            agent_id: aid.clone(),
+                            model: m.clone(),
+                        },
+                    );
+                })
+                .build(k),
+        );
+    }
+    let aid_custom = active_agent_id.clone();
+    let aid_custom_btn = active_agent_id.clone();
+    model_bar = model_bar
+        .child(
+            TextInput::new(&gui.widgets.ai_model_edit)
+                .placeholder("custom model id")
+                .label("Custom Model")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_model_edit)
+                .on_submit(move |s: &mut S, tx: &mut Tx| {
+                    let model = s.gui().widgets.ai_model_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SelectAiAgentModel {
+                            agent_id: aid_custom.clone(),
+                            model,
+                        },
+                    );
+                })
+                .build(k)
+                .w(150.0),
+        )
+        .child(
+            Button::new("Save Model")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let model = s.gui().widgets.ai_model_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SelectAiAgentModel {
+                            agent_id: aid_custom_btn.clone(),
+                            model,
+                        },
+                    );
+                })
+                .build(k)
+                .key("ai-save-model-btn"),
+        );
+
     let body = col()
         .w_full()
         .min_w(0.0)
@@ -252,6 +347,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(12.0)
         .child(header)
         .child(agent_bar)
+        .child(model_bar)
         .child(h_divider(k.c.border_weak))
         .child(prompt_bar)
         .child(tools_row)

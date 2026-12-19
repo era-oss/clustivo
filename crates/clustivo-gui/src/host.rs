@@ -2956,6 +2956,36 @@ pub fn apply_action_local_with_io(
                 ));
             }
         }
+        GuiAction::RunLocalTrivyScan { target_image } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let cleaned_image = target_image
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned);
+                let manifest_yaml = if cleaned_image.is_none() {
+                    let y = gui.inspector.yaml.trim();
+                    (!y.is_empty()).then(|| y.to_owned())
+                } else {
+                    None
+                };
+                cmds.push((
+                    TaskSlot::SecurityScan,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunTrivyScan {
+                        cluster_id: cid,
+                        target_image: cleaned_image,
+                        manifest_yaml,
+                        include_sbom: true,
+                    },
+                ));
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    "Trivy CLI",
+                    "Started local Trivy CLI vulnerability & SBOM scan.",
+                );
+            }
+        }
         GuiAction::SendAiPrompt(prompt) => {
             if !prompt.trim().is_empty() {
                 gui.ai_messages.push(("user".to_owned(), prompt.clone()));
@@ -3052,6 +3082,71 @@ pub fn apply_action_local_with_io(
                 gui.widgets.helm_dry_run_values_edit = rune::TextEdit::new(yaml);
             }
             gui.bump_revision();
+        }
+        GuiAction::HelmInstallChart {
+            release_name,
+            chart_ref,
+            values_yaml,
+            version,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let ns = gui
+                    .selected_single_namespace()
+                    .unwrap_or_else(|| "default".to_owned());
+                let rel = if release_name.trim().is_empty() {
+                    chart_ref
+                        .split('/')
+                        .next_back()
+                        .unwrap_or("release")
+                        .to_owned()
+                } else {
+                    release_name.trim().to_owned()
+                };
+                let spec = clustivo_types::HelmInstallSpec {
+                    cluster_id: cid,
+                    namespace: ns,
+                    release_name: rel,
+                    chart_ref: chart_ref.trim().to_owned(),
+                    version: version.filter(|v| !v.trim().is_empty()),
+                    values_yaml,
+                    create_namespace: true,
+                    dry_run: false,
+                };
+                if let Ok(Some(cmd)) = gui.request_mutation(ConfirmActionKind::HelmInstall(spec)) {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+                gui.bump_revision();
+            }
+        }
+        GuiAction::HelmUpgradeRelease {
+            release_name,
+            chart_ref,
+            values_yaml,
+            version,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let ns = gui
+                    .helm_selected_release
+                    .as_ref()
+                    .filter(|(_, n)| n == release_name.trim())
+                    .map(|(ns, _)| ns.clone())
+                    .or_else(|| gui.selected_single_namespace())
+                    .unwrap_or_else(|| "default".to_owned());
+                let spec = clustivo_types::HelmUpgradeSpec {
+                    cluster_id: cid,
+                    namespace: ns,
+                    release_name: release_name.trim().to_owned(),
+                    chart_ref: chart_ref.trim().to_owned(),
+                    version: version.filter(|v| !v.trim().is_empty()),
+                    values_yaml,
+                    atomic: true,
+                    dry_run: false,
+                };
+                if let Ok(Some(cmd)) = gui.request_mutation(ConfirmActionKind::HelmUpgrade(spec)) {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+                gui.bump_revision();
+            }
         }
         GuiAction::OpenArgoSyncDialog => {
             gui.argo_sync_dialog_open = true;
@@ -3196,15 +3291,66 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::ToggleTopologyTrafficOverlay => {
             gui.topology_traffic_overlay = !gui.topology_traffic_overlay;
+            if gui.topology_traffic_overlay
+                && let Some(cid) = gui.active_cluster.clone()
+            {
+                cmds.push((
+                    TaskSlot::TrafficOverlay,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::FetchTrafficOverlay {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
             gui.push_toast(
                 GuiToastLevel::Info,
                 "Traffic Overlay",
                 if gui.topology_traffic_overlay {
-                    "Hubble/Istio RPS & error-rate edge overlay enabled (read-only)."
+                    "Fetching Hubble/Istio RPS & error-rate edge metrics (read-only)."
                 } else {
                     "Traffic overlay hidden."
                 },
             );
+            gui.bump_revision();
+        }
+        GuiAction::HoverTopologyNode(node_id) => {
+            if gui.topology_hovered_node_id != node_id {
+                gui.topology_hovered_node_id = node_id;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SelectTopologyNode(node_id) => {
+            gui.topology_selected_node_id = node_id;
+            gui.bump_revision();
+        }
+        GuiAction::OpenTopologyNodeInNewTab(key) => {
+            let next_id = format!("tab-{}", gui.workspace_tabs.len() + 1);
+            let title = format!("{}/{}", key.kind.kind, key.name);
+            gui.workspace_tabs.push(crate::state::WorkspaceTab {
+                id: next_id.clone(),
+                title,
+                view: ActiveView::Workloads,
+                kind: key.kind.clone(),
+                cluster_id: Some(key.cluster_id.clone()),
+            });
+            gui.active_tab_id = next_id;
+            gui.active_view = ActiveView::Workloads;
+            gui.active_kind = key.kind.clone();
+            gui.selected_key = Some(key.clone());
+            gui.inspector.open = true;
+            gui.inspector.key = Some(key.clone());
+            gui.inspector.tab = InspectorTab::Overview;
+            gui.widgets.inspector_pane.set_open(true);
+            let strip = gui.inspector.strip_managed_fields;
+            cmds.push((
+                TaskSlot::ResourceInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::FetchResourceFull {
+                    key,
+                    strip_managed_fields: strip,
+                },
+            ));
             gui.bump_revision();
         }
         GuiAction::ExportTopologySvg => {
@@ -3226,15 +3372,32 @@ pub fn apply_action_local_with_io(
             }
         }
         GuiAction::ExportTopologyPng => {
-            if let Some(graph) = gui.active_cluster_state().and_then(|c| c.topology.as_ref()) {
-                let svg = crate::state::export_topology_svg(graph);
-                perform_atomic_export(
-                    gui,
-                    "Topology Map",
-                    "clustivo-topology-snapshot.svg",
-                    svg.as_bytes(),
-                    live_os_io,
-                );
+            if let Some(cs) = gui.active_cluster_state()
+                && let Some(graph) = cs.topology.as_ref()
+            {
+                let traffic = if gui.topology_traffic_overlay {
+                    cs.traffic_edges.as_slice()
+                } else {
+                    &[]
+                };
+                match crate::state::export_topology_png(graph, traffic) {
+                    Ok(png_bytes) => {
+                        perform_atomic_export(
+                            gui,
+                            "Topology PNG",
+                            "clustivo-topology-snapshot.png",
+                            &png_bytes,
+                            live_os_io,
+                        );
+                    }
+                    Err(err) => {
+                        gui.push_toast(
+                            GuiToastLevel::Error,
+                            "Topology PNG",
+                            format!("PNG export failed: {err}"),
+                        );
+                    }
+                }
             } else {
                 gui.push_toast(
                     GuiToastLevel::Warn,
@@ -3474,11 +3637,18 @@ pub fn apply_action_local_with_io(
                         },
                     ));
                 }
-                crate::state::SettingsSubTab::Ecosystem if gui.mcp_status.is_none() => {
+                crate::state::SettingsSubTab::Ecosystem => {
+                    if gui.mcp_status.is_none() {
+                        cmds.push((
+                            TaskSlot::McpServer,
+                            SpawnPolicy::IgnoreIfRunning,
+                            CoreCommand::McpServerStatus,
+                        ));
+                    }
                     cmds.push((
-                        TaskSlot::McpServer,
+                        TaskSlot::WasmExtensions,
                         SpawnPolicy::IgnoreIfRunning,
-                        CoreCommand::McpServerStatus,
+                        CoreCommand::ListWasmExtensions,
                     ));
                 }
                 _ => {}
@@ -3531,6 +3701,13 @@ pub fn apply_action_local_with_io(
                         username: None,
                     }
                 };
+                let has_password = !gui.widgets.settings_proxy_password_edit.text.is_empty();
+                let keychain_secret_ref = has_password.then(|| format!("clustivo:proxy:{id}"));
+                if has_password {
+                    use zeroize::Zeroize;
+                    gui.widgets.settings_proxy_password_edit.text.zeroize();
+                    gui.widgets.settings_proxy_password_edit = rune::TextEdit::new("");
+                }
                 gui.config
                     .network_profiles
                     .push(clustivo_types::NetworkProfile {
@@ -3542,16 +3719,41 @@ pub fn apply_action_local_with_io(
                         },
                         transport,
                         no_proxy: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
-                        keychain_secret_ref: None,
+                        keychain_secret_ref,
                     });
                 gui.settings_dirty = true;
                 gui.push_toast(
                     GuiToastLevel::Success,
                     "Network Profile",
-                    "Added proxy profile (click Save to persist).",
+                    if has_password {
+                        "Added proxy profile with keychain secret ref (never stored plaintext in TOML)."
+                    } else {
+                        "Added proxy profile (click Save to persist)."
+                    },
                 );
                 gui.bump_revision();
             }
+        }
+        GuiAction::AssignClusterNetworkProfile {
+            cluster_id,
+            profile_id,
+        } => {
+            let entry = gui.config.cluster_overrides.entry(cluster_id).or_default();
+            entry.network_profile_id = profile_id;
+            gui.settings_dirty = true;
+            gui.push_toast(
+                GuiToastLevel::Success,
+                "Network Profile",
+                "Updated cluster network profile assignment (click Save to persist).",
+            );
+            gui.bump_revision();
+        }
+        GuiAction::ListWasmExtensions => {
+            cmds.push((
+                TaskSlot::WasmExtensions,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListWasmExtensions,
+            ));
         }
         GuiAction::SetCloudProvider(p) => {
             gui.selected_cloud_provider = p;
@@ -3694,8 +3896,28 @@ pub fn apply_action_local_with_io(
                 CoreCommand::ExportWorkspacePreset { name: clean },
             ));
         }
-        GuiAction::ImportWorkspacePreset(toml_content) => {
-            if !toml_content.trim().is_empty() {
+        GuiAction::ImportWorkspacePreset(input) => {
+            let trimmed = input.trim();
+            if !trimmed.is_empty() {
+                let toml_content = if live_os_io
+                    && trimmed.ends_with(".toml")
+                    && !trimmed.contains('\n')
+                    && std::path::Path::new(trimmed).is_file()
+                {
+                    match std::fs::read_to_string(trimmed) {
+                        Ok(content) => content,
+                        Err(err) => {
+                            gui.push_toast(
+                                GuiToastLevel::Error,
+                                "Preset Import",
+                                format!("Failed to read `{trimmed}`: {err}"),
+                            );
+                            return cmds;
+                        }
+                    }
+                } else {
+                    input
+                };
                 cmds.push((
                     TaskSlot::Presets,
                     SpawnPolicy::ReplacePrevious,
@@ -3711,8 +3933,26 @@ pub fn apply_action_local_with_io(
             ));
         }
         GuiAction::SelectAiAgent(agent_id) => {
+            let remembered = gui.ai_agent_models.get(&agent_id).cloned();
             gui.ai_selected_agent_id = Some(agent_id);
+            if let Some(m) = remembered {
+                gui.config.ai_config.model = Some(m.clone());
+                gui.widgets.ai_model_edit = rune::TextEdit::new(m);
+            }
             gui.bump_revision();
+        }
+        GuiAction::SelectAiAgentModel { agent_id, model } => {
+            let trimmed = model.trim().to_owned();
+            if !trimmed.is_empty() {
+                gui.ai_agent_models
+                    .insert(agent_id.clone(), trimmed.clone());
+                if gui.ai_selected_agent_id.as_deref() == Some(agent_id.as_str()) {
+                    gui.config.ai_config.model = Some(trimmed.clone());
+                }
+                gui.widgets.ai_model_edit = rune::TextEdit::new(trimmed);
+                gui.settings_dirty = true;
+                gui.bump_revision();
+            }
         }
         GuiAction::ApproveAiAction(proposal_id) => {
             cmds.push((

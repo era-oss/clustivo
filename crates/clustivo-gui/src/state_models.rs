@@ -564,6 +564,276 @@ pub fn export_topology_svg(graph: &clustivo_types::TopologyGraph) -> String {
     svg
 }
 
+/// Rasterizes a [`clustivo_types::TopologyGraph`] into real RGBA PNG bytes (`\x89PNG\r\n\x1a\n`)
+/// with group frames, directional edges + arrowheads, health-bordered node cards, and optional
+/// traffic-overlay indicators (`F-11.4`, `F-11.10`).
+#[cfg(feature = "rune-ui")]
+pub fn export_topology_png(
+    graph: &clustivo_types::TopologyGraph,
+    traffic_edges: &[clustivo_types::TrafficEdgeMetric],
+) -> Result<Vec<u8>, String> {
+    let mut max_x = 960.0_f32;
+    let mut max_y = 540.0_f32;
+    for n in &graph.nodes {
+        max_x = max_x.max(n.x + n.w.max(176.0) + 48.0);
+        max_y = max_y.max(n.y + n.h.max(62.0) + 48.0);
+    }
+    for g in &graph.groups {
+        max_x = max_x.max(g.x + g.w + 32.0);
+        max_y = max_y.max(g.y + g.h + 32.0);
+    }
+    let natural_w = max_x.ceil().max(640.0);
+    let natural_h = max_y.ceil().max(360.0);
+    let scale = (2048.0 / natural_w).min(1536.0 / natural_h).min(1.0);
+    let img_w = ((natural_w * scale).ceil() as u32).clamp(320, 2048);
+    let img_h = ((natural_h * scale).ceil() as u32).clamp(200, 1536);
+
+    let mut img = image::RgbaImage::from_pixel(img_w, img_h, image::Rgba([0x0d, 0x11, 0x17, 0xff]));
+
+    let sx = |x: f32| (x * scale).round() as i32;
+    let sy = |y: f32| (y * scale).round() as i32;
+
+    let blend_px = |buf: &mut image::RgbaImage, x: i32, y: i32, col: [u8; 4]| {
+        if x < 0 || y < 0 || x >= buf.width() as i32 || y >= buf.height() as i32 {
+            return;
+        }
+        let p = buf.get_pixel_mut(x as u32, y as u32);
+        let a = col[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        p.0[0] = (col[0] as f32 * a + p.0[0] as f32 * inv).round() as u8;
+        p.0[1] = (col[1] as f32 * a + p.0[1] as f32 * inv).round() as u8;
+        p.0[2] = (col[2] as f32 * a + p.0[2] as f32 * inv).round() as u8;
+        p.0[3] = 0xff;
+    };
+
+    let fill_rect = |buf: &mut image::RgbaImage, x0: i32, y0: i32, w: i32, h: i32, col: [u8; 4]| {
+        let x_start = x0.max(0);
+        let y_start = y0.max(0);
+        let x_end = (x0 + w).min(buf.width() as i32);
+        let y_end = (y0 + h).min(buf.height() as i32);
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                blend_px(buf, x, y, col);
+            }
+        }
+    };
+
+    let stroke_rect = |buf: &mut image::RgbaImage,
+                       x0: i32,
+                       y0: i32,
+                       w: i32,
+                       h: i32,
+                       thickness: i32,
+                       col: [u8; 4]| {
+        let t = thickness.max(1);
+        fill_rect(buf, x0, y0, w, t, col);
+        fill_rect(buf, x0, y0 + h - t, w, t, col);
+        fill_rect(buf, x0, y0, t, h, col);
+        fill_rect(buf, x0 + w - t, y0, t, h, col);
+    };
+
+    let draw_line = |buf: &mut image::RgbaImage,
+                     x0: f32,
+                     y0: f32,
+                     x1: f32,
+                     y1: f32,
+                     col: [u8; 4],
+                     radius: i32| {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let px = (x0 + dx * t).round() as i32;
+            let py = (y0 + dy * t).round() as i32;
+            for oy in -radius..=radius {
+                for ox in -radius..=radius {
+                    blend_px(buf, px + ox, py + oy, col);
+                }
+            }
+        }
+    };
+
+    // Draw group frames
+    for g in &graph.groups {
+        let x0 = sx(g.x);
+        let y0 = sy(g.y);
+        let w = (g.w * scale).round().max(12.0) as i32;
+        let h = (g.h * scale).round().max(12.0) as i32;
+        fill_rect(&mut img, x0, y0, w, h, [0x16, 0x1b, 0x22, 0xb0]);
+        stroke_rect(&mut img, x0, y0, w, h, 1, [0x30, 0x36, 0x3d, 0xff]);
+    }
+
+    struct NodeRect<'a> {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        name: &'a str,
+        ns: Option<&'a str>,
+    }
+
+    let pos: std::collections::HashMap<&str, NodeRect<'_>> = graph
+        .nodes
+        .iter()
+        .map(|n| {
+            (
+                n.id.as_str(),
+                NodeRect {
+                    x: n.x,
+                    y: n.y,
+                    w: n.w.max(176.0),
+                    h: n.h.max(62.0),
+                    name: n.key.name.as_str(),
+                    ns: n.key.namespace.as_deref(),
+                },
+            )
+        })
+        .collect();
+
+    // Draw directional edges with arrowheads (plus traffic badge pill markers when present)
+    for e in &graph.edges {
+        let (Some(from_r), Some(to_r)) = (pos.get(e.from.as_str()), pos.get(e.to.as_str())) else {
+            continue;
+        };
+        let (fx, fy, fw, fh, fnm, fns) = (
+            from_r.x,
+            from_r.y,
+            from_r.w,
+            from_r.h,
+            from_r.name,
+            from_r.ns,
+        );
+        let (tx, ty, tw, tnm, tns) = (to_r.x, to_r.y, to_r.w, to_r.name, to_r.ns);
+        let metric = match_traffic_edge(traffic_edges, fnm, fns, tnm, tns);
+        let col = if let Some(m) = metric {
+            if m.error_rate_percent >= 1.0 {
+                [0xf8, 0x51, 0x49, 0xe8]
+            } else {
+                [0x58, 0xa6, 0xff, 0xe8]
+            }
+        } else {
+            match e.relation {
+                clustivo_types::TopologyRelationKind::Owner => [0x58, 0xa6, 0xff, 0xd8],
+                clustivo_types::TopologyRelationKind::Route => [0x3f, 0xb9, 0x50, 0xd8],
+                clustivo_types::TopologyRelationKind::Selector => [0xd2, 0x99, 0x22, 0xd8],
+                clustivo_types::TopologyRelationKind::Mount => [0xa3, 0x71, 0xf7, 0xd8],
+                clustivo_types::TopologyRelationKind::Rbac => [0xf8, 0x51, 0x49, 0xd8],
+                clustivo_types::TopologyRelationKind::NetPol => [0x39, 0xc5, 0xcf, 0xd8],
+                clustivo_types::TopologyRelationKind::Bridged => [0xf0, 0xf6, 0xfc, 0xd8],
+            }
+        };
+        let p0x = (fx + fw * 0.5) * scale;
+        let p0y = (fy + fh) * scale;
+        let p1x = (tx + tw * 0.5) * scale;
+        let p1y = ty * scale;
+        let my = (p0y + p1y) * 0.5;
+        draw_line(&mut img, p0x, p0y, p0x, my, col, 1);
+        draw_line(&mut img, p0x, my, p1x, my, col, 1);
+        draw_line(&mut img, p1x, my, p1x, p1y, col, 1);
+
+        // Arrowhead at target
+        let arrow = 6.0_f32;
+        draw_line(&mut img, p1x, p1y, p1x - 4.0, p1y - arrow, col, 0);
+        draw_line(&mut img, p1x, p1y, p1x + 4.0, p1y - arrow, col, 0);
+
+        if let Some(m) = metric {
+            let bx = ((p0x + p1x) * 0.5).round() as i32 - 20;
+            let by = my.round() as i32 - 7;
+            let bg = if m.error_rate_percent >= 1.0 {
+                [0x49, 0x16, 0x1a, 0xff]
+            } else {
+                [0x13, 0x26, 0x3b, 0xff]
+            };
+            fill_rect(&mut img, bx, by, 40, 14, bg);
+            stroke_rect(&mut img, bx, by, 40, 14, 1, col);
+        }
+    }
+
+    // Draw node cards with health accent header bars
+    for n in &graph.nodes {
+        let x0 = sx(n.x);
+        let y0 = sy(n.y);
+        let w = (n.w.max(176.0) * scale).round().max(24.0) as i32;
+        let h = (n.h.max(62.0) * scale).round().max(16.0) as i32;
+        let border = if n.in_blast_radius {
+            [0xf8, 0x51, 0x49, 0xff]
+        } else {
+            match n.health {
+                clustivo_types::HealthLevel::Healthy => [0x3f, 0xb9, 0x50, 0xff],
+                clustivo_types::HealthLevel::Warning | clustivo_types::HealthLevel::Pending => {
+                    [0xd2, 0x99, 0x22, 0xff]
+                }
+                clustivo_types::HealthLevel::Error => [0xf8, 0x51, 0x49, 0xff],
+                clustivo_types::HealthLevel::Unknown => [0x6e, 0x76, 0x81, 0xff],
+            }
+        };
+        fill_rect(&mut img, x0, y0, w, h, [0x1c, 0x21, 0x28, 0xff]);
+        stroke_rect(
+            &mut img,
+            x0,
+            y0,
+            w,
+            h,
+            if n.in_blast_radius { 2 } else { 1 },
+            border,
+        );
+        // Health dot + kind/name bars representing text lines cleanly
+        fill_rect(&mut img, x0 + 8, y0 + 10, 7, 7, border);
+        let kind_bar_w = ((n.key.kind.kind.len() as i32) * 5).clamp(24, (w - 30).max(24));
+        fill_rect(&mut img, x0 + 20, y0 + 11, kind_bar_w, 5, border);
+        let name_bar_w = ((n.key.name.len() as i32) * 6).clamp(32, (w - 20).max(32));
+        fill_rect(
+            &mut img,
+            x0 + 8,
+            y0 + (h / 2).max(22),
+            name_bar_w,
+            6,
+            [0xe6, 0xed, 0xf3, 0xff],
+        );
+    }
+
+    let mut out = Vec::with_capacity(16 * 1024);
+    let encoder = image::codecs::png::PngEncoder::new(&mut out);
+    image::ImageEncoder::write_image(
+        encoder,
+        img.as_raw(),
+        img_w,
+        img_h,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(|e| format!("failed to encode topology PNG: {e}"))?;
+    Ok(out)
+}
+
+/// Matches a topology edge `(from_name, from_ns) -> (to_name, to_ns)` against live Hubble/Istio
+/// [`clustivo_types::TrafficEdgeMetric`] samples (`F-11.10`).
+#[must_use]
+pub fn match_traffic_edge<'a>(
+    metrics: &'a [clustivo_types::TrafficEdgeMetric],
+    from_name: &str,
+    from_ns: Option<&str>,
+    to_name: &str,
+    to_ns: Option<&str>,
+) -> Option<&'a clustivo_types::TrafficEdgeMetric> {
+    let workload_matches = |node_name: &str, metric_wl: &str| {
+        node_name == metric_wl
+            || node_name.starts_with(&format!("{metric_wl}-"))
+            || metric_wl.starts_with(&format!("{node_name}-"))
+            || node_name.contains(metric_wl)
+    };
+    let ns_matches = |node_ns: Option<&str>, metric_ns: Option<&str>| match (node_ns, metric_ns) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    metrics.iter().find(|m| {
+        workload_matches(from_name, &m.source_workload)
+            && workload_matches(to_name, &m.target_workload)
+            && ns_matches(from_ns, m.source_namespace.as_deref())
+            && ns_matches(to_ns, m.target_namespace.as_deref())
+    })
+}
+
 /// Default Kubernetes PromQL snippets pre-seeded for the Explorer (`F-10.7`).
 #[must_use]
 pub fn default_promql_snippets() -> Vec<clustivo_types::SavedPromQlSnippet> {

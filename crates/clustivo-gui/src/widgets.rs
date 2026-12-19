@@ -55,11 +55,15 @@ pub struct GuiWidgets {
     pub helm_repo_url_edit: TextEdit,
     pub helm_chart_search_edit: TextEdit,
     pub helm_dry_run_values_edit: TextEdit,
+    pub helm_install_release_edit: TextEdit,
     pub argo_sync_rev_edit: TextEdit,
     pub snapshot_label_edit: TextEdit,
+    pub security_trivy_image_edit: TextEdit,
+    pub ai_model_edit: TextEdit,
     pub settings_prom_url_edit: TextEdit,
     pub settings_prom_org_edit: TextEdit,
     pub settings_proxy_url_edit: TextEdit,
+    pub settings_proxy_password_edit: TextEdit,
     pub settings_cpu_price_edit: TextEdit,
     pub settings_mem_price_edit: TextEdit,
     pub settings_gpu_price_edit: TextEdit,
@@ -70,6 +74,7 @@ pub struct GuiWidgets {
     pub settings_ext_link_name_edit: TextEdit,
     pub settings_ext_link_url_edit: TextEdit,
     pub settings_preset_name_edit: TextEdit,
+    pub settings_preset_import_edit: TextEdit,
     // Round 2 Inspector: Node Taint/Label Editor, Bidirectional Form, Local Drift Diff
     pub node_label_key_edit: TextEdit,
     pub node_label_val_edit: TextEdit,
@@ -139,11 +144,15 @@ impl Default for GuiWidgets {
             helm_repo_url_edit: TextEdit::new("https://charts.bitnami.com/bitnami"),
             helm_chart_search_edit: TextEdit::new("nginx"),
             helm_dry_run_values_edit: TextEdit::new("replicaCount: 2\n"),
+            helm_install_release_edit: TextEdit::new(""),
             argo_sync_rev_edit: TextEdit::new("HEAD"),
             snapshot_label_edit: TextEdit::new("pre-deploy"),
+            security_trivy_image_edit: TextEdit::new(""),
+            ai_model_edit: TextEdit::new(""),
             settings_prom_url_edit: TextEdit::new("https://prometheus.internal:9090"),
             settings_prom_org_edit: TextEdit::new("tenant-prod"),
             settings_proxy_url_edit: TextEdit::new("socks5://127.0.0.1:1080"),
+            settings_proxy_password_edit: TextEdit::new(""),
             settings_cpu_price_edit: TextEdit::new("0.042"),
             settings_mem_price_edit: TextEdit::new("0.005"),
             settings_gpu_price_edit: TextEdit::new("1.15"),
@@ -156,6 +165,7 @@ impl Default for GuiWidgets {
                 "https://grafana.local/explore?ns={namespace}&pod={pod}",
             ),
             settings_preset_name_edit: TextEdit::new("team-default"),
+            settings_preset_import_edit: TextEdit::new(""),
             node_label_key_edit: TextEdit::new(""),
             node_label_val_edit: TextEdit::new(""),
             node_taint_key_edit: TextEdit::new(""),
@@ -181,5 +191,6 @@ impl Drop for GuiWidgets {
     fn drop(&mut self) {
         self.secret_edit_scratch.zeroize();
         self.secret_new_val_edit.text.zeroize();
+        self.settings_proxy_password_edit.text.zeroize();
     }
 }

@@ -635,6 +635,32 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .flex_wrap()
                 .center_y()
                 .child(
+                    TextInput::new(&gui.widgets.helm_install_release_edit)
+                        .placeholder("Release name for Install/Upgrade (defaults to chart name)")
+                        .label("Release Name")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_install_release_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.helm_dry_run_values_edit)
+                        .placeholder("values.yaml overrides (e.g. replicaCount: 2)")
+                        .label("Values YAML")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_dry_run_values_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
                     TextInput::new(&gui.widgets.helm_chart_search_edit)
                         .placeholder("Search charts (e.g. nginx, postgres)")
                         .label("Search Charts")
@@ -664,6 +690,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         repos_row = repos_row.child(chip_pill(&format!("{} ({})", r.name, r.url), theme));
     }
 
+    let read_only = gui.is_read_only(None);
     let mut hits_col = col().w_full().min_w(0.0).gap(6.0);
     if gui.helm_chart_hits.is_empty() {
         hits_col = hits_col.child(empty_state(
@@ -676,7 +703,13 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let chart_ref = format!("{}/{}", hit.repo_name, hit.chart_name);
             let ref_readme = chart_ref.clone();
             let ref_dry = chart_ref.clone();
+            let ref_install = chart_ref.clone();
+            let ref_upgrade = chart_ref.clone();
+            let install_ver = hit.chart_version.clone();
+            let upgrade_ver = hit.chart_version.clone();
             let release_name = hit.chart_name.clone();
+            let release_install = hit.chart_name.clone();
+            let release_upgrade = hit.chart_name.clone();
             hits_col = hits_col.child(
                 card_shell(theme)
                     .gap(4.0)
@@ -710,7 +743,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             )
                             .child(
                                 Button::new("Dry-Run Diff")
-                                    .variant(ButtonVariant::Submit)
+                                    .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
                                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                         let vals =
@@ -726,6 +759,74 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                         );
                                     })
                                     .build(k),
+                            )
+                            .child(
+                                Button::new("Install Chart")
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(read_only)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        let custom = s
+                                            .gui()
+                                            .widgets
+                                            .helm_install_release_edit
+                                            .text
+                                            .trim()
+                                            .to_owned();
+                                        let rel = if custom.is_empty() {
+                                            release_install.clone()
+                                        } else {
+                                            custom
+                                        };
+                                        let vals =
+                                            s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::HelmInstallChart {
+                                                release_name: rel,
+                                                chart_ref: ref_install.clone(),
+                                                values_yaml: vals,
+                                                version: Some(install_ver.clone()),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!("helm-install-btn-{}", hit.chart_name)),
+                            )
+                            .child(
+                                Button::new("Upgrade Release")
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(read_only)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        let custom = s
+                                            .gui()
+                                            .widgets
+                                            .helm_install_release_edit
+                                            .text
+                                            .trim()
+                                            .to_owned();
+                                        let rel = if custom.is_empty() {
+                                            release_upgrade.clone()
+                                        } else {
+                                            custom
+                                        };
+                                        let vals =
+                                            s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::HelmUpgradeRelease {
+                                                release_name: rel,
+                                                chart_ref: ref_upgrade.clone(),
+                                                values_yaml: vals,
+                                                version: Some(upgrade_ver.clone()),
+                                            },
+                                        );
+                                    })
+                                    .build(k)
+                                    .key(format!("helm-upgrade-btn-{}", hit.chart_name)),
                             ),
                     )
                     .child(
@@ -806,6 +907,89 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(h_divider(k.c.border_muted))
                 .child(schema_form);
         }
+        let rd_chart_ref = readme.chart_ref.clone();
+        let rd_chart_ref_up = readme.chart_ref.clone();
+        let rd_rel_default = readme
+            .chart_ref
+            .split('/')
+            .next_back()
+            .unwrap_or("release")
+            .to_owned();
+        let rd_rel_default_up = rd_rel_default.clone();
+        readme_card = readme_card.child(h_divider(k.c.border_muted)).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    Button::new("Install with Schema Values")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(read_only)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let custom = s
+                                .gui()
+                                .widgets
+                                .helm_install_release_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            let rel = if custom.is_empty() {
+                                rd_rel_default.clone()
+                            } else {
+                                custom
+                            };
+                            let vals = s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::HelmInstallChart {
+                                    release_name: rel,
+                                    chart_ref: rd_chart_ref.clone(),
+                                    values_yaml: vals,
+                                    version: None,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("helm-schema-install-btn"),
+                )
+                .child(
+                    Button::new("Upgrade with Schema Values")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(read_only)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let custom = s
+                                .gui()
+                                .widgets
+                                .helm_install_release_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            let rel = if custom.is_empty() {
+                                rd_rel_default_up.clone()
+                            } else {
+                                custom
+                            };
+                            let vals = s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::HelmUpgradeRelease {
+                                    release_name: rel,
+                                    chart_ref: rd_chart_ref_up.clone(),
+                                    values_yaml: vals,
+                                    version: None,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("helm-schema-upgrade-btn"),
+                ),
+        );
         preview_col = preview_col.child(readme_card);
     }
 
@@ -984,6 +1168,9 @@ fn render_detail_pane<S: GuiHost>(
         "SafetyGuard"
     };
 
+    let up_rel = rel.name.clone();
+    let up_chart = rel.chart_name.clone();
+    let up_ver = rel.chart_version.clone();
     let rb_cid = cs.entry.cluster_id.clone();
     let rb_ns = rel.namespace.clone();
     let rb_name = rel.name.clone();
@@ -1016,6 +1203,27 @@ fn render_detail_pane<S: GuiHost>(
                 )
                 .child(chip_pill(&format!("Rev {rev_from} vs Rev {rev_to}"), theme))
                 .child(spacer())
+                .child(
+                    Button::new("Upgrade Release")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(read_only)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let vals = s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::HelmUpgradeRelease {
+                                    release_name: up_rel.clone(),
+                                    chart_ref: up_chart.clone(),
+                                    values_yaml: vals,
+                                    version: Some(up_ver.clone()),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("helm-detail-upgrade-btn"),
+                )
                 .child(
                     Button::new("Diff")
                         .variant(ButtonVariant::Outline)

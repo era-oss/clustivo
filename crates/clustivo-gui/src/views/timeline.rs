@@ -65,7 +65,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RefreshActiveView);
+                    let act = if s.gui().timeline_sub_tab == TimelineSubTab::Snapshots {
+                        GuiAction::ListConfigSnapshots
+                    } else {
+                        GuiAction::RefreshActiveView
+                    };
+                    dispatch(s, tx, act);
                 })
                 .build(k),
         );

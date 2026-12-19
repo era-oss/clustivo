@@ -19,13 +19,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let run_btn = Button::new(tr(lang, "sanitizer.run"))
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::RunSanitizer);
-        })
-        .build(k);
+    let trailing = row()
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            Button::new(tr(lang, "sanitizer.run"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunSanitizer);
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Export JSON")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportSanitizer { sarif: false });
+                })
+                .build(k)
+                .key("sanitizer-export-json-btn"),
+        )
+        .child(
+            Button::new("Export SARIF")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportSanitizer { sarif: true });
+                })
+                .build(k)
+                .key("sanitizer-export-sarif-btn"),
+        );
 
     let mut content = col()
         .w_full()
@@ -35,7 +62,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(view_header(
             tr(lang, "nav.sanitizer"),
             "Pure-Rust agentless cluster linter (CLV-101..CLV-599) — zero in-cluster agents",
-            Some(run_btn),
+            Some(trailing),
             theme,
         ));
 

@@ -444,3 +444,57 @@ fn audit_shard_10_helm_catalog_and_gitops_fleet() {
         );
     });
 }
+
+#[test]
+fn audit_shard_11_r2_topology_traffic_and_settings_updates() {
+    run_on_large_stack(|| {
+        assert_scene_clean(
+            "topology_traffic",
+            "topology-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            Some("clustivo_r2_topology_traffic.png"),
+        );
+        assert_scene_clean(
+            "topology_traffic",
+            "topology-canvas-frame",
+            (960.0, 620.0),
+            ThemeKind::StudioLight,
+            false,
+            None,
+        );
+        assert_scene_clean(
+            "settings_updates",
+            "settings-updates-card",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            Some("clustivo_r2_settings_updates.png"),
+        );
+        assert_scene_clean(
+            "settings_updates",
+            "settings-updates-card",
+            (960.0, 620.0),
+            ThemeKind::K9sDense,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "settings_ecosystem",
+            "settings-refresh-wasm-btn",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "settings_ecosystem",
+            "settings-import-preset-btn",
+            (960.0, 620.0),
+            ThemeKind::HighContrast,
+            true,
+            None,
+        );
+    });
+}

@@ -14,19 +14,20 @@ use clustivo_types::{
     ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand,
     CoreEvent, DiscoveredCloudCluster, DrainOptions, ErrorKind, GitOpsFleetMatrix, GitOpsTool,
     HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
-    HelmTemplateDryRunResult, HttpBenchmarkResult, KeymapBinding, KubeletNodeStats, Language,
-    LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
-    McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
-    OpenApiSchemaDoc, OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, PlatformProfile,
-    PluginActionDef, PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId,
-    PortForwardSpec, PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary,
-    RbacSubjectTree, ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
-    RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
-    SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
-    ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind, TrafficEdgeMetric, UpdateChannel,
-    UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot, WasmExtensionSummary,
-    WebhookAuditReport, XRayTreeNode, YamlTemplateCategory, YamlTemplateEntry,
+    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, KeymapBinding,
+    KubeletNodeStats, Language, LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine,
+    LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch,
+    NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, OperatorKind,
+    OperatorMicroViewSummary, PlatformProfile, PluginActionDef, PluginExecutionResult,
+    PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec, PortForwardStatus,
+    PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix,
+    ResourceCategory, ResourceKindRef, ResourceRecord, RightsizingRecommendation, SanitizerReport,
+    SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry, SecurityReportSummary, SidebarPersona,
+    SshConfigHost, TerminalSessionId, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
+    TrafficEdgeMetric, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot,
+    WasmExtensionSummary, WebhookAuditReport, XRayTreeNode, YamlTemplateCategory,
+    YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
@@ -37,10 +38,13 @@ pub use crate::state_models::{
     WorkspaceTab, YamlCrossRef, apply_form_to_yaml, build_rightsizing_patch_yaml,
     collect_dynamic_extra_columns, crd_domain_for_group, default_promql_snippets,
     expand_external_link_template, export_topology_svg, extract_node_taints,
-    extract_pod_containers, extract_yaml_cross_refs, parse_log_timestamp_epoch_ms,
-    parse_sign_in_hint, parse_yaml_to_form, remove_filter_chip, strip_distro_version,
-    tokenize_filter_chips, validate_yaml_syntax,
+    extract_pod_containers, extract_yaml_cross_refs, match_traffic_edge,
+    parse_log_timestamp_epoch_ms, parse_sign_in_hint, parse_yaml_to_form, remove_filter_chip,
+    strip_distro_version, tokenize_filter_chips, validate_yaml_syntax,
 };
+
+#[cfg(feature = "rune-ui")]
+pub use crate::state_models::export_topology_png;
 
 pub const FONT_SCALE_DEFAULT: f32 = 1.0;
 pub const MAX_LOG_RING_LINES: usize = 5_000;
@@ -334,6 +338,8 @@ pub enum ConfirmActionKind {
         node_name: String,
         patch: NodeTaintLabelPatch,
     },
+    HelmInstall(HelmInstallSpec),
+    HelmUpgrade(HelmUpgradeSpec),
     HelmRollback {
         cluster_id: ClusterId,
         namespace: String,
@@ -450,6 +456,8 @@ impl ConfirmActionKind {
                 node_name: node_name.clone(),
                 patch: patch.clone(),
             },
+            Self::HelmInstall(spec) => CoreCommand::HelmInstall(spec.clone()),
+            Self::HelmUpgrade(spec) => CoreCommand::HelmUpgrade(spec.clone()),
             Self::HelmRollback {
                 cluster_id,
                 namespace,
@@ -512,6 +520,8 @@ impl ConfirmActionKind {
             Self::CordonNode { node_name, .. }
             | Self::DrainNode { node_name, .. }
             | Self::PatchNodeTaintsLabels { node_name, .. } => node_name.clone(),
+            Self::HelmInstall(spec) => spec.release_name.clone(),
+            Self::HelmUpgrade(spec) => spec.release_name.clone(),
             Self::HelmRollback { release_name, .. } | Self::HelmUninstall { release_name, .. } => {
                 release_name.clone()
             }
@@ -537,6 +547,8 @@ impl ConfirmActionKind {
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
             | Self::GitOpsSuspend { key, .. } => &key.cluster_id,
+            Self::HelmInstall(spec) => &spec.cluster_id,
+            Self::HelmUpgrade(spec) => &spec.cluster_id,
             Self::ApplyYaml { cluster_id, .. }
             | Self::CordonNode { cluster_id, .. }
             | Self::DrainNode { cluster_id, .. }
@@ -1389,6 +1401,35 @@ pub enum GuiAction {
     AutoFitTableColumns,
     ResetTableColumnWidths,
     RemoveKeymapEntry(String),
+
+    // Round 2 Part 2 Closure Actions (Topology Hover/NewTab, Helm Install/Upgrade, Trivy CLI, WASM, Network Profile, AI Model)
+    HoverTopologyNode(Option<String>),
+    SelectTopologyNode(Option<String>),
+    OpenTopologyNodeInNewTab(ObjectKey),
+    HelmInstallChart {
+        release_name: String,
+        chart_ref: String,
+        values_yaml: String,
+        version: Option<String>,
+    },
+    HelmUpgradeRelease {
+        release_name: String,
+        chart_ref: String,
+        values_yaml: String,
+        version: Option<String>,
+    },
+    RunLocalTrivyScan {
+        target_image: Option<String>,
+    },
+    ListWasmExtensions,
+    AssignClusterNetworkProfile {
+        cluster_id: ClusterId,
+        profile_id: Option<String>,
+    },
+    SelectAiAgentModel {
+        agent_id: String,
+        model: String,
+    },
 }
 
 /// Complete Clustivo UI state machine.
@@ -1542,6 +1583,8 @@ pub struct GuiState {
     pub heatmap_group_by: HeatmapGroupBy,
     pub heatmap_color_by: HeatmapColorBy,
     pub topology_traffic_overlay: bool,
+    pub topology_hovered_node_id: Option<String>,
+    pub topology_selected_node_id: Option<String>,
     pub upgrade_target_version: String,
     pub security_sub_tab: SecuritySubTab,
     pub capacity_sub_tab: CapacitySubTab,
@@ -1558,6 +1601,7 @@ pub struct GuiState {
     pub last_plugin_result: Option<PluginExecutionResult>,
     pub last_exported_preset_toml: Option<String>,
     pub ai_selected_agent_id: Option<String>,
+    pub ai_agent_models: BTreeMap<String, String>,
     pub ai_pending_proposals: Vec<AiActionProposal>,
     pub ai_tool_notices: Vec<(String, String)>,
 
@@ -1709,6 +1753,8 @@ impl GuiState {
             heatmap_group_by: HeatmapGroupBy::Node,
             heatmap_color_by: HeatmapColorBy::Status,
             topology_traffic_overlay: false,
+            topology_hovered_node_id: None,
+            topology_selected_node_id: None,
             upgrade_target_version: "1.34".to_owned(),
             security_sub_tab: SecuritySubTab::Reports,
             capacity_sub_tab: CapacitySubTab::Matrix,
@@ -1741,6 +1787,7 @@ impl GuiState {
             last_plugin_result: None,
             last_exported_preset_toml: None,
             ai_selected_agent_id: None,
+            ai_agent_models: BTreeMap::new(),
             ai_pending_proposals: Vec::new(),
             ai_tool_notices: Vec::new(),
             #[cfg(feature = "rune-ui")]
@@ -2591,6 +2638,8 @@ impl GuiState {
                 ConfirmActionKind::DeleteResource { .. }
                     | ConfirmActionKind::ForceFinalize { .. }
                     | ConfirmActionKind::ApplyYaml { .. }
+                    | ConfirmActionKind::HelmInstall(_)
+                    | ConfirmActionKind::HelmUpgrade(_)
                     | ConfirmActionKind::HelmRollback { .. }
                     | ConfirmActionKind::HelmUninstall { .. }
                     | ConfirmActionKind::GitOpsSync { .. }
@@ -5400,5 +5449,265 @@ status:
             CoreCommand::PatchNodeTaintsLabels { node_name, patch, .. }
                 if node_name == "worker-1" && patch.add_labels.get("pool").map(String::as_str) == Some("gpu")
         )));
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn round2_d2_specialized_views_png_helm_trivy_wasm_traffic_and_settings() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::new("dev-cluster");
+        gui.clusters.insert(
+            cid.clone(),
+            ClusterRuntimeState {
+                entry: ClusterCatalogEntry {
+                    cluster_id: cid.clone(),
+                    context_name: "dev-cluster".to_owned(),
+                    display_name: "Dev".to_owned(),
+                    ..ClusterCatalogEntry::default()
+                },
+                ..ClusterRuntimeState::default()
+            },
+        );
+        gui.cluster_order.push(cid.clone());
+        gui.active_cluster = Some(cid.clone());
+
+        let mut tx = rune::Tx::default();
+
+        // 1. Real PNG export starts with valid PNG magic header `\x89PNG\r\n\x1a\n`
+        let node_a = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("payments".to_owned()),
+            name: "api-gateway".to_owned(),
+            uid: ResourceUid::new("dep-gw"),
+        };
+        let node_b = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout-api".to_owned(),
+            uid: ResourceUid::new("dep-co"),
+        };
+        let graph = TopologyGraph {
+            nodes: vec![
+                clustivo_types::TopologyNode {
+                    id: "n1".to_owned(),
+                    key: node_a.clone(),
+                    x: 40.0,
+                    y: 40.0,
+                    w: 180.0,
+                    h: 64.0,
+                    group_id: Some("g1".to_owned()),
+                    health: HealthLevel::Healthy,
+                    badges: Vec::new(),
+                    in_blast_radius: false,
+                },
+                clustivo_types::TopologyNode {
+                    id: "n2".to_owned(),
+                    key: node_b.clone(),
+                    x: 40.0,
+                    y: 180.0,
+                    w: 180.0,
+                    h: 64.0,
+                    group_id: Some("g1".to_owned()),
+                    health: HealthLevel::Warning,
+                    badges: Vec::new(),
+                    in_blast_radius: false,
+                },
+            ],
+            edges: vec![clustivo_types::TopologyEdge {
+                from: "n1".to_owned(),
+                to: "n2".to_owned(),
+                relation: clustivo_types::TopologyRelationKind::Route,
+                label: None,
+            }],
+            groups: vec![clustivo_types::TopologyGroupBox {
+                id: "g1".to_owned(),
+                title: "payments".to_owned(),
+                kind: "Namespace".to_owned(),
+                x: 20.0,
+                y: 20.0,
+                w: 240.0,
+                h: 260.0,
+            }],
+            ..TopologyGraph::default()
+        };
+        let traffic = vec![TrafficEdgeMetric {
+            source_workload: "api-gateway".to_owned(),
+            target_workload: "checkout-api".to_owned(),
+            source_namespace: Some("payments".to_owned()),
+            target_namespace: Some("payments".to_owned()),
+            requests_per_sec: 142.5,
+            error_rate_percent: 2.3,
+            p95_latency_ms: Some(19.0),
+            protocol: "http".to_owned(),
+            source: clustivo_types::TrafficOverlaySource::Istio,
+        }];
+        let png_bytes = export_topology_png(&graph, &traffic).expect("encode topology png");
+        assert!(
+            png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "exported topology PNG missing valid PNG signature"
+        );
+        assert!(png_bytes.len() > 512, "PNG output unexpectedly tiny");
+
+        // 2. ToggleTopologyTrafficOverlay dispatches FetchTrafficOverlay when toggled ON
+        let cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleTopologyTrafficOverlay,
+        );
+        assert!(gui.topology_traffic_overlay);
+        assert!(
+            cmds.iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::FetchTrafficOverlay { .. }))
+        );
+
+        // 3. OpenTopologyNodeInNewTab adds a workspace tab and fetches YAML
+        let tab_count_before = gui.workspace_tabs.len();
+        let tab_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenTopologyNodeInNewTab(node_a),
+        );
+        assert_eq!(gui.workspace_tabs.len(), tab_count_before + 1);
+        assert!(
+            tab_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::FetchResourceFull { .. }))
+        );
+
+        // 4. HelmInstall & HelmUpgrade go through SafetyGuard confirmation modal & convert cleanly
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::HelmInstallChart {
+                release_name: "my-nginx".to_owned(),
+                chart_ref: "bitnami/nginx".to_owned(),
+                values_yaml: "replicaCount: 2\n".to_owned(),
+                version: Some("18.1.0".to_owned()),
+            },
+        );
+        let modal = gui.confirm_modal.take().expect("helm install modal");
+        assert!(matches!(
+            modal.action.to_core_command(None),
+            CoreCommand::HelmInstall(ref spec) if spec.release_name == "my-nginx" && spec.chart_ref == "bitnami/nginx"
+        ));
+
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::HelmUpgradeRelease {
+                release_name: "my-nginx".to_owned(),
+                chart_ref: "bitnami/nginx".to_owned(),
+                values_yaml: "replicaCount: 3\n".to_owned(),
+                version: Some("18.2.0".to_owned()),
+            },
+        );
+        let up_modal = gui.confirm_modal.take().expect("helm upgrade modal");
+        assert!(matches!(
+            up_modal.action.to_core_command(None),
+            CoreCommand::HelmUpgrade(ref spec) if spec.release_name == "my-nginx" && spec.atomic
+        ));
+
+        // 5. RunLocalTrivyScan dispatches CoreCommand::RunTrivyScan
+        let trivy_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::RunLocalTrivyScan {
+                target_image: Some("nginx:1.27".to_owned()),
+            },
+        );
+        assert!(trivy_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::RunTrivyScan { target_image: Some(img), include_sbom: true, .. } if img == "nginx:1.27"
+        )));
+
+        // 6. SetSettingsSubTab(Ecosystem) auto-dispatches ListWasmExtensions & hydrates state
+        let eco_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetSettingsSubTab(SettingsSubTab::Ecosystem),
+        );
+        assert!(
+            eco_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::ListWasmExtensions))
+        );
+        gui.apply_core_event(CoreEvent::WasmExtensionsListed {
+            extensions: vec![WasmExtensionSummary {
+                id: "cost-guard".to_owned(),
+                name: "Cost Guard".to_owned(),
+                version: "0.1.0".to_owned(),
+                abi_version: 1,
+                capabilities: vec!["sanitizer_rule".to_owned()],
+                entrypoint_wasm: "cost_guard.wasm".to_owned(),
+                wasm_bytes: 1024,
+                valid: true,
+                ..WasmExtensionSummary::default()
+            }],
+        });
+        assert_eq!(gui.wasm_extensions.len(), 1);
+        assert_eq!(gui.wasm_extensions[0].name, "Cost Guard");
+
+        // 7. ImportWorkspacePreset dispatches CoreCommand::ImportWorkspacePreset
+        let preset_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ImportWorkspacePreset("name = \"team\"\n".to_owned()),
+        );
+        assert!(preset_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::ImportWorkspacePreset { toml_content } if toml_content.contains("team")
+        )));
+
+        // 8. Network profile assignment, proxy keychain secret ref & zeroized password input
+        gui.widgets.settings_proxy_password_edit = rune::TextEdit::new("super-secret");
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AddNetworkProxyProfile {
+                name: "Corp Proxy".to_owned(),
+                url: "http://proxy.corp:8080".to_owned(),
+            },
+        );
+        assert!(gui.widgets.settings_proxy_password_edit.text.is_empty());
+        let prof_id = gui.config.network_profiles[0].id.clone();
+        assert!(gui.config.network_profiles[0].keychain_secret_ref.is_some());
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AssignClusterNetworkProfile {
+                cluster_id: cid.clone(),
+                profile_id: Some(prof_id.clone()),
+            },
+        );
+        assert_eq!(
+            gui.config
+                .cluster_overrides
+                .get(&cid)
+                .and_then(|o| o.network_profile_id.as_deref()),
+            Some(prof_id.as_str())
+        );
+
+        // 9. SetCloudProvider & per-agent remembered AI model
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetCloudProvider(CloudProviderKind::GcpGke),
+        );
+        assert_eq!(gui.selected_cloud_provider, CloudProviderKind::GcpGke);
+
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectAiAgentModel {
+                agent_id: "claude-code".to_owned(),
+                model: "claude-sonnet-4".to_owned(),
+            },
+        );
+        assert_eq!(
+            gui.ai_agent_models.get("claude-code").map(String::as_str),
+            Some("claude-sonnet-4")
+        );
     }
 }

@@ -208,6 +208,24 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         dark: true,
     },
     PreviewSceneMeta {
+        id: "settings_updates",
+        title: "Settings Updates (InstallOrigin, Cooldown & Modal) (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "settings_ecosystem",
+        title: "Settings Plugins, Presets & Real WASM Extensions (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "topology_traffic",
+        title: "Topology Map w/ Hubble/Istio Traffic Overlay Badges (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
         id: "helm_catalog",
         title: "Helm Repo Browser & README Viewer (Dark)",
         viewport: (1280.0, 800.0),
@@ -386,6 +404,11 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
                 region: None,
             },
             CoreCommand::ListAiAgents,
+            CoreCommand::ListWasmExtensions,
+            CoreCommand::FetchTrafficOverlay {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
             CoreCommand::McpServerStatus,
             CoreCommand::SaveConfigSnapshot {
                 cluster_id: prod.clone(),
@@ -902,6 +925,80 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         "settings_full" => {
             state.active_view = ActiveView::Settings;
             state.settings_sub_tab = crate::state::SettingsSubTab::Network;
+        }
+        "settings_updates" => {
+            state.active_view = ActiveView::Settings;
+            state.settings_sub_tab = crate::state::SettingsSubTab::Updates;
+            let info = clustivo_types::UpdateReleaseInfo {
+                current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                latest_version: "0.2.0".to_owned(),
+                update_available: true,
+                channel: clustivo_types::UpdateChannel::Stable,
+                release_url: "https://github.com/era-oss/clustivo/releases/tag/v0.2.0".to_owned(),
+                asset_name: Some("clustivo-v0.2.0-x86_64-unknown-linux-gnu.tar.xz".to_owned()),
+                asset_size: Some(18_432_000),
+                checked_at_epoch_ms: Some(PREVIEW_NOW_MS - 180_000),
+                next_check_at_epoch_ms: Some(PREVIEW_NOW_MS + 42_000_000),
+                ..Default::default()
+            };
+            state.update_state = clustivo_types::UpdateState::Available(Box::new(info));
+            state.update_status = clustivo_types::UpdateStatusSnapshot::from_state_and_origin(
+                state.update_state.clone(),
+                clustivo_types::InstallOrigin::MacAppBundle {
+                    bundle_path: "/Applications/Clustivo.app".to_owned(),
+                    exe_name: "clustivo".to_owned(),
+                },
+                None,
+            );
+        }
+        "settings_ecosystem" => {
+            state.active_view = ActiveView::Settings;
+            state.settings_sub_tab = crate::state::SettingsSubTab::Ecosystem;
+        }
+        "topology_traffic" => {
+            state.active_view = ActiveView::Topology;
+            state.topology_layout = TopologyLayoutKind::Architecture;
+            state.topology_kind_bridging = true;
+            state.topology_traffic_overlay = true;
+            if let Some(cs) = state.active_cluster_state()
+                && let Some(graph) = cs.topology.as_ref()
+            {
+                let mut edges_to_add = Vec::new();
+                for edge in &graph.edges {
+                    let from_n = graph.nodes.iter().find(|n| n.id == edge.from);
+                    let to_n = graph.nodes.iter().find(|n| n.id == edge.to);
+                    if let (Some(fn_node), Some(tn_node)) = (from_n, to_n) {
+                        let already = crate::state::match_traffic_edge(
+                            &cs.traffic_edges,
+                            &fn_node.key.name,
+                            fn_node.key.namespace.as_deref(),
+                            &tn_node.key.name,
+                            tn_node.key.namespace.as_deref(),
+                        )
+                        .is_some();
+                        if !already && edges_to_add.len() < 3 {
+                            let is_err = edges_to_add.len() == 1;
+                            edges_to_add.push(clustivo_types::TrafficEdgeMetric {
+                                source_workload: fn_node.key.name.clone(),
+                                target_workload: tn_node.key.name.clone(),
+                                source_namespace: fn_node.key.namespace.clone(),
+                                target_namespace: tn_node.key.namespace.clone(),
+                                requests_per_sec: if is_err { 34.7 } else { 142.5 },
+                                error_rate_percent: if is_err { 2.8 } else { 0.3 },
+                                p95_latency_ms: Some(if is_err { 64.0 } else { 18.4 }),
+                                protocol: "http".to_owned(),
+                                source: clustivo_types::TrafficOverlaySource::Istio,
+                            });
+                        }
+                    }
+                }
+                let active_id = state.active_cluster.clone();
+                if let Some(cid) = active_id
+                    && let Some(cs_mut) = state.clusters.get_mut(&cid)
+                {
+                    cs_mut.traffic_edges.extend(edges_to_add);
+                }
+            }
         }
         "helm_catalog" => {
             state.active_view = ActiveView::Helm;

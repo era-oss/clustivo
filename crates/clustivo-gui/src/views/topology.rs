@@ -183,7 +183,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         )
         .child(
-            Button::new("SVG")
+            Button::new("SVG (Print)")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -354,12 +354,14 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
 
     // Normalize coordinates cleanly if graph is sparse or missing explicit positions
     let mut node_pos: HashMap<&str, (f32, f32, f32, f32)> = HashMap::new();
+    let mut node_by_id: HashMap<&str, &clustivo_types::TopologyNode> = HashMap::new();
     let mut max_x = 960.0_f32;
     let mut max_y = 520.0_f32;
     for node in &graph.nodes {
         let w = node.w.max(176.0);
         let h = node.h.max(62.0);
         node_pos.insert(node.id.as_str(), (node.x, node.y, w, h));
+        node_by_id.insert(node.id.as_str(), node);
         max_x = max_x.max(node.x + w + 48.0);
         max_y = max_y.max(node.y + h + 48.0);
     }
@@ -368,6 +370,10 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         max_y = max_y.max(g.y + g.h + 32.0);
     }
     let content_size = [max_x.max(920.0), max_y.max(460.0)];
+
+    let traffic_edges = gui
+        .active_cluster_state()
+        .map_or(&[][..], |c| c.traffic_edges.as_slice());
 
     // Compute ego subgraph highlight set if enabled
     let ego_set: Option<BTreeSet<String>> = if gui.topology_ego_hops > 0 {
@@ -387,8 +393,17 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         None
     };
 
+    // Hover / selected-node direct path highlight set (dim non-connected nodes & edges)
+    let focus_anchor = gui
+        .topology_hovered_node_id
+        .as_deref()
+        .or(gui.topology_selected_node_id.as_deref());
+    let focus_set: Option<BTreeSet<String>> =
+        focus_anchor.map(|anchor| compute_ego_nodes(graph, anchor, 1));
+
     // Layer 1: Vector shape drawing group frames + directional edges with arrowheads
     let mut shape = Shape::new();
+    let mut edge_badges: Vec<(f32, f32, String, bool, bool)> = Vec::new();
     for g in &graph.groups {
         shape = shape
             .rounded_rect([g.x, g.y, g.w, g.h], 10.0, k.c.layer_01.alpha(0.45))
@@ -413,14 +428,16 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         ) else {
             continue;
         };
-        let active = ego_set
+        let in_ego = ego_set
             .as_ref()
             .is_none_or(|s| s.contains(edge.from.as_str()) && s.contains(edge.to.as_str()));
+        let in_focus = focus_anchor.is_none_or(|anchor| edge.from == anchor || edge.to == anchor);
+        let active = in_ego && in_focus;
         let base_col = edge_color(edge.relation, theme);
         let col = if active {
             base_col
         } else {
-            base_col.alpha(0.14)
+            base_col.alpha(0.12)
         };
 
         let sx = fx + fw * 0.5;
@@ -468,6 +485,28 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         let a = [base_cx - uy * wing, base_cy + ux * wing];
         let b = [base_cx + uy * wing, base_cy - ux * wing];
         shape = shape.triangles([p1, a, b], [col]);
+
+        if gui.topology_traffic_overlay
+            && let (Some(fn_node), Some(tn_node)) = (
+                node_by_id.get(edge.from.as_str()),
+                node_by_id.get(edge.to.as_str()),
+            )
+            && let Some(m) = crate::state::match_traffic_edge(
+                traffic_edges,
+                &fn_node.key.name,
+                fn_node.key.namespace.as_deref(),
+                &tn_node.key.name,
+                tn_node.key.namespace.as_deref(),
+            )
+        {
+            let mid_x = (mid1[0] + mid2[0]) * 0.5;
+            let mid_y = (mid1[1] + mid2[1]) * 0.5;
+            let label = format!(
+                "{:.1} rps · {:.1}% err",
+                m.requests_per_sec, m.error_rate_percent
+            );
+            edge_badges.push((mid_x, mid_y, label, m.error_rate_percent >= 1.0, active));
+        }
     }
 
     let mut stage = el()
@@ -510,11 +549,19 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             continue;
         };
         let nav_key = node.key.clone();
+        let dbl_key = node.key.clone();
+        let enter_key = node.key.clone();
+        let hover_id = node.id.clone();
+        let select_id = node.id.clone();
         let colors = theme.status_colors(&node.key.kind.kind, node.health);
         let in_ego = ego_set.as_ref().is_none_or(|s| s.contains(&node.id));
+        let in_focus = focus_set.as_ref().is_none_or(|s| s.contains(&node.id));
+        let is_selected = gui.topology_selected_node_id.as_deref() == Some(node.id.as_str());
         let is_blast = gui.topology_blast_radius && node.in_blast_radius;
         let border_col = if is_blast {
             theme.k8s.failed.fg
+        } else if is_selected {
+            k.c.text_accent
         } else {
             colors.border
         };
@@ -529,9 +576,24 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             .gap(3.0)
             .radius(8.0)
             .fill(k.c.layer_01)
-            .border(if is_blast { 2.0 } else { 1.0 }, border_col)
-            .opacity(if in_ego { 1.0 } else { 0.25 })
+            .border(if is_blast || is_selected { 2.0 } else { 1.0 }, border_col)
+            .opacity(if in_ego && in_focus { 1.0 } else { 0.22 })
+            .on_hover_change(move |s: &mut S, hovered: bool, tx: &mut Tx| {
+                let target = if hovered {
+                    Some(hover_id.clone())
+                } else if s.gui().topology_hovered_node_id.as_deref() == Some(hover_id.as_str()) {
+                    None
+                } else {
+                    return;
+                };
+                dispatch(s, tx, GuiAction::HoverTopologyNode(target));
+            })
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SelectTopologyNode(Some(select_id.clone())),
+                );
                 if s.gui().topology_ego_hops > 0 {
                     dispatch(
                         s,
@@ -547,6 +609,21 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                         tab: InspectorTab::Overview,
                     },
                 );
+            })
+            .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::OpenTopologyNodeInNewTab(dbl_key.clone()));
+            })
+            .on_key(move |s: &mut S, ev: &rune::KeyEvent, tx: &mut Tx| {
+                if ev.key == rune::Key::Enter {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenTopologyNodeInNewTab(enter_key.clone()),
+                    );
+                    true
+                } else {
+                    false
+                }
             })
             .child(
                 row()
@@ -593,12 +670,36 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             );
 
         if gui.topology_traffic_overlay {
-            let rps = 120 + (node.id.len() * 37) % 850;
-            card = card.child(
-                text(format!("{rps} rps · 0.2% err"))
-                    .font(theme.ty_overline)
-                    .color(k.c.info.fg),
-            );
+            let mut total_rps = 0.0_f64;
+            let mut max_err = 0.0_f64;
+            let mut matched_any = false;
+            for m in traffic_edges {
+                let ns_ok = match (node.key.namespace.as_deref(), m.target_namespace.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => true,
+                };
+                if ns_ok
+                    && (node.key.name == m.target_workload
+                        || node.key.name == m.source_workload
+                        || node.key.name.contains(&m.target_workload)
+                        || node.key.name.contains(&m.source_workload))
+                {
+                    total_rps += m.requests_per_sec;
+                    max_err = max_err.max(m.error_rate_percent);
+                    matched_any = true;
+                }
+            }
+            if matched_any {
+                card = card.child(
+                    text(format!("{total_rps:.1} rps · {max_err:.1}% err"))
+                        .font(theme.ty_overline)
+                        .color(if max_err >= 1.0 {
+                            theme.k8s.failed.fg
+                        } else {
+                            k.c.info.fg
+                        }),
+                );
+            }
         }
         if !node.badges.is_empty() {
             let mut b_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
@@ -613,6 +714,23 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         }
 
         stage = stage.child(card);
+    }
+
+    // Layer 3: Real Hubble/Istio edge RPS & error-rate badges
+    for (idx, (mx, my, label, is_err, active)) in edge_badges.into_iter().enumerate() {
+        let badge_colors = if is_err { theme.k8s.failed } else { k.c.info };
+        stage = stage.child(
+            row()
+                .key(format!("topo-edge-traffic-{idx}"))
+                .absolute((mx - 52.0).max(4.0), (my - 10.0).max(4.0))
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(k.c.bg_base)
+                .border(1.0, badge_colors.border)
+                .opacity(if active { 0.96 } else { 0.2 })
+                .child(text(label).font(theme.ty_overline).color(badge_colors.fg)),
+        );
     }
 
     let pane = [920.0_f32, 500.0_f32];
