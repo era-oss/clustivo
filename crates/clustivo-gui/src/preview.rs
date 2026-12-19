@@ -592,6 +592,7 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
                 local_port: 18080,
                 friendly_alias: Some("checkout".to_owned()),
                 auto_reconnect: true,
+                allow_non_loopback: false,
             },
             state: PortForwardState::Active,
             bound_local_port: 18080,

@@ -122,6 +122,7 @@ fn safety_guard_global_and_per_cluster_read_only() {
             cluster_id: prod.clone(),
             yaml: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n".to_owned(),
             force_conflicts: false,
+            confirmation_name: None,
         },
         CoreCommand::ScaleWorkload {
             key: key_prod.clone(),
@@ -363,6 +364,7 @@ data:
         cluster_id: ClusterId::from(DEV_CLUSTER_ID),
         yaml: secret_yaml.to_owned(),
         force_conflicts: false,
+        confirmation_name: None,
     };
     let row_id =
         SafetyGuard::record_mutation_audit(&store, &apply_cmd, "Applied secret", FIXED_NOW_MS)
@@ -557,6 +559,7 @@ spec:
             cluster_id: dev.clone(),
             yaml: new_yaml.to_owned(),
             force_conflicts: false,
+            confirmation_name: None,
         },
     )
     .await;
@@ -852,6 +855,7 @@ async fn mock_logs_terminal_and_port_forward_lifecycles() {
             local_port: 0,
             friendly_alias: Some("checkout".to_owned()),
             auto_reconnect: true,
+            allow_non_loopback: false,
         }),
     )
     .await;
@@ -1363,6 +1367,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
         local_port: 19090,
         friendly_alias: Some("demo".to_owned()),
         auto_reconnect: true,
+        allow_non_loopback: false,
     };
     let (r, ev) = run_cmd(&backend, CoreCommand::SavePortForwardPreset(pf_spec)).await;
     assert!(r.is_ok());
@@ -1439,6 +1444,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
             cluster_id: dev.clone(),
             yaml: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: drift-cm\n  namespace: default\n".to_owned(),
             force_conflicts: false,
+            confirmation_name: None,
         },
     )
     .await;
@@ -1861,6 +1867,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
             cluster_id: Some(dev.clone()),
             target: None,
             container: None,
+            confirmation_name: None,
         },
     )
     .await;
@@ -2545,6 +2552,7 @@ async fn layer2_mcp_loopback_read_only_server_jsonrpc_and_redaction() {
         allowed_clusters: vec![cid.clone()],
         allowed_namespaces: vec!["allowed-ns".to_owned()],
         redact_secrets: true,
+        ..McpConfig::default()
     };
     let state = server.start(good_cfg, ds).await.unwrap();
     assert!(state.running);

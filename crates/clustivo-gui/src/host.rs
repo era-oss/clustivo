@@ -1223,6 +1223,7 @@ pub fn apply_action_local_with_io(
                             cluster_id: cid,
                             node_name,
                             image: "nicolaka/netshoot:latest".to_owned(),
+                            confirmation_name: None,
                         },
                         size: TerminalSize::default(),
                     },
@@ -1318,6 +1319,7 @@ pub fn apply_action_local_with_io(
                         local_port: 0,
                         friendly_alias: Some(key.name),
                         auto_reconnect: true,
+                        allow_non_loopback: false,
                     }),
                 ));
             }
@@ -1380,6 +1382,7 @@ pub fn apply_action_local_with_io(
                             local_port,
                             friendly_alias: Some(name),
                             auto_reconnect: true,
+                            allow_non_loopback: false,
                         }),
                     ));
                 }
@@ -3425,6 +3428,7 @@ pub fn apply_action_local_with_io(
                     cluster_id: gui.active_cluster.clone(),
                     target: gui.inspector.key.clone(),
                     container: None,
+                    confirmation_name: None,
                 },
             ));
             gui.push_toast(
@@ -3932,6 +3936,7 @@ pub fn apply_action_local_with_io(
                     cluster_id: gui.active_cluster.clone(),
                     target: gui.inspector.key.clone(),
                     container: None,
+                    confirmation_name: None,
                 },
             ));
         }

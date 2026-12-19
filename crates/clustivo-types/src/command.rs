@@ -160,6 +160,8 @@ pub enum CoreCommand {
         cluster_id: ClusterId,
         yaml: String,
         force_conflicts: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
     },
     ScaleWorkload {
         key: ObjectKey,
@@ -429,7 +431,7 @@ pub enum CoreCommand {
         cluster_id: ClusterId,
         config: ExternalPrometheusConfig,
         /// Optional bearer token / basic password saved strictly into OS Keychain (never TOML).
-        secret_token: Option<String>,
+        secret_token: Option<RedactedSecret>,
     },
     RunUpgradeReadinessScan {
         cluster_id: ClusterId,
@@ -498,6 +500,8 @@ pub enum CoreCommand {
         cluster_id: Option<ClusterId>,
         target: Option<ObjectKey>,
         container: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
     },
     ExportWorkspacePreset {
         name: String,
@@ -598,10 +602,20 @@ impl CoreCommand {
             | Self::UncordonNode { .. }
             | Self::PatchNodeTaintsLabels { .. }
             | Self::AttachEphemeralContainer { .. }
+            | Self::AttachPod { .. }
+            | Self::ExportServiceAccountKubeconfig { .. }
+            | Self::RunPluginAction { .. }
             | Self::HelmRollback { .. }
             | Self::HelmUninstall { .. }
             | Self::GitOpsReconcile { .. }
             | Self::GitOpsSuspend { .. } => true,
+            Self::OpenTerminal {
+                target:
+                    TerminalTarget::NodeDebugShell { .. }
+                    | TerminalTarget::PodExec { .. }
+                    | TerminalTarget::PodAttach { .. },
+                ..
+            } => true,
             Self::DrainNode { options, .. } => !options.dry_run,
             Self::HelmInstall(spec) => !spec.dry_run,
             Self::HelmUpgrade(spec) => !spec.dry_run,
@@ -758,7 +772,7 @@ impl CoreCommand {
 }
 
 /// Event streamed from `CoreBackend` back to UI / test subscribers.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "event", content = "data", rename_all = "snake_case")]
 pub enum CoreEvent {
     CatalogUpdated(Vec<ClusterCatalogEntry>),
@@ -998,4 +1012,400 @@ pub enum CoreEvent {
 
     WarningToast(String),
     Error(AppError),
+}
+
+impl std::fmt::Debug for CoreEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::CatalogUpdated(v) => f.debug_tuple("CatalogUpdated").field(v).finish(),
+            Self::ClusterStateChanged {
+                cluster_id,
+                state,
+                version,
+            } => f
+                .debug_struct("ClusterStateChanged")
+                .field("cluster_id", cluster_id)
+                .field("state", state)
+                .field("version", version)
+                .finish(),
+            Self::NamespacesUpdated {
+                cluster_id,
+                namespaces,
+            } => f
+                .debug_struct("NamespacesUpdated")
+                .field("cluster_id", cluster_id)
+                .field("namespaces", namespaces)
+                .finish(),
+            Self::DiscoveredKindsUpdated { cluster_id, kinds } => f
+                .debug_struct("DiscoveredKindsUpdated")
+                .field("cluster_id", cluster_id)
+                .field("kinds", kinds)
+                .finish(),
+            Self::ControlPlaneUpdated { cluster_id, health } => f
+                .debug_struct("ControlPlaneUpdated")
+                .field("cluster_id", cluster_id)
+                .field("health", health)
+                .finish(),
+            Self::RbacPermissionsUpdated {
+                cluster_id,
+                summary,
+            } => f
+                .debug_struct("RbacPermissionsUpdated")
+                .field("cluster_id", cluster_id)
+                .field("summary", summary)
+                .finish(),
+            Self::ResourceBatch {
+                cluster_id,
+                kind,
+                is_reset,
+                upserts,
+                deletes,
+            } => f
+                .debug_struct("ResourceBatch")
+                .field("cluster_id", cluster_id)
+                .field("kind", kind)
+                .field("is_reset", is_reset)
+                .field("upserts", upserts)
+                .field("deletes", deletes)
+                .finish(),
+            Self::ResourceFullLoaded {
+                key,
+                yaml,
+                triage,
+                used_by,
+                raw_json,
+            } => f
+                .debug_struct("ResourceFullLoaded")
+                .field("key", key)
+                .field("yaml", yaml)
+                .field("triage", triage)
+                .field("used_by", used_by)
+                .field("raw_json", raw_json)
+                .finish(),
+            Self::SweepAllResourcesReady(v) => {
+                f.debug_tuple("SweepAllResourcesReady").field(v).finish()
+            }
+            Self::JsonPathQueryReady(v) => f.debug_tuple("JsonPathQueryReady").field(v).finish(),
+            Self::SecretRevealed { key, decoded_keys } => {
+                let redacted: BTreeMap<&str, &str> = decoded_keys
+                    .keys()
+                    .map(|k| (k.as_str(), "[REDACTED]"))
+                    .collect();
+                f.debug_struct("SecretRevealed")
+                    .field("key", key)
+                    .field("decoded_keys", &redacted)
+                    .finish()
+            }
+            Self::YamlDiffReady {
+                title,
+                left_label,
+                right_label,
+                left_yaml,
+                right_yaml,
+            } => f
+                .debug_struct("YamlDiffReady")
+                .field("title", title)
+                .field("left_label", left_label)
+                .field("right_label", right_label)
+                .field("left_yaml", left_yaml)
+                .field("right_yaml", right_yaml)
+                .finish(),
+            Self::DryRunResult {
+                cluster_id,
+                ok,
+                diff_left,
+                diff_right,
+                warnings,
+                error,
+            } => f
+                .debug_struct("DryRunResult")
+                .field("cluster_id", cluster_id)
+                .field("ok", ok)
+                .field("diff_left", diff_left)
+                .field("diff_right", diff_right)
+                .field("warnings", warnings)
+                .field("error", error)
+                .finish(),
+            Self::MutationCompleted { action, summary } => f
+                .debug_struct("MutationCompleted")
+                .field("action", action)
+                .field("summary", summary)
+                .finish(),
+            Self::DrainCompleted(v) => f.debug_tuple("DrainCompleted").field(v).finish(),
+            Self::LogChunkReceived(v) => f.debug_tuple("LogChunkReceived").field(v).finish(),
+            Self::TerminalFrameUpdated {
+                session_id,
+                snapshot,
+            } => f
+                .debug_struct("TerminalFrameUpdated")
+                .field("session_id", session_id)
+                .field("snapshot", snapshot)
+                .finish(),
+            Self::TerminalClosed {
+                session_id,
+                exit_reason,
+            } => f
+                .debug_struct("TerminalClosed")
+                .field("session_id", session_id)
+                .field("exit_reason", exit_reason)
+                .finish(),
+            Self::ContainerFilesListed {
+                key,
+                container,
+                path,
+                entries,
+            } => f
+                .debug_struct("ContainerFilesListed")
+                .field("key", key)
+                .field("container", container)
+                .field("path", path)
+                .field("entries", entries)
+                .finish(),
+            Self::ContainerFileLoaded {
+                key,
+                container,
+                content,
+            } => f
+                .debug_struct("ContainerFileLoaded")
+                .field("key", key)
+                .field("container", container)
+                .field("content", content)
+                .finish(),
+            Self::PortForwardUpdated(v) => f.debug_tuple("PortForwardUpdated").field(v).finish(),
+            Self::SavedPortForwardsLoaded(v) => {
+                f.debug_tuple("SavedPortForwardsLoaded").field(v).finish()
+            }
+            Self::HttpBenchmarkCompleted(v) => {
+                f.debug_tuple("HttpBenchmarkCompleted").field(v).finish()
+            }
+            Self::TimelineReady {
+                cluster_id,
+                entries,
+            } => f
+                .debug_struct("TimelineReady")
+                .field("cluster_id", cluster_id)
+                .field("entries", entries)
+                .finish(),
+            Self::NodeTopologyReady(v) => f.debug_tuple("NodeTopologyReady").field(v).finish(),
+            Self::AuditHistoryReady { entries } => f
+                .debug_struct("AuditHistoryReady")
+                .field("entries", entries)
+                .finish(),
+            Self::ConfigSnapshotSaved(v) => f.debug_tuple("ConfigSnapshotSaved").field(v).finish(),
+            Self::ConfigSnapshotsListed {
+                cluster_id,
+                snapshots,
+            } => f
+                .debug_struct("ConfigSnapshotsListed")
+                .field("cluster_id", cluster_id)
+                .field("snapshots", snapshots)
+                .finish(),
+            Self::ConfigSnapshotDiffReady(v) => {
+                f.debug_tuple("ConfigSnapshotDiffReady").field(v).finish()
+            }
+            Self::AppProjectsUpdated(v) => f.debug_tuple("AppProjectsUpdated").field(v).finish(),
+            Self::HelmReleasesUpdated {
+                cluster_id,
+                releases,
+            } => f
+                .debug_struct("HelmReleasesUpdated")
+                .field("cluster_id", cluster_id)
+                .field("releases", releases)
+                .finish(),
+            Self::HelmReleaseDetailLoaded(v) => {
+                f.debug_tuple("HelmReleaseDetailLoaded").field(v).finish()
+            }
+            Self::HelmRevisionDiffReady(v) => {
+                f.debug_tuple("HelmRevisionDiffReady").field(v).finish()
+            }
+            Self::HelmReposListed(v) => f.debug_tuple("HelmReposListed").field(v).finish(),
+            Self::HelmChartsSearched { query, hits } => f
+                .debug_struct("HelmChartsSearched")
+                .field("query", query)
+                .field("hits", hits)
+                .finish(),
+            Self::HelmChartReadmeLoaded(v) => {
+                f.debug_tuple("HelmChartReadmeLoaded").field(v).finish()
+            }
+            Self::HelmTemplateDryRunReady(v) => {
+                f.debug_tuple("HelmTemplateDryRunReady").field(v).finish()
+            }
+            Self::GitOpsFleetMatrixReady(v) => {
+                f.debug_tuple("GitOpsFleetMatrixReady").field(v).finish()
+            }
+            Self::SanitizerCompleted(v) => f.debug_tuple("SanitizerCompleted").field(v).finish(),
+            Self::TopologyReady(v) => f.debug_tuple("TopologyReady").field(v).finish(),
+            Self::XRayTreeReady { cluster_id, roots } => f
+                .debug_struct("XRayTreeReady")
+                .field("cluster_id", cluster_id)
+                .field("roots", roots)
+                .finish(),
+            Self::CapacityMatrixReady { rows } => f
+                .debug_struct("CapacityMatrixReady")
+                .field("rows", rows)
+                .finish(),
+            Self::ReachabilityReady(v) => f.debug_tuple("ReachabilityReady").field(v).finish(),
+            Self::RbacSubjectTreeReady(v) => {
+                f.debug_tuple("RbacSubjectTreeReady").field(v).finish()
+            }
+            Self::MetricsUpdated { cluster_id, series } => f
+                .debug_struct("MetricsUpdated")
+                .field("cluster_id", cluster_id)
+                .field("series", series)
+                .finish(),
+            Self::PromQlQueryReady(v) => f.debug_tuple("PromQlQueryReady").field(v).finish(),
+            Self::PrometheusAlertsReady { cluster_id, alerts } => f
+                .debug_struct("PrometheusAlertsReady")
+                .field("cluster_id", cluster_id)
+                .field("alerts", alerts)
+                .finish(),
+            Self::KubeletNodeStatsReady(v) => {
+                f.debug_tuple("KubeletNodeStatsReady").field(v).finish()
+            }
+            Self::UpgradeReadinessReady(v) => {
+                f.debug_tuple("UpgradeReadinessReady").field(v).finish()
+            }
+            Self::TlsCertsReady { cluster_id, certs } => f
+                .debug_struct("TlsCertsReady")
+                .field("cluster_id", cluster_id)
+                .field("certs", certs)
+                .finish(),
+            Self::CloudIamReady(v) => f.debug_tuple("CloudIamReady").field(v).finish(),
+            Self::ServiceAccountKubeconfigExported {
+                cluster_id,
+                namespace,
+                service_account,
+                kubeconfig_yaml: _,
+            } => f
+                .debug_struct("ServiceAccountKubeconfigExported")
+                .field("cluster_id", cluster_id)
+                .field("namespace", namespace)
+                .field("service_account", service_account)
+                .field("kubeconfig_yaml", &"[REDACTED]")
+                .finish(),
+            Self::SecurityReportsReady {
+                cluster_id,
+                reports,
+            } => f
+                .debug_struct("SecurityReportsReady")
+                .field("cluster_id", cluster_id)
+                .field("reports", reports)
+                .finish(),
+            Self::PolicyEvaluationReady(v) => {
+                f.debug_tuple("PolicyEvaluationReady").field(v).finish()
+            }
+            Self::SarifExportReady {
+                cluster_id,
+                sarif_json,
+            } => f
+                .debug_struct("SarifExportReady")
+                .field("cluster_id", cluster_id)
+                .field("sarif_json", sarif_json)
+                .finish(),
+            Self::OpenApiSchemaReady(v) => f.debug_tuple("OpenApiSchemaReady").field(v).finish(),
+            Self::YamlTemplatesListed(v) => f.debug_tuple("YamlTemplatesListed").field(v).finish(),
+            Self::RightsizingReady {
+                cluster_id,
+                recommendations,
+            } => f
+                .debug_struct("RightsizingReady")
+                .field("cluster_id", cluster_id)
+                .field("recommendations", recommendations)
+                .finish(),
+            Self::OpenCostReady {
+                cluster_id,
+                allocations,
+            } => f
+                .debug_struct("OpenCostReady")
+                .field("cluster_id", cluster_id)
+                .field("allocations", allocations)
+                .finish(),
+            Self::CloudClustersDiscovered { provider, clusters } => f
+                .debug_struct("CloudClustersDiscovered")
+                .field("provider", provider)
+                .field("clusters", clusters)
+                .finish(),
+            Self::SshConfigHostsListed(v) => {
+                f.debug_tuple("SshConfigHostsListed").field(v).finish()
+            }
+            Self::LocalDevClustersListed(v) => {
+                f.debug_tuple("LocalDevClustersListed").field(v).finish()
+            }
+            Self::PluginActionCompleted(v) => {
+                f.debug_tuple("PluginActionCompleted").field(v).finish()
+            }
+            Self::WorkspacePresetExported { name, toml_content } => f
+                .debug_struct("WorkspacePresetExported")
+                .field("name", name)
+                .field("toml_content", toml_content)
+                .finish(),
+            Self::WorkspacePresetImported { name, summary } => f
+                .debug_struct("WorkspacePresetImported")
+                .field("name", name)
+                .field("summary", summary)
+                .finish(),
+            Self::AiAgentsListed(v) => f.debug_tuple("AiAgentsListed").field(v).finish(),
+            Self::AiEvent(v) => f.debug_tuple("AiEvent").field(v).finish(),
+            Self::McpServerStatus(v) => f.debug_tuple("McpServerStatus").field(v).finish(),
+            Self::UpdateStateChanged(v) => f.debug_tuple("UpdateStateChanged").field(v).finish(),
+            Self::UpdateStatusSnapshot(v) => {
+                f.debug_tuple("UpdateStatusSnapshot").field(v).finish()
+            }
+            Self::UpdateDownloadProgress(v) => {
+                f.debug_tuple("UpdateDownloadProgress").field(v).finish()
+            }
+            Self::UpdateReadyToRelaunch {
+                handoff_path,
+                active_sessions_warning,
+            } => f
+                .debug_struct("UpdateReadyToRelaunch")
+                .field("handoff_path", handoff_path)
+                .field("active_sessions_warning", active_sessions_warning)
+                .finish(),
+            Self::WasmExtensionsListed { extensions } => f
+                .debug_struct("WasmExtensionsListed")
+                .field("extensions", extensions)
+                .finish(),
+            Self::KeymapsLoaded { bindings } => f
+                .debug_struct("KeymapsLoaded")
+                .field("bindings", bindings)
+                .finish(),
+            Self::TrafficOverlayReady { cluster_id, edges } => f
+                .debug_struct("TrafficOverlayReady")
+                .field("cluster_id", cluster_id)
+                .field("edges", edges)
+                .finish(),
+            Self::LocalDriftDiffReady {
+                cluster_id,
+                entries,
+            } => f
+                .debug_struct("LocalDriftDiffReady")
+                .field("cluster_id", cluster_id)
+                .field("entries", entries)
+                .finish(),
+            Self::WebhooksReady { cluster_id, report } => f
+                .debug_struct("WebhooksReady")
+                .field("cluster_id", cluster_id)
+                .field("report", report)
+                .finish(),
+            Self::OperatorsReady {
+                cluster_id,
+                summaries,
+            } => f
+                .debug_struct("OperatorsReady")
+                .field("cluster_id", cluster_id)
+                .field("summaries", summaries)
+                .finish(),
+            Self::UiWorkspaceStateLoaded {
+                cluster_id,
+                state_json,
+            } => f
+                .debug_struct("UiWorkspaceStateLoaded")
+                .field("cluster_id", cluster_id)
+                .field("state_json", state_json)
+                .finish(),
+            Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
+            Self::Error(v) => f.debug_tuple("Error").field(v).finish(),
+        }
+    }
 }

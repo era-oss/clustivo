@@ -57,6 +57,8 @@ pub enum TerminalTarget {
         cluster_id: ClusterId,
         node_name: String,
         image: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
     },
 }
 

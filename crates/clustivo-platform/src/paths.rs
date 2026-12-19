@@ -1,9 +1,7 @@
 //! Cross-platform OS-standard directory resolution with hermetic `CLUSTIVO_HOME` support.
 
 use std::env;
-#[cfg(not(target_os = "linux"))]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clustivo_types::{AppError, ErrorKind};
 use directories::BaseDirs;
@@ -180,6 +178,64 @@ impl StandardPaths {
     pub fn default_kubeconfig_path(&self) -> PathBuf {
         self.home.join(".kube").join("config")
     }
+
+    /// Creates `config_dir`, `data_dir`, `state_dir`, and `cache_dir` and enforces `0o700`
+    /// directory permissions on Unix (`SEC-19`).
+    pub fn ensure_private_dirs(&self) -> Result<(), AppError> {
+        ensure_private_dir(&self.config_dir)?;
+        ensure_private_dir(&self.data_dir)?;
+        ensure_private_dir(&self.state_dir)?;
+        ensure_private_dir(&self.cache_dir)?;
+        Ok(())
+    }
+}
+
+/// Creates `dir` (including missing parents) and enforces `0o700` permissions on `dir` on Unix.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), AppError> {
+    std::fs::create_dir_all(dir).map_err(|e| {
+        AppError::storage(format!(
+            "failed creating directory `{}`: {e}",
+            dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            AppError::storage(format!(
+                "failed enforcing 0700 permissions on `{}`: {e}",
+                dir.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+/// Enforces `0o600` permissions on a regular non-symlink file on Unix (`SEC-19`).
+pub fn enforce_private_file_permissions(path: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path).map_err(|e| {
+            AppError::storage(format!(
+                "failed inspecting permissions for `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |e| {
+                    AppError::storage(format!(
+                        "failed enforcing 0600 permissions on `{}`: {e}",
+                        path.display()
+                    ))
+                },
+            )?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
 
 #[cfg(test)]

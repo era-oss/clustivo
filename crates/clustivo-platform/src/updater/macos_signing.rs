@@ -200,17 +200,17 @@ pub fn parse_designated_requirement_output(raw: &str) -> Option<String> {
 }
 
 /// Attaches a parsed Designated Requirement to `sig`, enriching `team_identifier` if the DR
-/// specifies `certificate leaf[subject.OU] = "..."`.
+/// specifies `certificate leaf[subject.OU] = "..."` and re-classifying `sig.kind`.
 pub fn merge_designated_requirement(sig: &mut MacosCodeSignature, dr: Option<String>) {
     if let Some(ref expr) = dr
         && sig.team_identifier.is_none()
         && let Some(ou) = extract_dr_quoted_attr(expr, "subject.OU")
     {
-        sig.team_identifier = Some(ou.clone());
-        if let MacosSigningKind::AppleDeveloperId { team_id, .. } = &mut sig.kind
-            && team_id.is_empty()
-        {
-            *team_id = ou;
+        sig.team_identifier = Some(ou);
+        if !matches!(sig.kind, MacosSigningKind::Unsigned) {
+            let was_adhoc = matches!(sig.kind, MacosSigningKind::AdHoc);
+            sig.kind =
+                classify_signing_kind(&sig.authorities, sig.team_identifier.as_deref(), was_adhoc);
         }
     }
     sig.designated_requirement = dr;
@@ -267,20 +267,20 @@ pub fn plan_update_signing_action(
                 team_id: inc_team,
                 authority: inc_auth,
             } => {
-                if !cur_team.is_empty() && !inc_team.is_empty() && cur_team != inc_team {
+                if !cur_team.is_empty() && cur_team == inc_team {
+                    UpdateSigningPlan::KeepIncoming {
+                        reason: format!(
+                            "incoming bundle matches Apple Developer ID team `{inc_team}` (`{inc_auth}`)"
+                        ),
+                        warning: None,
+                    }
+                } else {
                     UpdateSigningPlan::RefuseDowngrade {
                         current: current.kind.clone(),
                         incoming: incoming.kind.clone(),
                         reason: format!(
-                            "refusing to replace Apple Developer ID team `{cur_team}` (`{cur_auth}`) with different team `{inc_team}` (`{inc_auth}`)"
+                            "refusing to replace Apple Developer ID team `{cur_team}` (`{cur_auth}`) with team `{inc_team}` (`{inc_auth}`)"
                         ),
-                    }
-                } else {
-                    UpdateSigningPlan::KeepIncoming {
-                        reason: format!(
-                            "incoming bundle matches Apple Developer ID (`{inc_auth}`)"
-                        ),
-                        warning: None,
                     }
                 }
             }
@@ -343,14 +343,17 @@ pub fn plan_update_signing_action(
             },
         },
         MacosSigningKind::OtherSigned { .. } => match &incoming.kind {
-            MacosSigningKind::Unsigned => UpdateSigningPlan::RefuseDowngrade {
-                current: current.kind.clone(),
-                incoming: incoming.kind.clone(),
-                reason: format!(
-                    "refusing signature downgrade from {} to unsigned bundle",
-                    current.kind.describe()
-                ),
-            },
+            MacosSigningKind::Unsigned | MacosSigningKind::AdHoc => {
+                UpdateSigningPlan::RefuseDowngrade {
+                    current: current.kind.clone(),
+                    incoming: incoming.kind.clone(),
+                    reason: format!(
+                        "refusing signature downgrade from {} to {}",
+                        current.kind.describe(),
+                        incoming.kind.describe()
+                    ),
+                }
+            }
             other => UpdateSigningPlan::KeepIncoming {
                 reason: format!("accepting incoming {} bundle", other.describe()),
                 warning: None,
@@ -394,7 +397,7 @@ pub struct SystemMacosSigningOps;
 impl MacosSigningOps for SystemMacosSigningOps {
     fn inspect_codesign_dv(&self, app_bundle: &Path) -> Result<String, AppError> {
         let out = std_command_no_window("/usr/bin/codesign")
-            .args(["-dv", "--verbose=4"])
+            .args(["-dv", "--verbose=4", "--"])
             .arg(app_bundle)
             .output()
             .map_err(|e| AppError::internal(format!("failed running codesign -dv: {e}")))?;
@@ -408,7 +411,7 @@ impl MacosSigningOps for SystemMacosSigningOps {
 
     fn inspect_designated_requirement(&self, app_bundle: &Path) -> Result<String, AppError> {
         let out = std_command_no_window("/usr/bin/codesign")
-            .args(["-d", "-r-"])
+            .args(["-d", "-r-", "--"])
             .arg(app_bundle)
             .output()
             .map_err(|e| AppError::internal(format!("failed running codesign -d -r-: {e}")))?;
@@ -444,7 +447,7 @@ impl MacosSigningOps for SystemMacosSigningOps {
 
     fn verify_bundle_signature(&self, app_bundle: &Path) -> Result<(), AppError> {
         let out = std_command_no_window("/usr/bin/codesign")
-            .args(["--verify", "--deep", "--strict", "--verbose=2"])
+            .args(["--verify", "--deep", "--strict", "--verbose=2", "--"])
             .arg(app_bundle)
             .output()
             .map_err(|e| AppError::internal(format!("failed running codesign --verify: {e}")))?;
@@ -460,7 +463,7 @@ impl MacosSigningOps for SystemMacosSigningOps {
 
     fn clear_quarantine(&self, app_bundle: &Path) -> Result<(), AppError> {
         let out = std_command_no_window("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
+            .args(["-dr", "com.apple.quarantine", "--"])
             .arg(app_bundle)
             .output()
             .map_err(|e| AppError::internal(format!("failed running xattr: {e}")))?;
@@ -481,7 +484,7 @@ impl MacosSigningOps for SystemMacosSigningOps {
             return Ok(());
         }
         let out = std_command_no_window(MACOS_LSREGISTER_PATH)
-            .arg("-f")
+            .args(["-f", "--"])
             .arg(app_bundle)
             .output()
             .map_err(|e| AppError::internal(format!("failed running lsregister -f: {e}")))?;
@@ -588,17 +591,27 @@ pub fn finalize_swapped_app_bundle(
     }
 }
 
+fn has_apple_developer_id_chain(authorities: &[String]) -> bool {
+    authorities
+        .iter()
+        .any(|a| a == "Developer ID Certification Authority")
+        && authorities.iter().any(|a| a == "Apple Root CA")
+}
+
 fn classify_signing_kind(
     authorities: &[String],
     team_identifier: Option<&str>,
     saw_adhoc: bool,
 ) -> MacosSigningKind {
+    let non_empty_team = team_identifier.map(str::trim).filter(|t| !t.is_empty());
     if let Some(dev_auth) = authorities
         .iter()
         .find(|a| a.starts_with("Developer ID Application:"))
+        && has_apple_developer_id_chain(authorities)
+        && let Some(team) = non_empty_team
     {
         return MacosSigningKind::AppleDeveloperId {
-            team_id: team_identifier.unwrap_or_default().to_owned(),
+            team_id: team.to_owned(),
             authority: dev_auth.clone(),
         };
     }
@@ -615,7 +628,7 @@ fn classify_signing_kind(
     });
 
     let leaf = authorities[0].clone();
-    if !has_apple_chain && team_identifier.is_none() {
+    if !has_apple_chain && non_empty_team.is_none() {
         MacosSigningKind::LocalPersistentCert {
             common_name: leaf,
             sha1_fingerprint: None,
@@ -623,7 +636,7 @@ fn classify_signing_kind(
     } else {
         MacosSigningKind::OtherSigned {
             authority: leaf,
-            team_id: team_identifier.map(str::to_owned),
+            team_id: non_empty_team.map(str::to_owned),
         }
     }
 }
@@ -659,7 +672,7 @@ fn extract_dr_quoted_attr(dr: &str, attr_key: &str) -> Option<String> {
 
 fn run_codesign_sign(target: &Path, identity: &str) -> Result<(), AppError> {
     let out = std_command_no_window("/usr/bin/codesign")
-        .args(["--force", "--sign", identity])
+        .args(["--force", "--sign", identity, "--"])
         .arg(target)
         .output()
         .map_err(|e| AppError::internal(format!("failed running codesign --sign: {e}")))?;
@@ -1014,5 +1027,80 @@ TeamIdentifier=not set
         let err = prepare_staged_app_bundle_signing(current, staged, &tampered_ops)
             .expect_err("tampered incoming bundle must fail verification");
         assert!(err.message.contains("tampered"));
+    }
+
+    #[test]
+    fn macos_signing_rejects_forged_developer_id_without_apple_root_ca_and_empty_team_id() {
+        let real_dev = parse_codesign_dv_output(SAMPLE_DEV_ID_DV);
+        let adhoc = parse_codesign_dv_output(SAMPLE_ADHOC_DV);
+        let unsigned = parse_codesign_dv_output(SAMPLE_UNSIGNED_DV);
+
+        // Forged self-signed certificate masquerading as Developer ID Application without Apple CA chain
+        let forged_no_ca = parse_codesign_dv_output(
+            "\
+Executable=/tmp/Clustivo.app/Contents/MacOS/clustivo
+Identifier=dev.clustivo.app
+Authority=Developer ID Application: Spoofed Org (ABCD123456)
+TeamIdentifier=not set
+",
+        );
+        assert!(
+            !matches!(forged_no_ca.kind, MacosSigningKind::AppleDeveloperId { .. }),
+            "must not classify cert without Apple CA chain as AppleDeveloperId: {:?}",
+            forged_no_ca.kind
+        );
+        assert!(matches!(
+            plan_update_signing_action(&real_dev, &forged_no_ca, &[]),
+            UpdateSigningPlan::RefuseDowngrade { .. }
+        ));
+
+        // Partial chain missing Apple Root CA or missing TeamIdentifier must not classify as AppleDeveloperId
+        let missing_root = parse_codesign_dv_output(
+            "\
+Executable=/tmp/Clustivo.app/Contents/MacOS/clustivo
+Identifier=dev.clustivo.app
+Authority=Developer ID Application: Era OSS Inc. (ABCD123456)
+Authority=Developer ID Certification Authority
+TeamIdentifier=ABCD123456
+",
+        );
+        assert!(!matches!(
+            missing_root.kind,
+            MacosSigningKind::AppleDeveloperId { .. }
+        ));
+        assert!(matches!(
+            plan_update_signing_action(&real_dev, &missing_root, &[]),
+            UpdateSigningPlan::RefuseDowngrade { .. }
+        ));
+
+        // Even a synthetic AppleDeveloperId with empty inc_team fails closed in plan_update_signing_action
+        let empty_team_incoming = MacosCodeSignature {
+            kind: MacosSigningKind::AppleDeveloperId {
+                team_id: String::new(),
+                authority: "Developer ID Application: Forged".to_owned(),
+            },
+            ..MacosCodeSignature::default()
+        };
+        assert!(matches!(
+            plan_update_signing_action(&real_dev, &empty_team_incoming, &[]),
+            UpdateSigningPlan::RefuseDowngrade { .. }
+        ));
+
+        // OtherSigned refuses downgrade to AdHoc as well as Unsigned
+        let other_signed = MacosCodeSignature {
+            kind: MacosSigningKind::OtherSigned {
+                authority: "Apple Development: Dev (TEAM1)".to_owned(),
+                team_id: Some("TEAM1".to_owned()),
+            },
+            ..MacosCodeSignature::default()
+        };
+        assert!(matches!(
+            plan_update_signing_action(&other_signed, &adhoc, &[]),
+            UpdateSigningPlan::RefuseDowngrade { .. }
+        ));
+        assert!(matches!(
+            plan_update_signing_action(&other_signed, &unsigned, &[]),
+            UpdateSigningPlan::RefuseDowngrade { .. }
+        ));
     }
 }

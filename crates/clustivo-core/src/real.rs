@@ -1176,6 +1176,7 @@ impl RealCoreBackend {
                 cluster_id,
                 node_name,
                 image,
+                ..
             } => {
                 let spec = NodeDebugPodSpec::for_node(node_name, image);
                 let (ns, pod_name) = self.pool.create_node_debug_pod(&cluster_id, &spec).await?;
@@ -1612,6 +1613,7 @@ impl CoreBackend for RealCoreBackend {
                 ref cluster_id,
                 ref yaml,
                 force_conflicts,
+                ..
             } => {
                 let outcome = self
                     .pool
@@ -2502,6 +2504,7 @@ impl CoreBackend for RealCoreBackend {
                 cluster_id,
                 target,
                 container,
+                ..
             } => {
                 self.handle_run_plugin_action(plugin_id, cluster_id, target, container, &events)
                     .await

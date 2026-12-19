@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::command::RedactedSecret;
 use crate::identity::ClusterId;
 use crate::ops::AppProject;
 use crate::update::UpdateSettings;
@@ -110,6 +111,9 @@ pub struct PrometheusConfig {
     pub external_url: Option<String>,
     /// Multi-tenant Mimir / Cortex `X-Scope-OrgID` header.
     pub tenant_org_id: Option<String>,
+    /// Explicit opt-in required to send credentials over non-loopback `http://` endpoints.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 /// Per-cluster user overrides stored in `config.toml` and SQLite.
@@ -268,6 +272,9 @@ pub struct ExternalPrometheusConfig {
     pub ca_cert_path: Option<String>,
     #[serde(default)]
     pub insecure_skip_tls_verify: bool,
+    /// Explicit opt-in required to send credentials over non-loopback `http://` endpoints.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 /// Provider kind for the opt-in "Ask First" AI Agent Panel (`F-15.2`).
@@ -308,6 +315,9 @@ pub struct AiConfig {
     pub require_diff_approval: bool,
     #[serde(default)]
     pub allowed_namespaces: Vec<String>,
+    /// Explicit opt-in required to send API keys over non-loopback `http://` endpoints.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 impl Default for AiConfig {
@@ -322,6 +332,7 @@ impl Default for AiConfig {
             redact_secrets: true,
             require_diff_approval: true,
             allowed_namespaces: Vec::new(),
+            allow_insecure_http: false,
         }
     }
 }
@@ -351,6 +362,18 @@ pub struct McpConfig {
     pub allowed_namespaces: Vec<String>,
     #[serde(default = "default_true")]
     pub redact_secrets: bool,
+    /// When `allowed_namespaces` is non-empty, cluster-scoped resources are hidden unless opted in.
+    #[serde(default)]
+    pub allow_cluster_scoped: bool,
+    /// Optional allowlist of Kubernetes resource kinds exposed over MCP (empty = all non-denied).
+    #[serde(default)]
+    pub allowed_kinds: Vec<String>,
+    /// Optional denylist of Kubernetes resource kinds blocked over MCP (e.g. `Secret`).
+    #[serde(default)]
+    pub denied_kinds: Vec<String>,
+    /// Optional bearer token required on MCP HTTP requests (redacted in `Debug`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<RedactedSecret>,
 }
 
 impl Default for McpConfig {
@@ -363,6 +386,10 @@ impl Default for McpConfig {
             allowed_clusters: Vec::new(),
             allowed_namespaces: Vec::new(),
             redact_secrets: true,
+            allow_cluster_scoped: false,
+            allowed_kinds: Vec::new(),
+            denied_kinds: Vec::new(),
+            auth_token: None,
         }
     }
 }
@@ -473,27 +500,71 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Returns `true` if a cluster/context name contains a production environment token
+    /// (`prod`, `production`, `prd`, or `live`) delimited by `-`, `_`, `.`, `/`, `:`, or whitespace.
+    #[must_use]
+    pub fn is_production_cluster_name(name: &str) -> bool {
+        name.split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|tok| !tok.is_empty())
+            .any(|tok| {
+                tok.eq_ignore_ascii_case("prod")
+                    || tok.eq_ignore_ascii_case("production")
+                    || tok.eq_ignore_ascii_case("prd")
+                    || tok.eq_ignore_ascii_case("live")
+            })
+    }
+
+    /// Returns a mutable reference to `cluster_overrides[cluster_id]`, initializing any missing
+    /// entry with `environment = Production` and `read_only = true` whenever `cluster_id` matches
+    /// [`Self::is_production_cluster_name`].
+    pub fn cluster_override_or_inferred_mut(
+        &mut self,
+        cluster_id: &ClusterId,
+    ) -> &mut ClusterUserSettings {
+        self.cluster_overrides
+            .entry(cluster_id.clone())
+            .or_insert_with(|| {
+                if Self::is_production_cluster_name(cluster_id.as_str()) {
+                    ClusterUserSettings {
+                        environment: ClusterEnvironment::Production,
+                        read_only: true,
+                        ..ClusterUserSettings::default()
+                    }
+                } else {
+                    ClusterUserSettings::default()
+                }
+            })
+    }
+
     /// Clamps `ui_font_scale` into the supported `0.9..=1.3` range.
     #[must_use]
     pub fn clamped_font_scale(&self) -> f32 {
         self.ui_font_scale.clamp(0.9, 1.3)
     }
 
-    /// Returns `true` if mutations are blocked globally or for `cluster_id`.
+    /// Returns `true` if mutations are blocked globally, explicitly locked read-only for
+    /// `cluster_id`, or auto-locked read-only because `cluster_id` is an unconfigured
+    /// production-like cluster name.
     #[must_use]
     pub fn is_cluster_read_only(&self, cluster_id: &ClusterId) -> bool {
-        self.global_read_only
-            || self
-                .cluster_overrides
-                .get(cluster_id)
-                .is_some_and(|ov| ov.read_only)
+        if self.global_read_only {
+            return true;
+        }
+        if let Some(ov) = self.cluster_overrides.get(cluster_id) {
+            ov.read_only
+        } else {
+            Self::is_production_cluster_name(cluster_id.as_str())
+        }
     }
 
-    /// Returns `true` if `cluster_id` is tagged as `Production`.
+    /// Returns `true` if `cluster_id` is tagged as `Production` or has no explicit override
+    /// and its name matches [`Self::is_production_cluster_name`].
     #[must_use]
     pub fn is_cluster_production(&self, cluster_id: &ClusterId) -> bool {
-        self.cluster_overrides
-            .get(cluster_id)
-            .is_some_and(|ov| ov.environment == ClusterEnvironment::Production)
+        if let Some(ov) = self.cluster_overrides.get(cluster_id) {
+            ov.environment == ClusterEnvironment::Production
+        } else {
+            Self::is_production_cluster_name(cluster_id.as_str())
+        }
     }
 }

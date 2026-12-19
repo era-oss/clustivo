@@ -103,6 +103,7 @@ impl MockTerminalState {
                 cluster_id,
                 node_name,
                 image,
+                ..
             } => (
                 format!("debug-node {node_name}"),
                 format!("root@{node_name}:/host# "),

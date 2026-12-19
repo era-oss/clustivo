@@ -388,6 +388,7 @@ impl ConfirmActionKind {
                 cluster_id: cluster_id.clone(),
                 yaml: yaml.clone(),
                 force_conflicts: *force_conflicts,
+                confirmation_name,
             },
             Self::ScaleWorkload { key, replicas } => CoreCommand::ScaleWorkload {
                 key: key.clone(),

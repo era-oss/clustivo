@@ -86,7 +86,7 @@ pub struct NodeTaintLabelPatch {
 }
 
 /// Single key mutation inside an in-place Secret editor (`F-05.3`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretPatchEntry {
     pub key: String,
     /// Raw UTF-8 value (encoded to Base64 by backend). Mutually exclusive with `value_base64`.
@@ -98,6 +98,23 @@ pub struct SecretPatchEntry {
     /// When `true`, removes `key` from `Secret.data`.
     #[serde(default)]
     pub delete: bool,
+}
+
+impl std::fmt::Debug for SecretPatchEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SecretPatchEntry")
+            .field("key", &self.key)
+            .field(
+                "value_utf8",
+                &self.value_utf8.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "value_base64",
+                &self.value_base64.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("delete", &self.delete)
+            .finish()
+    }
 }
 
 /// Specification for attaching an ephemeral debug container to a running Pod (`F-08.4`).

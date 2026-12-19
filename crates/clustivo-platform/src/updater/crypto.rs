@@ -18,6 +18,9 @@ pub const MAX_SELF_UPDATE_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
 /// Hard upper bound for decompressed archive/binary extraction (zip-bomb defense).
 pub const MAX_UPDATE_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
 
+/// Hard upper bound on archive entry count (tar/zip central-directory DoS defense, `SEC-15`).
+pub const MAX_ARCHIVE_ENTRIES: usize = 10_000;
+
 pub const ED25519_SEED_LEN: usize = 32;
 pub const ED25519_PUBLIC_KEY_LEN: usize = 32;
 pub const ED25519_SIGNATURE_LEN: usize = 64;
@@ -469,11 +472,44 @@ pub fn sign_minisig_document(
     .format_minisig()
 }
 
-/// Verifies `SHA256SUMS.minisig` against `manifest_bytes` using `override_pubkey` or the
-/// compile-time `CLUSTIVO_RELEASE_MINISIGN_PUBKEY`. Always fails closed when a key is present.
-pub fn verify_sha256sums_minisig(
+/// Validates that a Minisign `trusted comment` explicitly binds `expected_filename`
+/// (e.g. `file:SHA256SUMS` or standalone whitespace-delimited `SHA256SUMS` token as produced by
+/// `minisign -S -t "clustivo <tag> SHA256SUMS"`), rejecting missing or mismatched `file:` tokens.
+pub fn verify_trusted_comment_binds_filename(
+    trusted_comment: &str,
+    expected_filename: &str,
+) -> Result<(), AppError> {
+    let expected = expected_filename.trim();
+    if expected.is_empty() {
+        return Err(AppError::validation("expected checksum filename is empty"));
+    }
+    let mut matched = false;
+    for token in trusted_comment.split_whitespace() {
+        if let Some(bound_file) = token.strip_prefix("file:") {
+            if bound_file != expected {
+                return Err(AppError::validation(format!(
+                    "minisign trusted comment binds file `{bound_file}`, expected `{expected}`"
+                )));
+            }
+            matched = true;
+        } else if token == expected {
+            matched = true;
+        }
+    }
+    if !matched {
+        return Err(AppError::validation(format!(
+            "minisign trusted comment does not bind expected checksum filename `{expected}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Verifies a checksum manifest `.minisig` against `manifest_bytes` and asserts that
+/// `trusted_comment` explicitly binds `expected_filename`.
+pub fn verify_checksum_manifest_minisig(
     manifest_bytes: &[u8],
     minisig_text: &str,
+    expected_filename: &str,
     override_pubkey: Option<&MinisignPublicKey>,
 ) -> Result<MinisignVerified, AppError> {
     let key = match override_pubkey {
@@ -484,7 +520,20 @@ pub fn verify_sha256sums_minisig(
             )
         })?,
     };
-    verify_minisign_signature(&key, manifest_bytes, minisig_text)
+    let verified = verify_minisign_signature(&key, manifest_bytes, minisig_text)?;
+    verify_trusted_comment_binds_filename(&verified.trusted_comment, expected_filename)?;
+    Ok(verified)
+}
+
+/// Verifies `SHA256SUMS.minisig` against `manifest_bytes` using `override_pubkey` or the
+/// compile-time `CLUSTIVO_RELEASE_MINISIGN_PUBKEY`, asserting that `trusted_comment` explicitly
+/// binds `SHA256SUMS`. Always fails closed when a key is present.
+pub fn verify_sha256sums_minisig(
+    manifest_bytes: &[u8],
+    minisig_text: &str,
+    override_pubkey: Option<&MinisignPublicKey>,
+) -> Result<MinisignVerified, AppError> {
+    verify_checksum_manifest_minisig(manifest_bytes, minisig_text, "SHA256SUMS", override_pubkey)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -987,7 +1036,19 @@ fn copy_bounded_entry_to_path<R: Read>(
     dest_path: &Path,
 ) -> Result<(), AppError> {
     let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
-    let mut out = std::fs::File::create(dest_path)?;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut out = open_opts.open(dest_path).map_err(|err| {
+        AppError::validation(format!(
+            "refusing to create extraction target `{}` (may already exist or be a symlink): {err}",
+            dest_path.display()
+        ))
+    })?;
     let mut limited = reader.take(max_bytes + 1);
     let copied = match std::io::copy(&mut limited, &mut out) {
         Ok(n) => n,
@@ -1027,12 +1088,19 @@ fn extract_tar_binary_to_path<R: Read>(
     let limited = reader.take(max_bytes + 1);
     let mut archive = tar::Archive::new(limited);
     let mut extracted = false;
+    let mut entry_count: usize = 0;
 
     let scan_res: Result<(), AppError> = (|| {
         let entries = archive.entries().map_err(|e| {
             AppError::validation(format!("failed to read tar archive `{asset_name}`: {e}"))
         })?;
         for entry_res in entries {
+            entry_count += 1;
+            if entry_count > MAX_ARCHIVE_ENTRIES {
+                return Err(AppError::validation(format!(
+                    "refusing tar archive `{asset_name}` exceeding {MAX_ARCHIVE_ENTRIES} entries"
+                )));
+            }
             let entry = entry_res.map_err(|e| {
                 AppError::validation(format!(
                     "failed to read tar entry in `{asset_name}` (or exceeded {MAX_UPDATE_ARCHIVE_BYTES} byte limit): {e}"
@@ -1058,10 +1126,12 @@ fn extract_tar_binary_to_path<R: Read>(
                     "refusing update archive containing link entry `{path_str}`"
                 )));
             }
-            if !extracted
-                && entry_type.is_file()
-                && entry_matches_binary_name(&path_str, expected_bin_name)
-            {
+            if entry_type.is_file() && entry_matches_binary_name(&path_str, expected_bin_name) {
+                if extracted {
+                    return Err(AppError::validation(format!(
+                        "refusing ambiguous tar archive `{asset_name}` with multiple `{expected_bin_name}` entries"
+                    )));
+                }
                 copy_bounded_entry_to_path(entry, &path_str, asset_name, dest_path)?;
                 extracted = true;
             }
@@ -1070,12 +1140,16 @@ fn extract_tar_binary_to_path<R: Read>(
     })();
 
     if let Err(err) = scan_res {
-        drop(std::fs::remove_file(dest_path));
+        if extracted {
+            drop(std::fs::remove_file(dest_path));
+        }
         return Err(err);
     }
 
     if archive.into_inner().limit() == 0 {
-        drop(std::fs::remove_file(dest_path));
+        if extracted {
+            drop(std::fs::remove_file(dest_path));
+        }
         return Err(AppError::validation(format!(
             "decompressed update archive `{asset_name}` exceeds {MAX_UPDATE_ARCHIVE_BYTES} byte limit"
         )));
@@ -1098,6 +1172,12 @@ fn extract_zip_binary_reader_to_path<R: Read + std::io::Seek>(
     let mut archive = zip::ZipArchive::new(reader).map_err(|e| {
         AppError::validation(format!("failed to open zip archive `{asset_name}`: {e}"))
     })?;
+    if archive.len() > MAX_ARCHIVE_ENTRIES {
+        return Err(AppError::validation(format!(
+            "refusing zip archive `{asset_name}` with {} entries (max {MAX_ARCHIVE_ENTRIES})",
+            archive.len()
+        )));
+    }
     let max_bytes = MAX_UPDATE_ARCHIVE_BYTES as u64;
     let mut matched_index: Option<usize> = None;
 
@@ -1121,10 +1201,12 @@ fn extract_zip_binary_reader_to_path<R: Read + std::io::Seek>(
                 "refusing zip archive containing symlink entry `{name}`"
             )));
         }
-        if matched_index.is_none()
-            && file.is_file()
-            && entry_matches_binary_name(&name, expected_bin_name)
-        {
+        if file.is_file() && entry_matches_binary_name(&name, expected_bin_name) {
+            if matched_index.is_some() {
+                return Err(AppError::validation(format!(
+                    "refusing ambiguous zip archive `{asset_name}` with multiple `{expected_bin_name}` entries"
+                )));
+            }
             matched_index = Some(idx);
         }
     }
@@ -1588,5 +1670,176 @@ mod tests {
             Some("RWdefault")
         );
         assert_eq!(resolve_release_minisign_pubkey_str(None, None), None);
+    }
+
+    #[test]
+    fn verify_sha256sums_minisig_rejects_mismatched_trusted_comment_filename() {
+        let kp = Ed25519Keypair::from_seed_bytes([0x55; 32]);
+        let key_id = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        let pubkey = MinisignPublicKey::from_parts(key_id, kp.public_key());
+        let manifest =
+            b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  clustivo.tar.xz\n";
+
+        // Valid standard minisign file:SHA256SUMS binding passes
+        let valid_file_kv = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "timestamp:1760000000\tfile:SHA256SUMS\thashed",
+        );
+        assert!(verify_sha256sums_minisig(manifest, &valid_file_kv, Some(&pubkey)).is_ok());
+
+        // Valid release.yml custom trusted comment format passes
+        let valid_release_fmt = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo v0.2.0 SHA256SUMS",
+        );
+        assert!(verify_sha256sums_minisig(manifest, &valid_release_fmt, Some(&pubkey)).is_ok());
+
+        // Cryptographically valid signatures with mismatched or missing filename binding MUST fail
+        for bad_comment in [
+            "timestamp:1760000000\tfile:OTHER_FILE",
+            "timestamp:1760000000\tfile:SHA256SUMS.evil",
+            "timestamp:1760000000\tfile:other.bin\tSHA256SUMS",
+            "timestamp:1760000000",
+            "clustivo v0.2.0 OTHER",
+            "clustivo v0.2.0 SHA256SUMS_OTHER",
+        ] {
+            let bad_sig = sign_minisig_document(
+                &kp,
+                key_id,
+                MinisignAlgorithm::PrehashedBlake2b,
+                manifest,
+                "clustivo",
+                bad_comment,
+            );
+            let err = verify_sha256sums_minisig(manifest, &bad_sig, Some(&pubkey))
+                .expect_err(&format!("must reject trusted comment `{bad_comment}`"));
+            assert!(
+                err.message.contains("trusted comment"),
+                "unexpected error for `{bad_comment}`: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn archive_extraction_rejects_duplicate_binary_entries_excessive_entry_count_and_existing_symlink()
+     {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Duplicate binary entries in tar must fail closed
+        let mut dup_tar = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut dup_tar);
+            for path in ["a/clustivo", "b/clustivo"] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_size(4);
+                hdr.set_mode(0o755);
+                hdr.set_cksum();
+                builder
+                    .append_data(&mut hdr, path, &b"\x7FELF"[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let dup_tar_path = tmp.path().join("dup.tar");
+        std::fs::write(&dup_tar_path, &dup_tar).unwrap();
+        let dup_tar_out = tmp.path().join("out-dup-tar");
+        let err = extract_binary_from_archive_file_to_path(
+            &dup_tar_path,
+            "dup.tar",
+            "clustivo",
+            &dup_tar_out,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("multiple"), "got: {err}");
+        assert!(!dup_tar_out.exists());
+
+        // 2. Duplicate binary entries in zip must fail closed
+        let dup_zip_path = tmp.path().join("dup.zip");
+        {
+            let f = std::fs::File::create(&dup_zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            for path in ["a/clustivo", "b/clustivo"] {
+                zw.start_file(path, zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"MZ_BIN").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let err = extract_binary_from_archive_file_to_path(
+            &dup_zip_path,
+            "dup.zip",
+            "clustivo",
+            &tmp.path().join("out-dup-zip"),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("multiple"), "got: {err}");
+
+        // 3. Excessive entry count (> MAX_ARCHIVE_ENTRIES) in zip must fail closed
+        let huge_zip_path = tmp.path().join("many.zip");
+        {
+            let f = std::fs::File::create(&huge_zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for i in 0..=MAX_ARCHIVE_ENTRIES {
+                zw.start_file(format!("f{i}.txt"), opts).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let err = extract_binary_from_archive_file_to_path(
+            &huge_zip_path,
+            "many.zip",
+            "clustivo",
+            &tmp.path().join("out-many-zip"),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("entries"), "got: {err}");
+
+        // 4. Existing target / symlink at dest_path must fail closed without overwriting target
+        let good_zip_path = tmp.path().join("good.zip");
+        {
+            let f = std::fs::File::create(&good_zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            zw.start_file("clustivo", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"\x7FELF_NEW").unwrap();
+            zw.finish().unwrap();
+        }
+        let victim = tmp.path().join("victim.txt");
+        std::fs::write(&victim, b"untouched").unwrap();
+        #[cfg(unix)]
+        {
+            let symlink_dest = tmp.path().join("out-symlink");
+            std::os::unix::fs::symlink(&victim, &symlink_dest).unwrap();
+            assert!(
+                extract_binary_from_archive_file_to_path(
+                    &good_zip_path,
+                    "good.zip",
+                    "clustivo",
+                    &symlink_dest,
+                )
+                .is_err()
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+        }
+        // Existing regular file at dest_path also fails closed via create_new(true)
+        assert!(
+            extract_binary_from_archive_file_to_path(
+                &good_zip_path,
+                "good.zip",
+                "clustivo",
+                &victim,
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
     }
 }

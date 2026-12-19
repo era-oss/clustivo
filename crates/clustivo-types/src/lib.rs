@@ -518,4 +518,224 @@ mod tests {
         assert_eq!(minimal_snap.next_check_epoch_ms, None);
         assert_eq!(minimal_snap.signing_warning, None);
     }
+
+    #[test]
+    fn debug_format_redacts_secret_command_event_and_cert_fields() {
+        let cid = ClusterId::from("prod-payments");
+        let key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                short_names: vec!["sec".to_owned()],
+                category: ResourceCategory::Config,
+            },
+            namespace: Some("payments".to_owned()),
+            name: "stripe-creds".to_owned(),
+            uid: ResourceUid::from("uid-sec-1"),
+        };
+
+        let prom_secret = "prom-super-secret-token-98765";
+        let prom_cmd = CoreCommand::ConfigureExternalPrometheus {
+            cluster_id: cid.clone(),
+            config: ExternalPrometheusConfig::default(),
+            secret_token: Some(RedactedSecret::new(prom_secret)),
+        };
+        let prom_dbg = format!("{prom_cmd:?}");
+        assert!(
+            !prom_dbg.contains(prom_secret),
+            "ConfigureExternalPrometheus Debug leaked secret: {prom_dbg}"
+        );
+        assert!(prom_dbg.contains("[REDACTED]"));
+
+        let mut decoded_keys = std::collections::BTreeMap::new();
+        decoded_keys.insert("password".to_owned(), "hunter2-plaintext-secret".to_owned());
+        decoded_keys.insert("tls.key".to_owned(), "PRIVATE_KEY_MATERIAL_ABC".to_owned());
+        let revealed_evt = CoreEvent::SecretRevealed {
+            key: key.clone(),
+            decoded_keys,
+        };
+        let revealed_dbg = format!("{revealed_evt:?}");
+        assert!(!revealed_dbg.contains("hunter2-plaintext-secret"));
+        assert!(!revealed_dbg.contains("PRIVATE_KEY_MATERIAL_ABC"));
+        assert!(revealed_dbg.contains("[REDACTED]"));
+
+        let sa_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.sa-secret-payload";
+        let sa_evt = CoreEvent::ServiceAccountKubeconfigExported {
+            cluster_id: cid,
+            namespace: "payments".to_owned(),
+            service_account: "deployer".to_owned(),
+            kubeconfig_yaml: format!("users:\n- user:\n    token: {sa_token}\n"),
+        };
+        let sa_dbg = format!("{sa_evt:?}");
+        assert!(!sa_dbg.contains(sa_token));
+        assert!(sa_dbg.contains("[REDACTED]"));
+
+        let patch_entry = SecretPatchEntry {
+            key: "db_pass".to_owned(),
+            value_utf8: Some("utf8-super-secret".to_owned()),
+            value_base64: Some("YmFzZTY0LXNlY3JldA==".to_owned()),
+            delete: false,
+        };
+        let patch_dbg = format!("{patch_entry:?}");
+        assert!(!patch_dbg.contains("utf8-super-secret"));
+        assert!(!patch_dbg.contains("YmFzZTY0LXNlY3JldA=="));
+        assert!(patch_dbg.contains("[REDACTED]"));
+
+        let patch_cmd = CoreCommand::PatchSecretData {
+            key,
+            entries: vec![patch_entry],
+        };
+        let patch_cmd_dbg = format!("{patch_cmd:?}");
+        assert!(!patch_cmd_dbg.contains("utf8-super-secret"));
+        assert!(!patch_cmd_dbg.contains("YmFzZTY0LXNlY3JldA=="));
+
+        let mcp_cfg = McpConfig {
+            auth_token: Some(RedactedSecret::new("mcp-bearer-secret-42")),
+            ..McpConfig::default()
+        };
+        let mcp_dbg = format!("{mcp_cfg:?}");
+        assert!(!mcp_dbg.contains("mcp-bearer-secret-42"));
+        assert!(mcp_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn app_config_prod_name_heuristic_and_inferred_override_preserves_read_only_lock() {
+        assert!(AppConfig::is_production_cluster_name("prod-us-east-1"));
+        assert!(AppConfig::is_production_cluster_name("eks/production/core"));
+        assert!(AppConfig::is_production_cluster_name("gke_prd_eu"));
+        assert!(AppConfig::is_production_cluster_name("live:payments"));
+        assert!(!AppConfig::is_production_cluster_name("dev-local"));
+        assert!(!AppConfig::is_production_cluster_name("staging-eu"));
+        assert!(!AppConfig::is_production_cluster_name("reproduce-bug"));
+
+        let mut cfg = AppConfig::default();
+        let prod_id = ClusterId::from("prod-payments");
+        let dev_id = ClusterId::from("dev-sandbox");
+
+        // Unconfigured prod cluster infers production + read_only.
+        assert!(cfg.is_cluster_production(&prod_id));
+        assert!(cfg.is_cluster_read_only(&prod_id));
+        assert!(!cfg.is_cluster_production(&dev_id));
+        assert!(!cfg.is_cluster_read_only(&dev_id));
+
+        // Mutating an unrelated setting via cluster_override_or_inferred_mut preserves prod lock.
+        cfg.cluster_override_or_inferred_mut(&prod_id)
+            .ca_bundle_path = Some("/etc/ssl/corp.pem".to_owned());
+        let prod_ov = cfg.cluster_overrides.get(&prod_id).unwrap();
+        assert_eq!(prod_ov.environment, ClusterEnvironment::Production);
+        assert!(prod_ov.read_only);
+        assert!(cfg.is_cluster_production(&prod_id));
+        assert!(cfg.is_cluster_read_only(&prod_id));
+
+        // Dev cluster remains writable + Development.
+        cfg.cluster_override_or_inferred_mut(&dev_id)
+            .network_profile_id = Some("corp-proxy".to_owned());
+        let dev_ov = cfg.cluster_overrides.get(&dev_id).unwrap();
+        assert_eq!(dev_ov.environment, ClusterEnvironment::Development);
+        assert!(!dev_ov.read_only);
+    }
+
+    #[test]
+    fn sec01_sec06_sec07_mutation_classification_and_new_security_fields_serde_defaults() {
+        let cid = ClusterId::from("prod-eu");
+
+        for cmd in [
+            CoreCommand::OpenTerminal {
+                session_id: TerminalSessionId::new("dbg-1"),
+                target: TerminalTarget::NodeDebugShell {
+                    cluster_id: cid.clone(),
+                    node_name: "node-1".to_owned(),
+                    image: "busybox".to_owned(),
+                    confirmation_name: None,
+                },
+                size: TerminalSize::default(),
+            },
+            CoreCommand::OpenTerminal {
+                session_id: TerminalSessionId::new("exec-1"),
+                target: TerminalTarget::PodExec {
+                    cluster_id: cid.clone(),
+                    namespace: "default".to_owned(),
+                    pod: "api-0".to_owned(),
+                    container: "api".to_owned(),
+                    command: vec!["/bin/sh".to_owned()],
+                },
+                size: TerminalSize::default(),
+            },
+            CoreCommand::OpenTerminal {
+                session_id: TerminalSessionId::new("attach-1"),
+                target: TerminalTarget::PodAttach {
+                    cluster_id: cid.clone(),
+                    namespace: "default".to_owned(),
+                    pod: "api-0".to_owned(),
+                    container: "api".to_owned(),
+                },
+                size: TerminalSize::default(),
+            },
+            CoreCommand::AttachPod {
+                session_id: TerminalSessionId::new("attach-2"),
+                cluster_id: cid.clone(),
+                namespace: "default".to_owned(),
+                pod: "api-0".to_owned(),
+                container: "api".to_owned(),
+                size: TerminalSize::default(),
+            },
+            CoreCommand::ExportServiceAccountKubeconfig {
+                cluster_id: cid.clone(),
+                namespace: "default".to_owned(),
+                service_account: "deployer".to_owned(),
+                expiration_seconds: 3600,
+            },
+            CoreCommand::RunPluginAction {
+                plugin_id: "restart".to_owned(),
+                cluster_id: Some(cid.clone()),
+                target: None,
+                container: None,
+                confirmation_name: None,
+            },
+        ] {
+            assert!(cmd.is_cluster_mutation(), "expected mutation: {cmd:?}");
+            assert_eq!(cmd.target_cluster_id(), Some(&cid));
+        }
+
+        // LocalContextShell stays non-mutation.
+        let local_shell = CoreCommand::OpenTerminal {
+            session_id: TerminalSessionId::new("local-1"),
+            target: TerminalTarget::LocalContextShell {
+                cluster_id: cid.clone(),
+                namespace: None,
+                shell: None,
+            },
+            size: TerminalSize::default(),
+        };
+        assert!(!local_shell.is_cluster_mutation());
+        assert_eq!(local_shell.target_cluster_id(), Some(&cid));
+
+        // Legacy JSON without new security fields deserializes safely with fail-closed defaults.
+        let legacy_pf: PortForwardSpec = serde_json::from_str(
+            r#"{"id":"pf-1","cluster_id":"dev","namespace":"default","target":{"kind":"pod","name":"web","remote_port":80},"local_host":"127.0.0.1","local_port":8080,"friendly_alias":null,"auto_reconnect":true}"#,
+        )
+        .unwrap();
+        assert!(!legacy_pf.allow_non_loopback);
+
+        let legacy_mcp: McpConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_mcp.allow_cluster_scoped);
+        assert!(legacy_mcp.allowed_kinds.is_empty());
+        assert!(legacy_mcp.denied_kinds.is_empty());
+        assert!(legacy_mcp.auth_token.is_none());
+
+        let legacy_prom: ExternalPrometheusConfig =
+            serde_json::from_str(r#"{"external_url":"https://prom.example.com"}"#).unwrap();
+        assert!(!legacy_prom.allow_insecure_http);
+
+        let legacy_ai: AiConfig = serde_json::from_str("{}").unwrap();
+        assert!(!legacy_ai.allow_insecure_http);
+
+        let legacy_plugin: PluginActionDef =
+            serde_json::from_str(r#"{"id":"p1","name":"P1","command":"kubectl"}"#).unwrap();
+        assert!(!legacy_plugin.read_only_safe);
+    }
 }

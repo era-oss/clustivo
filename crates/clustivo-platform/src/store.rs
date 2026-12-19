@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::paths::StandardPaths;
+use crate::paths::{StandardPaths, enforce_private_file_permissions, ensure_private_dir};
 
 /// Monotonic SQLite schema version stored in `PRAGMA user_version`.
 pub const LATEST_SCHEMA_VERSION: u32 = 2;
@@ -47,19 +47,36 @@ pub struct LocalStore {
 }
 
 impl LocalStore {
-    /// Opens (or creates) `paths.sqlite_db_path()`, enables WAL mode & foreign keys, and runs
-    /// idempotent schema migrations up to [`LATEST_SCHEMA_VERSION`].
+    /// Opens (or creates) `paths.sqlite_db_path()`, enforces private directory permissions
+    /// (`0o700` on Unix), enables WAL mode & foreign keys, and runs idempotent schema migrations
+    /// up to [`LATEST_SCHEMA_VERSION`].
     pub fn open(paths: &StandardPaths) -> Result<Self, AppError> {
+        paths.ensure_private_dirs()?;
         Self::open_path(&paths.sqlite_db_path())
     }
 
-    /// Opens (or creates) a SQLite database at `db_path`.
+    /// Opens (or creates) a SQLite database at `db_path`, enforcing `0o600` on Unix.
     pub fn open_path(db_path: &Path) -> Result<Self, AppError> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()
         {
-            fs::create_dir_all(parent)
-                .map_err(|e| AppError::storage(format!("failed creating db dir: {e}")))?;
+            if is_shared_parent_dir(parent) {
+                fs::create_dir_all(parent)
+                    .map_err(|e| AppError::storage(format!("failed creating db dir: {e}")))?;
+            } else {
+                ensure_private_dir(parent)?;
+            }
+        }
+        #[cfg(unix)]
+        if !db_path.exists() {
+            use std::os::unix::fs::OpenOptionsExt;
+            drop(
+                fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(db_path),
+            );
         }
         let conn = Connection::open(db_path)
             .map_err(|e| AppError::storage(format!("failed opening sqlite db: {e}")))?;
@@ -67,6 +84,7 @@ impl LocalStore {
             conn: Mutex::new(conn),
         };
         store.configure_and_migrate()?;
+        enforce_sqlite_private_permissions(db_path)?;
         Ok(store)
     }
 
@@ -367,6 +385,7 @@ impl LocalStore {
                 local_port: u16::try_from(port_i64).unwrap_or(0),
                 friendly_alias: alias,
                 auto_reconnect: auto_i64 != 0,
+                allow_non_loopback: false,
             });
         }
         Ok(out)
@@ -927,7 +946,24 @@ pub fn read_toml_or_default<T: DeserializeOwned + Default>(path: &Path) -> Resul
     }
 }
 
-/// Atomically writes `value` as pretty TOML via sibling temp file + fsync + rename.
+fn is_shared_parent_dir(parent: &Path) -> bool {
+    parent == Path::new(".") || parent == std::env::temp_dir()
+}
+
+fn enforce_sqlite_private_permissions(db_path: &Path) -> Result<(), AppError> {
+    enforce_private_file_permissions(db_path)?;
+    for suffix in ["-wal", "-shm"] {
+        let mut sidecar = db_path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        let sidecar_path = std::path::PathBuf::from(sidecar);
+        if sidecar_path.exists() {
+            enforce_private_file_permissions(&sidecar_path)?;
+        }
+    }
+    Ok(())
+}
+
+/// Atomically writes `value` as pretty TOML via sibling temp file (`0o600` on Unix) + fsync + rename.
 pub fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), AppError> {
     let serialized = toml::to_string_pretty(value)
         .map_err(|e| AppError::config(format!("failed serializing toml: {e}")))?;
@@ -936,11 +972,23 @@ pub fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), App
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)
-        .map_err(|e| AppError::config(format!("failed creating config dir: {e}")))?;
+    if is_shared_parent_dir(parent) {
+        fs::create_dir_all(parent)
+            .map_err(|e| AppError::config(format!("failed creating config dir: {e}")))?;
+    } else {
+        ensure_private_dir(parent)
+            .map_err(|e| AppError::config(format!("failed creating private config dir: {e}")))?;
+    }
 
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
         .map_err(|e| AppError::config(format!("failed creating temp config file: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| AppError::config(format!("failed setting 0600 on temp file: {e}")))?;
+    }
     tmp.write_all(serialized.as_bytes())
         .map_err(|e| AppError::config(format!("failed writing temp config file: {e}")))?;
     tmp.as_file()
@@ -952,6 +1000,8 @@ pub fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), App
             path.display()
         ))
     })?;
+    enforce_private_file_permissions(path)
+        .map_err(|e| AppError::config(format!("failed setting 0600 on {}: {e}", path.display())))?;
     Ok(())
 }
 
@@ -1100,6 +1150,7 @@ mod tests {
             local_port: 18080,
             friendly_alias: Some("payments-api".to_owned()),
             auto_reconnect: true,
+            allow_non_loopback: false,
         };
         store.save_port_forward(&pf).unwrap();
         assert_eq!(store.list_port_forwards().unwrap(), vec![pf]);
@@ -1313,6 +1364,7 @@ mod tests {
                 args: vec!["neat".to_owned()],
                 confirm: false,
                 background: false,
+                read_only_safe: false,
             }],
         };
         save_plugins_atomic(&paths, &plugins).unwrap();
@@ -1405,5 +1457,73 @@ mod tests {
         );
         assert_eq!(bindings.len(), 1);
         assert_eq!(bindings[0].chord, "mod+p");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_local_store_and_write_toml_atomic_enforce_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let store = LocalStore::open(&paths).unwrap();
+        // Force a write so WAL/SHM sidecar files are materialized.
+        store
+            .record_audit(
+                &ClusterId::from("prod-perm"),
+                "scale",
+                "default/web",
+                "replicas 1 -> 2",
+                1_750_000_000,
+            )
+            .unwrap();
+        // Re-open to ensure existing DB + WAL/SHM sidecars are clamped to 0600 as well.
+        drop(store);
+        let _reopened = LocalStore::open(&paths).unwrap();
+
+        for dir in [
+            &paths.config_dir,
+            &paths.data_dir,
+            &paths.state_dir,
+            &paths.cache_dir,
+        ] {
+            let mode = fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o700,
+                "directory `{}` must be 0o700, got {:o}",
+                dir.display(),
+                mode
+            );
+        }
+
+        let db_path = paths.sqlite_db_path();
+        let db_mode = fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(db_mode, 0o600, "clustivo.db must be 0o600");
+
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = std::path::PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                let mode = fs::metadata(&sidecar_path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode,
+                    0o600,
+                    "SQLite sidecar `{}` must be 0o600, got {:o}",
+                    sidecar_path.display(),
+                    mode
+                );
+            }
+        }
+
+        let cfg = AppConfig::default();
+        save_config_atomic(&paths, &cfg).unwrap();
+        let cfg_mode = fs::metadata(paths.config_toml_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(cfg_mode, 0o600, "config.toml must be 0o600");
     }
 }

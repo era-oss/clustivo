@@ -1318,6 +1318,7 @@ impl MockCoreBackend {
                 service_port: None,
                 external_url: Some(prom_config.external_url.clone()),
                 tenant_org_id: prom_config.tenant_org_id,
+                allow_insecure_http: prom_config.allow_insecure_http,
             });
         }
         drop(

@@ -36,6 +36,9 @@ pub struct PortForwardSpec {
     pub local_port: u16,
     pub friendly_alias: Option<String>,
     pub auto_reconnect: bool,
+    /// Explicit opt-in required to bind non-loopback interfaces (e.g. `0.0.0.0`).
+    #[serde(default)]
+    pub allow_non_loopback: bool,
 }
 
 /// Live lifecycle state for a port-forward tunnel.

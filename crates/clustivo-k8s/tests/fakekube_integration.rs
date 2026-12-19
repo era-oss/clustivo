@@ -587,6 +587,7 @@ async fn exec_websocket_resize_debug_pod_and_portforward_echo() {
         local_port: 0,
         friendly_alias: Some("web".to_owned()),
         auto_reconnect: true,
+        allow_non_loopback: false,
     };
     pool.start_port_forward(pf_spec, pf_tx, pf_cancel.clone())
         .await
@@ -712,6 +713,7 @@ async fn rbac_ssar_shortcut_ssrr_lru_cache_control_plane_and_metrics_prom_proxy(
         service_port: None,
         external_url: None,
         tenant_org_id: Some("tenant-prod-eu".to_owned()),
+        allow_insecure_http: false,
     }));
     let prom_svc = pool.discover_prometheus(&cid).await.unwrap().unwrap();
     assert_eq!(prom_svc.namespace, "monitoring");
@@ -1446,6 +1448,7 @@ async fn observability_kubelet_external_prom_alerts_openapi_v3_v2_sweep_all_and_
             keychain_secret_ref: None,
             ca_cert_path: None,
             insecure_skip_tls_verify: false,
+            allow_insecure_http: false,
         },
         Some("super-secret-bearer"),
         None,

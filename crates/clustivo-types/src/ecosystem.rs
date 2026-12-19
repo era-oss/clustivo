@@ -102,6 +102,9 @@ pub struct PluginActionDef {
     pub confirm: bool,
     #[serde(default)]
     pub background: bool,
+    /// Explicit opt-in marking a plugin safe to run when `SafetyGuard` Read-Only mode is active.
+    #[serde(default)]
+    pub read_only_safe: bool,
 }
 
 /// Output produced by running a declarative action plugin (`F-15.1`).

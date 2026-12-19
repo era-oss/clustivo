@@ -123,7 +123,27 @@ fn is_always_blocked_ip(ip: IpAddr) -> bool {
             v6.is_unspecified()
                 || v6.is_multicast()
                 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                // RFC 3849 documentation (2001:db8::/32)
                 || (segs[0] == 0x2001 && segs[1] == 0x0db8)
+                // NAT64 well-known prefix (64:ff9b::/96)
+                || (segs[0] == 0x0064
+                    && segs[1] == 0xff9b
+                    && segs[2] == 0
+                    && segs[3] == 0
+                    && segs[4] == 0
+                    && segs[5] == 0)
+                // NAT64 local-use prefix (64:ff9b:1::/48)
+                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
+                // 6to4 (2002::/16)
+                || segs[0] == 0x2002
+                // Teredo (2001:0000::/32)
+                || (segs[0] == 0x2001 && segs[1] == 0x0000)
+                // Deprecated IPv4-compatible IPv6 (::/96, excluding ::1 loopback)
+                || (segs[0..6] == [0; 6] && !v6.is_loopback())
+                // RFC 6666 discard-only prefix (100::/64)
+                || (segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0)
+                // RFC 5180 benchmarking (2001:2::/48)
+                || (segs[0] == 0x2001 && segs[1] == 0x0002 && segs[2] == 0x0000)
         }
     }
 }
@@ -324,6 +344,7 @@ pub fn is_redirect_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
 #[derive(Debug)]
 struct SsrfSafeResolver {
     policy: SsrfPolicy,
+    https_only: bool,
     allowed_redirect_hosts: Option<Vec<String>>,
     resolve_count: AtomicUsize,
     inner: DefaultResolver,
@@ -339,15 +360,31 @@ impl Resolver for SsrfSafeResolver {
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let hop_index = self.resolve_count.fetch_add(1, Ordering::SeqCst);
         let host = uri.host().unwrap_or_default().to_owned();
-        if hop_index > 0
-            && let Some(allowed_hosts) = &self.allowed_redirect_hosts
-            && !is_redirect_host_allowed(&host, allowed_hosts)
-        {
-            let msg = format!("redirect host `{host}` is not allowed");
-            if let Ok(mut guard) = self.rejection.lock() {
-                *guard = Some(ResolverRejection::RedirectHostNotAllowed { host });
+        if hop_index > 0 {
+            let is_https = self.https_only
+                || uri
+                    .scheme_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+            if is_https
+                && let Some(port) = uri.port_u16()
+                && port != 443
+            {
+                let target = format!("{host}:{port}");
+                let msg = format!("HTTPS redirect to non-443 port `{target}` is not allowed");
+                if let Ok(mut guard) = self.rejection.lock() {
+                    *guard = Some(ResolverRejection::RedirectHostNotAllowed { host: target });
+                }
+                return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
             }
-            return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
+            if let Some(allowed_hosts) = &self.allowed_redirect_hosts
+                && !is_redirect_host_allowed(&host, allowed_hosts)
+            {
+                let msg = format!("redirect host `{host}` is not allowed");
+                if let Ok(mut guard) = self.rejection.lock() {
+                    *guard = Some(ResolverRejection::RedirectHostNotAllowed { host });
+                }
+                return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
+            }
         }
 
         let resolved = self.inner.resolve(uri, config, timeout)?;
@@ -572,6 +609,7 @@ fn build_agent(
         .build();
     let resolver = SsrfSafeResolver {
         policy: opts.ssrf_policy.clone(),
+        https_only: opts.https_only,
         allowed_redirect_hosts: opts.allowed_redirect_hosts.clone(),
         resolve_count: AtomicUsize::new(0),
         inner: DefaultResolver::default(),
@@ -855,6 +893,57 @@ mod tests {
         assert!(
             matches!(err, HttpClientError::RedirectHostNotAllowed { .. }),
             "got {err:?}"
+        );
+        drop(handle.join());
+    }
+
+    #[test]
+    fn ssrf_policy_blocks_nat64_6to4_teredo_ipv4_compatible_and_non_443_redirect() {
+        let policy = SsrfPolicy::public_only();
+        for addr_str in [
+            "64:ff9b::127.0.0.1",
+            "64:ff9b::169.254.169.254",
+            "64:ff9b:1::10.0.0.1",
+            "2002:7f00:0001::1",
+            "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+            "::127.0.0.1",
+            "::169.254.169.254",
+            "100::1",
+            "2001:2::1",
+        ] {
+            let ip: IpAddr = addr_str.parse().unwrap();
+            assert!(
+                policy.check_ip(ip).is_err(),
+                "expected SSRF policy to block {addr_str}"
+            );
+        }
+
+        // Public IPv6 remains allowed
+        let public_v6: IpAddr = "2606:4700:4700::1111".parse().unwrap();
+        assert!(policy.check_ip(public_v6).is_ok());
+
+        // HTTPS redirect to allowlisted host on non-443 port must be blocked
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                drop(stream.read(&mut buf));
+                let resp = "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com:8443/payload\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                drop(stream.write_all(resp.as_bytes()));
+            }
+        });
+
+        let mut opts = HttpRequestOptions::updater_get(format!("http://{addr}/start"), 1024);
+        opts.https_only = false;
+        opts.ssrf_policy.block_loopback = false;
+        let err = execute(&opts, &CancellationToken::new()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HttpClientError::RedirectHostNotAllowed { ref host } if host.contains("8443")
+            ),
+            "expected non-443 HTTPS redirect rejection, got {err:?}"
         );
         drop(handle.join());
     }

@@ -18,7 +18,9 @@ pub use os_utils::{
     copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using, open_external_url,
     validate_external_url, write_export_file_atomic,
 };
-pub use paths::{CLUSTIVO_HOME_ENV, StandardPaths};
+pub use paths::{
+    CLUSTIVO_HOME_ENV, StandardPaths, enforce_private_file_permissions, ensure_private_dir,
+};
 pub use process::{
     command_no_window, detect_platform_profile, resolve_login_shell_path, split_kubeconfig_env,
     split_kubeconfig_env_for_mode, std_command_no_window,

@@ -3,7 +3,7 @@
 //! (`F-17.4`). Zero `/bin/sh -c` or Windows `.ps1` scripts.
 
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -12,7 +12,7 @@ use clustivo_types::{AppError, ErrorKind, InstallOrigin, RollbackState, UpdateHa
 
 use crate::StandardPaths;
 use crate::process::std_command_no_window;
-use crate::updater::crypto::validate_app_bundle;
+use crate::updater::crypto::{Sha256Hasher, sha256_hex_matches, validate_app_bundle};
 use crate::updater::origin::enclosing_app_bundle;
 use crate::updater::plist::plist_string_values_bytes;
 
@@ -322,6 +322,11 @@ pub fn run_staged_update_trampoline_with_options(
         });
     }
 
+    if manifest.parent_pid == 1 {
+        return Err(AppError::validation(
+            "refusing unsafe parent_pid `1` in update handoff manifest",
+        ));
+    }
     if manifest.parent_pid != 0 && manifest.parent_pid != std::process::id() {
         wait_and_stop_parent_pid(manifest.parent_pid, opts.parent_wait_timeout)?;
     }
@@ -331,6 +336,7 @@ pub fn run_staged_update_trampoline_with_options(
         let target_path = PathBuf::from(&manifest.target_binary);
         ensure_regular_non_symlink(&staged_path, "staged_binary")?;
         if let Some(ref msi_str) = manifest.pending_msi {
+            verify_file_sha256(Path::new(msi_str), &manifest.sha256_verified, "pending_msi")?;
             #[cfg(windows)]
             run_windows_msi_direct(Path::new(msi_str))?;
             #[cfg(not(windows))]
@@ -343,6 +349,7 @@ pub fn run_staged_update_trampoline_with_options(
                     "macOS .dmg handoff manifest missing `macos_app_bundle` target",
                 )
             })?;
+            verify_file_sha256(Path::new(dmg_str), &manifest.sha256_verified, "pending_dmg")?;
             let exe_name = match &manifest.origin {
                 InstallOrigin::MacAppBundle { exe_name, .. } if !exe_name.is_empty() => {
                     exe_name.as_str()
@@ -369,13 +376,18 @@ pub fn run_staged_update_trampoline_with_options(
                     target_path.display()
                 )));
             }
-            let backup = atomic_swap_file_from_path(&staged_path, &target_path)?;
+            let backup = atomic_swap_file_from_path_verified(
+                &staged_path,
+                &target_path,
+                Some(&manifest.sha256_verified),
+            )?;
             manifest.backup_binary = backup.map(|p| p.to_string_lossy().into_owned());
         }
         manifest.state = RollbackState::AppliedUnverified;
         manifest.updated_at_ms = now_epoch_ms();
         write_handoff_manifest_atomic(manifest_path, &manifest)?;
     } else if let Some(ref msi_str) = manifest.pending_msi {
+        verify_file_sha256(Path::new(msi_str), &manifest.sha256_verified, "pending_msi")?;
         #[cfg(windows)]
         run_windows_msi_direct(Path::new(msi_str))?;
         #[cfg(not(windows))]
@@ -420,8 +432,13 @@ pub fn run_staged_update_trampoline_with_options(
         WatchdogVerdict::Crashed(reason) => {
             if let Some(ref bkp_str) = manifest.backup_binary {
                 let bkp = Path::new(bkp_str);
-                let target = Path::new(&manifest.target_binary);
-                if bkp.exists() {
+                if let Some(ref bundle_str) = manifest.macos_app_bundle
+                    && std::fs::symlink_metadata(bkp)
+                        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+                {
+                    rollback_app_bundle_directory(bkp, Path::new(bundle_str))?;
+                } else if bkp.exists() {
+                    let target = Path::new(&manifest.target_binary);
                     drop(atomic_swap_file_from_path(bkp, target)?);
                 }
             }
@@ -441,7 +458,8 @@ pub fn run_staged_update_trampoline_with_options(
     }
 }
 
-/// Confirms clean boot of an updated binary (`AppliedUnverified -> Confirmed`) and cleans up `.old`.
+/// Confirms clean boot of an updated binary (`AppliedUnverified -> Confirmed`) and cleans up `.old`
+/// binary or `.app` directory backups.
 pub fn confirm_post_update_boot(
     state_dir: &Path,
 ) -> Result<Option<UpdateHandoffManifest>, AppError> {
@@ -459,11 +477,18 @@ pub fn confirm_post_update_boot(
 
     if let Some(ref bkp_str) = manifest.backup_binary {
         let bkp = Path::new(bkp_str);
-        if bkp.exists()
-            && std::fs::symlink_metadata(bkp).is_ok_and(|m| m.is_file())
-            && let Err(err) = std::fs::remove_file(bkp)
+        if let Ok(meta) = std::fs::symlink_metadata(bkp)
+            && !meta.file_type().is_symlink()
         {
-            tracing::debug!(?bkp, %err, "best-effort cleanup of .old backup failed");
+            if meta.file_type().is_file() {
+                if let Err(err) = std::fs::remove_file(bkp) {
+                    tracing::debug!(?bkp, %err, "best-effort cleanup of .old backup failed");
+                }
+            } else if meta.file_type().is_dir()
+                && let Err(err) = std::fs::remove_dir_all(bkp)
+            {
+                tracing::debug!(?bkp, %err, "best-effort cleanup of .app .old backup failed");
+            }
         }
     }
     Ok(Some(manifest))
@@ -511,8 +536,17 @@ pub fn atomic_swap_file_from_path(
     new_file: &Path,
     current_exe: &Path,
 ) -> Result<Option<PathBuf>, AppError> {
-    let new_meta = std::fs::symlink_metadata(new_file)?;
-    if new_meta.file_type().is_symlink() || !new_meta.file_type().is_file() || new_meta.len() == 0 {
+    atomic_swap_file_from_path_verified(new_file, current_exe, None)
+}
+
+fn atomic_swap_file_from_path_verified(
+    new_file: &Path,
+    current_exe: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<Option<PathBuf>, AppError> {
+    let mut src = open_regular_non_symlink(new_file, "staged_binary")?;
+    let new_meta = src.metadata()?;
+    if !new_meta.file_type().is_file() || new_meta.len() == 0 {
         return Err(AppError::validation(format!(
             "staged update payload `{}` is not a non-empty regular file",
             new_file.display()
@@ -533,9 +567,27 @@ pub fn atomic_swap_file_from_path(
     let backup_path = append_path_suffix(current_exe, ".old");
 
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    {
-        let mut src = std::fs::File::open(new_file)?;
-        std::io::copy(&mut src, staged.as_file_mut())?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = match src.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(AppError::from(err)),
+        };
+        hasher.update(&buf[..n]);
+        staged.as_file_mut().write_all(&buf[..n])?;
+    }
+    if let Some(expected) = expected_sha256 {
+        let actual_sha = hasher.finalize_hex();
+        if !sha256_hex_matches(&actual_sha, expected) {
+            return Err(AppError::validation(format!(
+                "staged binary `{}` failed pre-swap SHA-256 verification (expected {}, got {actual_sha})",
+                new_file.display(),
+                expected.trim()
+            )));
+        }
     }
     staged.as_file().sync_all()?;
     let staged_path = staged.into_temp_path();
@@ -701,10 +753,68 @@ where
         )));
     }
 
-    match std::fs::remove_dir_all(&backup) {
-        Ok(()) => Ok(None),
-        Err(_) => Ok(Some(backup)),
+    // Preserve the `.old` backup directory until `confirm_post_update_boot` so the 3-second
+    // crash-rollback watchdog can restore the previous `.app` bundle on early exit (`SEC-05`).
+    Ok(Some(backup))
+}
+
+/// Restores a previously swapped `.app` bundle directory from `backup_bundle` into `target_bundle`.
+pub fn rollback_app_bundle_directory(
+    backup_bundle: &Path,
+    target_bundle: &Path,
+) -> Result<(), AppError> {
+    let bkp_meta = std::fs::symlink_metadata(backup_bundle).map_err(|err| {
+        AppError::validation(format!(
+            "backup .app bundle `{}` unavailable for rollback: {err}",
+            backup_bundle.display()
+        ))
+    })?;
+    if bkp_meta.file_type().is_symlink() || !bkp_meta.file_type().is_dir() {
+        return Err(AppError::validation(format!(
+            "refusing non-directory or symlinked backup bundle `{}`",
+            backup_bundle.display()
+        )));
     }
+
+    let mut displaced: Option<PathBuf> = None;
+    if let Ok(cur_meta) = std::fs::symlink_metadata(target_bundle) {
+        if cur_meta.file_type().is_symlink() || !cur_meta.file_type().is_dir() {
+            return Err(AppError::validation(format!(
+                "refusing rollback into non-directory or symlinked target `{}`",
+                target_bundle.display()
+            )));
+        }
+        let parent = target_bundle
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| AppError::validation("target bundle has no parent directory"))?;
+        let name = target_bundle
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| AppError::validation("target bundle has no file name"))?;
+        let failed = parent.join(format!(
+            ".{name}.failed-{}-{:x}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::rename(target_bundle, &failed)?;
+        displaced = Some(failed);
+    }
+
+    if let Err(err) = std::fs::rename(backup_bundle, target_bundle) {
+        if let Some(ref failed) = displaced {
+            drop(std::fs::rename(failed, target_bundle));
+        }
+        return Err(AppError::internal(format!(
+            "failed restoring backup bundle `{}` into `{}`: {err}",
+            backup_bundle.display(),
+            target_bundle.display()
+        )));
+    }
+    if let Some(failed) = displaced {
+        drop(std::fs::remove_dir_all(&failed));
+    }
+    Ok(())
 }
 
 /// Best-effort startup cleanup pruning `<exe>.old`, stale `.Clustivo.app.old-*` backups,
@@ -833,9 +943,21 @@ fn spawn_relaunched_target(exe: &Path, args: &[String]) -> Result<Child, AppErro
 
 #[cfg(unix)]
 fn wait_and_stop_parent_pid(pid: u32, timeout: Duration) -> Result<(), AppError> {
-    let Ok(raw_pid) = i32::try_from(pid) else {
-        return Ok(());
-    };
+    if pid <= 1 {
+        return Err(AppError::validation(format!(
+            "refusing unsafe parent_pid `{pid}` in update handoff manifest"
+        )));
+    }
+    let raw_pid = i32::try_from(pid).map_err(|_| {
+        AppError::validation(format!(
+            "refusing out-of-range parent_pid `{pid}` in update handoff manifest"
+        ))
+    })?;
+    if raw_pid <= 1 {
+        return Err(AppError::validation(format!(
+            "refusing unsafe parent_pid `{pid}` in update handoff manifest"
+        )));
+    }
     let term_at = Instant::now() + (timeout / 2);
     let kill_at = Instant::now() + timeout;
     let mut sent_term = false;
@@ -870,6 +992,11 @@ fn wait_and_stop_parent_pid(pid: u32, timeout: Duration) -> Result<(), AppError>
 
 #[cfg(windows)]
 fn wait_and_stop_parent_pid(pid: u32, timeout: Duration) -> Result<(), AppError> {
+    if pid <= 1 {
+        return Err(AppError::validation(format!(
+            "refusing unsafe parent_pid `{pid}` in update handoff manifest"
+        )));
+    }
     use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
@@ -907,10 +1034,11 @@ impl Drop for DmgMount {
         let mp = self.mount_point.to_string_lossy().into_owned();
         for extra in [None, Some("-force")] {
             let mut cmd = std_command_no_window("/usr/bin/hdiutil");
-            cmd.args(["detach", mp.as_str(), "-quiet"]);
+            cmd.args(["detach", "-quiet"]);
             if let Some(flag) = extra {
                 cmd.arg(flag);
             }
+            cmd.arg("--").arg(mp.as_str());
             if cmd.output().is_ok_and(|o| o.status.success()) {
                 return;
             }
@@ -941,7 +1069,7 @@ fn install_macos_dmg_bundle(
             "-mountrandom",
         ])
         .arg(mount_root.path())
-        .arg("-plist")
+        .args(["-plist", "--"])
         .arg(dmg)
         .output()
         .map_err(|e| AppError::internal(format!("failed running hdiutil attach: {e}")))?;
@@ -998,9 +1126,9 @@ fn install_macos_dmg_bundle(
     let backup = match swap_res {
         Ok(b) => b,
         Err(err) if err.kind == ErrorKind::Forbidden => {
-            swap_app_bundle_privileged(&staged_app, bundle)?;
+            let bkp = swap_app_bundle_privileged(&staged_app, bundle)?;
             validate_app_bundle(bundle, exe_name, CLUSTIVO_BUNDLE_ID)?;
-            None
+            bkp
         }
         Err(err) => return Err(err),
     };
@@ -1010,7 +1138,7 @@ fn install_macos_dmg_bundle(
 }
 
 #[cfg(target_os = "macos")]
-fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), AppError> {
+fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<Option<PathBuf>, AppError> {
     let parent = bundle
         .parent()
         .ok_or_else(|| AppError::validation("app bundle has no parent directory"))?;
@@ -1027,7 +1155,7 @@ fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), AppEr
         "set dstApp to quoted form of (item 2 of argv)",
         "set stageApp to quoted form of (item 3 of argv)",
         "set backupApp to quoted form of (item 4 of argv)",
-        "do shell script \"/usr/bin/ditto \" & srcApp & \" \" & stageApp & \" || { /bin/rm -rf \" & stageApp & \"; exit 1; }; /bin/mv \" & dstApp & \" \" & backupApp & \" || { /bin/rm -rf \" & stageApp & \"; exit 1; }; if /bin/mv \" & stageApp & \" \" & dstApp & \"; then /bin/rm -rf \" & backupApp & \"; else /bin/mv \" & backupApp & \" \" & dstApp & \"; /bin/rm -rf \" & stageApp & \"; exit 1; fi\" with prompt \"Clustivo needs administrator access to install the update.\" with administrator privileges",
+        "do shell script \"/usr/bin/ditto -- \" & srcApp & \" \" & stageApp & \" || { /bin/rm -rf -- \" & stageApp & \"; exit 1; }; /bin/mv -- \" & dstApp & \" \" & backupApp & \" || { /bin/rm -rf -- \" & stageApp & \"; exit 1; }; if /bin/mv -- \" & stageApp & \" \" & dstApp & \"; then true; else /bin/mv -- \" & backupApp & \" \" & dstApp & \"; /bin/rm -rf -- \" & stageApp & \"; exit 1; fi\" with prompt \"Clustivo needs administrator access to install the update.\" with administrator privileges",
         "end run",
     ];
     let mut cmd = std_command_no_window("/usr/bin/osascript");
@@ -1049,7 +1177,7 @@ fn swap_app_bundle_privileged(new_app: &Path, bundle: &Path) -> Result<(), AppEr
             String::from_utf8_lossy(&out.stderr).trim()
         )));
     }
-    Ok(())
+    Ok(Some(backup))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -1064,15 +1192,44 @@ fn install_macos_dmg_bundle(
     )))
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
+fn normalize_windows_msi_path(path: &Path) -> Result<PathBuf, AppError> {
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\?\UNC\") || raw.starts_with(r"\\?\unc\") {
+        return Err(AppError::validation(format!(
+            "refusing UNC network MSI path `{raw}`"
+        )));
+    }
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        return Ok(PathBuf::from(stripped));
+    }
+    Ok(path.to_path_buf())
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn resolve_windows_msiexec_path(system_root: Option<&str>) -> PathBuf {
+    let root = system_root
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(r"C:\Windows");
+    PathBuf::from(root).join("System32").join("msiexec.exe")
+}
+
 #[cfg(windows)]
 fn run_windows_msi_direct(msi: &Path) -> Result<(), AppError> {
-    let status = std_command_no_window("msiexec.exe")
+    ensure_regular_non_symlink(msi, "pending_msi")?;
+    let clean_msi = normalize_windows_msi_path(msi)?;
+    let system_root = std::env::var("SystemRoot").ok();
+    let msiexec = resolve_windows_msiexec_path(system_root.as_deref());
+    let status = std_command_no_window(&msiexec)
         .arg("/i")
-        .arg(msi)
+        .arg(&clean_msi)
         .arg("/passive")
         .arg("/norestart")
         .status()
-        .map_err(|e| AppError::internal(format!("failed launching msiexec.exe: {e}")))?;
+        .map_err(|e| {
+            AppError::internal(format!("failed launching `{}`: {e}", msiexec.display()))
+        })?;
     let code = status.code().unwrap_or(-1);
     if code == 0 || code == 3010 {
         Ok(())
@@ -1118,6 +1275,68 @@ fn ensure_regular_non_symlink(path: &Path, role: &str) -> Result<(), AppError> {
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return Err(AppError::validation(format!(
             "refusing non-regular or symlinked {role} `{}`",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn open_regular_non_symlink(path: &Path, role: &str) -> Result<std::fs::File, AppError> {
+    ensure_regular_non_symlink(path, role)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(path).map_err(|err| {
+        AppError::validation(format!(
+            "failed opening {role} `{}` without following symlinks: {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing non-regular {role} `{}`",
+            path.display()
+        )));
+    }
+    Ok(file)
+}
+
+fn verify_file_sha256(path: &Path, expected_sha256: &str, role: &str) -> Result<(), AppError> {
+    let expected = expected_sha256.trim();
+    if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(AppError::validation(format!(
+            "handoff manifest missing valid 64-hex `sha256_verified` for {role}"
+        )));
+    }
+    let mut file = open_regular_non_symlink(path, role)?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(AppError::from(err)),
+        };
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if total == 0 {
+        return Err(AppError::validation(format!(
+            "{role} `{}` is empty",
+            path.display()
+        )));
+    }
+    let actual = hasher.finalize_hex();
+    if !sha256_hex_matches(&actual, expected) {
+        return Err(AppError::validation(format!(
+            "{role} `{}` failed pre-install SHA-256 verification (expected {expected}, got {actual})",
             path.display()
         )));
     }
@@ -1213,13 +1432,14 @@ fn main() {{
 
         let v1_bin = compile_mock_bin(&bin_dir, "clustivo", "0.1.0", 0);
         let v2_good = compile_mock_bin(&stage_dir, "clustivo_good", "0.2.0", 0);
+        let v2_sha = crate::updater::crypto::sha256_hex(&std::fs::read(&v2_good).unwrap());
 
         // 1. Healthy swap -> AppliedUnverified -> confirm_post_update_boot -> Confirmed
         let manifest = stage_and_verify_update(&StageUpdateRequest {
             state_dir: state_dir.clone(),
             previous_version: "0.1.0".to_owned(),
             target_version: "0.2.0".to_owned(),
-            sha256_verified: "a".repeat(64),
+            sha256_verified: v2_sha,
             origin: InstallOrigin::StandaloneBinary {
                 exe_path: v1_bin.to_string_lossy().into_owned(),
             },
@@ -1267,11 +1487,12 @@ fn main() {{
 
         // 2. Crash-on-boot triggers automatic .old rollback -> RolledBack (back to 0.2.0!)
         let v3_crash = compile_mock_bin(&stage_dir, "clustivo_crash", "0.3.0", 42);
+        let v3_sha = crate::updater::crypto::sha256_hex(&std::fs::read(&v3_crash).unwrap());
         let mut crash_manifest = stage_and_verify_update(&StageUpdateRequest {
             state_dir: state_dir.clone(),
             previous_version: "0.2.0".to_owned(),
             target_version: "0.3.0".to_owned(),
-            sha256_verified: "b".repeat(64),
+            sha256_verified: v3_sha,
             origin: InstallOrigin::StandaloneBinary {
                 exe_path: v1_bin.to_string_lossy().into_owned(),
             },
@@ -1399,5 +1620,237 @@ fn main() {{
         .unwrap_err();
         assert!(err.message.contains("self-copy"), "got: {err}");
         assert_eq!(std::fs::read(&target_bin).unwrap(), b"original-v1");
+    }
+
+    #[test]
+    fn trampoline_rejects_tampered_staged_binary_sha256_mismatch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let bin_dir = tmp.path().join("bin");
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let target_bin = bin_dir.join("clustivo");
+        let staged_bin = stage_dir.join("clustivo_new");
+        std::fs::write(&target_bin, b"original-v1").unwrap();
+        std::fs::write(&staged_bin, b"verified-v2").unwrap();
+        let verified_sha = crate::updater::crypto::sha256_hex(b"verified-v2");
+
+        let mut manifest = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: state_dir.clone(),
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: verified_sha,
+            origin: InstallOrigin::StandaloneBinary {
+                exe_path: target_bin.to_string_lossy().into_owned(),
+            },
+            staged_binary: staged_bin.clone(),
+            target_binary: target_bin.clone(),
+            relaunch_target: Some(target_bin.clone()),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: None,
+            run_smoke_probe: false,
+            already_swapped: false,
+        })
+        .unwrap();
+        manifest.parent_pid = 0;
+        let mpath = handoff_manifest_path(&state_dir);
+        write_handoff_manifest_atomic(&mpath, &manifest).unwrap();
+
+        // Simulate TOCTOU tampering between staging and trampoline execution
+        std::fs::write(&staged_bin, b"tampered-evil-v2").unwrap();
+
+        let err = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(50),
+                crash_watchdog_duration: Duration::from_millis(50),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("SHA-256"),
+            "expected SHA-256 mismatch error, got: {err}"
+        );
+        // Original binary must remain completely untouched
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"original-v1");
+    }
+
+    #[test]
+    fn trampoline_rejects_parent_pid_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let bin_dir = tmp.path().join("bin");
+        let stage_dir = tmp.path().join("stage");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&stage_dir).unwrap();
+
+        let target_bin = bin_dir.join("clustivo");
+        let staged_bin = stage_dir.join("clustivo_new");
+        std::fs::write(&target_bin, b"v1").unwrap();
+        std::fs::write(&staged_bin, b"v2").unwrap();
+        let sha = crate::updater::crypto::sha256_hex(b"v2");
+
+        let mut manifest = stage_and_verify_update(&StageUpdateRequest {
+            state_dir: state_dir.clone(),
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: sha,
+            origin: InstallOrigin::StandaloneBinary {
+                exe_path: target_bin.to_string_lossy().into_owned(),
+            },
+            staged_binary: staged_bin,
+            target_binary: target_bin.clone(),
+            relaunch_target: Some(target_bin.clone()),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: None,
+            run_smoke_probe: false,
+            already_swapped: false,
+        })
+        .unwrap();
+        manifest.parent_pid = 1;
+        let mpath = handoff_manifest_path(&state_dir);
+        write_handoff_manifest_atomic(&mpath, &manifest).unwrap();
+
+        let err = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(50),
+                crash_watchdog_duration: Duration::from_millis(50),
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.message.contains("parent_pid"),
+            "expected parent_pid rejection, got: {err}"
+        );
+        assert!(wait_and_stop_parent_pid(0, Duration::from_millis(10)).is_err());
+        assert!(wait_and_stop_parent_pid(1, Duration::from_millis(10)).is_err());
+        assert_eq!(std::fs::read(&target_bin).unwrap(), b"v1");
+    }
+
+    #[test]
+    fn macos_bundle_watchdog_crash_rolls_back_app_directory() {
+        use clustivo_types::CLUSTIVO_BUNDLE_ID;
+
+        fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), AppError> {
+            std::fs::create_dir_all(dst)?;
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                let target = dst.join(entry.file_name());
+                if entry.file_type()?.is_dir() {
+                    copy_dir_recursive(&entry.path(), &target)?;
+                } else {
+                    std::fs::copy(entry.path(), &target)?;
+                }
+            }
+            Ok(())
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let apps_dir = tmp.path().join("Applications");
+        let dmg_dir = tmp.path().join("dmg");
+        std::fs::create_dir_all(&apps_dir).unwrap();
+        std::fs::create_dir_all(&dmg_dir).unwrap();
+
+        let plist_xml = "<plist><dict><key>CFBundleIdentifier</key><string>dev.clustivo.app</string></dict></plist>";
+
+        // Build existing v1 Clustivo.app
+        let cur_bundle = apps_dir.join("Clustivo.app");
+        std::fs::create_dir_all(cur_bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(cur_bundle.join("Contents/Info.plist"), plist_xml).unwrap();
+        let v1_exe = compile_mock_bin(&cur_bundle.join("Contents/MacOS"), "clustivo", "0.1.0", 0);
+
+        // Build incoming v2 Clustivo.app with a crashing executable
+        let new_bundle = dmg_dir.join("Clustivo.app");
+        std::fs::create_dir_all(new_bundle.join("Contents/MacOS")).unwrap();
+        std::fs::write(new_bundle.join("Contents/Info.plist"), plist_xml).unwrap();
+        let _v2_exe = compile_mock_bin(&new_bundle.join("Contents/MacOS"), "clustivo", "0.2.0", 42);
+
+        // Swap bundle and verify .old backup directory is preserved (NOT deleted prematurely!)
+        let backup = swap_app_bundle_with(
+            &new_bundle,
+            &cur_bundle,
+            "clustivo",
+            CLUSTIVO_BUNDLE_ID,
+            copy_dir_recursive,
+            |a, b| std::fs::rename(a, b),
+        )
+        .unwrap()
+        .expect("swap_app_bundle_with must preserve .old backup dir until boot confirmation");
+        assert!(
+            backup.is_dir(),
+            "backup .app directory must exist after swap"
+        );
+
+        // Verify v2 is currently installed
+        let ver_v2 = Command::new(&v1_exe).arg("--version").output().unwrap();
+        assert!(String::from_utf8_lossy(&ver_v2.stdout).contains("0.2.0"));
+
+        // Run trampoline watchdog against the already-swapped bundle -> v2 crashes -> rolls back .app dir!
+        let mpath = handoff_manifest_path(&state_dir);
+        let manifest = UpdateHandoffManifest {
+            schema_version: 1,
+            state: RollbackState::AppliedUnverified,
+            created_at_ms: now_epoch_ms(),
+            updated_at_ms: now_epoch_ms(),
+            parent_pid: 0,
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: "a".repeat(64),
+            origin: InstallOrigin::MacAppBundle {
+                bundle_path: cur_bundle.to_string_lossy().into_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            staged_binary: v1_exe.to_string_lossy().into_owned(),
+            target_binary: v1_exe.to_string_lossy().into_owned(),
+            backup_binary: Some(backup.to_string_lossy().into_owned()),
+            relaunch_target: Some(v1_exe.clone().to_string_lossy().into_owned()),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: Some(cur_bundle.to_string_lossy().into_owned()),
+            already_swapped: true,
+            failure_reason: None,
+        };
+        write_handoff_manifest_atomic(&mpath, &manifest).unwrap();
+
+        let outcome = run_staged_update_trampoline_with_options(
+            &mpath,
+            TrampolineOptions {
+                parent_wait_timeout: Duration::from_millis(50),
+                crash_watchdog_duration: Duration::from_millis(400),
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.state, RollbackState::RolledBack);
+
+        // Original v1 Clustivo.app bundle must be restored!
+        let restored = Command::new(&v1_exe).arg("--version").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&restored.stdout).contains("0.1.0"),
+            "expected restored v0.1.0 bundle, got: {}",
+            String::from_utf8_lossy(&restored.stdout)
+        );
+    }
+
+    #[test]
+    fn windows_msi_path_normalization_and_system32_msiexec_resolution() {
+        assert_eq!(
+            normalize_windows_msi_path(Path::new(r"\\?\C:\Users\ops\clustivo.msi")).unwrap(),
+            PathBuf::from(r"C:\Users\ops\clustivo.msi")
+        );
+        assert!(normalize_windows_msi_path(Path::new(r"\\?\UNC\server\share\evil.msi")).is_err());
+        assert!(normalize_windows_msi_path(Path::new(r"\\?\unc\server\share\evil.msi")).is_err());
+
+        let msiexec = resolve_windows_msiexec_path(Some(r"D:\Windows"));
+        assert!(msiexec.ends_with("msiexec.exe"));
+        assert!(msiexec.to_string_lossy().contains("System32"));
     }
 }

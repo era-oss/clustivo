@@ -1316,11 +1316,14 @@ impl RealCoreBackend {
         &self,
         cluster_id: ClusterId,
         mut prom_config: ExternalPrometheusConfig,
-        secret_token: Option<String>,
+        secret_token: Option<clustivo_types::RedactedSecret>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         // Store any secret token strictly in OS Keychain, never plaintext in TOML.
-        let effective_token = if let Some(tok) = secret_token.filter(|s| !s.is_empty()) {
+        let effective_token = if let Some(tok) = secret_token
+            .map(clustivo_types::RedactedSecret::into_inner)
+            .filter(|s| !s.is_empty())
+        {
             let key_ref = prom_config
                 .keychain_secret_ref
                 .clone()
@@ -1359,6 +1362,7 @@ impl RealCoreBackend {
             service_port: None,
             external_url: Some(prom_config.external_url.clone()),
             tenant_org_id: prom_config.tenant_org_id.clone(),
+            allow_insecure_http: prom_config.allow_insecure_http,
         });
         save_config_atomic(&self.paths(), &cfg)?;
         self.replace_in_memory_config(cfg);
