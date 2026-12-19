@@ -44,6 +44,61 @@ use crate::topology::{
 };
 use crate::update::{UpdateProgress, UpdateSettings, UpdateState, UpdateStatusSnapshot};
 
+/// Secret string wrapper that always redacts its value in `Debug` output and scrubs its buffer
+/// on drop without adding runtime dependencies to `clustivo-types`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RedactedSecret(String);
+
+impl RedactedSecret {
+    /// Wraps a plaintext secret string so `Debug` output always prints `[REDACTED]`.
+    #[must_use]
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    /// Borrows the contained secret string.
+    #[must_use]
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner secret string.
+    #[must_use]
+    pub fn into_inner(mut self) -> String {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::fmt::Debug for RedactedSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl From<String> for RedactedSecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for RedactedSecret {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl Drop for RedactedSecret {
+    fn drop(&mut self) {
+        let len = self.0.len();
+        if len > 0 {
+            self.0.replace_range(.., &"\0".repeat(len));
+        }
+        self.0.clear();
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Command dispatched from thin frontends (`clustivo-gui`, tests) into `CoreBackend`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "data", rename_all = "snake_case")]
@@ -512,7 +567,11 @@ pub enum CoreCommand {
         cluster_id: ClusterId,
     },
 
-    // Config Persistence
+    // Config & Keychain Persistence
+    StoreNetworkProfileSecret {
+        secret_ref: String,
+        secret: RedactedSecret,
+    },
     SaveConfig(AppConfig),
 }
 
@@ -692,6 +751,7 @@ impl CoreCommand {
             | Self::ListWasmExtensions
             | Self::SaveKeymaps { .. }
             | Self::LoadKeymaps
+            | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => None,
         }
     }

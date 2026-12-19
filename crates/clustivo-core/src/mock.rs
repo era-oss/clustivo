@@ -8,7 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use clustivo_k8s::codec::strip_neat_gitops_yaml;
-use clustivo_platform::{LocalStore, StandardPaths};
+use clustivo_platform::{
+    CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, LocalStore, MockKeychainBackend, StandardPaths,
+};
 use clustivo_types::{
     AppConfig, AppError, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, ExportFormat,
     HealthLevel, HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary,
@@ -244,6 +246,7 @@ pub struct MockCoreBackend {
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) world: RwLock<MockWorld>,
     store: Arc<LocalStore>,
+    keychain: Arc<dyn KeychainBackend>,
     terminals: RwLock<BTreeMap<TerminalSessionId, MockTerminalState>>,
     log_cancels: RwLock<BTreeMap<LogStreamId, CancellationToken>>,
     port_forwards: RwLock<BTreeMap<PortForwardId, PortForwardStatus>>,
@@ -315,6 +318,7 @@ impl MockCoreBackend {
             config: RwLock::new(config),
             world: RwLock::new(build_mock_world(now_epoch_ms)),
             store,
+            keychain: Arc::new(MockKeychainBackend::new()),
             terminals: RwLock::new(BTreeMap::new()),
             log_cancels: RwLock::new(BTreeMap::new()),
             port_forwards: RwLock::new(BTreeMap::new()),
@@ -2328,6 +2332,33 @@ impl CoreBackend for MockCoreBackend {
                 drop(
                     events
                         .send(CoreEvent::MetricsUpdated { cluster_id, series })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::StoreNetworkProfileSecret { secret_ref, secret } => {
+                let trimmed_ref = secret_ref.trim();
+                if trimmed_ref.is_empty() {
+                    return Err(AppError::validation(
+                        "network profile keychain secret_ref must not be empty",
+                    ));
+                }
+                let raw = secret.expose_secret();
+                if raw.is_empty() {
+                    return Err(AppError::validation(
+                        "network profile secret must not be empty",
+                    ));
+                }
+                self.keychain
+                    .set_secret(CLUSTIVO_KEYCHAIN_SERVICE, trimmed_ref, raw)?;
+                drop(
+                    events
+                        .send(CoreEvent::MutationCompleted {
+                            action: "store_network_profile_secret".to_owned(),
+                            summary: format!(
+                                "Stored mock network profile credential for `{trimmed_ref}`"
+                            ),
+                        })
                         .await,
                 );
                 Ok(())

@@ -1,7 +1,7 @@
 //! Interactive PromQL Metrics Explorer, Active Alerts & Kubelet Node Stats (`F-10.4`, `F-10.5`, `F-10.7`, `F-10.8`).
 
 use clustivo_i18n::{format_bytes, tr};
-use clustivo_types::HealthLevel;
+use clustivo_types::{HealthLevel, MetricsSeries};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar, TextInput};
 
@@ -386,6 +386,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
         PromQlSubTab::KubeletStats => {
             let stats = cs.map(|c| c.kubelet_stats.as_slice()).unwrap_or(&[]);
+            let cluster_metrics = cs.map(|c| c.metrics.as_slice()).unwrap_or(&[]);
+            let single_node_view = stats.len() == 1;
             if let Some(nodes) = cs.and_then(|c| c.resources_by_kind.get("/v1/Node")) {
                 let mut node_bar = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
                 for n in nodes.iter().take(6) {
@@ -420,60 +422,88 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     } else {
                         0.0
                     };
-                    let mut card = card_shell(theme)
-                        .gap(8.0)
+                    let dcgm =
+                        extract_node_dcgm_summary(cluster_metrics, &st.node_name, single_node_view);
+                    let mut header_row = row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
                         .child(
-                            row()
-                                .w_full()
-                                .min_w(0.0)
-                                .gap(6.0)
-                                .flex_wrap()
-                                .center_y()
-                                .child(
-                                    text(st.node_name.clone())
-                                        .font(theme.ty_section)
-                                        .color(k.c.text_base),
-                                )
-                                .child(spacer())
-                                .child(chip_pill(
-                                    &format!(
-                                        "CFS throttle {:.1}%",
-                                        st.cpu_cfs_throttled_percent.unwrap_or(0.0)
-                                    ),
-                                    theme,
-                                ))
-                                .child(chip_pill(
-                                    &format!("PSI cpu {:.2}", st.psi_cpu_some_avg10.unwrap_or(0.0)),
-                                    theme,
-                                ))
-                                .child(chip_pill(
-                                    &format!(
-                                        "PSI mem {:.2}",
-                                        st.psi_memory_some_avg10.unwrap_or(0.0)
-                                    ),
-                                    theme,
-                                ))
-                                .child(chip_pill(
-                                    &format!("PSI io {:.2}", st.psi_io_some_avg10.unwrap_or(0.0)),
-                                    theme,
-                                )),
+                            text(st.node_name.clone())
+                                .font(theme.ty_section)
+                                .color(k.c.text_base),
                         )
-                        .child(
+                        .child(spacer())
+                        .child(chip_pill(
+                            &format!(
+                                "CFS throttle {:.1}%",
+                                st.cpu_cfs_throttled_percent.unwrap_or(0.0)
+                            ),
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &format!("PSI cpu {:.2}", st.psi_cpu_some_avg10.unwrap_or(0.0)),
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &format!("PSI mem {:.2}", st.psi_memory_some_avg10.unwrap_or(0.0)),
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &format!("PSI io {:.2}", st.psi_io_some_avg10.unwrap_or(0.0)),
+                            theme,
+                        ));
+                    if let Some(gpu_util) = dcgm.as_ref().and_then(|d| d.gpu_util_percent) {
+                        header_row =
+                            header_row.child(chip_pill(&format!("GPU Util {gpu_util:.0}%"), theme));
+                    }
+                    let mut card = card_shell(theme).gap(8.0).child(header_row).child(
+                        col()
+                            .w_full()
+                            .gap(3.0)
+                            .child(
+                                text(format!(
+                                    "Root FS: {} / {} ({:.0}%)",
+                                    format_bytes(lang, st.fs_used_bytes),
+                                    format_bytes(lang, st.fs_capacity_bytes),
+                                    fs_pct * 100.0
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                            )
+                            .child(Progress::new(Some(fs_pct)).build(k)),
+                    );
+                    if let Some(ref gpu) = dcgm
+                        && (gpu.fb_used_bytes.is_some() || gpu.fb_free_bytes.is_some())
+                    {
+                        let used = gpu.fb_used_bytes.unwrap_or(0);
+                        let free = gpu.fb_free_bytes.unwrap_or(0);
+                        let total = used.saturating_add(free);
+                        let vram_pct = if total > 0 {
+                            (used as f32 / total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let label = if total > 0 {
+                            format!(
+                                "GPU VRAM: {} / {} ({:.0}%)",
+                                format_bytes(lang, used),
+                                format_bytes(lang, total),
+                                vram_pct * 100.0
+                            )
+                        } else {
+                            format!("GPU VRAM used: {}", format_bytes(lang, used))
+                        };
+                        card = card.child(
                             col()
                                 .w_full()
                                 .gap(3.0)
-                                .child(
-                                    text(format!(
-                                        "Root FS: {} / {} ({:.0}%)",
-                                        format_bytes(lang, st.fs_used_bytes),
-                                        format_bytes(lang, st.fs_capacity_bytes),
-                                        fs_pct * 100.0
-                                    ))
-                                    .font(k.ty.small)
-                                    .color(k.c.text_muted),
-                                )
-                                .child(Progress::new(Some(fs_pct)).build(k)),
+                                .child(text(label).font(k.ty.small).color(k.c.text_muted))
+                                .child(Progress::new(Some(vram_pct)).build(k)),
                         );
+                    }
                     for vol in &st.volumes {
                         let vpct = if vol.capacity_bytes > 0 {
                             (vol.used_bytes as f32 / vol.capacity_bytes as f32).clamp(0.0, 1.0)
@@ -552,4 +582,149 @@ fn cursor_btn<S: GuiHost>(label: &str, ts: Option<i64>, ctx: &ViewRenderCtx<'_, 
             dispatch(s, tx, GuiAction::SetSyncedTimeCursor(ts));
         })
         .build(&ctx.theme.kit)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct NodeDcgmSummary {
+    pub gpu_util_percent: Option<f32>,
+    pub fb_used_bytes: Option<u64>,
+    pub fb_free_bytes: Option<u64>,
+}
+
+fn latest_series_value(s: &MetricsSeries) -> Option<f64> {
+    s.points.last().map(|p| p.value).filter(|v| v.is_finite())
+}
+
+fn collect_dcgm_prefix(
+    metrics: &[MetricsSeries],
+    prefix: &str,
+    node_name: &str,
+    single_node_view: bool,
+) -> Vec<f64> {
+    let matched: Vec<f64> = metrics
+        .iter()
+        .filter(|s| s.id.starts_with(prefix))
+        .filter(|s| s.id.contains(node_name) || s.label.contains(node_name))
+        .filter_map(latest_series_value)
+        .collect();
+    if !matched.is_empty() || !single_node_view {
+        return matched;
+    }
+    metrics
+        .iter()
+        .filter(|s| s.id.starts_with(prefix))
+        .filter_map(latest_series_value)
+        .collect()
+}
+
+/// Aggregates live NVIDIA `dcgm-exporter` GPU utilization and framebuffer VRAM series
+/// from `cs.metrics` for the given Kubelet node card (`F-04.4`).
+pub(crate) fn extract_node_dcgm_summary(
+    metrics: &[MetricsSeries],
+    node_name: &str,
+    single_node_view: bool,
+) -> Option<NodeDcgmSummary> {
+    let utils = collect_dcgm_prefix(
+        metrics,
+        "dcgm_gpu_utilization_percent:",
+        node_name,
+        single_node_view,
+    );
+    let used_vals = collect_dcgm_prefix(
+        metrics,
+        "dcgm_gpu_fb_used_bytes:",
+        node_name,
+        single_node_view,
+    );
+    let free_vals = collect_dcgm_prefix(
+        metrics,
+        "dcgm_gpu_fb_free_bytes:",
+        node_name,
+        single_node_view,
+    );
+
+    if utils.is_empty() && used_vals.is_empty() && free_vals.is_empty() {
+        return None;
+    }
+
+    let gpu_util_percent = if utils.is_empty() {
+        None
+    } else {
+        Some((utils.iter().sum::<f64>() / utils.len() as f64).clamp(0.0, 100.0) as f32)
+    };
+    let fb_used_bytes = if used_vals.is_empty() {
+        None
+    } else {
+        Some(used_vals.iter().map(|v| v.max(0.0)).sum::<f64>().round() as u64)
+    };
+    let fb_free_bytes = if free_vals.is_empty() {
+        None
+    } else {
+        Some(free_vals.iter().map(|v| v.max(0.0)).sum::<f64>().round() as u64)
+    };
+
+    Some(NodeDcgmSummary {
+        gpu_util_percent,
+        fb_used_bytes,
+        fb_free_bytes,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{MetricPoint, MetricUnit, MetricsSourceKind};
+
+    fn series(id: &str, label: &str, unit: MetricUnit, value: f64) -> MetricsSeries {
+        MetricsSeries {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            unit,
+            source: MetricsSourceKind::PrometheusProxy,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: 1_700_000_000_000,
+                value,
+            }],
+        }
+    }
+
+    #[test]
+    fn extract_node_dcgm_summary_matches_node_and_aggregates_gpus() {
+        let metrics = vec![
+            series(
+                "dcgm_gpu_utilization_percent:prom:gpu-node-1-0",
+                "dcgm_gpu_utilization_percent: gpu-node-1",
+                MetricUnit::Percent,
+                60.0,
+            ),
+            series(
+                "dcgm_gpu_utilization_percent:prom:gpu-node-1-1",
+                "dcgm_gpu_utilization_percent: gpu-node-1",
+                MetricUnit::Percent,
+                80.0,
+            ),
+            series(
+                "dcgm_gpu_fb_used_bytes:prom:gpu-node-1",
+                "dcgm_gpu_fb_used_bytes: gpu-node-1",
+                MetricUnit::Bytes,
+                16.0 * 1_073_741_824.0,
+            ),
+            series(
+                "dcgm_gpu_fb_free_bytes:prom:gpu-node-1",
+                "dcgm_gpu_fb_free_bytes: gpu-node-1",
+                MetricUnit::Bytes,
+                24.0 * 1_073_741_824.0,
+            ),
+        ];
+
+        let s1 = extract_node_dcgm_summary(&metrics, "gpu-node-1", false).expect("dcgm present");
+        assert_eq!(s1.gpu_util_percent, Some(70.0));
+        assert_eq!(s1.fb_used_bytes, Some(16 * 1_073_741_824));
+        assert_eq!(s1.fb_free_bytes, Some(24 * 1_073_741_824));
+
+        // Multi-node view must not leak gpu-node-1 metrics onto cpu-node-2.
+        assert!(extract_node_dcgm_summary(&metrics, "cpu-node-2", false).is_none());
+        // Single-node view falls back cleanly when pod-grouped labels omit the node name.
+        assert!(extract_node_dcgm_summary(&metrics, "gpu-node-1", true).is_some());
+    }
 }

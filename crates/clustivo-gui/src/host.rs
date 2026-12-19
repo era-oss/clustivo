@@ -1789,13 +1789,18 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::ToggleGlobalReadOnly => {
             gui.config.global_read_only = !gui.config.global_read_only;
-            gui.settings_dirty = true;
+            gui.settings_dirty = false;
             let msg = if gui.config.global_read_only {
                 "Global Read-Only lock enabled"
             } else {
                 "Global Read-Only lock disabled"
             };
             gui.push_toast(GuiToastLevel::Info, "SafetyGuard", msg);
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(gui.config.clone()),
+            ));
         }
         GuiAction::ToggleClusterReadOnly(cid) => {
             let entry = gui.config.cluster_overrides.entry(cid.clone()).or_default();
@@ -1804,7 +1809,7 @@ pub fn apply_action_local_with_io(
             if let Some(cs) = gui.clusters.get_mut(&cid) {
                 cs.entry.read_only = locked;
             }
-            gui.settings_dirty = true;
+            gui.settings_dirty = false;
             gui.push_toast(
                 GuiToastLevel::Info,
                 "SafetyGuard",
@@ -1820,6 +1825,11 @@ pub fn apply_action_local_with_io(
                     )
                 },
             );
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(gui.config.clone()),
+            ));
         }
         GuiAction::ToggleReducedMotion => {
             gui.config.reduced_motion = !gui.config.reduced_motion;
@@ -3703,8 +3713,18 @@ pub fn apply_action_local_with_io(
                 };
                 let has_password = !gui.widgets.settings_proxy_password_edit.text.is_empty();
                 let keychain_secret_ref = has_password.then(|| format!("clustivo:proxy:{id}"));
-                if has_password {
+                if let Some(ref secret_ref) = keychain_secret_ref {
                     use zeroize::Zeroize;
+                    let captured =
+                        std::mem::take(&mut gui.widgets.settings_proxy_password_edit.text);
+                    cmds.push((
+                        TaskSlot::Mutation,
+                        SpawnPolicy::AlwaysRun,
+                        CoreCommand::StoreNetworkProfileSecret {
+                            secret_ref: secret_ref.clone(),
+                            secret: clustivo_types::RedactedSecret::new(captured),
+                        },
+                    ));
                     gui.widgets.settings_proxy_password_edit.text.zeroize();
                     gui.widgets.settings_proxy_password_edit = rune::TextEdit::new("");
                 }
@@ -3721,14 +3741,19 @@ pub fn apply_action_local_with_io(
                         no_proxy: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
                         keychain_secret_ref,
                     });
-                gui.settings_dirty = true;
+                gui.settings_dirty = false;
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SaveConfig(gui.config.clone()),
+                ));
                 gui.push_toast(
                     GuiToastLevel::Success,
                     "Network Profile",
                     if has_password {
-                        "Added proxy profile with keychain secret ref (never stored plaintext in TOML)."
+                        "Added proxy profile and stored password in OS keychain (never stored plaintext in TOML)."
                     } else {
-                        "Added proxy profile (click Save to persist)."
+                        "Added proxy profile and saved configuration."
                     },
                 );
                 gui.bump_revision();
@@ -3745,6 +3770,32 @@ pub fn apply_action_local_with_io(
                 GuiToastLevel::Success,
                 "Network Profile",
                 "Updated cluster network profile assignment (click Save to persist).",
+            );
+            gui.bump_revision();
+        }
+        GuiAction::SetClusterCaBundlePath { cluster_id, path } => {
+            let cleaned = path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let display_name = gui.cluster_display_name(&cluster_id);
+            let entry = gui.config.cluster_overrides.entry(cluster_id).or_default();
+            entry.ca_bundle_path = cleaned.clone();
+            gui.settings_dirty = false;
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(gui.config.clone()),
+            ));
+            gui.push_toast(
+                GuiToastLevel::Success,
+                "Custom CA Bundle",
+                if cleaned.is_some() {
+                    format!("Updated CA bundle override for {display_name}.")
+                } else {
+                    format!("Cleared CA bundle override for {display_name}.")
+                },
             );
             gui.bump_revision();
         }

@@ -491,6 +491,12 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .cluster_overrides
                 .get(cid)
                 .and_then(|o| o.network_profile_id.as_deref());
+            let ca_override = gui
+                .config
+                .cluster_overrides
+                .get(cid)
+                .and_then(|o| o.ca_bundle_path.as_deref())
+                .filter(|s| !s.trim().is_empty());
             let cid_direct = cid.clone();
             let mut pills = row()
                 .w_full()
@@ -506,28 +512,34 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .truncate()
                         .shrink()
                         .min_w(0.0),
-                )
-                .child(spacer())
-                .child(
-                    Button::new("Direct")
-                        .variant(if assigned.is_none() {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::AssignClusterNetworkProfile {
-                                    cluster_id: cid_direct.clone(),
-                                    profile_id: None,
-                                },
-                            );
-                        })
-                        .build(k),
                 );
+            if let Some(ca_path) = ca_override {
+                let short = std::path::Path::new(ca_path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(ca_path);
+                pills = pills.child(chip_pill(&format!("CA: {short}"), theme));
+            }
+            pills = pills.child(spacer()).child(
+                Button::new("Direct")
+                    .variant(if assigned.is_none() {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AssignClusterNetworkProfile {
+                                cluster_id: cid_direct.clone(),
+                                profile_id: None,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
             for prof in &gui.config.network_profiles {
                 let cid_p = cid.clone();
                 let pid = prof.id.clone();
@@ -636,11 +648,107 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         );
 
+    let ca_target_cluster = gui
+        .active_cluster
+        .clone()
+        .or_else(|| gui.cluster_order.first().cloned());
+    let mut ca_card = card_shell(theme).gap(8.0).child(
+        text("Per-Cluster Custom CA Bundle (PEM)")
+            .font(theme.ty_section)
+            .color(k.c.text_base),
+    );
+    if let Some(target_cid) = ca_target_cluster {
+        let current_ca = gui
+            .config
+            .cluster_overrides
+            .get(&target_cid)
+            .and_then(|o| o.ca_bundle_path.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("system / kubeconfig default");
+        let apply_cid = target_cid.clone();
+        let clear_cid = target_cid.clone();
+        ca_card = ca_card
+            .child(
+                text(format!(
+                    "Cluster: {} · Active CA: {}",
+                    gui.cluster_display_name(&target_cid),
+                    current_ca
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        TextInput::new(&gui.widgets.settings_ca_bundle_edit)
+                            .placeholder("/path/to/corp-ca-bundle.pem")
+                            .label("Custom CA Bundle Path")
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_ca_bundle_edit)
+                            .build(k)
+                            .grow(1.0)
+                            .min_w(180.0),
+                    )
+                    .child(
+                        Button::new("Apply CA")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                let raw = s.gui().widgets.settings_ca_bundle_edit.text.clone();
+                                let path = if raw.trim().is_empty() {
+                                    None
+                                } else {
+                                    Some(raw)
+                                };
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SetClusterCaBundlePath {
+                                        cluster_id: apply_cid.clone(),
+                                        path,
+                                    },
+                                );
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("Clear CA")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SetClusterCaBundlePath {
+                                        cluster_id: clear_cid.clone(),
+                                        path: None,
+                                    },
+                                );
+                            })
+                            .build(k),
+                    ),
+            );
+    } else {
+        ca_card = ca_card.child(
+            text("Connect or load a cluster to configure a custom PEM CA bundle path.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+
     col()
         .w_full()
         .gap(10.0)
         .child(proxy_card)
         .child(cluster_net_card)
+        .child(ca_card)
         .child(ssh_card)
         .child(prom_card)
 }

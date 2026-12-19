@@ -1426,6 +1426,10 @@ pub enum GuiAction {
         cluster_id: ClusterId,
         profile_id: Option<String>,
     },
+    SetClusterCaBundlePath {
+        cluster_id: ClusterId,
+        path: Option<String>,
+    },
     SelectAiAgentModel {
         agent_id: String,
         model: String,
@@ -5662,7 +5666,7 @@ status:
 
         // 8. Network profile assignment, proxy keychain secret ref & zeroized password input
         gui.widgets.settings_proxy_password_edit = rune::TextEdit::new("super-secret");
-        let _ = crate::host::apply_action_local(
+        let proxy_cmds = crate::host::apply_action_local(
             &mut gui,
             &mut tx,
             GuiAction::AddNetworkProxyProfile {
@@ -5672,7 +5676,32 @@ status:
         );
         assert!(gui.widgets.settings_proxy_password_edit.text.is_empty());
         let prof_id = gui.config.network_profiles[0].id.clone();
-        assert!(gui.config.network_profiles[0].keychain_secret_ref.is_some());
+        let expected_ref = gui.config.network_profiles[0]
+            .keychain_secret_ref
+            .clone()
+            .expect("keychain_secret_ref must be set");
+        let store_cmd = proxy_cmds
+            .iter()
+            .find(|(_, _, c)| {
+                matches!(
+                    c,
+                    CoreCommand::StoreNetworkProfileSecret { secret_ref, .. }
+                        if secret_ref == &expected_ref
+                )
+            })
+            .expect("AddNetworkProxyProfile must dispatch StoreNetworkProfileSecret");
+        let dbg = format!("{:?}", store_cmd.2);
+        assert!(
+            !dbg.contains("super-secret"),
+            "Debug output must never expose proxy secret: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(proxy_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg)
+                if cfg.network_profiles.iter().any(|p| p.id == prof_id && p.keychain_secret_ref.as_deref() == Some(expected_ref.as_str()))
+        )));
+        assert!(!gui.settings_dirty);
         let _ = crate::host::apply_action_local(
             &mut gui,
             &mut tx,
@@ -5688,6 +5717,20 @@ status:
                 .and_then(|o| o.network_profile_id.as_deref()),
             Some(prof_id.as_str())
         );
+
+        let ca_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetClusterCaBundlePath {
+                cluster_id: cid.clone(),
+                path: Some("  /etc/ssl/corp-ca.pem  ".to_owned()),
+            },
+        );
+        assert!(ca_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg)
+                if cfg.cluster_overrides.get(&cid).and_then(|o| o.ca_bundle_path.as_deref()) == Some("/etc/ssl/corp-ca.pem")
+        )));
 
         // 9. SetCloudProvider & per-agent remembered AI model
         let _ = crate::host::apply_action_local(
@@ -5709,5 +5752,45 @@ status:
             gui.ai_agent_models.get("claude-code").map(String::as_str),
             Some("claude-sonnet-4")
         );
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn read_only_toggles_immediately_dispatch_save_config() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        let cid = ClusterId::from("prod-us-east-eks");
+        gui.config
+            .cluster_overrides
+            .entry(cid.clone())
+            .or_default()
+            .read_only = false;
+
+        let global_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ToggleGlobalReadOnly);
+        assert!(gui.config.global_read_only);
+        assert!(!gui.settings_dirty);
+        assert!(global_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg) if cfg.global_read_only
+        )));
+
+        let cluster_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleClusterReadOnly(cid.clone()),
+        );
+        assert!(
+            gui.config
+                .cluster_overrides
+                .get(&cid)
+                .is_some_and(|ov| ov.read_only)
+        );
+        assert!(!gui.settings_dirty);
+        assert!(cluster_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg)
+                if cfg.cluster_overrides.get(&cid).is_some_and(|ov| ov.read_only)
+        )));
     }
 }

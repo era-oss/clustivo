@@ -122,6 +122,9 @@ pub struct ClusterUserSettings {
     pub read_only: bool,
     pub network_profile_id: Option<String>,
     pub prometheus: Option<PrometheusConfig>,
+    /// Optional custom PEM CA bundle file path override (`F-01.8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_bundle_path: Option<String>,
 }
 
 /// k9s-style `:alias` mapping to a canonical GVK or built-in view.

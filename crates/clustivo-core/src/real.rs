@@ -809,11 +809,23 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    fn apply_cluster_ca_bundle_override(&self, cluster_id: &ClusterId, cfg: &AppConfig) {
+        let ca_path = cfg
+            .cluster_overrides
+            .get(cluster_id)
+            .and_then(|ov| ov.ca_bundle_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        self.pool.set_cluster_ca_bundle_path(cluster_id, ca_path);
+    }
+
     async fn handle_connect_cluster(
         &self,
         cluster_id: ClusterId,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        self.apply_cluster_ca_bundle_override(&cluster_id, &self.config());
         let (profile, secret) = self.resolve_network_profile_and_secret(&cluster_id).await;
         match self
             .pool
@@ -1283,12 +1295,83 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    async fn handle_reauth_cluster(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        let mut last_hint: Option<clustivo_k8s::DeviceCodeHint> = None;
+        let events_tx = events.clone();
+        let cid_cb = cluster_id.clone();
+        let outcome = self
+            .pool
+            .wait_for_interactive_sign_in(
+                &cluster_id,
+                clustivo_k8s::MAX_INTERACTIVE_EXEC_WAIT,
+                cancel,
+                move |progress| {
+                    if let Some(hint) = progress.device_code
+                        && last_hint.as_ref() != Some(&hint)
+                    {
+                        let msg = match &hint.user_code {
+                            Some(code) => format!(
+                                "Open {} and enter code {} to complete sign-in",
+                                hint.verification_url, code
+                            ),
+                            None => {
+                                format!("Open {} to complete sign-in", hint.verification_url)
+                            }
+                        };
+                        last_hint = Some(hint);
+                        drop(events_tx.try_send(CoreEvent::ClusterStateChanged {
+                            cluster_id: cid_cb.clone(),
+                            state: ClusterConnectionState::SignInNeeded(msg),
+                            version: None,
+                        }));
+                    }
+                },
+            )
+            .await;
+
+        match outcome {
+            Ok(_) => self.handle_connect_cluster(cluster_id, events).await,
+            Err(err) => {
+                if err.kind != clustivo_types::ErrorKind::Cancelled {
+                    let state = if is_sign_in_error(&err) {
+                        ClusterConnectionState::SignInNeeded(
+                            err.detail.clone().unwrap_or_else(|| err.message.clone()),
+                        )
+                    } else {
+                        ClusterConnectionState::Error(err.message.clone())
+                    };
+                    drop(
+                        events
+                            .send(CoreEvent::ClusterStateChanged {
+                                cluster_id,
+                                state,
+                                version: None,
+                            })
+                            .await,
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
     async fn handle_save_config(
         &self,
         next_cfg: AppConfig,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let prev_cfg = self.config();
         save_config_atomic(&self.paths, &next_cfg)?;
+        let mut affected: HashSet<ClusterId> = prev_cfg.cluster_overrides.keys().cloned().collect();
+        affected.extend(next_cfg.cluster_overrides.keys().cloned());
+        for cid in &affected {
+            self.apply_cluster_ca_bundle_override(cid, &next_cfg);
+        }
         self.replace_in_memory_config(next_cfg);
         drop(
             events
@@ -1347,7 +1430,8 @@ impl CoreBackend for RealCoreBackend {
                 Ok(())
             }
             CoreCommand::ReauthCluster { cluster_id } => {
-                self.handle_connect_cluster(cluster_id, &events).await
+                self.handle_reauth_cluster(cluster_id, &events, cancel)
+                    .await
             }
             CoreCommand::ProbeControlPlane { cluster_id } => {
                 let health = self.pool.probe_control_plane(&cluster_id).await?;
@@ -1988,6 +2072,33 @@ impl CoreBackend for RealCoreBackend {
             } => {
                 self.handle_poll_metrics(cluster_id, namespace, &events)
                     .await
+            }
+            CoreCommand::StoreNetworkProfileSecret { secret_ref, secret } => {
+                let trimmed_ref = secret_ref.trim();
+                if trimmed_ref.is_empty() {
+                    return Err(AppError::validation(
+                        "network profile keychain secret_ref must not be empty",
+                    ));
+                }
+                let raw = secret.expose_secret();
+                if raw.is_empty() {
+                    return Err(AppError::validation(
+                        "network profile secret must not be empty",
+                    ));
+                }
+                self.keychain
+                    .set_secret(CLUSTIVO_KEYCHAIN_SERVICE, trimmed_ref, raw)?;
+                drop(
+                    events
+                        .send(CoreEvent::MutationCompleted {
+                            action: "store_network_profile_secret".to_owned(),
+                            summary: format!(
+                                "Stored network profile credential for `{trimmed_ref}`"
+                            ),
+                        })
+                        .await,
+                );
+                Ok(())
             }
             CoreCommand::SaveConfig(next_cfg) => self.handle_save_config(next_cfg, &events).await,
 
@@ -2637,5 +2748,189 @@ impl CoreBackend for RealCoreBackend {
 
     fn paths(&self) -> StandardPaths {
         self.paths.clone()
+    }
+}
+
+#[cfg(test)]
+mod r3_polish_tests {
+    use super::*;
+    use clustivo_platform::MockKeychainBackend;
+    use clustivo_types::{ClusterUserSettings, NetworkProfile, NetworkTransport, RedactedSecret};
+
+    #[tokio::test]
+    async fn store_network_profile_secret_redacts_debug_and_roundtrips_via_keychain() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(dir.path().to_path_buf());
+        let keychain = Arc::new(MockKeychainBackend::new());
+        let backend = RealCoreBackend::new_with_paths(paths.clone(), keychain).unwrap();
+
+        let cid = ClusterId::from("corp-cluster");
+        let secret_ref = "clustivo:proxy:proxy-1".to_owned();
+        let cmd = CoreCommand::StoreNetworkProfileSecret {
+            secret_ref: secret_ref.clone(),
+            secret: RedactedSecret::new("ultra-sensitive-pw"),
+        };
+        let dbg = format!("{cmd:?}");
+        assert!(
+            !dbg.contains("ultra-sensitive-pw"),
+            "Debug output must redact secret: {dbg}"
+        );
+        assert!(dbg.contains("[REDACTED]"));
+
+        let (tx, mut rx) = mpsc::channel(8);
+        backend
+            .execute(cmd, tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(CoreEvent::MutationCompleted { action, .. })
+                if action == "store_network_profile_secret"
+        ));
+
+        let mut cfg = backend.config();
+        cfg.network_profiles.push(NetworkProfile {
+            id: "proxy-1".to_owned(),
+            name: "Corp Proxy".to_owned(),
+            transport: NetworkTransport::HttpProxy {
+                url: "http://proxy.corp:8080".to_owned(),
+                username: None,
+            },
+            no_proxy: vec!["localhost".to_owned()],
+            keychain_secret_ref: Some(secret_ref.clone()),
+        });
+        cfg.cluster_overrides.insert(
+            cid.clone(),
+            ClusterUserSettings {
+                network_profile_id: Some("proxy-1".to_owned()),
+                ..ClusterUserSettings::default()
+            },
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        backend
+            .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+            .await
+            .unwrap();
+
+        let (prof, secret) = backend.resolve_network_profile_and_secret(&cid).await;
+        assert_eq!(prof.as_ref().map(|p| p.id.as_str()), Some("proxy-1"));
+        assert_eq!(secret.as_deref(), Some("ultra-sensitive-pw"));
+
+        let toml_text = std::fs::read_to_string(paths.config_toml_path()).unwrap();
+        assert!(!toml_text.contains("ultra-sensitive-pw"));
+    }
+
+    #[tokio::test]
+    async fn save_config_forwards_and_clears_cluster_ca_bundle_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(dir.path().to_path_buf());
+        let backend =
+            RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::new())).unwrap();
+        let cid = ClusterId::from("ca-cluster");
+
+        let mut cfg = backend.config();
+        cfg.cluster_overrides.insert(
+            cid.clone(),
+            ClusterUserSettings {
+                ca_bundle_path: Some("/etc/ssl/corp-ca.pem".to_owned()),
+                ..ClusterUserSettings::default()
+            },
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        backend
+            .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .pool
+                .cluster_tls_override(&cid)
+                .and_then(|o| o.ca_bundle_path),
+            Some(std::path::PathBuf::from("/etc/ssl/corp-ca.pem"))
+        );
+
+        let mut cleared = backend.config();
+        cleared.cluster_overrides.remove(&cid);
+        let (tx, _rx) = mpsc::channel(8);
+        backend
+            .execute(
+                CoreCommand::SaveConfig(cleared),
+                tx,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .pool
+                .cluster_tls_override(&cid)
+                .and_then(|o| o.ca_bundle_path),
+            None
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reauth_cluster_streams_live_device_code_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(dir.path().to_path_buf());
+        let backend =
+            RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::new())).unwrap();
+        let cid = ClusterId::from("sso-cluster");
+        let ctx = clustivo_k8s::ResolvedKubeContext {
+            entry: ClusterCatalogEntry {
+                cluster_id: cid.clone(),
+                context_name: "sso-ctx".to_owned(),
+                cluster_name: "sso-cluster".to_owned(),
+                display_name: "SSO Cluster".to_owned(),
+                server_url: "https://127.0.0.1:9".to_owned(),
+                ..ClusterCatalogEntry::default()
+            },
+            kubeconfig_path: dir.path().join("kubeconfig"),
+            context_name: "sso-ctx".to_owned(),
+            cluster_name: "sso-cluster".to_owned(),
+            user_name: Some("sso-user".to_owned()),
+            detected_auth: clustivo_k8s::DetectedAuthProvider::Oidc {
+                binary: Some("kubelogin".to_owned()),
+            },
+            exec_command: Some("sh".to_owned()),
+            exec_args: vec![
+                "-c".to_owned(),
+                "echo 'To sign in, open https://device.sso.local and enter code ABCD-1234' >&2; exit 0".to_owned(),
+            ],
+            exec_env: BTreeMap::new(),
+        };
+        backend.pool.register_contexts(vec![ctx]);
+
+        let (tx, mut rx) = mpsc::channel(16);
+        let res = backend
+            .execute(
+                CoreCommand::ReauthCluster {
+                    cluster_id: cid.clone(),
+                },
+                tx,
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(res.is_err(), "unreachable cluster should fail reconnect");
+
+        let mut saw_hint = false;
+        while let Ok(ev) = rx.try_recv() {
+            if let CoreEvent::ClusterStateChanged {
+                cluster_id,
+                state: ClusterConnectionState::SignInNeeded(msg),
+                ..
+            } = ev
+                && cluster_id == cid
+                && msg.contains("https://device.sso.local")
+                && msg.contains("ABCD-1234")
+            {
+                saw_hint = true;
+            }
+        }
+        assert!(
+            saw_hint,
+            "expected live SignInNeeded event with device-code URL and code"
+        );
     }
 }

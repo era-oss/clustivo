@@ -3138,3 +3138,41 @@ status:
     assert!(!neat_headless.contains("uid:"));
     assert!(!neat_headless.contains("status:"));
 }
+
+#[tokio::test]
+async fn mock_store_network_profile_secret_validates_and_redacts() {
+    use clustivo_types::RedactedSecret;
+
+    let backend = MockCoreBackend::with_now(FIXED_NOW_MS);
+    let cmd = CoreCommand::StoreNetworkProfileSecret {
+        secret_ref: "clustivo:proxy:proxy-1".to_owned(),
+        secret: RedactedSecret::new("mock-pw-123"),
+    };
+    assert!(!format!("{cmd:?}").contains("mock-pw-123"));
+    let (res, events) = run_cmd(&backend, cmd).await;
+    assert!(res.is_ok());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        CoreEvent::MutationCompleted { action, .. } if action == "store_network_profile_secret"
+    )));
+
+    let (empty_ref_res, _) = run_cmd(
+        &backend,
+        CoreCommand::StoreNetworkProfileSecret {
+            secret_ref: "   ".to_owned(),
+            secret: RedactedSecret::new("pw"),
+        },
+    )
+    .await;
+    assert!(empty_ref_res.is_err());
+
+    let (empty_pw_res, _) = run_cmd(
+        &backend,
+        CoreCommand::StoreNetworkProfileSecret {
+            secret_ref: "clustivo:proxy:proxy-2".to_owned(),
+            secret: RedactedSecret::new(""),
+        },
+    )
+    .await;
+    assert!(empty_pw_res.is_err());
+}

@@ -141,6 +141,7 @@ pub fn default_mock_config() -> AppConfig {
             read_only: true,
             network_profile_id: None,
             prometheus: None,
+            ca_bundle_path: None,
         },
     );
     cfg.cluster_overrides.insert(
@@ -153,6 +154,7 @@ pub fn default_mock_config() -> AppConfig {
             read_only: false,
             network_profile_id: None,
             prometheus: None,
+            ca_bundle_path: None,
         },
     );
     cfg.cluster_overrides.insert(
@@ -165,6 +167,7 @@ pub fn default_mock_config() -> AppConfig {
             read_only: false,
             network_profile_id: None,
             prometheus: None,
+            ca_bundle_path: None,
         },
     );
     cfg

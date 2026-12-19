@@ -22,7 +22,7 @@ pub mod terminal;
 pub mod topology;
 pub mod update;
 
-pub use command::{CoreCommand, CoreEvent};
+pub use command::{CoreCommand, CoreEvent, RedactedSecret};
 pub use config::{
     AiConfig, AiProviderKind, AliasRule, AppConfig, ClusterEnvironment, ClusterUserSettings,
     ExternalLinkKind, ExternalLinkTemplate, ExternalPrometheusConfig, KeymapBinding, KeymapEntry,

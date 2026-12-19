@@ -582,6 +582,15 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0),
                 )
                 .child(
+                    Button::new("Refresh Repos")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::HelmListRepos);
+                        })
+                        .build(k),
+                )
+                .child(
                     Button::new("Update Repos")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
