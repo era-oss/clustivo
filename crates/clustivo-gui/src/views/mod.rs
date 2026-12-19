@@ -1,0 +1,253 @@
+//! Workspace views and shared [`ViewRenderCtx`] contract for Track E & Track F views.
+//!
+//! Track F (`gui-views`) can upgrade `pulse`, `topology`, `xray`, `logs`, `terminal`,
+//! `port_forward`, `helm`, `sanitizer`, `capacity`, `rbac`, `reachability`, and `timeline`
+//! independently against [`ViewRenderCtx`] without modifying `shell.rs` or `state.rs`.
+
+pub mod capacity;
+pub mod helm;
+pub mod inspector;
+pub mod logs;
+pub mod palette;
+pub mod port_forward;
+pub mod pulse;
+pub mod rbac;
+pub mod reachability;
+pub mod sanitizer;
+pub mod settings;
+pub mod table;
+pub mod terminal;
+pub mod timeline;
+pub mod topology;
+pub mod xray;
+
+use clustivo_i18n::format_age;
+use clustivo_types::{HealthLevel, Language};
+use rune::{Color, El, Tx, col, el, row, spacer, text};
+use rune_kit::StateColors;
+
+use crate::host::GuiHost;
+use crate::state::{ActiveView, GuiAction, GuiState, now_epoch_ms};
+use crate::theme::ClustivoTheme;
+
+/// Immutable render context passed into every workspace, inspector, and dock view.
+pub struct ViewRenderCtx<'a, S: GuiHost> {
+    pub host: &'a S,
+    pub gui: &'a GuiState,
+    pub theme: &'a ClustivoTheme,
+    pub lang: Language,
+    pub reduced_motion: bool,
+    pub now_ms: i64,
+    pub dispatch: fn(&mut S, &mut Tx, GuiAction),
+}
+
+impl<'a, S: GuiHost> ViewRenderCtx<'a, S> {
+    #[must_use]
+    pub fn new(
+        host: &'a S,
+        theme: &'a ClustivoTheme,
+        reduced_motion: bool,
+        dispatch: fn(&mut S, &mut Tx, GuiAction),
+    ) -> Self {
+        let gui = host.gui();
+        Self {
+            host,
+            gui,
+            theme,
+            lang: gui.config.language,
+            reduced_motion,
+            now_ms: gui.reference_now_ms.unwrap_or_else(now_epoch_ms),
+            dispatch,
+        }
+    }
+}
+
+/// Routes the active main-pane view cleanly to its owning module.
+pub fn render_active_view<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El {
+    match ctx.gui.active_view {
+        ActiveView::Pulse => pulse::render(ctx, layer),
+        ActiveView::Workloads => table::render(ctx, layer),
+        ActiveView::Topology => topology::render(ctx, layer),
+        ActiveView::NodeTopology => topology::render_node_topology(ctx, layer),
+        ActiveView::XRay => xray::render(ctx, layer),
+        ActiveView::Helm => helm::render(ctx, layer),
+        ActiveView::Sanitizer => sanitizer::render(ctx, layer),
+        ActiveView::Capacity => capacity::render(ctx, layer),
+        ActiveView::Rbac => rbac::render(ctx, layer),
+        ActiveView::Reachability => reachability::render(ctx, layer),
+        ActiveView::Timeline => timeline::render(ctx, layer),
+        ActiveView::Settings => settings::render(ctx, layer),
+    }
+}
+
+/// Compact semantic pill badge honoring narrow-pane truncation rules.
+pub fn status_pill(label: &str, colors: StateColors, theme: &ClustivoTheme) -> El {
+    row()
+        .shrink_by(0.0)
+        .center_y()
+        .gap(5.0)
+        .px(7.0)
+        .py(2.0)
+        .radius(999.0)
+        .fill(colors.bg)
+        .border(1.0, colors.border)
+        .child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(colors.fg)
+                .a11y_hidden(),
+        )
+        .child(text(label).font(theme.kit.ty.small_medium).color(colors.fg))
+}
+
+/// Neutral pill chip for labels, hidden-column filter matches, and tags.
+pub fn chip_pill(label: &str, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    row()
+        .shrink_by(0.0)
+        .center_y()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(text(label).font(theme.ty_mono_num).color(k.c.text_muted))
+}
+
+/// Elevated card surface with theme-aware border and shadow.
+pub fn card_shell(theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    let mut e = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak);
+    if !theme.card_shadow.is_empty() {
+        e = k.elevate(e, &theme.card_shadow);
+    }
+    e
+}
+
+/// Horizontal hairline divider.
+pub fn h_divider(color: Color) -> El {
+    el().w_full().h(1.0).fill(color).a11y_hidden()
+}
+
+/// Standard two-column key/value metadata row.
+pub fn kv_row(label: &str, value: &str, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .py(3.0)
+        .child(
+            text(label)
+                .w(116.0)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(value)
+                .font(theme.ty_mono_num)
+                .color(k.c.text_base)
+                .selectable(true)
+                .wrap()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+}
+
+/// Consistent empty-state banner inside workspace views.
+pub fn empty_state(title: &str, detail: &str, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .center()
+        .padding(24.0)
+        .gap(6.0)
+        .child(
+            text(title)
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            text(detail)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+}
+
+/// Section heading bar with right-aligned optional trailing element.
+pub fn view_header(title: &str, subtitle: &str, trailing: Option<El>, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    let mut r = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(title)
+                        .font(theme.ty_page_title)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(subtitle)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        )
+        .child(spacer());
+    if let Some(t) = trailing {
+        r = r.child(t);
+    }
+    r
+}
+
+/// Formats resource age using `clustivo-i18n::format_age`.
+#[must_use]
+pub fn format_record_age(lang: Language, created_ms: i64, now_ms: i64) -> String {
+    if created_ms <= 0 {
+        "—".to_owned()
+    } else {
+        format_age(lang, created_ms, now_ms.max(created_ms))
+    }
+}
+
+/// Formats semantic dot color for a [`HealthLevel`].
+#[must_use]
+pub fn health_dot_color(health: HealthLevel, theme: &ClustivoTheme) -> Color {
+    match health {
+        HealthLevel::Healthy => theme.k8s.running.fg,
+        HealthLevel::Warning | HealthLevel::Pending => theme.k8s.pending.fg,
+        HealthLevel::Error => theme.k8s.failed.fg,
+        HealthLevel::Unknown => theme.k8s.neutral.fg,
+    }
+}

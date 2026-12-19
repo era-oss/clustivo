@@ -1,0 +1,564 @@
+//! 4-theme token system built on `rune_kit::Kit` (`Adaptive` Dark, `StudioLight` Light,
+//! `HighContrast` WCAG AAA, and `K9sDense` high-density compact mode) with semantic
+//! Kubernetes status colors and tabular-numeral typography.
+
+use std::sync::Arc;
+
+use clustivo_types::{HealthLevel, ThemeKind};
+use rune::{Color, ColorScheme, Family, Shadow, TextStyle};
+use rune_kit::{Kit, PaletteFocus, PaletteSeed, StateColors};
+
+use crate::state::{FONT_SCALE_DEFAULT, clamp_font_scale};
+
+/// Semantic Kubernetes status colors tuned per theme.
+#[derive(Clone, Copy, Debug)]
+pub struct K8sStatusPalette {
+    /// `Running` / `Ready` / `Active` / `Bound` / `Succeeded` (green).
+    pub running: StateColors,
+    /// `Pending` / `ContainerCreating` / `Progressing` / `Rebinding` (amber).
+    pub pending: StateColors,
+    /// `CrashLoopBackOff` / `OOMKilled` / `ImagePullBackOff` / `Failed` / `Error` (red).
+    pub failed: StateColors,
+    /// `Terminating` / `Evicted` / `Completed` (purple).
+    pub terminating: StateColors,
+    /// Production cluster safety lock / top accent bar (crimson).
+    pub prod_lock: StateColors,
+    /// Global or per-cluster Read-Only badge (amber).
+    pub read_only: StateColors,
+    /// Neutral / `NotVisible` / unknown states.
+    pub neutral: StateColors,
+}
+
+/// Complete Clustivo design tokens wrapping [`rune_kit::Kit`].
+#[derive(Clone, Debug)]
+pub struct ClustivoTheme {
+    pub kind: ThemeKind,
+    pub dark: bool,
+    pub dense: bool,
+    pub high_contrast: bool,
+    pub kit: Kit,
+    pub k8s: K8sStatusPalette,
+    pub surface_glass: Color,
+    pub card_shadow: Vec<Shadow>,
+    pub row_height: f32,
+    pub header_height: f32,
+    pub cell_pad: f32,
+    pub ty_page_title: TextStyle,
+    pub ty_section: TextStyle,
+    pub ty_overline: TextStyle,
+    pub ty_kpi: TextStyle,
+    pub ty_mono_num: TextStyle,
+    pub ty_mono_code: TextStyle,
+    pub pod_colors: [Color; 8],
+}
+
+fn rgb(r: u8, g: u8, b: u8) -> Color {
+    Color {
+        r: rune::theme::srgb_decode(r as f32 / 255.0),
+        g: rune::theme::srgb_decode(g as f32 / 255.0),
+        b: rune::theme::srgb_decode(b as f32 / 255.0),
+        a: 1.0,
+    }
+}
+
+fn state_role(bg: Color, fg: Color, high_contrast: bool) -> StateColors {
+    if high_contrast {
+        StateColors {
+            bg: bg.mix(fg, 0.16),
+            fg,
+            border: fg,
+            icon: fg,
+        }
+    } else {
+        StateColors {
+            bg: bg.mix(fg, 0.14),
+            fg,
+            border: bg.mix(fg, 0.38),
+            icon: fg,
+        }
+    }
+}
+
+fn scale_text_style(mut ts: TextStyle, scale: f32) -> TextStyle {
+    if (scale - 1.0).abs() <= 0.001 {
+        return ts;
+    }
+    ts.size = (ts.size * scale * 10.0).round() / 10.0;
+    ts.line_height = (ts.line_height * scale * 10.0).round() / 10.0;
+    ts
+}
+
+struct ElevationStops {
+    bg_deep: Color,
+    bg_base: Color,
+    layer_01: Color,
+    layer_02: Color,
+    layer_03: Color,
+    layer_04: Color,
+}
+
+/// Returns the window [`ColorScheme`] for `kind`.
+#[must_use]
+pub const fn theme_color_scheme(kind: ThemeKind) -> ColorScheme {
+    match kind {
+        ThemeKind::Adaptive => ColorScheme::System,
+        ThemeKind::StudioLight => ColorScheme::Light,
+        ThemeKind::HighContrast | ThemeKind::K9sDense => ColorScheme::Dark,
+    }
+}
+
+impl ClustivoTheme {
+    #[must_use]
+    pub fn resolve(kind: ThemeKind, system_dark: bool) -> Self {
+        Self::resolve_with_font_scale(kind, system_dark, FONT_SCALE_DEFAULT)
+    }
+
+    #[must_use]
+    pub fn resolve_with_font_scale(kind: ThemeKind, system_dark: bool, font_scale: f32) -> Self {
+        let font_scale = clamp_font_scale(font_scale);
+        let is_light =
+            kind == ThemeKind::StudioLight || (kind == ThemeKind::Adaptive && !system_dark);
+        let high_contrast = kind == ThemeKind::HighContrast;
+        let dense = kind == ThemeKind::K9sDense;
+
+        let (
+            seed,
+            dark,
+            stops,
+            running_fg,
+            pending_fg,
+            failed_fg,
+            terminating_fg,
+            prod_fg,
+            info_fg,
+            focus,
+        ) = match kind {
+            ThemeKind::StudioLight => (
+                PaletteSeed {
+                    bg: rgb(244, 247, 250),
+                    fg: rgb(19, 24, 34),
+                    accent: rgb(2, 132, 199),
+                },
+                false,
+                ElevationStops {
+                    bg_deep: rgb(234, 238, 244),
+                    bg_base: rgb(244, 247, 250),
+                    layer_01: rgb(255, 255, 255),
+                    layer_02: rgb(238, 242, 247),
+                    layer_03: rgb(226, 232, 240),
+                    layer_04: rgb(209, 218, 230),
+                },
+                rgb(21, 128, 61),
+                rgb(180, 105, 6),
+                rgb(204, 34, 34),
+                rgb(126, 34, 206),
+                rgb(190, 18, 60),
+                rgb(2, 118, 180),
+                PaletteFocus::Accent,
+            ),
+            ThemeKind::Adaptive if !system_dark => (
+                PaletteSeed {
+                    bg: rgb(244, 247, 250),
+                    fg: rgb(19, 24, 34),
+                    accent: rgb(2, 132, 199),
+                },
+                false,
+                ElevationStops {
+                    bg_deep: rgb(234, 238, 244),
+                    bg_base: rgb(244, 247, 250),
+                    layer_01: rgb(255, 255, 255),
+                    layer_02: rgb(238, 242, 247),
+                    layer_03: rgb(226, 232, 240),
+                    layer_04: rgb(209, 218, 230),
+                },
+                rgb(21, 128, 61),
+                rgb(180, 105, 6),
+                rgb(204, 34, 34),
+                rgb(126, 34, 206),
+                rgb(190, 18, 60),
+                rgb(2, 118, 180),
+                PaletteFocus::Accent,
+            ),
+            ThemeKind::Adaptive => (
+                PaletteSeed {
+                    bg: rgb(17, 22, 34),
+                    fg: rgb(234, 238, 246),
+                    accent: rgb(56, 189, 248),
+                },
+                true,
+                ElevationStops {
+                    bg_deep: rgb(11, 15, 23),
+                    bg_base: rgb(17, 22, 34),
+                    layer_01: rgb(23, 30, 46),
+                    layer_02: rgb(32, 41, 61),
+                    layer_03: rgb(42, 53, 77),
+                    layer_04: rgb(54, 67, 96),
+                },
+                rgb(34, 197, 94),
+                rgb(245, 158, 11),
+                rgb(239, 68, 68),
+                rgb(192, 132, 252),
+                rgb(244, 63, 94),
+                rgb(96, 165, 250),
+                PaletteFocus::Accent,
+            ),
+            ThemeKind::HighContrast => (
+                PaletteSeed {
+                    bg: rgb(5, 5, 5),
+                    fg: rgb(255, 255, 255),
+                    accent: rgb(0, 229, 255),
+                },
+                true,
+                ElevationStops {
+                    bg_deep: rgb(0, 0, 0),
+                    bg_base: rgb(5, 5, 5),
+                    layer_01: rgb(18, 18, 18),
+                    layer_02: rgb(31, 31, 31),
+                    layer_03: rgb(46, 46, 46),
+                    layer_04: rgb(62, 62, 62),
+                },
+                rgb(0, 255, 128),
+                rgb(255, 230, 0),
+                rgb(255, 84, 84),
+                rgb(218, 138, 255),
+                rgb(255, 56, 96),
+                rgb(0, 229, 255),
+                PaletteFocus::Ink,
+            ),
+            ThemeKind::K9sDense => (
+                PaletteSeed {
+                    bg: rgb(13, 17, 23),
+                    fg: rgb(230, 237, 243),
+                    accent: rgb(0, 215, 255),
+                },
+                true,
+                ElevationStops {
+                    bg_deep: rgb(9, 12, 16),
+                    bg_base: rgb(13, 17, 23),
+                    layer_01: rgb(19, 25, 34),
+                    layer_02: rgb(27, 35, 48),
+                    layer_03: rgb(36, 46, 62),
+                    layer_04: rgb(47, 59, 78),
+                },
+                rgb(63, 219, 114),
+                rgb(255, 176, 0),
+                rgb(255, 92, 92),
+                rgb(198, 120, 255),
+                rgb(255, 59, 92),
+                rgb(0, 215, 255),
+                PaletteFocus::Accent,
+            ),
+        };
+
+        let mut kit = Kit::from_palette_focus(seed, focus);
+        kit.c.page = stops.bg_base;
+        kit.c.bg_deep = stops.bg_deep;
+        kit.c.bg_base = stops.bg_base;
+        kit.c.layer_01 = stops.layer_01;
+        kit.c.layer_02 = stops.layer_02;
+        kit.c.layer_03 = stops.layer_03;
+        kit.c.layer_04 = stops.layer_04;
+        kit.c.bg_button_neutral = stops.layer_02;
+        kit.c.surface_weak = stops.layer_01;
+        kit.c.surface_raised = stops.layer_01;
+        kit.c.surface_raised_base = stops.layer_01;
+        kit.c.surface_base = stops.layer_02;
+        kit.c.surface_disabled = stops.layer_02;
+        kit.c.surface_raised_hover = stops.layer_03;
+
+        if is_light {
+            kit.c.border_muted = rgb(232, 236, 243);
+            kit.c.border_weak = rgb(220, 227, 237);
+            kit.c.border_base = rgb(206, 215, 228);
+            kit.c.border_strong = rgb(176, 188, 206);
+            kit.c.std_border = rgb(194, 204, 219);
+        } else if high_contrast {
+            kit.c.text_base = rgb(255, 255, 255);
+            kit.c.text_strong = rgb(255, 255, 255);
+            kit.c.text_muted = rgb(228, 232, 240);
+            kit.c.text_weak = rgb(228, 232, 240);
+            kit.c.text_faint = rgb(196, 202, 212);
+            kit.c.border_muted = rgb(140, 144, 156);
+            kit.c.border_weak = rgb(180, 184, 196);
+            kit.c.border_base = rgb(224, 228, 236);
+            kit.c.border_strong = rgb(255, 255, 255);
+            kit.c.std_border = rgb(224, 228, 236);
+        } else {
+            kit.c.border_muted = stops.layer_02;
+            kit.c.border_weak = stops.layer_03;
+            kit.c.border_base = stops.layer_04;
+            kit.c.border_strong = stops.layer_04.mix(kit.c.text_muted, 0.35);
+            kit.c.std_border = stops.layer_04;
+        }
+
+        let k8s = K8sStatusPalette {
+            running: state_role(stops.bg_base, running_fg, high_contrast),
+            pending: state_role(stops.bg_base, pending_fg, high_contrast),
+            failed: state_role(stops.bg_base, failed_fg, high_contrast),
+            terminating: state_role(stops.bg_base, terminating_fg, high_contrast),
+            prod_lock: state_role(stops.bg_base, prod_fg, high_contrast),
+            read_only: state_role(stops.bg_base, pending_fg, high_contrast),
+            neutral: StateColors {
+                bg: stops.layer_02,
+                fg: kit.c.text_muted,
+                border: kit.c.border_weak,
+                icon: kit.c.text_muted,
+            },
+        };
+
+        kit.c.success = k8s.running;
+        kit.c.warning = k8s.pending;
+        kit.c.danger = k8s.failed;
+        kit.c.info = state_role(stops.bg_base, info_fg, high_contrast);
+        kit.c.scrim = if high_contrast {
+            Color::BLACK.alpha(0.78)
+        } else if is_light {
+            Color::BLACK.alpha(0.45)
+        } else {
+            Color::BLACK.alpha(0.66)
+        };
+
+        let surface_glass = if high_contrast {
+            stops.layer_01
+        } else if is_light {
+            stops.layer_01.alpha(0.95)
+        } else {
+            stops.layer_01.alpha(0.92)
+        };
+
+        let card_shadow = if high_contrast {
+            Vec::new()
+        } else if is_light {
+            vec![
+                Shadow {
+                    x: 0.0,
+                    y: 1.0,
+                    blur: 3.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.06),
+                    inset: false,
+                },
+                Shadow {
+                    x: 0.0,
+                    y: 4.0,
+                    blur: 12.0,
+                    spread: 0.0,
+                    color: Color::BLACK.alpha(0.04),
+                    inset: false,
+                },
+            ]
+        } else {
+            vec![Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 8.0,
+                spread: 0.0,
+                color: Color::BLACK.alpha(0.26),
+                inset: false,
+            }]
+        };
+
+        // Scale kit typography if needed.
+        if (font_scale - 1.0).abs() > 0.001 {
+            kit.ty.body = scale_text_style(kit.ty.body, font_scale);
+            kit.ty.body_medium = scale_text_style(kit.ty.body_medium, font_scale);
+            kit.ty.small = scale_text_style(kit.ty.small, font_scale);
+            kit.ty.small_medium = scale_text_style(kit.ty.small_medium, font_scale);
+            kit.ty.mono = scale_text_style(kit.ty.mono, font_scale);
+            kit.ty.text_small = scale_text_style(kit.ty.text_small, font_scale);
+            kit.ty.text_small_medium = scale_text_style(kit.ty.text_small_medium, font_scale);
+        }
+
+        let ty_page_title = scale_text_style(
+            TextStyle {
+                size: 15.0,
+                weight: 650.0,
+                line_height: 20.0,
+                family: Family::Sans,
+                ..kit.ty.body
+            },
+            font_scale,
+        );
+        let ty_section = scale_text_style(
+            TextStyle {
+                size: 13.0,
+                weight: 600.0,
+                line_height: 18.0,
+                family: Family::Sans,
+                ..kit.ty.body
+            },
+            font_scale,
+        );
+        let ty_overline = scale_text_style(
+            TextStyle {
+                size: 10.5,
+                weight: 650.0,
+                line_height: 14.0,
+                family: Family::Sans,
+                ..kit.ty.small
+            },
+            font_scale,
+        );
+        let ty_kpi = scale_text_style(
+            TextStyle {
+                size: 21.0,
+                weight: 700.0,
+                line_height: 26.0,
+                family: Family::Sans,
+                features: "'tnum' 1, 'zero' 1",
+                ..kit.ty.body
+            },
+            font_scale,
+        );
+        let ty_mono_num = scale_text_style(
+            TextStyle {
+                size: if dense { 11.5 } else { 12.0 },
+                weight: 500.0,
+                line_height: if dense { 15.0 } else { 17.0 },
+                family: Family::Mono,
+                features: "'tnum' 1, 'zero' 1",
+                ..kit.ty.mono
+            },
+            font_scale,
+        );
+        let ty_mono_code = scale_text_style(
+            TextStyle {
+                size: if dense { 11.5 } else { 12.0 },
+                weight: 400.0,
+                line_height: if dense { 16.0 } else { 18.0 },
+                family: Family::Mono,
+                ..kit.ty.mono
+            },
+            font_scale,
+        );
+
+        let (row_height, header_height, cell_pad) = if dense {
+            (24.0 * font_scale, 26.0 * font_scale, 6.0)
+        } else {
+            (34.0 * font_scale, 32.0 * font_scale, 10.0)
+        };
+
+        let pod_colors = if dark {
+            [
+                rgb(56, 189, 248),
+                rgb(74, 222, 128),
+                rgb(250, 204, 21),
+                rgb(192, 132, 252),
+                rgb(251, 146, 60),
+                rgb(45, 212, 191),
+                rgb(244, 114, 182),
+                rgb(129, 140, 248),
+            ]
+        } else {
+            [
+                rgb(2, 132, 199),
+                rgb(21, 128, 61),
+                rgb(180, 83, 9),
+                rgb(126, 34, 206),
+                rgb(194, 65, 12),
+                rgb(15, 118, 110),
+                rgb(190, 24, 93),
+                rgb(67, 56, 202),
+            ]
+        };
+
+        Self {
+            kind,
+            dark,
+            dense,
+            high_contrast,
+            kit,
+            k8s,
+            surface_glass,
+            card_shadow,
+            row_height,
+            header_height,
+            cell_pad,
+            ty_page_title,
+            ty_section,
+            ty_overline,
+            ty_kpi,
+            ty_mono_num,
+            ty_mono_code,
+            pod_colors,
+        }
+    }
+
+    /// Maps a Kubernetes status phrase or [`HealthLevel`] to its semantic [`StateColors`].
+    #[must_use]
+    pub fn status_colors(&self, phase: &str, health: HealthLevel) -> StateColors {
+        let lower = phase.to_ascii_lowercase();
+        if lower.contains("terminating") || lower.contains("evicted") {
+            return self.k8s.terminating;
+        }
+        if lower.contains("crashloop")
+            || lower.contains("oomkilled")
+            || lower.contains("imagepull")
+            || lower.contains("failed")
+            || lower.contains("error")
+            || lower.contains("notready")
+            || lower.contains("backoff")
+            || health == HealthLevel::Error
+        {
+            return self.k8s.failed;
+        }
+        if lower.contains("pending")
+            || lower.contains("creating")
+            || lower.contains("warning")
+            || lower.contains("degraded")
+            || lower.contains("progressing")
+            || health == HealthLevel::Pending
+            || health == HealthLevel::Warning
+        {
+            return self.k8s.pending;
+        }
+        if lower.contains("running")
+            || lower.contains("ready")
+            || lower.contains("active")
+            || lower.contains("bound")
+            || lower.contains("succeeded")
+            || lower.contains("deployed")
+            || lower.contains("healthy")
+            || health == HealthLevel::Healthy
+        {
+            return self.k8s.running;
+        }
+        self.k8s.neutral
+    }
+}
+
+type ThemeCacheEntry = ((ThemeKind, bool, u16), Arc<ClustivoTheme>);
+
+/// Thread-local cached theme resolver keyed by `(ThemeKind, system_dark, font_scale_pct)`.
+#[must_use]
+pub fn resolve_cached_theme(
+    kind: ThemeKind,
+    system_dark: bool,
+    font_scale: f32,
+) -> Arc<ClustivoTheme> {
+    let clamped = clamp_font_scale(font_scale);
+    let scale_key = (clamped * 100.0).round() as u16;
+    thread_local! {
+        static CACHE: std::cell::RefCell<Vec<ThemeCacheEntry>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some((_, theme)) = cache
+            .iter()
+            .find(|(key, _)| *key == (kind, system_dark, scale_key))
+        {
+            return Arc::clone(theme);
+        }
+        let theme = Arc::new(ClustivoTheme::resolve_with_font_scale(
+            kind,
+            system_dark,
+            clamped,
+        ));
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.push(((kind, system_dark, scale_key), Arc::clone(&theme)));
+        theme
+    })
+}
