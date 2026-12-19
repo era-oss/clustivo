@@ -1,0 +1,71 @@
+[package]
+name = "clustivo-gui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 3 native GPU Kubernetes Desktop IDE built with anomalyco/rune and rune-kit"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "clustivo"
+path = "src/main.rs"
+
+[features]
+default = ["rune-ui"]
+rune-ui = ["dep:rune", "dep:rune-kit", "dep:zeroize", "dep:image"]
+
+[dependencies]
+clustivo-core = { workspace = true }
+clustivo-i18n = { workspace = true }
+clustivo-platform = { workspace = true }
+clustivo-types = { workspace = true }
+image = { workspace = true, optional = true }
+# Sole binary crate activating k8s-openapi's runtime v1_* baseline feature
+k8s-openapi = { workspace = true, features = ["v1_34"] }
+rune = { workspace = true, features = [
+  "accessibility",
+  "embedded-fonts",
+  "png",
+  "svg",
+  "native-file-dialog",
+], optional = true }
+rune-kit = { workspace = true, features = [
+  "syntax",
+  "markdown",
+  "serde",
+], optional = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = [
+  "rt-multi-thread",
+  "macros",
+  "sync",
+  "time",
+] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+zeroize = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rune = { workspace = true, features = [
+  "x11",
+  "dbus",
+  "wayland-csd-title",
+], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rune = { workspace = true, features = ["metal-backend"], optional = true }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = { workspace = true }
+
+[dev-dependencies]
+clustivo-core = { workspace = true, features = ["test-support"] }
+tempfile = { workspace = true }

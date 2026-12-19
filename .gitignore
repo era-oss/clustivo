@@ -1,0 +1,14 @@
+/target
+/target-*
+**/*.rs.bk
+*.pdb
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+.vscode/
+*.log
+.env
+.env.*
+previews/

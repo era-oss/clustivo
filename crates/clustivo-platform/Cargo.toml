@@ -1,0 +1,26 @@
+[package]
+name = "clustivo-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 0.5 OS paths, keychain backend, bundled SQLite WAL + atomic TOML persistence, and cross-platform process helpers for Clustivo"
+
+[lints]
+workspace = true
+
+[dependencies]
+clustivo-types = { workspace = true }
+directories = { workspace = true }
+keyring = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["process", "rt", "time"] }
+toml = { workspace = true }
+tracing = { workspace = true }
+which = { workspace = true }
+zeroize = { workspace = true }

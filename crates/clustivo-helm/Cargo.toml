@@ -1,0 +1,24 @@
+[package]
+name = "clustivo-helm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 1 pure-Rust Helm v3 Secret/ConfigMap decoder, revision diffing, Helm CLI orchestrator, and GitOps adapters"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+clustivo-platform = { workspace = true }
+clustivo-types = { workspace = true }
+flate2 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+similar = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util"] }
+tracing = { workspace = true }

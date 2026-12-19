@@ -1,0 +1,34 @@
+[package]
+name = "clustivo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 2 UI-agnostic async orchestrator: CoreBackend, SafetyGuard, RealCoreBackend, and MockCoreBackend"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-support = ["clustivo-k8s/test-support"]
+
+[dependencies]
+async-trait = { workspace = true }
+clustivo-analysis = { workspace = true }
+clustivo-helm = { workspace = true }
+clustivo-k8s = { workspace = true }
+clustivo-platform = { workspace = true }
+clustivo-terminal = { workspace = true }
+clustivo-types = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+clustivo-core = { path = ".", features = ["test-support"] }
+k8s-openapi = { workspace = true, features = ["v1_34"] }
+tempfile = { workspace = true }

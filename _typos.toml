@@ -1,0 +1,24 @@
+[files]
+extend-exclude = ["Cargo.lock", "docs/research-*.md", "LICENSE"]
+
+[default.extend-words]
+kubens = "kubens"
+kubectx = "kubectx"
+kubeconfig = "kubeconfig"
+kubeconfigs = "kubeconfigs"
+kustomize = "kustomize"
+livez = "livez"
+readyz = "readyz"
+clustivo = "clustivo"
+Clustivo = "Clustivo"
+fakekube = "fakekube"
+millicores = "millicores"
+netpol = "netpol"
+resync = "resync"
+unwatch = "unwatch"
+unwatching = "unwatching"
+AKS = "AKS"
+ratatui = "ratatui"
+
+[default.extend-identifiers]
+PNGs = "PNGs"

@@ -1,0 +1,17 @@
+[package]
+name = "clustivo-analysis"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 1 pure-Rust in-memory Popeye sanitizer, Pod triage, 4-layout petgraph Topology, XRay, Reachability, RBAC tree, and Capacity matrix"
+
+[lints]
+workspace = true
+
+[dependencies]
+clustivo-types = { workspace = true }
+petgraph = { workspace = true }
+serde_json = { workspace = true }

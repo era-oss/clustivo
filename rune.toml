@@ -1,0 +1,8 @@
+# Rune CLI (`rune dev`) live watch-and-restart / hot-patch configuration for clustivo-gui.
+[dev]
+bin = "clustivo"
+patch = [
+  "crates/clustivo-gui/src/views/**/*.rs",
+  "crates/clustivo-gui/src/components/**/*.rs",
+  "crates/clustivo-gui/src/theme.rs",
+]

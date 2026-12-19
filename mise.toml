@@ -1,0 +1,83 @@
+[settings]
+experimental = true
+cargo.binstall = true
+
+[tools]
+rust = "1.100.1"
+"cargo:cargo-nextest" = "0.9.154"
+"cargo:cargo-deny" = "0.22.3"
+"cargo:cargo-audit" = "0.23.0"
+"cargo:cargo-machete" = "0.10.1"
+"cargo:cargo-dist" = "0.34.0"
+"cargo:typos-cli" = "1.53.0"
+"cargo:bacon" = "3.27.0"
+taplo = "0.10.0"
+zig = "0.17.1"
+just = "1.59.0"
+git-cliff = "2.14.2"
+lefthook = "2.3.3"
+shellcheck = "0.12.0"
+helm = "4.3.2"
+k3d = "5.9.0"
+
+[env]
+RUST_BACKTRACE = "1"
+RUST_LOG = "clustivo=debug"
+
+[tasks.fmt]
+description = "Format Rust and TOML sources"
+run = """
+cargo fmt --all
+git ls-files -z '*.toml' | xargs -0 taplo format
+"""
+
+[tasks.fmt-check]
+description = "Check Rust and TOML formatting"
+run = """
+cargo fmt --all -- --check
+git ls-files -z '*.toml' | xargs -0 taplo format --check
+"""
+
+[tasks.lint]
+description = "Run clippy (workspace + headless GUI) and typos"
+run = """
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo clippy --locked -p clustivo-gui --no-default-features --all-targets -- -D warnings
+typos
+"""
+
+[tasks.build]
+description = "Build workspace and headless GUI"
+run = """
+cargo build --workspace --locked
+cargo build -p clustivo-gui --no-default-features --locked
+"""
+
+[tasks.test]
+description = "Run nextest across workspace and headless GUI"
+run = """
+export NEXTEST_SHOW_PROGRESS="${NEXTEST_SHOW_PROGRESS:-counter}"
+cargo nextest run --workspace --locked --profile ci --no-input-handler
+cargo nextest run -p clustivo-gui --no-default-features --locked --profile ci --no-input-handler
+"""
+
+[tasks.audit]
+description = "Run cargo-deny, cargo-audit, and cargo-machete"
+run = """
+cargo deny check
+cargo audit --no-fetch || {
+  cargo audit update-db
+  cargo audit --no-fetch
+}
+cargo machete
+"""
+
+[tasks.verify]
+description = "Full local verification gate"
+run = """
+mise run fmt-check
+mise run lint
+mise run build
+mise run test
+mise run audit
+"""

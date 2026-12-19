@@ -1,0 +1,28 @@
+[package]
+name = "clustivo-terminal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 1 alacritty_terminal VT grid, portable-pty local shell, remote stream transport, and Stern-style LogEngine"
+
+[lints]
+workspace = true
+
+[dependencies]
+aho-corasick = { workspace = true }
+alacritty_terminal = { workspace = true }
+anstyle-parse = { workspace = true }
+clustivo-platform = { workspace = true }
+clustivo-types = { workspace = true }
+dashmap = { workspace = true }
+memchr = { workspace = true }
+nucleo-matcher = { workspace = true }
+portable-pty = { workspace = true }
+regex = { workspace = true }
+strip-ansi-escapes = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }

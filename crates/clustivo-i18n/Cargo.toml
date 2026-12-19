@@ -1,0 +1,15 @@
+[package]
+name = "clustivo-i18n"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 2.5 zero-UI-dependency localization catalog (EN/VI) and locale formatters for Clustivo"
+
+[lints]
+workspace = true
+
+[dependencies]
+clustivo-types = { workspace = true }

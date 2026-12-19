@@ -1,0 +1,52 @@
+[package]
+name = "clustivo-k8s"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Layer 1 Kubernetes API client pool, aggregated discovery, reflectors, logs/exec/port-forward, RBAC, metrics, and fakekube test server"
+
+[lints]
+workspace = true
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+bytes = { workspace = true }
+clustivo-platform = { workspace = true }
+clustivo-types = { workspace = true }
+dashmap = { workspace = true }
+futures-util = { workspace = true }
+http = { workspace = true }
+k8s-metrics = { workspace = true }
+k8s-openapi = { workspace = true }
+kube = { workspace = true }
+lru = { workspace = true }
+notify = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde-saphyr = { workspace = true }
+tokio = { workspace = true, features = [
+  "fs",
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "sync",
+  "time",
+] }
+tokio-stream = { workspace = true }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+k8s-openapi = { workspace = true, features = ["v1_34"] }
+tempfile = { workspace = true }

@@ -1,0 +1,1011 @@
+//! Column-aware Property Filter DSL parser and evaluator.
+//!
+//! Supports:
+//! - Column comparisons: `status = Running`, `status != Running`, `restarts > 0`, `age < 1h`,
+//!   `cpu >= 500m`, `mem < 1Gi`, `node : worker-1`, `image !: latest`, `name ~ /^api-/`
+//! - Label selectors: `-l app=api,tier!=db,canary`
+//! - Free-text & regex search: `nginx`, `!kube-system`, `/^prod-.*$/`, `!/debug/`
+//! - Boolean composition: implicit AND, `&&` / `and`, `||` / `or`, parentheses `(...)`
+//! - Hidden-column match reporting so tables can render match chips beside Name without truncating.
+
+use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::quantity::{CpuMillicores, MemoryBytes};
+use crate::resource::ResourceRecord;
+
+/// Comparison operator for a column predicate in [`ColumnFilterExpr`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    Neq,
+    Contains,
+    NotContains,
+    Regex,
+    NotRegex,
+    Gt,
+    Ge,
+    Lt,
+    Le,
+}
+
+/// Lexer token for the Property Filter DSL.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FilterToken {
+    LParen,
+    RParen,
+    And,
+    Or,
+    Not,
+    LabelFlag,
+    Op(FilterOp),
+    Regex(String),
+    Word(String),
+}
+
+/// Parse error emitted by [`ColumnFilterExpr::parse`].
+#[derive(Clone, Debug, PartialEq, Eq, Error, Serialize, Deserialize)]
+pub enum FilterParseError {
+    #[error("unterminated string literal at byte {0}")]
+    UnterminatedString(usize),
+    #[error("unterminated regex literal at byte {0}")]
+    UnterminatedRegex(usize),
+    #[error("invalid regex `{pattern}`: {reason}")]
+    InvalidRegex { pattern: String, reason: String },
+    #[error("unexpected token: {0}")]
+    UnexpectedToken(String),
+    #[error("expected value after operator `{0}`")]
+    MissingValue(String),
+    #[error("unclosed parenthesis")]
+    UnclosedParen,
+}
+
+/// Parsed Property Filter DSL AST.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+pub enum ColumnFilterExpr {
+    #[default]
+    MatchAll,
+    LabelSelector(String),
+    FreeText {
+        pattern: String,
+        negated: bool,
+    },
+    FreeRegex {
+        pattern: String,
+        negated: bool,
+    },
+    Predicate {
+        column: String,
+        op: FilterOp,
+        value: String,
+    },
+    And(Vec<ColumnFilterExpr>),
+    Or(Vec<ColumnFilterExpr>),
+}
+
+impl ColumnFilterExpr {
+    /// Parses a user filter query into a [`ColumnFilterExpr`] AST.
+    pub fn parse(input: &str) -> Result<Self, FilterParseError> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::MatchAll);
+        }
+        let tokens = tokenize(trimmed)?;
+        if tokens.is_empty() {
+            return Ok(Self::MatchAll);
+        }
+        let mut parser = Parser {
+            tokens: &tokens,
+            pos: 0,
+        };
+        let expr = parser.parse_or()?;
+        if let Some(tok) = parser.peek() {
+            return Err(FilterParseError::UnexpectedToken(format!("{tok:?}")));
+        }
+        Ok(expr)
+    }
+
+    /// Evaluates this filter against `record`.
+    ///
+    /// Returns:
+    /// - `None` if `record` does not match.
+    /// - `Some(hidden_matches)` if `record` matches, where `hidden_matches` lists `(column, value)`
+    ///   pairs that matched on columns **not** present in `visible_cols` (for rendering hidden-column
+    ///   match chips beside the Name cell).
+    #[must_use]
+    pub fn evaluate(
+        &self,
+        record: &ResourceRecord,
+        visible_cols: &[&str],
+        now_epoch_ms: i64,
+    ) -> Option<Vec<(String, String)>> {
+        let mut hidden = Vec::new();
+        if self.eval_inner(record, visible_cols, now_epoch_ms, &mut hidden) {
+            Some(hidden)
+        } else {
+            None
+        }
+    }
+
+    fn eval_inner(
+        &self,
+        record: &ResourceRecord,
+        visible_cols: &[&str],
+        now_epoch_ms: i64,
+        hidden: &mut Vec<(String, String)>,
+    ) -> bool {
+        match self {
+            Self::MatchAll => true,
+            Self::LabelSelector(selector) => {
+                let matched = eval_label_selector(selector, record);
+                if matched && !is_col_visible("labels", visible_cols) {
+                    push_unique_chip(hidden, "labels", selector);
+                }
+                matched
+            }
+            Self::FreeText { pattern, negated } => {
+                let needle = pattern.to_ascii_lowercase();
+                let found = find_free_text_match(record, &needle, visible_cols);
+                match (*negated, found) {
+                    (false, Some(hit)) => {
+                        if let Some((col, val)) = hit {
+                            push_unique_chip(hidden, &col, &val);
+                        }
+                        true
+                    }
+                    (false, None) => false,
+                    (true, Some(_)) => false,
+                    (true, None) => true,
+                }
+            }
+            Self::FreeRegex { pattern, negated } => {
+                let Ok(re) = build_case_insensitive_regex(pattern) else {
+                    return false;
+                };
+                let found = find_free_regex_match(record, &re, visible_cols);
+                match (*negated, found) {
+                    (false, Some(hit)) => {
+                        if let Some((col, val)) = hit {
+                            push_unique_chip(hidden, &col, &val);
+                        }
+                        true
+                    }
+                    (false, None) => false,
+                    (true, Some(_)) => false,
+                    (true, None) => true,
+                }
+            }
+            Self::Predicate { column, op, value } => {
+                let matched = eval_predicate(column, *op, value, record, now_epoch_ms);
+                if matched
+                    && !matches!(
+                        op,
+                        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+                    )
+                    && !is_col_visible(column, visible_cols)
+                    && let Some(actual) = extract_column_text(record, column, now_epoch_ms)
+                {
+                    push_unique_chip(hidden, column, &actual);
+                }
+                matched
+            }
+            Self::And(items) => {
+                let mut local_hidden = Vec::new();
+                for item in items {
+                    if !item.eval_inner(record, visible_cols, now_epoch_ms, &mut local_hidden) {
+                        return false;
+                    }
+                }
+                for (k, v) in local_hidden {
+                    push_unique_chip(hidden, &k, &v);
+                }
+                true
+            }
+            Self::Or(items) => {
+                for item in items {
+                    let mut branch_hidden = Vec::new();
+                    if item.eval_inner(record, visible_cols, now_epoch_ms, &mut branch_hidden) {
+                        for (k, v) in branch_hidden {
+                            push_unique_chip(hidden, &k, &v);
+                        }
+                        return true;
+                    }
+                }
+                false
+            }
+        }
+    }
+}
+
+fn push_unique_chip(hidden: &mut Vec<(String, String)>, col: &str, val: &str) {
+    if !hidden
+        .iter()
+        .any(|(c, v)| c.eq_ignore_ascii_case(col) && v == val)
+    {
+        hidden.push((col.to_owned(), val.to_owned()));
+    }
+}
+
+fn is_col_visible(col: &str, visible_cols: &[&str]) -> bool {
+    let norm = normalize_column_name(col);
+    visible_cols
+        .iter()
+        .any(|v| normalize_column_name(v) == norm)
+}
+
+fn normalize_column_name(col: &str) -> String {
+    match col.trim().to_ascii_lowercase().as_str() {
+        "ns" | "namespace" => "namespace".to_owned(),
+        "phase" | "status" | "state" => "status".to_owned(),
+        "restart" | "restarts" => "restarts".to_owned(),
+        "node" | "nodename" | "node_name" => "node".to_owned(),
+        "ip" | "podip" | "pod_ip" => "ip".to_owned(),
+        "cpu" | "cpu_usage" => "cpu".to_owned(),
+        "mem" | "memory" | "mem_usage" => "memory".to_owned(),
+        "age" | "created" => "age".to_owned(),
+        "kind" => "kind".to_owned(),
+        "cluster" => "cluster".to_owned(),
+        "health" => "health".to_owned(),
+        "label" | "labels" => "labels".to_owned(),
+        "annotation" | "annotations" => "annotations".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn build_case_insensitive_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(pattern)
+        .case_insensitive(true)
+        .size_limit(1 << 20)
+        .build()
+}
+
+/// Evaluates standard Kubernetes label selector clauses (`app=api,tier!=db,canary,!debug`).
+fn eval_label_selector(selector: &str, record: &ResourceRecord) -> bool {
+    for raw_clause in selector.split(',') {
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = clause.split_once("!=") {
+            let key = k.trim();
+            let expected = v.trim();
+            if record.labels.get(key).map(String::as_str) == Some(expected) {
+                return false;
+            }
+        } else if let Some((k, v)) = clause.split_once("==").or_else(|| clause.split_once('=')) {
+            let key = k.trim();
+            let expected = v.trim();
+            if record.labels.get(key).map(String::as_str) != Some(expected) {
+                return false;
+            }
+        } else if let Some(neg_key) = clause.strip_prefix('!') {
+            if record.labels.contains_key(neg_key.trim()) {
+                return false;
+            }
+        } else if !record.labels.contains_key(clause) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `Some(None)` if matched on a visible column, `Some(Some((col, val)))` if matched only on
+/// a hidden column, or `None` if no column matched.
+fn find_free_text_match(
+    record: &ResourceRecord,
+    needle_lower: &str,
+    visible_cols: &[&str],
+) -> Option<Option<(String, String)>> {
+    let mut hidden_hit: Option<(String, String)> = None;
+    for (col, val) in searchable_columns(record) {
+        if val.to_ascii_lowercase().contains(needle_lower) {
+            if is_col_visible(&col, visible_cols) {
+                return Some(None);
+            }
+            if hidden_hit.is_none() {
+                hidden_hit = Some((col, val));
+            }
+        }
+    }
+    hidden_hit.map(Some)
+}
+
+fn find_free_regex_match(
+    record: &ResourceRecord,
+    re: &Regex,
+    visible_cols: &[&str],
+) -> Option<Option<(String, String)>> {
+    let mut hidden_hit: Option<(String, String)> = None;
+    for (col, val) in searchable_columns(record) {
+        if re.is_match(&val) {
+            if is_col_visible(&col, visible_cols) {
+                return Some(None);
+            }
+            if hidden_hit.is_none() {
+                hidden_hit = Some((col, val));
+            }
+        }
+    }
+    hidden_hit.map(Some)
+}
+
+fn searchable_columns(record: &ResourceRecord) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(8 + record.extra_columns.len() + record.labels.len());
+    out.push(("name".to_owned(), record.key.name.clone()));
+    if let Some(ns) = &record.key.namespace {
+        out.push(("namespace".to_owned(), ns.clone()));
+    }
+    out.push(("status".to_owned(), effective_status(record).to_owned()));
+    out.push(("kind".to_owned(), record.key.kind.kind.clone()));
+    out.push(("cluster".to_owned(), record.key.cluster_id.0.clone()));
+    if let Some(node) = &record.node_name {
+        out.push(("node".to_owned(), node.clone()));
+    }
+    if let Some(ip) = &record.pod_ip {
+        out.push(("ip".to_owned(), ip.clone()));
+    }
+    for (k, v) in &record.extra_columns {
+        out.push((k.clone(), v.clone()));
+    }
+    for (k, v) in &record.labels {
+        out.push((format!("label.{k}"), v.clone()));
+    }
+    out
+}
+
+fn effective_status(record: &ResourceRecord) -> &str {
+    if let Some(derived) = &record.derived_pod_health
+        && !derived.worst_state.is_empty()
+    {
+        return &derived.worst_state;
+    }
+    &record.status_phase
+}
+
+fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64) -> Option<String> {
+    if let Some(label_key) = column
+        .strip_prefix("label.")
+        .or_else(|| column.strip_prefix("labels."))
+    {
+        return record.labels.get(label_key).cloned();
+    }
+    if let Some(ann_key) = column
+        .strip_prefix("annotation.")
+        .or_else(|| column.strip_prefix("annotations."))
+    {
+        return record.annotations.get(ann_key).cloned();
+    }
+    match normalize_column_name(column).as_str() {
+        "name" => Some(record.key.name.clone()),
+        "namespace" => record.key.namespace.clone(),
+        "status" => Some(effective_status(record).to_owned()),
+        "health" => Some(format!("{:?}", record.health)),
+        "kind" => Some(record.key.kind.kind.clone()),
+        "cluster" => Some(record.key.cluster_id.0.clone()),
+        "restarts" => record.restarts.map(|r| r.to_string()),
+        "node" => record.node_name.clone(),
+        "ip" => record.pod_ip.clone(),
+        "ready" => record.ready_ratio.map(|(r, t)| format!("{r}/{t}")),
+        "cpu" => record.cpu_usage_m.map(|m| CpuMillicores(m).format_human()),
+        "memory" => record
+            .mem_usage_bytes
+            .map(|b| MemoryBytes(b).format_binary()),
+        "age" => {
+            let secs = now_epoch_ms
+                .saturating_sub(record.created_at_epoch_ms)
+                .max(0)
+                / 1000;
+            Some(format_duration_short(secs as u64))
+        }
+        other => record
+            .extra_columns
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(other) || k.eq_ignore_ascii_case(column))
+            .map(|(_, v)| v.clone()),
+    }
+}
+
+fn eval_predicate(
+    column: &str,
+    op: FilterOp,
+    value: &str,
+    record: &ResourceRecord,
+    now_epoch_ms: i64,
+) -> bool {
+    let norm = normalize_column_name(column);
+
+    // Numeric / duration / quantity fast paths for ordering operators or exact numeric equality
+    if matches!(
+        op,
+        FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le | FilterOp::Eq | FilterOp::Neq
+    ) {
+        match norm.as_str() {
+            "restarts" => {
+                if let (Some(actual), Ok(target)) = (record.restarts, value.parse::<u32>()) {
+                    return compare_ord(actual, target, op);
+                }
+            }
+            "age" => {
+                if let Some(target_secs) = parse_duration_secs(value) {
+                    let actual_secs = now_epoch_ms
+                        .saturating_sub(record.created_at_epoch_ms)
+                        .max(0) as u64
+                        / 1000;
+                    return compare_ord(actual_secs, target_secs, op);
+                }
+            }
+            "cpu" => {
+                if let (Some(actual), Ok(target)) =
+                    (record.cpu_usage_m, CpuMillicores::parse_k8s(value))
+                {
+                    return compare_ord(actual, target.as_millicores(), op);
+                }
+            }
+            "memory" => {
+                if let (Some(actual), Ok(target)) =
+                    (record.mem_usage_bytes, MemoryBytes::parse_k8s(value))
+                {
+                    return compare_ord(actual, target.as_bytes(), op);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(actual) = extract_column_text(record, column, now_epoch_ms) else {
+        return matches!(
+            op,
+            FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+        );
+    };
+
+    match op {
+        FilterOp::Eq => actual.eq_ignore_ascii_case(value),
+        FilterOp::Neq => !actual.eq_ignore_ascii_case(value),
+        FilterOp::Contains => actual
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        FilterOp::NotContains => !actual
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        FilterOp::Regex => build_case_insensitive_regex(value)
+            .map(|re| re.is_match(&actual))
+            .unwrap_or(false),
+        FilterOp::NotRegex => build_case_insensitive_regex(value)
+            .map(|re| !re.is_match(&actual))
+            .unwrap_or(false),
+        FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le => {
+            if let (Ok(a), Ok(b)) = (actual.parse::<f64>(), value.parse::<f64>()) {
+                match op {
+                    FilterOp::Gt => a > b,
+                    FilterOp::Ge => a >= b,
+                    FilterOp::Lt => a < b,
+                    FilterOp::Le => a <= b,
+                    _ => false,
+                }
+            } else {
+                compare_ord(actual.to_ascii_lowercase(), value.to_ascii_lowercase(), op)
+            }
+        }
+    }
+}
+
+fn compare_ord<T: Ord>(a: T, b: T, op: FilterOp) -> bool {
+    match op {
+        FilterOp::Eq => a == b,
+        FilterOp::Neq => a != b,
+        FilterOp::Gt => a > b,
+        FilterOp::Ge => a >= b,
+        FilterOp::Lt => a < b,
+        FilterOp::Le => a <= b,
+        _ => false,
+    }
+}
+
+/// Parses short Kubernetes-style durations (`"30s"`, `"15m"`, `"2h"`, `"7d"`, `"1h30m"`).
+#[must_use]
+pub fn parse_duration_secs(input: &str) -> Option<u64> {
+    let s = input.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut idx = 0usize;
+    let mut total = 0u64;
+    while idx < bytes.len() {
+        let num_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+        if idx == num_start {
+            return None;
+        }
+        let amount: u64 = s[num_start..idx].parse().ok()?;
+        let unit_start = idx;
+        while idx < bytes.len() && bytes[idx].is_ascii_alphabetic() {
+            idx += 1;
+        }
+        let unit = &s[unit_start..idx];
+        let mult = match unit {
+            "s" | "sec" | "secs" => 1u64,
+            "m" | "min" | "mins" => 60u64,
+            "h" | "hr" | "hrs" => 3600u64,
+            "d" | "day" | "days" => 86_400u64,
+            "w" => 604_800u64,
+            _ => return None,
+        };
+        total = total.checked_add(amount.checked_mul(mult)?)?;
+    }
+    Some(total)
+}
+
+fn format_duration_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
+    let mut out = Vec::new();
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        let b = bytes[i];
+        match b {
+            b'(' => {
+                out.push(FilterToken::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(FilterToken::RParen);
+                i += 1;
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                out.push(FilterToken::And);
+                i += 2;
+            }
+            b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
+                out.push(FilterToken::Or);
+                i += 2;
+            }
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
+                out.push(FilterToken::Op(FilterOp::Neq));
+                i += 2;
+            }
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b':' => {
+                out.push(FilterToken::Op(FilterOp::NotContains));
+                i += 2;
+            }
+            b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'~' => {
+                out.push(FilterToken::Op(FilterOp::NotRegex));
+                i += 2;
+            }
+            b'!' => {
+                out.push(FilterToken::Not);
+                i += 1;
+            }
+            b'=' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                out.push(FilterToken::Op(FilterOp::Eq));
+            }
+            b'>' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(FilterToken::Op(FilterOp::Ge));
+                    i += 2;
+                } else {
+                    out.push(FilterToken::Op(FilterOp::Gt));
+                    i += 1;
+                }
+            }
+            b'<' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
+                    out.push(FilterToken::Op(FilterOp::Le));
+                    i += 2;
+                } else {
+                    out.push(FilterToken::Op(FilterOp::Lt));
+                    i += 1;
+                }
+            }
+            b':' => {
+                out.push(FilterToken::Op(FilterOp::Contains));
+                i += 1;
+            }
+            b'~' => {
+                out.push(FilterToken::Op(FilterOp::Regex));
+                i += 1;
+            }
+            b'"' | b'\'' => {
+                let quote = b;
+                let start_pos = i;
+                i += 1;
+                let mut buf = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        buf.push(bytes[i + 1] as char);
+                        i += 2;
+                    } else if bytes[i] == quote {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let ch = input[i..].chars().next().unwrap_or('\0');
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(FilterParseError::UnterminatedString(start_pos));
+                }
+                out.push(FilterToken::Word(buf));
+            }
+            b'/' => {
+                let start_pos = i;
+                i += 1;
+                let mut buf = String::new();
+                let mut closed = false;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        buf.push('/');
+                        i += 2;
+                    } else if bytes[i] == b'/' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        let ch = input[i..].chars().next().unwrap_or('\0');
+                        buf.push(ch);
+                        i += ch.len_utf8();
+                    }
+                }
+                if !closed {
+                    return Err(FilterParseError::UnterminatedRegex(start_pos));
+                }
+                // Validate regex at parse time
+                build_case_insensitive_regex(&buf).map_err(|e| FilterParseError::InvalidRegex {
+                    pattern: buf.clone(),
+                    reason: e.to_string(),
+                })?;
+                out.push(FilterToken::Regex(buf));
+            }
+            _ => {
+                let start = i;
+                // Check for `-l` label selector flag followed by selector payload
+                if b == b'-'
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'l'
+                    && (i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace())
+                {
+                    out.push(FilterToken::LabelFlag);
+                    i += 2;
+                    // Consume whitespace and read the entire label selector token (`app=api,tier!=db`)
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    let sel_start = i;
+                    while i < bytes.len()
+                        && !bytes[i].is_ascii_whitespace()
+                        && bytes[i] != b'('
+                        && bytes[i] != b')'
+                    {
+                        i += 1;
+                    }
+                    if i == sel_start {
+                        return Err(FilterParseError::MissingValue("-l".to_owned()));
+                    }
+                    out.push(FilterToken::Word(input[sel_start..i].to_owned()));
+                    continue;
+                }
+
+                while i < bytes.len() {
+                    let c = bytes[i];
+                    if c.is_ascii_whitespace()
+                        || matches!(c, b'(' | b')' | b'=' | b'>' | b'<' | b'~' | b'&' | b'|')
+                        || (c == b'!'
+                            && i + 1 < bytes.len()
+                            && matches!(bytes[i + 1], b'=' | b':' | b'~'))
+                        || (c == b':' && i > start)
+                    {
+                        break;
+                    }
+                    let ch = input[i..].chars().next().unwrap_or('\0');
+                    i += ch.len_utf8();
+                }
+                let word = &input[start..i];
+                if word.eq_ignore_ascii_case("and") {
+                    out.push(FilterToken::And);
+                } else if word.eq_ignore_ascii_case("or") {
+                    out.push(FilterToken::Or);
+                } else {
+                    out.push(FilterToken::Word(word.to_owned()));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+struct Parser<'a> {
+    tokens: &'a [FilterToken],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn peek(&self) -> Option<&'a FilterToken> {
+        self.tokens.get(self.pos)
+    }
+
+    fn peek_at(&self, offset: usize) -> Option<&'a FilterToken> {
+        self.tokens.get(self.pos + offset)
+    }
+
+    fn next(&mut self) -> Option<&'a FilterToken> {
+        let tok = self.tokens.get(self.pos)?;
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn parse_or(&mut self) -> Result<ColumnFilterExpr, FilterParseError> {
+        let mut left = self.parse_and()?;
+        let mut branches = Vec::new();
+        while matches!(self.peek(), Some(FilterToken::Or)) {
+            self.next();
+            let rhs = self.parse_and()?;
+            if branches.is_empty() {
+                branches.push(left);
+                left = ColumnFilterExpr::MatchAll;
+            }
+            branches.push(rhs);
+        }
+        if branches.is_empty() {
+            Ok(left)
+        } else {
+            Ok(ColumnFilterExpr::Or(branches))
+        }
+    }
+
+    fn parse_and(&mut self) -> Result<ColumnFilterExpr, FilterParseError> {
+        let mut items = vec![self.parse_atom()?];
+        while let Some(tok) = self.peek() {
+            match tok {
+                FilterToken::And => {
+                    self.next();
+                    items.push(self.parse_atom()?);
+                }
+                FilterToken::Or | FilterToken::RParen => break,
+                _ => {
+                    // Implicit AND between adjacent terms
+                    items.push(self.parse_atom()?);
+                }
+            }
+        }
+        if items.len() == 1 {
+            Ok(items.remove(0))
+        } else {
+            Ok(ColumnFilterExpr::And(items))
+        }
+    }
+
+    fn parse_atom(&mut self) -> Result<ColumnFilterExpr, FilterParseError> {
+        match self.peek() {
+            Some(FilterToken::LParen) => {
+                self.next();
+                let inner = self.parse_or()?;
+                if !matches!(self.next(), Some(FilterToken::RParen)) {
+                    return Err(FilterParseError::UnclosedParen);
+                }
+                Ok(inner)
+            }
+            Some(FilterToken::LabelFlag) => {
+                self.next();
+                match self.next() {
+                    Some(FilterToken::Word(sel)) => {
+                        Ok(ColumnFilterExpr::LabelSelector(sel.clone()))
+                    }
+                    _ => Err(FilterParseError::MissingValue("-l".to_owned())),
+                }
+            }
+            Some(FilterToken::Not) => {
+                self.next();
+                match self.next() {
+                    Some(FilterToken::Regex(pat)) => Ok(ColumnFilterExpr::FreeRegex {
+                        pattern: pat.clone(),
+                        negated: true,
+                    }),
+                    Some(FilterToken::Word(word)) => Ok(ColumnFilterExpr::FreeText {
+                        pattern: word.clone(),
+                        negated: true,
+                    }),
+                    other => Err(FilterParseError::UnexpectedToken(format!("{other:?}"))),
+                }
+            }
+            Some(FilterToken::Regex(pat)) => {
+                let pat = pat.clone();
+                self.next();
+                Ok(ColumnFilterExpr::FreeRegex {
+                    pattern: pat,
+                    negated: false,
+                })
+            }
+            Some(FilterToken::Word(_)) => {
+                if let Some(&FilterToken::Op(op)) = self.peek_at(1) {
+                    let Some(FilterToken::Word(col)) = self.next() else {
+                        unreachable!();
+                    };
+                    let col = col.clone();
+                    self.next(); // consume op
+                    let value = match self.next() {
+                        Some(FilterToken::Word(v)) => v.clone(),
+                        Some(FilterToken::Regex(v)) => v.clone(),
+                        _ => return Err(FilterParseError::MissingValue(format!("{op:?}"))),
+                    };
+                    if matches!(op, FilterOp::Regex | FilterOp::NotRegex) {
+                        build_case_insensitive_regex(&value).map_err(|e| {
+                            FilterParseError::InvalidRegex {
+                                pattern: value.clone(),
+                                reason: e.to_string(),
+                            }
+                        })?;
+                    }
+                    Ok(ColumnFilterExpr::Predicate {
+                        column: col,
+                        op,
+                        value,
+                    })
+                } else {
+                    let Some(FilterToken::Word(word)) = self.next() else {
+                        unreachable!();
+                    };
+                    Ok(ColumnFilterExpr::FreeText {
+                        pattern: word.clone(),
+                        negated: false,
+                    })
+                }
+            }
+            other => Err(FilterParseError::UnexpectedToken(format!("{other:?}"))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+    use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
+    use crate::resource::HealthLevel;
+
+    fn sample_pod(now_ms: i64) -> ResourceRecord {
+        let mut labels = BTreeMap::new();
+        labels.insert("app".to_owned(), "api".to_owned());
+        labels.insert("tier".to_owned(), "backend".to_owned());
+        let mut extra = BTreeMap::new();
+        extra.insert("image".to_owned(), "ghcr.io/clustivo/api:v1.2.3".to_owned());
+
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::from("prod-us-east"),
+                kind: ResourceKindRef::pod(),
+                namespace: Some("payments".to_owned()),
+                name: "api-server-7f9b".to_owned(),
+                uid: ResourceUid::from("uid-1"),
+            },
+            resource_version: "42".to_owned(),
+            created_at_epoch_ms: now_ms - 1800 * 1000, // 30m old
+            labels,
+            annotations: BTreeMap::new(),
+            owner_uids: Vec::new(),
+            status_phase: "Running".to_owned(),
+            health: HealthLevel::Healthy,
+            derived_pod_health: None,
+            restarts: Some(3),
+            node_name: Some("worker-node-01".to_owned()),
+            pod_ip: Some("10.244.1.18".to_owned()),
+            ready_ratio: Some((1, 1)),
+            cpu_usage_m: Some(750),
+            cpu_request_m: Some(500),
+            cpu_limit_m: Some(1000),
+            mem_usage_bytes: Some(512 * 1024 * 1024),
+            mem_request_bytes: Some(256 * 1024 * 1024),
+            mem_limit_bytes: Some(1024 * 1024 * 1024),
+            extra_columns: extra,
+            summary_json: None,
+        }
+    }
+
+    #[test]
+    fn parses_and_evaluates_property_predicates() {
+        let now = 1_750_000_000_000;
+        let pod = sample_pod(now);
+        let vis = ["name", "namespace", "status", "restarts", "age"];
+
+        let f = ColumnFilterExpr::parse("status = Running restarts > 0 age < 1h").unwrap();
+        assert_eq!(f.evaluate(&pod, &vis, now), Some(vec![]));
+
+        let fail = ColumnFilterExpr::parse("status = Pending || restarts > 10").unwrap();
+        assert_eq!(fail.evaluate(&pod, &vis, now), None);
+
+        let qty = ColumnFilterExpr::parse("cpu >= 500m mem < 1Gi").unwrap();
+        let hidden = qty.evaluate(&pod, &vis, now).unwrap();
+        assert!(hidden.iter().any(|(c, _)| c == "cpu"));
+        assert!(hidden.iter().any(|(c, _)| c == "mem"));
+    }
+
+    #[test]
+    fn evaluates_hidden_column_chips_for_free_text_and_predicates() {
+        let now = 1_750_000_000_000;
+        let pod = sample_pod(now);
+        let vis = ["name", "status"];
+
+        let f = ColumnFilterExpr::parse("node : worker-node").unwrap();
+        let chips = f.evaluate(&pod, &vis, now).unwrap();
+        assert_eq!(
+            chips,
+            vec![("node".to_owned(), "worker-node-01".to_owned())]
+        );
+
+        let free = ColumnFilterExpr::parse("10.244.1.18").unwrap();
+        let chips = free.evaluate(&pod, &vis, now).unwrap();
+        assert_eq!(chips, vec![("ip".to_owned(), "10.244.1.18".to_owned())]);
+    }
+
+    #[test]
+    fn evaluates_label_selector_regex_and_negation() {
+        let now = 1_750_000_000_000;
+        let pod = sample_pod(now);
+        let vis = ["name", "status"];
+
+        let lbl = ColumnFilterExpr::parse("-l app=api,tier!=db,app").unwrap();
+        assert!(lbl.evaluate(&pod, &vis, now).is_some());
+
+        let lbl_fail = ColumnFilterExpr::parse("-l app=web").unwrap();
+        assert!(lbl_fail.evaluate(&pod, &vis, now).is_none());
+
+        let re = ColumnFilterExpr::parse("/^api-server-[0-9a-f]+$/ !kube-system").unwrap();
+        assert!(re.evaluate(&pod, &vis, now).is_some());
+
+        let neg_re = ColumnFilterExpr::parse("!/api-server/").unwrap();
+        assert!(neg_re.evaluate(&pod, &vis, now).is_none());
+
+        let col_re = ColumnFilterExpr::parse("image ~ /clustivo\\/api:v1/").unwrap();
+        assert!(col_re.evaluate(&pod, &vis, now).is_some());
+    }
+
+    #[test]
+    fn handles_parentheses_or_and_errors() {
+        let now = 1_750_000_000_000;
+        let pod = sample_pod(now);
+        let vis = ["name", "status"];
+
+        let expr =
+            ColumnFilterExpr::parse("(status = Pending || status = Running) && !debug").unwrap();
+        assert!(expr.evaluate(&pod, &vis, now).is_some());
+
+        assert!(ColumnFilterExpr::parse("(status = Running").is_err());
+        assert!(ColumnFilterExpr::parse("status =").is_err());
+        assert!(ColumnFilterExpr::parse("/[unclosed/").is_err());
+        assert!(ColumnFilterExpr::parse("\"unterminated").is_err());
+    }
+}
