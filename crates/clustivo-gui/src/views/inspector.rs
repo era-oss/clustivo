@@ -1546,7 +1546,10 @@ fn render_yaml<S: GuiHost>(
                 s.gui_mut().inspector.yaml_draft = text.clone();
                 s.gui_mut().run_yaml_validation(&text, false, now);
                 if s.gui().inspector.yaml_validation_deferred {
-                    tx.wake_after_key(rune::WakeKey::new(4), std::time::Duration::from_millis(500));
+                    tx.wake_after_key(
+                        crate::host::WAKE_YAML_VALIDATE,
+                        std::time::Duration::from_millis(500),
+                    );
                 }
             })
             .build(k)

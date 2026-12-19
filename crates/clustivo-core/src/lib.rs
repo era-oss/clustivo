@@ -54,7 +54,8 @@ pub use presets::{
 };
 pub use real::RealCoreBackend;
 pub use real_helpers::{
-    format_resource_export, redact_helm_release_detail, redact_snapshot_for_storage,
+    apply_watch_batch_to_snapshot, format_resource_export, redact_helm_release_detail,
+    redact_snapshot_for_storage,
 };
 pub use safety::{ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard};
 pub use security::{
@@ -85,6 +86,20 @@ pub trait CoreBackend: Send + Sync {
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AppError>;
+
+    /// Gracefully shuts down long-lived background tasks, terminals, tunnels, debug pods,
+    /// MCP listeners, and checkpoints local storage (`CONC-06`).
+    async fn shutdown(&self) {}
+
+    /// Runs the live filesystem kubeconfig watcher streaming `CoreEvent::CatalogUpdated`
+    /// until `cancel` triggers or `events` closes (`CONC-18`).
+    async fn watch_kubeconfig_catalog(
+        &self,
+        _events: mpsc::Sender<CoreEvent>,
+        _cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        Ok(())
+    }
 
     fn profile(&self) -> PlatformProfile;
     fn config(&self) -> AppConfig;

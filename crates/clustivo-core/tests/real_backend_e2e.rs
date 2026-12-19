@@ -853,6 +853,7 @@ async fn real_backend_e2e_round1_auto_prod_watcher_mutations_sqlite_v2_and_mcp()
     assert_eq!(blocked.kind, ErrorKind::ReadOnlyBlocked);
 
     // 2. Live KubeconfigWatcher emits CatalogUpdated automatically when kubeconfig file changes!
+    prod_backend.start_kubeconfig_watcher(watch_tx.clone());
     let updated_kc = std::fs::read_to_string(&prod_kc)
         .unwrap()
         .replace("acme-prod-us-east", "acme-prod-us-east-v2");
@@ -1788,7 +1789,7 @@ data:
         ..UpdateReleaseInfo::default()
     });
     let parent_tok = CancellationToken::new();
-    let dl_tok = backend.updater().begin_download_cancel_token(&parent_tok);
+    let (_dl_id, dl_tok) = backend.updater().begin_download_cancel_token(&parent_tok);
     assert!(!dl_tok.is_cancelled());
 
     let (tx, mut rx) = mpsc::channel(8);

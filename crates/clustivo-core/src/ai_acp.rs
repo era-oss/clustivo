@@ -11,9 +11,9 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_platform::{CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend};
@@ -23,12 +23,16 @@ use clustivo_types::{
     ClusterId, ClusterSnapshot, CoreCommand, ErrorKind, ObjectKey,
 };
 use serde_json::{Value, json};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::http_local::{http_request, is_loopback_http_url};
 use crate::safety::SafetyGuard;
 
 const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
+/// Maximum number of pending AI approval proposals retained concurrently (`CONC-23`).
+pub const MAX_PENDING_AI_PROPOSALS: usize = 64;
+/// Maximum lifetime of an unacted AI approval proposal (`CONC-23`).
+pub const AI_PROPOSAL_TTL: Duration = Duration::from_secs(15 * 60);
 static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Known local CLI coding / troubleshooting agents probed read-only on `PATH`.
@@ -49,10 +53,29 @@ pub struct PendingAiProposal {
     pub command: Option<CoreCommand>,
 }
 
+#[derive(Clone, Debug)]
+struct StoredAiProposal {
+    entry: PendingAiProposal,
+    inserted_at: Instant,
+    seq: u64,
+}
+
 /// Thread-safe registry of pending AI mutation proposals enforcing the "Ask First" diff gate.
-#[derive(Debug, Default)]
+///
+/// Bounded to `max_entries` (default [`MAX_PENDING_AI_PROPOSALS`]) and `ttl` (default
+/// [`AI_PROPOSAL_TTL`]) so unacted proposals cannot accumulate without bound (`CONC-23`).
+#[derive(Debug)]
 pub struct AiApprovalStore {
-    pending: RwLock<BTreeMap<String, PendingAiProposal>>,
+    pending: RwLock<BTreeMap<String, StoredAiProposal>>,
+    max_entries: usize,
+    ttl: Duration,
+    seq: AtomicU64,
+}
+
+impl Default for AiApprovalStore {
+    fn default() -> Self {
+        Self::with_limits(MAX_PENDING_AI_PROPOSALS, AI_PROPOSAL_TTL)
+    }
 }
 
 impl AiApprovalStore {
@@ -61,8 +84,22 @@ impl AiApprovalStore {
         Self::default()
     }
 
-    /// Parks a secret-redacted proposal awaiting human approval.
-    pub fn insert(&self, mut entry: PendingAiProposal) -> AiActionProposal {
+    /// Creates a bounded approval store with custom capacity and TTL limits (used by tests).
+    #[must_use]
+    pub fn with_limits(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            pending: RwLock::new(BTreeMap::new()),
+            max_entries: max_entries.max(1),
+            ttl,
+            seq: AtomicU64::new(1),
+        }
+    }
+
+    fn is_expired(&self, inserted_at: Instant, now: Instant) -> bool {
+        now.saturating_duration_since(inserted_at) >= self.ttl
+    }
+
+    fn insert_at(&self, mut entry: PendingAiProposal, now: Instant) -> AiActionProposal {
         entry.proposal.redacted_diff_before =
             SafetyGuard::redact_text_secrets(&entry.proposal.redacted_diff_before);
         entry.proposal.redacted_diff_after =
@@ -70,27 +107,61 @@ impl AiApprovalStore {
         entry.proposal.command_preview =
             SafetyGuard::redact_text_secrets(&entry.proposal.command_preview);
         let proposal = entry.proposal.clone();
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = self.pending.write() {
-            guard.insert(proposal.proposal_id.clone(), entry);
+            guard.retain(|_, stored| !self.is_expired(stored.inserted_at, now));
+            guard.insert(
+                proposal.proposal_id.clone(),
+                StoredAiProposal {
+                    entry,
+                    inserted_at: now,
+                    seq,
+                },
+            );
+            while guard.len() > self.max_entries {
+                let oldest_key = guard
+                    .iter()
+                    .min_by_key(|(_, stored)| (stored.inserted_at, stored.seq))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = oldest_key {
+                    guard.remove(&k);
+                } else {
+                    break;
+                }
+            }
         }
         proposal
     }
 
-    /// Removes and returns a pending proposal for execution after explicit human approval.
-    pub fn take(&self, proposal_id: &str) -> Option<PendingAiProposal> {
-        self.pending
-            .write()
-            .ok()
-            .and_then(|mut guard| guard.remove(proposal_id))
+    /// Parks a secret-redacted proposal awaiting human approval, evicting expired and excess
+    /// oldest proposals.
+    pub fn insert(&self, entry: PendingAiProposal) -> AiActionProposal {
+        self.insert_at(entry, Instant::now())
     }
 
-    /// Returns a snapshot of currently pending proposals (useful for tests/diagnostics).
+    /// Removes and returns a non-expired pending proposal for execution after explicit human
+    /// approval.
+    pub fn take(&self, proposal_id: &str) -> Option<PendingAiProposal> {
+        let now = Instant::now();
+        self.pending.write().ok().and_then(|mut guard| {
+            guard.retain(|_, stored| !self.is_expired(stored.inserted_at, now));
+            guard.remove(proposal_id).map(|stored| stored.entry)
+        })
+    }
+
+    /// Returns a snapshot of currently pending, non-expired proposals (useful for tests/diagnostics).
     #[must_use]
     pub fn list_pending(&self) -> Vec<AiActionProposal> {
+        let now = Instant::now();
         self.pending
             .read()
             .ok()
-            .map(|g| g.values().map(|p| p.proposal.clone()).collect())
+            .map(|g| {
+                g.values()
+                    .filter(|stored| !self.is_expired(stored.inserted_at, now))
+                    .map(|stored| stored.entry.proposal.clone())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }
@@ -228,6 +299,55 @@ pub struct AiPromptOutcome {
 }
 
 /// Executes an opt-in AI troubleshooting prompt with strict Secret redaction and "Ask First"
+/// mutation gating, resolving any OS Keychain secret via `spawn_blocking` (`CONC-14`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ai_prompt_with_keychain_arc(
+    session_id: &AiSessionId,
+    agent_id: &str,
+    prompt: &str,
+    cluster_id: Option<&ClusterId>,
+    snapshot: Option<&ClusterSnapshot>,
+    context_key: Option<&ObjectKey>,
+    ai_config: &AiConfig,
+    keychain: Arc<dyn KeychainBackend>,
+    scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
+) -> Result<AiPromptOutcome, AppError> {
+    let preloaded_api_key = if matches!(
+        ai_config.provider,
+        AiProviderKind::OpenAiCompatible | AiProviderKind::Anthropic
+    ) && ai_config
+        .endpoint_url
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+        && let Some(kref) = ai_config.keychain_api_key_ref.clone()
+    {
+        tokio::task::spawn_blocking(move || {
+            keychain
+                .get_secret(CLUSTIVO_KEYCHAIN_SERVICE, &kref)
+                .ok()
+                .flatten()
+        })
+        .await
+        .ok()
+        .flatten()
+    } else {
+        None
+    };
+    run_ai_prompt_inner(
+        session_id,
+        agent_id,
+        prompt,
+        cluster_id,
+        snapshot,
+        context_key,
+        ai_config,
+        preloaded_api_key,
+        scoped_kubeconfig,
+    )
+    .await
+}
+
+/// Executes an opt-in AI troubleshooting prompt with strict Secret redaction and "Ask First"
 /// mutation gating.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_ai_prompt(
@@ -239,6 +359,48 @@ pub async fn run_ai_prompt(
     context_key: Option<&ObjectKey>,
     ai_config: &AiConfig,
     keychain: &dyn KeychainBackend,
+    scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
+) -> Result<AiPromptOutcome, AppError> {
+    let preloaded_api_key = if matches!(
+        ai_config.provider,
+        AiProviderKind::OpenAiCompatible | AiProviderKind::Anthropic
+    ) && ai_config
+        .endpoint_url
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty())
+    {
+        ai_config
+            .keychain_api_key_ref
+            .as_deref()
+            .and_then(|kref| keychain.get_secret(CLUSTIVO_KEYCHAIN_SERVICE, kref).ok())
+            .flatten()
+    } else {
+        None
+    };
+    run_ai_prompt_inner(
+        session_id,
+        agent_id,
+        prompt,
+        cluster_id,
+        snapshot,
+        context_key,
+        ai_config,
+        preloaded_api_key,
+        scoped_kubeconfig,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_ai_prompt_inner(
+    session_id: &AiSessionId,
+    agent_id: &str,
+    prompt: &str,
+    cluster_id: Option<&ClusterId>,
+    snapshot: Option<&ClusterSnapshot>,
+    context_key: Option<&ObjectKey>,
+    ai_config: &AiConfig,
+    preloaded_api_key: Option<String>,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
 ) -> Result<AiPromptOutcome, AppError> {
     if !ai_config.enabled {
@@ -280,11 +442,7 @@ pub async fn run_ai_prompt(
             if let Some(ref endpoint) = ai_config.endpoint_url
                 && !endpoint.trim().is_empty()
             {
-                let api_key = ai_config
-                    .keychain_api_key_ref
-                    .as_deref()
-                    .and_then(|kref| keychain.get_secret(CLUSTIVO_KEYCHAIN_SERVICE, kref).ok())
-                    .flatten();
+                let api_key = preloaded_api_key;
                 let model = ai_config.model.as_deref().unwrap_or("gpt-4o-mini");
                 call_openai_compatible(
                     endpoint,
@@ -508,27 +666,75 @@ async fn call_local_acp_cli(
     {
         cmd.env("PATH", path);
     }
-    let mut child = cmd.spawn().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         AppError::new(
             ErrorKind::Unsupported,
             format!("local ACP agent `{agent_id}` not available: {e}"),
         )
     })?;
-    if let Some(mut stdin) = child.stdin.take() {
-        drop(stdin.write_all(combined.as_bytes()).await);
-        drop(stdin.shutdown().await);
-    }
-    let output = tokio::time::timeout(AI_HTTP_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| AppError::internal(format!("ACP agent `{agent_id}` timed out")))?
-        .map_err(|e| AppError::internal(format!("ACP agent `{agent_id}` wait failed: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    run_acp_child_with_stdin_timeout(agent_id, child, combined.as_bytes(), AI_HTTP_TIMEOUT).await
+}
+
+/// Writes `stdin_payload` and drains stdout/stderr concurrently inside `timeout` so a hung
+/// ACP CLI subprocess with a large prompt cannot deadlock `stdin.write_all` (`CONC-16`).
+pub async fn run_acp_child_with_stdin_timeout(
+    agent_id: &str,
+    mut child: tokio::process::Child,
+    stdin_payload: &[u8],
+    timeout: Duration,
+) -> Result<String, AppError> {
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let wait_res = tokio::time::timeout(timeout, async {
+        let write_fut = async {
+            if let Some(mut stdin) = child_stdin {
+                drop(stdin.write_all(stdin_payload).await);
+                drop(stdin.shutdown().await);
+            }
+        };
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(mut out) = child_stdout {
+                out.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(mut err) = child_stderr {
+                err.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        };
+        let ((), out_res, err_res, status_res) =
+            tokio::join!(write_fut, read_out, read_err, child.wait());
+        Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
+    })
+    .await;
+
+    let (stdout_bytes, stderr_bytes, status) = match wait_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => {
+            return Err(AppError::internal(format!(
+                "ACP agent `{agent_id}` wait failed: {e}"
+            )));
+        }
+        Err(_) => {
+            drop(child.kill().await);
+            drop(child.wait().await);
+            return Err(AppError::internal(format!(
+                "ACP agent `{agent_id}` timed out"
+            )));
+        }
+    };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(AppError::internal(format!(
             "ACP agent `{agent_id}` failed: {stderr}"
         )));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 fn detect_requested_mutation_proposal(

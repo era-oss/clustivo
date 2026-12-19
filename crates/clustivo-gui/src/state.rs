@@ -3,8 +3,8 @@
 //! Compiles cleanly both with the default `rune-ui` feature and with `--no-default-features`
 //! for fast headless state/logic unit testing.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
 use clustivo_platform::StandardPaths;
@@ -23,7 +23,7 @@ use clustivo_types::{
     OperatorKind, OperatorMicroViewSummary, PlatformProfile, PluginActionDef,
     PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec,
     PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree,
-    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
     RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
     SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
     TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
@@ -669,6 +669,7 @@ pub struct GuiToast {
     pub source: String,
     pub message: String,
     pub created_at_ms: i64,
+    pub created_at: Instant,
     pub ttl_ms: u64,
 }
 
@@ -676,8 +677,10 @@ pub struct GuiToast {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TaskSlot {
     CatalogWatch,
+    CatalogLiveWatch,
     ClusterConnect(ClusterId),
     ResourceWatch(ClusterId, String),
+    ActiveTableWatch(String),
     ResourceInspect,
     LogStream(LogStreamId),
     Terminal(TerminalSessionId),
@@ -750,6 +753,8 @@ pub struct ClusterRuntimeState {
     pub namespaces: Vec<String>,
     pub discovered_kinds: Vec<ResourceKindRef>,
     pub resources_by_kind: BTreeMap<String, Vec<ResourceRecord>>,
+    pub resource_uid_index: BTreeMap<String, HashMap<ResourceUid, usize>>,
+    pub timeline_uid_index: HashMap<String, usize>,
     pub control_plane: Option<ControlPlaneHealth>,
     pub rbac_summary: Option<RbacEffectiveSummary>,
     pub helm_releases: Vec<HelmReleaseSummary>,
@@ -830,6 +835,7 @@ pub struct InspectorState {
     pub yaml_validation_error: Option<String>,
     pub yaml_validation_deferred: bool,
     pub yaml_last_edit_ms: i64,
+    pub yaml_last_edit_instant: Option<Instant>,
     pub conflict_merge: Option<ConflictMergeState>,
     pub diff_sub_mode: DiffSubMode,
     pub local_drift_path: String,
@@ -887,6 +893,7 @@ impl Default for InspectorState {
             yaml_validation_error: None,
             yaml_validation_deferred: false,
             yaml_last_edit_ms: 0,
+            yaml_last_edit_instant: None,
             conflict_merge: None,
             diff_sub_mode: DiffSubMode::ManifestDiff,
             local_drift_path: "./k8s".to_owned(),
@@ -1040,6 +1047,7 @@ impl Default for LogDockState {
 pub struct TerminalDockState {
     pub active_session_id: Option<TerminalSessionId>,
     pub sessions: Vec<TerminalTabMeta>,
+    pub snapshots_by_session: BTreeMap<TerminalSessionId, VtGridSnapshot>,
     pub target_label: String,
     pub snapshot: Option<VtGridSnapshot>,
     pub closed_reason: Option<String>,
@@ -1058,6 +1066,7 @@ impl Default for TerminalDockState {
         Self {
             active_session_id: None,
             sessions: Vec::new(),
+            snapshots_by_session: BTreeMap::new(),
             target_label: String::new(),
             snapshot: None,
             closed_reason: None,
@@ -1600,6 +1609,7 @@ pub struct GuiState {
     pub update_rollback_notice: Option<(String, String)>,
     pub quitting_for_update: bool,
     pub last_periodic_update_check_ms: i64,
+    pub last_periodic_update_check_instant: Option<Instant>,
 
     // Round 2 Closure States (Keymaps, WASM, Watches, Inspector Cards, Column Widths, Webhooks/Operators)
     pub keymaps: Vec<KeymapBinding>,
@@ -1773,6 +1783,7 @@ impl GuiState {
             update_rollback_notice: None,
             quitting_for_update: false,
             last_periodic_update_check_ms: 0,
+            last_periodic_update_check_instant: None,
             keymaps: Vec::new(),
             wasm_extensions: Vec::new(),
             watched_kinds: Vec::new(),
@@ -2110,14 +2121,16 @@ impl GuiState {
             .unwrap_or_else(|_| yaml_source.to_owned())
     }
 
-    /// Evaluates YAML syntax validation with >50k-char debounced deferral (`F-06.3`).
+    /// Evaluates YAML syntax validation with >50k-char debounced deferral (`F-06.3`, `CONC-20`).
     pub fn run_yaml_validation(&mut self, yaml: &str, force: bool, now_ms: i64) {
         if !force && yaml.len() > LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES {
             self.inspector.yaml_validation_deferred = true;
             self.inspector.yaml_last_edit_ms = now_ms;
+            self.inspector.yaml_last_edit_instant = Some(Instant::now());
             return;
         }
         self.inspector.yaml_validation_deferred = false;
+        self.inspector.yaml_last_edit_instant = None;
         self.inspector.yaml_validation_error = validate_yaml_syntax(yaml);
     }
 
@@ -3579,6 +3592,7 @@ impl GuiState {
             source: src,
             message: msg,
             created_at_ms: now_epoch_ms(),
+            created_at: Instant::now(),
             ttl_ms: DEFAULT_TOAST_TTL_MS,
         });
         if self.toasts.len() > 6 {
@@ -3600,6 +3614,20 @@ impl GuiState {
         let before = self.toasts.len();
         self.toasts
             .retain(|t| now_ms.saturating_sub(t.created_at_ms) < t.ttl_ms as i64);
+        let changed = self.toasts.len() != before;
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// Prunes expired toasts using monotonic [`Instant`] clocks so NTP wall-clock jumps never
+    /// stall toast dismissal (`CONC-20`).
+    pub fn prune_expired_toasts_monotonic(&mut self, now: Instant) -> bool {
+        let before = self.toasts.len();
+        self.toasts.retain(|t| {
+            now.saturating_duration_since(t.created_at) < Duration::from_millis(t.ttl_ms)
+        });
         let changed = self.toasts.len() != before;
         if changed {
             self.bump_revision();
@@ -3709,45 +3737,104 @@ impl GuiState {
                 deletes,
             } => {
                 let canonical = kind.canonical_key();
+                let is_event_kind = kind.kind == "Event";
                 let cs = self.clusters.entry(cluster_id.clone()).or_default();
-                let bucket = cs.resources_by_kind.entry(canonical).or_default();
-                if is_reset {
-                    *bucket = upserts;
-                } else {
-                    if !deletes.is_empty() {
-                        bucket.retain(|r| !deletes.contains(&r.key.uid));
+                let bucket = cs.resources_by_kind.entry(canonical.clone()).or_default();
+                let idx_map = cs.resource_uid_index.entry(canonical).or_default();
+
+                // Resync UID index defensively if records were seeded directly without batches.
+                if idx_map.len() != bucket.len() {
+                    idx_map.clear();
+                    idx_map.reserve(bucket.len());
+                    for (pos, rec) in bucket.iter().enumerate() {
+                        idx_map.insert(rec.key.uid.clone(), pos);
                     }
+                }
+
+                let make_timeline_entry = |r: &ResourceRecord| ChangeTimelineEntry {
+                    id: r.key.uid.0.clone(),
+                    cluster_id: cluster_id.clone(),
+                    namespace: r.key.namespace.clone(),
+                    target_uid: Some(r.key.uid.clone()),
+                    target_name: r.key.name.clone(),
+                    kind: ChangeTimelineKind::KubernetesEvent,
+                    timestamp_epoch_ms: r.created_at_epoch_ms,
+                    summary: r
+                        .extra_columns
+                        .get("message")
+                        .cloned()
+                        .unwrap_or_else(|| r.status_phase.clone()),
+                    detail: r.extra_columns.get("reason").cloned(),
+                    health: r.health,
+                };
+
+                if is_reset {
+                    bucket.clear();
+                    idx_map.clear();
+                    bucket.reserve(upserts.len());
+                    idx_map.reserve(upserts.len());
                     for rec in upserts {
-                        if let Some(existing) = bucket.iter_mut().find(|r| r.key.uid == rec.key.uid)
-                        {
-                            *existing = rec;
+                        if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                            bucket[pos] = rec;
                         } else {
+                            let pos = bucket.len();
+                            idx_map.insert(rec.key.uid.clone(), pos);
                             bucket.push(rec);
                         }
                     }
-                }
-                // Synthesize timeline entries from Events batches so Timeline view has live data.
-                if kind.kind == "Event" {
-                    let entries: Vec<ChangeTimelineEntry> = bucket
-                        .iter()
-                        .map(|r| ChangeTimelineEntry {
-                            id: r.key.uid.0.clone(),
-                            cluster_id: cluster_id.clone(),
-                            namespace: r.key.namespace.clone(),
-                            target_uid: Some(r.key.uid.clone()),
-                            target_name: r.key.name.clone(),
-                            kind: ChangeTimelineKind::KubernetesEvent,
-                            timestamp_epoch_ms: r.created_at_epoch_ms,
-                            summary: r
-                                .extra_columns
-                                .get("message")
-                                .cloned()
-                                .unwrap_or_else(|| r.status_phase.clone()),
-                            detail: r.extra_columns.get("reason").cloned(),
-                            health: r.health,
-                        })
-                        .collect();
-                    cs.timeline_entries = entries;
+                    if is_event_kind {
+                        cs.timeline_entries.clear();
+                        cs.timeline_uid_index.clear();
+                        cs.timeline_entries.reserve(bucket.len());
+                        cs.timeline_uid_index.reserve(bucket.len());
+                        for r in bucket.iter() {
+                            let pos = cs.timeline_entries.len();
+                            cs.timeline_uid_index.insert(r.key.uid.0.clone(), pos);
+                            cs.timeline_entries.push(make_timeline_entry(r));
+                        }
+                    }
+                } else {
+                    if is_event_kind && cs.timeline_uid_index.len() != cs.timeline_entries.len() {
+                        cs.timeline_uid_index.clear();
+                        for (pos, entry) in cs.timeline_entries.iter().enumerate() {
+                            cs.timeline_uid_index.insert(entry.id.clone(), pos);
+                        }
+                    }
+                    for del_uid in &deletes {
+                        if let Some(pos) = idx_map.remove(del_uid) {
+                            bucket.swap_remove(pos);
+                            if pos < bucket.len() {
+                                idx_map.insert(bucket[pos].key.uid.clone(), pos);
+                            }
+                        }
+                        if is_event_kind && let Some(pos) = cs.timeline_uid_index.remove(&del_uid.0)
+                        {
+                            cs.timeline_entries.swap_remove(pos);
+                            if pos < cs.timeline_entries.len() {
+                                cs.timeline_uid_index
+                                    .insert(cs.timeline_entries[pos].id.clone(), pos);
+                            }
+                        }
+                    }
+                    for rec in upserts {
+                        if is_event_kind {
+                            let entry = make_timeline_entry(&rec);
+                            if let Some(&pos) = cs.timeline_uid_index.get(&entry.id) {
+                                cs.timeline_entries[pos] = entry;
+                            } else {
+                                let pos = cs.timeline_entries.len();
+                                cs.timeline_uid_index.insert(entry.id.clone(), pos);
+                                cs.timeline_entries.push(entry);
+                            }
+                        }
+                        if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                            bucket[pos] = rec;
+                        } else {
+                            let pos = bucket.len();
+                            idx_map.insert(rec.key.uid.clone(), pos);
+                            bucket.push(rec);
+                        }
+                    }
                 }
             }
             CoreEvent::ResourceFullLoaded {
@@ -3911,9 +3998,16 @@ impl GuiState {
                             .unwrap_or_default(),
                     });
                 }
-                self.terminal.active_session_id = Some(session_id);
-                self.terminal.snapshot = Some(snapshot);
-                self.terminal.closed_reason = None;
+                self.terminal
+                    .snapshots_by_session
+                    .insert(session_id.clone(), snapshot.clone());
+                if self.terminal.active_session_id.is_none() {
+                    self.terminal.active_session_id = Some(session_id.clone());
+                }
+                if self.terminal.active_session_id.as_ref() == Some(&session_id) {
+                    self.terminal.snapshot = Some(snapshot);
+                    self.terminal.closed_reason = None;
+                }
             }
             CoreEvent::TerminalClosed {
                 session_id,
@@ -6153,5 +6247,165 @@ status:
         assert!(gui.minimize_inspector_to_dock());
         assert!(gui.inspector.decoded_secrets.is_empty());
         assert!(gui.minimized_drawers[0].decoded_secrets.is_empty());
+    }
+
+    /// CONC-19: Background terminal output updates its per-session snapshot without stealing
+    /// `active_session_id` or overwriting the active terminal viewport.
+    #[test]
+    fn background_terminal_frame_update_does_not_steal_active_terminal_tab() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let sid_a = TerminalSessionId::new("exec:pod-a");
+        let sid_b = TerminalSessionId::new("exec:pod-b");
+
+        let make_snap = |title: &str| VtGridSnapshot {
+            title: title.to_owned(),
+            ..VtGridSnapshot::default()
+        };
+
+        // First frame opens tab A and focuses it since no tab was active yet.
+        assert!(gui.apply_core_event(CoreEvent::TerminalFrameUpdated {
+            session_id: sid_a.clone(),
+            snapshot: make_snap("shell-A"),
+        }));
+        assert_eq!(gui.terminal.active_session_id.as_ref(), Some(&sid_a));
+        assert_eq!(
+            gui.terminal.snapshot.as_ref().map(|s| s.title.as_str()),
+            Some("shell-A")
+        );
+
+        // Background output from tab B MUST NOT hijack active_session_id or overwrite tab A's viewport.
+        assert!(gui.apply_core_event(CoreEvent::TerminalFrameUpdated {
+            session_id: sid_b.clone(),
+            snapshot: make_snap("shell-B-burst"),
+        }));
+        assert_eq!(
+            gui.terminal.active_session_id.as_ref(),
+            Some(&sid_a),
+            "background terminal output must not hijack active_session_id"
+        );
+        assert_eq!(
+            gui.terminal.snapshot.as_ref().map(|s| s.title.as_str()),
+            Some("shell-A"),
+            "background terminal output must not overwrite visible active snapshot"
+        );
+        assert_eq!(
+            gui.terminal
+                .snapshots_by_session
+                .get(&sid_b)
+                .map(|s| s.title.as_str()),
+            Some("shell-B-burst"),
+            "background terminal snapshot must still be stored per session"
+        );
+    }
+
+    /// CONC-25: `GuiState::apply_core_event(ResourceBatch)` handles 10k chunked upserts,
+    /// overlapping updates, deletes, and Event timeline increments in `O(N)` without duplicates.
+    #[test]
+    fn apply_resource_batch_handles_10k_chunked_upserts_and_deletes_without_duplicates() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("scale-gui");
+        let pod_kind = ResourceKindRef::pod();
+
+        let make_pod = |idx: usize, phase: &str| ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: pod_kind.clone(),
+                namespace: Some(format!("ns-{}", idx % 8)),
+                name: format!("pod-{idx:05}"),
+                uid: ResourceUid::new(format!("uid-{idx:05}")),
+            },
+            status_phase: phase.to_owned(),
+            ..ResourceRecord::default()
+        };
+
+        let started = Instant::now();
+        for chunk_idx in 0..5 {
+            let start = chunk_idx * 2_000;
+            let upserts: Vec<ResourceRecord> = (start..start + 2_000)
+                .map(|i| make_pod(i, "Running"))
+                .collect();
+            assert!(gui.apply_core_event(CoreEvent::ResourceBatch {
+                cluster_id: cid.clone(),
+                kind: pod_kind.clone(),
+                is_reset: chunk_idx == 0,
+                upserts,
+                deletes: Vec::new(),
+            }));
+        }
+
+        // Overlapping updates + 1,000 deletes.
+        assert!(
+            gui.apply_core_event(CoreEvent::ResourceBatch {
+                cluster_id: cid.clone(),
+                kind: pod_kind.clone(),
+                is_reset: false,
+                upserts: (0..1_000).map(|i| make_pod(i, "Succeeded")).collect(),
+                deletes: (9_000..10_000)
+                    .map(|i| ResourceUid::new(format!("uid-{i:05}")))
+                    .collect(),
+            })
+        );
+        let elapsed = started.elapsed();
+
+        let cs = &gui.clusters[&cid];
+        let pods = &cs.resources_by_kind[&pod_kind.canonical_key()];
+        assert_eq!(pods.len(), 9_000);
+        let unique: std::collections::HashSet<&str> =
+            pods.iter().map(|p| p.key.uid.as_str()).collect();
+        assert_eq!(unique.len(), 9_000, "zero duplicate UIDs allowed");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "10k chunked GUI resource batch took too long: {elapsed:?}"
+        );
+
+        // Verify incremental Event timeline maintenance (upsert + delete).
+        let ev_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Event".to_owned(),
+            plural: "events".to_owned(),
+            namespaced: true,
+            short_names: vec!["ev".to_owned()],
+            category: ResourceCategory::Cluster,
+        };
+        let ev1 = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: ev_kind.clone(),
+                namespace: Some("default".to_owned()),
+                name: "ev-1".to_owned(),
+                uid: ResourceUid::new("ev-uid-1"),
+            },
+            status_phase: "Normal".to_owned(),
+            ..ResourceRecord::default()
+        };
+        let ev2 = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: ev_kind.clone(),
+                namespace: Some("default".to_owned()),
+                name: "ev-2".to_owned(),
+                uid: ResourceUid::new("ev-uid-2"),
+            },
+            status_phase: "Warning".to_owned(),
+            ..ResourceRecord::default()
+        };
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ev_kind.clone(),
+            is_reset: true,
+            upserts: vec![ev1],
+            deletes: Vec::new(),
+        });
+        assert_eq!(gui.clusters[&cid].timeline_entries.len(), 1);
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ev_kind,
+            is_reset: false,
+            upserts: vec![ev2],
+            deletes: vec![ResourceUid::new("ev-uid-1")],
+        });
+        assert_eq!(gui.clusters[&cid].timeline_entries.len(), 1);
+        assert_eq!(gui.clusters[&cid].timeline_entries[0].id, "ev-uid-2");
     }
 }

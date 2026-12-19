@@ -39,7 +39,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::{
-    create_scoped_agent_kubeconfig, discover_ai_agents, outcome_to_events, run_ai_prompt,
+    create_scoped_agent_kubeconfig, discover_ai_agents, outcome_to_events,
+    run_ai_prompt_with_keychain_arc,
 };
 use crate::cloud_wizards::{discover_cloud_clusters, import_cloud_cluster_non_destructive};
 use crate::opencost::fetch_opencost_allocations;
@@ -510,8 +511,13 @@ impl RealCoreBackend {
         spec: PortForwardSpec,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        self.store().save_port_forward(&spec)?;
-        let saved = self.store().list_port_forwards()?;
+        let store = Arc::clone(self.store());
+        let saved = tokio::task::spawn_blocking(move || {
+            store.save_port_forward(&spec)?;
+            store.list_port_forwards()
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("save_port_forward task failed: {e}")))??;
         drop(events.send(CoreEvent::SavedPortForwardsLoaded(saved)).await);
         Ok(())
     }
@@ -520,7 +526,10 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let saved = self.store().list_port_forwards()?;
+        let store = Arc::clone(self.store());
+        let saved = tokio::task::spawn_blocking(move || store.list_port_forwards())
+            .await
+            .map_err(|e| AppError::internal(format!("load_port_forwards task failed: {e}")))??;
         drop(events.send(CoreEvent::SavedPortForwardsLoaded(saved)).await);
         Ok(())
     }
@@ -544,22 +553,27 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let live_entries = build_change_timeline(&snap, namespace.as_deref(), 60_000);
-        if !live_entries.is_empty() {
-            drop(self.store().upsert_timeline_events(&live_entries));
-        }
-        let persisted = self
-            .store()
-            .list_timeline_events(&cluster_id, namespace.as_deref(), since_epoch_ms, 500)
-            .unwrap_or_default();
-        let entries = if persisted.is_empty() {
-            live_entries
-                .into_iter()
-                .filter(|e| since_epoch_ms.is_none_or(|s| e.timestamp_epoch_ms >= s))
-                .collect()
-        } else {
-            persisted
-        };
+        let store = Arc::clone(self.store());
+        let cid_bg = cluster_id.clone();
+        let entries = tokio::task::spawn_blocking(move || {
+            let live_entries = build_change_timeline(&snap, namespace.as_deref(), 60_000);
+            if !live_entries.is_empty() {
+                drop(store.upsert_timeline_events(&live_entries));
+            }
+            let persisted = store
+                .list_timeline_events(&cid_bg, namespace.as_deref(), since_epoch_ms, 500)
+                .unwrap_or_default();
+            if persisted.is_empty() {
+                live_entries
+                    .into_iter()
+                    .filter(|e| since_epoch_ms.is_none_or(|s| e.timestamp_epoch_ms >= s))
+                    .collect()
+            } else {
+                persisted
+            }
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("change timeline task failed: {e}")))?;
         drop(
             events
                 .send(CoreEvent::TimelineReady {
@@ -577,7 +591,10 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let topo = convert_node_topology(build_node_topology(&snap));
+        let topo =
+            tokio::task::spawn_blocking(move || convert_node_topology(build_node_topology(&snap)))
+                .await
+                .map_err(|e| AppError::internal(format!("node topology task failed: {e}")))?;
         drop(events.send(CoreEvent::NodeTopologyReady(topo)).await);
         Ok(())
     }
@@ -588,9 +605,12 @@ impl RealCoreBackend {
         limit: usize,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let rows = self
-            .store()
-            .list_audit_entries(cluster_id.as_ref(), limit.clamp(1, 1000))?;
+        let store = Arc::clone(self.store());
+        let rows = tokio::task::spawn_blocking(move || {
+            store.list_audit_entries(cluster_id.as_ref(), limit.clamp(1, 1000))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("audit history task failed: {e}")))??;
         let entries: Vec<AuditHistoryItem> = rows
             .into_iter()
             .map(|r| AuditHistoryItem {
@@ -612,23 +632,30 @@ impl RealCoreBackend {
         label: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let snap = redact_snapshot_for_storage(&self.snapshot_or_empty(&cluster_id));
-        let resource_count: usize = snap.resources_by_kind.values().map(Vec::len).sum();
-        let now_ms = current_epoch_ms();
-        let id = format!("snap-{}-{now_ms}", cluster_id.0);
-        let meta = ConfigSnapshotMeta {
-            id,
-            cluster_id,
-            label: if label.trim().is_empty() {
-                format!("snapshot-{now_ms}")
-            } else {
-                label
-            },
-            resource_count,
-            created_at_epoch_ms: now_ms,
-        };
-        let payload = serde_json::to_string(&snap)?;
-        self.store().save_config_snapshot(&meta, &payload)?;
+        let raw_snap = self.snapshot_or_empty(&cluster_id);
+        let store = Arc::clone(self.store());
+        let meta = tokio::task::spawn_blocking(move || {
+            let snap = redact_snapshot_for_storage(&raw_snap);
+            let resource_count: usize = snap.resources_by_kind.values().map(Vec::len).sum();
+            let now_ms = current_epoch_ms();
+            let id = format!("snap-{}-{now_ms}", cluster_id.0);
+            let meta = ConfigSnapshotMeta {
+                id,
+                cluster_id,
+                label: if label.trim().is_empty() {
+                    format!("snapshot-{now_ms}")
+                } else {
+                    label
+                },
+                resource_count,
+                created_at_epoch_ms: now_ms,
+            };
+            let payload = serde_json::to_string(&snap)?;
+            store.save_config_snapshot(&meta, &payload)?;
+            Ok::<ConfigSnapshotMeta, AppError>(meta)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("save_config_snapshot task failed: {e}")))??;
         drop(events.send(CoreEvent::ConfigSnapshotSaved(meta)).await);
         Ok(())
     }
@@ -638,7 +665,14 @@ impl RealCoreBackend {
         cluster_id: ClusterId,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let snapshots = self.store().list_config_snapshots(&cluster_id, 100)?;
+        let store = Arc::clone(self.store());
+        let cid_bg = cluster_id.clone();
+        let snapshots =
+            tokio::task::spawn_blocking(move || store.list_config_snapshots(&cid_bg, 100))
+                .await
+                .map_err(|e| {
+                    AppError::internal(format!("list_config_snapshots task failed: {e}"))
+                })??;
         drop(
             events
                 .send(CoreEvent::ConfigSnapshotsListed {
@@ -656,19 +690,26 @@ impl RealCoreBackend {
         right_id: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let (left_meta, left_raw) = self
-            .store()
-            .get_config_snapshot(&left_id)?
-            .ok_or_else(|| AppError::not_found(format!("config snapshot `{left_id}` not found")))?;
-        let (right_meta, right_raw) =
-            self.store()
-                .get_config_snapshot(&right_id)?
-                .ok_or_else(|| {
+        let store = Arc::clone(self.store());
+        let diff = tokio::task::spawn_blocking(move || {
+            let (left_meta, left_raw) = store.get_config_snapshot(&left_id)?.ok_or_else(|| {
+                AppError::not_found(format!("config snapshot `{left_id}` not found"))
+            })?;
+            let (right_meta, right_raw) =
+                store.get_config_snapshot(&right_id)?.ok_or_else(|| {
                     AppError::not_found(format!("config snapshot `{right_id}` not found"))
                 })?;
-        let left_snap: ClusterSnapshot = serde_json::from_str(&left_raw)?;
-        let right_snap: ClusterSnapshot = serde_json::from_str(&right_raw)?;
-        let diff = diff_cluster_snapshots(left_meta, &left_snap, right_meta, &right_snap);
+            let left_snap: ClusterSnapshot = serde_json::from_str(&left_raw)?;
+            let right_snap: ClusterSnapshot = serde_json::from_str(&right_raw)?;
+            Ok::<_, AppError>(diff_cluster_snapshots(
+                left_meta,
+                &left_snap,
+                right_meta,
+                &right_snap,
+            ))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("diff_config_snapshots task failed: {e}")))??;
         drop(events.send(CoreEvent::ConfigSnapshotDiffReady(diff)).await);
         Ok(())
     }
@@ -683,8 +724,13 @@ impl RealCoreBackend {
             project.created_at_epoch_ms = now_ms;
         }
         project.updated_at_epoch_ms = now_ms;
-        self.store().upsert_app_project(&project)?;
-        let projects = self.store().list_app_projects()?;
+        let store = Arc::clone(self.store());
+        let projects = tokio::task::spawn_blocking(move || {
+            store.upsert_app_project(&project)?;
+            store.list_app_projects()
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("save_app_project task failed: {e}")))??;
         drop(events.send(CoreEvent::AppProjectsUpdated(projects)).await);
         Ok(())
     }
@@ -693,7 +739,10 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let projects = self.store().list_app_projects()?;
+        let store = Arc::clone(self.store());
+        let projects = tokio::task::spawn_blocking(move || store.list_app_projects())
+            .await
+            .map_err(|e| AppError::internal(format!("list_app_projects task failed: {e}")))??;
         drop(events.send(CoreEvent::AppProjectsUpdated(projects)).await);
         Ok(())
     }
@@ -703,8 +752,13 @@ impl RealCoreBackend {
         project_id: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        self.store().delete_app_project(&project_id)?;
-        let projects = self.store().list_app_projects()?;
+        let store = Arc::clone(self.store());
+        let projects = tokio::task::spawn_blocking(move || {
+            store.delete_app_project(&project_id)?;
+            store.list_app_projects()
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("delete_app_project task failed: {e}")))??;
         drop(events.send(CoreEvent::AppProjectsUpdated(projects)).await);
         Ok(())
     }
@@ -1320,7 +1374,7 @@ impl RealCoreBackend {
         secret_token: Option<clustivo_types::RedactedSecret>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        // Store any secret token strictly in OS Keychain, never plaintext in TOML.
+        // Store any secret token strictly in OS Keychain via `spawn_blocking` (`CONC-14`).
         let effective_token = if let Some(tok) = secret_token
             .map(clustivo_types::RedactedSecret::into_inner)
             .filter(|s| !s.is_empty())
@@ -1329,15 +1383,27 @@ impl RealCoreBackend {
                 .keychain_secret_ref
                 .clone()
                 .unwrap_or_else(|| format!("prom-token-{}", cluster_id.0));
-            self.keychain()
-                .set_secret(CLUSTIVO_KEYCHAIN_SERVICE, &key_ref, &tok)?;
+            let keychain = Arc::clone(self.keychain());
+            let key_ref_bg = key_ref.clone();
+            let tok_bg = tok.clone();
+            tokio::task::spawn_blocking(move || {
+                keychain.set_secret(CLUSTIVO_KEYCHAIN_SERVICE, &key_ref_bg, &tok_bg)
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("keychain store task failed: {e}")))??;
             prom_config.keychain_secret_ref = Some(key_ref);
             Some(tok)
-        } else if let Some(ref key_ref) = prom_config.keychain_secret_ref {
-            self.keychain()
-                .get_secret(CLUSTIVO_KEYCHAIN_SERVICE, key_ref)
-                .ok()
-                .flatten()
+        } else if let Some(key_ref) = prom_config.keychain_secret_ref.clone() {
+            let keychain = Arc::clone(self.keychain());
+            tokio::task::spawn_blocking(move || {
+                keychain
+                    .get_secret(CLUSTIVO_KEYCHAIN_SERVICE, &key_ref)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         };
@@ -1366,7 +1432,11 @@ impl RealCoreBackend {
             tenant_org_id: prom_config.tenant_org_id.clone(),
             allow_insecure_http: prom_config.allow_insecure_http,
         });
-        save_config_atomic(&self.paths(), &cfg)?;
+        let paths = self.paths();
+        let cfg_save = cfg.clone();
+        tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
+            .await
+            .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
         self.replace_in_memory_config(cfg);
 
         drop(
@@ -1390,7 +1460,11 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let report = scan_upgrade_readiness(&snap, &target_version, current_epoch_ms());
+        let report = tokio::task::spawn_blocking(move || {
+            scan_upgrade_readiness(&snap, &target_version, current_epoch_ms())
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("upgrade readiness task failed: {e}")))?;
         drop(events.send(CoreEvent::UpgradeReadinessReady(report)).await);
         Ok(())
     }
@@ -1402,12 +1476,16 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let certs = inspect_tls_certs(
-            &snap,
-            namespace.as_deref(),
-            current_epoch_ms(),
-            DEFAULT_TLS_EXPIRY_WARN_DAYS,
-        );
+        let certs = tokio::task::spawn_blocking(move || {
+            inspect_tls_certs(
+                &snap,
+                namespace.as_deref(),
+                current_epoch_ms(),
+                DEFAULT_TLS_EXPIRY_WARN_DAYS,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("tls certs inspection task failed: {e}")))?;
         drop(
             events
                 .send(CoreEvent::TlsCertsReady { cluster_id, certs })
@@ -1422,7 +1500,10 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let report = analyze_cloud_iam(&snap, current_epoch_ms());
+        let report =
+            tokio::task::spawn_blocking(move || analyze_cloud_iam(&snap, current_epoch_ms()))
+                .await
+                .map_err(|e| AppError::internal(format!("cloud IAM analysis task failed: {e}")))?;
         drop(events.send(CoreEvent::CloudIamReady(report)).await);
         Ok(())
     }
@@ -1444,16 +1525,26 @@ impl RealCoreBackend {
                 expiration_seconds,
             )
             .await?;
-        drop(SafetyGuard::record_action_audit(
-            self.store(),
-            &cluster_id,
-            MutationAction::ExportServiceAccountKubeconfig,
-            &format!("ServiceAccount/{namespace}/{service_account}"),
-            &format!(
-                "Exported ServiceAccount kubeconfig (expiration_seconds={expiration_seconds}, token={REDACTED_MARKER})"
-            ),
-            current_epoch_ms(),
-        ));
+        let store = Arc::clone(self.store());
+        let cid_bg = cluster_id.clone();
+        let obj_ref = format!("ServiceAccount/{namespace}/{service_account}");
+        let detail = format!(
+            "Exported ServiceAccount kubeconfig (expiration_seconds={expiration_seconds}, token={REDACTED_MARKER})"
+        );
+        let now_ms = current_epoch_ms();
+        drop(
+            tokio::task::spawn_blocking(move || {
+                SafetyGuard::record_action_audit(
+                    &store,
+                    &cid_bg,
+                    MutationAction::ExportServiceAccountKubeconfig,
+                    &obj_ref,
+                    &detail,
+                    now_ms,
+                )
+            })
+            .await,
+        );
         drop(
             events
                 .send(CoreEvent::ServiceAccountKubeconfigExported {
@@ -1522,19 +1613,24 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let packs = load_policies_or_default(&self.paths())
-            .map(|f| f.packs)
-            .unwrap_or_default();
-        let pack = packs
-            .into_iter()
-            .find(|p| p.id == pack_id)
-            .or_else(|| {
-                let builtin = default_pod_security_policy_pack();
-                (pack_id.is_empty() || pack_id == builtin.id || pack_id == "default")
-                    .then_some(builtin)
-            })
-            .ok_or_else(|| AppError::not_found(format!("policy pack `{pack_id}` not found")))?;
-        let report = evaluate_policy_pack(&snap, &pack, current_epoch_ms());
+        let paths = self.paths();
+        let report = tokio::task::spawn_blocking(move || {
+            let packs = load_policies_or_default(&paths)
+                .map(|f| f.packs)
+                .unwrap_or_default();
+            let pack = packs
+                .into_iter()
+                .find(|p| p.id == pack_id)
+                .or_else(|| {
+                    let builtin = default_pod_security_policy_pack();
+                    (pack_id.is_empty() || pack_id == builtin.id || pack_id == "default")
+                        .then_some(builtin)
+                })
+                .ok_or_else(|| AppError::not_found(format!("policy pack `{pack_id}` not found")))?;
+            Ok::<_, AppError>(evaluate_policy_pack(&snap, &pack, current_epoch_ms()))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("policy evaluation task failed: {e}")))??;
         drop(events.send(CoreEvent::PolicyEvaluationReady(report)).await);
         Ok(())
     }
@@ -1546,31 +1642,38 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
-        let now_ms = current_epoch_ms();
-        let (suppressed_rule_ids, suppressed_targets) =
-            load_sanitizer_suppressions(self.store(), &cluster_id);
-        let sanitizer = run_sanitizer_with_options(
-            &snap,
-            &SanitizerOptions {
-                now_epoch_ms: now_ms,
-                tls_expiry_warn_days: 30,
-                suppressed_rule_ids,
-                suppressed_targets,
-            },
-        );
-        let mut packs = load_policies_or_default(&self.paths())
-            .map(|f| f.packs)
-            .unwrap_or_default();
-        if packs.is_empty() {
-            packs.push(default_pod_security_policy_pack());
-        }
-        let policy_reports: Vec<_> = packs
-            .iter()
-            .filter(|p| pack_id.as_deref().is_none_or(|wanted| p.id == wanted))
-            .map(|p| evaluate_policy_pack(&snap, p, now_ms))
-            .collect();
-        let refs: Vec<_> = policy_reports.iter().collect();
-        let sarif_json = export_sarif_2_1_0_string(Some(&sanitizer), &refs);
+        let store = Arc::clone(self.store());
+        let paths = self.paths();
+        let cid_bg = cluster_id.clone();
+        let sarif_json = tokio::task::spawn_blocking(move || {
+            let now_ms = current_epoch_ms();
+            let (suppressed_rule_ids, suppressed_targets) =
+                load_sanitizer_suppressions(&store, &cid_bg);
+            let sanitizer = run_sanitizer_with_options(
+                &snap,
+                &SanitizerOptions {
+                    now_epoch_ms: now_ms,
+                    tls_expiry_warn_days: 30,
+                    suppressed_rule_ids,
+                    suppressed_targets,
+                },
+            );
+            let mut packs = load_policies_or_default(&paths)
+                .map(|f| f.packs)
+                .unwrap_or_default();
+            if packs.is_empty() {
+                packs.push(default_pod_security_policy_pack());
+            }
+            let policy_reports: Vec<_> = packs
+                .iter()
+                .filter(|p| pack_id.as_deref().is_none_or(|wanted| p.id == wanted))
+                .map(|p| evaluate_policy_pack(&snap, p, now_ms))
+                .collect();
+            let refs: Vec<_> = policy_reports.iter().collect();
+            export_sarif_2_1_0_string(Some(&sanitizer), &refs)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("SARIF export task failed: {e}")))?;
         drop(
             events
                 .send(CoreEvent::SarifExportReady {
@@ -1619,10 +1722,15 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
         let pricing = self.config().pricing;
-        let mut recommendations = compute_rightsizing_recommendations(&[&snap], &pricing);
-        if let Some(ref ns) = namespace {
-            recommendations.retain(|r| &r.namespace == ns);
-        }
+        let recommendations = tokio::task::spawn_blocking(move || {
+            let mut recs = compute_rightsizing_recommendations(&[&snap], &pricing);
+            if let Some(ref ns) = namespace {
+                recs.retain(|r| &r.namespace == ns);
+            }
+            recs
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("rightsizing task failed: {e}")))?;
         drop(
             events
                 .send(CoreEvent::RightsizingReady {
@@ -1689,7 +1797,11 @@ impl RealCoreBackend {
         let mut cfg = self.config();
         if !cfg.kubeconfig_paths.contains(&path_str) {
             cfg.kubeconfig_paths.push(path_str.clone());
-            save_config_atomic(&self.paths(), &cfg)?;
+            let paths = self.paths();
+            let cfg_save = cfg.clone();
+            tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
+                .await
+                .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
             self.replace_in_memory_config(cfg);
         }
         drop(
@@ -1710,8 +1822,12 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let home = resolve_user_home_dir();
-        let hosts = parse_ssh_config_hosts(&home);
+        let hosts = tokio::task::spawn_blocking(|| {
+            let home = resolve_user_home_dir();
+            parse_ssh_config_hosts(&home)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("ssh config parse task failed: {e}")))?;
         drop(events.send(CoreEvent::SshConfigHostsListed(hosts)).await);
         Ok(())
     }
@@ -1722,7 +1838,12 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let entries = self.cached_catalog_entries();
         let snap_map = self.snapshot_map_clone();
-        let detected = detect_local_dev_clusters(&entries, &snap_map);
+        let detected =
+            tokio::task::spawn_blocking(move || detect_local_dev_clusters(&entries, &snap_map))
+                .await
+                .map_err(|e| {
+                    AppError::internal(format!("local dev cluster detection task failed: {e}"))
+                })?;
         drop(
             events
                 .send(CoreEvent::LocalDevClustersListed(detected))
@@ -1740,7 +1861,10 @@ impl RealCoreBackend {
         confirmation_name: Option<String>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let plugins = load_plugins(&self.paths())?;
+        let paths = self.paths();
+        let plugins = tokio::task::spawn_blocking(move || load_plugins(&paths))
+            .await
+            .map_err(|e| AppError::internal(format!("load_plugins task failed: {e}")))??;
         let def = plugins
             .into_iter()
             .find(|p| p.id == plugin_id)
@@ -1773,18 +1897,27 @@ impl RealCoreBackend {
         )
         .await?;
         if def.confirm
-            && let Some(ref cid) = effective_cid
+            && let Some(cid) = effective_cid
         {
-            drop(SafetyGuard::record_action_audit(
-                self.store(),
-                cid,
-                MutationAction::ApplyYaml {
-                    force_conflicts: false,
-                },
-                &format!("Plugin/{}", def.id),
-                &format!("Executed plugin `{}` (exit={})", def.name, result.exit_code),
-                current_epoch_ms(),
-            ));
+            let store = Arc::clone(self.store());
+            let obj_ref = format!("Plugin/{}", def.id);
+            let detail = format!("Executed plugin `{}` (exit={})", def.name, result.exit_code);
+            let now_ms = current_epoch_ms();
+            drop(
+                tokio::task::spawn_blocking(move || {
+                    SafetyGuard::record_action_audit(
+                        &store,
+                        &cid,
+                        MutationAction::ApplyYaml {
+                            force_conflicts: false,
+                        },
+                        &obj_ref,
+                        &detail,
+                        now_ms,
+                    )
+                })
+                .await,
+            );
         }
         drop(events.send(CoreEvent::PluginActionCompleted(result)).await);
         Ok(())
@@ -1796,8 +1929,13 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let cfg = self.config();
-        let (bundle, toml_content) =
-            export_workspace_preset(&name, &cfg, &self.paths(), self.store(), current_epoch_ms())?;
+        let paths = self.paths();
+        let store = Arc::clone(self.store());
+        let (bundle, toml_content) = tokio::task::spawn_blocking(move || {
+            export_workspace_preset(&name, &cfg, &paths, &store, current_epoch_ms())
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("export_workspace_preset task failed: {e}")))??;
         drop(
             events
                 .send(CoreEvent::WorkspacePresetExported {
@@ -1815,8 +1953,15 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let mut cfg = self.config();
-        let (bundle, summary) =
-            import_workspace_preset(&toml_content, &mut cfg, &self.paths(), self.store(), true)?;
+        let paths = self.paths();
+        let store = Arc::clone(self.store());
+        let (cfg, bundle, summary) = tokio::task::spawn_blocking(move || {
+            let (bundle, summary) =
+                import_workspace_preset(&toml_content, &mut cfg, &paths, &store, true)?;
+            Ok::<_, AppError>((cfg, bundle, summary))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("import_workspace_preset task failed: {e}")))??;
         self.replace_in_memory_config(cfg);
         drop(
             events
@@ -1856,19 +2001,28 @@ impl RealCoreBackend {
             .as_ref()
             .and_then(|cid| self.cached_snapshot(cid));
 
-        // Prepare isolated ephemeral read-only kubeconfig if targeting a connected cluster.
-        let scoped_kc = effective_cid.as_ref().and_then(|cid| {
+        // Prepare isolated ephemeral read-only kubeconfig via `spawn_blocking` (`CONC-14`).
+        let scoped_kc_spec = effective_cid.as_ref().and_then(|cid| {
             let sess = self.pool.session(cid).ok()?;
-            create_scoped_agent_kubeconfig(
-                cid,
-                &sess.server_url,
+            Some((
+                cid.clone(),
+                sess.server_url.clone(),
                 sess.ca_data_base64(),
                 context_key.as_ref().and_then(|k| k.namespace.clone()),
-            )
-            .ok()
+            ))
         });
+        let scoped_kc = if let Some((cid, server_url, ca_b64, ns)) = scoped_kc_spec {
+            tokio::task::spawn_blocking(move || {
+                create_scoped_agent_kubeconfig(&cid, &server_url, ca_b64, ns).ok()
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
 
-        match run_ai_prompt(
+        match run_ai_prompt_with_keychain_arc(
             &session_id,
             &agent_id,
             &prompt,
@@ -1876,7 +2030,7 @@ impl RealCoreBackend {
             snapshot.as_ref(),
             context_key.as_ref(),
             &cfg.ai_config,
-            self.keychain().as_ref(),
+            Arc::clone(self.keychain()),
             scoped_kc.as_ref(),
         )
         .await
@@ -1965,7 +2119,7 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let status = self.mcp_server().stop();
+        let status = self.mcp_server().stop_async().await;
         drop(events.send(CoreEvent::McpServerStatus(status)).await);
         Ok(())
     }
@@ -1986,7 +2140,13 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let extensions = discover_wasm_extension_summaries(&self.paths());
+        let paths = self.paths();
+        let extensions =
+            tokio::task::spawn_blocking(move || discover_wasm_extension_summaries(&paths))
+                .await
+                .map_err(|e| {
+                    AppError::internal(format!("wasm extensions discovery task failed: {e}"))
+                })?;
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
@@ -2001,15 +2161,22 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let normalized = normalize_keymap_bindings(bindings);
-        save_keymaps_atomic(
-            &self.paths(),
-            &KeymapsFile {
-                keymaps: normalized.clone(),
-            },
-        )?;
-        let json_payload = serde_json::to_string(&normalized)?;
-        self.store()
-            .set_kv_json("keymaps", &json_payload, current_epoch_ms())?;
+        let paths = self.paths();
+        let store = Arc::clone(self.store());
+        let to_save = normalized.clone();
+        tokio::task::spawn_blocking(move || {
+            save_keymaps_atomic(
+                &paths,
+                &KeymapsFile {
+                    keymaps: to_save.clone(),
+                },
+            )?;
+            let json_payload = serde_json::to_string(&to_save)?;
+            store.set_kv_json("keymaps", &json_payload, current_epoch_ms())?;
+            Ok::<(), AppError>(())
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("save_keymaps task failed: {e}")))??;
         drop(
             events
                 .send(CoreEvent::KeymapsLoaded {
@@ -2024,14 +2191,21 @@ impl RealCoreBackend {
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let file = load_keymaps_or_default(&self.paths())?;
-        let bindings = if !file.keymaps.is_empty() {
-            file.keymaps
-        } else if let Some(raw) = self.store().get_kv_json("keymaps")? {
-            serde_json::from_str::<Vec<KeymapBinding>>(&raw).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let paths = self.paths();
+        let store = Arc::clone(self.store());
+        let bindings = tokio::task::spawn_blocking(move || {
+            let file = load_keymaps_or_default(&paths)?;
+            let bindings = if !file.keymaps.is_empty() {
+                file.keymaps
+            } else if let Some(raw) = store.get_kv_json("keymaps")? {
+                serde_json::from_str::<Vec<KeymapBinding>>(&raw).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Ok::<Vec<KeymapBinding>, AppError>(bindings)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("load_keymaps task failed: {e}")))??;
         drop(events.send(CoreEvent::KeymapsLoaded { bindings }).await);
         Ok(())
     }
@@ -2383,8 +2557,12 @@ impl RealCoreBackend {
         let _: Value = serde_json::from_str(&state_json).map_err(|err| {
             AppError::validation(format!("invalid UI workspace state JSON: {err}"))
         })?;
-        self.store()
-            .save_ui_workspace_state(&cluster_id, &state_json, current_epoch_ms())?;
+        let store = Arc::clone(self.store());
+        tokio::task::spawn_blocking(move || {
+            store.save_ui_workspace_state(&cluster_id, &state_json, current_epoch_ms())
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("save_ui_workspace_state task failed: {e}")))??;
         Ok(())
     }
 
@@ -2393,7 +2571,14 @@ impl RealCoreBackend {
         cluster_id: ClusterId,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let state_json = self.store().load_ui_workspace_state(&cluster_id)?;
+        let store = Arc::clone(self.store());
+        let cid_bg = cluster_id.clone();
+        let state_json =
+            tokio::task::spawn_blocking(move || store.load_ui_workspace_state(&cid_bg))
+                .await
+                .map_err(|e| {
+                    AppError::internal(format!("load_ui_workspace_state task failed: {e}"))
+                })??;
         drop(
             events
                 .send(CoreEvent::UiWorkspaceStateLoaded {

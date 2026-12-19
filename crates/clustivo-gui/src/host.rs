@@ -2,24 +2,25 @@
 //! and live desktop `RuneAppState` execution, plus global keyboard shortcuts and `App` boot.
 
 #[cfg(feature = "rune-ui")]
+use std::collections::HashSet;
+#[cfg(feature = "rune-ui")]
+use std::path::PathBuf;
+#[cfg(feature = "rune-ui")]
 use std::sync::Arc;
 #[cfg(feature = "rune-ui")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(feature = "rune-ui")]
 use clustivo_core::CoreBackend;
 #[cfg(feature = "rune-ui")]
-use clustivo_platform::{
-    copy_to_clipboard, copy_to_clipboard_with_auto_clear, open_external_url, validate_external_url,
-    write_export_file_atomic,
-};
+use clustivo_platform::validate_external_url;
 #[cfg(feature = "rune-ui")]
 use clustivo_types::{
-    AiSessionId, AppProject, AppProjectSelector, CoreCommand, EphemeralContainerSpec,
-    HttpBenchmarkSpec, KeymapBinding, LogStreamId, LogStreamSpec, LogTarget, NodeTaintLabelPatch,
-    NodeTaintSpec, PortForwardId, PortForwardSpec, PortForwardTarget, PromQlQuerySpec,
-    ResourceKindRef, SecretPatchEntry, SweepAllFilter, TerminalSessionId, TerminalSize,
-    TerminalTarget,
+    AiSessionId, AppProject, AppProjectSelector, ClusterConnectionState, ClusterId, CoreCommand,
+    EphemeralContainerSpec, HttpBenchmarkSpec, KeymapBinding, LogStreamId, LogStreamSpec,
+    LogTarget, NodeTaintLabelPatch, NodeTaintSpec, PortForwardId, PortForwardSpec,
+    PortForwardTarget, PromQlQuerySpec, ResourceKindRef, SecretPatchEntry, SweepAllFilter,
+    TerminalSessionId, TerminalSize, TerminalTarget,
 };
 #[cfg(feature = "rune-ui")]
 use rune::{
@@ -45,13 +46,55 @@ const WAKE_AGE_TICK: WakeKey = WakeKey::new(1);
 #[cfg(feature = "rune-ui")]
 const WAKE_TOAST_PRUNE: WakeKey = WakeKey::new(2);
 #[cfg(feature = "rune-ui")]
-const WAKE_UPDATE_CHECK: WakeKey = WakeKey::new(3);
+pub(crate) const WAKE_UPDATE_CHECK: WakeKey = WakeKey::new(3);
 #[cfg(feature = "rune-ui")]
-const WAKE_YAML_VALIDATE: WakeKey = WakeKey::new(4);
+pub(crate) const WAKE_YAML_VALIDATE: WakeKey = WakeKey::new(4);
 #[cfg(feature = "rune-ui")]
-const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
+pub(crate) const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
 #[cfg(feature = "rune-ui")]
-const UPDATE_CHECK_INTERVAL_MS: i64 = 12 * 60 * 60 * 1_000;
+const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
+#[cfg(feature = "rune-ui")]
+const YAML_VALIDATE_DEBOUNCE: Duration = Duration::from_millis(500);
+
+/// Computes the remaining delay before the next periodic update check using monotonic [`Instant`]
+/// clocks so 5 s `WAKE_AGE_TICK` polls never push `WAKE_UPDATE_CHECK` forward by a full 12 hours
+/// (`CONC-20`). Returns `None` when an update check is due immediately.
+#[cfg(feature = "rune-ui")]
+#[must_use]
+pub(crate) fn compute_next_update_check_delay(
+    last_check: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    let Some(last) = last_check else {
+        return Some(UPDATE_CHECK_INTERVAL);
+    };
+    let elapsed = now.saturating_duration_since(last);
+    if elapsed >= UPDATE_CHECK_INTERVAL {
+        None
+    } else {
+        let remaining = UPDATE_CHECK_INTERVAL.saturating_sub(elapsed);
+        Some(remaining.max(Duration::from_secs(1)))
+    }
+}
+
+/// Blocking OS side-effect queued from the Rune UI thread for execution on Tokio
+/// `spawn_blocking` workers (`CONC-07`).
+#[cfg(feature = "rune-ui")]
+pub(crate) enum PendingOsIo {
+    ClipboardCopy {
+        label: String,
+        content: String,
+        sensitive: bool,
+    },
+    OpenUrl {
+        url: String,
+    },
+    ExportFile {
+        source: String,
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
+}
 
 /// Shared host contract implemented by both [`GuiState`] (headless tests) and [`RuneAppState`]
 /// (live desktop app) so all views are 100% generic and testable without a GPU.
@@ -155,6 +198,9 @@ pub struct RuneAppState {
     pub field_menu: Option<FieldMenuRequest>,
     pub tray_overlay: Option<OverlayHandle<TrayQuickSwitcherState>>,
     pub visible: bool,
+    pub(crate) pending_hydration_watches: HashSet<ClusterId>,
+    pub(crate) pending_table_watches: HashSet<ClusterId>,
+    pub(crate) shutdown_done: bool,
 }
 
 #[cfg(feature = "rune-ui")]
@@ -175,7 +221,109 @@ impl RuneAppState {
             field_menu: None,
             tray_overlay,
             visible: true,
+            pending_hydration_watches: HashSet::new(),
+            pending_table_watches: HashSet::new(),
+            shutdown_done: false,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_tasks(gui: GuiState, tasks: GuiTaskManager) -> Self {
+        Self {
+            gui,
+            tasks,
+            popup_menu: None,
+            field_menu: None,
+            tray_overlay: None,
+            visible: true,
+            pending_hydration_watches: HashSet::new(),
+            pending_table_watches: HashSet::new(),
+            shutdown_done: false,
+        }
+    }
+
+    #[must_use]
+    pub fn has_pending_post_connect(&self, cid: &ClusterId) -> bool {
+        self.pending_hydration_watches.contains(cid) || self.pending_table_watches.contains(cid)
+    }
+
+    /// Fans out dedicated long-lived resource watches AFTER `ConnectCluster` succeeds so
+    /// streaming `WatchResourceKind` loops never starve finite metadata hydration (`CONC-04`)
+    /// and `SelectCluster` never races watches ahead of cluster connect (`CONC-09`).
+    pub fn on_cluster_connected(&mut self, cid: &ClusterId) {
+        let ns = self.gui.selected_single_namespace();
+        let active_kind = self.gui.active_kind.clone();
+        if self.pending_hydration_watches.remove(cid) {
+            self.pending_table_watches.remove(cid);
+            let active_key = active_kind.canonical_key();
+            let table_clusters = if self.gui.active_cluster.as_ref() == Some(cid) {
+                self.gui.active_table_clusters()
+            } else {
+                vec![cid.clone()]
+            };
+            self.tasks.spawn_commands(
+                TaskSlot::ActiveTableWatch(active_key.clone()),
+                SpawnPolicy::ReplacePrevious,
+                vec![CoreCommand::WatchResourceKind {
+                    cluster_ids: table_clusters,
+                    kind: active_kind,
+                    namespace: ns.clone(),
+                }],
+            );
+            for (kind, kind_ns) in [
+                (ResourceKindRef::deployment(), ns.clone()),
+                (ResourceKindRef::service(), ns.clone()),
+                (ResourceKindRef::node(), None),
+            ] {
+                let canonical = kind.canonical_key();
+                if canonical == active_key {
+                    continue;
+                }
+                self.tasks.spawn_commands(
+                    TaskSlot::ResourceWatch(cid.clone(), canonical),
+                    SpawnPolicy::ReplacePrevious,
+                    vec![CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![cid.clone()],
+                        kind,
+                        namespace: kind_ns,
+                    }],
+                );
+            }
+        } else if self.pending_table_watches.remove(cid) {
+            let table_clusters = self.gui.active_table_clusters();
+            self.tasks.spawn_commands(
+                TaskSlot::ActiveTableWatch(active_kind.canonical_key()),
+                SpawnPolicy::ReplacePrevious,
+                vec![CoreCommand::WatchResourceKind {
+                    cluster_ids: if table_clusters.is_empty() {
+                        vec![cid.clone()]
+                    } else {
+                        table_clusters
+                    },
+                    kind: active_kind,
+                    namespace: ns,
+                }],
+            );
+        }
+        self.gui.active_task_count = self.tasks.active_count();
+    }
+
+    /// Cancels all GUI tasks and awaits bounded `CoreBackend::shutdown()` (3 s timeout) so
+    /// privileged debug pods, SSH tunnels, local PTYs, ephemeral kubeconfigs, MCP listeners,
+    /// and SQLite WAL checkpoints complete cleanly on app quit (`CONC-06`).
+    pub fn shutdown_blocking(&mut self) {
+        if self.shutdown_done {
+            return;
+        }
+        self.shutdown_done = true;
+        self.tasks.cancel_all();
+        let backend = Arc::clone(self.tasks.backend());
+        let rt = self.tasks.rt_handle().clone();
+        drop(rt.block_on(tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.shutdown(),
+        )));
     }
 
     pub fn sync_tray_overlay(&self) {
@@ -218,6 +366,7 @@ impl RuneAppState {
                 CoreCommand::ListAppProjects,
             ],
         );
+        self.tasks.spawn_catalog_watcher();
         self.tasks.spawn_commands(
             TaskSlot::AuditLoad,
             SpawnPolicy::ReplacePrevious,
@@ -243,6 +392,7 @@ impl RuneAppState {
         );
         if self.gui.config.update_settings.auto_check {
             self.gui.last_periodic_update_check_ms = now_epoch_ms();
+            self.gui.last_periodic_update_check_instant = Some(Instant::now());
             self.tasks.spawn_commands(
                 TaskSlot::Updater,
                 SpawnPolicy::IgnoreIfRunning,
@@ -259,9 +409,12 @@ impl RuneAppState {
         self.sync_tray_overlay();
     }
 
+    /// Hydrates a cluster with ONLY finite sequential handshake commands in
+    /// `TaskSlot::ClusterConnect(cid)`; long-lived streaming `WatchResourceKind` loops are
+    /// spawned in dedicated per-kind slots once `ConnectCluster` completes (`CONC-04`).
     pub fn hydrate_cluster(&mut self, cid: clustivo_types::ClusterId) {
         let ns = self.gui.selected_single_namespace();
-        let active_kind = self.gui.active_kind.clone();
+        self.pending_hydration_watches.insert(cid.clone());
         self.tasks.spawn_commands(
             TaskSlot::ClusterConnect(cid.clone()),
             SpawnPolicy::ReplacePrevious,
@@ -275,26 +428,6 @@ impl RuneAppState {
                 CoreCommand::EvaluateRbac {
                     cluster_id: cid.clone(),
                     namespace: ns.clone(),
-                },
-                CoreCommand::WatchResourceKind {
-                    cluster_ids: vec![cid.clone()],
-                    kind: active_kind,
-                    namespace: ns.clone(),
-                },
-                CoreCommand::WatchResourceKind {
-                    cluster_ids: vec![cid.clone()],
-                    kind: ResourceKindRef::deployment(),
-                    namespace: ns.clone(),
-                },
-                CoreCommand::WatchResourceKind {
-                    cluster_ids: vec![cid.clone()],
-                    kind: ResourceKindRef::service(),
-                    namespace: ns.clone(),
-                },
-                CoreCommand::WatchResourceKind {
-                    cluster_ids: vec![cid.clone()],
-                    kind: ResourceKindRef::node(),
-                    namespace: None,
                 },
                 CoreCommand::InspectTlsCerts {
                     cluster_id: cid.clone(),
@@ -362,7 +495,7 @@ fn perform_clipboard_copy(
     label: &str,
     content: &str,
     sensitive: bool,
-    live_os_io: bool,
+    os_io: Option<&mut Vec<PendingOsIo>>,
 ) {
     // Never retain sensitive secret values in long-lived GUI state (`SEC-16`).
     if sensitive {
@@ -370,42 +503,13 @@ fn perform_clipboard_copy(
     } else {
         gui.last_clipboard_text = Some(content.to_owned());
     }
-    if live_os_io {
-        let res = if sensitive {
-            if tokio::runtime::Handle::try_current().is_ok() {
-                copy_to_clipboard_with_auto_clear(content, Duration::from_secs(30)).map(|_| ())
-            } else {
-                copy_to_clipboard(content).map(|()| {
-                    drop(
-                        std::thread::Builder::new()
-                            .name("clustivo-clipboard-clear".to_owned())
-                            .spawn(|| {
-                                std::thread::sleep(Duration::from_secs(30));
-                                drop(copy_to_clipboard(""));
-                            }),
-                    );
-                })
-            }
-        } else {
-            copy_to_clipboard(content)
-        };
-        match res {
-            Ok(()) => {
-                let msg = if sensitive {
-                    format!("Copied {label} (clipboard auto-clears in 30s)")
-                } else {
-                    format!("Copied {label} to clipboard")
-                };
-                gui.push_toast(GuiToastLevel::Success, "Clipboard", msg);
-            }
-            Err(err) => {
-                gui.push_toast(
-                    GuiToastLevel::Warn,
-                    "Clipboard",
-                    format!("Clipboard copy fallback ({err})"),
-                );
-            }
-        }
+    if let Some(queue) = os_io {
+        // Offload clipboard subprocess + generation-safe auto-clear off the Rune UI thread (`CONC-07`).
+        queue.push(PendingOsIo::ClipboardCopy {
+            label: label.to_owned(),
+            content: content.to_owned(),
+            sensitive,
+        });
     } else {
         let msg = if sensitive {
             format!("Copied {label} (auto-clear 30s)")
@@ -417,27 +521,12 @@ fn perform_clipboard_copy(
 }
 
 #[cfg(feature = "rune-ui")]
-fn perform_open_url(gui: &mut GuiState, url: &str, live_os_io: bool) {
+fn perform_open_url(gui: &mut GuiState, url: &str, os_io: Option<&mut Vec<PendingOsIo>>) {
     match validate_external_url(url) {
         Ok(safe) => {
             gui.last_opened_url = Some(safe.clone());
-            if live_os_io {
-                match open_external_url(&safe) {
-                    Ok(()) => {
-                        gui.push_toast(
-                            GuiToastLevel::Info,
-                            "Browser",
-                            format!("Opened {safe} in default browser"),
-                        );
-                    }
-                    Err(err) => {
-                        gui.push_toast(
-                            GuiToastLevel::Warn,
-                            "Browser",
-                            format!("Failed opening browser: {err}"),
-                        );
-                    }
-                }
+            if let Some(queue) = os_io {
+                queue.push(PendingOsIo::OpenUrl { url: safe });
             } else {
                 gui.push_toast(GuiToastLevel::Info, "Browser", format!("Opened {safe}"));
             }
@@ -454,27 +543,16 @@ fn perform_atomic_export(
     source: &str,
     filename: &str,
     bytes: &[u8],
-    live_os_io: bool,
+    os_io: Option<&mut Vec<PendingOsIo>>,
 ) {
     let path = default_export_path(filename);
     gui.last_export_path = Some(path.display().to_string());
-    if live_os_io {
-        match write_export_file_atomic(&path, bytes) {
-            Ok(()) => {
-                gui.push_toast(
-                    GuiToastLevel::Success,
-                    source,
-                    format!("Exported to {}", path.display()),
-                );
-            }
-            Err(err) => {
-                gui.push_toast(
-                    GuiToastLevel::Error,
-                    source,
-                    format!("Export failed: {err}"),
-                );
-            }
-        }
+    if let Some(queue) = os_io {
+        queue.push(PendingOsIo::ExportFile {
+            source: source.to_owned(),
+            path,
+            bytes: bytes.to_vec(),
+        });
     } else {
         gui.push_toast(
             GuiToastLevel::Success,
@@ -495,6 +573,22 @@ pub fn apply_action_local_with_io(
     action: GuiAction,
     live_os_io: bool,
 ) -> Vec<(TaskSlot, SpawnPolicy, CoreCommand)> {
+    let mut dummy_io = Vec::new();
+    let io_opt = if live_os_io {
+        Some(&mut dummy_io)
+    } else {
+        None
+    };
+    apply_action_local_inner(gui, tx, action, io_opt)
+}
+
+#[cfg(feature = "rune-ui")]
+fn apply_action_local_inner(
+    gui: &mut GuiState,
+    tx: &mut Tx,
+    action: GuiAction,
+    mut os_io: Option<&mut Vec<PendingOsIo>>,
+) -> Vec<(TaskSlot, SpawnPolicy, CoreCommand)> {
     let mut cmds = Vec::new();
     match action {
         GuiAction::SelectCluster(cid) => {
@@ -512,25 +606,33 @@ pub fn apply_action_local_with_io(
                     ));
                 }
             }
+            let already_connected = gui.clusters.get(&cid).is_some_and(|c| {
+                matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+            });
             gui.select_cluster_local(cid.clone());
             gui.watched_kinds = vec![(cid.clone(), gui.active_kind.clone())];
             let ns = gui.selected_single_namespace();
-            cmds.push((
-                TaskSlot::ClusterConnect(cid.clone()),
-                SpawnPolicy::ReplacePrevious,
-                CoreCommand::ConnectCluster {
-                    cluster_id: cid.clone(),
-                },
-            ));
-            cmds.push((
-                TaskSlot::ResourceWatch(cid.clone(), gui.active_kind.canonical_key()),
-                SpawnPolicy::ReplacePrevious,
-                CoreCommand::WatchResourceKind {
-                    cluster_ids: vec![cid.clone()],
-                    kind: gui.active_kind.clone(),
-                    namespace: ns,
-                },
-            ));
+            if already_connected {
+                cmds.push((
+                    TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![cid.clone()],
+                        kind: gui.active_kind.clone(),
+                        namespace: ns,
+                    },
+                ));
+            } else {
+                // Chain WatchResourceKind after ConnectCluster succeeds (never race in parallel
+                // against an unconnected cluster, `CONC-09`).
+                cmds.push((
+                    TaskSlot::ClusterConnect(cid.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ConnectCluster {
+                        cluster_id: cid.clone(),
+                    },
+                ));
+            }
             cmds.push((
                 TaskSlot::WorkspaceState,
                 SpawnPolicy::ReplacePrevious,
@@ -571,7 +673,7 @@ pub fn apply_action_local_with_io(
                 .map(|c| (c.clone(), gui.active_kind.clone()))
                 .collect();
             cmds.push((
-                TaskSlot::ResourceWatch(cid, gui.active_kind.canonical_key()),
+                TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
                     cluster_ids,
@@ -604,9 +706,9 @@ pub fn apply_action_local_with_io(
         GuiAction::SelectNamespace(scope) => {
             gui.set_namespace_scope(scope);
             gui.ns_picker_open = false;
-            if let Some(cid) = gui.active_cluster.clone() {
+            if gui.active_cluster.is_some() {
                 cmds.push((
-                    TaskSlot::ResourceWatch(cid, gui.active_kind.canonical_key()),
+                    TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids: gui.active_table_clusters(),
@@ -618,9 +720,9 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::TogglePreviousNamespace => {
             gui.toggle_previous_namespace();
-            if let Some(cid) = gui.active_cluster.clone() {
+            if gui.active_cluster.is_some() {
                 cmds.push((
-                    TaskSlot::ResourceWatch(cid, gui.active_kind.canonical_key()),
+                    TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids: gui.active_table_clusters(),
@@ -670,7 +772,7 @@ pub fn apply_action_local_with_io(
                 );
                 let is_custom = kind.category == clustivo_types::ResourceCategory::Custom;
                 cmds.push((
-                    TaskSlot::ResourceWatch(first.clone(), kind.canonical_key()),
+                    TaskSlot::ActiveTableWatch(kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids,
@@ -1153,7 +1255,13 @@ pub fn apply_action_local_with_io(
                 now_epoch_ms()
             );
             gui.logs.exported_hint = Some(format!("Exported {} lines", gui.logs.lines.len()));
-            perform_atomic_export(gui, "Logs Export", &fname, body.as_bytes(), live_os_io);
+            perform_atomic_export(
+                gui,
+                "Logs Export",
+                &fname,
+                body.as_bytes(),
+                os_io.as_deref_mut(),
+            );
         }
         GuiAction::OpenTerminalForPod { key } => {
             if let Some(reason) =
@@ -1265,6 +1373,8 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::SelectTerminalTab(session_id) => {
             gui.terminal.active_session_id = Some(session_id.clone());
+            gui.terminal.snapshot = gui.terminal.snapshots_by_session.get(&session_id).cloned();
+            gui.terminal.closed_reason = None;
             if let Some(meta) = gui
                 .terminal
                 .sessions
@@ -1433,7 +1543,7 @@ pub fn apply_action_local_with_io(
             ));
         }
         GuiAction::CopyPortForwardUrl(url) => {
-            perform_clipboard_copy(gui, "Port-Forward URL", &url, false, live_os_io);
+            perform_clipboard_copy(gui, "Port-Forward URL", &url, false, os_io.as_deref_mut());
         }
         GuiAction::SetTopologyLayout(layout) => {
             gui.topology_layout = layout;
@@ -1777,7 +1887,8 @@ pub fn apply_action_local_with_io(
                 if let Some(item) = items.get(gui.palette_selected_idx).cloned() {
                     gui.palette_mode = None;
                     gui.palette_query.clear();
-                    let nested = apply_action_local(gui, tx, item.action);
+                    let nested =
+                        apply_action_local_inner(gui, tx, item.action, os_io.as_deref_mut());
                     cmds.extend(nested);
                 }
             }
@@ -1990,10 +2101,10 @@ pub fn apply_action_local_with_io(
             text,
             sensitive,
         } => {
-            perform_clipboard_copy(gui, &label, &text, sensitive, live_os_io);
+            perform_clipboard_copy(gui, &label, &text, sensitive, os_io.as_deref_mut());
         }
         GuiAction::OpenExternalUrl(url) | GuiAction::OpenPortForwardBrowser(url) => {
-            perform_open_url(gui, &url, live_os_io);
+            perform_open_url(gui, &url, os_io.as_deref_mut());
         }
         GuiAction::SaveYamlToFile => {
             let content = if gui.inspector.yaml_editing {
@@ -2021,7 +2132,13 @@ pub fn apply_action_local_with_io(
                 } else {
                     "Save YAML"
                 };
-                perform_atomic_export(gui, source, &name, formatted.as_bytes(), live_os_io);
+                perform_atomic_export(
+                    gui,
+                    source,
+                    &name,
+                    formatted.as_bytes(),
+                    os_io.as_deref_mut(),
+                );
             }
         }
         GuiAction::CopyRawLogs => {
@@ -2032,7 +2149,7 @@ pub fn apply_action_local_with_io(
                 .map(|l| l.plain_text.as_str())
                 .collect::<Vec<_>>()
                 .join("\n");
-            perform_clipboard_copy(gui, "Raw Log Lines", &raw, false, live_os_io);
+            perform_clipboard_copy(gui, "Raw Log Lines", &raw, false, os_io.as_deref_mut());
         }
         GuiAction::ExportCapacity { json } => {
             if json {
@@ -2042,7 +2159,7 @@ pub fn apply_action_local_with_io(
                     "Capacity Export",
                     &format!("capacity-{}.json", now_epoch_ms()),
                     &bytes,
-                    live_os_io,
+                    os_io.as_deref_mut(),
                 );
             } else {
                 let mut csv = String::from(
@@ -2068,7 +2185,7 @@ pub fn apply_action_local_with_io(
                     "Capacity Export",
                     &format!("capacity-{}.csv", now_epoch_ms()),
                     csv.as_bytes(),
-                    live_os_io,
+                    os_io.as_deref_mut(),
                 );
             }
         }
@@ -2085,7 +2202,7 @@ pub fn apply_action_local_with_io(
                             "SARIF Export",
                             &format!("sanitizer-{}.sarif", cid.0),
                             sarif_json.as_bytes(),
-                            live_os_io,
+                            os_io.as_deref_mut(),
                         );
                     } else {
                         cmds.push((
@@ -2108,7 +2225,7 @@ pub fn apply_action_local_with_io(
                         "Sanitizer Export",
                         &format!("sanitizer-{}.json", cid.0),
                         &bytes,
-                        live_os_io,
+                        os_io.as_deref_mut(),
                     );
                 }
             }
@@ -2132,7 +2249,7 @@ pub fn apply_action_local_with_io(
                         "JSONPath Export",
                         &format!("jsonpath-{}.csv", now_epoch_ms()),
                         out.as_bytes(),
-                        live_os_io,
+                        os_io.as_deref_mut(),
                     );
                 } else {
                     let bytes = serde_json::to_vec_pretty(&res).unwrap_or_default();
@@ -2141,7 +2258,7 @@ pub fn apply_action_local_with_io(
                         "JSONPath Export",
                         &format!("jsonpath-{}.json", now_epoch_ms()),
                         &bytes,
-                        live_os_io,
+                        os_io.as_deref_mut(),
                     );
                 }
             }
@@ -2540,7 +2657,7 @@ pub fn apply_action_local_with_io(
                     .as_deref()
                     .unwrap_or(&preview.bytes_base64)
                     .as_bytes();
-                perform_atomic_export(gui, "File Download", fname, bytes, live_os_io);
+                perform_atomic_export(gui, "File Download", fname, bytes, os_io.as_deref_mut());
             }
         }
         GuiAction::CompareResources { left, right } => {
@@ -3414,7 +3531,7 @@ pub fn apply_action_local_with_io(
                     "Topology SVG",
                     "clustivo-topology.svg",
                     svg.as_bytes(),
-                    live_os_io,
+                    os_io.as_deref_mut(),
                 );
             } else {
                 gui.push_toast(
@@ -3440,7 +3557,7 @@ pub fn apply_action_local_with_io(
                             "Topology PNG",
                             "clustivo-topology-snapshot.png",
                             &png_bytes,
-                            live_os_io,
+                            os_io.as_deref_mut(),
                         );
                     }
                     Err(err) => {
@@ -3995,7 +4112,7 @@ pub fn apply_action_local_with_io(
         GuiAction::ImportWorkspacePreset(input) => {
             let trimmed = input.trim();
             if !trimmed.is_empty() {
-                let toml_content = if live_os_io
+                let toml_content = if os_io.is_some()
                     && trimmed.ends_with(".toml")
                     && !trimmed.contains('\n')
                     && std::path::Path::new(trimmed).is_file()
@@ -4084,6 +4201,7 @@ pub fn apply_action_local_with_io(
             gui.update_state = clustivo_types::UpdateState::Checking;
             gui.update_status.state = clustivo_types::UpdateState::Checking;
             gui.last_periodic_update_check_ms = now_epoch_ms();
+            gui.last_periodic_update_check_instant = Some(Instant::now());
             gui.bump_revision();
             cmds.push((
                 TaskSlot::Updater,
@@ -4215,8 +4333,14 @@ pub fn apply_action_local_with_io(
         // Round 2 Closure Actions
         GuiAction::CloseTerminalTab(session_id) => {
             gui.terminal.sessions.retain(|s| s.session_id != session_id);
+            gui.terminal.snapshots_by_session.remove(&session_id);
             if gui.terminal.active_session_id.as_ref() == Some(&session_id) {
                 if let Some(next) = gui.terminal.sessions.first().cloned() {
+                    gui.terminal.snapshot = gui
+                        .terminal
+                        .snapshots_by_session
+                        .get(&next.session_id)
+                        .cloned();
                     gui.terminal.active_session_id = Some(next.session_id);
                     gui.terminal.target_label = next.title;
                     gui.terminal.closed_reason = None;
@@ -4361,6 +4485,9 @@ pub fn apply_action_local_with_io(
             gui.inspector.yaml_editing = true;
             gui.widgets.yaml_editor_edit = rune::TextEdit::new(synced.clone());
             gui.run_yaml_validation(&synced, false, now_epoch_ms());
+            if gui.inspector.yaml_validation_deferred {
+                tx.wake_after_key(WAKE_YAML_VALIDATE, YAML_VALIDATE_DEBOUNCE);
+            }
             gui.push_toast(
                 GuiToastLevel::Success,
                 "Form Sync",
@@ -4766,6 +4893,8 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
     let ns = gui.selected_single_namespace();
     match gui.active_view {
         ActiveView::Catalog => {
+            // Same `(TaskSlot::CatalogMeta, ReplacePrevious)` so `dispatch_live` runs both in a
+            // single sequential batch without clobbering (`CONC-03`).
             cmds.push((
                 TaskSlot::CatalogMeta,
                 SpawnPolicy::ReplacePrevious,
@@ -4773,7 +4902,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             ));
             cmds.push((
                 TaskSlot::CatalogMeta,
-                SpawnPolicy::AlwaysRun,
+                SpawnPolicy::ReplacePrevious,
                 CoreCommand::ListAppProjects,
             ));
         }
@@ -4790,6 +4919,8 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             ));
         }
         ActiveView::Pulse => {
+            // Same `(TaskSlot::MetricsPoll, IgnoreIfRunning)` so `dispatch_live` runs both in a
+            // single sequential batch rather than dropping `PollMetrics` (`CONC-04`).
             cmds.push((
                 TaskSlot::MetricsPoll,
                 SpawnPolicy::IgnoreIfRunning,
@@ -4808,7 +4939,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
         }
         ActiveView::Workloads => {
             cmds.push((
-                TaskSlot::ResourceWatch(cid, gui.active_kind.canonical_key()),
+                TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
                     cluster_ids: gui.active_table_clusters(),
@@ -4997,9 +5128,77 @@ pub fn dispatch_headless(gui: &mut GuiState, tx: &mut Tx, action: GuiAction) {
 /// Live desktop action dispatcher (runs local transitions AND spawns CoreCommands).
 #[cfg(feature = "rune-ui")]
 pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
-    let cmds = apply_action_local_with_io(&mut state.gui, tx, action, true);
+    // Track unconnected SelectCluster targets so WatchResourceKind chains cleanly after
+    // ConnectCluster completes (`CONC-09`).
+    if let GuiAction::SelectCluster(ref cid) = action {
+        let already_connected =
+            state.gui.clusters.get(cid).is_some_and(|c| {
+                matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+            });
+        if !already_connected {
+            state.pending_table_watches.insert(cid.clone());
+        }
+    }
+
+    let mut pending_os_io: Vec<PendingOsIo> = Vec::new();
+    let cmds = apply_action_local_inner(&mut state.gui, tx, action, Some(&mut pending_os_io));
+
+    // Offload OS clipboard, browser, and atomic file export off the Rune UI thread (`CONC-07`).
+    for io_item in pending_os_io {
+        state.tasks.spawn_os_io(io_item);
+    }
+
+    // Group consecutive commands sharing `(slot, policy)` when `policy != AlwaysRun` into a
+    // single sequential `spawn_commands` batch (`CONC-03`, `CONC-04`), route terminal keystrokes
+    // via strict per-session FIFO queues (`CONC-03`), and cancel closing stream/tab slots
+    // immediately (`CONC-22`).
+    let mut batched: Vec<(TaskSlot, SpawnPolicy, Vec<CoreCommand>)> = Vec::new();
     for (slot, policy, cmd) in cmds {
-        state.tasks.spawn_commands(slot, policy, vec![cmd]);
+        match &cmd {
+            CoreCommand::TerminalInput { session_id, data } => {
+                state
+                    .tasks
+                    .send_terminal_input(session_id.clone(), data.clone());
+                continue;
+            }
+            CoreCommand::CloseTerminal { session_id } => {
+                state
+                    .tasks
+                    .cancel_slot(&TaskSlot::Terminal(session_id.clone()));
+            }
+            CoreCommand::StopLogStream { stream_id } => {
+                state
+                    .tasks
+                    .cancel_slot(&TaskSlot::LogStream(stream_id.clone()));
+            }
+            CoreCommand::UnwatchResourceKind { cluster_id, kind } => {
+                let kind_key = kind.canonical_key();
+                state.tasks.cancel_slot(&TaskSlot::ResourceWatch(
+                    cluster_id.clone(),
+                    kind_key.clone(),
+                ));
+                if state.gui.active_kind.canonical_key() != kind_key {
+                    state
+                        .tasks
+                        .cancel_slot(&TaskSlot::ActiveTableWatch(kind_key));
+                }
+            }
+            _ => {}
+        }
+
+        if policy != SpawnPolicy::AlwaysRun
+            && let Some((last_slot, last_policy, last_cmds)) = batched.last_mut()
+            && *last_slot == slot
+            && *last_policy == policy
+        {
+            last_cmds.push(cmd);
+        } else {
+            batched.push((slot, policy, vec![cmd]));
+        }
+    }
+
+    for (slot, policy, group) in batched {
+        state.tasks.spawn_commands(slot, policy, group);
     }
     state.gui.active_task_count = state.tasks.active_count();
     state.sync_tray_overlay();
@@ -5364,8 +5563,8 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
 fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> bool {
     // Deterministic F-17 quit choreography when trampoline handoff is ready (`quitting_for_update`)
     if state.gui.quitting_for_update && state.gui.pending_update_relaunch.is_some() {
-        state.tasks.cancel_all();
         state.gui.pending_update_relaunch = None;
+        state.shutdown_blocking();
         tx.quit();
         // 1.5s failsafe exit watchdog so GPU/event-loop teardown never stalls the trampoline.
         drop(
@@ -5379,47 +5578,71 @@ fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> 
         );
         return true;
     }
-    let now = now_epoch_ms();
+    let now_ms = now_epoch_ms();
+    let now_instant = Instant::now();
     let mut changed = false;
 
-    // Periodic 12-hour F-17 background update check timer (`F-17.2`)
+    // Periodic 12-hour F-17 background update check timer using monotonic `Instant` (`CONC-20`).
     if state.gui.config.update_settings.auto_check {
-        if state.gui.last_periodic_update_check_ms == 0 {
-            state.gui.last_periodic_update_check_ms = now;
-        } else if now.saturating_sub(state.gui.last_periodic_update_check_ms)
-            >= UPDATE_CHECK_INTERVAL_MS
-        {
-            state.gui.last_periodic_update_check_ms = now;
-            state.tasks.spawn_commands(
-                TaskSlot::Updater,
-                SpawnPolicy::IgnoreIfRunning,
-                vec![CoreCommand::CheckForUpdates { force: false }],
-            );
-            state.gui.active_task_count = state.tasks.active_count();
-            changed = true;
+        if state.gui.last_periodic_update_check_instant.is_none() {
+            state.gui.last_periodic_update_check_instant = Some(now_instant);
+            if state.gui.last_periodic_update_check_ms == 0 {
+                state.gui.last_periodic_update_check_ms = now_ms;
+            }
         }
-        tx.wake_after_key(
-            WAKE_UPDATE_CHECK,
-            Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS),
-        );
+        match compute_next_update_check_delay(
+            state.gui.last_periodic_update_check_instant,
+            now_instant,
+        ) {
+            None => {
+                state.gui.last_periodic_update_check_ms = now_ms;
+                state.gui.last_periodic_update_check_instant = Some(now_instant);
+                state.tasks.spawn_commands(
+                    TaskSlot::Updater,
+                    SpawnPolicy::IgnoreIfRunning,
+                    vec![CoreCommand::CheckForUpdates { force: false }],
+                );
+                state.gui.active_task_count = state.tasks.active_count();
+                changed = true;
+                tx.wake_after_key(WAKE_UPDATE_CHECK, UPDATE_CHECK_INTERVAL);
+            }
+            Some(remaining) => {
+                tx.wake_after_key(WAKE_UPDATE_CHECK, remaining);
+            }
+        }
     }
 
-    // Debounced validation for large (>50k-char) YAML drafts (`F-06.3`)
+    // Debounced validation for large (>50k-char) YAML drafts using monotonic `Instant` (`CONC-20`).
     if state.gui.inspector.yaml_validation_deferred {
-        if now.saturating_sub(state.gui.inspector.yaml_last_edit_ms) >= 500 {
+        let elapsed = state
+            .gui
+            .inspector
+            .yaml_last_edit_instant
+            .map(|inst| now_instant.saturating_duration_since(inst))
+            .unwrap_or_else(|| {
+                Duration::from_millis(
+                    now_ms
+                        .saturating_sub(state.gui.inspector.yaml_last_edit_ms)
+                        .max(0) as u64,
+                )
+            });
+        if elapsed >= YAML_VALIDATE_DEBOUNCE {
             let yaml = state.gui.widgets.yaml_editor_edit.text.clone();
-            state.gui.run_yaml_validation(&yaml, true, now);
+            state.gui.run_yaml_validation(&yaml, true, now_ms);
             state.gui.bump_revision();
             changed = true;
         } else {
-            tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(250));
+            let remaining = YAML_VALIDATE_DEBOUNCE
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(50));
+            tx.wake_after_key(WAKE_YAML_VALIDATE, remaining);
         }
     }
 
     if !state.visible {
         return changed;
     }
-    if state.gui.prune_expired_toasts(now) {
+    if state.gui.prune_expired_toasts_monotonic(now_instant) {
         changed = true;
     }
     if !state.gui.toasts.is_empty() {
@@ -5463,12 +5686,15 @@ pub fn view_gui(state: &GuiState, cx: &mut Cx<GuiState>) -> El {
 }
 
 /// Launches the live native Rune desktop application wired to `backend` and `rt_handle`.
+///
+/// Returns cleanly after `app.run()` finishes so all Rust destructors and `rt.shutdown_timeout()`
+/// execute properly (`CONC-06`).
 #[cfg(feature = "rune-ui")]
 pub fn run_gui_with_handle(
     backend: Arc<dyn CoreBackend>,
     rt_handle: tokio::runtime::Handle,
     mut initial_gui: GuiState,
-) -> ! {
+) {
     let initial_scheme = theme_color_scheme(initial_gui.config.theme);
     let mut spec = AppSpec::new(
         "Clustivo",
@@ -5518,8 +5744,12 @@ pub fn run_gui_with_handle(
             if !visible {
                 tx.cancel_wake(WAKE_AGE_TICK);
                 tx.cancel_wake(WAKE_TOAST_PRUNE);
+                tx.cancel_wake(WAKE_YAML_VALIDATE);
             } else {
                 tx.wake_after_key(WAKE_AGE_TICK, Duration::from_secs(1));
+                if s.gui.inspector.yaml_validation_deferred {
+                    tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(100));
+                }
             }
         })
         .on_reopen(|s, _has_visible_windows, tx| {
@@ -5536,7 +5766,7 @@ pub fn run_gui_with_handle(
             CloseResponse::Close
         })
         .on_quit(|s, _tx| {
-            s.tasks.cancel_all();
+            s.shutdown_blocking();
         });
 
     let tray_overlay = app.overlay(
@@ -5576,12 +5806,11 @@ pub fn run_gui_with_handle(
         });
 
     app.run();
-    std::process::exit(0);
 }
 
 /// Launches deterministic headless preview mode (`--list-scenes`, `--scene`, `--snap`, `--tree`).
 #[cfg(feature = "rune-ui")]
-pub fn run_gui_headless_preview() -> ! {
+pub fn run_gui_headless_preview() {
     let mut spec = AppSpec::new(
         "Clustivo",
         (1280.0, 800.0),
@@ -5663,5 +5892,4 @@ pub fn run_gui_headless_preview() -> ! {
         .titlebar(Titlebar::new(38.0))
         .tab_visits_controls(true)
         .run();
-    std::process::exit(0);
 }

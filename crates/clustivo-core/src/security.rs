@@ -4,7 +4,7 @@
 
 use std::fs::OpenOptions;
 use std::io::{ErrorKind as IoErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,6 +23,16 @@ pub const TRIVY_NOT_INSTALLED_CODE: &str = "TrivyNotInstalled";
 
 const TRIVY_SCAN_TIMEOUT: Duration = Duration::from_secs(120);
 static TRIVY_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// RAII cleanup guard ensuring temporary Trivy manifest files are always deleted on drop,
+/// including when the enclosing async task is cancelled (`CONC-16`).
+struct TempManifestGuard(PathBuf);
+
+impl Drop for TempManifestGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
 
 /// Maps a Trivy / Aqua severity string into [`SecuritySeverity`].
 #[must_use]
@@ -92,6 +102,7 @@ pub async fn run_trivy_cli_scan(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
+        let tmp_guard = TempManifestGuard(tmp_path.clone());
         let mut file = opts.open(&tmp_path).map_err(|err| {
             AppError::internal(format!("failed creating temp manifest for trivy: {err}"))
         })?;
@@ -100,11 +111,11 @@ pub async fn run_trivy_cli_scan(
             .and_then(|()| file.flush())
         {
             drop(file);
-            drop(std::fs::remove_file(&tmp_path));
             return Err(AppError::internal(format!(
                 "failed writing temp manifest for trivy: {err}"
             )));
         }
+        drop(file);
         let args = vec![
             "config".to_owned(),
             "--format".to_owned(),
@@ -113,7 +124,7 @@ pub async fn run_trivy_cli_scan(
             "--".to_owned(),
             tmp_path.display().to_string(),
         ];
-        temp_file_path = Some(tmp_path);
+        temp_file_path = Some(tmp_guard);
         (
             args,
             SecurityReportKind::TrivyCliManifest,
@@ -130,7 +141,8 @@ pub async fn run_trivy_cli_scan(
     cmd.args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     if cfg!(target_os = "macos")
         && let Some(path) = resolve_login_shell_path().await
@@ -142,9 +154,7 @@ pub async fn run_trivy_cli_scan(
     let child = match spawn_result {
         Ok(c) => c,
         Err(err) => {
-            if let Some(p) = temp_file_path {
-                drop(std::fs::remove_file(p));
-            }
+            drop(temp_file_path);
             if err.kind() == IoErrorKind::NotFound {
                 return Err(AppError::new(
                     ErrorKind::Unsupported,
@@ -163,9 +173,7 @@ pub async fn run_trivy_cli_scan(
     };
 
     let output = tokio::time::timeout(TRIVY_SCAN_TIMEOUT, child.wait_with_output()).await;
-    if let Some(p) = temp_file_path {
-        drop(std::fs::remove_file(p));
-    }
+    drop(temp_file_path);
 
     let output = output
         .map_err(|_| AppError::internal("trivy scan timed out"))?

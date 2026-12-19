@@ -1,7 +1,7 @@
 //! Internal snapshot, Helm storage discovery, YAML sanitization, and reference helpers
 //! supporting [`crate::real::RealCoreBackend`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -19,9 +19,10 @@ use clustivo_terminal::LogEngine;
 use clustivo_types::{
     AppConfig, AppError, ClusterId, ClusterSnapshot, ExportFormat, GitOpsAppSummary, GitOpsTool,
     HelmReleaseDetail, KeymapBinding, MetricsSeries, ObjectKey, ResourceCategory, ResourceKindRef,
-    ResourceRecord, SecretPatchEntry,
+    ResourceRecord, ResourceUid, SecretPatchEntry,
 };
 use serde_json::Value;
+use tokio_util::sync::CancellationToken;
 
 use crate::mcp::McpDataSource;
 use crate::safety::{REDACTED_MARKER, SafetyGuard, is_sensitive_key};
@@ -46,23 +47,169 @@ pub fn catalog_for_config(config: &AppConfig) -> KubeconfigCatalog {
     }
 }
 
-/// Applies a [`WatchBatch`] delta or reset onto an in-memory [`ClusterSnapshot`].
+/// Per-cluster sharded snapshot carrying an `O(1)` UID-to-index map per canonical kind so
+/// incremental watch batches and resets avoid `O(N^2)` linear scans and global cross-cluster
+/// write-lock contention (`CONC-14`).
+#[derive(Debug, Default)]
+pub(crate) struct ShardedClusterSnapshot {
+    pub snapshot: ClusterSnapshot,
+    pub uid_index: HashMap<String, HashMap<ResourceUid, usize>>,
+}
+
+impl ShardedClusterSnapshot {
+    pub(crate) fn new(snapshot: ClusterSnapshot) -> Self {
+        let mut uid_index = HashMap::new();
+        for (kind_key, records) in &snapshot.resources_by_kind {
+            let mut idx_map = HashMap::with_capacity(records.len());
+            for (pos, rec) in records.iter().enumerate() {
+                idx_map.insert(rec.key.uid.clone(), pos);
+            }
+            uid_index.insert(kind_key.clone(), idx_map);
+        }
+        Self {
+            snapshot,
+            uid_index,
+        }
+    }
+}
+
+/// Per-cluster sharded snapshot map (`CONC-14`): outer `RwLock` is only held briefly for map
+/// lookups/inserts while per-cluster mutations lock only that cluster's `RwLock`.
+pub(crate) type SnapshotShardMap =
+    Arc<RwLock<BTreeMap<ClusterId, Arc<RwLock<ShardedClusterSnapshot>>>>>;
+
+/// RAII guard returned by [`link_cancellation`] that cancels the linked child token on drop so
+/// the bidirectional bridge task exits deterministically without leaking (`CONC-11`).
+pub(crate) struct CancelLinkGuard {
+    linked: CancellationToken,
+}
+
+impl Drop for CancelLinkGuard {
+    fn drop(&mut self) {
+        self.linked.cancel();
+    }
+}
+
+/// Links two [`CancellationToken`]s bidirectionally without leaking a background task:
+/// the bridge exits immediately when EITHER `parent_b` cancels OR the returned child token (or
+/// `parent_a`) cancels (`CONC-05`, `CONC-11`).
+pub(crate) fn link_cancellation(
+    parent_a: &CancellationToken,
+    parent_b: &CancellationToken,
+) -> (CancellationToken, CancelLinkGuard) {
+    let linked = parent_a.child_token();
+    let linked_task = linked.clone();
+    let other = parent_b.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = other.cancelled() => {
+                linked_task.cancel();
+            }
+            () = linked_task.cancelled() => {}
+        }
+    });
+    let guard = CancelLinkGuard {
+        linked: linked.clone(),
+    };
+    (linked, guard)
+}
+
+/// Applies a [`WatchBatch`] delta or reset onto an indexed [`ShardedClusterSnapshot`] in
+/// `O(|batch|)` amortized time (`CONC-14`).
+pub(crate) fn apply_watch_batch_to_indexed_snapshot(
+    entry: &mut ShardedClusterSnapshot,
+    batch: &WatchBatch,
+) {
+    let key = batch.kind.canonical_key();
+    let list = entry
+        .snapshot
+        .resources_by_kind
+        .entry(key.clone())
+        .or_default();
+    let idx_map = entry.uid_index.entry(key).or_default();
+
+    // Defensive resync if external callers mutated `snapshot.resources_by_kind` directly.
+    if idx_map.len() != list.len() {
+        idx_map.clear();
+        idx_map.reserve(list.len());
+        for (pos, rec) in list.iter().enumerate() {
+            idx_map.insert(rec.key.uid.clone(), pos);
+        }
+    }
+
+    if batch.is_reset {
+        list.clear();
+        idx_map.clear();
+        list.reserve(batch.upserts.len());
+        idx_map.reserve(batch.upserts.len());
+        for rec in &batch.upserts {
+            if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                list[pos] = rec.clone();
+            } else {
+                let pos = list.len();
+                idx_map.insert(rec.key.uid.clone(), pos);
+                list.push(rec.clone());
+            }
+        }
+    } else {
+        for del_uid in &batch.deletes {
+            if let Some(pos) = idx_map.remove(del_uid) {
+                list.swap_remove(pos);
+                if pos < list.len() {
+                    idx_map.insert(list[pos].key.uid.clone(), pos);
+                }
+            }
+        }
+        for rec in &batch.upserts {
+            if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                list[pos] = rec.clone();
+            } else {
+                let pos = list.len();
+                idx_map.insert(rec.key.uid.clone(), pos);
+                list.push(rec.clone());
+            }
+        }
+    }
+    entry.snapshot.captured_at_epoch_ms = current_epoch_ms();
+}
+
+/// Applies a [`WatchBatch`] delta or reset onto an in-memory [`ClusterSnapshot`] in `O(N)` time
+/// using UID-indexed lookups (`CONC-14`).
 pub fn apply_watch_batch_to_snapshot(snapshot: &mut ClusterSnapshot, batch: &WatchBatch) {
     let key = batch.kind.canonical_key();
     let list = snapshot.resources_by_kind.entry(key).or_default();
     if batch.is_reset {
         list.clear();
-        list.extend(batch.upserts.iter().cloned());
+        let mut idx_map: HashMap<ResourceUid, usize> = HashMap::with_capacity(batch.upserts.len());
+        list.reserve(batch.upserts.len());
+        for rec in &batch.upserts {
+            if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                list[pos] = rec.clone();
+            } else {
+                let pos = list.len();
+                idx_map.insert(rec.key.uid.clone(), pos);
+                list.push(rec.clone());
+            }
+        }
     } else {
         if !batch.deletes.is_empty() {
             let deleted: HashSet<&str> = batch.deletes.iter().map(|u| u.as_str()).collect();
             list.retain(|rec| !deleted.contains(rec.key.uid.as_str()));
         }
-        for rec in &batch.upserts {
-            if let Some(pos) = list.iter().position(|r| r.key.uid == rec.key.uid) {
-                list[pos] = rec.clone();
-            } else {
-                list.push(rec.clone());
+        if !batch.upserts.is_empty() {
+            let mut idx_map: HashMap<ResourceUid, usize> = HashMap::with_capacity(list.len());
+            for (pos, rec) in list.iter().enumerate() {
+                idx_map.insert(rec.key.uid.clone(), pos);
+            }
+            for rec in &batch.upserts {
+                if let Some(&pos) = idx_map.get(&rec.key.uid) {
+                    list[pos] = rec.clone();
+                } else {
+                    let pos = list.len();
+                    idx_map.insert(rec.key.uid.clone(), pos);
+                    list.push(rec.clone());
+                }
             }
         }
     }
@@ -801,9 +948,10 @@ pub(crate) fn merge_metrics_series(
     out
 }
 
-/// Live [`McpDataSource`] backed by [`crate::real::RealCoreBackend`]'s snapshots & `LogEngine`.
+/// Live [`McpDataSource`] backed by [`crate::real::RealCoreBackend`]'s sharded snapshots &
+/// `LogEngine`.
 pub struct RealMcpDataSource {
-    pub snapshots: Arc<RwLock<BTreeMap<ClusterId, ClusterSnapshot>>>,
+    pub snapshots: SnapshotShardMap,
     pub logs: Arc<LogEngine>,
     pub log_streams: LogStreamIndex,
 }
@@ -818,10 +966,12 @@ impl McpDataSource for RealMcpDataSource {
     }
 
     fn get_snapshot(&self, cluster_id: &ClusterId) -> Option<ClusterSnapshot> {
-        self.snapshots
+        let shard = self
+            .snapshots
             .read()
             .ok()
-            .and_then(|g| g.get(cluster_id).cloned())
+            .and_then(|g| g.get(cluster_id).cloned())?;
+        shard.read().ok().map(|s| s.snapshot.clone())
     }
 
     fn get_recent_logs(&self, cluster_id: &ClusterId, namespace: &str, pod: &str) -> Vec<String> {

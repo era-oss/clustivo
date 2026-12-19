@@ -9,7 +9,7 @@
 //! - Cleanly shuts down all listeners and connections via [`CancellationToken`].
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,22 @@ use crate::safety::SafetyGuard;
 const MAX_MCP_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_MCP_CONCURRENT_CONNECTIONS: usize = 64;
 const DEFAULT_MCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+const MCP_REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
+const MCP_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 static MCP_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct McpRunningHandle {
+    cancel: CancellationToken,
+    accept_task: tokio::task::JoinHandle<()>,
+}
+
+struct ListenerCountGuard(Arc<AtomicUsize>);
+
+impl Drop for ListenerCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Read-only data provider supplying snapshots & logs to the loopback MCP server.
 pub trait McpDataSource: Send + Sync {
@@ -49,6 +64,14 @@ pub struct LocalMcpServer {
     last_error: RwLock<Option<String>>,
     auth_token: RwLock<Option<RedactedSecret>>,
     cancel: RwLock<Option<CancellationToken>>,
+    active_listeners: Arc<AtomicUsize>,
+    lifecycle: tokio::sync::Mutex<Option<McpRunningHandle>>,
+}
+
+impl Drop for LocalMcpServer {
+    fn drop(&mut self) {
+        let _ = self.stop();
+    }
 }
 
 impl std::fmt::Debug for LocalMcpServer {
@@ -78,7 +101,16 @@ impl LocalMcpServer {
             last_error: RwLock::new(None),
             auth_token: RwLock::new(None),
             cancel: RwLock::new(None),
+            active_listeners: Arc::new(AtomicUsize::new(0)),
+            lifecycle: tokio::sync::Mutex::new(None),
         }
+    }
+
+    /// Returns the number of currently active MCP accept-loop listeners (used for lifecycle
+    /// assertions in concurrency regression tests, `CONC-15`).
+    #[must_use]
+    pub fn active_listener_count(&self) -> usize {
+        self.active_listeners.load(Ordering::Acquire)
     }
 
     /// Returns the active bearer authentication token required on MCP HTTP requests (`SEC-13`).
@@ -142,21 +174,50 @@ impl LocalMcpServer {
             ));
         }
 
-        // Stop any existing listener cleanly first.
-        self.stop();
+        // Serialize start/stop transitions and await prior accept-loop exit so TcpListener is
+        // guaranteed dropped before rebinding a fixed port (`CONC-15`).
+        let mut life = self.lifecycle.lock().await;
+        let was_restarting = if let Some(mut prev) = life.take() {
+            prev.cancel.cancel();
+            if tokio::time::timeout(MCP_SHUTDOWN_WAIT_TIMEOUT, &mut prev.accept_task)
+                .await
+                .is_err()
+            {
+                prev.accept_task.abort();
+            }
+            true
+        } else {
+            false
+        };
+        self.clear_runtime_state();
 
-        let listener = TcpListener::bind(("127.0.0.1", config.port))
-            .await
-            .map_err(|e| {
-                let msg = format!(
-                    "failed binding MCP server on 127.0.0.1:{}: {e}",
-                    config.port
-                );
-                if let Ok(mut g) = self.last_error.write() {
-                    *g = Some(msg.clone());
+        // When rebinding a fixed port immediately after stop, tolerate a brief kernel FD-release
+        // window (e.g. concurrent `fork()`-before-`execve()` holding a transient refcount).
+        let mut bind_attempts = 0u8;
+        let listener = loop {
+            match TcpListener::bind(("127.0.0.1", config.port)).await {
+                Ok(l) => break l,
+                Err(e)
+                    if was_restarting
+                        && config.port != 0
+                        && e.kind() == std::io::ErrorKind::AddrInUse
+                        && bind_attempts < 8 =>
+                {
+                    bind_attempts += 1;
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                 }
-                AppError::new(ErrorKind::Network, msg)
-            })?;
+                Err(e) => {
+                    let msg = format!(
+                        "failed binding MCP server on 127.0.0.1:{}: {e}",
+                        config.port
+                    );
+                    if let Ok(mut g) = self.last_error.write() {
+                        *g = Some(msg.clone());
+                    }
+                    return Err(AppError::new(ErrorKind::Network, msg));
+                }
+            }
+        };
         let local_port = listener
             .local_addr()
             .map(|a| a.port())
@@ -191,31 +252,40 @@ impl LocalMcpServer {
         let request_count = Arc::clone(&self.request_count);
         let cfg_arc = Arc::new(config);
         let conn_semaphore = Arc::new(Semaphore::new(MAX_MCP_CONCURRENT_CONNECTIONS));
+        let loop_token = token.clone();
+        self.active_listeners.fetch_add(1, Ordering::AcqRel);
+        let listener_guard = ListenerCountGuard(Arc::clone(&self.active_listeners));
 
-        tokio::spawn(async move {
+        let accept_task = tokio::spawn(async move {
+            let _listener_guard = listener_guard;
             loop {
                 tokio::select! {
-                    () = token.cancelled() => break,
+                    biased;
+                    () = loop_token.cancelled() => break,
                     accepted = listener.accept() => {
                         let Ok((mut stream, _peer)) = accepted else {
                             continue;
                         };
                         let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
-                            drop(
-                                write_http_status_response(
-                                    &mut stream,
-                                    "503 Service Unavailable",
-                                    "{\"error\":\"too many concurrent MCP connections\"}",
-                                )
-                                .await,
-                            );
+                            tokio::select! {
+                                biased;
+                                () = loop_token.cancelled() => break,
+                                _ = tokio::time::timeout(
+                                    MCP_REJECT_WRITE_TIMEOUT,
+                                    write_http_status_response(
+                                        &mut stream,
+                                        "503 Service Unavailable",
+                                        "{\"error\":\"too many concurrent MCP connections\"}",
+                                    ),
+                                ) => {}
+                            }
                             continue;
                         };
                         let ds = Arc::clone(&data_source);
                         let cfg = Arc::clone(&cfg_arc);
                         let clients = Arc::clone(&active_clients);
                         let reqs = Arc::clone(&request_count);
-                        let conn_cancel = token.child_token();
+                        let conn_cancel = loop_token.child_token();
                         let auth = Arc::clone(&auth_secret);
                         tokio::spawn(async move {
                             let _permit = permit;
@@ -238,13 +308,19 @@ impl LocalMcpServer {
                     }
                 }
             }
+            drop(listener);
         });
+
+        *life = Some(McpRunningHandle {
+            cancel: token,
+            accept_task,
+        });
+        drop(life);
 
         Ok(self.status())
     }
 
-    /// Stops the running MCP server listener and cancels active connections.
-    pub fn stop(&self) -> McpServerState {
+    fn clear_runtime_state(&self) {
         if let Ok(mut g) = self.cancel.write()
             && let Some(tok) = g.take()
         {
@@ -255,6 +331,28 @@ impl LocalMcpServer {
         }
         self.running.store(false, Ordering::SeqCst);
         self.bound_port.store(0, Ordering::SeqCst);
+    }
+
+    /// Stops the running MCP server listener asynchronously and awaits accept-loop exit so
+    /// the bound TCP port is released before returning (`CONC-15`).
+    pub async fn stop_async(&self) -> McpServerState {
+        let mut life = self.lifecycle.lock().await;
+        if let Some(mut prev) = life.take() {
+            prev.cancel.cancel();
+            if tokio::time::timeout(MCP_SHUTDOWN_WAIT_TIMEOUT, &mut prev.accept_task)
+                .await
+                .is_err()
+            {
+                prev.accept_task.abort();
+            }
+        }
+        self.clear_runtime_state();
+        self.status()
+    }
+
+    /// Stops the running MCP server listener and cancels active connections synchronously.
+    pub fn stop(&self) -> McpServerState {
+        self.clear_runtime_state();
         self.status()
     }
 }
@@ -361,6 +459,23 @@ fn inspect_http_buffer(buf: &[u8]) -> Option<HttpReadStatus> {
     }
 }
 
+async fn write_http_status_cancellable(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
+) {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => {}
+        _ = tokio::time::timeout(
+            io_timeout,
+            write_http_status_response(stream, status, body),
+        ) => {}
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
     mut stream: TcpStream,
@@ -377,6 +492,7 @@ async fn handle_connection(
     let mut too_large = false;
 
     let read_outcome = tokio::select! {
+        biased;
         () = cancel.cancelled() => return Ok(()),
         res = tokio::time::timeout(io_timeout, async {
             loop {
@@ -412,33 +528,27 @@ async fn handle_connection(
         Ok(Ok(())) => {}
         Ok(Err(err)) => return Err(err),
         Err(_) => {
-            drop(
-                tokio::time::timeout(
-                    io_timeout,
-                    write_http_status_response(
-                        &mut stream,
-                        "408 Request Timeout",
-                        "{\"error\":\"MCP request timed out\"}",
-                    ),
-                )
-                .await,
-            );
+            write_http_status_cancellable(
+                &mut stream,
+                "408 Request Timeout",
+                "{\"error\":\"MCP request timed out\"}",
+                io_timeout,
+                &cancel,
+            )
+            .await;
             return Ok(());
         }
     }
 
     if too_large {
-        drop(
-            tokio::time::timeout(
-                io_timeout,
-                write_http_status_response(
-                    &mut stream,
-                    "413 Payload Too Large",
-                    "{\"error\":\"MCP request exceeds maximum allowed size\"}",
-                ),
-            )
-            .await,
-        );
+        write_http_status_cancellable(
+            &mut stream,
+            "413 Payload Too Large",
+            "{\"error\":\"MCP request exceeds maximum allowed size\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
         return Ok(());
     }
 
@@ -449,17 +559,14 @@ async fn handle_connection(
     let is_http = buf.starts_with(b"POST ") || buf.starts_with(b"GET ");
     let body_str = if is_http {
         let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            drop(
-                tokio::time::timeout(
-                    io_timeout,
-                    write_http_status_response(
-                        &mut stream,
-                        "400 Bad Request",
-                        "{\"error\":\"malformed HTTP headers\"}",
-                    ),
-                )
-                .await,
-            );
+            write_http_status_cancellable(
+                &mut stream,
+                "400 Bad Request",
+                "{\"error\":\"malformed HTTP headers\"}",
+                io_timeout,
+                &cancel,
+            )
+            .await;
             return Ok(());
         };
         let header_text = String::from_utf8_lossy(&buf[..header_end]);
@@ -482,33 +589,27 @@ async fn handle_connection(
 
         // Anti-DNS-rebinding & CSRF checks (`SEC-13`)
         if !host_header.is_some_and(|h| is_allowed_mcp_host(h, bound_port)) {
-            drop(
-                tokio::time::timeout(
-                    io_timeout,
-                    write_http_status_response(
-                        &mut stream,
-                        "403 Forbidden",
-                        "{\"error\":\"disallowed or missing Host header\"}",
-                    ),
-                )
-                .await,
-            );
+            write_http_status_cancellable(
+                &mut stream,
+                "403 Forbidden",
+                "{\"error\":\"disallowed or missing Host header\"}",
+                io_timeout,
+                &cancel,
+            )
+            .await;
             return Ok(());
         }
         if let Some(origin) = origin_header
             && !is_allowed_mcp_origin(origin, bound_port)
         {
-            drop(
-                tokio::time::timeout(
-                    io_timeout,
-                    write_http_status_response(
-                        &mut stream,
-                        "403 Forbidden",
-                        "{\"error\":\"cross-origin MCP requests are forbidden\"}",
-                    ),
-                )
-                .await,
-            );
+            write_http_status_cancellable(
+                &mut stream,
+                "403 Forbidden",
+                "{\"error\":\"cross-origin MCP requests are forbidden\"}",
+                io_timeout,
+                &cancel,
+            )
+            .await;
             return Ok(());
         }
 
@@ -523,17 +624,14 @@ async fn handle_connection(
         let authorized =
             provided_token.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes));
         if !authorized {
-            drop(
-                tokio::time::timeout(
-                    io_timeout,
-                    write_http_status_response(
-                        &mut stream,
-                        "401 Unauthorized",
-                        "{\"error\":\"missing or invalid MCP bearer token\"}",
-                    ),
-                )
-                .await,
-            );
+            write_http_status_cancellable(
+                &mut stream,
+                "401 Unauthorized",
+                "{\"error\":\"missing or invalid MCP bearer token\"}",
+                io_timeout,
+                &cancel,
+            )
+            .await;
             return Ok(());
         }
 
@@ -544,19 +642,35 @@ async fn handle_connection(
 
     request_count.fetch_add(1, Ordering::SeqCst);
 
-    let response_json = dispatch_jsonrpc_message(&body_str, data_source.as_ref(), &config);
+    // Offload snapshot reads + heavy CPU analysis (`run_sanitizer`, `build_topology`) off Tokio
+    // async worker threads (`CONC-15`).
+    let ds_bg = Arc::clone(&data_source);
+    let cfg_bg = Arc::clone(&config);
+    let response_json = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        res = tokio::task::spawn_blocking(move || {
+            dispatch_jsonrpc_message(&body_str, ds_bg.as_ref(), &cfg_bg)
+        }) => match res {
+            Ok(v) => v,
+            Err(err) => jsonrpc_error(Value::Null, -32603, &format!("MCP worker error: {err}")),
+        },
+    };
     let response_body = response_json.to_string();
 
-    let write_res = tokio::time::timeout(io_timeout, async {
-        if is_http {
-            write_http_status_response(&mut stream, "200 OK", &response_body).await
-        } else {
-            stream.write_all(response_body.as_bytes()).await?;
-            stream.write_all(b"\n").await?;
-            stream.flush().await
-        }
-    })
-    .await;
+    let write_res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        res = tokio::time::timeout(io_timeout, async {
+            if is_http {
+                write_http_status_response(&mut stream, "200 OK", &response_body).await
+            } else {
+                stream.write_all(response_body.as_bytes()).await?;
+                stream.write_all(b"\n").await?;
+                stream.flush().await
+            }
+        }) => res,
+    };
 
     match write_res {
         Ok(res) => res,

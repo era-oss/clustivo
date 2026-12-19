@@ -1,22 +1,32 @@
 //! Multi-slot async [`GuiTaskManager`] executing [`CoreCommand`]s against
-//! `Arc<dyn CoreBackend>` with generation IDs, [`CancellationToken`]s, and a 60 ms
-//! coalescing event batcher committing via `AppHandle::update_if`.
+//! `Arc<dyn CoreBackend>` with generation IDs, [`CancellationToken`]s, a 60 ms
+//! coalescing event batcher committing via `AppHandle::update_if`, dedicated per-session
+//! FIFO terminal input queues, and off-UI-thread OS I/O helpers (`CONC-03`, `CONC-07`, `CONC-22`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use clustivo_core::CoreBackend;
-use clustivo_types::{CoreCommand, CoreEvent};
+use clustivo_platform::{
+    copy_to_clipboard, copy_to_clipboard_with_auto_clear, open_external_url,
+    write_export_file_atomic,
+};
+use clustivo_types::{
+    ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, TerminalSessionId,
+};
 use rune::AppHandle;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::host::RuneAppState;
-use crate::state::TaskSlot;
+use crate::host::{PendingOsIo, RuneAppState};
+use crate::state::{GuiToastLevel, TaskSlot};
 
 /// Batch flush interval coalescing high-frequency watch & log event bursts.
 pub const EVENT_BATCH_INTERVAL: Duration = Duration::from_millis(60);
+
+/// Grace timeout waiting for a cancelled producer task to exit before calling `.abort()` (`CONC-03`).
+const PRODUCER_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Deduplication / replacement policy for spawning into a [`TaskSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,13 +45,91 @@ struct ActiveSlot {
     cancel: CancellationToken,
 }
 
+#[derive(Debug)]
+struct TerminalInputQueue {
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+    cancel: CancellationToken,
+}
+
+/// Coalesces high-frequency duplicate frames inside a single 60 ms event batch (`CONC-22`):
+/// keeps only the latest `TerminalFrameUpdated` per `session_id` and the latest `MetricsUpdated`
+/// per `cluster_id` while preserving the relative ordering of all other events.
+#[must_use]
+pub(crate) fn coalesce_event_batch(batch: Vec<CoreEvent>) -> Vec<CoreEvent> {
+    if batch.len() <= 1 {
+        return batch;
+    }
+    let mut last_term_idx: HashMap<TerminalSessionId, usize> = HashMap::new();
+    let mut last_metrics_idx: HashMap<ClusterId, usize> = HashMap::new();
+    for (idx, ev) in batch.iter().enumerate() {
+        match ev {
+            CoreEvent::TerminalFrameUpdated { session_id, .. } => {
+                last_term_idx.insert(session_id.clone(), idx);
+            }
+            CoreEvent::MetricsUpdated { cluster_id, .. } => {
+                last_metrics_idx.insert(cluster_id.clone(), idx);
+            }
+            _ => {}
+        }
+    }
+    if last_term_idx.is_empty() && last_metrics_idx.is_empty() {
+        return batch;
+    }
+    let mut out = Vec::with_capacity(batch.len());
+    for (idx, ev) in batch.into_iter().enumerate() {
+        match &ev {
+            CoreEvent::TerminalFrameUpdated { session_id, .. } => {
+                if last_term_idx.get(session_id) == Some(&idx) {
+                    out.push(ev);
+                }
+            }
+            CoreEvent::MetricsUpdated { cluster_id, .. } => {
+                if last_metrics_idx.get(cluster_id) == Some(&idx) {
+                    out.push(ev);
+                }
+            }
+            _ => out.push(ev),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+type TestUiUpdateFn = Box<dyn FnOnce(&mut RuneAppState) -> bool + Send + 'static>;
+
+#[derive(Clone)]
+enum TaskStateHandle {
+    Rune(AppHandle<RuneAppState>),
+    #[cfg(test)]
+    Test(mpsc::UnboundedSender<TestUiUpdateFn>),
+}
+
+impl TaskStateHandle {
+    fn update_state<F>(&self, f: F)
+    where
+        F: FnOnce(&mut RuneAppState) -> bool + Send + 'static,
+    {
+        match self {
+            Self::Rune(handle) => {
+                handle.update_if(move |state, _tx| f(state));
+            }
+            #[cfg(test)]
+            Self::Test(tx) => {
+                drop(tx.send(Box::new(f)));
+            }
+        }
+    }
+}
+
 /// Coordinates concurrent background Tokio tasks and routes batched [`CoreEvent`]s
 /// back into Rune's UI thread via [`AppHandle::update_if`].
 pub struct GuiTaskManager {
     rt: tokio::runtime::Handle,
     backend: Arc<dyn CoreBackend>,
-    handle: AppHandle<RuneAppState>,
+    handle: TaskStateHandle,
     slots: HashMap<TaskSlot, ActiveSlot>,
+    concurrent_tasks: HashMap<u64, CancellationToken>,
+    terminal_input_queues: HashMap<TerminalSessionId, TerminalInputQueue>,
     next_gen: u64,
 }
 
@@ -55,10 +143,34 @@ impl GuiTaskManager {
         Self {
             rt,
             backend,
-            handle,
+            handle: TaskStateHandle::Rune(handle),
             slots: HashMap::new(),
+            concurrent_tasks: HashMap::new(),
+            terminal_input_queues: HashMap::new(),
             next_gen: 1,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_test_sink(
+        rt: tokio::runtime::Handle,
+        backend: Arc<dyn CoreBackend>,
+        ui_tx: mpsc::UnboundedSender<TestUiUpdateFn>,
+    ) -> Self {
+        Self {
+            rt,
+            backend,
+            handle: TaskStateHandle::Test(ui_tx),
+            slots: HashMap::new(),
+            concurrent_tasks: HashMap::new(),
+            terminal_input_queues: HashMap::new(),
+            next_gen: 1,
+        }
+    }
+
+    #[must_use]
+    pub fn rt_handle(&self) -> &tokio::runtime::Handle {
+        &self.rt
     }
 
     #[must_use]
@@ -68,12 +180,22 @@ impl GuiTaskManager {
 
     #[must_use]
     pub fn active_count(&self) -> usize {
-        self.slots.len()
+        self.slots.len() + self.concurrent_tasks.len()
     }
 
     #[must_use]
     pub fn is_current(&self, slot: &TaskSlot, gen_id: u64) -> bool {
         self.slots.get(slot).is_some_and(|s| s.gen_id == gen_id)
+    }
+
+    #[must_use]
+    pub fn is_concurrent_active(&self, gen_id: u64) -> bool {
+        self.concurrent_tasks.contains_key(&gen_id)
+    }
+
+    #[must_use]
+    pub fn is_slot_active(&self, slot: &TaskSlot) -> bool {
+        self.slots.contains_key(slot)
     }
 
     pub fn finish_slot(&mut self, slot: &TaskSlot, gen_id: u64) {
@@ -82,9 +204,18 @@ impl GuiTaskManager {
         }
     }
 
+    pub fn finish_concurrent(&mut self, gen_id: u64) {
+        self.concurrent_tasks.remove(&gen_id);
+    }
+
     pub fn cancel_slot(&mut self, slot: &TaskSlot) {
         if let Some(active) = self.slots.remove(slot) {
             active.cancel.cancel();
+        }
+        if let TaskSlot::Terminal(session_id) = slot
+            && let Some(queue) = self.terminal_input_queues.remove(session_id)
+        {
+            queue.cancel.cancel();
         }
     }
 
@@ -92,6 +223,280 @@ impl GuiTaskManager {
         for (_, active) in self.slots.drain() {
             active.cancel.cancel();
         }
+        for (_, cancel) in self.concurrent_tasks.drain() {
+            cancel.cancel();
+        }
+        for (_, queue) in self.terminal_input_queues.drain() {
+            queue.cancel.cancel();
+        }
+    }
+
+    fn alloc_gen_id(&mut self) -> u64 {
+        let gen_id = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        gen_id
+    }
+
+    /// Routes terminal keystrokes through a dedicated per-session ordered FIFO worker so rapid
+    /// keypresses never reorder under Tokio work-stealing and never clobber `TaskSlot::Mutation`
+    /// (`CONC-03`).
+    pub fn send_terminal_input(&mut self, session_id: TerminalSessionId, data: Vec<u8>) {
+        if data.is_empty() {
+            return;
+        }
+        let needs_spawn = self
+            .terminal_input_queues
+            .get(&session_id)
+            .is_none_or(|q| q.tx.is_closed() || q.cancel.is_cancelled());
+        if needs_spawn {
+            let (tx, mut rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let cancel = CancellationToken::new();
+            self.terminal_input_queues.insert(
+                session_id.clone(),
+                TerminalInputQueue {
+                    tx,
+                    cancel: cancel.clone(),
+                },
+            );
+            let backend = Arc::clone(&self.backend);
+            let handle = self.handle.clone();
+            let sid = session_id.clone();
+            self.rt.spawn(async move {
+                while let Some(chunk) = tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => None,
+                    item = rx.recv() => item,
+                } {
+                    let (ev_tx, mut ev_rx) = mpsc::channel::<CoreEvent>(8);
+                    let res = backend
+                        .execute(
+                            CoreCommand::TerminalInput {
+                                session_id: sid.clone(),
+                                data: chunk,
+                            },
+                            ev_tx,
+                            cancel.clone(),
+                        )
+                        .await;
+                    let mut emitted = Vec::new();
+                    while let Ok(ev) = ev_rx.try_recv() {
+                        emitted.push(ev);
+                    }
+                    if let Err(err) = res
+                        && !cancel.is_cancelled()
+                    {
+                        emitted.push(CoreEvent::Error(err));
+                    }
+                    if !emitted.is_empty() && !cancel.is_cancelled() {
+                        let coalesced = coalesce_event_batch(emitted);
+                        let cancel_ui = cancel.clone();
+                        handle.update_state(move |state| {
+                            if cancel_ui.is_cancelled() {
+                                return false;
+                            }
+                            let mut changed = false;
+                            for ev in coalesced {
+                                if state.gui.apply_core_event(ev) {
+                                    changed = true;
+                                }
+                            }
+                            changed
+                        });
+                    }
+                }
+            });
+        }
+
+        if let Some(queue) = self.terminal_input_queues.get(&session_id) {
+            drop(queue.tx.send(data));
+        }
+    }
+
+    /// Offloads blocking OS clipboard, browser-launch, and atomic file-export I/O off the Rune
+    /// main UI thread onto Tokio `spawn_blocking` workers (`CONC-07`).
+    pub(crate) fn spawn_os_io(&mut self, item: PendingOsIo) {
+        let rt = self.rt.clone();
+        let handle = self.handle.clone();
+        self.rt.spawn(async move {
+            match item {
+                PendingOsIo::ClipboardCopy {
+                    label,
+                    content,
+                    sensitive,
+                } => {
+                    let rt_for_blocking = rt.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        if sensitive {
+                            let _guard = rt_for_blocking.enter();
+                            copy_to_clipboard_with_auto_clear(&content, Duration::from_secs(30))
+                                .map(|_| ())
+                        } else {
+                            copy_to_clipboard(&content)
+                        }
+                    })
+                    .await;
+                    handle.update_state(move |state| {
+                        match res {
+                            Ok(Ok(())) => {
+                                let msg = if sensitive {
+                                    format!("Copied {label} (clipboard auto-clears in 30s)")
+                                } else {
+                                    format!("Copied {label} to clipboard")
+                                };
+                                state
+                                    .gui
+                                    .push_toast(GuiToastLevel::Success, "Clipboard", msg);
+                            }
+                            Ok(Err(err)) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Warn,
+                                    "Clipboard",
+                                    format!("Clipboard copy fallback ({err})"),
+                                );
+                            }
+                            Err(err) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Warn,
+                                    "Clipboard",
+                                    format!("Clipboard task failed ({err})"),
+                                );
+                            }
+                        }
+                        true
+                    });
+                }
+                PendingOsIo::OpenUrl { url } => {
+                    let url_bg = url.clone();
+                    let res = tokio::task::spawn_blocking(move || open_external_url(&url_bg)).await;
+                    handle.update_state(move |state| {
+                        match res {
+                            Ok(Ok(())) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Info,
+                                    "Browser",
+                                    format!("Opened {url} in default browser"),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Warn,
+                                    "Browser",
+                                    format!("Failed opening browser: {err}"),
+                                );
+                            }
+                            Err(err) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Warn,
+                                    "Browser",
+                                    format!("Browser launch task failed: {err}"),
+                                );
+                            }
+                        }
+                        true
+                    });
+                }
+                PendingOsIo::ExportFile {
+                    source,
+                    path,
+                    bytes,
+                } => {
+                    let path_bg = path.clone();
+                    let res = tokio::task::spawn_blocking(move || {
+                        write_export_file_atomic(&path_bg, &bytes)
+                    })
+                    .await;
+                    handle.update_state(move |state| {
+                        match res {
+                            Ok(Ok(())) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Success,
+                                    source,
+                                    format!("Exported to {}", path.display()),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    source,
+                                    format!("Export failed: {err}"),
+                                );
+                            }
+                            Err(err) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    source,
+                                    format!("Export task failed: {err}"),
+                                );
+                            }
+                        }
+                        true
+                    });
+                }
+            }
+        });
+    }
+
+    /// Starts the dedicated live kubeconfig catalog watcher in `TaskSlot::CatalogLiveWatch`
+    /// without pinning one-shot `ReloadKubeconfigs` channels (`CONC-18`).
+    pub fn spawn_catalog_watcher(&mut self) -> bool {
+        let slot = TaskSlot::CatalogLiveWatch;
+        self.cancel_slot(&slot);
+
+        let gen_id = self.alloc_gen_id();
+        let cancel = CancellationToken::new();
+        self.slots.insert(
+            slot.clone(),
+            ActiveSlot {
+                gen_id,
+                cancel: cancel.clone(),
+            },
+        );
+
+        let backend = Arc::clone(&self.backend);
+        let handle = self.handle.clone();
+        let rt_clone = self.rt.clone();
+        let slot_for_task = slot.clone();
+
+        self.rt.spawn(async move {
+            let (tx, mut rx) = mpsc::channel::<CoreEvent>(64);
+            let exec_cancel = cancel.clone();
+            let exec_backend = Arc::clone(&backend);
+
+            let mut producer = rt_clone.spawn(async move {
+                if let Err(err) = exec_backend
+                    .watch_kubeconfig_catalog(tx.clone(), exec_cancel.clone())
+                    .await
+                    && !exec_cancel.is_cancelled()
+                {
+                    tokio::select! {
+                        biased;
+                        () = exec_cancel.cancelled() => {}
+                        _ = tx.send(CoreEvent::Error(err)) => {}
+                    }
+                }
+            });
+
+            run_batcher_loop(&mut rx, &cancel, &handle, &slot_for_task, gen_id, false).await;
+
+            // Drop `rx` BEFORE awaiting `producer` so blocked senders wake immediately (`CONC-03`).
+            drop(rx);
+            if tokio::time::timeout(PRODUCER_CANCEL_GRACE_TIMEOUT, &mut producer)
+                .await
+                .is_err()
+            {
+                producer.abort();
+            }
+
+            let slot_done = slot_for_task.clone();
+            handle.update_state(move |state| {
+                let was_current = state.tasks.is_current(&slot_done, gen_id);
+                state.tasks.finish_slot(&slot_done, gen_id);
+                state.gui.active_task_count = state.tasks.active_count();
+                was_current
+            });
+        });
+
+        true
     }
 
     /// Spawns a sequence of [`CoreCommand`]s inside `slot` honoring `policy`.
@@ -105,6 +510,7 @@ impl GuiTaskManager {
         if commands.is_empty() {
             return false;
         }
+        let is_concurrent = matches!(policy, SpawnPolicy::AlwaysRun);
         match policy {
             SpawnPolicy::IgnoreIfRunning if self.slots.contains_key(&slot) => return false,
             SpawnPolicy::ReplacePrevious => {
@@ -113,16 +519,21 @@ impl GuiTaskManager {
             SpawnPolicy::IgnoreIfRunning | SpawnPolicy::AlwaysRun => {}
         }
 
-        let gen_id = self.next_gen;
-        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        let gen_id = self.alloc_gen_id();
         let cancel = CancellationToken::new();
-        self.slots.insert(
-            slot.clone(),
-            ActiveSlot {
-                gen_id,
-                cancel: cancel.clone(),
-            },
-        );
+        if is_concurrent {
+            // Track AlwaysRun tasks independently by `gen_id` so they NEVER overwrite `slots`
+            // or drop concurrent events/errors, and are all cancelled by `cancel_all()` (`CONC-03`).
+            self.concurrent_tasks.insert(gen_id, cancel.clone());
+        } else {
+            self.slots.insert(
+                slot.clone(),
+                ActiveSlot {
+                    gen_id,
+                    cancel: cancel.clone(),
+                },
+            );
+        }
 
         let backend = Arc::clone(&self.backend);
         let handle = self.handle.clone();
@@ -134,66 +545,64 @@ impl GuiTaskManager {
             let exec_cancel = cancel.clone();
             let exec_backend = Arc::clone(&backend);
 
-            let producer = rt_clone.spawn(async move {
+            let mut producer = rt_clone.spawn(async move {
                 for cmd in commands {
                     if exec_cancel.is_cancelled() {
                         break;
                     }
-                    if let Err(err) = exec_backend.execute(cmd, tx.clone(), exec_cancel.clone()).await
+                    if let Err(err) = exec_backend
+                        .execute(cmd, tx.clone(), exec_cancel.clone())
+                        .await
+                        && !exec_cancel.is_cancelled()
                     {
-                        drop(tx.send(CoreEvent::Error(err)).await);
+                        tokio::select! {
+                            biased;
+                            () = exec_cancel.cancelled() => break,
+                            _ = tx.send(CoreEvent::Error(err)) => {}
+                        }
                     }
                 }
             });
 
-            let mut pending: Vec<CoreEvent> = Vec::with_capacity(64);
-            let mut last_flush = Instant::now();
-            let mut interval = tokio::time::interval(EVENT_BATCH_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            run_batcher_loop(
+                &mut rx,
+                &cancel,
+                &handle,
+                &slot_for_task,
+                gen_id,
+                is_concurrent,
+            )
+            .await;
 
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        break;
-                    }
-                    maybe_ev = rx.recv() => {
-                        match maybe_ev {
-                            Some(ev) => {
-                                pending.push(ev);
-                                if pending.len() >= 128 || last_flush.elapsed() >= EVENT_BATCH_INTERVAL {
-                                    let batch = std::mem::take(&mut pending);
-                                    flush_batch(&handle, &slot_for_task, gen_id, batch);
-                                    last_flush = Instant::now();
-                                }
-                            }
-                            None => {
-                                if !pending.is_empty() {
-                                    let batch = std::mem::take(&mut pending);
-                                    flush_batch(&handle, &slot_for_task, gen_id, batch);
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    _ = interval.tick() => {
-                        if !pending.is_empty() {
-                            let batch = std::mem::take(&mut pending);
-                            flush_batch(&handle, &slot_for_task, gen_id, batch);
-                            last_flush = Instant::now();
-                        }
-                    }
-                }
+            // Explicitly drop `rx` BEFORE awaiting `producer` so any `tx.send().await` blocked on
+            // a full channel receives `Err(SendError)` immediately instead of deadlocking (`CONC-03`).
+            drop(rx);
+            if tokio::time::timeout(PRODUCER_CANCEL_GRACE_TIMEOUT, &mut producer)
+                .await
+                .is_err()
+            {
+                producer.abort();
             }
 
-            drop(producer.await);
-
             let slot_done = slot_for_task.clone();
-            handle.update_if(move |state, _tx| {
-                let was_current = state.tasks.is_current(&slot_done, gen_id);
-                state.tasks.finish_slot(&slot_done, gen_id);
+            handle.update_state(move |state| {
+                let was_active = if is_concurrent {
+                    let active = state.tasks.is_concurrent_active(gen_id);
+                    state.tasks.finish_concurrent(gen_id);
+                    active
+                } else {
+                    let active = state.tasks.is_current(&slot_done, gen_id);
+                    state.tasks.finish_slot(&slot_done, gen_id);
+                    if active
+                        && let TaskSlot::ClusterConnect(ref cid) = slot_done
+                        && state.has_pending_post_connect(cid)
+                    {
+                        state.on_cluster_connected(cid);
+                    }
+                    active
+                };
                 state.gui.active_task_count = state.tasks.active_count();
-                was_current
+                was_active
             });
         });
 
@@ -201,24 +610,867 @@ impl GuiTaskManager {
     }
 }
 
+async fn run_batcher_loop(
+    rx: &mut mpsc::Receiver<CoreEvent>,
+    cancel: &CancellationToken,
+    handle: &TaskStateHandle,
+    slot_for_task: &TaskSlot,
+    gen_id: u64,
+    is_concurrent: bool,
+) {
+    let mut pending: Vec<CoreEvent> = Vec::with_capacity(64);
+    let mut last_flush = Instant::now();
+    let mut interval = tokio::time::interval(EVENT_BATCH_INTERVAL);
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                break;
+            }
+            maybe_ev = rx.recv() => {
+                match maybe_ev {
+                    Some(ev) => {
+                        pending.push(ev);
+                        if pending.len() >= 128 || last_flush.elapsed() >= EVENT_BATCH_INTERVAL {
+                            let batch = coalesce_event_batch(std::mem::take(&mut pending));
+                            flush_batch(handle, slot_for_task, gen_id, is_concurrent, batch);
+                            last_flush = Instant::now();
+                        }
+                    }
+                    None => {
+                        if !pending.is_empty() {
+                            let batch = coalesce_event_batch(std::mem::take(&mut pending));
+                            flush_batch(handle, slot_for_task, gen_id, is_concurrent, batch);
+                        }
+                        break;
+                    }
+                }
+            }
+            _ = interval.tick() => {
+                if !pending.is_empty() {
+                    let batch = coalesce_event_batch(std::mem::take(&mut pending));
+                    flush_batch(handle, slot_for_task, gen_id, is_concurrent, batch);
+                    last_flush = Instant::now();
+                }
+            }
+        }
+    }
+}
+
 fn flush_batch(
-    handle: &AppHandle<RuneAppState>,
+    handle: &TaskStateHandle,
     slot: &TaskSlot,
     gen_id: u64,
+    is_concurrent: bool,
     batch: Vec<CoreEvent>,
 ) {
     let slot_owned = slot.clone();
-    handle.update_if(move |state, _tx| {
-        if !state.tasks.is_current(&slot_owned, gen_id) {
+    handle.update_state(move |state| {
+        let active = if is_concurrent {
+            state.tasks.is_concurrent_active(gen_id)
+        } else {
+            state.tasks.is_current(&slot_owned, gen_id)
+        };
+        if !active {
             return false;
         }
         let mut changed = false;
+        let mut newly_connected: Vec<ClusterId> = Vec::new();
         for ev in batch {
+            if let CoreEvent::ClusterStateChanged {
+                ref cluster_id,
+                state: ClusterConnectionState::Connected,
+                ..
+            } = ev
+            {
+                newly_connected.push(cluster_id.clone());
+            }
             if state.gui.apply_core_event(ev) {
                 changed = true;
             }
         }
+        for cid in newly_connected {
+            state.on_cluster_connected(&cid);
+        }
         state.gui.active_task_count = state.tasks.active_count();
         changed
     });
+}
+
+#[cfg(test)]
+mod concurrency_regression_tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use std::collections::HashSet;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use clustivo_core::CoreBackend;
+    use clustivo_platform::StandardPaths;
+    use clustivo_types::{
+        AppConfig, AppError, ClusterConnectionState, ClusterId, ControlPlaneHealth, CoreCommand,
+        CoreEvent, LogStreamId, LogStreamSpec, LogTarget, MetricsSeries, MetricsSourceKind,
+        PlatformProfile, TerminalSessionId, TerminalSize, TerminalTarget, VtGridSnapshot,
+    };
+    use tokio::sync::{Barrier, Notify, mpsc};
+    use tokio_util::sync::CancellationToken;
+
+    use super::{GuiTaskManager, SpawnPolicy, TestUiUpdateFn, coalesce_event_batch};
+    use crate::host::{
+        RuneAppState, UPDATE_CHECK_INTERVAL_SECS, compute_next_update_check_delay, dispatch_live,
+    };
+    use crate::state::{ActiveView, GuiAction, GuiState, TaskSlot, TerminalTabMeta};
+
+    type ExecFuture<'a> = Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>>;
+
+    fn make_test_harness(
+        rt: tokio::runtime::Handle,
+        backend: Arc<dyn CoreBackend>,
+    ) -> (RuneAppState, mpsc::UnboundedReceiver<TestUiUpdateFn>) {
+        let (ui_tx, ui_rx) = mpsc::unbounded_channel();
+        let gui = GuiState::new(backend.profile(), backend.config());
+        let tasks = GuiTaskManager::new_with_test_sink(rt, backend, ui_tx);
+        let app_state = RuneAppState::new_with_tasks(gui, tasks);
+        (app_state, ui_rx)
+    }
+
+    async fn pump_until<F>(
+        state: &mut RuneAppState,
+        ui_rx: &mut mpsc::UnboundedReceiver<TestUiUpdateFn>,
+        timeout: Duration,
+        mut pred: F,
+    ) where
+        F: FnMut(&RuneAppState) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            while let Ok(f) = ui_rx.try_recv() {
+                let _changed = f(state);
+            }
+            if pred(state) {
+                return;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                panic!("timed out waiting for RuneAppState predicate");
+            }
+            if let Ok(Some(f)) =
+                tokio::time::timeout(remaining.min(Duration::from_millis(50)), ui_rx.recv()).await
+            {
+                let _changed = f(state);
+            }
+        }
+    }
+
+    /// CONC-03: Cancelling a slot whose producer is blocked on a full 512-item `mpsc::Sender`
+    /// (without checking `cancel`) drops `rx` BEFORE awaiting `producer` and completes promptly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_manager_cancel_does_not_deadlock_when_producer_blocked_on_full_channel() {
+        struct FloodingBackend {
+            blocked_on_send: Arc<Notify>,
+            producer_exited: Arc<Notify>,
+        }
+
+        impl CoreBackend for FloodingBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                _cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    // Deliberately flood >512 events WITHOUT checking `cancel` so `send().await`
+                    // blocks until the batcher drops `rx`.
+                    for i in 0..1_200 {
+                        if i == 600 {
+                            self.blocked_on_send.notify_one();
+                        }
+                        if events
+                            .send(CoreEvent::MutationCompleted {
+                                action: format!("flood-{i}"),
+                                summary: "burst".to_owned(),
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    self.producer_exited.notify_one();
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-flood"))
+            }
+        }
+
+        let blocked = Arc::new(Notify::new());
+        let exited = Arc::new(Notify::new());
+        let backend: Arc<dyn CoreBackend> = Arc::new(FloodingBackend {
+            blocked_on_send: Arc::clone(&blocked),
+            producer_exited: Arc::clone(&exited),
+        });
+        let (mut state, mut ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        let slot = TaskSlot::SanitizerScan;
+        state.tasks.spawn_commands(
+            slot.clone(),
+            SpawnPolicy::ReplacePrevious,
+            vec![CoreCommand::RunSanitizer {
+                cluster_id: ClusterId::from("flood"),
+            }],
+        );
+
+        // Wait until producer has filled past channel capacity 512.
+        tokio::time::timeout(Duration::from_secs(3), blocked.notified())
+            .await
+            .expect("producer should have flooded >512 events");
+
+        // Cancel slot -> batcher MUST drop `rx` so producer unblocks and exits promptly!
+        state.tasks.cancel_slot(&slot);
+        tokio::time::timeout(Duration::from_secs(3), exited.notified())
+            .await
+            .expect("producer blocked on full channel must unblock promptly on cancel_slot");
+        pump_until(&mut state, &mut ui_rx, Duration::from_secs(2), |st| {
+            st.tasks.active_count() == 0
+        })
+        .await;
+    }
+
+    /// CONC-03: Concurrent `SpawnPolicy::AlwaysRun` tasks in the same slot preserve events from
+    /// ALL tasks (never clobbering `slots[slot]`) and `cancel_all()` cancels ALL of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn task_manager_always_run_preserves_events_and_cancels_all_concurrent_tasks() {
+        struct ConcurrentAlwaysRunBackend {
+            barrier: Arc<Barrier>,
+            cancelled_count: Arc<AtomicUsize>,
+            hold_until_cancel: Arc<AtomicBool>,
+            all_entered: Arc<Notify>,
+            entered_count: Arc<AtomicUsize>,
+        }
+
+        impl CoreBackend for ConcurrentAlwaysRunBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.hold_until_cancel.load(Ordering::Acquire) {
+                        if self.entered_count.fetch_add(1, Ordering::AcqRel) + 1 >= 2 {
+                            self.all_entered.notify_one();
+                        }
+                        cancel.cancelled().await;
+                        self.cancelled_count.fetch_add(1, Ordering::AcqRel);
+                        return Ok(());
+                    }
+                    let action = match cmd {
+                        CoreCommand::DeleteAppProject { project_id } => project_id,
+                        _ => "other".to_owned(),
+                    };
+                    // Synchronize both concurrent AlwaysRun tasks so both overlap in flight.
+                    let _ = self.barrier.wait().await;
+                    drop(
+                        events
+                            .send(CoreEvent::MutationCompleted {
+                                action: action.clone(),
+                                summary: format!("completed {action}"),
+                            })
+                            .await,
+                    );
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-always"))
+            }
+        }
+
+        let cancelled_count = Arc::new(AtomicUsize::new(0));
+        let hold_flag = Arc::new(AtomicBool::new(false));
+        let all_entered = Arc::new(Notify::new());
+        let entered_count = Arc::new(AtomicUsize::new(0));
+        let backend: Arc<dyn CoreBackend> = Arc::new(ConcurrentAlwaysRunBackend {
+            barrier: Arc::new(Barrier::new(2)),
+            cancelled_count: Arc::clone(&cancelled_count),
+            hold_until_cancel: Arc::clone(&hold_flag),
+            all_entered: Arc::clone(&all_entered),
+            entered_count: Arc::clone(&entered_count),
+        });
+        let (mut state, mut ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        // Part 1: Launch TWO concurrent AlwaysRun commands in TaskSlot::Mutation; BOTH events MUST land!
+        state.tasks.spawn_commands(
+            TaskSlot::Mutation,
+            SpawnPolicy::AlwaysRun,
+            vec![CoreCommand::DeleteAppProject {
+                project_id: "proj-alpha".to_owned(),
+            }],
+        );
+        state.tasks.spawn_commands(
+            TaskSlot::Mutation,
+            SpawnPolicy::AlwaysRun,
+            vec![CoreCommand::DeleteAppProject {
+                project_id: "proj-beta".to_owned(),
+            }],
+        );
+
+        pump_until(&mut state, &mut ui_rx, Duration::from_secs(3), |st| {
+            let has_alpha = st.gui.audit_log.iter().any(|e| e.action == "proj-alpha");
+            let has_beta = st.gui.audit_log.iter().any(|e| e.action == "proj-beta");
+            has_alpha && has_beta && st.tasks.active_count() == 0
+        })
+        .await;
+
+        // Part 2: Launch TWO concurrent long-lived AlwaysRun tasks and assert `cancel_all()` cancels BOTH!
+        hold_flag.store(true, Ordering::Release);
+        state.tasks.spawn_commands(
+            TaskSlot::Mutation,
+            SpawnPolicy::AlwaysRun,
+            vec![CoreCommand::ListAppProjects],
+        );
+        state.tasks.spawn_commands(
+            TaskSlot::Mutation,
+            SpawnPolicy::AlwaysRun,
+            vec![CoreCommand::ListLocalDevClusters],
+        );
+        assert_eq!(state.tasks.active_count(), 2);
+
+        tokio::time::timeout(Duration::from_secs(3), all_entered.notified())
+            .await
+            .expect("both AlwaysRun tasks must start");
+        state.tasks.cancel_all();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cancelled_count.load(Ordering::Acquire) < 2 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            cancelled_count.load(Ordering::Acquire),
+            2,
+            "cancel_all() must cancel ALL concurrent AlwaysRun tasks"
+        );
+    }
+
+    /// CONC-03: Rapid sequential `SendTerminalRawBytes` actions flow through the per-session
+    /// FIFO worker and arrive at the backend in exact strict byte order.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn terminal_keystrokes_preserve_strict_fifo_order() {
+        struct RecordingTerminalBackend {
+            received: Arc<Mutex<Vec<u8>>>,
+            done_notify: Arc<Notify>,
+            expected_len: usize,
+        }
+
+        impl CoreBackend for RecordingTerminalBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if let CoreCommand::TerminalInput { data, .. } = cmd {
+                        tokio::task::yield_now().await;
+                        let mut g = self.received.lock().unwrap();
+                        g.extend_from_slice(&data);
+                        if g.len() >= self.expected_len {
+                            self.done_notify.notify_one();
+                        }
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-tty-fifo"))
+            }
+        }
+
+        let expected = b"kubectl get pods -A --watch\r";
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let done_notify = Arc::new(Notify::new());
+        let backend: Arc<dyn CoreBackend> = Arc::new(RecordingTerminalBackend {
+            received: Arc::clone(&received),
+            done_notify: Arc::clone(&done_notify),
+            expected_len: expected.len(),
+        });
+        let (mut state, _ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        state.gui.terminal.active_session_id = Some(TerminalSessionId::new("exec:fifo-test"));
+        let mut tx = rune::Tx::default();
+        for &b in expected {
+            dispatch_live(
+                &mut state,
+                &mut tx,
+                GuiAction::SendTerminalRawBytes(vec![b]),
+            );
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), done_notify.notified())
+            .await
+            .expect("all terminal keystrokes must be delivered");
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            expected,
+            "terminal keystrokes must arrive in strict FIFO order"
+        );
+        state.tasks.cancel_all();
+    }
+
+    /// CONC-04: `hydrate_cluster` runs ALL long-lived watches (Pod, Deployment, Service, Node)
+    /// AND ALL metadata commands (TLS, Webhooks, Operators, SavedPortForwards, Audit, Templates,
+    /// WorkspaceState, Metrics) even when `WatchResourceKind` stays open forever until cancelled.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hydrate_cluster_runs_all_watches_and_metadata_with_long_lived_watch_backend() {
+        struct LongLivedWatchBackend {
+            seen: Arc<Mutex<HashSet<String>>>,
+        }
+
+        impl LongLivedWatchBackend {
+            fn mark(&self, tag: impl Into<String>) {
+                self.seen.lock().unwrap().insert(tag.into());
+            }
+        }
+
+        impl CoreBackend for LongLivedWatchBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    match cmd {
+                        CoreCommand::ConnectCluster { cluster_id } => {
+                            self.mark("connect");
+                            drop(
+                                events
+                                    .send(CoreEvent::ClusterStateChanged {
+                                        cluster_id,
+                                        state: ClusterConnectionState::Connected,
+                                        version: Some("v1.34.0".to_owned()),
+                                    })
+                                    .await,
+                            );
+                        }
+                        CoreCommand::WatchResourceKind { kind, .. } => {
+                            self.mark(format!("watch:{}", kind.kind));
+                            // Mimic live RealCoreBackend: block until cancelled!
+                            cancel.cancelled().await;
+                        }
+                        CoreCommand::ProbeControlPlane { .. } => self.mark("probe"),
+                        CoreCommand::EvaluateRbac { .. } => self.mark("rbac"),
+                        CoreCommand::InspectTlsCerts { .. } => self.mark("tls"),
+                        CoreCommand::LoadSavedPortForwards => self.mark("saved_pf"),
+                        CoreCommand::LoadAuditHistory { .. } => self.mark("audit"),
+                        CoreCommand::ListYamlTemplates { .. } => self.mark("templates"),
+                        CoreCommand::InspectWebhooks { .. } => self.mark("webhooks"),
+                        CoreCommand::InspectOperators { .. } => self.mark("operators"),
+                        CoreCommand::LoadUiWorkspaceState { .. } => self.mark("workspace"),
+                        CoreCommand::PollMetrics { .. } => self.mark("metrics"),
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-hydrate"))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(HashSet::new()));
+        let backend: Arc<dyn CoreBackend> = Arc::new(LongLivedWatchBackend {
+            seen: Arc::clone(&seen),
+        });
+        let (mut state, mut ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        let cid = ClusterId::from("live-cluster");
+        state.gui.select_cluster_local(cid.clone());
+        state.hydrate_cluster(cid);
+
+        let required = [
+            "connect",
+            "probe",
+            "rbac",
+            "watch:Pod",
+            "watch:Deployment",
+            "watch:Service",
+            "watch:Node",
+            "tls",
+            "saved_pf",
+            "audit",
+            "templates",
+            "webhooks",
+            "operators",
+            "workspace",
+            "metrics",
+        ];
+
+        let seen_check = Arc::clone(&seen);
+        pump_until(&mut state, &mut ui_rx, Duration::from_secs(5), |_| {
+            let g = seen_check.lock().unwrap();
+            required.iter().all(|k| g.contains(*k))
+        })
+        .await;
+
+        state.tasks.cancel_all();
+    }
+
+    /// CONC-04: Switching to or refreshing `ActiveView::Pulse` executes BOTH `ProbeControlPlane`
+    /// AND `PollMetrics` in a single `TaskSlot::MetricsPoll` batch (never dropping `PollMetrics`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pulse_refresh_executes_both_probe_control_plane_and_poll_metrics() {
+        struct PulseBackend {
+            probed: Arc<AtomicBool>,
+            polled: Arc<AtomicBool>,
+            done: Arc<Notify>,
+        }
+
+        impl CoreBackend for PulseBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    match cmd {
+                        CoreCommand::ProbeControlPlane { cluster_id } => {
+                            self.probed.store(true, Ordering::Release);
+                            drop(
+                                events
+                                    .send(CoreEvent::ControlPlaneUpdated {
+                                        cluster_id,
+                                        health: ControlPlaneHealth::default(),
+                                    })
+                                    .await,
+                            );
+                        }
+                        CoreCommand::PollMetrics { cluster_id, .. } => {
+                            self.polled.store(true, Ordering::Release);
+                            drop(
+                                events
+                                    .send(CoreEvent::MetricsUpdated {
+                                        cluster_id,
+                                        series: Vec::new(),
+                                    })
+                                    .await,
+                            );
+                            self.done.notify_one();
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-pulse"))
+            }
+        }
+
+        let probed = Arc::new(AtomicBool::new(false));
+        let polled = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(Notify::new());
+        let backend: Arc<dyn CoreBackend> = Arc::new(PulseBackend {
+            probed: Arc::clone(&probed),
+            polled: Arc::clone(&polled),
+            done: Arc::clone(&done),
+        });
+        let (mut state, _ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        state.gui.select_cluster_local(ClusterId::from("pulse-dev"));
+        let mut tx = rune::Tx::default();
+        dispatch_live(
+            &mut state,
+            &mut tx,
+            GuiAction::SetActiveView(ActiveView::Pulse),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), done.notified())
+            .await
+            .expect("PollMetrics must not be dropped by IgnoreIfRunning on Pulse");
+        assert!(probed.load(Ordering::Acquire));
+        assert!(polled.load(Ordering::Acquire));
+    }
+
+    /// CONC-20: Periodic update check schedules ONLY the remaining duration rather than pushing
+    /// 12 hours forward on every 5-second `WAKE_AGE_TICK`.
+    #[test]
+    fn poll_app_state_schedules_update_check_for_remaining_interval_not_full_12h() {
+        let base = Instant::now();
+        let full = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
+        let almost_due = base + full - Duration::from_secs(60);
+
+        let delay = compute_next_update_check_delay(Some(base), almost_due)
+            .expect("should still have 60s remaining");
+        assert_eq!(
+            delay,
+            Duration::from_secs(60),
+            "must schedule remaining 60s, NOT another full 12h"
+        );
+
+        let overdue = base + full + Duration::from_secs(5);
+        assert!(
+            compute_next_update_check_delay(Some(base), overdue).is_none(),
+            "overdue check must fire immediately"
+        );
+    }
+
+    /// CONC-22: `CloseTerminalTab` and `StopLogStream` immediately cancel their matching
+    /// `TaskSlot::Terminal(id)` and `TaskSlot::LogStream(id)` tokens inside `dispatch_live`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_terminal_and_log_tabs_cancels_matching_task_slots_immediately() {
+        struct StreamCancelBackend {
+            term_started: Arc<Notify>,
+            log_started: Arc<Notify>,
+            term_cancelled: Arc<Notify>,
+            log_cancelled: Arc<Notify>,
+        }
+
+        impl CoreBackend for StreamCancelBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                _events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    match cmd {
+                        CoreCommand::OpenTerminal { .. } => {
+                            self.term_started.notify_one();
+                            cancel.cancelled().await;
+                            self.term_cancelled.notify_one();
+                        }
+                        CoreCommand::StartLogStream(_) => {
+                            self.log_started.notify_one();
+                            cancel.cancelled().await;
+                            self.log_cancelled.notify_one();
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-close-slots"))
+            }
+        }
+
+        let term_started = Arc::new(Notify::new());
+        let log_started = Arc::new(Notify::new());
+        let term_cancelled = Arc::new(Notify::new());
+        let log_cancelled = Arc::new(Notify::new());
+        let backend: Arc<dyn CoreBackend> = Arc::new(StreamCancelBackend {
+            term_started: Arc::clone(&term_started),
+            log_started: Arc::clone(&log_started),
+            term_cancelled: Arc::clone(&term_cancelled),
+            log_cancelled: Arc::clone(&log_cancelled),
+        });
+        let (mut state, _ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        let term_sid = TerminalSessionId::new("exec:close-me");
+        let log_sid = LogStreamId::new("logs:close-me");
+        state.gui.terminal.sessions.push(TerminalTabMeta {
+            session_id: term_sid.clone(),
+            title: "close-me".to_owned(),
+            kind_badge: "exec".to_owned(),
+            context_label: "dev".to_owned(),
+        });
+        state.gui.terminal.active_session_id = Some(term_sid.clone());
+        state.gui.logs.active_stream_id = Some(log_sid.clone());
+
+        state.tasks.spawn_commands(
+            TaskSlot::Terminal(term_sid.clone()),
+            SpawnPolicy::ReplacePrevious,
+            vec![CoreCommand::OpenTerminal {
+                session_id: term_sid.clone(),
+                target: TerminalTarget::LocalContextShell {
+                    cluster_id: ClusterId::from("dev"),
+                    namespace: None,
+                    shell: None,
+                },
+                size: TerminalSize::default(),
+            }],
+        );
+        state.tasks.spawn_commands(
+            TaskSlot::LogStream(log_sid.clone()),
+            SpawnPolicy::ReplacePrevious,
+            vec![CoreCommand::StartLogStream(LogStreamSpec {
+                stream_id: log_sid.clone(),
+                cluster_id: ClusterId::from("dev"),
+                namespace: "default".to_owned(),
+                target: LogTarget::Pod {
+                    name: "api-0".to_owned(),
+                    container: None,
+                },
+                follow: true,
+                previous: false,
+                timestamps: true,
+                tail_lines: Some(50),
+                since_seconds: None,
+                max_concurrent_streams: 4,
+            })],
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), term_started.notified())
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), log_started.notified())
+            .await
+            .unwrap();
+
+        let mut tx = rune::Tx::default();
+        dispatch_live(
+            &mut state,
+            &mut tx,
+            GuiAction::CloseTerminalTab(term_sid.clone()),
+        );
+        dispatch_live(&mut state, &mut tx, GuiAction::StopLogStream);
+        assert!(!state.tasks.is_slot_active(&TaskSlot::Terminal(term_sid)));
+        assert!(!state.tasks.is_slot_active(&TaskSlot::LogStream(log_sid)));
+
+        tokio::time::timeout(Duration::from_secs(3), term_cancelled.notified())
+            .await
+            .expect("CloseTerminalTab must immediately cancel TaskSlot::Terminal");
+        tokio::time::timeout(Duration::from_secs(3), log_cancelled.notified())
+            .await
+            .expect("StopLogStream must immediately cancel TaskSlot::LogStream");
+    }
+
+    /// CONC-22: 60 ms batcher coalesces duplicate `TerminalFrameUpdated` (per session) and
+    /// `MetricsUpdated` (per cluster) keeping only the latest frame while preserving other events.
+    #[test]
+    fn batcher_coalesces_duplicate_terminal_frames_within_60ms_window() {
+        let sid_a = TerminalSessionId::new("exec:a");
+        let sid_b = TerminalSessionId::new("exec:b");
+        let cid = ClusterId::from("dev");
+
+        let mut batch = Vec::new();
+        for i in 0..50 {
+            batch.push(CoreEvent::TerminalFrameUpdated {
+                session_id: sid_a.clone(),
+                snapshot: VtGridSnapshot {
+                    title: format!("frame-a-{i}"),
+                    ..VtGridSnapshot::default()
+                },
+            });
+        }
+        batch.push(CoreEvent::MutationCompleted {
+            action: "keep".to_owned(),
+            summary: "must remain".to_owned(),
+        });
+        batch.push(CoreEvent::TerminalFrameUpdated {
+            session_id: sid_b.clone(),
+            snapshot: VtGridSnapshot {
+                title: "frame-b-final".to_owned(),
+                ..VtGridSnapshot::default()
+            },
+        });
+        batch.push(CoreEvent::MetricsUpdated {
+            cluster_id: cid.clone(),
+            series: Vec::new(),
+        });
+        batch.push(CoreEvent::MetricsUpdated {
+            cluster_id: cid.clone(),
+            series: vec![MetricsSeries {
+                id: "cpu".to_owned(),
+                label: "CPU".to_owned(),
+                unit: clustivo_types::MetricUnit::Millicores,
+                source: MetricsSourceKind::MetricsServer,
+                points: Vec::new(),
+            }],
+        });
+
+        let coalesced = coalesce_event_batch(batch);
+        assert_eq!(
+            coalesced.len(),
+            4,
+            "expected 1 frame for A + 1 mutation + 1 frame for B + 1 metrics update"
+        );
+        assert!(matches!(
+            &coalesced[0],
+            CoreEvent::TerminalFrameUpdated { session_id, snapshot }
+                if session_id == &sid_a && snapshot.title == "frame-a-49"
+        ));
+        assert!(matches!(
+            &coalesced[1],
+            CoreEvent::MutationCompleted { action, .. } if action == "keep"
+        ));
+        assert!(matches!(
+            &coalesced[2],
+            CoreEvent::TerminalFrameUpdated { session_id, snapshot }
+                if session_id == &sid_b && snapshot.title == "frame-b-final"
+        ));
+        assert!(matches!(
+            &coalesced[3],
+            CoreEvent::MetricsUpdated { cluster_id, series }
+                if cluster_id == &cid && series.len() == 1
+        ));
+    }
 }

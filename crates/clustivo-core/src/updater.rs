@@ -1063,7 +1063,8 @@ struct UpdaterRuntimeState {
     last_checked_epoch_ms: Option<i64>,
     next_check_epoch_ms: Option<i64>,
     signing_warning: Option<String>,
-    active_download_cancel: Option<CancellationToken>,
+    next_download_token_id: u64,
+    active_download_cancel: Option<(u64, CancellationToken)>,
     override_minisign_pubkey: Option<MinisignPublicKey>,
 }
 
@@ -1166,22 +1167,35 @@ impl UpdateEngine {
         snap
     }
 
-    /// Registers and returns a child [`CancellationToken`] for an active download so
-    /// [`CoreCommand::CancelUpdate`] can abort it cleanly without cancelling unrelated work.
+    /// Registers and returns a generation-tagged child [`CancellationToken`] for an active
+    /// download so [`CoreCommand::CancelUpdate`] can abort it cleanly and an older download's
+    /// cleanup can never clobber a newer download's token (`CONC-17`).
     #[must_use]
-    pub fn begin_download_cancel_token(&self, parent: &CancellationToken) -> CancellationToken {
+    pub fn begin_download_cancel_token(
+        &self,
+        parent: &CancellationToken,
+    ) -> (u64, CancellationToken) {
         let child = parent.child_token();
-        if let Ok(mut guard) = self.inner.write()
-            && let Some(prev) = guard.active_download_cancel.replace(child.clone())
-        {
-            prev.cancel();
+        let mut token_id = 1_u64;
+        if let Ok(mut guard) = self.inner.write() {
+            guard.next_download_token_id = guard.next_download_token_id.wrapping_add(1).max(1);
+            token_id = guard.next_download_token_id;
+            if let Some((_, prev)) = guard
+                .active_download_cancel
+                .replace((token_id, child.clone()))
+            {
+                prev.cancel();
+            }
         }
-        child
+        (token_id, child)
     }
 
-    /// Clears the active download [`CancellationToken`] once staging finishes or aborts.
-    pub fn clear_download_cancel_token(&self) {
-        if let Ok(mut guard) = self.inner.write() {
+    /// Clears the active download [`CancellationToken`] ONLY when `token_id` matches the
+    /// currently registered generation (`CONC-17`).
+    pub fn clear_download_cancel_token(&self, token_id: u64) {
+        if let Ok(mut guard) = self.inner.write()
+            && matches!(guard.active_download_cancel, Some((id, _)) if id == token_id)
+        {
             guard.active_download_cancel = None;
         }
     }
@@ -1191,7 +1205,7 @@ impl UpdateEngine {
     #[must_use]
     pub fn cancel_active_update(&self, settings: &UpdateSettings) -> UpdateState {
         let last_release = if let Ok(mut guard) = self.inner.write() {
-            if let Some(tok) = guard.active_download_cancel.take() {
+            if let Some((_, tok)) = guard.active_download_cancel.take() {
                 tok.cancel();
             }
             guard.last_release.clone()
@@ -1372,16 +1386,12 @@ impl UpdateEngine {
             .into_iter()
             .find(|p| Path::new(p).is_file())
             .unwrap_or("brew");
-            let out = clustivo_platform::std_command_no_window(brew)
-                .args(["upgrade", "--formula", formula.as_str()])
-                .output()
-                .map_err(|e| AppError::internal(format!("failed running `{brew}`: {e}")))?;
-            if !out.status.success() {
-                return Err(AppError::internal(format!(
-                    "brew upgrade failed: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                )));
-            }
+            run_cancellable_blocking_command(
+                brew,
+                &["upgrade", "--formula", formula.as_str()],
+                cancel,
+                "brew upgrade",
+            )?;
             let target_exe = PathBuf::from(relaunch_exe);
             let staged_bin = if target_exe.is_file() {
                 target_exe.clone()
@@ -1657,6 +1667,84 @@ impl UpdateEngine {
         let warning = build_active_sessions_warning(active_terminals, active_port_forwards);
         Ok((mpath.to_string_lossy().into_owned(), warning))
     }
+}
+
+/// Runs a blocking external upgrade command (such as `brew upgrade`) while polling
+/// `cancel.is_cancelled()` so cancelling an active update terminates and reaps the child
+/// promptly (`CONC-17`).
+pub(crate) fn run_cancellable_blocking_command(
+    program: &str,
+    args: &[&str],
+    cancel: &CancellationToken,
+    label: &str,
+) -> Result<(), AppError> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+
+    if cancel.is_cancelled() {
+        return Err(AppError::cancelled());
+    }
+
+    let mut child = clustivo_platform::std_command_no_window(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| AppError::internal(format!("failed running `{program}`: {e}")))?;
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            while buf.len() < 64 * 1024 {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let take = n.min(64 * 1024 - buf.len());
+                        buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+            buf
+        })
+    });
+
+    let status = loop {
+        if cancel.is_cancelled() {
+            drop(child.kill());
+            drop(child.wait());
+            if let Some(h) = stderr_handle {
+                drop(h.join());
+            }
+            return Err(AppError::cancelled());
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => std::thread::park_timeout(Duration::from_millis(25)),
+            Err(err) => {
+                drop(child.kill());
+                drop(child.wait());
+                if let Some(h) = stderr_handle {
+                    drop(h.join());
+                }
+                return Err(AppError::internal(format!(
+                    "failed waiting on `{program}`: {err}"
+                )));
+            }
+        }
+    };
+
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !status.success() {
+        return Err(AppError::internal(format!(
+            "{label} failed: {}",
+            String::from_utf8_lossy(&stderr_bytes).trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Resolves the on-disk binary path that the update trampoline should replace and relaunch.
@@ -2011,7 +2099,7 @@ mod tests {
         engine.seed_cached_release(release);
 
         let parent = CancellationToken::new();
-        let child = engine.begin_download_cancel_token(&parent);
+        let (_token_id, child) = engine.begin_download_cancel_token(&parent);
         assert!(!child.is_cancelled());
 
         let restored = engine.cancel_active_update(&settings);

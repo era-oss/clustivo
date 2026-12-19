@@ -126,6 +126,7 @@ fn main() {
 
     if rune::is_headless() {
         run_gui_headless_preview();
+        return;
     }
 
     // Single-instance handoff: 5s retry window on `--post-update-handoff`, 3s normal launch.
@@ -224,8 +225,8 @@ fn main() {
     }
 
     let handle = rt.handle().clone();
-    let _rt = rt;
     run_gui_with_handle(backend, handle, initial_gui);
+    rt.shutdown_timeout(std::time::Duration::from_secs(1));
 }
 
 #[cfg(not(feature = "rune-ui"))]

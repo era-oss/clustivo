@@ -312,43 +312,20 @@ async fn https_curl_request(
     .stderr(Stdio::piped())
     .kill_on_drop(true);
 
-    let mut child = cmd.spawn().map_err(|e| {
+    let child = cmd.spawn().map_err(|e| {
         AppError::new(
             ErrorKind::Network,
             format!("failed spawning `curl` for HTTPS request: {e}"),
         )
     })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        drop(stdin.write_all(config_payload.as_bytes()).await);
-        drop(stdin);
-    }
-
-    let child_stdout = child.stdout.take();
-    let child_stderr = child.stderr.take();
-    let wait_res = tokio::time::timeout(timeout + Duration::from_secs(2), async {
-        let (out_res, err_res, status_res) = tokio::join!(
-            read_capped(child_stdout, MAX_HTTP_RESPONSE_BYTES),
-            read_capped(child_stderr, 64 * 1024),
-            child.wait()
-        );
-        Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
-    })
-    .await;
-
-    let ((stdout_bytes, stdout_exceeded), (stderr_bytes, _), status) = match wait_res {
-        Ok(Ok(tuple)) => tuple,
-        Ok(Err(e)) => {
-            return Err(AppError::new(
-                ErrorKind::Network,
-                format!("HTTPS process error: {e}"),
-            ));
-        }
-        Err(_) => {
-            drop(child.kill().await);
-            return Err(AppError::new(ErrorKind::Network, "HTTPS request timed out"));
-        }
-    };
+    let ((stdout_bytes, stdout_exceeded), (stderr_bytes, _), status) =
+        run_curl_child_with_stdin_timeout(
+            child,
+            config_payload.as_bytes(),
+            timeout + Duration::from_secs(2),
+        )
+        .await?;
 
     if stdout_exceeded {
         return Err(AppError::new(
@@ -372,6 +349,47 @@ async fn https_curl_request(
         status_code,
         body: body_part.to_owned(),
     })
+}
+
+/// Writes `stdin_payload` and drains stdout/stderr concurrently inside `timeout` so a hung
+/// subprocess with a large payload cannot deadlock `stdin.write_all` (`CONC-16`).
+pub async fn run_curl_child_with_stdin_timeout(
+    mut child: tokio::process::Child,
+    stdin_payload: &[u8],
+    timeout: Duration,
+) -> Result<((Vec<u8>, bool), (Vec<u8>, bool), std::process::ExitStatus), AppError> {
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let wait_res = tokio::time::timeout(timeout, async {
+        let write_fut = async {
+            if let Some(mut stdin) = child_stdin {
+                drop(stdin.write_all(stdin_payload).await);
+                drop(stdin.shutdown().await);
+            }
+        };
+        let ((), out_res, err_res, status_res) = tokio::join!(
+            write_fut,
+            read_capped(child_stdout, MAX_HTTP_RESPONSE_BYTES),
+            read_capped(child_stderr, 64 * 1024),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
+    })
+    .await;
+
+    match wait_res {
+        Ok(Ok(tuple)) => Ok(tuple),
+        Ok(Err(e)) => Err(AppError::new(
+            ErrorKind::Network,
+            format!("HTTPS process error: {e}"),
+        )),
+        Err(_) => {
+            drop(child.kill().await);
+            drop(child.wait().await);
+            Err(AppError::new(ErrorKind::Network, "HTTPS request timed out"))
+        }
+    }
 }
 
 fn escape_curl_str(input: &str) -> String {

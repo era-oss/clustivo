@@ -321,11 +321,18 @@ pub async fn execute_plugin_action(
         .collect();
 
     let mut cmd = command_no_window(&def.command);
-    cmd.args(&expanded_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.args(&expanded_args).stdin(Stdio::null());
+    if def.background {
+        // Background plugins must stay alive after returning and must not inherit closed pipes
+        // (`CONC-16`).
+        cmd.stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(false);
+    } else {
+        cmd.stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+    }
 
     if cfg!(target_os = "macos")
         && let Some(path) = resolve_login_shell_path().await
@@ -376,7 +383,11 @@ pub async fn execute_plugin_action(
     })?;
 
     if def.background {
-        drop(child);
+        // Spawn a detached reaper task so background children stay alive without leaving Unix
+        // zombies behind (`CONC-16`).
+        tokio::spawn(async move {
+            drop(child.wait().await);
+        });
         return Ok(PluginExecutionResult {
             plugin_id: def.id.clone(),
             exit_code: 0,

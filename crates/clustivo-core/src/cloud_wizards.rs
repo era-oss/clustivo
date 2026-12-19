@@ -389,7 +389,8 @@ async fn run_cloud_cli(
     cmd.args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     if cfg!(target_os = "macos")
         && let Some(path) = resolve_login_shell_path().await
