@@ -1,0 +1,344 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  NEXTEST_SHOW_PROGRESS: counter
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: Format, Lint, Audit & Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-latest]
+    steps:
+      - name: Preserve LF line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          components: ${{ runner.os == 'Linux' && 'rustfmt, clippy' || 'clippy' }}
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Configure lld-link for faster MSVC linking (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $lldExe = Join-Path $llvmBin 'lld-link.exe'
+          if (Test-Path $lldExe) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using LLVM lld-link at $lldExe"
+          } elseif ($cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue) {
+            'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Using PATH lld-link at $($cmd.Source)"
+          } else {
+            $sysroot = (& rustc --print sysroot).Trim()
+            $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+            if (Test-Path $rustLld) {
+              $shimDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
+              New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
+              Copy-Item $rustLld (Join-Path $shimDir 'lld-link.exe') -Force
+              $shimDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe' | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+              Write-Host "Using rust-lld shim at $shimDir\lld-link.exe"
+            } else {
+              Write-Host 'lld-link not found; falling back to default MSVC link.exe'
+            }
+          }
+
+      - name: Install Linux system dependencies for rune and aws-lc-rs
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            perl \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            libxkbcommon-x11-0 \
+            desktop-file-utils \
+            appstream \
+            shellcheck
+
+      - name: Check Rust formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+
+      - name: Install taplo
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: taplo@0.10.0
+
+      - name: Check TOML formatting
+        if: runner.os == 'Linux'
+        shell: bash
+        run: git ls-files -z '*.toml' | xargs -0 taplo format --check
+
+      - name: Install typos-cli
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: typos-cli@1.53.0
+
+      - name: Check typos
+        if: runner.os == 'Linux'
+        run: typos
+
+      - name: Validate shell scripts and desktop/AppStream metadata
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          bash -n scripts/*.sh
+          shellcheck scripts/*.sh
+          desktop-file-validate packaging/linux/dev.clustivo.app.desktop
+          appstreamcli validate --no-net packaging/linux/dev.clustivo.app.metainfo.xml
+
+      - name: Clippy (workspace and headless GUI)
+        run: |
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo clippy --locked -p clustivo-gui --no-default-features --all-targets -- -D warnings
+
+      - name: Build (workspace + headless GUI, Linux)
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --workspace --locked
+          cargo build -p clustivo-gui --no-default-features --locked
+
+      - name: Ensure unzip is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command unzip -ErrorAction SilentlyContinue)) {
+            choco install unzip -y --no-progress
+          }
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-nextest@0.9.154
+
+      - name: Run workspace tests
+        run: cargo nextest run --workspace --locked --profile ci --no-input-handler
+
+      - name: Run headless GUI tests (--no-default-features)
+        run: cargo nextest run -p clustivo-gui --no-default-features --locked --profile ci --no-input-handler
+
+      - name: Install cargo-deny
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-deny@0.22.3
+
+      - name: Check cargo-deny
+        if: runner.os == 'Linux'
+        run: cargo deny check
+
+      - name: Install cargo-audit
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-audit@0.23.0
+
+      - name: Run cargo-audit
+        if: runner.os == 'Linux'
+        run: |
+          cargo audit update-db
+          cargo audit --no-fetch
+
+      - name: Install cargo-machete
+        if: runner.os == 'Linux'
+        uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-machete@0.10.1
+
+      - name: Check unused dependencies with cargo-machete
+        if: runner.os == 'Linux'
+        run: cargo machete
+
+  gui-smoke:
+    name: Headless CpuPainter & Xvfb GUI Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install Linux GUI and Xvfb dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            perl \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev \
+            xvfb \
+            xauth \
+            dbus-x11 \
+            libvulkan1 \
+            libxkbcommon-x11-0 \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri
+
+      - name: Run headless screenshot & Xvfb smoke script
+        env:
+          CLUSTIVO_SMOKE_OUT: target/gui-smoke
+        run: bash scripts/gui_smoke.sh
+
+      - name: Upload rendered GUI screenshots
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gui-smoke-screenshots
+          path: target/gui-smoke/*.png
+          if-no-files-found: ignore
+
+  windows-typecheck:
+    name: Windows Target Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: windows-typecheck
+
+      - name: Install MinGW cross-compiler and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            perl \
+            gcc-mingw-w64-x86-64
+
+      - name: Check Windows target (workspace + headless GUI)
+        run: |
+          cargo check --locked --target x86_64-pc-windows-gnu --workspace
+          cargo check --locked --target x86_64-pc-windows-gnu -p clustivo-gui --no-default-features
+
+  macos-typecheck:
+    name: macOS Target Typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: macos-typecheck
+
+      - name: Install Zig (SHA-256 verified)
+        env:
+          VERSION: '0.17.1'
+          SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/zig.tar.xz"
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
+            "https://ziglang.org/download/${VERSION}/zig-x86_64-linux-${VERSION}.tar.xz" \
+            -o "$archive"
+          echo "$SHA256  $archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/zig-x86_64-linux-${VERSION}" >> "$GITHUB_PATH"
+
+      - name: Install CMake and Perl for aws-lc-rs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake perl
+
+      - name: Check macOS target (headless crates)
+        env:
+          CC_aarch64_apple_darwin: "zig cc -target aarch64-macos"
+          CXX_aarch64_apple_darwin: "zig c++ -target aarch64-macos"
+        run: |
+          cargo check --locked --target aarch64-apple-darwin \
+            -p clustivo-types -p clustivo-platform -p clustivo-helm \
+            -p clustivo-analysis -p clustivo-terminal -p clustivo-i18n \
+            -p clustivo-gui --no-default-features
+
+  required:
+    name: CI Required
+    if: ${{ always() }}
+    needs: [check, gui-smoke, windows-typecheck, macos-typecheck]
+    permissions:
+      actions: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require success from every gate (including full OS matrix)
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          jq -e 'to_entries | all(.value.result == "success")' <<< "$RESULTS"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
+            jq -se '[.[].jobs[]] | group_by(.name) | map(max_by(.id)) as $jobs
+              | all(["ubuntu-latest", "macos-15", "windows-latest"][];
+                . as $os | any($jobs[];
+                  .name == "Format, Lint, Audit & Test (\($os))" and .conclusion == "success"))'

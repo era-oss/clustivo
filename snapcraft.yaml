@@ -1,0 +1,77 @@
+name: clustivo
+base: core24
+version: '0.1.0'
+summary: Local-first native GPU Kubernetes Desktop IDE built in Rust and Rune
+description: |
+  Clustivo is a local-first, cross-platform native Kubernetes Desktop IDE with
+  zero mandatory login, zero telemetry, and zero required in-cluster agents.
+
+  Features simultaneous multi-cluster exploration, k9s-speed keyboard navigation
+  (`:po`, `Cmd/Ctrl+K`, property filter DSL), virtualized 100k+ row tables,
+  multi-pod Stern-style log streaming, embedded terminal & pod exec, resilient
+  port-forwarding, native Helm v3 inspection & revision diffs, an agentless
+  cluster sanitizer, and GPU-accelerated topology maps.
+license: Apache-2.0
+grade: devel
+confinement: strict
+website: https://github.com/clustivo/clustivo
+issues: https://github.com/clustivo/clustivo/issues
+source-code: https://github.com/clustivo/clustivo
+
+platforms:
+  amd64:
+  arm64:
+
+apps:
+  clustivo:
+    command: bin/clustivo
+    desktop: share/applications/dev.clustivo.app.desktop
+    extensions:
+      - gnome
+    plugs:
+      - home
+      - desktop
+      - desktop-legacy
+      - wayland
+      - x11
+      - opengl
+      - network
+      - network-bind
+      - password-manager-service
+
+parts:
+  clustivo:
+    plugin: rust
+    source: .
+    rust-features: []
+    build-packages:
+      - cmake
+      - perl
+      - pkg-config
+      - libxkbcommon-dev
+      - libwayland-dev
+      - libx11-dev
+      - libxcb1-dev
+      - libxcb-render0-dev
+      - libxcb-shape0-dev
+      - libxcb-xfixes0-dev
+      - libfontconfig1-dev
+    stage-packages:
+      - libxkbcommon0
+      - libwayland-client0
+      - libx11-6
+      - libxcb1
+      - libxcb-render0
+      - libxcb-shape0
+      - libxcb-xfixes0
+      - libfontconfig1
+    override-build: |
+      cargo build --locked --release -p clustivo-gui
+      install -Dm755 target/release/clustivo "$CRAFT_PART_INSTALL/bin/clustivo"
+      install -Dm644 packaging/linux/dev.clustivo.app.desktop \
+        "$CRAFT_PART_INSTALL/share/applications/dev.clustivo.app.desktop"
+      install -Dm644 packaging/linux/dev.clustivo.app.metainfo.xml \
+        "$CRAFT_PART_INSTALL/share/metainfo/dev.clustivo.app.metainfo.xml"
+      install -Dm644 assets/clustivo.svg \
+        "$CRAFT_PART_INSTALL/share/icons/hicolor/scalable/apps/dev.clustivo.app.svg"
+      install -Dm644 LICENSE "$CRAFT_PART_INSTALL/share/doc/clustivo/copyright"

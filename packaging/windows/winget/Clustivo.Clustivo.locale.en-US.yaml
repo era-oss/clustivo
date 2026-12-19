@@ -1,0 +1,31 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+PackageIdentifier: Clustivo.Clustivo
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Clustivo Contributors
+PublisherUrl: https://github.com/clustivo/clustivo
+PublisherSupportUrl: https://github.com/clustivo/clustivo/issues
+PackageName: Clustivo
+PackageUrl: https://github.com/clustivo/clustivo
+License: Apache-2.0
+LicenseUrl: https://github.com/clustivo/clustivo/blob/main/LICENSE
+Copyright: Copyright (c) Clustivo Contributors
+ShortDescription: Local-first native GPU Kubernetes Desktop IDE built in Rust and Rune.
+Description: >-
+  Clustivo is a local-first, cross-platform native Kubernetes Desktop IDE with zero
+  mandatory login, zero telemetry, and zero required in-cluster agents. Includes
+  simultaneous multi-cluster exploration, k9s keyboard navigation, virtualized
+  100k+ row tables, multi-pod log streaming, embedded terminal and pod exec,
+  port-forwarding, native Helm v3 inspection, cluster sanitizer, and topology maps.
+Moniker: clustivo
+Tags:
+  - kubernetes
+  - k8s
+  - k9s
+  - helm
+  - devops
+  - cloud-native
+  - rust
+ReleaseNotesUrl: https://github.com/clustivo/clustivo/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

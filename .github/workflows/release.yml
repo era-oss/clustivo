@@ -1,0 +1,267 @@
+name: Release
+
+permissions:
+  contents: read
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.1.0)"
+        required: true
+        type: string
+      dry_run:
+        description: "Build and package without creating a GitHub Release"
+        required: false
+        default: true
+        type: boolean
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_DIST_VERSION: "0.34.0"
+  CARGO_DIST_SH_SHA256: "abb014a8486f08a3c2d9dd8bbf2c646c62fab61b1f1c9ff5bf2811ab305d17b1"
+  CARGO_DIST_PS1_SHA256: "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3"
+  CARGO_SBOM_VERSION: "cargo-sbom-v0.10.0"
+  CARGO_SBOM_X64_LINUX_SHA256: "860a50d3e009c72fefc12506869cc11ea34d240c65da65cda2c491ed2aaa34f3"
+
+jobs:
+  plan:
+    name: Plan Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Install cargo-dist (SHA-256 verified)
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALLER="$(mktemp)"
+          trap 'rm -f "$INSTALLER"' EXIT
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" \
+            -o "$INSTALLER"
+          echo "${CARGO_DIST_SH_SHA256}  ${INSTALLER}" | sha256sum -c -
+          sh "$INSTALLER"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Validate dist plan
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          dry_run="false"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" && "$INPUT_DRY_RUN" == "true" ]]; then
+            dry_run="true"
+          fi
+          dist plan --tag="$TAG" --output-format=json > dist-manifest.json
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${dry_run}" >> "$GITHUB_OUTPUT"
+
+  build-local-artifacts:
+    name: Build (${{ matrix.target }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+          - target: aarch64-pc-windows-msvc
+            runner: windows-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+
+      - name: Add release target
+        run: rustup target add "${{ matrix.target }}"
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux GUI and build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake \
+            perl \
+            pkg-config \
+            file \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libfontconfig1-dev
+
+      - name: Install cargo-dist (Unix, SHA-256 verified)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          INSTALLER="$(mktemp)"
+          trap 'rm -f "$INSTALLER"' EXIT
+          curl --proto '=https' --tlsv1.2 -LsSf \
+            "https://github.com/axodotdev/cargo-dist/releases/download/v${CARGO_DIST_VERSION}/cargo-dist-installer.sh" \
+            -o "$INSTALLER"
+          if command -v sha256sum >/dev/null 2>&1; then
+            echo "${CARGO_DIST_SH_SHA256}  ${INSTALLER}" | sha256sum -c -
+          else
+            echo "${CARGO_DIST_SH_SHA256}  ${INSTALLER}" | shasum -a 256 -c -
+          fi
+          sh "$INSTALLER"
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Install cargo-dist (Windows, SHA-256 verified)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installer = Join-Path ([System.IO.Path]::GetTempPath()) ("cargo-dist-installer-" + [System.Guid]::NewGuid().ToString("N") + ".ps1")
+          try {
+            Invoke-WebRequest -Uri "https://github.com/axodotdev/cargo-dist/releases/download/v${env:CARGO_DIST_VERSION}/cargo-dist-installer.ps1" -OutFile $installer -UseBasicParsing
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLowerInvariant()
+            if ($actual -ne $env:CARGO_DIST_PS1_SHA256) {
+              throw "SHA-256 mismatch for cargo-dist-installer.ps1: expected $($env:CARGO_DIST_PS1_SHA256), got $actual"
+            }
+            & $installer
+          } finally {
+            if (Test-Path -LiteralPath $installer) { Remove-Item -LiteralPath $installer -Force }
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value "$env:USERPROFILE\.cargo\bin"
+
+      - name: Configure lld-link for faster MSVC linking (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $targetEnv = "CARGO_TARGET_" + ("${{ matrix.target }}".ToUpperInvariant() -replace '-', '_') + "_LINKER"
+          $llvmBin = 'C:\Program Files\LLVM\bin'
+          $lldExe = Join-Path $llvmBin 'lld-link.exe'
+          if (Test-Path $lldExe) {
+            $llvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            "${targetEnv}=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } elseif ($cmd = Get-Command lld-link.exe -ErrorAction SilentlyContinue) {
+            "${targetEnv}=lld-link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      - name: Build artifacts with cargo-dist
+        run: dist build --artifacts=local --target=${{ matrix.target }} --tag=${{ needs.plan.outputs.tag }}
+
+      - name: Package macOS .app bundle and DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          APP="$STAGE/Clustivo.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" target/distrib
+          GUI_ARCHIVE="$(find target/distrib -maxdepth 1 -type f -name "clustivo-gui-*${TARGET}.tar.*" ! -name "*.sha256" | head -n1)"
+          tar -xf "$GUI_ARCHIVE" -C "$STAGE"
+          GUI_BIN="$(find "$STAGE" -maxdepth 3 -type f -name "clustivo" | head -n1)"
+          cp "$GUI_BIN" "$APP/Contents/MacOS/clustivo"
+          chmod +x "$APP/Contents/MacOS/clustivo"
+          cp packaging/macos/Info.plist "$APP/Contents/Info.plist"
+          cp assets/clustivo.svg "$APP/Contents/Resources/clustivo.svg"
+          ln -s /Applications "$STAGE/Applications"
+          DMG="target/distrib/clustivo-${TAG}-${TARGET}.dmg"
+          hdiutil create -volname "Clustivo" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          shasum -a 256 "$DMG" > "${DMG}.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: artifacts-${{ matrix.target }}
+          path: target/distrib/*
+
+  publish:
+    name: Generate SBOM, Attest & Publish Release
+    needs: [plan, build-local-artifacts]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag != '' && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate CycloneDX SBOM (SHA-256 verified cargo-sbom)
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
+            "https://github.com/psastras/sbom-rs/releases/download/${CARGO_SBOM_VERSION}/cargo-sbom-x86_64-unknown-linux-gnu.tar.gz" \
+            -o "$tmp/cargo-sbom.tar.gz"
+          echo "${CARGO_SBOM_X64_LINUX_SHA256}  $tmp/cargo-sbom.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp/cargo-sbom.tar.gz" -C "$tmp"
+          "$tmp/cargo-sbom" --output-format cyclonedx_json_1_6 > "release-artifacts/clustivo-${TAG}.cdx.json"
+          (cd release-artifacts && sha256sum "clustivo-${TAG}.cdx.json" > "clustivo-${TAG}.cdx.json.sha256")
+
+      - name: Generate unified SHA256SUMS
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          find . -maxdepth 1 -type f ! -name '*.sha256' ! -name 'SHA256SUMS' -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+
+      - name: Attest build provenance
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-artifacts/*
+
+      - name: Publish GitHub Release
+        if: needs.plan.outputs.dry_run != 'true'
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        with:
+          tag_name: ${{ needs.plan.outputs.tag }}
+          files: release-artifacts/*
+          generate_release_notes: true
+          prerelease: ${{ contains(needs.plan.outputs.tag, '-') }}

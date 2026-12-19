@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=Clustivo
+GenericName=Kubernetes Desktop IDE
+Comment=Local-first native GPU Kubernetes Desktop IDE built in Rust and Rune
+Exec=clustivo
+Icon=dev.clustivo.app
+Terminal=false
+Type=Application
+Categories=System;Monitor;
+Keywords=kubernetes;k8s;k9s;helm;cluster;pods;devops;cloud;
+StartupWMClass=dev.clustivo.app

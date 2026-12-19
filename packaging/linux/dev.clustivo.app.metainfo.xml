@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.clustivo.app</id>
+  <name>Clustivo</name>
+  <summary>Local-first native GPU Kubernetes Desktop IDE</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+
+  <description>
+    <p>
+      Clustivo is a local-first, cross-platform native Kubernetes Desktop IDE built in
+      Rust and the Rune GPU UI framework — with zero mandatory login, zero telemetry,
+      and zero required in-cluster agents.
+    </p>
+    <p>
+      It combines simultaneous multi-cluster exploration, k9s-speed keyboard navigation
+      (:po, Cmd/Ctrl+K, property filter DSL), virtualized 100k+ row tables, multi-pod
+      Stern-style log streaming, an embedded terminal and pod exec shell, resilient
+      port-forwarding, native Helm v3 inspection and revision diffs, an agentless
+      Popeye-style cluster sanitizer, and GPU-accelerated topology maps.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">dev.clustivo.app.desktop</launchable>
+
+  <url type="homepage">https://github.com/clustivo/clustivo</url>
+  <url type="bugtracker">https://github.com/clustivo/clustivo/issues</url>
+  <url type="vcs-browser">https://github.com/clustivo/clustivo</url>
+
+  <developer id="dev.clustivo">
+    <name>Clustivo Contributors</name>
+  </developer>
+
+  <provides>
+    <binary>clustivo</binary>
+  </provides>
+
+  <categories>
+    <category>System</category>
+    <category>Monitor</category>
+  </categories>
+
+  <keywords>
+    <keyword>kubernetes</keyword>
+    <keyword>k8s</keyword>
+    <keyword>helm</keyword>
+    <keyword>cluster</keyword>
+    <keyword>devops</keyword>
+  </keywords>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="0.1.0" date="2026-12-20">
+      <description>
+        <p>
+          Initial Clustivo 0.1.0 release with multi-cluster catalog, virtualized tables,
+          property filter DSL, inspector drawer, multi-pod logs, embedded terminal,
+          port-forwarding, Helm v3 inspection, sanitizer, and topology map.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>
