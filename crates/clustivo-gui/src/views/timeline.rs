@@ -1,12 +1,11 @@
-//! Collision-compacted Change & Incident Timeline view (`:timeline`):
-//! correlates rollouts, Helm revisions, config changes, and warning/error K8s events.
+//! Collision-compacted Change & Event Timeline + SQLite Config Snapshot Time-Machine (`F-11.8`, `F-11.9`).
 
-use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind};
+use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind, SnapshotChangeKind};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{GuiAction, TimelineSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, status_pill, view_header,
 };
@@ -22,17 +21,54 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let k = &theme.kit;
     let dispatch = ctx.dispatch;
 
-    let refresh_btn = Button::new("Refresh")
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::RefreshActiveView);
-        })
-        .build(k);
-
-    let entries = gui
-        .active_cluster_state()
-        .map_or(&[][..], |c| c.timeline_entries.as_slice());
+    let tabs = row()
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            Button::new("Live Timeline")
+                .variant(if gui.timeline_sub_tab == TimelineSubTab::LiveTimeline {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetTimelineSubTab(TimelineSubTab::LiveTimeline),
+                    );
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Config Snapshots")
+                .variant(if gui.timeline_sub_tab == TimelineSubTab::Snapshots {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetTimelineSubTab(TimelineSubTab::Snapshots),
+                    );
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Refresh")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshActiveView);
+                })
+                .build(k),
+        );
 
     let mut content = col()
         .w_full()
@@ -41,12 +77,66 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(12.0)
         .child(view_header(
             "Change & Event Timeline",
-            "Collision-compacted chronological correlation of rollouts, Helm revisions, config edits & K8s events",
-            Some(refresh_btn),
+            "Collision-compacted live correlation + SQLite Config Snapshot Time-Machine diffs",
+            Some(tabs),
             theme,
         ));
 
-    // Kind filter pills
+    if let Some(cursor_ts) = gui.synced_time_cursor_ms {
+        content = content.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .padding(8.0)
+                .radius(6.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(chip_pill(
+                    &format!("Synced Time-Cursor @{cursor_ts}"),
+                    theme,
+                ))
+                .child(
+                    Button::new("Clear Cursor")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetSyncedTimeCursor(None));
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    content = match gui.timeline_sub_tab {
+        TimelineSubTab::LiveTimeline => render_live_timeline(content, ctx),
+        TimelineSubTab::Snapshots => render_snapshots_tab(content, ctx),
+    };
+
+    col()
+        .key("timeline-view")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+        .scroll_bar(k)
+}
+
+fn render_live_timeline<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let entries = gui
+        .active_cluster_state()
+        .map_or(&[][..], |c| c.timeline_entries.as_slice());
+
     let filters = [
         (None, "All"),
         (Some(ChangeTimelineKind::Rollout), "Rollouts"),
@@ -94,7 +184,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     }
 
-    // Collision-compact consecutive entries targeting the same resource & summary
     let mut groups: Vec<CompactedGroup<'_>> = Vec::new();
     for entry in filtered {
         if let Some(last) = groups.last_mut()
@@ -120,6 +209,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             ChangeTimelineKind::ConfigChange => "Config",
             ChangeTimelineKind::KubernetesEvent => "Event",
         };
+        let pin_ts = entry.timestamp_epoch_ms;
         let mut header = row()
             .w_full()
             .min_w(0.0)
@@ -152,10 +242,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         if let Some(ns) = &entry.namespace {
             header = header.child(chip_pill(ns, theme));
         }
-        header = header.child(chip_pill(
-            &format_record_age(ctx.lang, entry.timestamp_epoch_ms, ctx.now_ms),
-            theme,
-        ));
+        header = header
+            .child(chip_pill(
+                &format_record_age(ctx.lang, entry.timestamp_epoch_ms, ctx.now_ms),
+                theme,
+            ))
+            .child(
+                Button::new("Pin Cursor")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetSyncedTimeCursor(Some(pin_ts)));
+                    })
+                    .build(k),
+            );
 
         let mut card = card_shell(theme).gap(5.0).child(header).child(
             text(entry.summary.clone())
@@ -178,15 +278,159 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         content = content.child(card);
     }
 
-    col()
-        .key("timeline-view")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
-        .scroll_bar(k)
+    content
+}
+
+fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let cs = gui.active_cluster_state();
+    let snaps = cs.map(|c| c.config_snapshots.as_slice()).unwrap_or(&[]);
+
+    content = content.child(
+        card_shell(theme).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.snapshot_label_edit)
+                        .placeholder("Snapshot label (e.g. pre-upgrade)")
+                        .label("Snapshot Label")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.snapshot_label_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Save Snapshot")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let lbl = s.gui().widgets.snapshot_label_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SaveConfigSnapshot(lbl));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Diff Selected")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DiffConfigSnapshots);
+                        })
+                        .build(k),
+                ),
+        ),
+    );
+
+    if snaps.is_empty() {
+        return content.child(empty_state(
+            "No Config Snapshots Saved",
+            "Click Save Snapshot to capture a sanitized point-in-time snapshot in local SQLite.",
+            theme,
+        ));
+    }
+
+    for sn in snaps {
+        let id_l = sn.id.clone();
+        let id_r = sn.id.clone();
+        let is_l = gui.snapshot_left_id.as_deref() == Some(sn.id.as_str());
+        let is_r = gui.snapshot_right_id.as_deref() == Some(sn.id.as_str());
+        content = content.child(
+            card_shell(theme).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        text(sn.label.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(chip_pill(&format!("{} objs", sn.resource_count), theme))
+                    .child(
+                        Button::new(if is_l { "Left ✓" } else { "Set Left" })
+                            .variant(if is_l {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetSnapshotCompareLeft(id_l.clone()));
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(if is_r { "Right ✓" } else { "Set Right" })
+                            .variant(if is_r {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetSnapshotCompareRight(id_r.clone()));
+                            })
+                            .build(k),
+                    ),
+            ),
+        );
+    }
+
+    if let Some(diff) = cs.and_then(|c| c.config_snapshot_diff.as_ref()) {
+        content = content.child(
+            card_shell(theme).gap(8.0).child(
+                text(format!(
+                    "Diff: {} -> {} ({} changes)",
+                    diff.left.label,
+                    diff.right.label,
+                    diff.entries.len()
+                ))
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+            ),
+        );
+        for entry in diff.entries.iter().take(12) {
+            let badge = match entry.change {
+                SnapshotChangeKind::Added => status_pill("Added", theme.k8s.running, theme),
+                SnapshotChangeKind::Removed => status_pill("Removed", theme.k8s.failed, theme),
+                SnapshotChangeKind::Modified => status_pill("Modified", theme.k8s.pending, theme),
+            };
+            let mut card = card_shell(theme).gap(6.0).child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(badge)
+                    .child(chip_pill(&entry.kind, theme))
+                    .child(
+                        text(entry.object_ref.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base),
+                    ),
+            );
+            if let Some(right) = &entry.right_yaml {
+                card = card.child(
+                    CodeView::new(right)
+                        .language("yaml")
+                        .line_numbers(true)
+                        .build(k),
+                );
+            }
+            content = content.child(card);
+        }
+    }
+
+    content
 }

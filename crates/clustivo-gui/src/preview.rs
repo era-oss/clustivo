@@ -172,6 +172,54 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         dark: true,
     },
     PreviewSceneMeta {
+        id: "promql",
+        title: "PromQL Explorer, Charts, Alerts & Kubelet Stats (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "heatmap",
+        title: "High-Density Pod/Node Tile Heatmap (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "upgrade",
+        title: "Offline Upgrade Readiness & API-Deprecation Scanner (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "security",
+        title: "Security Center: Trivy, Cloud IAM & Policy/SARIF (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "ai_panel",
+        title: "Opt-In Ask First AI Panel w/ Diff Approval Gate (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "settings_full",
+        title: "Tabbed Settings Workbench (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "helm_catalog",
+        title: "Helm Repo Browser & README Viewer (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "gitops_fleet",
+        title: "Multi-Cluster GitOps Fleet Matrix (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
         id: "narrow-960",
         title: "Narrow Viewport Check (960x620)",
         viewport: (960.0, 620.0),
@@ -285,6 +333,70 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             CoreCommand::PollMetrics {
                 cluster_id: prod.clone(),
                 namespace: None,
+            },
+            CoreCommand::RunPromQlQuery(clustivo_types::PromQlQuerySpec {
+                cluster_id: prod.clone(),
+                query: "sum(rate(container_cpu_usage_seconds_total[5m])) by (namespace)".to_owned(),
+                kind: clustivo_types::PromQlQueryKind::Range,
+                start_epoch_ms: None,
+                end_epoch_ms: None,
+                step_secs: Some(60),
+            }),
+            CoreCommand::ListPrometheusAlerts {
+                cluster_id: prod.clone(),
+            },
+            CoreCommand::FetchKubeletNodeStats {
+                cluster_id: prod.clone(),
+                node_name: "prod-node-1".to_owned(),
+            },
+            CoreCommand::RunUpgradeReadinessScan {
+                cluster_id: prod.clone(),
+                target_version: "1.34".to_owned(),
+            },
+            CoreCommand::ListSecurityReports {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
+            CoreCommand::AnalyzeCloudIam {
+                cluster_id: prod.clone(),
+            },
+            CoreCommand::RunCustomPolicyPack {
+                cluster_id: prod.clone(),
+                pack_id: "default-guardrails".to_owned(),
+            },
+            CoreCommand::ComputeRightsizing {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
+            CoreCommand::FetchOpenCostAllocation {
+                cluster_id: prod.clone(),
+                window: "7d".to_owned(),
+            },
+            CoreCommand::HelmListRepos,
+            CoreCommand::HelmSearchCharts {
+                query: "nginx".to_owned(),
+                repo: None,
+            },
+            CoreCommand::BuildGitOpsFleetMatrix {
+                cluster_ids: vec![prod.clone(), staging.clone()],
+            },
+            CoreCommand::ListSshConfigHosts,
+            CoreCommand::DiscoverCloudClusters {
+                provider: clustivo_types::CloudProviderKind::AwsEks,
+                region: None,
+            },
+            CoreCommand::ListAiAgents,
+            CoreCommand::McpServerStatus,
+            CoreCommand::SaveConfigSnapshot {
+                cluster_id: prod.clone(),
+                label: "baseline".to_owned(),
+            },
+            CoreCommand::SaveConfigSnapshot {
+                cluster_id: prod.clone(),
+                label: "post-rollout".to_owned(),
+            },
+            CoreCommand::ListConfigSnapshots {
+                cluster_id: prod.clone(),
             },
             CoreCommand::OpenTerminal {
                 session_id: TerminalSessionId::new(format!("local:{prod}")),
@@ -525,7 +637,7 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
     }
 
     // Fetch full YAML & triage for the first failing deployment so inspector is populated
-    state.select_cluster_local(prod);
+    state.select_cluster_local(prod.clone());
     state.active_kind = ResourceKindRef::deployment();
     let sample_key = state
         .filtered_resources(now_epoch_ms())
@@ -572,6 +684,39 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
         state.widgets.yaml_diff.set_files(vec![file_diff]);
     }
 
+    // Seed sample AI Ask First proposal so AI panel preview showcases the human Diff Approval gate
+    if state.ai_pending_proposals.is_empty() {
+        state.ai_tool_notices.push((
+            "get_pod_events".to_owned(),
+            "Found 3 OOMKilled events (exit 137) on checkout-api-b2c18".to_owned(),
+        ));
+        state.ai_messages.push((
+            "user".to_owned(),
+            "Why is checkout-api restarting in prod payments?".to_owned(),
+        ));
+        state.ai_messages.push((
+            "assistant".to_owned(),
+            "Container app hit its 256Mi memory limit during traffic bursts (exit code 137). Raising the limit to 512Mi with a 256Mi request will prevent OOMKills."
+                .to_owned(),
+        ));
+        state
+            .ai_pending_proposals
+            .push(clustivo_types::AiActionProposal {
+                proposal_id: "prop-oom-fix-1".to_owned(),
+                session_id: clustivo_types::AiSessionId::new("preview"),
+                cluster_id: prod.clone(),
+                title: "Raise checkout-api memory limit to 512Mi".to_owned(),
+                description:
+                    "Secret-redacted strategic-merge patch ready for review. Nothing is applied until you click Approve & Execute."
+                        .to_owned(),
+                command_preview: "kubectl patch deploy/checkout-api -n payments".to_owned(),
+                redacted_diff_before: "resources:\n  requests:\n    memory: 128Mi\n  limits:\n    memory: 256Mi\n".to_owned(),
+                redacted_diff_after: "resources:\n  requests:\n    memory: 256Mi\n  limits:\n    memory: 512Mi\n".to_owned(),
+                risk_tier: "Medium Risk (Prod)".to_owned(),
+            });
+    }
+
+    state.toasts.clear();
     state.status_message = "Demo mode — 3 clusters loaded (MockCoreBackend)".to_owned();
     state
 }
@@ -733,6 +878,38 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         "narrow-960" => {
             state.active_view = ActiveView::Workloads;
             state.active_kind = ResourceKindRef::deployment();
+        }
+        "promql" => {
+            state.active_view = ActiveView::PromQl;
+            state.promql_sub_tab = crate::state::PromQlSubTab::Explorer;
+        }
+        "heatmap" => {
+            state.active_view = ActiveView::Heatmap;
+            state.heatmap_group_by = crate::state::HeatmapGroupBy::Node;
+            state.heatmap_color_by = crate::state::HeatmapColorBy::Status;
+        }
+        "upgrade" => {
+            state.active_view = ActiveView::Upgrade;
+            state.upgrade_target_version = "1.34".to_owned();
+        }
+        "security" => {
+            state.active_view = ActiveView::Security;
+            state.security_sub_tab = crate::state::SecuritySubTab::Reports;
+        }
+        "ai_panel" => {
+            state.active_view = ActiveView::AiPanel;
+        }
+        "settings_full" => {
+            state.active_view = ActiveView::Settings;
+            state.settings_sub_tab = crate::state::SettingsSubTab::Network;
+        }
+        "helm_catalog" => {
+            state.active_view = ActiveView::Helm;
+            state.helm_sub_tab = HelmSubTab::Catalog;
+        }
+        "gitops_fleet" => {
+            state.active_view = ActiveView::Helm;
+            state.helm_sub_tab = HelmSubTab::FleetMatrix;
         }
         _ => {
             state.active_view = ActiveView::Workloads;

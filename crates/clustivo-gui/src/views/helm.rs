@@ -1,15 +1,21 @@
-//! Native Helm v3 & GitOps Workbench: split view with Releases / GitOps toggle on the left
-//! and Revision Selector + `rune-kit::DiffView` manifest/values diff + Values/Manifest/Notes
-//! tabs + `SafetyGuard`-guarded Rollback/Reconcile actions on the right.
+//! Native Helm v3 & GitOps Workbench (`F-12.1`–`F-12.5`):
+//! - **Releases**: zero-CLI Secret/ConfigMap decoder, revision `DiffView`, `SafetyGuard`-guarded
+//!   `Rollback` and `Uninstall` mutations.
+//! - **Argo / Flux GitOps**: `Application`, `ApplicationSet`, `AppProject`, `Kustomization`,
+//!   `HelmRelease`, real `Reconcile`, `Suspend/Resume`, and Argo Sync Dialog
+//!   (Prune / Dry-run / Apply-only / Force / Target Revision).
+//! - **Repo & Chart Browser**: `HelmListRepos`, `HelmAddRepo`, `HelmUpdateRepos`, `HelmSearchCharts`,
+//!   safe Markdown README viewer, `values.schema.json` form fields & `helm template` dry-run diff.
+//! - **GitOps Fleet Matrix**: cross-cluster Apps × Clusters sync matrix (`BuildGitOpsFleetMatrix`).
 
 use clustivo_i18n::tr;
-use clustivo_types::HealthLevel;
+use clustivo_types::{GitOpsTool, HealthLevel, ObjectKey};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
-use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, Markdown, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, HelmDetailTab, HelmDiffTarget, HelmSubTab};
+use crate::state::{ConfirmActionKind, GuiAction, HelmDetailTab, HelmDiffTarget, HelmSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
@@ -24,33 +30,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     let sub_tabs = row()
         .gap(4.0)
-        .shrink_by(0.0)
-        .child(
-            Button::new("Helm Releases")
-                .variant(if gui.helm_sub_tab == HelmSubTab::Releases {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetHelmSubTab(HelmSubTab::Releases));
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("Argo / Flux GitOps")
-                .variant(if gui.helm_sub_tab == HelmSubTab::GitOps {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetHelmSubTab(HelmSubTab::GitOps));
-                })
-                .build(k),
-        )
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(sub_tab_btn("Releases", HelmSubTab::Releases, ctx))
+        .child(sub_tab_btn("Argo / Flux", HelmSubTab::GitOps, ctx))
+        .child(sub_tab_btn("Repo Browser", HelmSubTab::Catalog, ctx))
+        .child(sub_tab_btn("Fleet Matrix", HelmSubTab::FleetMatrix, ctx))
         .child(
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Ghost)
@@ -71,10 +57,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(10.0)
         .child(view_header(
             tr(lang, "nav.helm"),
-            "Zero-CLI Helm v3 secret decoder, revision DiffView & Argo/Flux GitOps status",
+            "Zero-CLI Helm v3 inspector, Repo browser, Argo Sync dialog & multi-cluster GitOps matrix",
             Some(sub_tabs),
             theme,
         ));
+
+    if gui.helm_sub_tab == HelmSubTab::Catalog {
+        return root.child(render_repo_browser(ctx));
+    }
+    if gui.helm_sub_tab == HelmSubTab::FleetMatrix {
+        return root.child(render_fleet_matrix(ctx));
+    }
 
     let Some(cs) = gui.active_cluster_state() else {
         return root.child(empty_state(
@@ -84,15 +77,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     };
 
-    // Left panel: Releases list or GitOps apps
     let left_panel = if gui.helm_sub_tab == HelmSubTab::Releases {
         render_releases_list(cs, ctx)
     } else {
-        render_gitops_list(cs, ctx)
+        render_gitops_list(cs, read_only, ctx)
     };
 
-    // Right panel: Revision selector + DiffView / Values / Manifest / Notes
-    let right_panel = render_detail_pane(cs, read_only, ctx);
+    let right_panel = if gui.helm_sub_tab == HelmSubTab::GitOps && gui.argo_sync_dialog_open {
+        render_argo_sync_dialog(cs, read_only, ctx)
+    } else {
+        render_detail_pane(cs, read_only, ctx)
+    };
 
     let split = row()
         .w_full()
@@ -105,15 +100,31 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             col()
                 .w(320.0)
                 .grow(1.0)
-                .min_w(260.0)
-                .min_h(260.0)
-                .max_w(420.0)
+                .min_w(250.0)
+                .min_h(240.0)
+                .max_w(440.0)
                 .child(left_panel),
         )
-        .child(col().grow(2.0).min_w(340.0).min_h(260.0).child(right_panel));
+        .child(col().grow(2.0).min_w(300.0).min_h(240.0).child(right_panel));
 
     root = root.child(split);
     root
+}
+
+fn sub_tab_btn<S: GuiHost>(label: &str, tab: HelmSubTab, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let active = ctx.gui.helm_sub_tab == tab;
+    let dispatch = ctx.dispatch;
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetHelmSubTab(tab));
+        })
+        .build(&ctx.theme.kit)
 }
 
 fn render_releases_list<S: GuiHost>(
@@ -128,7 +139,7 @@ fn render_releases_list<S: GuiHost>(
     if cs.helm_releases.is_empty() {
         return card_shell(theme).h_full().child(empty_state(
             "No Helm Releases Found",
-            "Click Refresh or press `:helm` to scan sh.helm.release.v1.* Secrets.",
+            "Click Refresh or switch to Repo Browser to browse charts.",
             theme,
         ));
     }
@@ -209,6 +220,7 @@ fn render_releases_list<S: GuiHost>(
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(chip_pill(&rel.namespace, theme))
                         .child(chip_pill(&format!("rev {rev}"), theme))
@@ -239,22 +251,40 @@ fn render_releases_list<S: GuiHost>(
 
 fn render_gitops_list<S: GuiHost>(
     cs: &crate::state::ClusterRuntimeState,
+    read_only: bool,
     ctx: &ViewRenderCtx<'_, S>,
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let dispatch = ctx.dispatch;
 
-    // Look for discovered Argo CD Applications or Flux Kustomizations/HelmReleases in cache
     let argo_apps = cs
         .resources_by_kind
         .get("argoproj.io/v1alpha1/Application")
         .map_or(&[][..], Vec::as_slice);
-    let flux_apps = cs
+    let argo_sets = cs
+        .resources_by_kind
+        .get("argoproj.io/v1alpha1/ApplicationSet")
+        .map_or(&[][..], Vec::as_slice);
+    let argo_projects = cs
+        .resources_by_kind
+        .get("argoproj.io/v1alpha1/AppProject")
+        .map_or(&[][..], Vec::as_slice);
+    let flux_ks = cs
         .resources_by_kind
         .get("kustomize.toolkit.fluxcd.io/v1/Kustomization")
         .map_or(&[][..], Vec::as_slice);
+    let flux_hr = cs
+        .resources_by_kind
+        .get("helm.toolkit.fluxcd.io/v2/HelmRelease")
+        .map_or(&[][..], Vec::as_slice);
 
-    if argo_apps.is_empty() && flux_apps.is_empty() {
+    if argo_apps.is_empty()
+        && argo_sets.is_empty()
+        && argo_projects.is_empty()
+        && flux_ks.is_empty()
+        && flux_hr.is_empty()
+    {
         return card_shell(theme).h_full().child(
             col()
                 .w_full()
@@ -265,7 +295,7 @@ fn render_gitops_list<S: GuiHost>(
                         .color(k.c.text_base),
                 )
                 .child(
-                    text("No Argo CD (argoproj.io) or Flux CD (toolkit.fluxcd.io) CRDs detected on this cluster. Clustivo remains 100% agentless and activates GitOps views automatically when those controllers are present.")
+                    text("No Argo CD (argoproj.io) or Flux CD (toolkit.fluxcd.io) CRDs detected on this cluster. Clustivo remains 100% agentless and activates GitOps controls automatically when those controllers exist.")
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -276,36 +306,646 @@ fn render_gitops_list<S: GuiHost>(
                     row()
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
                         .child(status_pill("Argo CD: Not installed", theme.k8s.neutral, theme))
                         .child(status_pill("Flux CD: Not installed", theme.k8s.neutral, theme)),
+                )
+                .child(
+                    Button::new("Open Argo Sync Dialog")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenArgoSyncDialog);
+                        })
+                        .build(k),
                 ),
         );
     }
 
     let mut list = col().w_full().min_w(0.0).gap(6.0);
-    for rec in argo_apps.iter().chain(flux_apps.iter()) {
+    let items: Vec<(&clustivo_types::ResourceRecord, GitOpsTool)> = argo_apps
+        .iter()
+        .map(|r| (r, GitOpsTool::ArgoCd))
+        .chain(argo_sets.iter().map(|r| (r, GitOpsTool::ArgoCd)))
+        .chain(argo_projects.iter().map(|r| (r, GitOpsTool::ArgoCd)))
+        .chain(flux_ks.iter().map(|r| (r, GitOpsTool::FluxKustomization)))
+        .chain(flux_hr.iter().map(|r| (r, GitOpsTool::FluxHelmRelease)))
+        .collect();
+
+    for (rec, tool) in items {
         let colors = theme.status_colors(&rec.status_phase, rec.health);
+        let key_reconcile = rec.key.clone();
+        let key_suspend = rec.key.clone();
+        let is_suspended = rec.status_phase.eq_ignore_ascii_case("suspended");
+        let is_app = rec.key.kind.kind == "Application";
+
         list = list.child(
-            card_shell(theme).child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .child(chip_pill(&rec.key.kind.kind, theme))
-                    .child(
-                        text(rec.key.name.clone())
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(status_pill(&rec.status_phase, colors, theme)),
-            ),
+            card_shell(theme)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(chip_pill(&rec.key.kind.kind, theme))
+                        .child(
+                            text(rec.key.name.clone())
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(status_pill(&rec.status_phase, colors, theme)),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            Button::new("Reconcile")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .disabled(read_only)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RequestMutation(
+                                            ConfirmActionKind::GitOpsReconcile {
+                                                key: key_reconcile.clone(),
+                                                tool,
+                                            },
+                                        ),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(if is_suspended { "Resume" } else { "Suspend" })
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(read_only)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RequestMutation(
+                                            ConfirmActionKind::GitOpsSuspend {
+                                                key: key_suspend.clone(),
+                                                tool,
+                                                suspend: !is_suspended,
+                                            },
+                                        ),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(if is_app {
+                            Button::new("Sync…")
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .disabled(read_only)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::OpenArgoSyncDialog);
+                                })
+                                .build(k)
+                        } else {
+                            spacer()
+                        }),
+                ),
         );
     }
-    list
+
+    col()
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list)
+        .scroll_bar(k)
+}
+
+fn render_argo_sync_dialog<S: GuiHost>(
+    cs: &crate::state::ClusterRuntimeState,
+    read_only: bool,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let opts = &gui.argo_sync_options;
+
+    let target_key = cs
+        .resources_by_kind
+        .get("argoproj.io/v1alpha1/Application")
+        .and_then(|apps| apps.first())
+        .map(|r| r.key.clone())
+        .unwrap_or_else(|| ObjectKey {
+            cluster_id: cs.entry.cluster_id.clone(),
+            kind: clustivo_types::ResourceKindRef {
+                group: "argoproj.io".to_owned(),
+                version: "v1alpha1".to_owned(),
+                kind: "Application".to_owned(),
+                plural: "applications".to_owned(),
+                short_names: Vec::new(),
+                namespaced: true,
+                category: clustivo_types::ResourceCategory::Custom,
+            },
+            namespace: Some("argocd".to_owned()),
+            name: "payments-app".to_owned(),
+            uid: clustivo_types::ResourceUid::new("argo:payments-app"),
+        });
+
+    let flag_btn = |label: &str, active: bool, field: &'static str| {
+        Button::new(if active {
+            format!("{label} ✓")
+        } else {
+            label.to_owned()
+        })
+        .variant(if active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleArgoSyncOption(field));
+        })
+        .build(k)
+    };
+
+    card_shell(theme)
+        .key("argo-sync-dialog")
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .child(
+                    text("Argo CD Sync Options")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Close")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CloseArgoSyncDialog);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            text(format!("Target: {}", target_key.display_qualified()))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .child(flag_btn("Prune", opts.prune, "prune"))
+                .child(flag_btn("Dry-Run", opts.dry_run, "dry_run"))
+                .child(flag_btn("Apply Only", opts.apply_only, "apply_only"))
+                .child(flag_btn("Force", opts.force, "force")),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Target Revision")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.argo_sync_rev_edit)
+                        .placeholder("HEAD / main / v1.2.3")
+                        .label("Target Revision")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.argo_sync_rev_edit)
+                        .build(k),
+                ),
+        )
+        .child(
+            row().w_full().gap(8.0).child(spacer()).child(
+                Button::new("Execute Sync (SafetyGuard)")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SubmitArgoSync(target_key.clone()));
+                    })
+                    .build(k),
+            ),
+        )
+}
+
+fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let repo_bar = card_shell(theme)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("Helm Repositories & Chart Browser")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Update Repos")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::HelmUpdateRepos);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.helm_repo_name_edit)
+                        .placeholder("repo name")
+                        .label("Repo Name")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_repo_name_edit)
+                        .build(k)
+                        .w(140.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.helm_repo_url_edit)
+                        .placeholder("https://charts.bitnami.com/bitnami")
+                        .label("Repo URL")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_repo_url_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Add Repo")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.helm_repo_name_edit.text.clone();
+                            let url = s.gui().widgets.helm_repo_url_edit.text.clone();
+                            dispatch(s, tx, GuiAction::HelmAddRepo { name, url });
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.helm_chart_search_edit)
+                        .placeholder("Search charts (e.g. nginx, postgres)")
+                        .label("Search Charts")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_chart_search_edit)
+                        .on_submit(move |s: &mut S, tx: &mut Tx| {
+                            let q = s.gui().widgets.helm_chart_search_edit.text.clone();
+                            dispatch(s, tx, GuiAction::HelmSearchCharts(q));
+                        })
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Search")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let q = s.gui().widgets.helm_chart_search_edit.text.clone();
+                            dispatch(s, tx, GuiAction::HelmSearchCharts(q));
+                        })
+                        .build(k),
+                ),
+        );
+
+    let mut repos_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for r in &gui.helm_repos {
+        repos_row = repos_row.child(chip_pill(&format!("{} ({})", r.name, r.url), theme));
+    }
+
+    let mut hits_col = col().w_full().min_w(0.0).gap(6.0);
+    if gui.helm_chart_hits.is_empty() {
+        hits_col = hits_col.child(empty_state(
+            "Search Helm Charts",
+            "Run a chart search above to inspect READMEs, values.schema.json forms, and dry-run templates.",
+            theme,
+        ));
+    } else {
+        for hit in &gui.helm_chart_hits {
+            let chart_ref = format!("{}/{}", hit.repo_name, hit.chart_name);
+            let ref_readme = chart_ref.clone();
+            let ref_dry = chart_ref.clone();
+            let release_name = hit.chart_name.clone();
+            hits_col = hits_col.child(
+                card_shell(theme)
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(
+                                text(chart_ref)
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_base)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(chip_pill(&hit.chart_version, theme))
+                            .child(
+                                Button::new("README")
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::HelmFetchChartReadme(ref_readme.clone()),
+                                        );
+                                    })
+                                    .build(k),
+                            )
+                            .child(
+                                Button::new("Dry-Run Diff")
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                        let vals =
+                                            s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::HelmTemplateDryRun {
+                                                release_name: release_name.clone(),
+                                                chart_ref: ref_dry.clone(),
+                                                values_yaml: vals,
+                                            },
+                                        );
+                                    })
+                                    .build(k),
+                            ),
+                    )
+                    .child(
+                        text(hit.description.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    }
+
+    let mut preview_col = col().w_full().min_w(0.0).gap(8.0);
+    if let Some(readme) = &gui.helm_selected_readme {
+        let mut readme_card = card_shell(theme)
+            .gap(8.0)
+            .child(
+                text(format!("README: {}", readme.chart_ref))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(Markdown::new(&readme.readme_markdown).build(k));
+
+        // Dynamic values.schema.json form fields (F-12.5)
+        if let Some(props) = readme
+            .values_schema_json
+            .as_ref()
+            .and_then(|v| v.get("properties"))
+            .and_then(|p| p.as_object())
+        {
+            let mut schema_form = col().w_full().gap(6.0).child(
+                text("Dynamic values.schema.json Form")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_accent),
+            );
+            for (field, spec) in props.iter().take(6) {
+                let typ = spec
+                    .get("type")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("string");
+                let key_name = field.clone();
+                let preset_val = gui
+                    .helm_schema_values
+                    .get(field)
+                    .cloned()
+                    .or_else(|| spec.get("default").map(|d| d.to_string()))
+                    .unwrap_or_else(|| "1".to_owned());
+                schema_form = schema_form.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(chip_pill(&format!("{field}: {typ}"), theme))
+                        .child(chip_pill(&format!("val={preset_val}"), theme))
+                        .child(
+                            Button::new("Apply Default")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SetHelmSchemaField {
+                                            key: key_name.clone(),
+                                            value: preset_val.clone(),
+                                        },
+                                    );
+                                })
+                                .build(k),
+                        ),
+                );
+            }
+            readme_card = readme_card
+                .child(h_divider(k.c.border_muted))
+                .child(schema_form);
+        }
+        preview_col = preview_col.child(readme_card);
+    }
+
+    if let Some(dry) = &gui.helm_template_preview {
+        preview_col = preview_col.child(
+            card_shell(theme)
+                .gap(6.0)
+                .child(
+                    text(format!("helm template dry-run: {}", dry.release_name))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    CodeView::new(&dry.rendered_yaml)
+                        .language("yaml")
+                        .line_numbers(true)
+                        .build(k),
+                ),
+        );
+    }
+
+    let content = col()
+        .key("helm-repo-browser")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(repo_bar)
+        .child(repos_row)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .flex_wrap()
+                .child(col().grow(1.0).min_w(260.0).child(hits_col))
+                .child(col().grow(1.0).min_w(260.0).child(preview_col)),
+        );
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+        .scroll_bar(k)
+}
+
+fn render_fleet_matrix<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let refresh_btn = Button::new("Build Matrix")
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::BuildGitOpsFleetMatrix);
+        })
+        .build(k);
+
+    let mut content = col()
+        .key("gitops-fleet-matrix")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .center_y()
+                .child(
+                    text("Multi-Cluster GitOps Fleet Matrix")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(refresh_btn),
+        );
+
+    let Some(matrix) = &gui.gitops_fleet_matrix else {
+        return content.child(empty_state(
+            "Fleet Matrix Not Loaded",
+            "Click Build Matrix to compare Argo CD and Flux sync status across all connected clusters.",
+            theme,
+        ));
+    };
+
+    for app in &matrix.apps {
+        let mut cells_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        for cid in &matrix.clusters {
+            if let Some(cell) = matrix
+                .cells
+                .iter()
+                .find(|c| &c.app_name == app && &c.cluster_id == cid)
+            {
+                let health = if cell.sync_status.eq_ignore_ascii_case("synced")
+                    && cell.health_status.eq_ignore_ascii_case("healthy")
+                {
+                    HealthLevel::Healthy
+                } else if cell.suspended {
+                    HealthLevel::Pending
+                } else {
+                    HealthLevel::Warning
+                };
+                cells_row = cells_row.child(status_pill(
+                    &format!("{}: {}", cid.0, cell.sync_status),
+                    theme.status_colors(&cell.sync_status, health),
+                    theme,
+                ));
+            } else {
+                cells_row = cells_row.child(chip_pill(&format!("{}: —", cid.0), theme));
+            }
+        }
+        content = content.child(
+            card_shell(theme)
+                .gap(6.0)
+                .child(
+                    text(app.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base),
+                )
+                .child(cells_row),
+        );
+    }
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+        .scroll_bar(k)
 }
 
 fn render_detail_pane<S: GuiHost>(
@@ -338,15 +978,21 @@ fn render_detail_pane<S: GuiHost>(
 
     let rev_from = gui.helm_from_rev.max(1);
     let rev_to = gui.helm_to_rev.max(rev_from);
-    let diff_ns = rel.namespace.clone();
-    let diff_name = rel.name.clone();
     let guard_hint = if read_only {
         "Read-Only"
     } else {
         "SafetyGuard"
     };
 
-    // Header + Revision selector + SafetyGuard actions
+    let rb_cid = cs.entry.cluster_id.clone();
+    let rb_ns = rel.namespace.clone();
+    let rb_name = rel.name.clone();
+    let un_cid = cs.entry.cluster_id.clone();
+    let un_ns = rel.namespace.clone();
+    let un_name = rel.name.clone();
+    let diff_ns = rel.namespace.clone();
+    let diff_name = rel.name.clone();
+
     let header = col()
         .w_full()
         .min_w(0.0)
@@ -357,7 +1003,7 @@ fn render_detail_pane<S: GuiHost>(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(6.0)
                 .flex_wrap()
                 .center_y()
                 .child(
@@ -371,10 +1017,9 @@ fn render_detail_pane<S: GuiHost>(
                 .child(chip_pill(&format!("Rev {rev_from} vs Rev {rev_to}"), theme))
                 .child(spacer())
                 .child(
-                    Button::new(format!("Rollback ({guard_hint})"))
-                        .variant(ButtonVariant::Danger)
+                    Button::new("Diff")
+                        .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only || rel.revision <= 1)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -390,14 +1035,44 @@ fn render_detail_pane<S: GuiHost>(
                         .build(k),
                 )
                 .child(
-                    Button::new("Reconcile")
-                        .variant(ButtonVariant::Outline)
+                    Button::new(format!("Rollback ({guard_hint})"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .disabled(read_only || rel.revision <= 1)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::HelmRollback {
+                                    cluster_id: rb_cid.clone(),
+                                    namespace: rb_ns.clone(),
+                                    release_name: rb_name.clone(),
+                                    revision: rev_from,
+                                }),
+                            );
+                        })
+                        .build(k)
+                        .key("helm-rollback-btn"),
+                )
+                .child(
+                    Button::new("Uninstall")
+                        .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RefreshActiveView);
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::HelmUninstall {
+                                    cluster_id: un_cid.clone(),
+                                    namespace: un_ns.clone(),
+                                    release_name: un_name.clone(),
+                                    keep_history: false,
+                                }),
+                            );
                         })
-                        .build(k),
+                        .build(k)
+                        .key("helm-uninstall-btn"),
                 ),
         )
         .child(
@@ -455,6 +1130,7 @@ fn render_detail_pane<S: GuiHost>(
                     .py(5.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .fill(k.c.bg_deep)
                     .child(status_pill(
@@ -503,7 +1179,7 @@ fn render_detail_pane<S: GuiHost>(
             } else {
                 empty_state(
                     "No Revision Diff Loaded",
-                    "Select a release with 2+ revisions or click Diff Revisions to compare rendered manifests and values.",
+                    "Select a release with 2+ revisions or click Diff to compare rendered manifests and values.",
                     theme,
                 )
             }

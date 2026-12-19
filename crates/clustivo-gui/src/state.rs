@@ -8,26 +8,32 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
 use clustivo_types::{
-    AiAgentInfo, AiEvent, AppConfig, AppError, AppProject, CapacityRow, CapacityRowLevel,
-    ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport, ClusterCatalogEntry,
-    ClusterConnectionState, ClusterEnvironment, ClusterId, ColumnFilterExpr, ControlPlaneHealth,
-    CoreCommand, CoreEvent, DrainOptions, HealthLevel, HelmDiffLine, HelmDiffLineKind,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRevisionDiff, HttpBenchmarkResult, Language,
-    LocalDevClusterInfo, LogChunk, LogLine, LogSeverity, LogStreamId, McpServerState,
-    MetricsSeries, NamespaceScope, NodeTopology, ObjectKey, OpenApiSchemaDoc, PlatformProfile,
-    PodTriageCard, PortForwardId, PortForwardSpec, PortForwardStatus, PromQlQueryResult,
-    PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix, ResourceCategory,
-    ResourceKindRef, ResourceRecord, RightsizingRecommendation, SanitizerReport, SanitizerSeverity,
-    SecretPatchEntry, SecurityReportSummary, SidebarPersona, TerminalSessionId, ThemeKind,
-    TlsCertInfo, TopologyGraph, TopologyLayoutKind, UpdateChannel, UpgradeReadinessReport,
-    VtGridSnapshot, XRayTreeNode, YamlTemplateCategory, YamlTemplateEntry,
+    AiActionProposal, AiAgentInfo, AiEvent, AppConfig, AppError, AppProject, ArgoSyncOptions,
+    CapacityRow, CapacityRowLevel, ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport,
+    CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
+    ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand,
+    CoreEvent, DiscoveredCloudCluster, DrainOptions, GitOpsFleetMatrix, GitOpsTool, HealthLevel,
+    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail,
+    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult,
+    HttpBenchmarkResult, KubeletNodeStats, Language, LocalDevClusterInfo, LogChunk, LogLine,
+    LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope, NodeTopology,
+    ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, PlatformProfile, PluginActionDef,
+    PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec,
+    PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree,
+    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
+    RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
+    SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
+    ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind, UpdateChannel,
+    UpgradeReadinessReport, VtGridSnapshot, XRayTreeNode, YamlTemplateCategory, YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
-    ContainerFileBrowserState, DrainDialogState, JsonPathBarState, RbacPerm, SecretEditRow,
-    SignInHint, SweepAllState, WorkspaceTab, collect_dynamic_extra_columns, crd_domain_for_group,
-    expand_external_link_template, extract_pod_containers, parse_sign_in_hint, remove_filter_chip,
-    strip_distro_version, tokenize_filter_chips,
+    CapacitySubTab, ContainerFileBrowserState, DrainDialogState, HeatmapColorBy, HeatmapGroupBy,
+    JsonPathBarState, PromQlSubTab, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
+    SignInHint, SweepAllState, TimelineSubTab, WorkspaceTab, build_rightsizing_patch_yaml,
+    collect_dynamic_extra_columns, crd_domain_for_group, default_promql_snippets,
+    expand_external_link_template, export_topology_svg, extract_pod_containers, parse_sign_in_hint,
+    remove_filter_chip, strip_distro_version, tokenize_filter_chips,
 };
 
 pub const FONT_SCALE_DEFAULT: f32 = 1.0;
@@ -314,6 +320,31 @@ pub enum ConfirmActionKind {
         node_name: String,
         options: DrainOptions,
     },
+    HelmRollback {
+        cluster_id: ClusterId,
+        namespace: String,
+        release_name: String,
+        revision: u32,
+    },
+    HelmUninstall {
+        cluster_id: ClusterId,
+        namespace: String,
+        release_name: String,
+        keep_history: bool,
+    },
+    GitOpsSync {
+        key: ObjectKey,
+        options: ArgoSyncOptions,
+    },
+    GitOpsReconcile {
+        key: ObjectKey,
+        tool: GitOpsTool,
+    },
+    GitOpsSuspend {
+        key: ObjectKey,
+        tool: GitOpsTool,
+        suspend: bool,
+    },
 }
 
 impl ConfirmActionKind {
@@ -396,6 +427,42 @@ impl ConfirmActionKind {
                 options: options.clone(),
                 confirmation_name,
             },
+            Self::HelmRollback {
+                cluster_id,
+                namespace,
+                release_name,
+                revision,
+            } => CoreCommand::HelmRollback {
+                cluster_id: cluster_id.clone(),
+                namespace: namespace.clone(),
+                release_name: release_name.clone(),
+                revision: *revision,
+            },
+            Self::HelmUninstall {
+                cluster_id,
+                namespace,
+                release_name,
+                keep_history,
+            } => CoreCommand::HelmUninstall {
+                cluster_id: cluster_id.clone(),
+                namespace: namespace.clone(),
+                release_name: release_name.clone(),
+                keep_history: *keep_history,
+                confirmation_name,
+            },
+            Self::GitOpsSync { key, options } => CoreCommand::GitOpsSync {
+                key: key.clone(),
+                options: options.clone(),
+            },
+            Self::GitOpsReconcile { key, tool } => CoreCommand::GitOpsReconcile {
+                key: key.clone(),
+                tool: *tool,
+            },
+            Self::GitOpsSuspend { key, tool, suspend } => CoreCommand::GitOpsSuspend {
+                key: key.clone(),
+                tool: *tool,
+                suspend: *suspend,
+            },
         }
     }
 
@@ -414,10 +481,16 @@ impl ConfirmActionKind {
             | Self::EvictPod { key }
             | Self::ResizePvc { key, .. }
             | Self::SetDefaultIngressClass { key }
-            | Self::PatchSecretData { key, .. } => key.name.clone(),
+            | Self::PatchSecretData { key, .. }
+            | Self::GitOpsSync { key, .. }
+            | Self::GitOpsReconcile { key, .. }
+            | Self::GitOpsSuspend { key, .. } => key.name.clone(),
             Self::ApplyYaml { cluster_id, .. } => cluster_id.0.clone(),
             Self::CordonNode { node_name, .. } | Self::DrainNode { node_name, .. } => {
                 node_name.clone()
+            }
+            Self::HelmRollback { release_name, .. } | Self::HelmUninstall { release_name, .. } => {
+                release_name.clone()
             }
         }
     }
@@ -437,10 +510,15 @@ impl ConfirmActionKind {
             | Self::EvictPod { key }
             | Self::ResizePvc { key, .. }
             | Self::SetDefaultIngressClass { key }
-            | Self::PatchSecretData { key, .. } => &key.cluster_id,
+            | Self::PatchSecretData { key, .. }
+            | Self::GitOpsSync { key, .. }
+            | Self::GitOpsReconcile { key, .. }
+            | Self::GitOpsSuspend { key, .. } => &key.cluster_id,
             Self::ApplyYaml { cluster_id, .. }
             | Self::CordonNode { cluster_id, .. }
-            | Self::DrainNode { cluster_id, .. } => cluster_id,
+            | Self::DrainNode { cluster_id, .. }
+            | Self::HelmRollback { cluster_id, .. }
+            | Self::HelmUninstall { cluster_id, .. } => cluster_id,
         }
     }
 }
@@ -497,15 +575,20 @@ pub enum TaskSlot {
     Terminal(TerminalSessionId),
     PortForward(PortForwardId),
     HelmInspect,
+    HelmCatalog,
+    GitOpsFleet,
     SanitizerScan,
     TopologyBuild,
     NodeTopologyBuild,
     TimelineBuild,
+    Snapshots,
     XRayBuild,
     CapacityBuild,
+    OpenCost,
     ReachabilityBuild,
     RbacBuild,
     MetricsPoll,
+    KubeletStats,
     AuditLoad,
     SweepAll,
     JsonPathQuery,
@@ -519,7 +602,13 @@ pub enum TaskSlot {
     PromQl,
     UpgradeScan,
     SecurityScan,
+    PolicyEval,
+    CloudDiscovery,
+    SshHosts,
+    Plugins,
+    Presets,
     AiSession,
+    McpServer,
     Mutation,
 }
 
@@ -568,6 +657,11 @@ pub struct ClusterRuntimeState {
     pub rightsizing: Vec<RightsizingRecommendation>,
     pub last_sarif_json: Option<String>,
     pub last_sa_kubeconfig: Option<(String, String)>,
+    pub kubelet_stats: Vec<KubeletNodeStats>,
+    pub policy_report: Option<PolicyEvaluationReport>,
+    pub opencost_allocations: Vec<OpenCostAllocation>,
+    pub config_snapshots: Vec<ConfigSnapshotMeta>,
+    pub config_snapshot_diff: Option<ConfigSnapshotDiff>,
 }
 
 /// Right Inspector Drawer state.
@@ -692,12 +786,14 @@ impl LogSearchMode {
     }
 }
 
-/// Sub-tab inside the left pane of the Helm & GitOps workbench.
+/// Sub-tab inside the Helm & GitOps workbench.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HelmSubTab {
     #[default]
     Releases,
     GitOps,
+    Catalog,
+    FleetMatrix,
 }
 
 /// Sub-tab inside the right detail pane of the Helm & GitOps workbench.
@@ -1099,6 +1195,99 @@ pub enum GuiAction {
     RunSecurityScan,
     SendAiPrompt(String),
 
+    // Track R1-E2 Specialized View Actions (Helm/GitOps, Pulse, PromQL, Heatmap, Topology, Upgrade, Security, Capacity, Snapshots, Settings, AI/MCP)
+    HelmListRepos,
+    HelmAddRepo {
+        name: String,
+        url: String,
+    },
+    HelmUpdateRepos,
+    HelmSearchCharts(String),
+    HelmFetchChartReadme(String),
+    HelmTemplateDryRun {
+        release_name: String,
+        chart_ref: String,
+        values_yaml: String,
+    },
+    SetHelmSchemaField {
+        key: String,
+        value: String,
+    },
+    OpenArgoSyncDialog,
+    CloseArgoSyncDialog,
+    ToggleArgoSyncOption(&'static str),
+    SubmitArgoSync(ObjectKey),
+    BuildGitOpsFleetMatrix,
+    TogglePulseEventsWarningsOnly,
+    TogglePulseChartTableView,
+    SetPromQlSubTab(PromQlSubTab),
+    TogglePromQlChartTableView,
+    ApplyPromQlSnippet(String),
+    RefreshPrometheusAlerts,
+    FetchKubeletNodeStats(String),
+    SetSyncedTimeCursor(Option<i64>),
+    SetHeatmapGroupBy(HeatmapGroupBy),
+    SetHeatmapColorBy(HeatmapColorBy),
+    ToggleTopologyTrafficOverlay,
+    ExportTopologySvg,
+    ExportTopologyPng,
+    LaunchKubeshark,
+    SetUpgradeTargetVersion(String),
+    SetSecuritySubTab(SecuritySubTab),
+    AnalyzeCloudIam,
+    RunCustomPolicyPack(String),
+    ExportSarifPack,
+    SetCapacitySubTab(CapacitySubTab),
+    ToggleCapacityCollapsed(String),
+    ComputeRightsizing,
+    SelectRightsizingPatch(Option<String>),
+    FetchOpenCostAllocation,
+    SetTimelineSubTab(TimelineSubTab),
+    SaveConfigSnapshot(String),
+    ListConfigSnapshots,
+    SetSnapshotCompareLeft(String),
+    SetSnapshotCompareRight(String),
+    DiffConfigSnapshots,
+    SetSettingsSubTab(SettingsSubTab),
+    ListSshConfigHosts,
+    SaveExternalPrometheus {
+        url: String,
+        org_id: String,
+    },
+    AddNetworkProxyProfile {
+        name: String,
+        url: String,
+    },
+    SetCloudProvider(CloudProviderKind),
+    DiscoverCloudClusters(CloudProviderKind),
+    ImportCloudCluster(DiscoveredCloudCluster),
+    AddKeymapEntry {
+        action: String,
+        chord: String,
+    },
+    AddExternalLinkTemplate {
+        name: String,
+        url_template: String,
+    },
+    SaveKubeBinaryOverride {
+        kubectl_path: String,
+        helm_path: String,
+    },
+    SavePricingSheet {
+        cpu: String,
+        memory: String,
+        gpu: String,
+    },
+    RunPluginAction(String),
+    ExportWorkspacePreset(String),
+    ImportWorkspacePreset(String),
+    ListAiAgents,
+    SelectAiAgent(String),
+    ApproveAiAction(String),
+    DenyAiAction(String),
+    StartMcpServer,
+    StopMcpServer,
+
     // F-17 Auto-Updater UI
     CheckForUpdates {
         force: bool,
@@ -1233,6 +1422,43 @@ pub struct GuiState {
     pub last_opened_url: Option<String>,
     pub last_export_path: Option<String>,
 
+    // Track R1-E2 Specialized View States
+    pub helm_repos: Vec<HelmRepoEntry>,
+    pub helm_chart_hits: Vec<HelmChartSearchHit>,
+    pub helm_selected_readme: Option<HelmChartReadme>,
+    pub helm_template_preview: Option<HelmTemplateDryRunResult>,
+    pub helm_schema_values: BTreeMap<String, String>,
+    pub gitops_fleet_matrix: Option<GitOpsFleetMatrix>,
+    pub argo_sync_dialog_open: bool,
+    pub argo_sync_options: ArgoSyncOptions,
+    pub pulse_events_warnings_only: bool,
+    pub pulse_chart_table_view: bool,
+    pub promql_sub_tab: PromQlSubTab,
+    pub promql_chart_table_view: bool,
+    pub promql_snippets: Vec<SavedPromQlSnippet>,
+    pub synced_time_cursor_ms: Option<i64>,
+    pub heatmap_group_by: HeatmapGroupBy,
+    pub heatmap_color_by: HeatmapColorBy,
+    pub topology_traffic_overlay: bool,
+    pub upgrade_target_version: String,
+    pub security_sub_tab: SecuritySubTab,
+    pub capacity_sub_tab: CapacitySubTab,
+    pub capacity_collapsed_ids: BTreeSet<String>,
+    pub selected_rightsizing_patch: Option<String>,
+    pub timeline_sub_tab: TimelineSubTab,
+    pub snapshot_left_id: Option<String>,
+    pub snapshot_right_id: Option<String>,
+    pub settings_sub_tab: SettingsSubTab,
+    pub ssh_config_hosts: Vec<SshConfigHost>,
+    pub discovered_cloud_clusters: Vec<DiscoveredCloudCluster>,
+    pub selected_cloud_provider: CloudProviderKind,
+    pub plugin_defs: Vec<PluginActionDef>,
+    pub last_plugin_result: Option<PluginExecutionResult>,
+    pub last_exported_preset_toml: Option<String>,
+    pub ai_selected_agent_id: Option<String>,
+    pub ai_pending_proposals: Vec<AiActionProposal>,
+    pub ai_tool_notices: Vec<(String, String)>,
+
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
@@ -1352,6 +1578,57 @@ impl GuiState {
             last_clipboard_text: None,
             last_opened_url: None,
             last_export_path: None,
+            helm_repos: Vec::new(),
+            helm_chart_hits: Vec::new(),
+            helm_selected_readme: None,
+            helm_template_preview: None,
+            helm_schema_values: BTreeMap::new(),
+            gitops_fleet_matrix: None,
+            argo_sync_dialog_open: false,
+            argo_sync_options: ArgoSyncOptions::default(),
+            pulse_events_warnings_only: false,
+            pulse_chart_table_view: false,
+            promql_sub_tab: PromQlSubTab::Explorer,
+            promql_chart_table_view: false,
+            promql_snippets: default_promql_snippets(),
+            synced_time_cursor_ms: None,
+            heatmap_group_by: HeatmapGroupBy::Node,
+            heatmap_color_by: HeatmapColorBy::Status,
+            topology_traffic_overlay: false,
+            upgrade_target_version: "1.34".to_owned(),
+            security_sub_tab: SecuritySubTab::Reports,
+            capacity_sub_tab: CapacitySubTab::Matrix,
+            capacity_collapsed_ids: BTreeSet::new(),
+            selected_rightsizing_patch: None,
+            timeline_sub_tab: TimelineSubTab::LiveTimeline,
+            snapshot_left_id: None,
+            snapshot_right_id: None,
+            settings_sub_tab: SettingsSubTab::General,
+            ssh_config_hosts: Vec::new(),
+            discovered_cloud_clusters: Vec::new(),
+            selected_cloud_provider: CloudProviderKind::AwsEks,
+            plugin_defs: vec![
+                PluginActionDef {
+                    id: "kubectl-neat".to_owned(),
+                    name: "Clean YAML (kubectl-neat)".to_owned(),
+                    description: "Strip runtime metadata fields from the selected object"
+                        .to_owned(),
+                    command: "kubectl".to_owned(),
+                    ..Default::default()
+                },
+                PluginActionDef {
+                    id: "kubeshark-tap".to_owned(),
+                    name: "Kubeshark L7 Tap".to_owned(),
+                    description: "Launch local Kubeshark traffic capture companion".to_owned(),
+                    command: "kubeshark".to_owned(),
+                    ..Default::default()
+                },
+            ],
+            last_plugin_result: None,
+            last_exported_preset_toml: None,
+            ai_selected_agent_id: None,
+            ai_pending_proposals: Vec::new(),
+            ai_tool_notices: Vec::new(),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -2019,6 +2296,9 @@ impl GuiState {
                 ConfirmActionKind::DeleteResource { .. }
                     | ConfirmActionKind::ForceFinalize { .. }
                     | ConfirmActionKind::ApplyYaml { .. }
+                    | ConfirmActionKind::HelmRollback { .. }
+                    | ConfirmActionKind::HelmUninstall { .. }
+                    | ConfirmActionKind::GitOpsSync { .. }
             );
 
         if needs_modal {
@@ -3399,23 +3679,144 @@ impl GuiState {
                 cs.rightsizing = recommendations;
             }
             CoreEvent::AiAgentsListed(agents) => {
+                if self.ai_selected_agent_id.is_none() {
+                    self.ai_selected_agent_id =
+                        agents.iter().find(|a| a.available).map(|a| a.id.clone());
+                }
                 self.ai_agents = agents;
             }
             CoreEvent::AiEvent(ev) => match ev {
                 AiEvent::TextDelta { text, .. } => {
                     self.ai_messages.push(("assistant".to_owned(), text));
                 }
+                AiEvent::ToolCallNotice {
+                    tool_name, summary, ..
+                } => {
+                    self.ai_tool_notices.push((tool_name, summary));
+                }
                 AiEvent::ApprovalRequired(prop) => {
+                    let msg = format!("[Ask First] {}: {}", prop.title, prop.description);
+                    self.ai_pending_proposals
+                        .retain(|p| p.proposal_id != prop.proposal_id);
+                    self.ai_pending_proposals.push(prop);
+                    self.ai_messages.push(("proposal".to_owned(), msg));
+                }
+                AiEvent::ActionApproved {
+                    proposal_id,
+                    result_summary,
+                } => {
+                    self.ai_pending_proposals
+                        .retain(|p| p.proposal_id != proposal_id);
+                    self.ai_messages
+                        .push(("approved".to_owned(), result_summary));
+                }
+                AiEvent::ActionDenied { proposal_id } => {
+                    self.ai_pending_proposals
+                        .retain(|p| p.proposal_id != proposal_id);
                     self.ai_messages.push((
-                        "proposal".to_owned(),
-                        format!("[Ask First] {}: {}", prop.title, prop.description),
+                        "denied".to_owned(),
+                        format!("Denied proposal {proposal_id}"),
                     ));
                 }
                 AiEvent::Error { message, .. } => {
                     self.ai_messages.push(("error".to_owned(), message));
                 }
-                _ => {}
+                AiEvent::Completed { .. } => {}
             },
+            CoreEvent::HelmReposListed(repos) => {
+                self.helm_repos = repos;
+            }
+            CoreEvent::HelmChartsSearched { hits, .. } => {
+                self.helm_chart_hits = hits;
+            }
+            CoreEvent::HelmChartReadmeLoaded(readme) => {
+                self.helm_selected_readme = Some(readme);
+            }
+            CoreEvent::HelmTemplateDryRunReady(res) => {
+                self.helm_template_preview = Some(res);
+            }
+            CoreEvent::GitOpsFleetMatrixReady(matrix) => {
+                self.gitops_fleet_matrix = Some(matrix);
+            }
+            CoreEvent::KubeletNodeStatsReady(stats) => {
+                let cs = self.clusters.entry(stats.cluster_id.clone()).or_default();
+                cs.kubelet_stats.retain(|s| s.node_name != stats.node_name);
+                cs.kubelet_stats.push(stats);
+            }
+            CoreEvent::PolicyEvaluationReady(report) => {
+                let cs = self.clusters.entry(report.cluster_id.clone()).or_default();
+                cs.policy_report = Some(report);
+            }
+            CoreEvent::OpenCostReady {
+                cluster_id,
+                allocations,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.opencost_allocations = allocations;
+            }
+            CoreEvent::ConfigSnapshotSaved(meta) => {
+                let cs = self.clusters.entry(meta.cluster_id.clone()).or_default();
+                cs.config_snapshots.retain(|s| s.id != meta.id);
+                cs.config_snapshots.insert(0, meta.clone());
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Snapshot",
+                    format!(
+                        "Saved snapshot `{}` ({} resources)",
+                        meta.label, meta.resource_count
+                    ),
+                );
+            }
+            CoreEvent::ConfigSnapshotsListed {
+                cluster_id,
+                snapshots,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                if self.snapshot_left_id.is_none() && snapshots.len() >= 2 {
+                    self.snapshot_left_id = Some(snapshots[1].id.clone());
+                    self.snapshot_right_id = Some(snapshots[0].id.clone());
+                } else if self.snapshot_right_id.is_none()
+                    && let Some(first) = snapshots.first()
+                {
+                    self.snapshot_right_id = Some(first.id.clone());
+                }
+                cs.config_snapshots = snapshots;
+            }
+            CoreEvent::ConfigSnapshotDiffReady(diff) => {
+                let cid = diff.left.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.config_snapshot_diff = Some(diff);
+            }
+            CoreEvent::CloudClustersDiscovered { clusters, .. } => {
+                self.discovered_cloud_clusters = clusters;
+            }
+            CoreEvent::SshConfigHostsListed(hosts) => {
+                self.ssh_config_hosts = hosts;
+            }
+            CoreEvent::PluginActionCompleted(res) => {
+                let ok = res.exit_code == 0;
+                self.push_toast(
+                    if ok {
+                        GuiToastLevel::Success
+                    } else {
+                        GuiToastLevel::Warn
+                    },
+                    format!("Plugin {}", res.plugin_id),
+                    format!("Exit {} in {}ms", res.exit_code, res.duration_ms),
+                );
+                self.last_plugin_result = Some(res);
+            }
+            CoreEvent::WorkspacePresetExported { name, toml_content } => {
+                self.last_exported_preset_toml = Some(toml_content);
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Workspace Preset",
+                    format!("Exported sanitized preset `{name}`"),
+                );
+            }
+            CoreEvent::WorkspacePresetImported { name, summary } => {
+                self.push_toast(GuiToastLevel::Success, format!("Preset {name}"), summary);
+            }
             CoreEvent::McpServerStatus(st) => {
                 self.mcp_status = Some(st);
             }
@@ -3437,9 +3838,6 @@ impl GuiState {
             CoreEvent::Error(err) => {
                 self.status_message = err.to_string();
                 self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
-            }
-            _ => {
-                // Additional Round 1 events handled in Track R1-E2 views.
             }
         }
         self.bump_revision();

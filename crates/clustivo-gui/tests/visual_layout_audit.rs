@@ -292,3 +292,155 @@ fn audit_shard_6_workloads_inspector_diff_and_palette() {
         assert!(st.bottom_dock_open);
     });
 }
+
+#[test]
+fn audit_shard_7_promql_and_heatmap() {
+    run_on_large_stack(|| {
+        assert_scene_clean(
+            "promql",
+            "promql-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            Some("clustivo_promql_alerts.png"),
+        );
+        assert_scene_clean(
+            "promql",
+            "promql-view",
+            (960.0, 620.0),
+            ThemeKind::StudioLight,
+            false,
+            None,
+        );
+        assert_scene_clean(
+            "heatmap",
+            "heatmap-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            Some("clustivo_heatmap_upgrade.png"),
+        );
+        assert_scene_clean(
+            "heatmap",
+            "heatmap-view",
+            (960.0, 620.0),
+            ThemeKind::K9sDense,
+            true,
+            None,
+        );
+    });
+}
+
+#[test]
+fn audit_shard_8_upgrade_and_security() {
+    run_on_large_stack(|| {
+        assert_scene_clean(
+            "upgrade",
+            "upgrade-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "upgrade",
+            "upgrade-view",
+            (960.0, 620.0),
+            ThemeKind::HighContrast,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "security",
+            "security-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            Some("clustivo_security_trivy.png"),
+        );
+        assert_scene_clean(
+            "security",
+            "security-view",
+            (960.0, 620.0),
+            ThemeKind::StudioLight,
+            false,
+            None,
+        );
+    });
+}
+
+#[test]
+fn audit_shard_9_ai_panel_and_settings() {
+    run_on_large_stack(|| {
+        assert_scene_clean(
+            "ai_panel",
+            "ai-panel-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            Some("clustivo_ai_settings.png"),
+        );
+        assert_scene_clean(
+            "ai_panel",
+            "ai-panel-view",
+            (960.0, 620.0),
+            ThemeKind::HighContrast,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "settings_full",
+            "settings-view",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "settings_full",
+            "settings-view",
+            (960.0, 620.0),
+            ThemeKind::K9sDense,
+            true,
+            None,
+        );
+    });
+}
+
+#[test]
+fn audit_shard_10_helm_catalog_and_gitops_fleet() {
+    run_on_large_stack(|| {
+        assert_scene_clean(
+            "helm_catalog",
+            "helm-repo-browser",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "helm_catalog",
+            "helm-repo-browser",
+            (960.0, 620.0),
+            ThemeKind::StudioLight,
+            false,
+            None,
+        );
+        assert_scene_clean(
+            "gitops_fleet",
+            "gitops-fleet-matrix",
+            (1280.0, 800.0),
+            ThemeKind::Adaptive,
+            true,
+            None,
+        );
+        assert_scene_clean(
+            "gitops_fleet",
+            "gitops-fleet-matrix",
+            (960.0, 620.0),
+            ThemeKind::HighContrast,
+            true,
+            None,
+        );
+    });
+}

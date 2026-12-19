@@ -1,13 +1,16 @@
-//! Security & Trivy Center route hook (`F-13.6`, `F-13.5`, `F-13.7`).
-//! Initial functional view provided by Track R1-E1; expanded in Track R1-E2.
+//! Security Center (`F-13.5`, `F-13.6`, `F-13.7`):
+//! - **Trivy & CRDs**: local `trivy` CLI scans + Trivy Operator CRDs (`VulnerabilityReport`,
+//!   `ConfigAuditReport`, `RbacAssessmentReport`, `SbomReport`) with severity pills.
+//! - **Cloud IAM ↔ RBAC**: EKS IRSA/Pod Identity/`aws-auth`, GKE WIF, AKS Workload ID insights.
+//! - **Policy Packs & SARIF 2.1.0**: custom guardrail pack runner + SARIF export.
 
 use clustivo_i18n::tr;
-use clustivo_types::HealthLevel;
+use clustivo_types::{HealthLevel, SecurityReportKind};
 use rune::{El, ScrollSpec, Tx, col, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{GuiAction, SecuritySubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
@@ -18,10 +21,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
-    let reports = gui
-        .active_cluster_state()
-        .map(|c| c.security_reports.as_slice())
-        .unwrap_or(&[]);
+    let cs = gui.active_cluster_state();
 
     let trailing = row()
         .gap(6.0)
@@ -42,61 +42,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ExportSanitizer { sarif: true });
+                    dispatch(s, tx, GuiAction::ExportSarifPack);
                 })
                 .build(k),
         );
 
     let header = view_header(
         tr(lang, "security.title"),
-        "Local Trivy CLI scans, Trivy Operator CRDs, Cloud IAM & Policy Packs",
+        "Local Trivy CLI & Operator CRDs, Cloud IAM ↔ RBAC Insights & Policy Guardrail SARIF 2.1.0",
         Some(trailing),
         theme,
     );
 
-    let body_content = if reports.is_empty() {
-        empty_state(
-            "No Security Reports Loaded",
-            "Click Run Trivy Scan or connect to a cluster with Trivy Operator CRDs.",
-            theme,
-        )
-    } else {
-        let mut list = col().w_full().min_w(0.0).gap(10.0);
-        for rep in reports {
-            let health = if rep.critical > 0 {
-                HealthLevel::Error
-            } else if rep.high > 0 {
-                HealthLevel::Warning
-            } else {
-                HealthLevel::Healthy
-            };
-            list = list.child(
-                card_shell(theme).child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .flex_wrap()
-                        .center_y()
-                        .child(
-                            text(rep.resource_name.clone())
-                                .font(theme.ty_section)
-                                .color(k.c.text_base)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(status_pill(
-                            &format!("CRIT {}", rep.critical),
-                            theme.status_colors("Error", health),
-                            theme,
-                        ))
-                        .child(chip_pill(&format!("HIGH {}", rep.high), theme))
-                        .child(chip_pill(&format!("MED {}", rep.medium), theme)),
-                ),
-            );
-        }
-        list
+    let tabs = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .child(sub_tab_btn("Trivy & CRDs", SecuritySubTab::Reports, ctx))
+        .child(sub_tab_btn(
+            "Cloud IAM ↔ RBAC",
+            SecuritySubTab::CloudIam,
+            ctx,
+        ))
+        .child(sub_tab_btn(
+            "Policy & SARIF",
+            SecuritySubTab::PolicySarif,
+            ctx,
+        ));
+
+    let body_content = match gui.security_sub_tab {
+        SecuritySubTab::Reports => render_reports(cs, ctx),
+        SecuritySubTab::CloudIam => render_cloud_iam(cs, ctx),
+        SecuritySubTab::PolicySarif => render_policy_sarif(cs, ctx),
     };
 
     let body = col()
@@ -105,6 +84,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .padding(14.0)
         .gap(12.0)
         .child(header)
+        .child(tabs)
         .child(h_divider(k.c.border_weak))
         .child(body_content);
 
@@ -119,4 +99,315 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         })
         .child(body)
         .scroll_bar(k)
+}
+
+fn render_reports<S: GuiHost>(
+    cs: Option<&crate::state::ClusterRuntimeState>,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let reports = cs.map(|c| c.security_reports.as_slice()).unwrap_or(&[]);
+
+    if reports.is_empty() {
+        return empty_state(
+            "No Security Reports Loaded",
+            "Click Run Trivy Scan or connect to a cluster with Trivy Operator CRDs.",
+            theme,
+        );
+    }
+
+    let mut list = col().w_full().min_w(0.0).gap(10.0);
+    for rep in reports {
+        let health = if rep.critical > 0 {
+            HealthLevel::Error
+        } else if rep.high > 0 {
+            HealthLevel::Warning
+        } else {
+            HealthLevel::Healthy
+        };
+        let kind_label = match rep.kind {
+            SecurityReportKind::TrivyCliImage => "Trivy CLI Image",
+            SecurityReportKind::TrivyCliManifest => "Trivy CLI Manifest",
+            SecurityReportKind::VulnerabilityReport => "VulnerabilityReport",
+            SecurityReportKind::ConfigAuditReport => "ConfigAuditReport",
+            SecurityReportKind::RbacAssessmentReport => "RbacAssessmentReport",
+            SecurityReportKind::SbomReport => "SbomReport",
+        };
+        let mut card = card_shell(theme).gap(6.0).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(kind_label, theme))
+                .child(
+                    text(rep.resource_name.clone())
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(status_pill(
+                    &format!("CRIT {}", rep.critical),
+                    theme.status_colors("Error", health),
+                    theme,
+                ))
+                .child(status_pill(
+                    &format!("HIGH {}", rep.high),
+                    theme.k8s.pending,
+                    theme,
+                ))
+                .child(chip_pill(&format!("MED {}", rep.medium), theme))
+                .child(chip_pill(&format!("LOW {}", rep.low), theme)),
+        );
+        if let Some(img) = &rep.image {
+            card = card.child(
+                text(format!("Image: {img}"))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        if let Some(cnt) = rep.sbom_component_count {
+            card = card.child(chip_pill(&format!("{cnt} SBOM components"), theme));
+        }
+        for item in rep.items.iter().take(4) {
+            card = card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(chip_pill(&item.vuln_id, theme))
+                    .child(
+                        text(format!("{} — {}", item.pkg_name, item.title))
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(140.0),
+                    ),
+            );
+        }
+        list = list.child(card);
+    }
+    list
+}
+
+fn render_cloud_iam<S: GuiHost>(
+    cs: Option<&crate::state::ClusterRuntimeState>,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let refresh = Button::new("Analyze Cloud IAM")
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::AnalyzeCloudIam);
+        })
+        .build(k);
+
+    let Some(report) = cs.and_then(|c| c.cloud_iam.as_ref()) else {
+        return col()
+            .w_full()
+            .gap(8.0)
+            .child(refresh)
+            .child(empty_state(
+                "No Cloud IAM Analysis Loaded",
+                "Inspect EKS IRSA / Pod Identity / aws-auth, GKE WIF, and AKS Workload Identity bindings.",
+                theme,
+            ));
+    };
+
+    let mut list = col().w_full().min_w(0.0).gap(8.0).child(refresh);
+    for b in &report.bindings {
+        list = list.child(
+            card_shell(theme)
+                .gap(5.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(chip_pill(&format!("{:?}", b.provider), theme))
+                        .child(
+                            text(format!(
+                                "{}/{}",
+                                b.namespace.as_deref().unwrap_or("cluster"),
+                                b.service_account
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(120.0),
+                        )
+                        .child(if b.has_cluster_admin {
+                            status_pill("cluster-admin", theme.k8s.failed, theme)
+                        } else {
+                            status_pill("scoped", theme.k8s.running, theme)
+                        }),
+                )
+                .child(
+                    text(format!("IAM: {}", b.cloud_identity))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!("Roles: {}", b.k8s_roles.join(", ")))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+        );
+    }
+    list
+}
+
+fn render_policy_sarif<S: GuiHost>(
+    cs: Option<&crate::state::ClusterRuntimeState>,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink()
+        .child(
+            Button::new("Run Default Guardrail Pack")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RunCustomPolicyPack("default-guardrails".to_owned()),
+                    );
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Generate SARIF 2.1.0")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportSarifPack);
+                })
+                .build(k),
+        );
+
+    let mut content = col().w_full().min_w(0.0).gap(10.0).child(bar);
+    if let Some(pol) = cs.and_then(|c| c.policy_report.as_ref()) {
+        content = content.child(
+            card_shell(theme).child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        text(format!("Pack: {}", pol.pack_id))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base),
+                    )
+                    .child(chip_pill(
+                        &format!("{} checked", pol.checked_resources),
+                        theme,
+                    ))
+                    .child(status_pill(
+                        &format!("{} violations", pol.violations.len()),
+                        if pol.violations.is_empty() {
+                            theme.k8s.running
+                        } else {
+                            theme.k8s.pending
+                        },
+                        theme,
+                    )),
+            ),
+        );
+        for v in pol.violations.iter().take(12) {
+            content = content.child(
+                card_shell(theme)
+                    .gap(4.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(chip_pill(&v.rule_id, theme))
+                            .child(
+                                text(v.target.display_qualified())
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_base),
+                            ),
+                    )
+                    .child(
+                        text(v.message.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    }
+
+    if let Some(sarif) = cs.and_then(|c| c.last_sarif_json.as_ref()) {
+        content = content.child(
+            card_shell(theme)
+                .gap(6.0)
+                .child(
+                    text("SARIF 2.1.0 Export Preview")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    CodeView::new(sarif)
+                        .language("json")
+                        .line_numbers(true)
+                        .build(k),
+                ),
+        );
+    }
+
+    content
+}
+
+fn sub_tab_btn<S: GuiHost>(label: &str, tab: SecuritySubTab, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let active = ctx.gui.security_sub_tab == tab;
+    let dispatch = ctx.dispatch;
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetSecuritySubTab(tab));
+        })
+        .build(&ctx.theme.kit)
 }

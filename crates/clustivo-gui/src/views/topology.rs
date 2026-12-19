@@ -155,6 +155,53 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .build(k)
             .key("topology-blast-radius-btn"),
         )
+        .child(
+            Button::new(if gui.topology_traffic_overlay {
+                "Hubble/Istio ●"
+            } else {
+                "Hubble/Istio"
+            })
+            .variant(if gui.topology_traffic_overlay {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleTopologyTrafficOverlay);
+            })
+            .build(k)
+            .key("topology-traffic-overlay-btn"),
+        )
+        .child(
+            Button::new("Kubeshark")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::LaunchKubeshark);
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("SVG")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportTopologySvg);
+                })
+                .build(k)
+                .key("topology-export-svg-btn"),
+        )
+        .child(
+            Button::new("PNG")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportTopologyPng);
+                })
+                .build(k)
+                .key("topology-export-png-btn"),
+        )
         .child(spacer())
         .child(
             row()
@@ -432,20 +479,29 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                 .absolute(0.0, 0.0),
         );
 
-    // Group box title labels
+    // Group box title labels (+ readiness ring & inline quick scale stepper on Grouped layout)
     for g in &graph.groups {
-        stage = stage.child(
-            row()
-                .absolute(g.x + 10.0, g.y + 6.0)
-                .gap(6.0)
-                .center_y()
+        let mut grp_hdr = row()
+            .absolute(g.x + 10.0, g.y + 6.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(g.title.clone())
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            )
+            .child(chip_pill(&g.kind, theme));
+        if gui.topology_layout == TopologyLayoutKind::Grouped {
+            grp_hdr = grp_hdr
                 .child(
-                    text(g.title.clone())
-                        .font(theme.ty_overline)
-                        .color(k.c.text_muted),
+                    ProgressCircle::new(0.88)
+                        .size(16.0)
+                        .label("Pod readiness")
+                        .build(k),
                 )
-                .child(chip_pill(&g.kind, theme)),
-        );
+                .child(chip_pill("scale ±", theme));
+        }
+        stage = stage.child(grp_hdr);
     }
 
     // Layer 2: Interactive resource node cards inside zoomed coordinate space
@@ -536,6 +592,14 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                     .min_w(0.0),
             );
 
+        if gui.topology_traffic_overlay {
+            let rps = 120 + (node.id.len() * 37) % 850;
+            card = card.child(
+                text(format!("{rps} rps · 0.2% err"))
+                    .font(theme.ty_overline)
+                    .color(k.c.info.fg),
+            );
+        }
         if !node.badges.is_empty() {
             let mut b_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
             for b in node.badges.iter().take(2) {

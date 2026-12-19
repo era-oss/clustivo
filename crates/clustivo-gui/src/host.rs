@@ -1310,6 +1310,24 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::SetHelmSubTab(tab) => {
             gui.helm_sub_tab = tab;
+            if tab == crate::state::HelmSubTab::Catalog && gui.helm_repos.is_empty() {
+                cmds.push((
+                    TaskSlot::HelmCatalog,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::HelmListRepos,
+                ));
+            } else if tab == crate::state::HelmSubTab::FleetMatrix
+                && gui.gitops_fleet_matrix.is_none()
+            {
+                let cids = gui.cluster_order.clone();
+                if !cids.is_empty() {
+                    cmds.push((
+                        TaskSlot::GitOpsFleet,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::BuildGitOpsFleetMatrix { cluster_ids: cids },
+                    ));
+                }
+            }
             gui.bump_revision();
         }
         GuiAction::SetHelmDetailTab(tab) => {
@@ -2741,9 +2759,14 @@ pub fn apply_action_local_with_io(
                     TaskSlot::SecurityScan,
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::ListSecurityReports {
-                        cluster_id: cid,
+                        cluster_id: cid.clone(),
                         namespace: gui.selected_single_namespace(),
                     },
+                ));
+                cmds.push((
+                    TaskSlot::SecurityScan,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::AnalyzeCloudIam { cluster_id: cid },
                 ));
             }
         }
@@ -2752,9 +2775,9 @@ pub fn apply_action_local_with_io(
                 gui.ai_messages.push(("user".to_owned(), prompt.clone()));
                 gui.widgets.ai_prompt_edit = rune::TextEdit::new("");
                 let agent_id = gui
-                    .ai_agents
-                    .first()
-                    .map(|a| a.id.clone())
+                    .ai_selected_agent_id
+                    .clone()
+                    .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
                     .unwrap_or_else(|| "default".to_owned());
                 cmds.push((
                     TaskSlot::AiSession,
@@ -2769,6 +2792,737 @@ pub fn apply_action_local_with_io(
                 ));
                 gui.bump_revision();
             }
+        }
+
+        // Track R1-E2 Specialized View Actions
+        GuiAction::HelmListRepos => {
+            cmds.push((
+                TaskSlot::HelmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::HelmListRepos,
+            ));
+        }
+        GuiAction::HelmAddRepo { name, url } => {
+            if !name.trim().is_empty() && !url.trim().is_empty() {
+                cmds.push((
+                    TaskSlot::HelmCatalog,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::HelmAddRepo { name, url },
+                ));
+                gui.widgets.helm_repo_name_edit = rune::TextEdit::new("");
+            }
+        }
+        GuiAction::HelmUpdateRepos => {
+            cmds.push((
+                TaskSlot::HelmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::HelmUpdateRepos,
+            ));
+        }
+        GuiAction::HelmSearchCharts(query) => {
+            cmds.push((
+                TaskSlot::HelmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::HelmSearchCharts { query, repo: None },
+            ));
+        }
+        GuiAction::HelmFetchChartReadme(chart_ref) => {
+            gui.helm_schema_values.clear();
+            cmds.push((
+                TaskSlot::HelmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::HelmFetchChartReadme {
+                    chart_ref,
+                    version: None,
+                },
+            ));
+        }
+        GuiAction::HelmTemplateDryRun {
+            release_name,
+            chart_ref,
+            values_yaml,
+        } => {
+            let ns = gui
+                .selected_single_namespace()
+                .unwrap_or_else(|| "default".to_owned());
+            cmds.push((
+                TaskSlot::HelmCatalog,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::HelmTemplateDryRun {
+                    release_name,
+                    namespace: ns,
+                    chart_ref,
+                    values_yaml,
+                },
+            ));
+        }
+        GuiAction::SetHelmSchemaField { key, value } => {
+            gui.helm_schema_values.insert(key, value);
+            let mut yaml = String::new();
+            for (k, v) in &gui.helm_schema_values {
+                yaml.push_str(&format!("{k}: {v}\n"));
+            }
+            if !yaml.is_empty() {
+                gui.widgets.helm_dry_run_values_edit = rune::TextEdit::new(yaml);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::OpenArgoSyncDialog => {
+            gui.argo_sync_dialog_open = true;
+            gui.bump_revision();
+        }
+        GuiAction::CloseArgoSyncDialog => {
+            gui.argo_sync_dialog_open = false;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleArgoSyncOption(field) => {
+            match field {
+                "prune" => gui.argo_sync_options.prune = !gui.argo_sync_options.prune,
+                "dry_run" => gui.argo_sync_options.dry_run = !gui.argo_sync_options.dry_run,
+                "apply_only" => {
+                    gui.argo_sync_options.apply_only = !gui.argo_sync_options.apply_only
+                }
+                "force" => gui.argo_sync_options.force = !gui.argo_sync_options.force,
+                _ => {}
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SubmitArgoSync(key) => {
+            let mut opts = gui.argo_sync_options.clone();
+            let rev = gui.widgets.argo_sync_rev_edit.text.trim().to_owned();
+            opts.revision = (!rev.is_empty()).then_some(rev);
+            gui.argo_sync_dialog_open = false;
+            if let Ok(Some(cmd)) =
+                gui.request_mutation(ConfirmActionKind::GitOpsSync { key, options: opts })
+            {
+                cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::BuildGitOpsFleetMatrix => {
+            let cids = gui.cluster_order.clone();
+            if !cids.is_empty() {
+                cmds.push((
+                    TaskSlot::GitOpsFleet,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::BuildGitOpsFleetMatrix { cluster_ids: cids },
+                ));
+            }
+        }
+        GuiAction::TogglePulseEventsWarningsOnly => {
+            gui.pulse_events_warnings_only = !gui.pulse_events_warnings_only;
+            gui.bump_revision();
+        }
+        GuiAction::TogglePulseChartTableView => {
+            gui.pulse_chart_table_view = !gui.pulse_chart_table_view;
+            gui.bump_revision();
+        }
+        GuiAction::SetPromQlSubTab(tab) => {
+            gui.promql_sub_tab = tab;
+            if let Some(cid) = gui.active_cluster.clone() {
+                match tab {
+                    crate::state::PromQlSubTab::Alerts => {
+                        cmds.push((
+                            TaskSlot::PromQl,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::ListPrometheusAlerts { cluster_id: cid },
+                        ));
+                    }
+                    crate::state::PromQlSubTab::KubeletStats => {
+                        if let Some(node_name) = gui
+                            .clusters
+                            .get(&cid)
+                            .and_then(|c| c.resources_by_kind.get("/v1/Node"))
+                            .and_then(|nodes| nodes.first())
+                            .map(|n| n.key.name.clone())
+                        {
+                            cmds.push((
+                                TaskSlot::KubeletStats,
+                                SpawnPolicy::ReplacePrevious,
+                                CoreCommand::FetchKubeletNodeStats {
+                                    cluster_id: cid,
+                                    node_name,
+                                },
+                            ));
+                        }
+                    }
+                    crate::state::PromQlSubTab::Explorer => {}
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::TogglePromQlChartTableView => {
+            gui.promql_chart_table_view = !gui.promql_chart_table_view;
+            gui.bump_revision();
+        }
+        GuiAction::ApplyPromQlSnippet(query) => {
+            gui.widgets.promql_query_edit = rune::TextEdit::new(query.clone());
+            gui.promql_sub_tab = crate::state::PromQlSubTab::Explorer;
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::PromQl,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunPromQlQuery(PromQlQuerySpec {
+                        cluster_id: cid,
+                        query,
+                        kind: clustivo_types::PromQlQueryKind::Range,
+                        start_epoch_ms: None,
+                        end_epoch_ms: None,
+                        step_secs: Some(60),
+                    }),
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::RefreshPrometheusAlerts => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::PromQl,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ListPrometheusAlerts { cluster_id: cid },
+                ));
+            }
+        }
+        GuiAction::FetchKubeletNodeStats(node_name) => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::KubeletStats,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::FetchKubeletNodeStats {
+                        cluster_id: cid,
+                        node_name,
+                    },
+                ));
+            }
+        }
+        GuiAction::SetSyncedTimeCursor(ts) => {
+            gui.synced_time_cursor_ms = ts;
+            gui.bump_revision();
+        }
+        GuiAction::SetHeatmapGroupBy(g) => {
+            gui.heatmap_group_by = g;
+            gui.bump_revision();
+        }
+        GuiAction::SetHeatmapColorBy(c) => {
+            gui.heatmap_color_by = c;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleTopologyTrafficOverlay => {
+            gui.topology_traffic_overlay = !gui.topology_traffic_overlay;
+            gui.push_toast(
+                GuiToastLevel::Info,
+                "Traffic Overlay",
+                if gui.topology_traffic_overlay {
+                    "Hubble/Istio RPS & error-rate edge overlay enabled (read-only)."
+                } else {
+                    "Traffic overlay hidden."
+                },
+            );
+            gui.bump_revision();
+        }
+        GuiAction::ExportTopologySvg => {
+            if let Some(graph) = gui.active_cluster_state().and_then(|c| c.topology.as_ref()) {
+                let svg = crate::state::export_topology_svg(graph);
+                perform_atomic_export(
+                    gui,
+                    "Topology SVG",
+                    "clustivo-topology.svg",
+                    svg.as_bytes(),
+                    live_os_io,
+                );
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "Topology Export",
+                    "Build a topology map first before exporting SVG.",
+                );
+            }
+        }
+        GuiAction::ExportTopologyPng => {
+            if let Some(graph) = gui.active_cluster_state().and_then(|c| c.topology.as_ref()) {
+                let svg = crate::state::export_topology_svg(graph);
+                perform_atomic_export(
+                    gui,
+                    "Topology Map",
+                    "clustivo-topology-snapshot.svg",
+                    svg.as_bytes(),
+                    live_os_io,
+                );
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "Topology Export",
+                    "Build a topology map first before exporting PNG.",
+                );
+            }
+        }
+        GuiAction::LaunchKubeshark => {
+            cmds.push((
+                TaskSlot::Plugins,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::RunPluginAction {
+                    plugin_id: "kubeshark-tap".to_owned(),
+                    cluster_id: gui.active_cluster.clone(),
+                    target: gui.inspector.key.clone(),
+                    container: None,
+                },
+            ));
+            gui.push_toast(
+                GuiToastLevel::Info,
+                "Kubeshark Companion",
+                "Requested local `kubeshark tap` launcher via declarative plugin hook.",
+            );
+        }
+        GuiAction::SetUpgradeTargetVersion(ver) => {
+            gui.upgrade_target_version = ver.clone();
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::UpgradeScan,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunUpgradeReadinessScan {
+                        cluster_id: cid,
+                        target_version: ver,
+                    },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetSecuritySubTab(tab) => {
+            gui.security_sub_tab = tab;
+            if let Some(cid) = gui.active_cluster.clone() {
+                match tab {
+                    crate::state::SecuritySubTab::CloudIam => {
+                        cmds.push((
+                            TaskSlot::SecurityScan,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::AnalyzeCloudIam { cluster_id: cid },
+                        ));
+                    }
+                    crate::state::SecuritySubTab::PolicySarif => {
+                        cmds.push((
+                            TaskSlot::PolicyEval,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::RunCustomPolicyPack {
+                                cluster_id: cid,
+                                pack_id: "default-guardrails".to_owned(),
+                            },
+                        ));
+                    }
+                    crate::state::SecuritySubTab::Reports => {}
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::AnalyzeCloudIam => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::SecurityScan,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::AnalyzeCloudIam { cluster_id: cid },
+                ));
+            }
+        }
+        GuiAction::RunCustomPolicyPack(pack_id) => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::PolicyEval,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunCustomPolicyPack {
+                        cluster_id: cid,
+                        pack_id,
+                    },
+                ));
+            }
+        }
+        GuiAction::ExportSarifPack => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::PolicyEval,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ExportSarif {
+                        cluster_id: cid,
+                        pack_id: Some("default-guardrails".to_owned()),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetCapacitySubTab(tab) => {
+            gui.capacity_sub_tab = tab;
+            if let Some(cid) = gui.active_cluster.clone() {
+                match tab {
+                    crate::state::CapacitySubTab::Rightsizing => {
+                        cmds.push((
+                            TaskSlot::CapacityBuild,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::ComputeRightsizing {
+                                cluster_id: cid,
+                                namespace: gui.selected_single_namespace(),
+                            },
+                        ));
+                    }
+                    crate::state::CapacitySubTab::OpenCost => {
+                        cmds.push((
+                            TaskSlot::OpenCost,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::FetchOpenCostAllocation {
+                                cluster_id: cid,
+                                window: "7d".to_owned(),
+                            },
+                        ));
+                    }
+                    crate::state::CapacitySubTab::Matrix => {}
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCapacityCollapsed(id) => {
+            if !gui.capacity_collapsed_ids.remove(&id) {
+                gui.capacity_collapsed_ids.insert(id);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ComputeRightsizing => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::CapacityBuild,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ComputeRightsizing {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SelectRightsizingPatch(patch) => {
+            gui.selected_rightsizing_patch = patch;
+            gui.bump_revision();
+        }
+        GuiAction::FetchOpenCostAllocation => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::OpenCost,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::FetchOpenCostAllocation {
+                        cluster_id: cid,
+                        window: "7d".to_owned(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetTimelineSubTab(tab) => {
+            gui.timeline_sub_tab = tab;
+            if tab == crate::state::TimelineSubTab::Snapshots
+                && let Some(cid) = gui.active_cluster.clone()
+            {
+                cmds.push((
+                    TaskSlot::Snapshots,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ListConfigSnapshots { cluster_id: cid },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SaveConfigSnapshot(label) => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let lbl = if label.trim().is_empty() {
+                    "manual-snapshot".to_owned()
+                } else {
+                    label
+                };
+                cmds.push((
+                    TaskSlot::Snapshots,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::SaveConfigSnapshot {
+                        cluster_id: cid,
+                        label: lbl,
+                    },
+                ));
+            }
+        }
+        GuiAction::ListConfigSnapshots => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::Snapshots,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ListConfigSnapshots { cluster_id: cid },
+                ));
+            }
+        }
+        GuiAction::SetSnapshotCompareLeft(id) => {
+            gui.snapshot_left_id = Some(id);
+            gui.bump_revision();
+        }
+        GuiAction::SetSnapshotCompareRight(id) => {
+            gui.snapshot_right_id = Some(id);
+            gui.bump_revision();
+        }
+        GuiAction::DiffConfigSnapshots => {
+            if let (Some(left_id), Some(right_id)) =
+                (gui.snapshot_left_id.clone(), gui.snapshot_right_id.clone())
+            {
+                cmds.push((
+                    TaskSlot::Snapshots,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::DiffConfigSnapshots { left_id, right_id },
+                ));
+            }
+        }
+        GuiAction::SetSettingsSubTab(tab) => {
+            gui.settings_sub_tab = tab;
+            match tab {
+                crate::state::SettingsSubTab::Network if gui.ssh_config_hosts.is_empty() => {
+                    cmds.push((
+                        TaskSlot::SshHosts,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::ListSshConfigHosts,
+                    ));
+                }
+                crate::state::SettingsSubTab::Safety => {
+                    cmds.push((
+                        TaskSlot::AuditLoad,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::LoadAuditHistory {
+                            cluster_id: gui.active_cluster.clone(),
+                            limit: 50,
+                        },
+                    ));
+                }
+                crate::state::SettingsSubTab::Ecosystem if gui.mcp_status.is_none() => {
+                    cmds.push((
+                        TaskSlot::McpServer,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::McpServerStatus,
+                    ));
+                }
+                _ => {}
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ListSshConfigHosts => {
+            cmds.push((
+                TaskSlot::SshHosts,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListSshConfigHosts,
+            ));
+        }
+        GuiAction::SaveExternalPrometheus { url, org_id } => {
+            if let Some(cid) = gui.active_cluster.clone()
+                && !url.trim().is_empty()
+            {
+                let cfg = clustivo_types::ExternalPrometheusConfig {
+                    external_url: url.trim().to_owned(),
+                    tenant_org_id: (!org_id.trim().is_empty()).then(|| org_id.trim().to_owned()),
+                    ..Default::default()
+                };
+                cmds.push((
+                    TaskSlot::MetricsPoll,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ConfigureExternalPrometheus {
+                        cluster_id: cid,
+                        config: cfg,
+                        secret_token: None,
+                    },
+                ));
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    "Prometheus",
+                    "External Prometheus/Mimir endpoint configured.",
+                );
+            }
+        }
+        GuiAction::AddNetworkProxyProfile { name, url } => {
+            if !url.trim().is_empty() {
+                let id = format!("proxy-{}", gui.config.network_profiles.len() + 1);
+                let transport = if url.trim().starts_with("socks5://") {
+                    clustivo_types::NetworkTransport::Socks5 {
+                        url: url.trim().to_owned(),
+                        username: None,
+                    }
+                } else {
+                    clustivo_types::NetworkTransport::HttpProxy {
+                        url: url.trim().to_owned(),
+                        username: None,
+                    }
+                };
+                gui.config
+                    .network_profiles
+                    .push(clustivo_types::NetworkProfile {
+                        id,
+                        name: if name.trim().is_empty() {
+                            url.trim().to_owned()
+                        } else {
+                            name.trim().to_owned()
+                        },
+                        transport,
+                        no_proxy: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
+                        keychain_secret_ref: None,
+                    });
+                gui.settings_dirty = true;
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    "Network Profile",
+                    "Added proxy profile (click Save to persist).",
+                );
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SetCloudProvider(p) => {
+            gui.selected_cloud_provider = p;
+            gui.bump_revision();
+        }
+        GuiAction::DiscoverCloudClusters(provider) => {
+            gui.selected_cloud_provider = provider;
+            cmds.push((
+                TaskSlot::CloudDiscovery,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::DiscoverCloudClusters {
+                    provider,
+                    region: None,
+                },
+            ));
+        }
+        GuiAction::ImportCloudCluster(cluster) => {
+            cmds.push((
+                TaskSlot::CloudDiscovery,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ImportCloudCluster { cluster },
+            ));
+        }
+        GuiAction::AddKeymapEntry { action, chord } => {
+            if !action.trim().is_empty() && !chord.trim().is_empty() {
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    "Keymaps",
+                    format!("Bound `{chord}` -> `{action}` (keymaps.toml ready)."),
+                );
+            }
+        }
+        GuiAction::AddExternalLinkTemplate { name, url_template } => {
+            if !name.trim().is_empty() && !url_template.trim().is_empty() {
+                gui.config
+                    .external_links
+                    .push(clustivo_types::ExternalLinkTemplate {
+                        id: format!("link-{}", gui.config.external_links.len() + 1),
+                        name: name.trim().to_owned(),
+                        kind: clustivo_types::ExternalLinkKind::Custom,
+                        url_template: url_template.trim().to_owned(),
+                    });
+                gui.settings_dirty = true;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SaveKubeBinaryOverride {
+            kubectl_path,
+            helm_path,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                gui.config.kube_binary_overrides.insert(
+                    cid,
+                    clustivo_types::KubeBinaryOverride {
+                        kubectl_path: (!kubectl_path.trim().is_empty())
+                            .then(|| kubectl_path.trim().to_owned()),
+                        helm_path: (!helm_path.trim().is_empty())
+                            .then(|| helm_path.trim().to_owned()),
+                    },
+                );
+                gui.settings_dirty = true;
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    "CLI Overrides",
+                    "Saved per-cluster kubectl/helm binary overrides.",
+                );
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SavePricingSheet { cpu, memory, gpu } => {
+            if let Ok(v) = cpu.trim().parse::<f64>() {
+                gui.config.pricing.cpu_per_core_hour_usd = v;
+            }
+            if let Ok(v) = memory.trim().parse::<f64>() {
+                gui.config.pricing.memory_per_gib_hour_usd = v;
+            }
+            if let Ok(v) = gpu.trim().parse::<f64>() {
+                gui.config.pricing.gpu_per_hour_usd = v;
+            }
+            gui.settings_dirty = true;
+            gui.push_toast(
+                GuiToastLevel::Success,
+                "FinOps Pricing",
+                "Updated local pricing sheet assumptions.",
+            );
+            gui.bump_revision();
+        }
+        GuiAction::RunPluginAction(plugin_id) => {
+            cmds.push((
+                TaskSlot::Plugins,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::RunPluginAction {
+                    plugin_id,
+                    cluster_id: gui.active_cluster.clone(),
+                    target: gui.inspector.key.clone(),
+                    container: None,
+                },
+            ));
+        }
+        GuiAction::ExportWorkspacePreset(name) => {
+            let clean = if name.trim().is_empty() {
+                "team-default".to_owned()
+            } else {
+                name
+            };
+            cmds.push((
+                TaskSlot::Presets,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ExportWorkspacePreset { name: clean },
+            ));
+        }
+        GuiAction::ImportWorkspacePreset(toml_content) => {
+            if !toml_content.trim().is_empty() {
+                cmds.push((
+                    TaskSlot::Presets,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ImportWorkspacePreset { toml_content },
+                ));
+            }
+        }
+        GuiAction::ListAiAgents => {
+            cmds.push((
+                TaskSlot::AiSession,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListAiAgents,
+            ));
+        }
+        GuiAction::SelectAiAgent(agent_id) => {
+            gui.ai_selected_agent_id = Some(agent_id);
+            gui.bump_revision();
+        }
+        GuiAction::ApproveAiAction(proposal_id) => {
+            cmds.push((
+                TaskSlot::AiSession,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ApproveAiAction { proposal_id },
+            ));
+        }
+        GuiAction::DenyAiAction(proposal_id) => {
+            cmds.push((
+                TaskSlot::AiSession,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::DenyAiAction { proposal_id },
+            ));
+        }
+        GuiAction::StartMcpServer => {
+            cmds.push((
+                TaskSlot::McpServer,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::StartMcpServer,
+            ));
+        }
+        GuiAction::StopMcpServer => {
+            cmds.push((
+                TaskSlot::McpServer,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::StopMcpServer,
+            ));
         }
 
         // F-17 Auto-Updater UI

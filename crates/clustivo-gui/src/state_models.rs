@@ -333,3 +333,296 @@ pub fn strip_distro_version(raw: &str) -> String {
     let cut = trimmed.find(['-', '+']).unwrap_or(trimmed.len());
     trimmed[..cut].to_owned()
 }
+
+/// Grouping dimension for the High-Density Pod/Node Tile Heatmap (`F-11.6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeatmapGroupBy {
+    #[default]
+    Node,
+    Namespace,
+    Zone,
+    Label,
+}
+
+impl HeatmapGroupBy {
+    pub const ALL: [Self; 4] = [Self::Node, Self::Namespace, Self::Zone, Self::Label];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Node => "Node",
+            Self::Namespace => "Namespace",
+            Self::Zone => "Zone",
+            Self::Label => "Label (app)",
+        }
+    }
+}
+
+/// Color-encoding metric for the High-Density Pod/Node Tile Heatmap (`F-11.6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HeatmapColorBy {
+    #[default]
+    Status,
+    CpuPct,
+    MemoryPct,
+    Restarts,
+}
+
+impl HeatmapColorBy {
+    pub const ALL: [Self; 4] = [Self::Status, Self::CpuPct, Self::MemoryPct, Self::Restarts];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Status",
+            Self::CpuPct => "CPU %",
+            Self::MemoryPct => "Memory %",
+            Self::Restarts => "Restarts",
+        }
+    }
+}
+
+/// Sub-tab inside the Interactive PromQL Metrics Explorer (`F-10.5`, `F-10.7`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PromQlSubTab {
+    #[default]
+    Explorer,
+    Alerts,
+    KubeletStats,
+}
+
+/// Sub-tab inside the Security Center (`F-13.5`, `F-13.6`, `F-13.7`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SecuritySubTab {
+    #[default]
+    Reports,
+    CloudIam,
+    PolicySarif,
+}
+
+/// Sub-tab inside the Capacity & FinOps Workbench (`F-10.3`, `F-14.1`, `F-14.2`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CapacitySubTab {
+    #[default]
+    Matrix,
+    Rightsizing,
+    OpenCost,
+}
+
+/// Sub-tab inside the Change Timeline & Config Snapshot Time-Machine (`F-11.8`, `F-11.9`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TimelineSubTab {
+    #[default]
+    LiveTimeline,
+    Snapshots,
+}
+
+/// Sub-tab inside the Settings Workbench (`F-01.9`..`F-17.6`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsSubTab {
+    #[default]
+    General,
+    Safety,
+    Network,
+    Cloud,
+    Keymaps,
+    Ecosystem,
+    Updates,
+}
+
+impl SettingsSubTab {
+    pub const ALL: [Self; 7] = [
+        Self::General,
+        Self::Safety,
+        Self::Network,
+        Self::Cloud,
+        Self::Keymaps,
+        Self::Ecosystem,
+        Self::Updates,
+    ];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Safety => "Safety & Audit",
+            Self::Network => "Network & SSH",
+            Self::Cloud => "Cloud Wizards",
+            Self::Keymaps => "Keymaps & Links",
+            Self::Ecosystem => "Plugins & MCP",
+            Self::Updates => "Updates",
+        }
+    }
+}
+
+/// Renders a crisp pure-Rust SVG document representing the full bounds of a `TopologyGraph` (`F-11.4`).
+#[must_use]
+pub fn export_topology_svg(graph: &clustivo_types::TopologyGraph) -> String {
+    let mut max_x = 960.0_f32;
+    let mut max_y = 540.0_f32;
+    for n in &graph.nodes {
+        max_x = max_x.max(n.x + n.w.max(176.0) + 48.0);
+        max_y = max_y.max(n.y + n.h.max(62.0) + 48.0);
+    }
+    for g in &graph.groups {
+        max_x = max_x.max(g.x + g.w + 32.0);
+        max_y = max_y.max(g.y + g.h + 32.0);
+    }
+    let w = max_x.ceil() as u32;
+    let h = max_y.ceil() as u32;
+
+    let esc = |s: &str| {
+        s.replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;")
+            .replace('"', "&quot;")
+    };
+
+    let mut svg = String::with_capacity(2048);
+    svg.push_str(&format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}">
+<rect width="{w}" height="{h}" fill="#0d1117"/>
+"##
+    ));
+
+    for g in &graph.groups {
+        svg.push_str(&format!(
+            r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="10" fill="#161b22" fill-opacity="0.7" stroke="#30363d" stroke-width="1"/>
+<text x="{:.1}" y="{:.1}" fill="#8b949e" font-family="sans-serif" font-size="11" font-weight="600">{} ({})</text>
+"##,
+            g.x,
+            g.y,
+            g.w,
+            g.h,
+            g.x + 12.0,
+            g.y + 18.0,
+            esc(&g.title),
+            esc(&g.kind)
+        ));
+    }
+
+    let pos: std::collections::HashMap<&str, (f32, f32, f32, f32)> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), (n.x, n.y, n.w.max(176.0), n.h.max(62.0))))
+        .collect();
+
+    for e in &graph.edges {
+        if let (Some(&(fx, fy, fw, fh)), Some(&(tx, ty, tw, _th))) =
+            (pos.get(e.from.as_str()), pos.get(e.to.as_str()))
+        {
+            let stroke = match e.relation {
+                clustivo_types::TopologyRelationKind::Owner => "#58a6ff",
+                clustivo_types::TopologyRelationKind::Route => "#3fb950",
+                clustivo_types::TopologyRelationKind::Selector => "#d29922",
+                clustivo_types::TopologyRelationKind::Mount => "#a371f7",
+                clustivo_types::TopologyRelationKind::Rbac => "#f85149",
+                clustivo_types::TopologyRelationKind::NetPol => "#39c5cf",
+                clustivo_types::TopologyRelationKind::Bridged => "#f0f6fc",
+            };
+            svg.push_str(&format!(
+                r##"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{stroke}" stroke-width="1.5" stroke-opacity="0.85"/>
+"##,
+                fx + fw * 0.5,
+                fy + fh,
+                tx + tw * 0.5,
+                ty
+            ));
+        }
+    }
+
+    for n in &graph.nodes {
+        let nw = n.w.max(176.0);
+        let nh = n.h.max(62.0);
+        let border = match n.health {
+            clustivo_types::HealthLevel::Healthy => "#3fb950",
+            clustivo_types::HealthLevel::Warning | clustivo_types::HealthLevel::Pending => {
+                "#d29922"
+            }
+            clustivo_types::HealthLevel::Error => "#f85149",
+            clustivo_types::HealthLevel::Unknown => "#6e7681",
+        };
+        svg.push_str(&format!(
+            r##"<rect x="{:.1}" y="{:.1}" width="{:.1}" height="{:.1}" rx="8" fill="#1c2128" stroke="{border}" stroke-width="1.5"/>
+<text x="{:.1}" y="{:.1}" fill="{border}" font-family="sans-serif" font-size="10" font-weight="600">{}</text>
+<text x="{:.1}" y="{:.1}" fill="#e6edf3" font-family="monospace" font-size="12">{}</text>
+"##,
+            n.x,
+            n.y,
+            nw,
+            nh,
+            n.x + 10.0,
+            n.y + 18.0,
+            esc(&n.key.kind.kind),
+            n.x + 10.0,
+            n.y + 38.0,
+            esc(&n.key.name)
+        ));
+    }
+
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Default Kubernetes PromQL snippets pre-seeded for the Explorer (`F-10.7`).
+#[must_use]
+pub fn default_promql_snippets() -> Vec<clustivo_types::SavedPromQlSnippet> {
+    use clustivo_types::{MetricUnit, SavedPromQlSnippet};
+    vec![
+        SavedPromQlSnippet {
+            id: "cpu-by-ns".to_owned(),
+            name: "CPU by Namespace".to_owned(),
+            category: "Compute".to_owned(),
+            query: "sum(rate(container_cpu_usage_seconds_total[5m])) by (namespace)".to_owned(),
+            description: "Total CPU core burn rate per namespace.".to_owned(),
+            unit: MetricUnit::Millicores,
+        },
+        SavedPromQlSnippet {
+            id: "mem-wss".to_owned(),
+            name: "Memory Working Set".to_owned(),
+            category: "Compute".to_owned(),
+            query: "sum(container_memory_working_set_bytes) by (namespace)".to_owned(),
+            description: "Active working set memory bytes per namespace.".to_owned(),
+            unit: MetricUnit::Bytes,
+        },
+        SavedPromQlSnippet {
+            id: "cfs-throttle".to_owned(),
+            name: "CPU CFS Throttling %".to_owned(),
+            category: "Contention".to_owned(),
+            query: "100 * sum(rate(container_cpu_cfs_throttled_periods_total[5m])) by (pod) / sum(rate(container_cpu_cfs_periods_total[5m])) by (pod)".to_owned(),
+            description: "Percentage of CPU periods throttled by CFS quotas.".to_owned(),
+            unit: MetricUnit::Percent,
+        },
+        SavedPromQlSnippet {
+            id: "oomkills".to_owned(),
+            name: "OOMKill Events".to_owned(),
+            category: "Stability".to_owned(),
+            query: "sum(increase(kube_pod_container_status_terminated_reason{reason=\"OOMKilled\"}[1h])) by (namespace, pod)".to_owned(),
+            description: "Containers terminated with exit code 137 in the past hour.".to_owned(),
+            unit: MetricUnit::CountPerSec,
+        },
+        SavedPromQlSnippet {
+            id: "restarts-1h".to_owned(),
+            name: "Restarts (1h)".to_owned(),
+            category: "Stability".to_owned(),
+            query: "sum(increase(kube_pod_container_status_restarts_total[1h])) by (namespace, pod)".to_owned(),
+            description: "Container restart spikes over the last hour.".to_owned(),
+            unit: MetricUnit::CountPerSec,
+        },
+    ]
+}
+
+/// Generates a minimal PR-ready YAML strategic-merge patch for a rightsizing recommendation (`F-14.1`).
+#[must_use]
+pub fn build_rightsizing_patch_yaml(rec: &clustivo_types::RightsizingRecommendation) -> String {
+    if let Some(patch) = &rec.patch_yaml
+        && !patch.trim().is_empty()
+    {
+        return patch.clone();
+    }
+    let mem_mi = (rec.suggested_mem_request_bytes / (1024 * 1024)).max(32);
+    format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            requests:\n              cpu: {}m\n              memory: {}Mi\n",
+        rec.pod_name, rec.namespace, rec.suggested_cpu_request_m, mem_mi
+    )
+}

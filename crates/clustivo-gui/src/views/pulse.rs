@@ -402,6 +402,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .w_full()
                     .min_w(0.0)
                     .gap(8.0)
+                    .flex_wrap()
                     .center_y()
                     .child(
                         text("CPU & Memory Utilization Trend")
@@ -411,9 +412,52 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(chip_pill(&source_badge, theme)),
+                    .child(chip_pill(&source_badge, theme))
+                    .child(
+                        Button::new(if gui.pulse_chart_table_view {
+                            "Chart"
+                        } else {
+                            "Table"
+                        })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::TogglePulseChartTableView);
+                        })
+                        .build(k)
+                        .key("pulse-chart-table-toggle"),
+                    ),
             )
-            .child(chart.build(k))
+            .child(if gui.pulse_chart_table_view {
+                let mut tbl = col().w_full().gap(4.0);
+                for (name, series_opt) in [("CPU", cpu_series), ("Memory", mem_series)] {
+                    if let Some(s) = series_opt {
+                        let last = s
+                            .points
+                            .last()
+                            .map(|p| format!("{:.1}", p.value))
+                            .unwrap_or_else(|| "—".to_owned());
+                        tbl = tbl.child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(format!("{name} ({})", s.label))
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_base)
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                )
+                                .child(chip_pill(&format!("{} pts", s.points.len()), theme))
+                                .child(status_pill(&last, theme.k8s.running, theme)),
+                        );
+                    }
+                }
+                tbl
+            } else {
+                chart.build(k)
+            })
     } else {
         card_shell(theme)
             .grow(2.0)
@@ -626,15 +670,34 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         row()
             .w_full()
             .min_w(0.0)
-            .gap(8.0)
+            .gap(6.0)
+            .flex_wrap()
             .center_y()
             .child(
-                text("Live Events Feed")
+                text("Live Events & Burst Histogram")
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
                     .grow(1.0)
                     .min_w(0.0),
+            )
+            .child(
+                Button::new(if gui.pulse_events_warnings_only {
+                    "Warnings ●"
+                } else {
+                    "Warnings Only"
+                })
+                .variant(if gui.pulse_events_warnings_only {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::TogglePulseEventsWarningsOnly);
+                })
+                .build(k)
+                .key("pulse-ev-warnings-toggle"),
             )
             .child(
                 Button::new("Timeline")
@@ -646,7 +709,45 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .build(k),
             ),
     );
-    if cs.timeline_entries.is_empty() {
+    let burst_chart = {
+        let mut buckets = [0_u32; 6];
+        for ev in &cs.timeline_entries {
+            let age_min = ((ctx.now_ms - ev.timestamp_epoch_ms).max(0) / 60_000) as usize;
+            let idx = (5usize).saturating_sub(age_min.min(5));
+            if !gui.pulse_events_warnings_only
+                || matches!(ev.health, HealthLevel::Error | HealthLevel::Warning)
+            {
+                buckets[idx] += 1;
+            }
+        }
+        BarChart::new("pulse-ev-burst-histogram")
+            .label("Event burst histogram")
+            .bar("-5m", buckets[0] as f32)
+            .bar("-4m", buckets[1] as f32)
+            .bar("-3m", buckets[2] as f32)
+            .bar("-2m", buckets[3] as f32)
+            .bar("-1m", buckets[4] as f32)
+            .bar("now", buckets[5] as f32)
+            .color(if gui.pulse_events_warnings_only {
+                theme.k8s.failed.fg
+            } else {
+                theme.k8s.pending.fg
+            })
+            .format(|v| format!("{v:.0}"))
+            .build(k)
+    };
+    events_card = events_card.child(burst_chart);
+
+    let visible_events: Vec<_> = cs
+        .timeline_entries
+        .iter()
+        .filter(|ev| {
+            !gui.pulse_events_warnings_only
+                || matches!(ev.health, HealthLevel::Error | HealthLevel::Warning)
+        })
+        .take(6)
+        .collect();
+    if visible_events.is_empty() {
         events_card = events_card.child(
             text("Cluster events will stream here as watches receive updates.")
                 .font(k.ty.small)
@@ -656,7 +757,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0),
         );
     } else {
-        for ev in cs.timeline_entries.iter().take(6) {
+        for ev in visible_events {
             let ev_color = theme.status_colors(&ev.summary, ev.health);
             events_card = events_card.child(
                 row()
@@ -700,6 +801,51 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     )),
             );
         }
+    }
+
+    if !cs.prometheus_alerts.is_empty() {
+        let mut alert_strip = card_shell(theme).child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(format!(
+                        "Active Prometheus Alerts ({})",
+                        cs.prometheus_alerts.len()
+                    ))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0),
+                )
+                .child(
+                    Button::new("Open PromQL")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::PromQl));
+                        })
+                        .build(k),
+                ),
+        );
+        let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        for a in cs.prometheus_alerts.iter().take(6) {
+            let h = if a.severity.eq_ignore_ascii_case("critical") {
+                HealthLevel::Error
+            } else {
+                HealthLevel::Warning
+            };
+            pills = pills.child(status_pill(
+                &format!("{} ({})", a.name, a.severity),
+                theme.status_colors(&a.severity, h),
+                theme,
+            ));
+        }
+        alert_strip = alert_strip.child(pills);
+        content = content.child(alert_strip);
     }
 
     lower_row = lower_row.child(problem_card).child(events_card);

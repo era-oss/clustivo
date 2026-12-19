@@ -1,5 +1,4 @@
-//! Offline Kubernetes Upgrade Readiness & API-Deprecation Scanner route hook (`F-13.4`).
-//! Initial functional view provided by Track R1-E1; expanded in Track R1-E2.
+//! Offline Kubernetes Upgrade Readiness & API-Deprecation Scanner (`F-13.4`).
 
 use clustivo_i18n::tr;
 use clustivo_types::{HealthLevel, UpgradeSeverity};
@@ -12,12 +11,15 @@ use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
 
+const TARGET_VERSIONS: [&str; 5] = ["1.32", "1.33", "1.34", "1.35", "1.36"];
+
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
+    let target_ver = gui.upgrade_target_version.clone();
     let report = gui
         .active_cluster_state()
         .and_then(|c| c.upgrade_report.as_ref());
@@ -26,18 +28,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .variant(ButtonVariant::Submit)
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::RunUpgradeScan("1.34".to_owned()));
+            dispatch(s, tx, GuiAction::RunUpgradeScan(target_ver.clone()));
         })
         .build(k);
 
     let header = view_header(
         tr(lang, "upgrade.title"),
-        "Offline API deprecation, kubelet version skew & PDB drain blocker check",
+        "Offline API deprecation matrix, kubelet version skew & PDB/single-replica drain blockers",
         Some(trailing),
         theme,
     );
 
+    let mut ver_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text("Target K8s Minor:")
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+    for v in TARGET_VERSIONS {
+        let active = gui.upgrade_target_version == v;
+        ver_bar = ver_bar.child(
+            Button::new(format!("v{v}"))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetUpgradeTargetVersion(v.to_owned()));
+                })
+                .build(k),
+        );
+    }
+
     let body_content = if let Some(rep) = report {
+        let removed_count = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == UpgradeSeverity::Removed)
+            .count();
+        let deprecated_count = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == UpgradeSeverity::Deprecated)
+            .count();
+        let drain_blockers = rep
+            .findings
+            .iter()
+            .filter(|f| f.severity == UpgradeSeverity::DrainBlocker)
+            .count();
+
         let mut list = col().w_full().min_w(0.0).gap(10.0).child(
             card_shell(theme).child(
                 row()
@@ -45,6 +92,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(status_pill(
                         if rep.ready {
@@ -63,19 +111,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         &format!("{} -> {}", rep.current_version, rep.target_version),
                         theme,
                     ))
-                    .child(chip_pill(
-                        &format!("{} findings", rep.findings.len()),
+                    .child(status_pill(
+                        &format!("Removed {removed_count}"),
+                        theme.k8s.failed,
+                        theme,
+                    ))
+                    .child(status_pill(
+                        &format!("Deprecated {deprecated_count}"),
+                        theme.k8s.pending,
+                        theme,
+                    ))
+                    .child(status_pill(
+                        &format!("Drain Blockers {drain_blockers}"),
+                        if drain_blockers > 0 {
+                            theme.k8s.failed
+                        } else {
+                            theme.k8s.running
+                        },
                         theme,
                     )),
             ),
         );
+
+        if !rep.kubelet_skew_nodes.is_empty() {
+            let mut skew_pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+            for (node, ver) in &rep.kubelet_skew_nodes {
+                skew_pills = skew_pills.child(status_pill(
+                    &format!("{node}: {ver}"),
+                    theme.k8s.pending,
+                    theme,
+                ));
+            }
+            list = list.child(
+                card_shell(theme)
+                    .gap(6.0)
+                    .child(
+                        text("Kubelet-to-APIServer Version Skew Warnings")
+                            .font(theme.ty_section)
+                            .color(k.c.text_base),
+                    )
+                    .child(skew_pills),
+            );
+        }
+
         for f in &rep.findings {
             let health = match f.severity {
                 UpgradeSeverity::Removed | UpgradeSeverity::DrainBlocker => HealthLevel::Error,
                 UpgradeSeverity::Deprecated | UpgradeSeverity::SkewWarning => HealthLevel::Warning,
             };
+            let sev_label = match f.severity {
+                UpgradeSeverity::Removed => "REMOVED",
+                UpgradeSeverity::Deprecated => "DEPRECATED",
+                UpgradeSeverity::SkewWarning => "SKEW",
+                UpgradeSeverity::DrainBlocker => "DRAIN BLOCKER",
+            };
             list = list.child(
                 card_shell(theme)
+                    .gap(5.0)
                     .child(
                         row()
                             .w_full()
@@ -84,17 +176,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .flex_wrap()
                             .center_y()
                             .child(status_pill(
-                                &f.api_version,
-                                theme.status_colors(&f.api_version, health),
+                                sev_label,
+                                theme.status_colors(sev_label, health),
                                 theme,
                             ))
+                            .child(chip_pill(&f.api_version, theme))
+                            .child(if let Some(repl) = &f.replacement_api {
+                                chip_pill(&format!("use {repl}"), theme)
+                            } else {
+                                chip_pill("no replacement", theme)
+                            })
                             .child(
                                 text(f.message.clone())
                                     .font(k.ty.small_medium)
                                     .color(k.c.text_base)
                                     .wrap()
                                     .grow(1.0)
-                                    .min_w(0.0),
+                                    .min_w(140.0),
                             ),
                     )
                     .child(
@@ -111,7 +209,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     } else {
         empty_state(
             "No Upgrade Scan Run Yet",
-            "Click Scan Cluster to inspect deprecated APIs and kubelet skew offline.",
+            "Choose a target Kubernetes version above and click Scan Cluster.",
             theme,
         )
     };
@@ -122,6 +220,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .padding(14.0)
         .gap(12.0)
         .child(header)
+        .child(ver_bar)
         .child(h_divider(k.c.border_weak))
         .child(body_content);
 

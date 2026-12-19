@@ -1,14 +1,16 @@
-//! Capacity & FinOps Rightsizing Matrix (`:cap` / `kube-capacity`):
-//! Requests vs Limits vs Actual CPU/Memory stacked bars per Node/NodePool/Pod +
-//! Overprovisioned / Idle rightsizing recommendation cards & estimated monthly savings.
+//! Capacity & FinOps Rightsizing Workbench (`F-10.3`, `F-14.1`, `F-14.2`, `F-14.3`):
+//! - **Matrix**: collapsible Cluster → NodePool → Node → Pod → Container tree + CSV/JSON export.
+//! - **Rightsizing**: VPA & FinOps recommendations with PR-ready YAML Strategic-Merge Patch
+//!   preview + Copy, plus PDB & Single-Replica reliability guardrail badges.
+//! - **OpenCost**: optional OpenCost `/allocation` breakdown by Namespace/Workload.
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{CapacityRow, CapacityRowLevel};
+use clustivo_types::{CapacityRow, CapacityRowLevel, RightsizingKind};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{CapacitySubTab, GuiAction, build_rightsizing_patch_yaml};
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, status_pill, view_header};
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
@@ -18,13 +20,45 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let refresh_btn = Button::new(tr(lang, "shell.refresh"))
-        .variant(ButtonVariant::Outline)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::RefreshCapacity);
-        })
-        .build(k);
+    let trailing = row()
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(sub_tab_btn("Matrix", CapacitySubTab::Matrix, ctx))
+        .child(sub_tab_btn(
+            "Rightsizing & VPA",
+            CapacitySubTab::Rightsizing,
+            ctx,
+        ))
+        .child(sub_tab_btn("OpenCost", CapacitySubTab::OpenCost, ctx))
+        .child(
+            Button::new("CSV")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportCapacity { json: false });
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("JSON")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ExportCapacity { json: true });
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "shell.refresh"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RefreshCapacity);
+                })
+                .build(k),
+        );
 
     let mut content = col()
         .w_full()
@@ -33,20 +67,67 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(12.0)
         .child(view_header(
             tr(lang, "nav.capacity"),
-            "Requests vs Limits vs Actual CPU/Memory stacked bars & FinOps rightsizing estimates",
-            Some(refresh_btn),
+            "Collapsible Capacity tree, VPA/FinOps rightsizing patches, PDB guardrails & OpenCost allocation",
+            Some(trailing),
             theme,
         ));
+
+    match gui.capacity_sub_tab {
+        CapacitySubTab::Matrix => {
+            content = render_matrix(content, ctx);
+        }
+        CapacitySubTab::Rightsizing => {
+            content = render_rightsizing(content, ctx);
+        }
+        CapacitySubTab::OpenCost => {
+            content = render_opencost(content, ctx);
+        }
+    }
+
+    col()
+        .key("capacity-view")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+        .scroll_bar(k)
+}
+
+fn sub_tab_btn<S: GuiHost>(label: &str, tab: CapacitySubTab, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let active = ctx.gui.capacity_sub_tab == tab;
+    let dispatch = ctx.dispatch;
+    Button::new(label)
+        .variant(if active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetCapacitySubTab(tab));
+        })
+        .build(&ctx.theme.kit)
+}
+
+fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
 
     if gui.capacity_rows.is_empty() {
         return content.child(empty_state(
             "Capacity Matrix Not Computed",
-            "Click Refresh or press `:cap` to compute cluster resource headroom and rightsizing estimates.",
+            "Click Refresh to compute cluster resource headroom and rightsizing estimates.",
             theme,
         ));
     }
 
-    // FinOps Summary & Overprovisioning / OOM Risk calculations
     let overprov: Vec<&CapacityRow> = gui
         .capacity_rows
         .iter()
@@ -71,45 +152,46 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         })
         .sum();
 
-    let summary_row = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(10.0)
-        .flex_wrap()
-        .shrink()
-        .child(finops_kpi(
-            "TRACKED ENTITIES",
-            &gui.capacity_rows.len().to_string(),
-            k.c.info.fg,
-            theme,
-        ))
-        .child(finops_kpi(
-            "OVERPROVISIONED",
-            &overprov.len().to_string(),
-            theme.k8s.pending.fg,
-            theme,
-        ))
-        .child(finops_kpi(
-            "OOM RISK",
-            &oom_risks.len().to_string(),
-            theme.k8s.failed.fg,
-            theme,
-        ))
-        .child(finops_kpi(
-            "EST. MONTHLY SAVINGS",
-            &format!("~${est_monthly_savings}/mo"),
-            theme.k8s.running.fg,
-            theme,
-        ));
-    content = content.child(summary_row);
+    content = content.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .flex_wrap()
+            .shrink()
+            .child(finops_kpi(
+                "TRACKED ENTITIES",
+                &gui.capacity_rows.len().to_string(),
+                k.c.info.fg,
+                theme,
+            ))
+            .child(finops_kpi(
+                "OVERPROVISIONED",
+                &overprov.len().to_string(),
+                theme.k8s.pending.fg,
+                theme,
+            ))
+            .child(finops_kpi(
+                "OOM RISK",
+                &oom_risks.len().to_string(),
+                theme.k8s.failed.fg,
+                theme,
+            ))
+            .child(finops_kpi(
+                "EST. MONTHLY SAVINGS",
+                &format!("~${est_monthly_savings}/mo"),
+                theme.k8s.running.fg,
+                theme,
+            )),
+    );
 
-    // Level Filter Pills
     let levels = [
         (None, "All Levels"),
         (Some(CapacityRowLevel::Cluster), "Cluster"),
         (Some(CapacityRowLevel::NodePool), "Node Pool"),
         (Some(CapacityRowLevel::Node), "Node"),
         (Some(CapacityRowLevel::Pod), "Pod"),
+        (Some(CapacityRowLevel::Container), "Container"),
     ];
     let mut filter_bar = row()
         .w_full()
@@ -141,13 +223,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(legend_swatch("Limits", theme.k8s.pending.fg, theme));
     content = content.child(filter_bar);
 
-    // Stacked Requests / Limits / Actual Rows
-    for cap in gui
+    // Filter out rows whose ancestor ID is collapsed
+    let hidden_ids = &gui.capacity_collapsed_ids;
+    let by_id: std::collections::HashMap<&str, Option<&str>> = gui
         .capacity_rows
         .iter()
-        .filter(|r| gui.capacity_level_filter.is_none_or(|l| r.level == l))
-    {
+        .map(|r| (r.id.as_str(), r.parent_id.as_deref()))
+        .collect();
+    let is_ancestor_collapsed = |row: &CapacityRow| -> bool {
+        let mut cur = row.parent_id.as_deref();
+        let mut guard = 0usize;
+        while let Some(pid) = cur {
+            if hidden_ids.contains(pid) {
+                return true;
+            }
+            cur = by_id.get(pid).copied().flatten();
+            guard += 1;
+            if guard > 16 {
+                break;
+            }
+        }
+        false
+    };
+
+    for cap in gui.capacity_rows.iter().filter(|r| {
+        gui.capacity_level_filter.is_none_or(|l| r.level == l) && !is_ancestor_collapsed(r)
+    }) {
         let indent = (cap.depth as f32 * 16.0).min(64.0);
+        let has_children = gui
+            .capacity_rows
+            .iter()
+            .any(|other| other.parent_id.as_deref() == Some(cap.id.as_str()));
+        let collapsed = hidden_ids.contains(&cap.id);
+        let toggle_id = cap.id.clone();
+
         let cpu_base = cap
             .cpu_allocatable_m
             .unwrap_or(cap.cpu_limit_m.max(cap.cpu_request_m).max(1000))
@@ -163,12 +272,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .max(1);
         let mem_actual = cap.mem_usage_bytes.unwrap_or(0);
 
-        let mut header = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .flex_wrap()
-            .center_y()
+        let mut header = row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y();
+        if has_children {
+            header = header.child(
+                Button::new(if collapsed { "▸" } else { "▾" })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleCapacityCollapsed(toggle_id.clone()));
+                    })
+                    .build(k),
+            );
+        }
+        header = header
             .child(chip_pill(&format!("{:?}", cap.level), theme))
             .child(
                 text(cap.name.clone())
@@ -239,78 +355,242 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     }
 
-    // Rightsizing Recommendations Section
-    if !overprov.is_empty() || !oom_risks.is_empty() {
-        let mut recs = card_shell(theme).gap(8.0).child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
+    content
+}
+
+fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let recs = gui
+        .active_cluster_state()
+        .map(|c| c.rightsizing.as_slice())
+        .unwrap_or(&[]);
+
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text("VPA & FinOps Rightsizing Recommendations")
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("Compute Rightsizing")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ComputeRightsizing);
+                    })
+                    .build(k),
+            ),
+    );
+
+    if recs.is_empty() {
+        return content.child(empty_state(
+            "No Rightsizing Recommendations Yet",
+            "Click Compute Rightsizing to analyze requests, VPA targets, PDB protection & single-replica risk.",
+            theme,
+        ));
+    }
+
+    for rec in recs {
+        let patch_yaml = build_rightsizing_patch_yaml(rec);
+        let patch_preview = patch_yaml.clone();
+        let patch_copy = patch_yaml.clone();
+        let badge_colors = match rec.kind {
+            RightsizingKind::OomRisk => theme.k8s.failed,
+            RightsizingKind::Overprovisioned | RightsizingKind::Idle => theme.k8s.pending,
+            RightsizingKind::MissingRequests => theme.k8s.neutral,
+        };
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(&format!("{:?}", rec.kind), badge_colors, theme))
+            .child(
+                text(format!("{}/{}", rec.namespace, rec.pod_name))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(120.0),
+            )
+            .child(chip_pill(
+                &format!("~${:.2}/mo", rec.estimated_monthly_savings_usd),
+                theme,
+            ));
+        if rec.single_replica_risk {
+            hdr = hdr.child(status_pill("Single-Replica Risk", theme.k8s.failed, theme));
+        }
+        if rec.pdb_protected {
+            hdr = hdr.child(status_pill("PDB Protected", theme.k8s.running, theme));
+        } else {
+            hdr = hdr.child(chip_pill("No PDB", theme));
+        }
+        if rec.estimated {
+            hdr = hdr.child(chip_pill("Estimated", theme));
+        }
+
+        content = content.child(
+            card_shell(theme)
+                .gap(6.0)
+                .child(hdr)
                 .child(
-                    text("Rightsizing Recommendations (Estimated)")
+                    text(rec.summary.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .child(
+                            Button::new("Preview Patch")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SelectRightsizingPatch(Some(
+                                            patch_preview.clone(),
+                                        )),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Copy Strategic-Merge Patch")
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CopyText {
+                                            label: "Rightsizing Patch".to_owned(),
+                                            text: patch_copy.clone(),
+                                            sensitive: false,
+                                        },
+                                    );
+                                })
+                                .build(k),
+                        ),
+                ),
+        );
+    }
+
+    if let Some(yaml) = &gui.selected_rightsizing_patch {
+        content = content.child(
+            card_shell(theme)
+                .gap(6.0)
+                .child(
+                    text("PR-Ready Strategic-Merge Patch YAML")
                         .font(theme.ty_section)
                         .color(k.c.text_base),
                 )
-                .child(chip_pill("Local FinOps", theme)),
+                .child(
+                    CodeView::new(yaml)
+                        .language("yaml")
+                        .line_numbers(true)
+                        .build(k),
+                ),
         );
-        for item in overprov.iter().take(4) {
-            recs = recs.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(status_pill("Reduce Request", theme.k8s.pending, theme))
-                    .child(
-                        text(format!(
-                            "{}: requested CPU/Mem exceeds observed usage — lower requests to reclaim node headroom.",
-                            item.name
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(160.0),
-                    ),
-            );
-        }
-        for item in oom_risks.iter().take(4) {
-            recs = recs.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .center_y()
-                    .child(status_pill("Raise Memory Limit", theme.k8s.failed, theme))
-                    .child(
-                        text(format!(
-                            "{}: usage approaches configured memory limit — raise limits to avoid exit 137 OOMKills.",
-                            item.name
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(160.0),
-                    ),
-            );
-        }
-        content = content.child(recs);
     }
 
-    col()
-        .key("capacity-view")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
-        .scroll_bar(k)
+    content
+}
+
+fn render_opencost<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let allocs = gui
+        .active_cluster_state()
+        .map(|c| c.opencost_allocations.as_slice())
+        .unwrap_or(&[]);
+
+    content = content.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                text("OpenCost Allocation (7d)")
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("Fetch OpenCost")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::FetchOpenCostAllocation);
+                    })
+                    .build(k),
+            ),
+    );
+
+    if allocs.is_empty() {
+        return content.child(empty_state(
+            "No OpenCost Allocation Data",
+            "Click Fetch OpenCost to query the in-cluster OpenCost /allocation proxy or fallback estimates.",
+            theme,
+        ));
+    }
+
+    for a in allocs {
+        content = content.child(
+            card_shell(theme).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(a.name.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(chip_pill(&format!("CPU ${:.2}", a.cpu_cost_usd), theme))
+                    .child(chip_pill(&format!("RAM ${:.2}", a.ram_cost_usd), theme))
+                    .child(chip_pill(&format!("PV ${:.2}", a.pv_cost_usd), theme))
+                    .child(status_pill(
+                        &format!("Total ${:.2}", a.total_cost_usd),
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(if a.estimated {
+                        chip_pill("Estimated", theme)
+                    } else {
+                        chip_pill("OpenCost", theme)
+                    }),
+            ),
+        );
+    }
+
+    content
 }
 
 fn stacked_metric_bar(
@@ -328,7 +608,7 @@ fn stacked_metric_bar(
 
     col()
         .grow(1.0)
-        .min_w(220.0)
+        .min_w(200.0)
         .gap(3.0)
         .child(
             row()

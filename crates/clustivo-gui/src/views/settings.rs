@@ -1,16 +1,15 @@
-//! Complete Track E Settings View: 4-Theme selector, EN/VI language switcher,
-//! font scale controls, SafetyGuard Global & Per-Cluster Read-Only locks, and Reduced Motion.
+//! Tabbed Settings Workbench (`F-01.9`, `F-01.10`, `F-02.4`, `F-07.4`, `F-10.4`, `F-14.2`,
+//! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
 use clustivo_i18n::tr;
-use clustivo_types::{Language, ThemeKind};
+use clustivo_types::{CloudProviderKind, Language, SidebarPersona, ThemeKind, UpdateChannel};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
-use crate::views::{ViewRenderCtx, card_shell, status_pill, view_header};
+use crate::state::{GuiAction, SettingsSubTab};
+use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, status_pill, view_header};
 
-/// Renders the Settings view.
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -27,8 +26,70 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .build(k)
         .key("settings-save-btn");
 
-    // Theme Selector Card
-    let mut theme_buttons = row().w_full().min_w(0.0).gap(8.0).flex_wrap();
+    let mut tab_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+    for tab in SettingsSubTab::ALL {
+        let active = gui.settings_sub_tab == tab;
+        tab_bar = tab_bar.child(
+            Button::new(tab.label())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetSettingsSubTab(tab));
+                })
+                .build(k),
+        );
+    }
+
+    let body_tab = match gui.settings_sub_tab {
+        SettingsSubTab::General => render_general(ctx),
+        SettingsSubTab::Safety => render_safety(ctx),
+        SettingsSubTab::Network => render_network(ctx),
+        SettingsSubTab::Cloud => render_cloud(ctx),
+        SettingsSubTab::Keymaps => render_keymaps(ctx),
+        SettingsSubTab::Ecosystem => render_ecosystem(ctx),
+        SettingsSubTab::Updates => render_updates(ctx),
+    };
+
+    col()
+        .key("settings-view")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .padding(16.0)
+                .gap(12.0)
+                .child(view_header(
+                    tr(lang, "nav.settings"),
+                    "Appearance, SafetyGuard, Network/SSH, Cloud Wizards, Keymaps, Plugins/MCP & Updates",
+                    Some(save_btn),
+                    theme,
+                ))
+                .child(tab_bar)
+                .child(h_divider(k.c.border_weak))
+                .child(body_tab),
+        )
+        .scroll_bar(k)
+}
+
+fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let mut theme_buttons = row().w_full().min_w(0.0).gap(8.0).flex_wrap().shrink();
     for tk in ThemeKind::ALL {
         let label = match tk {
             ThemeKind::Adaptive => tr(lang, "theme.adaptive"),
@@ -36,10 +97,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             ThemeKind::HighContrast => tr(lang, "theme.high_contrast"),
             ThemeKind::K9sDense => tr(lang, "theme.k9s_dense"),
         };
-        let selected = gui.config.theme == tk;
         theme_buttons = theme_buttons.child(
             Button::new(label)
-                .variant(if selected {
+                .variant(if gui.config.theme == tk {
                     ButtonVariant::Submit
                 } else {
                     ButtonVariant::Outline
@@ -53,13 +113,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     }
 
-    // Language Switcher
-    let mut lang_buttons = row().w_full().min_w(0.0).gap(8.0).flex_wrap();
+    let mut lang_buttons = row().w_full().min_w(0.0).gap(8.0).flex_wrap().shrink();
     for l in Language::ALL {
-        let selected = gui.config.language == l;
         lang_buttons = lang_buttons.child(
             Button::new(l.native_name())
-                .variant(if selected {
+                .variant(if gui.config.language == l {
                     ButtonVariant::Submit
                 } else {
                     ButtonVariant::Outline
@@ -73,12 +131,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     }
 
-    // Font Scale Controls
     let scale_pct = (gui.config.clamped_font_scale() * 100.0).round() as u32;
     let font_row = row()
         .w_full()
         .min_w(0.0)
-        .gap(8.0)
+        .gap(6.0)
+        .flex_wrap()
         .center_y()
         .child(
             text(format!("{}: {scale_pct}%", tr(lang, "settings.font_scale")))
@@ -86,44 +144,60 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .color(k.c.text_base),
         )
         .child(spacer())
+        .child(scale_btn("90%", 0.9, ctx))
+        .child(scale_btn("100%", 1.0, ctx))
+        .child(scale_btn("115%", 1.15, ctx))
+        .child(scale_btn("130%", 1.3, ctx));
+
+    let persona_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
         .child(
-            Button::new("90%")
-                .variant(ButtonVariant::Outline)
+            text("Sidebar Persona")
+                .font(k.ty.small_medium)
+                .color(k.c.text_base),
+        )
+        .child(spacer())
+        .child(
+            Button::new("Operator")
+                .variant(if gui.config.persona == SidebarPersona::Operator {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetFontScale(0.9));
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSidebarPersona(SidebarPersona::Operator),
+                    );
                 })
                 .build(k),
         )
         .child(
-            Button::new("100%")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetFontScale(1.0));
+            Button::new("Developer")
+                .variant(if gui.config.persona == SidebarPersona::Developer {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
                 })
-                .build(k),
-        )
-        .child(
-            Button::new("115%")
-                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetFontScale(1.15));
-                })
-                .build(k),
-        )
-        .child(
-            Button::new("130%")
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetFontScale(1.3));
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSidebarPersona(SidebarPersona::Developer),
+                    );
                 })
                 .build(k),
         );
 
-    let appearance_card = card_shell(theme)
+    card_shell(theme)
+        .gap(10.0)
         .child(
             text(tr(lang, "settings.theme"))
                 .font(theme.ty_section)
@@ -133,15 +207,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(
             text(tr(lang, "settings.language"))
                 .font(theme.ty_section)
-                .color(k.c.text_base)
-                .pt(6.0),
+                .color(k.c.text_base),
         )
         .child(lang_buttons)
         .child(font_row)
+        .child(persona_row)
         .child(
             row()
                 .w_full()
-                .min_w(0.0)
                 .center_y()
                 .gap(8.0)
                 .child(
@@ -158,10 +231,49 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .build(k)
                         .label(tr(lang, "settings.reduced_motion")),
                 ),
-        );
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Minimize to System Tray")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Switch::new(gui.config.tray_enabled)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleTrayEnabled);
+                        })
+                        .build(k)
+                        .label("Minimize to System Tray"),
+                ),
+        )
+}
 
-    // SafetyGuard Card
+fn scale_btn<S: GuiHost>(label: &str, scale: f32, ctx: &ViewRenderCtx<'_, S>) -> El {
+    let dispatch = ctx.dispatch;
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetFontScale(scale));
+        })
+        .build(&ctx.theme.kit)
+}
+
+fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
     let mut safety_card = card_shell(theme)
+        .gap(8.0)
         .child(
             text("SafetyGuard & Read-Only Posture")
                 .font(theme.ty_section)
@@ -207,14 +319,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         let ro = gui.is_read_only(Some(cid));
         let prod = gui.is_production(Some(cid));
         let toggle_cid = cid.clone();
-        let mut r = row().w_full().min_w(0.0).gap(8.0).center_y().py(4.0).child(
-            text(name)
-                .font(theme.ty_mono_num)
-                .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        );
+        let mut r = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .py(4.0)
+            .child(
+                text(name)
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
         if prod {
             r = r.child(status_pill(
                 tr(lang, "shell.prod_badge"),
@@ -238,29 +357,752 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         safety_card = safety_card.child(r);
     }
 
+    let audit_card = card_shell(theme).gap(6.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .child(
+                text(format!(
+                    "SQLite Audit Log ({} entries loaded)",
+                    gui.audit_log.len()
+                ))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0),
+            )
+            .child(
+                Button::new("Reload Audit")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::LoadAuditHistory);
+                    })
+                    .build(k),
+            ),
+    );
+
     col()
-        .key("settings-view")
         .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        .gap(10.0)
+        .child(safety_card)
+        .child(audit_card)
+}
+
+fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let proxy_card = card_shell(theme)
+        .gap(8.0)
         .child(
-            col()
+            text("HTTP / SOCKS5 Proxy Profiles")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
                 .w_full()
                 .min_w(0.0)
-                .padding(16.0)
-                .gap(14.0)
-                .child(view_header(
-                    tr(lang, "nav.settings"),
-                    "Local-first zero-telemetry configuration persisted atomically to config.toml",
-                    Some(save_btn),
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_proxy_url_edit)
+                        .placeholder("socks5://127.0.0.1:1080 or http://proxy:8080")
+                        .label("Proxy URL")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_url_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Add Profile")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let url = s.gui().widgets.settings_proxy_url_edit.text.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AddNetworkProxyProfile {
+                                    name: "Custom Proxy".to_owned(),
+                                    url,
+                                },
+                            );
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            text(format!(
+                "Configured profiles: {}",
+                gui.config.network_profiles.len()
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
+
+    let mut ssh_card = card_shell(theme).gap(6.0).child(
+        row()
+            .w_full()
+            .center_y()
+            .child(
+                text("SSH Bastion / VS Code Remote-SSH Hosts")
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("Scan ~/.ssh/config")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ListSshConfigHosts);
+                    })
+                    .build(k),
+            ),
+    );
+    if gui.ssh_config_hosts.is_empty() {
+        ssh_card = ssh_card.child(
+            text("Click Scan ~/.ssh/config to discover bastion & Remote-SSH aliases.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else {
+        let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        for h in gui.ssh_config_hosts.iter().take(12) {
+            pills = pills.child(chip_pill(&format!("{} ({:?})", h.alias, h.source), theme));
+        }
+        ssh_card = ssh_card.child(pills);
+    }
+
+    let prom_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            text("External Prometheus / Mimir (X-Scope-OrgID)")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_prom_url_edit)
+                        .placeholder("https://mimir.example.com/prometheus")
+                        .label("Prometheus URL")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_prom_url_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_prom_org_edit)
+                        .placeholder("X-Scope-OrgID")
+                        .label("Tenant Org ID")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_prom_org_edit)
+                        .build(k)
+                        .w(150.0),
+                )
+                .child(
+                    Button::new("Apply")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let url = s.gui().widgets.settings_prom_url_edit.text.clone();
+                            let org_id = s.gui().widgets.settings_prom_org_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SaveExternalPrometheus { url, org_id });
+                        })
+                        .build(k),
+                ),
+        );
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(proxy_card)
+        .child(ssh_card)
+        .child(prom_card)
+}
+
+fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let mut providers = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for (prov, label) in [
+        (CloudProviderKind::AwsEks, "AWS EKS"),
+        (CloudProviderKind::AzureAks, "Azure AKS"),
+        (CloudProviderKind::GcpGke, "GCP GKE"),
+    ] {
+        providers = providers.child(
+            Button::new(label)
+                .variant(if gui.selected_cloud_provider == prov {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::DiscoverCloudClusters(prov));
+                })
+                .build(k),
+        );
+    }
+
+    let mut card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            text("Guided Cloud Cluster Import (Zero Credentials Stored)")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(providers);
+
+    if gui.discovered_cloud_clusters.is_empty() {
+        card = card.child(
+            text("Choose AWS EKS, Azure AKS, or GCP GKE above to discover clusters via your local CLI.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for c in &gui.discovered_cloud_clusters {
+            let imp = c.clone();
+            card = card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(chip_pill(&format!("{:?}", c.provider), theme))
+                    .child(
+                        text(format!("{} ({})", c.name, c.region))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(
+                        Button::new("Import")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ImportCloudCluster(imp.clone()));
+                            })
+                            .build(k),
+                    ),
+            );
+        }
+    }
+
+    card
+}
+
+fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let keymaps_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            text("Keymaps (keymaps.toml)")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_keymap_action_edit)
+                        .placeholder("action (e.g. open_palette)")
+                        .label("Action")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_keymap_action_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_keymap_chord_edit)
+                        .placeholder("chord (e.g. ctrl+k)")
+                        .label("Chord")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_keymap_chord_edit)
+                        .build(k)
+                        .w(120.0),
+                )
+                .child(
+                    Button::new("Bind")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let action = s.gui().widgets.settings_keymap_action_edit.text.clone();
+                            let chord = s.gui().widgets.settings_keymap_chord_edit.text.clone();
+                            dispatch(s, tx, GuiAction::AddKeymapEntry { action, chord });
+                        })
+                        .build(k),
+                ),
+        );
+
+    let links_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            text("External Tracing & Log Deep Links (Jaeger / Grafana / Kibana / Datadog)")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_ext_link_name_edit)
+                        .placeholder("Grafana Logs")
+                        .label("Link Name")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_ext_link_name_edit)
+                        .build(k)
+                        .w(140.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_ext_link_url_edit)
+                        .placeholder("https://grafana.local/explore?pod={pod}")
+                        .label("URL Template")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_ext_link_url_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("Add Link")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.settings_ext_link_name_edit.text.clone();
+                            let url_template =
+                                s.gui().widgets.settings_ext_link_url_edit.text.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AddExternalLinkTemplate { name, url_template },
+                            );
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            text(format!(
+                "Saved external links: {}",
+                gui.config.external_links.len()
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
+
+    let bin_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("kubectl / helm Binary Overrides & Skew")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(
+                    if gui.profile.has_kubectl_cli {
+                        "kubectl OK"
+                    } else {
+                        "kubectl missing"
+                    },
                     theme,
                 ))
-                .child(appearance_card)
-                .child(safety_card),
+                .child(chip_pill(
+                    if gui.profile.has_helm_cli {
+                        "helm OK"
+                    } else {
+                        "helm missing"
+                    },
+                    theme,
+                )),
         )
-        .scroll_bar(k)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_kubectl_path_edit)
+                        .placeholder("kubectl path")
+                        .label("kubectl Path")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_kubectl_path_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_helm_path_edit)
+                        .placeholder("helm path")
+                        .label("helm Path")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_helm_path_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    Button::new("Save Paths")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let kubectl_path =
+                                s.gui().widgets.settings_kubectl_path_edit.text.clone();
+                            let helm_path = s.gui().widgets.settings_helm_path_edit.text.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SaveKubeBinaryOverride {
+                                    kubectl_path,
+                                    helm_path,
+                                },
+                            );
+                        })
+                        .build(k),
+                ),
+        );
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(keymaps_card)
+        .child(links_card)
+        .child(bin_card)
+}
+
+fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let mut plugins_card = card_shell(theme).gap(6.0).child(
+        text("Declarative Action Plugins (plugins.toml)")
+            .font(theme.ty_section)
+            .color(k.c.text_base),
+    );
+    for p in &gui.plugin_defs {
+        let pid = p.id.clone();
+        plugins_card = plugins_card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(p.name.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(
+                    Button::new("Run")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RunPluginAction(pid.clone()));
+                        })
+                        .build(k),
+                ),
+        );
+    }
+
+    let presets_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            text("Sanitized Workspace Preset Bundles (Zero Secrets)")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_preset_name_edit)
+                        .placeholder("team-default")
+                        .label("Preset Name")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_preset_name_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    Button::new("Export Preset")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.settings_preset_name_edit.text.clone();
+                            dispatch(s, tx, GuiAction::ExportWorkspacePreset(name));
+                        })
+                        .build(k),
+                ),
+        );
+
+    let pricing_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            text("Editable Local FinOps Pricing Sheet (USD)")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_cpu_price_edit)
+                        .placeholder("$/vCPU-hr")
+                        .label("CPU $/hr")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_cpu_price_edit)
+                        .build(k)
+                        .w(100.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_mem_price_edit)
+                        .placeholder("$/GiB-hr")
+                        .label("Mem $/hr")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_mem_price_edit)
+                        .build(k)
+                        .w(100.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_gpu_price_edit)
+                        .placeholder("$/GPU-hr")
+                        .label("GPU $/hr")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_gpu_price_edit)
+                        .build(k)
+                        .w(100.0),
+                )
+                .child(
+                    Button::new("Update Prices")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let cpu = s.gui().widgets.settings_cpu_price_edit.text.clone();
+                            let memory = s.gui().widgets.settings_mem_price_edit.text.clone();
+                            let gpu = s.gui().widgets.settings_gpu_price_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SavePricingSheet { cpu, memory, gpu });
+                        })
+                        .build(k),
+                ),
+        );
+
+    let mcp_running = gui.mcp_status.as_ref().is_some_and(|m| m.running);
+    let mcp_card = card_shell(theme)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("Local Read-Only MCP Server (127.0.0.1)")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(
+                    if mcp_running { "Running" } else { "Stopped" },
+                    if mcp_running {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                ))
+                .child(
+                    Button::new(if mcp_running { "Stop MCP" } else { "Start MCP" })
+                        .variant(if mcp_running {
+                            ButtonVariant::Danger
+                        } else {
+                            ButtonVariant::Submit
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                if mcp_running {
+                                    GuiAction::StopMcpServer
+                                } else {
+                                    GuiAction::StartMcpServer
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-mcp-toggle-btn"),
+                ),
+        )
+        .child(
+            text(
+                "WASM Extensions: sandboxed capability-scoped ABI ready (0 extensions installed).",
+            )
+            .font(k.ty.small)
+            .color(k.c.text_muted),
+        );
+
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(plugins_card)
+        .child(presets_card)
+        .child(pricing_card)
+        .child(mcp_card)
+}
+
+fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let us = &gui.config.update_settings;
+
+    card_shell(theme)
+        .gap(10.0)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("Auto-Updater (F-17 Fail-Closed)")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
+                .child(
+                    Button::new("Check Now")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text("Channel:")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    Button::new("Stable")
+                        .variant(if us.channel == UpdateChannel::Stable {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Beta")
+                        .variant(if us.channel == UpdateChannel::Beta {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(
+                    text("Auto-Check Interval (12h ETag cache)")
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Switch::new(us.auto_check)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+                        })
+                        .build(k)
+                        .label("Auto-check updates"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(chip_pill(
+                    &format!(
+                        "Skipped: {}",
+                        us.skipped_version.as_deref().unwrap_or("none")
+                    ),
+                    theme,
+                ))
+                .child(
+                    Button::new("Reset Skipped")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(us.skipped_version.is_none())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SkipUpdateVersion(String::new()));
+                        })
+                        .build(k),
+                ),
+        )
 }
