@@ -31,5 +31,6 @@ pub use store::{
     PromQlFile, SanitizerSuppression, load_config_or_default, load_keymaps_or_default,
     load_plugins_or_default, load_policies_or_default, load_promql_snippets_or_default,
     read_toml_or_default, save_config_atomic, save_keymaps_atomic, save_plugins_atomic,
-    save_policies_atomic, save_promql_snippets_atomic, write_toml_atomic,
+    save_policies_atomic, save_promql_snippets_atomic, ui_workspace_state_kv_key,
+    upsert_keymap_binding, write_toml_atomic,
 };

@@ -314,6 +314,53 @@ pub enum UpdateState {
     },
 }
 
+/// Full updater status snapshot combining state, detected install origin, 12h check schedule
+/// timestamps, and macOS code-signing diagnostics (`F-17.1`, `F-17.2`, `F-17.5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateStatusSnapshot {
+    #[serde(default)]
+    pub state: UpdateState,
+    #[serde(default)]
+    pub install_origin: InstallOrigin,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checked_epoch_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_check_epoch_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_warning: Option<String>,
+}
+
+impl UpdateStatusSnapshot {
+    /// Builds a snapshot from an [`UpdateState`] and detected [`InstallOrigin`], extracting
+    /// check schedule timestamps automatically when present on the state variant.
+    #[must_use]
+    pub fn from_state_and_origin(
+        state: UpdateState,
+        install_origin: InstallOrigin,
+        signing_warning: Option<String>,
+    ) -> Self {
+        let (last_checked_epoch_ms, next_check_epoch_ms) = match &state {
+            UpdateState::UpToDate {
+                checked_at_epoch_ms,
+                ..
+            } => (*checked_at_epoch_ms, None),
+            UpdateState::Available(info) => (info.checked_at_epoch_ms, info.next_check_at_epoch_ms),
+            UpdateState::ExternallyManaged {
+                release: Some(info),
+                ..
+            } => (info.checked_at_epoch_ms, info.next_check_at_epoch_ms),
+            _ => (None, None),
+        };
+        Self {
+            state,
+            install_origin,
+            last_checked_epoch_ms,
+            next_check_epoch_ms,
+            signing_warning,
+        }
+    }
+}
+
 /// Lifecycle state persisted atomically inside `state_dir/update_handoff.json`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

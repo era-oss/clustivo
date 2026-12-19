@@ -30,13 +30,45 @@ const MINISIGN_SIG_BYTES_LEN: usize = 2 + MINISIGN_KEY_ID_LEN + ED25519_SIGNATUR
 const UNTRUSTED_COMMENT_PREFIX: &str = "untrusted comment:";
 const TRUSTED_COMMENT_PREFIX: &str = "trusted comment: ";
 
-/// Returns the compile-time Minisign public key injected via `CLUSTIVO_RELEASE_MINISIGN_PUBKEY`, if set.
+/// Compiled-in fallback release Minisign public key slot (`F-17.3`).
+///
+/// Official CI release builds inject `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` at compile time via
+/// `.github/workflows/release.yml`. Once the canonical Clustivo release signing keypair is
+/// provisioned for `v0.1.0`, pin the base64 `RW...` public key string here (splitting with
+/// `concat!` if needed so spell-checkers ignore base64 substrings) so distro/source builds
+/// automatically verify official release signatures without needing the build-time env var.
+pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: Option<&str> = None;
+
+/// Resolves the active Minisign public key string from an optional build-time override and
+/// compiled-in fallback slot, trimming whitespace and ignoring blank values.
+#[must_use]
+pub const fn resolve_release_minisign_pubkey_str(
+    env_override: Option<&'static str>,
+    default_fallback: Option<&'static str>,
+) -> Option<&'static str> {
+    if let Some(raw) = env_override {
+        let trimmed = raw.trim_ascii();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    if let Some(raw) = default_fallback {
+        let trimmed = raw.trim_ascii();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+/// Returns the compile-time Minisign public key injected via `CLUSTIVO_RELEASE_MINISIGN_PUBKEY`,
+/// falling back to [`DEFAULT_RELEASE_MINISIGN_PUBKEY`] when unset or blank (`F-17.3`).
 #[must_use]
 pub const fn compiled_release_minisign_pubkey_str() -> Option<&'static str> {
-    match option_env!("CLUSTIVO_RELEASE_MINISIGN_PUBKEY") {
-        Some(raw) if !raw.trim_ascii().is_empty() => Some(raw.trim_ascii()),
-        _ => None,
-    }
+    resolve_release_minisign_pubkey_str(
+        option_env!("CLUSTIVO_RELEASE_MINISIGN_PUBKEY"),
+        DEFAULT_RELEASE_MINISIGN_PUBKEY,
+    )
 }
 
 /// Parses the compiled-in release Minisign public key, if configured at build time.
@@ -1539,5 +1571,22 @@ mod tests {
         .unwrap();
         assert!(validate_app_bundle(&app, "clustivo", CLUSTIVO_BUNDLE_ID).is_ok());
         assert!(validate_app_bundle(&app, "clustivo", "com.evil.app").is_err());
+    }
+
+    #[test]
+    fn release_minisign_pubkey_resolution_prefers_env_then_default_fallback() {
+        assert_eq!(
+            resolve_release_minisign_pubkey_str(Some("  RWenvkey  "), Some("RWdefault")),
+            Some("RWenvkey")
+        );
+        assert_eq!(
+            resolve_release_minisign_pubkey_str(Some("   "), Some("  RWdefault  ")),
+            Some("RWdefault")
+        );
+        assert_eq!(
+            resolve_release_minisign_pubkey_str(None, Some("RWdefault")),
+            Some("RWdefault")
+        );
+        assert_eq!(resolve_release_minisign_pubkey_str(None, None), None);
     }
 }

@@ -480,6 +480,38 @@ impl LocalStore {
         .map_err(|e| AppError::storage(format!("get_kv_json failed: {e}")))
     }
 
+    /// Deletes a key from `kv_state`.
+    pub fn delete_kv_json(&self, key: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        conn.execute("DELETE FROM kv_state WHERE key = ?1", params![key])
+            .map_err(|e| AppError::storage(format!("delete_kv_json failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Persists serialized per-cluster UI workspace state (open tabs, active filters, column
+    /// widths) in SQLite `kv_state` (`F-02.6`, `F-03.5`).
+    pub fn save_ui_workspace_state(
+        &self,
+        cluster_id: &ClusterId,
+        state_json: &str,
+        now_epoch_ms: i64,
+    ) -> Result<(), AppError> {
+        let key = ui_workspace_state_kv_key(cluster_id);
+        self.set_kv_json(&key, state_json, now_epoch_ms)
+    }
+
+    /// Loads serialized per-cluster UI workspace state from SQLite `kv_state` (`F-02.6`, `F-03.5`).
+    pub fn load_ui_workspace_state(
+        &self,
+        cluster_id: &ClusterId,
+    ) -> Result<Option<String>, AppError> {
+        let key = ui_workspace_state_kv_key(cluster_id);
+        self.get_kv_json(&key)
+    }
+
     // --- Schema v2: Timeline Events (survives K8s 1-hour Event TTL) ---
 
     /// Upserts one or more [`ChangeTimelineEntry`] rows into `timeline_events`.
@@ -984,6 +1016,31 @@ pub fn save_promql_snippets_atomic(
     write_toml_atomic(&paths.promql_toml_path(), file)
 }
 
+/// Canonical `kv_state` key storing serialized per-cluster UI workspace state (`F-02.6`, `F-03.5`).
+#[must_use]
+pub fn ui_workspace_state_kv_key(cluster_id: &ClusterId) -> String {
+    format!("ui_workspace_state:{}", cluster_id.as_str())
+}
+
+/// Inserts or updates a keymap binding in-place by normalized `action`, preserving deterministic
+/// ordering for atomic `keymaps.toml` persistence (`F-02.4`).
+pub fn upsert_keymap_binding(bindings: &mut Vec<KeymapEntry>, binding: KeymapEntry) {
+    let action = binding.action.trim();
+    let chord = binding.chord.trim();
+    if action.is_empty() || chord.is_empty() {
+        return;
+    }
+    let normalized = KeymapEntry {
+        action: action.to_owned(),
+        chord: chord.to_owned(),
+    };
+    if let Some(existing) = bindings.iter_mut().find(|b| b.action == normalized.action) {
+        *existing = normalized;
+    } else {
+        bindings.push(normalized);
+    }
+}
+
 /// Loads custom keyboard shortcuts from `paths.keymaps_toml_path()`, defaulting to empty.
 pub fn load_keymaps_or_default(paths: &StandardPaths) -> Result<KeymapsFile, AppError> {
     read_toml_or_default(&paths.keymaps_toml_path())
@@ -1303,5 +1360,50 @@ mod tests {
         };
         save_policies_atomic(&paths, &policies).unwrap();
         assert_eq!(load_policies_or_default(&paths).unwrap(), policies);
+    }
+
+    #[test]
+    fn ui_workspace_state_kv_and_keymap_upsert_helpers_work_cleanly() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let cid = ClusterId::from("prod-us");
+        assert_eq!(store.load_ui_workspace_state(&cid).unwrap(), None);
+
+        let payload = r#"{"tabs":["pods","deploy"],"col_widths":{"name":260}}"#;
+        store
+            .save_ui_workspace_state(&cid, payload, 1_750_000_000)
+            .unwrap();
+        assert_eq!(
+            store.load_ui_workspace_state(&cid).unwrap().as_deref(),
+            Some(payload)
+        );
+        store
+            .delete_kv_json(&ui_workspace_state_kv_key(&cid))
+            .unwrap();
+        assert_eq!(store.load_ui_workspace_state(&cid).unwrap(), None);
+
+        let mut bindings = Vec::new();
+        upsert_keymap_binding(
+            &mut bindings,
+            KeymapEntry {
+                action: "open_palette".to_owned(),
+                chord: "ctrl+k".to_owned(),
+            },
+        );
+        upsert_keymap_binding(
+            &mut bindings,
+            KeymapEntry {
+                action: "open_palette".to_owned(),
+                chord: "mod+p".to_owned(),
+            },
+        );
+        upsert_keymap_binding(
+            &mut bindings,
+            KeymapEntry {
+                action: "  ".to_owned(),
+                chord: "x".to_owned(),
+            },
+        );
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].chord, "mod+p");
     }
 }

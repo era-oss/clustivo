@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey};
+use crate::resource::HealthLevel;
 use crate::sanitizer::SanitizerSeverity;
 
 /// Severity bucket for offline Kubernetes upgrade readiness findings (`F-13.4`).
@@ -312,4 +313,169 @@ pub struct YamlTemplateEntry {
     /// `false` when the connected cluster does not serve this GVK (dimmed in UI).
     #[serde(default = "default_true")]
     pub supported_in_cluster: bool,
+}
+
+/// Kind of Kubernetes admission control object inspected by [`WebhookAuditReport`] (`F-05.8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookKind {
+    MutatingWebhookConfiguration,
+    #[default]
+    ValidatingWebhookConfiguration,
+    ValidatingAdmissionPolicy,
+}
+
+/// Operational risk classification for an admission webhook or policy (`F-05.8`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WebhookRiskLevel {
+    #[default]
+    Healthy,
+    Warning,
+    /// e.g. `failurePolicy: Fail` backed by a missing Service or 0 ready endpoints.
+    Critical,
+}
+
+/// Compact representation of a single webhook rule scope (`F-05.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookRuleSummary {
+    #[serde(default)]
+    pub api_groups: Vec<String>,
+    #[serde(default)]
+    pub api_versions: Vec<String>,
+    #[serde(default)]
+    pub resources: Vec<String>,
+    #[serde(default)]
+    pub operations: Vec<String>,
+}
+
+/// Single audited admission webhook or `ValidatingAdmissionPolicy` entry (`F-05.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookAuditEntry {
+    pub config_name: String,
+    pub webhook_name: String,
+    pub kind: WebhookKind,
+    pub failure_policy: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_seconds: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_port: Option<i32>,
+    #[serde(default)]
+    pub service_exists: bool,
+    #[serde(default)]
+    pub ready_endpoints: u32,
+    #[serde(default)]
+    pub rules: Vec<WebhookRuleSummary>,
+    pub risk: WebhookRiskLevel,
+    #[serde(default)]
+    pub finding: String,
+    #[serde(default)]
+    pub remediation: String,
+}
+
+/// Complete admission webhook & `ValidatingAdmissionPolicy` audit report for a cluster (`F-05.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebhookAuditReport {
+    pub cluster_id: ClusterId,
+    #[serde(default)]
+    pub entries: Vec<WebhookAuditEntry>,
+    pub critical_count: usize,
+    pub warning_count: usize,
+    pub scanned_at_epoch_ms: i64,
+}
+
+/// Ecosystem Kubernetes operator supported by auto-activated micro-views (`F-05.6`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum OperatorKind {
+    #[default]
+    CertManager,
+    Keda,
+    Karpenter,
+    CloudNativePg,
+    ExternalSecrets,
+    KubeVirt,
+    Olm,
+    PrometheusOperator,
+}
+
+impl OperatorKind {
+    /// Exhaustive list of all 8 supported ecosystem operators (`F-05.6`).
+    pub const ALL: [Self; 8] = [
+        Self::CertManager,
+        Self::Keda,
+        Self::Karpenter,
+        Self::CloudNativePg,
+        Self::ExternalSecrets,
+        Self::KubeVirt,
+        Self::Olm,
+        Self::PrometheusOperator,
+    ];
+
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::CertManager => "cert-manager",
+            Self::Keda => "KEDA",
+            Self::Karpenter => "Karpenter",
+            Self::CloudNativePg => "CloudNativePG (CNPG)",
+            Self::ExternalSecrets => "External Secrets Operator (ESO)",
+            Self::KubeVirt => "KubeVirt",
+            Self::Olm => "OLM (Operator Lifecycle Manager)",
+            Self::PrometheusOperator => "Prometheus Operator",
+        }
+    }
+
+    #[must_use]
+    pub const fn primary_api_group(self) -> &'static str {
+        match self {
+            Self::CertManager => "cert-manager.io",
+            Self::Keda => "keda.sh",
+            Self::Karpenter => "karpenter.sh",
+            Self::CloudNativePg => "postgresql.cnpg.io",
+            Self::ExternalSecrets => "external-secrets.io",
+            Self::KubeVirt => "kubevirt.io",
+            Self::Olm => "operators.coreos.com",
+            Self::PrometheusOperator => "monitoring.coreos.com",
+        }
+    }
+}
+
+/// Tailored resource status row inside an auto-activated operator micro-view (`F-05.6`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorResourceRow {
+    pub key: ObjectKey,
+    pub status: String,
+    pub health: HealthLevel,
+    /// Operator-specific `(column_label, value)` pairs (e.g. `("Issuer", "letsencrypt")`).
+    #[serde(default)]
+    pub details: Vec<(String, String)>,
+    /// Supported quick action slugs (e.g. `["start", "stop", "restart"]` for KubeVirt VMs).
+    #[serde(default)]
+    pub quick_actions: Vec<String>,
+}
+
+/// Auto-activated ecosystem operator summary & status rows (`F-05.6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OperatorMicroViewSummary {
+    pub operator: OperatorKind,
+    pub display_name: String,
+    #[serde(default)]
+    pub detected_crds: Vec<String>,
+    pub total_resources: usize,
+    pub healthy_count: usize,
+    pub unhealthy_count: usize,
+    pub health: HealthLevel,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub rows: Vec<OperatorResourceRow>,
 }

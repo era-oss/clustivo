@@ -131,12 +131,15 @@ pub struct AliasRule {
     pub target: String,
 }
 
-/// Customizable keyboard shortcut entry.
+/// Customizable keyboard shortcut entry persisted in `keymaps.toml` (`F-02.4`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeymapEntry {
     pub action: String,
     pub chord: String,
 }
+
+/// Canonical alias for a customizable keyboard shortcut binding (`F-02.4`).
+pub type KeymapBinding = KeymapEntry;
 
 /// Host operating system classification.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

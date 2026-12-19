@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppConfig, ExternalPrometheusConfig};
+use crate::config::{AppConfig, ExternalPrometheusConfig, KeymapBinding};
 use crate::ecosystem::{
     AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster, McpServerState,
-    PluginExecutionResult, SshConfigHost,
+    PluginExecutionResult, SshConfigHost, WasmExtensionSummary,
 };
 use crate::error::AppError;
 use crate::helm::{
@@ -17,8 +17,9 @@ use crate::helm::{
 };
 use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
 use crate::intelligence::{
-    CloudIamReport, OpenApiSchemaDoc, PolicyEvaluationReport, SecurityReportSummary, TlsCertInfo,
-    UpgradeReadinessReport, YamlTemplateEntry,
+    CloudIamReport, OpenApiSchemaDoc, OperatorMicroViewSummary, PolicyEvaluationReport,
+    SecurityReportSummary, TlsCertInfo, UpgradeReadinessReport, WebhookAuditReport,
+    YamlTemplateEntry,
 };
 use crate::logs::{LogChunk, LogStreamId, LogStreamSpec};
 use crate::metrics::{
@@ -28,8 +29,8 @@ use crate::metrics::{
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
     ContainerFileEntry, DrainOptions, DrainReport, EphemeralContainerSpec, HttpBenchmarkResult,
-    HttpBenchmarkSpec, JsonPathQueryResult, LocalDevClusterInfo, NodeTaintLabelPatch,
-    SecretPatchEntry, SweepAllFilter, SweepAllResult,
+    HttpBenchmarkSpec, JsonPathQueryResult, LocalDevClusterInfo, LocalDriftEntry,
+    NodeTaintLabelPatch, SecretPatchEntry, SweepAllFilter, SweepAllResult,
 };
 use crate::portforward::{PortForwardId, PortForwardSpec, PortForwardStatus};
 use crate::resource::{
@@ -39,9 +40,9 @@ use crate::sanitizer::{PodTriageCard, SanitizerReport};
 use crate::terminal::{TerminalSessionId, TerminalSize, TerminalTarget, VtGridSnapshot};
 use crate::topology::{
     ChangeTimelineEntry, NodeTopology, RbacSubjectTree, ReachabilityMatrix, TopologyGraph,
-    TopologyLayoutKind, XRayTreeNode,
+    TopologyLayoutKind, TrafficEdgeMetric, XRayTreeNode,
 };
-use crate::update::{UpdateProgress, UpdateSettings, UpdateState};
+use crate::update::{UpdateProgress, UpdateSettings, UpdateState, UpdateStatusSnapshot};
 
 /// Command dispatched from thin frontends (`clustivo-gui`, tests) into `CoreBackend`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -473,11 +474,42 @@ pub enum CoreCommand {
     },
     DownloadAndStageUpdate,
     ApplyStagedUpdate,
+    CancelUpdate,
     SkipUpdateVersion {
         version: String,
     },
     SetUpdateSettings {
         settings: UpdateSettings,
+    },
+
+    // Round 2 Closure: WASM Extensions, Keymaps, Traffic Overlay, Local Drift,
+    // Admission Webhooks, Ecosystem Operators & Persisted UI Workspace State
+    ListWasmExtensions,
+    SaveKeymaps {
+        bindings: Vec<KeymapBinding>,
+    },
+    LoadKeymaps,
+    FetchTrafficOverlay {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    DiffLocalManifests {
+        cluster_id: ClusterId,
+        local_path: String,
+        namespace: Option<String>,
+    },
+    InspectWebhooks {
+        cluster_id: ClusterId,
+    },
+    InspectOperators {
+        cluster_id: ClusterId,
+    },
+    SaveUiWorkspaceState {
+        cluster_id: ClusterId,
+        state_json: String,
+    },
+    LoadUiWorkspaceState {
+        cluster_id: ClusterId,
     },
 
     // Config Persistence
@@ -565,7 +597,13 @@ impl CoreCommand {
             | Self::ExportSarif { cluster_id, .. }
             | Self::FetchOpenApiSchema { cluster_id, .. }
             | Self::ComputeRightsizing { cluster_id, .. }
-            | Self::FetchOpenCostAllocation { cluster_id, .. } => Some(cluster_id),
+            | Self::FetchOpenCostAllocation { cluster_id, .. }
+            | Self::FetchTrafficOverlay { cluster_id, .. }
+            | Self::DiffLocalManifests { cluster_id, .. }
+            | Self::InspectWebhooks { cluster_id }
+            | Self::InspectOperators { cluster_id }
+            | Self::SaveUiWorkspaceState { cluster_id, .. }
+            | Self::LoadUiWorkspaceState { cluster_id } => Some(cluster_id),
             Self::LoadAuditHistory { cluster_id, .. }
             | Self::ListYamlTemplates { cluster_id }
             | Self::SendAiPrompt { cluster_id, .. } => cluster_id.as_ref(),
@@ -648,8 +686,12 @@ impl CoreCommand {
             | Self::CheckForUpdates { .. }
             | Self::DownloadAndStageUpdate
             | Self::ApplyStagedUpdate
+            | Self::CancelUpdate
             | Self::SkipUpdateVersion { .. }
             | Self::SetUpdateSettings { .. }
+            | Self::ListWasmExtensions
+            | Self::SaveKeymaps { .. }
+            | Self::LoadKeymaps
             | Self::SaveConfig(_) => None,
         }
     }
@@ -858,11 +900,40 @@ pub enum CoreEvent {
 
     // Auto-Updater (F-17)
     UpdateStateChanged(Box<UpdateState>),
+    UpdateStatusSnapshot(Box<UpdateStatusSnapshot>),
     UpdateDownloadProgress(UpdateProgress),
     UpdateReadyToRelaunch {
         handoff_path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         active_sessions_warning: Option<String>,
+    },
+
+    // Round 2 Closure Events
+    WasmExtensionsListed {
+        extensions: Vec<WasmExtensionSummary>,
+    },
+    KeymapsLoaded {
+        bindings: Vec<KeymapBinding>,
+    },
+    TrafficOverlayReady {
+        cluster_id: ClusterId,
+        edges: Vec<TrafficEdgeMetric>,
+    },
+    LocalDriftDiffReady {
+        cluster_id: ClusterId,
+        entries: Vec<LocalDriftEntry>,
+    },
+    WebhooksReady {
+        cluster_id: ClusterId,
+        report: WebhookAuditReport,
+    },
+    OperatorsReady {
+        cluster_id: ClusterId,
+        summaries: Vec<OperatorMicroViewSummary>,
+    },
+    UiWorkspaceStateLoaded {
+        cluster_id: ClusterId,
+        state_json: Option<String>,
     },
 
     WarningToast(String),

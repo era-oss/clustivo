@@ -312,3 +312,85 @@ pub struct HttpBenchmarkResult {
     #[serde(default)]
     pub histogram_buckets: Vec<(String, u32)>,
 }
+
+/// Output format for manifest export including Clean GitOps-Ready `Neat` YAML (`F-06.10`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExportFormat {
+    /// Unmodified Kubernetes object YAML including `managedFields` and `status`.
+    RawYaml,
+    /// YAML with `metadata.managedFields` stripped for day-to-day reading.
+    #[default]
+    CleanYaml,
+    /// Clean GitOps-ready `Neat` YAML stripping `status`, `uid`, `resourceVersion`, `generation`,
+    /// `creationTimestamp`, `managedFields`, and ephemeral `clusterIP` (`F-06.10`).
+    NeatYaml,
+    /// Pretty-printed JSON representation.
+    Json,
+}
+
+impl ExportFormat {
+    /// Returns `true` when `metadata.managedFields` should be omitted.
+    #[must_use]
+    pub const fn strips_managed_fields(self) -> bool {
+        matches!(self, Self::CleanYaml | Self::NeatYaml)
+    }
+
+    /// Returns `true` when ephemeral cluster-managed GitOps noise fields should be stripped.
+    #[must_use]
+    pub const fn strips_neat_fields(self) -> bool {
+        matches!(self, Self::NeatYaml)
+    }
+
+    /// Recommended file extension for save dialogs.
+    #[must_use]
+    pub const fn file_extension(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::RawYaml | Self::CleanYaml | Self::NeatYaml => "yaml",
+        }
+    }
+}
+
+/// Kind of local manifest source rendered for live cluster drift diffing (`F-06.9`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalManifestSourceKind {
+    #[default]
+    RawYaml,
+    Kustomize,
+    HelmChart,
+}
+
+/// Drift classification comparing a rendered local manifest against live cluster state (`F-06.9`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalDriftStatus {
+    #[default]
+    InSync,
+    Drifted,
+    LocalOnly,
+    ClusterOnly,
+    ParseError,
+}
+
+/// Per-object drift comparison between a local YAML/Kustomize/Helm directory and live cluster (`F-06.9`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalDriftEntry {
+    pub api_version: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
+    pub status: LocalDriftStatus,
+    #[serde(default)]
+    pub source_kind: LocalManifestSourceKind,
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub local_yaml: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_yaml: Option<String>,
+    #[serde(default)]
+    pub summary: String,
+}

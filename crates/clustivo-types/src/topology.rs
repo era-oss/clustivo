@@ -282,3 +282,33 @@ pub struct NodeTopology {
     pub total_gpus: u32,
     pub total_dra_devices: u32,
 }
+
+/// Telemetry source supplying live L4/L7 traffic overlay metrics onto topology edges (`F-11.10`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficOverlaySource {
+    Hubble,
+    Istio,
+    Combined,
+    #[default]
+    Unavailable,
+}
+
+/// Live RPS, error-rate, and p95 latency metric overlaid on a topology edge (`F-11.10`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrafficEdgeMetric {
+    pub source_workload: String,
+    pub target_workload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_namespace: Option<String>,
+    pub requests_per_sec: f64,
+    pub error_rate_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub p95_latency_ms: Option<f64>,
+    #[serde(default)]
+    pub protocol: String,
+    #[serde(default)]
+    pub source: TrafficOverlaySource,
+}

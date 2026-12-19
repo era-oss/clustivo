@@ -2901,6 +2901,92 @@ impl CoreBackend for MockCoreBackend {
                 }
                 Ok(())
             }
+
+            // Round 2 placeholder arms (full mock wiring lands in Wave 3 / R2-C)
+            CoreCommand::CancelUpdate => Ok(()),
+            CoreCommand::ListWasmExtensions => {
+                drop(
+                    events
+                        .send(CoreEvent::WasmExtensionsListed {
+                            extensions: Vec::new(),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::SaveKeymaps { bindings } => {
+                drop(events.send(CoreEvent::KeymapsLoaded { bindings }).await);
+                Ok(())
+            }
+            CoreCommand::LoadKeymaps => {
+                drop(
+                    events
+                        .send(CoreEvent::KeymapsLoaded {
+                            bindings: Vec::new(),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::FetchTrafficOverlay { cluster_id, .. } => {
+                drop(
+                    events
+                        .send(CoreEvent::TrafficOverlayReady {
+                            cluster_id,
+                            edges: Vec::new(),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::DiffLocalManifests { cluster_id, .. } => {
+                drop(
+                    events
+                        .send(CoreEvent::LocalDriftDiffReady {
+                            cluster_id,
+                            entries: Vec::new(),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::InspectWebhooks { cluster_id } => {
+                drop(
+                    events
+                        .send(CoreEvent::WebhooksReady {
+                            cluster_id: cluster_id.clone(),
+                            report: clustivo_types::WebhookAuditReport {
+                                cluster_id,
+                                ..Default::default()
+                            },
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::InspectOperators { cluster_id } => {
+                drop(
+                    events
+                        .send(CoreEvent::OperatorsReady {
+                            cluster_id,
+                            summaries: Vec::new(),
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::SaveUiWorkspaceState { .. } => Ok(()),
+            CoreCommand::LoadUiWorkspaceState { cluster_id } => {
+                drop(
+                    events
+                        .send(CoreEvent::UiWorkspaceStateLoaded {
+                            cluster_id,
+                            state_json: None,
+                        })
+                        .await,
+                );
+                Ok(())
+            }
         }
     }
 

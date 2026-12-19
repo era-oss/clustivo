@@ -247,3 +247,25 @@ pub struct McpServerState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
+
+/// Summary of a discovered sandboxed WASM extension under `<config_dir>/extensions/` (`F-15.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmExtensionSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub abi_version: u32,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub entrypoint_wasm: String,
+    #[serde(default)]
+    pub wasm_bytes: usize,
+    #[serde(default)]
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

@@ -926,6 +926,10 @@ fn install_macos_dmg_bundle(
 ) -> Result<Option<PathBuf>, AppError> {
     use clustivo_types::CLUSTIVO_BUNDLE_ID;
 
+    use crate::updater::macos_signing::{
+        SystemMacosSigningOps, finalize_swapped_app_bundle, prepare_staged_app_bundle_signing,
+    };
+
     ensure_regular_non_symlink(dmg, "pending_dmg")?;
     let mount_root = tempfile::Builder::new().prefix("clustivo-dmg-").tempdir()?;
     let attach_out = std_command_no_window("/usr/bin/hdiutil")
@@ -972,8 +976,19 @@ fn install_macos_dmg_bundle(
         Ok(())
     };
 
+    // Stage incoming .app into a user-owned temp dir before signing checks/re-signing so
+    // `login.keychain-db` is accessible even if `/Applications` requires admin elevation.
+    let signing_stage_dir = tempfile::Builder::new()
+        .prefix("clustivo-app-sign-")
+        .tempdir()?;
+    let staged_app = signing_stage_dir.path().join("Clustivo.app");
+    ditto_copy(&new_app, &staged_app)?;
+
+    let signing_ops = SystemMacosSigningOps;
+    let mut signing_outcome = prepare_staged_app_bundle_signing(bundle, &staged_app, &signing_ops)?;
+
     let swap_res = swap_app_bundle_with(
-        &new_app,
+        &staged_app,
         bundle,
         exe_name,
         CLUSTIVO_BUNDLE_ID,
@@ -983,19 +998,14 @@ fn install_macos_dmg_bundle(
     let backup = match swap_res {
         Ok(b) => b,
         Err(err) if err.kind == ErrorKind::Forbidden => {
-            swap_app_bundle_privileged(&new_app, bundle)?;
+            swap_app_bundle_privileged(&staged_app, bundle)?;
             validate_app_bundle(bundle, exe_name, CLUSTIVO_BUNDLE_ID)?;
             None
         }
         Err(err) => return Err(err),
     };
     drop(mount);
-    drop(
-        std_command_no_window("/usr/bin/xattr")
-            .args(["-dr", "com.apple.quarantine"])
-            .arg(bundle)
-            .output(),
-    );
+    finalize_swapped_app_bundle(bundle, &mut signing_outcome, &signing_ops);
     Ok(backup)
 }
 

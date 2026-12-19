@@ -3823,6 +3823,9 @@ impl GuiState {
             CoreEvent::UpdateStateChanged(state) => {
                 self.update_state = *state;
             }
+            CoreEvent::UpdateStatusSnapshot(snap) => {
+                self.update_state = snap.state;
+            }
             CoreEvent::UpdateDownloadProgress(progress) => {
                 self.update_progress = Some(progress);
             }
@@ -3832,6 +3835,14 @@ impl GuiState {
             } => {
                 self.pending_update_relaunch = Some((handoff_path, active_sessions_warning));
             }
+            // Round 2 placeholder arms (full GUI wiring lands in Wave 4 / R2-D1 & R2-D2)
+            CoreEvent::WasmExtensionsListed { .. }
+            | CoreEvent::KeymapsLoaded { .. }
+            | CoreEvent::TrafficOverlayReady { .. }
+            | CoreEvent::LocalDriftDiffReady { .. }
+            | CoreEvent::WebhooksReady { .. }
+            | CoreEvent::OperatorsReady { .. }
+            | CoreEvent::UiWorkspaceStateLoaded { .. } => {}
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }

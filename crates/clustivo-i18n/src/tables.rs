@@ -621,6 +621,178 @@ define_i18n_catalog! {
     UpdateRollbackTitle => ("update.rollback_title", "Automatic Update Rollback", "Tự Động Khôi Phục Bản Cập Nhật"),
     UpdateRollbackBody => ("update.rollback_body", "Clustivo v{ver} exited unexpectedly during startup ({reason}) and was automatically rolled back.", "Clustivo v{ver} thoát bất thường khi khởi động ({reason}) và đã tự động khôi phục."),
     UpdateConfirmedToast => ("update.confirmed_toast", "Updated to Clustivo v{ver}", "Đã cập nhật lên Clustivo v{ver}"),
+    UpdateCancelDownloadBtn => (
+        "update.cancel_download_btn",
+        "Cancel Download",
+        "Hủy Tải Xuống"
+    ),
+    UpdateInstallOriginLabel => (
+        "update.install_origin_label",
+        "Install Origin",
+        "Nguồn Cài Đặt"
+    ),
+    UpdateLastCheckedLabel => (
+        "update.last_checked_label",
+        "Last Checked",
+        "Kiểm Tra Gần Nhất"
+    ),
+    UpdateNextCheckLabel => (
+        "update.next_check_label",
+        "Next Automatic Check",
+        "Lần Kiểm Tra Tự Động Tiếp Theo"
+    ),
+    UpdateSigningWarningTitle => (
+        "update.signing_warning_title",
+        "macOS Code-Signing Notice",
+        "Cảnh Báo Chữ Ký Mã macOS"
+    ),
+    UpdateOpenModalBtn => (
+        "update.open_modal_btn",
+        "Open Update Details",
+        "Mở Chi Tiết Cập Nhật"
+    ),
+
+    // Admission Webhooks & ValidatingAdmissionPolicy Inspector (F-05.8)
+    NavWebhooks => ("nav.webhooks", "Admission Webhooks", "Webhook Tiếp Nhận"),
+    WebhooksTitle => (
+        "webhooks.title",
+        "Admission Webhooks & Policies",
+        "Webhook Tiếp Nhận & Chính Sách"
+    ),
+    WebhooksInspect => ("webhooks.inspect", "Inspect Webhooks", "Kiểm Tra Webhook"),
+    WebhooksFailurePolicyFail => (
+        "webhooks.failure_policy_fail",
+        "failurePolicy: Fail",
+        "failurePolicy: Fail"
+    ),
+    WebhooksZeroEndpoints => (
+        "webhooks.zero_endpoints",
+        "0 Ready Endpoints (API Write Risk)",
+        "0 Endpoint Sẵn Sàng (Nguy Cơ Chặn Ghi API)"
+    ),
+    WebhooksMissingService => (
+        "webhooks.missing_service",
+        "Backing Service Missing",
+        "Thiếu Service Hậu Thuẫn"
+    ),
+    WebhooksHealthy => ("webhooks.healthy", "Healthy", "Ổn Định"),
+
+    // Ecosystem Operator Micro-Views (F-05.6)
+    NavOperators => ("nav.operators", "Ecosystem Operators", "Operator Hệ Sinh Thái"),
+    OperatorsTitle => (
+        "operators.title",
+        "Ecosystem Operator Micro-Views",
+        "Chế Độ Xem Chuyên Biệt Operator"
+    ),
+    OperatorsInspect => ("operators.inspect", "Scan Operators", "Quét Operator"),
+    OperatorsNoneDetected => (
+        "operators.none_detected",
+        "No supported ecosystem operator CRDs detected in this cluster.",
+        "Không phát hiện CRD của operator hệ sinh thái nào được hỗ trợ trong cụm này."
+    ),
+    OperatorsCrdsDetected => (
+        "operators.crds_detected",
+        "{count} CRDs detected",
+        "Phát hiện {count} CRD"
+    ),
+
+    // Bidirectional Form <-> YAML & Local Drift Diff (F-06.9)
+    InspectorForm => ("inspector.form", "Form", "Biểu Mẫu"),
+    FormSyncToYaml => ("form.sync_to_yaml", "Sync Form to YAML", "Đồng Bộ Biểu Mẫu Sang YAML"),
+    FormSyncFromYaml => (
+        "form.sync_from_yaml",
+        "Reload From YAML",
+        "Tải Lại Từ YAML"
+    ),
+    FormReplicas => ("form.replicas", "Replicas", "Số Bản Sao"),
+    FormContainerImage => ("form.container_image", "Container Image", "Ảnh Container"),
+    FormUnsupportedKind => (
+        "form.unsupported_kind",
+        "Structured form editing is available for Deployments, Services, Ingresses, and ConfigMaps.",
+        "Chỉnh sửa dạng biểu mẫu hỗ trợ cho Deployment, Service, Ingress và ConfigMap."
+    ),
+    DriftTitle => (
+        "drift.title",
+        "Local Git / Kustomize / Helm Drift Diff",
+        "So Sánh Sai Lệch Git / Kustomize / Helm Cục Bộ"
+    ),
+    DriftRun => ("drift.run", "Diff Against Cluster", "So Sánh Với Cụm"),
+    DriftPathPlaceholder => (
+        "drift.path_placeholder",
+        "Local folder path (YAML, Kustomize overlay, or Helm chart)…",
+        "Đường dẫn thư mục cục bộ (YAML, Kustomize overlay hoặc Helm chart)…"
+    ),
+    DriftInSync => ("drift.in_sync", "In Sync", "Đồng Bộ"),
+    DriftDrifted => ("drift.drifted", "Drifted", "Sai Lệch"),
+    DriftLocalOnly => ("drift.local_only", "Local Only", "Chỉ Có Cục Bộ"),
+    DriftClusterOnly => ("drift.cluster_only", "Cluster Only", "Chỉ Có Trên Cụm"),
+
+    // Clean GitOps-Ready Neat Manifest Export (F-06.10)
+    ActionExportNeatYaml => (
+        "action.export_neat_yaml",
+        "Export Neat YAML",
+        "Xuất YAML Sạch (Neat)"
+    ),
+    ExportNeatToggle => (
+        "export.neat_toggle",
+        "Neat GitOps Export",
+        "Xuất Chuẩn GitOps (Neat)"
+    ),
+    ExportNeatHint => (
+        "export.neat_hint",
+        "Strips status, uid, resourceVersion, generation, creationTimestamp, managedFields, and clusterIP",
+        "Loại bỏ status, uid, resourceVersion, generation, creationTimestamp, managedFields và clusterIP"
+    ),
+
+    // Live Traffic Flow Overlay (F-11.10)
+    TopologyTrafficOverlay => (
+        "topology.traffic_overlay",
+        "Traffic Overlay (Hubble / Istio)",
+        "Lớp Lưu Lượng (Hubble / Istio)"
+    ),
+    TopologyTrafficRps => ("topology.traffic_rps", "{rps} req/s", "{rps} yêu cầu/giây"),
+    TopologyTrafficErrorRate => (
+        "topology.traffic_error_rate",
+        "{rate}% err",
+        "{rate}% lỗi"
+    ),
+    TopologyTrafficLatency => (
+        "topology.traffic_latency",
+        "p95 {ms}ms",
+        "p95 {ms}ms"
+    ),
+    TopologyTrafficUnavailable => (
+        "topology.traffic_unavailable",
+        "No Hubble or Istio traffic metrics available for this namespace",
+        "Không có chỉ số lưu lượng Hubble hoặc Istio cho namespace này"
+    ),
+
+    // Sandboxed WASM Extensions (F-15.4)
+    WasmExtensionsTitle => (
+        "wasm.extensions_title",
+        "Sandboxed WASM Extensions",
+        "Tiện Ích Mở Rộng WASM Hộp Cát"
+    ),
+    WasmExtensionsEmpty => (
+        "wasm.extensions_empty",
+        "No WASM extensions installed under extensions/ (ABI v1 ready).",
+        "Chưa cài tiện ích WASM nào trong thư mục extensions/ (ABI v1 sẵn sàng)."
+    ),
+    WasmExtensionsReload => (
+        "wasm.extensions_reload",
+        "Reload Extensions",
+        "Tải Lại Tiện Ích"
+    ),
+    WasmExtensionsCapabilities => (
+        "wasm.extensions_capabilities",
+        "Capabilities",
+        "Quyền Hạn"
+    ),
+    WasmExtensionsInvalid => (
+        "wasm.extensions_invalid",
+        "Invalid manifest or binary",
+        "Manifest hoặc tệp nhị phân không hợp lệ"
+    ),
 }
 
 /// Looks up a static localized string by key.
