@@ -9,15 +9,21 @@
 //! - Minimize-to-Dock-Tab (`F-06.2`)
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{ExternalLinkKind, ExternalLinkTemplate, TlsCertStatus, YamlTemplateCategory};
+use clustivo_types::{
+    ExternalLinkKind, ExternalLinkTemplate, LocalDriftStatus, ObjectKey, ResourceCategory,
+    ResourceKindRef, ResourceUid, TlsCertStatus, YamlTemplateCategory,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::diff::DiffView;
-use rune_kit::{Button, ButtonVariant, CodeEditor, CodeView, ControlSize, ScrollBar, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, ScrollBar, TextInput,
+};
 
 use crate::host::GuiHost;
 use crate::state::{
-    ConfirmActionKind, GuiAction, InspectorTab, MinimizedDrawerTab, RbacPerm,
-    effective_status_label, expand_external_link_template,
+    ConfirmActionKind, DiffSubMode, GuiAction, InspectorTab, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
+    MinimizedDrawerTab, RbacPerm, StructuredResourceForm, effective_status_label,
+    expand_external_link_template, extract_node_taints, extract_yaml_cross_refs,
 };
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, kv_row,
@@ -69,6 +75,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
     header_controls = header_controls
+        .child(
+            Button::new(if gui.inspector_click_outside_close {
+                "Pin"
+            } else {
+                "Pinned"
+            })
+            .variant(if gui.inspector_click_outside_close {
+                ButtonVariant::Ghost
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleInspectorPin);
+            })
+            .build(k)
+            .key("inspector-pin-btn"),
+        )
         .child(
             Button::new(tr(lang, "inspector.minimize_to_dock"))
                 .variant(ButtonVariant::Outline)
@@ -157,9 +181,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
         .child(badge_strip);
 
-    // 8 wrapping Inspector Tabs
-    let tab_defs: [(InspectorTab, &str); 8] = [
+    // 9 wrapping Inspector Tabs (including Bidirectional Form <-> YAML)
+    let tab_defs: [(InspectorTab, &str); 9] = [
         (InspectorTab::Overview, tr(lang, "inspector.overview")),
+        (InspectorTab::Form, tr(lang, "inspector.form")),
         (InspectorTab::Yaml, tr(lang, "inspector.yaml")),
         (InspectorTab::Diff, tr(lang, "inspector.diff")),
         (InspectorTab::Events, tr(lang, "inspector.events")),
@@ -199,6 +224,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let body = match gui.inspector.tab {
         InspectorTab::Overview => render_overview(ctx, &key),
+        InspectorTab::Form => render_form(ctx, &key, ro),
         InspectorTab::Yaml => render_yaml(ctx, &key, ro),
         InspectorTab::Diff => render_diff(ctx, &key),
         InspectorTab::Events => render_events(ctx, &key),
@@ -456,19 +482,48 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
 
     // TLS Cert Expiry Card (`F-05.4`)
     if let Some(tls_card) = render_tls_cert_card(ctx, key) {
-        content = content.child(tls_card);
+        content = content.child(collapsible_inspector_card(
+            ctx,
+            "tls_cert",
+            tr(lang, "inspector.tls_cert"),
+            tls_card,
+        ));
+    } else if key.kind.kind == "Secret" {
+        content = content.child(
+            card_shell(theme).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(
+                        text("TLS Certificate Expiry")
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Inspect TLS Certs")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::InspectTlsCerts);
+                            })
+                            .build(k)
+                            .key("inspector-inspect-tls-btn"),
+                    ),
+            ),
+        );
     }
 
     // Derived Worst-Pod Health Breakdown Card (for Workloads)
     if let Some(rec) = record
         && let Some(derived) = &rec.derived_pod_health
     {
-        let mut pod_card = card_shell(theme).child(
-            text("Derived Child Pod Health")
-                .font(theme.ty_section)
-                .color(k.c.text_base),
-        );
-        pod_card = pod_card
+        let mut pod_body = col().w_full().min_w(0.0).gap(6.0);
+        pod_body = pod_body
             .child(kv_row("Worst State", &derived.compact_label(), theme))
             .child(kv_row(
                 "Ready Pods",
@@ -490,15 +545,19 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                     theme,
                 ));
             }
-            pod_card = pod_card.child(pills);
+            pod_body = pod_body.child(pills);
         }
-        content = content.child(pod_card);
+        content = content.child(collapsible_inspector_card(
+            ctx,
+            "derived_pods",
+            "Derived Child Pod Health",
+            pod_body,
+        ));
     }
 
     // Metadata Card w/ click-to-copy fields & chips (`F-06.1`)
-    let mut meta_card =
-        card_shell(theme).child(text("Metadata").font(theme.ty_section).color(k.c.text_base));
-    meta_card = meta_card
+    let mut meta_body = col().w_full().min_w(0.0).gap(4.0);
+    meta_body = meta_body
         .child(copyable_kv_row(ctx, "Name", &key.name, false))
         .child(copyable_kv_row(
             ctx,
@@ -509,7 +568,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         .child(copyable_kv_row(ctx, "UID", &key.uid.0, false));
 
     if let Some(rec) = record {
-        meta_card = meta_card
+        meta_body = meta_body
             .child(kv_row(
                 "Age",
                 &format_record_age(lang, rec.created_at_epoch_ms, ctx.now_ms),
@@ -525,16 +584,16 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 theme,
             ));
         if let Some(node) = &rec.node_name {
-            meta_card = meta_card.child(copyable_kv_row(ctx, "Node", node, false));
+            meta_body = meta_body.child(copyable_kv_row(ctx, "Node", node, false));
         }
         if let Some(ip) = &rec.pod_ip {
-            meta_card = meta_card.child(copyable_kv_row(ctx, "Pod IP", ip, false));
+            meta_body = meta_body.child(copyable_kv_row(ctx, "Pod IP", ip, false));
         }
         if let Some(cpu) = rec.cpu_usage_m {
-            meta_card = meta_card.child(kv_row("CPU Usage", &format_millicores(lang, cpu), theme));
+            meta_body = meta_body.child(kv_row("CPU Usage", &format_millicores(lang, cpu), theme));
         }
         if let Some(mem) = rec.mem_usage_bytes {
-            meta_card = meta_card.child(kv_row("Memory Usage", &format_bytes(lang, mem), theme));
+            meta_body = meta_body.child(kv_row("Memory Usage", &format_bytes(lang, mem), theme));
         }
         if !rec.labels.is_empty() {
             let mut label_bar = row()
@@ -565,10 +624,12 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                         .build(k),
                 );
             }
-            meta_card = meta_card.child(label_bar);
+            meta_body = meta_body.child(label_bar);
         }
     }
-    content = content.child(meta_card);
+    content = content.child(collapsible_inspector_card(
+        ctx, "metadata", "Metadata", meta_body,
+    ));
 
     // External Tracing & Log Platform Deep Links (`F-07.4`)
     let links: Vec<ExternalLinkTemplate> = if !gui.config.external_links.is_empty() {
@@ -602,26 +663,19 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 .build(k),
         );
     }
-    content = content.child(
-        card_shell(theme)
-            .child(
-                text(tr(lang, "settings.external_links"))
-                    .font(theme.ty_section)
-                    .color(k.c.text_base),
-            )
-            .child(links_row),
-    );
+    content = content.child(collapsible_inspector_card(
+        ctx,
+        "external_links",
+        tr(lang, "settings.external_links"),
+        links_row,
+    ));
 
     // Reverse Used-By Links (with Back navigation!)
     if !gui.inspector.used_by.is_empty() {
-        let mut used_card = card_shell(theme).child(
-            text(tr(lang, "inspector.used_by"))
-                .font(theme.ty_section)
-                .color(k.c.text_base),
-        );
+        let mut used_body = col().w_full().min_w(0.0).gap(4.0);
         for target in &gui.inspector.used_by {
             let nav_key = target.clone();
-            used_card = used_card.child(
+            used_body = used_body.child(
                 Button::new(format!(
                     "{}: {}",
                     target.kind.kind,
@@ -642,7 +696,12 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 .build(k),
             );
         }
-        content = content.child(used_card);
+        content = content.child(collapsible_inspector_card(
+            ctx,
+            "used_by",
+            tr(lang, "inspector.used_by"),
+            used_body,
+        ));
     }
 
     col()
@@ -656,6 +715,436 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         })
         .child(content)
         .scroll_bar(k)
+}
+
+/// Remembered `Collapsible` section card inside the Right Inspector Drawer (`F-06.1`).
+fn collapsible_inspector_card<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    card_id: &str,
+    title: &str,
+    body: El,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let open = !ctx.gui.collapsed_inspector_cards.contains(card_id);
+    let cid = card_id.to_owned();
+    card_shell(theme)
+        .key(format!("inspector-card-{card_id}"))
+        .child(
+            Collapsible::new(title, open)
+                .control_size(ControlSize::Small)
+                .arrow_always()
+                .arrow_end()
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleInspectorCard(cid.clone()));
+                })
+                .child(col().w_full().min_w(0.0).pt(6.0).child(body))
+                .build(k),
+        )
+}
+
+/// Bidirectional Form <-> YAML Editor tab (`F-06.9`) for Deployment, Service, Ingress, and ConfigMap.
+fn render_form<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &clustivo_types::ObjectKey,
+    read_only: bool,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let write_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true);
+    let disable_write = read_only || write_gate.is_some();
+
+    let bar = row()
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.layer_01)
+        .child(
+            Button::new(tr(lang, "form.sync_to_yaml"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(disable_write)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SyncFormToYaml);
+                })
+                .build(k)
+                .key("form-sync-to-yaml-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "form.sync_from_yaml"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SyncFormFromYaml);
+                })
+                .build(k)
+                .key("form-sync-from-yaml-btn"),
+        )
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "action.dry_run"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SyncFormToYaml);
+                    dispatch(s, tx, GuiAction::TriggerDryRunYaml);
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "action.apply"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(disable_write)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SyncFormToYaml);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestApplyYaml {
+                            force_conflicts: false,
+                        },
+                    );
+                })
+                .build(k),
+        );
+
+    let mut content = col().w_full().min_w(0.0).padding(12.0).gap(10.0);
+
+    match &gui.inspector.resource_form {
+        StructuredResourceForm::Deployment {
+            container_name,
+            env_pairs,
+            ..
+        } => {
+            let rep_in = TextInput::new(&gui.widgets.form_replicas_edit)
+                .placeholder("3")
+                .label(tr(lang, "form.replicas"))
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_replicas_edit)
+                .build(k)
+                .w(88.0);
+            let img_in = TextInput::new(&gui.widgets.form_image_edit)
+                .placeholder("ghcr.io/org/app:v1.2.3")
+                .label(tr(lang, "form.container_image"))
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_image_edit)
+                .build(k)
+                .grow(1.0)
+                .min_w(160.0);
+            let port_in = TextInput::new(&gui.widgets.form_port_edit)
+                .placeholder("8080")
+                .label("Container Port")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_port_edit)
+                .build(k)
+                .w(92.0);
+
+            content = content.child(
+                card_shell(theme)
+                    .key("form-deployment-card")
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(
+                                text("Deployment Spec")
+                                    .font(theme.ty_section)
+                                    .color(k.c.text_base),
+                            )
+                            .child(chip_pill(&format!("container: {container_name}"), theme)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(
+                                text(tr(lang, "form.replicas"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(rep_in)
+                            .child(text("Port").font(k.ty.small).color(k.c.text_muted))
+                            .child(port_in),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(
+                                text(tr(lang, "form.container_image"))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(img_in),
+                    ),
+            );
+            content = content.child(render_form_kv_card(
+                ctx,
+                "Environment Variables",
+                "ENV_KEY",
+                "value",
+                env_pairs,
+                disable_write,
+            ));
+        }
+        StructuredResourceForm::Service { selector_pairs, .. } => {
+            let type_in = TextInput::new(&gui.widgets.form_service_type_edit)
+                .placeholder("ClusterIP")
+                .label("Service Type")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_service_type_edit)
+                .build(k)
+                .w(120.0);
+            let port_in = TextInput::new(&gui.widgets.form_port_edit)
+                .placeholder("80")
+                .label("Port")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_port_edit)
+                .build(k)
+                .w(84.0);
+            let target_in = TextInput::new(&gui.widgets.form_target_port_edit)
+                .placeholder("8080")
+                .label("TargetPort")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_target_port_edit)
+                .build(k)
+                .w(88.0);
+            content = content.child(
+                card_shell(theme)
+                    .key("form-service-card")
+                    .child(
+                        text("Service Spec")
+                            .font(theme.ty_section)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(text("Type").font(k.ty.small).color(k.c.text_muted))
+                            .child(type_in)
+                            .child(text("Port").font(k.ty.small).color(k.c.text_muted))
+                            .child(port_in)
+                            .child(text("Target").font(k.ty.small).color(k.c.text_muted))
+                            .child(target_in),
+                    ),
+            );
+            content = content.child(render_form_kv_card(
+                ctx,
+                "Selector Labels",
+                "app",
+                "api-gateway",
+                selector_pairs,
+                disable_write,
+            ));
+        }
+        StructuredResourceForm::Ingress {
+            ingress_class,
+            service_name,
+            ..
+        } => {
+            let host_in = TextInput::new(&gui.widgets.form_host_edit)
+                .placeholder("api.example.com")
+                .label("Ingress Host")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_host_edit)
+                .build(k)
+                .grow(1.0)
+                .min_w(150.0);
+            let path_in = TextInput::new(&gui.widgets.form_path_edit)
+                .placeholder("/")
+                .label("Path")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_path_edit)
+                .build(k)
+                .w(110.0);
+            let port_in = TextInput::new(&gui.widgets.form_port_edit)
+                .placeholder("80")
+                .label("Backend Port")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_port_edit)
+                .build(k)
+                .w(84.0);
+            content = content.child(
+                card_shell(theme)
+                    .key("form-ingress-card")
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(
+                                text("Ingress Routing")
+                                    .font(theme.ty_section)
+                                    .color(k.c.text_base),
+                            )
+                            .child(chip_pill(&format!("class: {ingress_class}"), theme))
+                            .child(chip_pill(&format!("svc: {service_name}"), theme)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(text("Host").font(k.ty.small).color(k.c.text_muted))
+                            .child(host_in),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .center_y()
+                            .child(text("Path").font(k.ty.small).color(k.c.text_muted))
+                            .child(path_in)
+                            .child(text("Port").font(k.ty.small).color(k.c.text_muted))
+                            .child(port_in),
+                    ),
+            );
+        }
+        StructuredResourceForm::ConfigMap { data_entries } => {
+            content = content.child(render_form_kv_card(
+                ctx,
+                "ConfigMap Data Keys",
+                "config.key",
+                "value",
+                data_entries,
+                disable_write,
+            ));
+        }
+        StructuredResourceForm::Unsupported { .. } => {
+            content = content.child(empty_state(
+                tr(lang, "inspector.form"),
+                tr(lang, "form.unsupported_kind"),
+                theme,
+            ));
+        }
+    }
+
+    col()
+        .key("inspector-form-tab")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(bar)
+        .child(h_divider(k.c.border_weak))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content)
+                .scroll_bar(k),
+        )
+}
+
+fn render_form_kv_card<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    title: &str,
+    key_placeholder: &str,
+    val_placeholder: &str,
+    pairs: &[(String, String)],
+    disable_write: bool,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    let k_in = TextInput::new(&gui.widgets.form_kv_key_edit)
+        .placeholder(key_placeholder)
+        .label("Key")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_kv_key_edit)
+        .build(k)
+        .w(116.0);
+    let v_in = TextInput::new(&gui.widgets.form_kv_val_edit)
+        .placeholder(val_placeholder)
+        .label("Value")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_kv_val_edit)
+        .build(k)
+        .grow(1.0)
+        .min_w(110.0);
+
+    let mut card = card_shell(theme)
+        .child(text(title).font(theme.ty_section).color(k.c.text_base))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(k_in)
+                .child(v_in)
+                .child(
+                    Button::new("+ Set")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(disable_write)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::AddFormKeyValue);
+                        })
+                        .build(k)
+                        .key("form-kv-add-btn"),
+                ),
+        );
+
+    for (idx, (ek, ev)) in pairs.iter().enumerate() {
+        card = card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(ek.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_accent)
+                        .w(116.0)
+                        .truncate(),
+                )
+                .child(
+                    text(ev.clone())
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(disable_write)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RemoveFormKeyValue(idx));
+                        })
+                        .build(k),
+                ),
+        );
+    }
+    card
 }
 
 fn render_yaml<S: GuiHost>(
@@ -747,14 +1236,46 @@ fn render_yaml<S: GuiHost>(
             .key("inspector-templates-btn"),
         )
         .child(
-            Button::new(tr(lang, "action.save_yaml"))
-                .variant(ButtonVariant::Ghost)
+            Button::new(if gui.inspector.export_neat_yaml {
+                format!("✓ {}", tr(lang, "export.neat_toggle"))
+            } else {
+                tr(lang, "export.neat_toggle").to_owned()
+            })
+            .variant(if gui.inspector.export_neat_yaml {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleNeatYamlExport);
+            })
+            .build(k)
+            .key("inspector-neat-export-btn"),
+        )
+        .child(
+            Button::new(if gui.inspector.export_neat_yaml {
+                tr(lang, "action.export_neat_yaml")
+            } else {
+                tr(lang, "action.save_yaml")
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SaveYamlToFile);
+            })
+            .build(k)
+            .key("inspector-save-yaml-btn"),
+        )
+        .child(
+            Button::new("✨ Ask AI")
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SaveYamlToFile);
+                    dispatch(s, tx, GuiAction::AskAiAboutResource);
                 })
                 .build(k)
-                .key("inspector-save-yaml-btn"),
+                .key("inspector-ask-ai-btn"),
         )
         .child(spacer());
 
@@ -865,6 +1386,136 @@ fn render_yaml<S: GuiHost>(
         body = body.child(render_yaml_templates_panel(ctx));
     }
 
+    // Neat GitOps Export indicator (`F-06.10`)
+    if gui.inspector.export_neat_yaml {
+        body = body.child(
+            row()
+                .key("yaml-neat-export-hint")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(4.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .fill(k.c.info.bg)
+                .child(status_pill(tr(lang, "export.neat_toggle"), k.c.info, theme))
+                .child(
+                    text(tr(lang, "export.neat_hint"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(140.0),
+                ),
+        );
+    }
+
+    // Clickable YAML Cross-Resource Jump Links (`F-06.3`: configMapRef, secretKeyRef, claimName, serviceAccountName)
+    let active_yaml_text = if editing {
+        gui.widgets.yaml_editor_edit.text.clone()
+    } else if gui.inspector.export_neat_yaml && !gui.inspector.yaml.is_empty() {
+        gui.format_inspector_yaml_for_export(&gui.inspector.yaml)
+    } else {
+        gui.inspector.yaml.clone()
+    };
+    let cross_refs = extract_yaml_cross_refs(&active_yaml_text);
+    if !cross_refs.is_empty() {
+        let mut ref_bar = row()
+            .key("yaml-cross-resource-links")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(5.0)
+            .gap(5.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.bg_deep)
+            .border(1.0, k.c.border_muted)
+            .child(text("Refs:").font(theme.ty_overline).color(k.c.text_muted));
+        for cref in cross_refs.into_iter().take(8) {
+            let target_key = resolve_yaml_cross_ref_key(gui, key, &cref.target_kind, &cref.name);
+            let btn_label = format!("↗ {}: {}", cref.target_kind, cref.name);
+            ref_bar = ref_bar.child(
+                Button::new(btn_label)
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: target_key.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+        }
+        body = body.child(ref_bar);
+    }
+
+    // >50k-char Debounced YAML Validation Bar (`F-06.3`)
+    if active_yaml_text.len() > LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES
+        || gui.inspector.yaml_validation_error.is_some()
+        || gui.inspector.yaml_validation_deferred
+    {
+        let mut val_bar = row()
+            .key("yaml-validation-status-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(4.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(if gui.inspector.yaml_validation_error.is_some() {
+                k.c.danger.bg
+            } else {
+                k.c.layer_02
+            });
+        if active_yaml_text.len() > LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES {
+            val_bar = val_bar.child(chip_pill(
+                &format!(
+                    "Large YAML ({} KB) • debounced validation",
+                    active_yaml_text.len() / 1024
+                ),
+                theme,
+            ));
+        }
+        if let Some(err) = &gui.inspector.yaml_validation_error {
+            val_bar = val_bar.child(
+                text(format!("YAML Syntax: {err}"))
+                    .font(k.ty.small)
+                    .color(k.c.danger.fg)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(140.0),
+            );
+        } else if gui.inspector.yaml_validation_deferred {
+            val_bar = val_bar.child(
+                text("Validation queued (debounced)…")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .grow(1.0)
+                    .min_w(120.0),
+            );
+        }
+        val_bar = val_bar.child(
+            Button::new("Validate")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ValidateYamlNow);
+                })
+                .build(k),
+        );
+        body = body.child(val_bar);
+    }
+
     if let Some(err) = &gui.inspector.dry_run_error {
         body = body.child(
             row()
@@ -889,12 +1540,21 @@ fn render_yaml<S: GuiHost>(
             .language("yaml")
             .line_numbers(true)
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.yaml_editor_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let text = s.gui().widgets.yaml_editor_edit.text.clone();
+                let now = crate::state::now_epoch_ms();
+                s.gui_mut().inspector.yaml_draft = text.clone();
+                s.gui_mut().run_yaml_validation(&text, false, now);
+                if s.gui().inspector.yaml_validation_deferred {
+                    tx.wake_after_key(rune::WakeKey::new(4), std::time::Duration::from_millis(500));
+                }
+            })
             .build(k)
     } else {
-        let src = if gui.inspector.yaml.is_empty() {
+        let src = if active_yaml_text.is_empty() {
             "# Fetching live manifest…\n"
         } else {
-            &gui.inspector.yaml
+            &active_yaml_text
         };
         CodeView::new(src)
             .language("yaml")
@@ -1143,74 +1803,387 @@ fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
 }
 
+fn resolve_yaml_cross_ref_key(
+    gui: &crate::state::GuiState,
+    origin: &ObjectKey,
+    target_kind: &str,
+    name: &str,
+) -> ObjectKey {
+    let kind_ref = match target_kind {
+        "ConfigMap" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+            plural: "configmaps".to_owned(),
+            namespaced: true,
+            short_names: vec!["cm".to_owned()],
+            category: ResourceCategory::Config,
+        },
+        "Secret" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            short_names: vec!["sec".to_owned()],
+            category: ResourceCategory::Config,
+        },
+        "PersistentVolumeClaim" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "PersistentVolumeClaim".to_owned(),
+            plural: "persistentvolumeclaims".to_owned(),
+            namespaced: true,
+            short_names: vec!["pvc".to_owned()],
+            category: ResourceCategory::Storage,
+        },
+        "ServiceAccount" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ServiceAccount".to_owned(),
+            plural: "serviceaccounts".to_owned(),
+            namespaced: true,
+            short_names: vec!["sa".to_owned()],
+            category: ResourceCategory::Rbac,
+        },
+        other => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: other.to_owned(),
+            plural: format!("{}s", other.to_ascii_lowercase()),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Custom,
+        },
+    };
+    if let Some(cs) = gui.clusters.get(&origin.cluster_id)
+        && let Some(recs) = cs.resources_by_kind.get(&kind_ref.canonical_key())
+        && let Some(found) = recs
+            .iter()
+            .find(|r| r.key.name == name && r.key.namespace == origin.namespace)
+    {
+        return found.key.clone();
+    }
+    ObjectKey {
+        cluster_id: origin.cluster_id.clone(),
+        kind: kind_ref,
+        namespace: origin.namespace.clone(),
+        name: name.to_owned(),
+        uid: ResourceUid::from(format!(
+            "ref:{}:{}:{}",
+            origin.cluster_id.0, target_kind, name
+        )),
+    }
+}
+
 fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::ObjectKey) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    // Cross-Resource Drift Diff Picker (`F-06.5`)
-    let canonical = key.kind.canonical_key();
-    let mut peers = Vec::new();
-    for cid in &gui.cluster_order {
-        if let Some(cs) = gui.clusters.get(cid)
-            && let Some(recs) = cs.resources_by_kind.get(&canonical)
-        {
-            for r in recs {
-                if r.key != *key {
-                    peers.push(r.key.clone());
-                }
-            }
-        }
-    }
-
-    let mut picker_bar = row()
-        .key("cross-resource-diff-picker")
+    // Diff Sub-Mode Bar: Manifest/Dry-Run/409 Conflict vs Local Git/Kustomize/Helm Drift (`F-06.4`, `F-06.9`)
+    let mode_bar = row()
+        .key("inspector-diff-mode-bar")
         .w_full()
         .min_w(0.0)
         .px(10.0)
-        .py(6.0)
+        .py(5.0)
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .fill(k.c.layer_01)
+        .fill(k.c.bg_deep)
         .child(
-            text("Compare vs:")
-                .font(theme.ty_overline)
-                .color(k.c.text_muted),
-        );
-
-    for peer in peers.into_iter().take(6) {
-        let left_k = key.clone();
-        let right_k = peer.clone();
-        let active = gui.inspector.diff_compare_target.as_ref() == Some(&peer);
-        picker_bar = picker_bar.child(
-            Button::new(format!("{}/{}", peer.cluster_id.0, peer.name))
-                .variant(if active {
+            Button::new("Manifest & 409 Conflict Diff")
+                .variant(
+                    if gui.inspector.diff_sub_mode == DiffSubMode::ManifestDiff {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Ghost
+                    },
+                )
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetDiffSubMode(DiffSubMode::ManifestDiff));
+                })
+                .build(k)
+                .key("diff-mode-manifest-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "drift.title"))
+                .variant(if gui.inspector.diff_sub_mode == DiffSubMode::LocalDrift {
                     ButtonVariant::Submit
                 } else {
-                    ButtonVariant::Outline
+                    ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::CompareResources {
-                            left: left_k.clone(),
-                            right: right_k.clone(),
-                        },
-                    );
+                    dispatch(s, tx, GuiAction::SetDiffSubMode(DiffSubMode::LocalDrift));
                 })
-                .build(k),
+                .build(k)
+                .key("diff-mode-local-drift-btn"),
         );
+
+    let mut top_section = col()
+        .w_full()
+        .min_w(0.0)
+        .child(mode_bar)
+        .child(h_divider(k.c.border_weak));
+
+    // 3-Way 409 Conflict Merge Banner & Summary (`F-06.4`: base, user_edited, latest_live)
+    if let Some(cm) = &gui.inspector.conflict_merge {
+        let base_lines = cm.base_yaml.lines().count();
+        let mine_lines = cm.user_edited_yaml.lines().count();
+        let live_lines = cm.latest_live_yaml.lines().count();
+        let conflict_card = col()
+            .key("inspector-conflict-merge-3way")
+            .w_full()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(6.0)
+            .fill(theme.k8s.failed.bg)
+            .border(1.0, theme.k8s.failed.border)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(status_pill(
+                        "409 Conflict — 3-Way Merge",
+                        theme.k8s.failed,
+                        theme,
+                    ))
+                    .child(chip_pill(&format!("Base: {base_lines}L"), theme))
+                    .child(chip_pill(&format!("Your Draft: {mine_lines}L"), theme))
+                    .child(chip_pill(&format!("Latest Live: {live_lines}L"), theme)),
+            )
+            .child(
+                text(cm.error_message.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        Button::new("Keep Mine & Force SSA Apply")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ResolveConflictUseMine);
+                            })
+                            .build(k)
+                            .key("conflict-resolve-mine-btn"),
+                    )
+                    .child(
+                        Button::new("Accept Latest Live")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ResolveConflictUseLive);
+                            })
+                            .build(k)
+                            .key("conflict-resolve-live-btn"),
+                    )
+                    .child(
+                        Button::new("Dismiss")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::DismissConflictMerge);
+                            })
+                            .build(k),
+                    ),
+            );
+        top_section = top_section
+            .child(conflict_card)
+            .child(h_divider(k.c.border_weak));
+    }
+
+    if gui.inspector.diff_sub_mode == DiffSubMode::LocalDrift {
+        let path_in = TextInput::new(&gui.widgets.local_drift_path_edit)
+            .placeholder(tr(lang, "drift.path_placeholder"))
+            .label("Local Manifests Folder")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.local_drift_path_edit)
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                let p = s.gui().widgets.local_drift_path_edit.text.clone();
+                dispatch(s, tx, GuiAction::RunLocalDriftDiff(p));
+            })
+            .build(k)
+            .key("local-drift-path-input")
+            .grow(1.0)
+            .min_w(140.0);
+
+        let drift_bar = row()
+            .key("local-drift-toolbar")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.layer_01)
+            .child(path_in)
+            .child(
+                Button::new(tr(lang, "drift.run"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let p = s.gui().widgets.local_drift_path_edit.text.clone();
+                        dispatch(s, tx, GuiAction::RunLocalDriftDiff(p));
+                    })
+                    .build(k)
+                    .key("local-drift-run-btn"),
+            );
+
+        top_section = top_section
+            .child(drift_bar)
+            .child(h_divider(k.c.border_weak));
+
+        let entries = gui
+            .active_cluster_state()
+            .map(|c| c.local_drift_entries.as_slice())
+            .unwrap_or(&[]);
+        if !entries.is_empty() {
+            let mut entries_strip = row()
+                .key("local-drift-entries-list")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(6.0)
+                .gap(5.0)
+                .flex_wrap()
+                .shrink()
+                .fill(k.c.bg_deep);
+            for (idx, entry) in entries.iter().enumerate() {
+                let selected = gui.inspector.local_drift_selected_idx == Some(idx);
+                let (st_lbl, st_cols) = match entry.status {
+                    LocalDriftStatus::InSync => (tr(lang, "drift.in_sync"), theme.k8s.running),
+                    LocalDriftStatus::Drifted => (tr(lang, "drift.drifted"), theme.k8s.pending),
+                    LocalDriftStatus::LocalOnly => (tr(lang, "drift.local_only"), k.c.info),
+                    LocalDriftStatus::ClusterOnly => {
+                        (tr(lang, "drift.cluster_only"), theme.k8s.failed)
+                    }
+                    LocalDriftStatus::ParseError => ("Parse Error", theme.k8s.failed),
+                };
+                entries_strip = entries_strip.child(
+                    row()
+                        .gap(4.0)
+                        .center_y()
+                        .px(6.0)
+                        .py(3.0)
+                        .radius(6.0)
+                        .fill(if selected { k.c.layer_02 } else { k.c.layer_01 })
+                        .border(
+                            1.0,
+                            if selected {
+                                k.c.text_accent
+                            } else {
+                                st_cols.border
+                            },
+                        )
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectLocalDriftEntry(idx));
+                        })
+                        .child(status_pill(st_lbl, st_cols, theme))
+                        .child(
+                            text(format!("{}/{}", entry.kind, entry.name))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                );
+            }
+            top_section = top_section
+                .child(entries_strip)
+                .child(h_divider(k.c.border_weak));
+        }
+    } else {
+        // Cross-Resource Drift Diff Picker (`F-06.5`)
+        let canonical = key.kind.canonical_key();
+        let mut peers = Vec::new();
+        for cid in &gui.cluster_order {
+            if let Some(cs) = gui.clusters.get(cid)
+                && let Some(recs) = cs.resources_by_kind.get(&canonical)
+            {
+                for r in recs {
+                    if r.key != *key {
+                        peers.push(r.key.clone());
+                    }
+                }
+            }
+        }
+
+        let mut picker_bar = row()
+            .key("cross-resource-diff-picker")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.layer_01)
+            .child(
+                text("Compare vs:")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            );
+
+        for peer in peers.into_iter().take(6) {
+            let left_k = key.clone();
+            let right_k = peer.clone();
+            let active = gui.inspector.diff_compare_target.as_ref() == Some(&peer);
+            picker_bar = picker_bar.child(
+                Button::new(format!("{}/{}", peer.cluster_id.0, peer.name))
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CompareResources {
+                                left: left_k.clone(),
+                                right: right_k.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+        }
+        top_section = top_section
+            .child(picker_bar)
+            .child(h_divider(k.c.border_weak));
     }
 
     let body = if gui.inspector.diff_left.is_empty() && gui.inspector.diff_right.is_empty() {
         empty_state(
             "No Active Manifest Diff",
-            "Pick a peer resource above for Cross-Resource Drift Diff, or edit YAML and click Dry-Run Diff.",
+            if gui.inspector.diff_sub_mode == DiffSubMode::LocalDrift {
+                "Enter a local Git / Kustomize / Helm directory path above and click Diff Against Cluster."
+            } else {
+                "Pick a peer resource above for Cross-Resource Drift Diff, or edit YAML and click Dry-Run Diff."
+            },
             theme,
         )
     } else {
@@ -1264,8 +2237,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .child(picker_bar)
-        .child(h_divider(k.c.border_weak))
+        .child(top_section)
         .child(body)
 }
 
@@ -2274,6 +3246,156 @@ fn render_actions<S: GuiHost>(
             }
         }
         content = content.child(node_card);
+
+        // Node Taint & Label Editor dispatching `CoreCommand::PatchNodeTaintsLabels` (`F-04.6`)
+        let node_labels = gui
+            .find_record(key)
+            .map(|r| r.labels.clone())
+            .unwrap_or_default();
+        let node_taints = extract_node_taints(gui.inspector.raw_json.as_ref());
+
+        let lbl_k_in = TextInput::new(&gui.widgets.node_label_key_edit)
+            .placeholder("label-key")
+            .label("Node Label Key")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.node_label_key_edit)
+            .build(k)
+            .w(116.0);
+        let lbl_v_in = TextInput::new(&gui.widgets.node_label_val_edit)
+            .placeholder("value")
+            .label("Node Label Value")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.node_label_val_edit)
+            .build(k)
+            .grow(1.0)
+            .min_w(90.0);
+
+        let taint_k_in = TextInput::new(&gui.widgets.node_taint_key_edit)
+            .placeholder("dedicated")
+            .label("Taint Key")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.node_taint_key_edit)
+            .build(k)
+            .w(116.0);
+        let taint_v_in = TextInput::new(&gui.widgets.node_taint_val_edit)
+            .placeholder("gpu")
+            .label("Taint Value")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.node_taint_val_edit)
+            .build(k)
+            .grow(1.0)
+            .min_w(80.0);
+
+        let mut effect_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+        for eff in ["NoSchedule", "PreferNoSchedule", "NoExecute"] {
+            let active = gui.inspector.node_taint_effect == eff;
+            let eff_s = eff.to_owned();
+            effect_row = effect_row.child(
+                Button::new(eff)
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetNodeTaintEffect(eff_s.clone()));
+                    })
+                    .build(k),
+            );
+        }
+
+        let mut tl_card = card_shell(theme)
+            .key("inspector-node-taints-labels-card")
+            .child(
+                text("Node Labels & Taints Editor")
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(lbl_k_in)
+                    .child(lbl_v_in)
+                    .child(
+                        Button::new("+ Label")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SubmitNodeLabelAdd);
+                            })
+                            .build(k)
+                            .key("node-add-label-btn"),
+                    ),
+            );
+
+        if !node_labels.is_empty() {
+            let mut lbl_chips = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+            for (lk, lv) in node_labels.iter().take(12) {
+                let rm_key = lk.clone();
+                lbl_chips = lbl_chips.child(
+                    Button::new(format!("{lk}={lv} ×"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SubmitNodeLabelRemove(rm_key.clone()));
+                        })
+                        .build(k),
+                );
+            }
+            tl_card = tl_card.child(lbl_chips);
+        }
+
+        tl_card = tl_card
+            .child(h_divider(k.c.border_muted))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(taint_k_in)
+                    .child(taint_v_in)
+                    .child(
+                        Button::new("+ Taint")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SubmitNodeTaintAdd);
+                            })
+                            .build(k)
+                            .key("node-add-taint-btn"),
+                    ),
+            )
+            .child(effect_row);
+
+        if !node_taints.is_empty() {
+            let mut taint_chips = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+            for taint in node_taints {
+                let rm_key = taint.key.clone();
+                let desc = match &taint.value {
+                    Some(v) if !v.is_empty() => format!("{}={}:{} ×", taint.key, v, taint.effect),
+                    _ => format!("{}:{} ×", taint.key, taint.effect),
+                };
+                taint_chips = taint_chips.child(
+                    Button::new(desc)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SubmitNodeTaintRemove(rm_key.clone()));
+                        })
+                        .build(k),
+                );
+            }
+            tl_card = tl_card.child(taint_chips);
+        }
+
+        content = content.child(tl_card);
     }
 
     // PVC Safe Resize Dialog (`F-05.2`)

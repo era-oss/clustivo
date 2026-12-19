@@ -2,12 +2,12 @@
 //!
 //! Compiles identically with and without the `rune-ui` feature.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use clustivo_types::{
     ClusterId, ContainerFileContent, ContainerFileEntry, DrainOptions, DrainReport,
-    ExternalLinkTemplate, JsonPathQueryResult, ObjectKey, ResourceKindRef, ResourceRecord,
-    SweepAllResult,
+    ExternalLinkTemplate, JsonPathQueryResult, NodeTaintSpec, ObjectKey, ResourceKindRef,
+    ResourceRecord, SweepAllResult,
 };
 
 use crate::state::ActiveView;
@@ -625,4 +625,1033 @@ pub fn build_rightsizing_patch_yaml(rec: &clustivo_types::RightsizingRecommendat
         "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            requests:\n              cpu: {}m\n              memory: {}Mi\n",
         rec.pod_name, rec.namespace, rec.suggested_cpu_request_m, mem_mi
     )
+}
+
+/// Byte threshold above which live YAML validation switches to debounced evaluation (`F-06.3`).
+pub const LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES: usize = 50_000;
+
+/// Sub-mode inside the Inspector Diff tab (`F-06.4`, `F-06.5`, `F-06.9`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiffSubMode {
+    #[default]
+    ManifestDiff,
+    LocalDrift,
+}
+
+/// 3-way conflict merge state triggered on `409 Conflict` `resourceVersion` mismatch (`F-06.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConflictMergeState {
+    pub base_yaml: String,
+    pub user_edited_yaml: String,
+    pub latest_live_yaml: String,
+    pub error_message: String,
+}
+
+/// Clickable cross-resource reference detected inside inspected YAML (`F-06.3`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct YamlCrossRef {
+    pub field: String,
+    pub target_kind: String,
+    pub name: String,
+}
+
+/// Extracts clickable cross-resource jump links (`configMapRef`, `secretKeyRef`, `claimName`,
+/// `serviceAccountName`, etc.) from a Kubernetes YAML document (`F-06.3`).
+#[must_use]
+pub fn extract_yaml_cross_refs(yaml: &str) -> Vec<YamlCrossRef> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    let lines: Vec<&str> = yaml.lines().collect();
+
+    let mut push_ref = |field: &str, target_kind: &str, raw_name: &str| {
+        let name = raw_name
+            .split('#')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'');
+        if !name.is_empty() && name != "null" && name != "~" {
+            let item = YamlCrossRef {
+                field: field.to_owned(),
+                target_kind: target_kind.to_owned(),
+                name: name.to_owned(),
+            };
+            if seen.insert(item.clone()) {
+                out.push(item);
+            }
+        }
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let cleaned = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+
+        if let Some(rest) = cleaned
+            .strip_prefix("claimName:")
+            .or_else(|| cleaned.strip_prefix("persistentVolumeClaimName:"))
+        {
+            push_ref("claimName", "PersistentVolumeClaim", rest);
+        } else if let Some(rest) = cleaned.strip_prefix("serviceAccountName:") {
+            push_ref("serviceAccountName", "ServiceAccount", rest);
+        } else if let Some(rest) = cleaned.strip_prefix("serviceAccount:") {
+            push_ref("serviceAccount", "ServiceAccount", rest);
+        } else if let Some(rest) = cleaned.strip_prefix("secretName:") {
+            push_ref("secretName", "Secret", rest);
+        } else if cleaned.starts_with("configMapRef:")
+            || cleaned.starts_with("configMapKeyRef:")
+            || cleaned.starts_with("configMap:")
+        {
+            let field = cleaned.split(':').next().unwrap_or("configMapRef");
+            let base_indent = line.len() - line.trim_start().len();
+            for next_line in lines.iter().skip(idx + 1).take(6) {
+                let nt = next_line.trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    continue;
+                }
+                let next_indent = next_line.len() - next_line.trim_start().len();
+                if next_indent <= base_indent {
+                    break;
+                }
+                if let Some(rest) = nt.strip_prefix("name:") {
+                    push_ref(field, "ConfigMap", rest);
+                    break;
+                }
+            }
+        } else if cleaned.starts_with("secretRef:")
+            || cleaned.starts_with("secretKeyRef:")
+            || cleaned.starts_with("secret:")
+        {
+            let field = cleaned.split(':').next().unwrap_or("secretKeyRef");
+            let base_indent = line.len() - line.trim_start().len();
+            for next_line in lines.iter().skip(idx + 1).take(6) {
+                let nt = next_line.trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    continue;
+                }
+                let next_indent = next_line.len() - next_line.trim_start().len();
+                if next_indent <= base_indent {
+                    break;
+                }
+                if let Some(rest) = nt.strip_prefix("name:") {
+                    push_ref(field, "Secret", rest);
+                    break;
+                }
+            }
+        }
+    }
+
+    out
+}
+
+/// Fast pure-Rust structural YAML validation for live / debounced editor feedback (`F-06.3`).
+/// Returns `Some(error_message)` on syntax errors, or `None` when structurally valid.
+#[must_use]
+pub fn validate_yaml_syntax(yaml: &str) -> Option<String> {
+    if yaml.trim().is_empty() {
+        return None;
+    }
+    let mut has_api_version = false;
+    let mut has_kind = false;
+    for (idx, line) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let leading = line.len() - line.trim_start().len();
+        if line[..leading].contains('\t') {
+            return Some(format!(
+                "Line {line_no}: tab indentation is not allowed in YAML"
+            ));
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        if trimmed.starts_with("apiVersion:") {
+            has_api_version = true;
+        }
+        if trimmed.starts_with("kind:") {
+            has_kind = true;
+        }
+        // Check unbalanced double quotes on single-line scalars
+        let no_comment = strip_inline_yaml_comment(trimmed);
+        let double_quotes = no_comment.chars().filter(|&c| c == '"').count();
+        if double_quotes % 2 != 0 && !no_comment.ends_with('|') && !no_comment.ends_with('>') {
+            return Some(format!("Line {line_no}: unbalanced double quote in YAML"));
+        }
+    }
+    if !has_api_version || !has_kind {
+        return Some("Manifest is missing required `apiVersion` or `kind` field".to_owned());
+    }
+    None
+}
+
+fn strip_inline_yaml_comment(s: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in s.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            '#' if !in_single && !in_double => return &s[..idx],
+            _ => {}
+        }
+    }
+    s
+}
+
+/// Extracts Node taints from `raw_json["spec"]["taints"]` for the Node Taint/Label Editor (`F-04.6`).
+#[must_use]
+pub fn extract_node_taints(raw_json: Option<&serde_json::Value>) -> Vec<NodeTaintSpec> {
+    let Some(arr) = raw_json
+        .and_then(|v| v.get("spec"))
+        .and_then(|s| s.get("taints"))
+        .and_then(|t| t.as_array())
+    else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let key = item.get("key")?.as_str()?.to_owned();
+            let value = item
+                .get("value")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned);
+            let effect = item
+                .get("effect")
+                .and_then(|e| e.as_str())
+                .unwrap_or("NoSchedule")
+                .to_owned();
+            Some(NodeTaintSpec { key, value, effect })
+        })
+        .collect()
+}
+
+/// Bidirectional structured form representation synchronized with YAML for common Kubernetes kinds (`F-06.9`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StructuredResourceForm {
+    Deployment {
+        replicas: i32,
+        container_name: String,
+        image: String,
+        container_port: String,
+        env_pairs: Vec<(String, String)>,
+    },
+    Service {
+        service_type: String,
+        port: String,
+        target_port: String,
+        selector_pairs: Vec<(String, String)>,
+    },
+    Ingress {
+        ingress_class: String,
+        host: String,
+        path: String,
+        service_name: String,
+        service_port: String,
+    },
+    ConfigMap {
+        data_entries: Vec<(String, String)>,
+    },
+    Unsupported {
+        kind: String,
+    },
+}
+
+impl Default for StructuredResourceForm {
+    fn default() -> Self {
+        Self::Unsupported {
+            kind: String::new(),
+        }
+    }
+}
+
+/// Parses a Deployment, Service, Ingress, or ConfigMap from YAML text (and optional `raw_json`)
+/// into a structured [`StructuredResourceForm`] (`F-06.9`).
+#[must_use]
+pub fn parse_yaml_to_form(
+    yaml: &str,
+    kind: &str,
+    raw_json: Option<&serde_json::Value>,
+) -> StructuredResourceForm {
+    let effective_kind = if kind.is_empty() {
+        find_yaml_scalar(yaml, "kind").unwrap_or_default()
+    } else {
+        kind.to_owned()
+    };
+
+    match effective_kind.as_str() {
+        "Deployment" => {
+            let replicas = find_yaml_scalar(yaml, "replicas")
+                .and_then(|s| s.parse::<i32>().ok())
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/replicas"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32)
+                })
+                .unwrap_or(1);
+            let image = find_yaml_scalar(yaml, "image")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/template/spec/containers/0/image"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_default();
+            let container_name = raw_json
+                .and_then(|v| v.pointer("/spec/template/spec/containers/0/name"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| "app".to_owned());
+            let container_port = find_yaml_scalar(yaml, "containerPort")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| {
+                            v.pointer("/spec/template/spec/containers/0/ports/0/containerPort")
+                        })
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_else(|| "8080".to_owned());
+            let mut env_pairs = extract_yaml_env_pairs(yaml);
+            if env_pairs.is_empty()
+                && let Some(arr) = raw_json
+                    .and_then(|v| v.pointer("/spec/template/spec/containers/0/env"))
+                    .and_then(|v| v.as_array())
+            {
+                for item in arr {
+                    if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
+                        let val = item
+                            .get("value")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_owned();
+                        env_pairs.push((name.to_owned(), val));
+                    }
+                }
+            }
+            StructuredResourceForm::Deployment {
+                replicas,
+                container_name,
+                image,
+                container_port,
+                env_pairs,
+            }
+        }
+        "Service" => {
+            let service_type = find_yaml_scalar(yaml, "type")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/type"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "ClusterIP".to_owned());
+            let port = find_yaml_scalar(yaml, "port")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/ports/0/port"))
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_else(|| "80".to_owned());
+            let target_port = find_yaml_scalar(yaml, "targetPort")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/ports/0/targetPort"))
+                        .map(|v| {
+                            v.as_str()
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| v.to_string())
+                        })
+                })
+                .unwrap_or_else(|| "8080".to_owned());
+            let mut selector_pairs = extract_yaml_map_section(yaml, "selector:");
+            if selector_pairs.is_empty()
+                && let Some(obj) = raw_json
+                    .and_then(|v| v.pointer("/spec/selector"))
+                    .and_then(|v| v.as_object())
+            {
+                for (k, v) in obj {
+                    selector_pairs.push((k.clone(), v.as_str().unwrap_or("").to_owned()));
+                }
+            }
+            StructuredResourceForm::Service {
+                service_type,
+                port,
+                target_port,
+                selector_pairs,
+            }
+        }
+        "Ingress" => {
+            let ingress_class = find_yaml_scalar(yaml, "ingressClassName")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/ingressClassName"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "nginx".to_owned());
+            let host = find_yaml_scalar(yaml, "host")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/rules/0/host"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_default();
+            let path = find_yaml_scalar(yaml, "path")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| v.pointer("/spec/rules/0/http/paths/0/path"))
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| "/".to_owned());
+            let service_name = raw_json
+                .and_then(|v| v.pointer("/spec/rules/0/http/paths/0/backend/service/name"))
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_default();
+            let service_port = find_yaml_scalar(yaml, "number")
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| {
+                            v.pointer("/spec/rules/0/http/paths/0/backend/service/port/number")
+                        })
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n.to_string())
+                })
+                .unwrap_or_else(|| "80".to_owned());
+            StructuredResourceForm::Ingress {
+                ingress_class,
+                host,
+                path,
+                service_name,
+                service_port,
+            }
+        }
+        "ConfigMap" => {
+            let mut data_entries = extract_yaml_map_section(yaml, "data:");
+            if data_entries.is_empty()
+                && let Some(obj) = raw_json
+                    .and_then(|v| v.get("data"))
+                    .and_then(|v| v.as_object())
+            {
+                for (k, v) in obj {
+                    data_entries.push((k.clone(), v.as_str().unwrap_or("").to_owned()));
+                }
+            }
+            StructuredResourceForm::ConfigMap { data_entries }
+        }
+        other => StructuredResourceForm::Unsupported {
+            kind: other.to_owned(),
+        },
+    }
+}
+
+/// Applies edits from [`StructuredResourceForm`] back into a YAML document while preserving
+/// unrelated metadata, comments, and spec fields (`F-06.9`).
+#[must_use]
+pub fn apply_form_to_yaml(base_yaml: &str, form: &StructuredResourceForm) -> String {
+    let mut out = if base_yaml.trim().is_empty() {
+        default_yaml_scaffold_for_form(form)
+    } else {
+        base_yaml.to_owned()
+    };
+
+    match form {
+        StructuredResourceForm::Deployment {
+            replicas,
+            image,
+            container_port,
+            env_pairs,
+            ..
+        } => {
+            out = replace_or_insert_yaml_scalar(&out, "replicas", &replicas.to_string(), "spec:");
+            if !image.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "image", image.trim());
+            }
+            if !container_port.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "containerPort", container_port.trim());
+            }
+            if !env_pairs.is_empty() {
+                out = replace_yaml_env_section(&out, env_pairs);
+            }
+        }
+        StructuredResourceForm::Service {
+            service_type,
+            port,
+            target_port,
+            selector_pairs,
+        } => {
+            if !service_type.trim().is_empty() {
+                out = replace_or_insert_yaml_scalar(&out, "type", service_type.trim(), "spec:");
+            }
+            if !port.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "port", port.trim());
+            }
+            if !target_port.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "targetPort", target_port.trim());
+            }
+            if !selector_pairs.is_empty() {
+                out = replace_yaml_map_section(&out, "selector:", selector_pairs, 2);
+            }
+        }
+        StructuredResourceForm::Ingress {
+            ingress_class,
+            host,
+            path,
+            service_port,
+            ..
+        } => {
+            if !ingress_class.trim().is_empty() {
+                out = replace_or_insert_yaml_scalar(
+                    &out,
+                    "ingressClassName",
+                    ingress_class.trim(),
+                    "spec:",
+                );
+            }
+            if !host.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "host", host.trim());
+            }
+            if !path.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "path", path.trim());
+            }
+            if !service_port.trim().is_empty() {
+                out = replace_first_yaml_scalar(&out, "number", service_port.trim());
+            }
+        }
+        StructuredResourceForm::ConfigMap { data_entries } => {
+            out = replace_yaml_map_section(&out, "data:", data_entries, 0);
+        }
+        StructuredResourceForm::Unsupported { .. } => {}
+    }
+
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+fn default_yaml_scaffold_for_form(form: &StructuredResourceForm) -> String {
+    match form {
+        StructuredResourceForm::Deployment {
+            replicas,
+            container_name,
+            image,
+            container_port,
+            ..
+        } => format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n  replicas: {replicas}\n  template:\n    spec:\n      containers:\n        - name: {container_name}\n          image: {image}\n          ports:\n            - containerPort: {container_port}\n"
+        ),
+        StructuredResourceForm::Service {
+            service_type,
+            port,
+            target_port,
+            ..
+        } => format!(
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: svc\nspec:\n  type: {service_type}\n  ports:\n    - port: {port}\n      targetPort: {target_port}\n"
+        ),
+        StructuredResourceForm::Ingress {
+            ingress_class,
+            host,
+            path,
+            service_name,
+            service_port,
+        } => format!(
+            "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: ing\nspec:\n  ingressClassName: {ingress_class}\n  rules:\n    - host: {host}\n      http:\n        paths:\n          - path: {path}\n            pathType: Prefix\n            backend:\n              service:\n                name: {service_name}\n                port:\n                  number: {service_port}\n"
+        ),
+        StructuredResourceForm::ConfigMap { .. } => {
+            "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: config\ndata:\n".to_owned()
+        }
+        StructuredResourceForm::Unsupported { .. } => String::new(),
+    }
+}
+
+fn find_yaml_scalar(yaml: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}:");
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        let cleaned = trimmed.strip_prefix("- ").unwrap_or(trimmed).trim();
+        if let Some(rest) = cleaned.strip_prefix(&prefix) {
+            let val = strip_inline_yaml_comment(rest)
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'');
+            if !val.is_empty() {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn replace_first_yaml_scalar(yaml: &str, key: &str, new_val: &str) -> String {
+    let prefix = format!("{key}:");
+    let mut replaced = false;
+    let mut lines: Vec<String> = Vec::new();
+    for line in yaml.lines() {
+        if !replaced {
+            let indent_len = line.len() - line.trim_start().len();
+            let indent = &line[..indent_len];
+            let trimmed = line[indent_len..].trim();
+            if let Some(after_dash) = trimmed.strip_prefix("- ") {
+                if after_dash.trim_start().starts_with(&prefix) {
+                    lines.push(format!("{indent}- {key}: {new_val}"));
+                    replaced = true;
+                    continue;
+                }
+            } else if trimmed.starts_with(&prefix) {
+                lines.push(format!("{indent}{key}: {new_val}"));
+                replaced = true;
+                continue;
+            }
+        }
+        lines.push(line.to_owned());
+    }
+    lines.join("\n")
+}
+
+fn replace_or_insert_yaml_scalar(yaml: &str, key: &str, new_val: &str, parent_key: &str) -> String {
+    let updated = replace_first_yaml_scalar(yaml, key, new_val);
+    if find_yaml_scalar(&updated, key).is_some() {
+        return updated;
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut inserted = false;
+    for line in yaml.lines() {
+        lines.push(line.to_owned());
+        if !inserted && line.trim() == parent_key {
+            let indent = line.len() - line.trim_start().len();
+            lines.push(format!("{}{key}: {new_val}", " ".repeat(indent + 2)));
+            inserted = true;
+        }
+    }
+    lines.join("\n")
+}
+
+fn extract_yaml_map_section(yaml: &str, section_header: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = yaml.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim() == section_header {
+            let base_indent = line.len() - line.trim_start().len();
+            for next_line in lines.iter().skip(idx + 1) {
+                let nt = next_line.trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    continue;
+                }
+                let next_indent = next_line.len() - next_line.trim_start().len();
+                if next_indent <= base_indent {
+                    break;
+                }
+                if let Some((k, v)) = nt.split_once(':') {
+                    let clean_k = k.trim().trim_matches(|c| c == '"' || c == '\'');
+                    let clean_v = strip_inline_yaml_comment(v)
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'');
+                    if !clean_k.is_empty() {
+                        out.push((clean_k.to_owned(), clean_v.to_owned()));
+                    }
+                }
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn replace_yaml_map_section(
+    yaml: &str,
+    section_header: &str,
+    entries: &[(String, String)],
+    default_indent: usize,
+) -> String {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut found = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if !found && line.trim() == section_header {
+            found = true;
+            let base_indent = line.len() - line.trim_start().len();
+            out.push(line.to_owned());
+            for (k, v) in entries {
+                let formatted_v = if v.contains(':') || v.contains(' ') || v.is_empty() {
+                    format!("\"{}\"", v.replace('"', "\\\""))
+                } else {
+                    v.clone()
+                };
+                out.push(format!("{}{k}: {formatted_v}", " ".repeat(base_indent + 2)));
+            }
+            i += 1;
+            while i < lines.len() {
+                let nt = lines[i].trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                let next_indent = lines[i].len() - lines[i].trim_start().len();
+                if next_indent <= base_indent {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(line.to_owned());
+        i += 1;
+    }
+
+    if !found {
+        out.push(format!("{}{section_header}", " ".repeat(default_indent)));
+        for (k, v) in entries {
+            let formatted_v = if v.contains(':') || v.contains(' ') || v.is_empty() {
+                format!("\"{}\"", v.replace('"', "\\\""))
+            } else {
+                v.clone()
+            };
+            out.push(format!(
+                "{}{k}: {formatted_v}",
+                " ".repeat(default_indent + 2)
+            ));
+        }
+    }
+
+    out.join("\n")
+}
+
+fn extract_yaml_env_pairs(yaml: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = yaml.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim() == "env:" {
+            let base_indent = line.len() - line.trim_start().len();
+            let mut cur_name: Option<String> = None;
+            for next_line in lines.iter().skip(idx + 1) {
+                let nt = next_line.trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    continue;
+                }
+                let next_indent = next_line.len() - next_line.trim_start().len();
+                if next_indent <= base_indent {
+                    break;
+                }
+                let cleaned = nt.strip_prefix("- ").unwrap_or(nt).trim();
+                if let Some(rest) = cleaned.strip_prefix("name:") {
+                    if let Some(prev) = cur_name.take() {
+                        out.push((prev, String::new()));
+                    }
+                    cur_name = Some(
+                        strip_inline_yaml_comment(rest)
+                            .trim()
+                            .trim_matches(|c| c == '"' || c == '\'')
+                            .to_owned(),
+                    );
+                } else if let Some(rest) = cleaned.strip_prefix("value:")
+                    && let Some(name) = cur_name.take()
+                {
+                    let val = strip_inline_yaml_comment(rest)
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_owned();
+                    out.push((name, val));
+                }
+            }
+            if let Some(prev) = cur_name.take() {
+                out.push((prev, String::new()));
+            }
+            break;
+        }
+    }
+    out
+}
+
+fn replace_yaml_env_section(yaml: &str, pairs: &[(String, String)]) -> String {
+    let lines: Vec<&str> = yaml.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    let mut found = false;
+
+    while i < lines.len() {
+        let line = lines[i];
+        if !found && line.trim() == "env:" {
+            found = true;
+            let base_indent = line.len() - line.trim_start().len();
+            out.push(line.to_owned());
+            for (k, v) in pairs {
+                out.push(format!("{}- name: {k}", " ".repeat(base_indent + 2)));
+                out.push(format!(
+                    "{}value: \"{}\"",
+                    " ".repeat(base_indent + 4),
+                    v.replace('"', "\\\"")
+                ));
+            }
+            i += 1;
+            while i < lines.len() {
+                let nt = lines[i].trim();
+                if nt.is_empty() || nt.starts_with('#') {
+                    i += 1;
+                    continue;
+                }
+                let next_indent = lines[i].len() - lines[i].trim_start().len();
+                if next_indent <= base_indent {
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(line.to_owned());
+        i += 1;
+    }
+
+    if !found {
+        // Insert env: right after the first `image:` line
+        let mut inserted = Vec::new();
+        let mut did_insert = false;
+        for line in out {
+            let is_image = !did_insert && line.trim().starts_with("image:");
+            let indent = line.len() - line.trim_start().len();
+            inserted.push(line);
+            if is_image {
+                did_insert = true;
+                inserted.push(format!("{}env:", " ".repeat(indent)));
+                for (k, v) in pairs {
+                    inserted.push(format!("{}- name: {k}", " ".repeat(indent + 2)));
+                    inserted.push(format!(
+                        "{}value: \"{}\"",
+                        " ".repeat(indent + 4),
+                        v.replace('"', "\\\"")
+                    ));
+                }
+            }
+        }
+        return inserted.join("\n");
+    }
+
+    out.join("\n")
+}
+
+/// Parses an RFC 3339 UTC timestamp string (e.g. `2026-12-19T21:05:12.123Z`) into epoch milliseconds
+/// for Time-Cursor Log Sync (`F-10.8`). Zero external datetime crate dependencies.
+#[must_use]
+pub fn parse_log_timestamp_epoch_ms(ts: &str) -> Option<i64> {
+    let trimmed = ts.trim();
+    let (date_part, time_part) = trimmed
+        .split_once('T')
+        .or_else(|| trimmed.split_once(' '))?;
+    let mut d_parts = date_part.split('-');
+    let year = d_parts.next()?.parse::<i64>().ok()?;
+    let month = d_parts.next()?.parse::<i64>().ok()?;
+    let day = d_parts.next()?.parse::<i64>().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let time_clean = time_part.trim_end_matches('Z');
+    let time_no_tz = time_clean.split(['+', '-']).next().unwrap_or(time_clean);
+    let (hms, frac_opt) = match time_no_tz.split_once('.') {
+        Some((a, b)) => (a, Some(b)),
+        None => (time_no_tz, None),
+    };
+    let mut t_parts = hms.split(':');
+    let hour = t_parts.next()?.parse::<i64>().ok()?;
+    let min = t_parts.next()?.parse::<i64>().ok()?;
+    let sec = t_parts.next()?.parse::<i64>().ok()?;
+    if !(0..=23).contains(&hour) || !(0..=59).contains(&min) || !(0..=60).contains(&sec) {
+        return None;
+    }
+
+    let millis = frac_opt
+        .map(|f| {
+            let digits: String = f.chars().take_while(char::is_ascii_digit).take(3).collect();
+            let padded = format!("{digits:0<3}");
+            padded.parse::<i64>().unwrap_or(0)
+        })
+        .unwrap_or(0);
+
+    // Howard Hinnant's civil-from-days inverse algorithm (days since 1970-01-01)
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let total_secs = days * 86_400 + hour * 3_600 + min * 60 + sec;
+    Some(total_secs * 1_000 + millis)
+}
+
+/// Serializable per-cluster UI workspace state persisted to SQLite (`F-02.6`, `F-03.5`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PersistedUiWorkspaceState {
+    pub tabs: Vec<WorkspaceTab>,
+    pub active_tab_id: String,
+    pub filter_query: String,
+    pub column_widths: BTreeMap<String, f32>,
+    pub collapsed_inspector_cards: Vec<String>,
+}
+
+impl PersistedUiWorkspaceState {
+    /// Serializes workspace tabs, filter query, column widths, and collapsed cards to JSON.
+    #[must_use]
+    pub fn to_json_string(&self) -> String {
+        let tabs_json: Vec<serde_json::Value> = self
+            .tabs
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "id": t.id,
+                    "title": t.title,
+                    "view": active_view_to_slug(t.view),
+                    "kind": t.kind,
+                    "cluster_id": t.cluster_id.as_ref().map(|c| c.0.as_str()),
+                })
+            })
+            .collect();
+        let widths_obj: serde_json::Map<String, serde_json::Value> = self
+            .column_widths
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
+        serde_json::json!({
+            "schema_version": 1,
+            "tabs": tabs_json,
+            "active_tab_id": self.active_tab_id,
+            "filter_query": self.filter_query,
+            "column_widths": widths_obj,
+            "collapsed_inspector_cards": self.collapsed_inspector_cards,
+        })
+        .to_string()
+    }
+
+    /// Parses a persisted SQLite workspace JSON payload back into structured state.
+    #[must_use]
+    pub fn from_json_str(raw: &str) -> Option<Self> {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let mut tabs = Vec::new();
+        if let Some(arr) = val.get("tabs").and_then(|v| v.as_array()) {
+            for item in arr {
+                let id = item.get("id").and_then(|v| v.as_str())?.to_owned();
+                let title = item
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Tab")
+                    .to_owned();
+                let view = item
+                    .get("view")
+                    .and_then(|v| v.as_str())
+                    .and_then(active_view_from_slug)
+                    .unwrap_or(ActiveView::Workloads);
+                let kind: ResourceKindRef = item
+                    .get("kind")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_else(ResourceKindRef::pod);
+                let cluster_id = item
+                    .get("cluster_id")
+                    .and_then(|v| v.as_str())
+                    .map(ClusterId::from);
+                tabs.push(WorkspaceTab {
+                    id,
+                    title,
+                    view,
+                    kind,
+                    cluster_id,
+                });
+            }
+        }
+        let active_tab_id = val
+            .get("active_tab_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let filter_query = val
+            .get("filter_query")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let mut column_widths = BTreeMap::new();
+        if let Some(obj) = val.get("column_widths").and_then(|v| v.as_object()) {
+            for (k, v) in obj {
+                if let Some(w) = v.as_f64()
+                    && w.is_finite()
+                    && (40.0..=1200.0).contains(&w)
+                {
+                    column_widths.insert(k.clone(), w as f32);
+                }
+            }
+        }
+        let collapsed_inspector_cards = val
+            .get("collapsed_inspector_cards")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Some(Self {
+            tabs,
+            active_tab_id,
+            filter_query,
+            column_widths,
+            collapsed_inspector_cards,
+        })
+    }
+}
+
+fn active_view_to_slug(view: ActiveView) -> &'static str {
+    match view {
+        ActiveView::Catalog => "catalog",
+        ActiveView::Fleet => "fleet",
+        ActiveView::Pulse => "pulse",
+        ActiveView::Workloads => "workloads",
+        ActiveView::Topology => "topology",
+        ActiveView::NodeTopology => "node_topology",
+        ActiveView::Heatmap => "heatmap",
+        ActiveView::XRay => "xray",
+        ActiveView::Helm => "helm",
+        ActiveView::PromQl => "promql",
+        ActiveView::Sanitizer => "sanitizer",
+        ActiveView::Upgrade => "upgrade",
+        ActiveView::Security => "security",
+        ActiveView::Capacity => "capacity",
+        ActiveView::Rbac => "rbac",
+        ActiveView::Reachability => "reachability",
+        ActiveView::Timeline => "timeline",
+        ActiveView::AiPanel => "ai_panel",
+        ActiveView::Settings => "settings",
+    }
+}
+
+fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
+    Some(match slug {
+        "catalog" => ActiveView::Catalog,
+        "fleet" => ActiveView::Fleet,
+        "pulse" => ActiveView::Pulse,
+        "workloads" => ActiveView::Workloads,
+        "topology" => ActiveView::Topology,
+        "node_topology" => ActiveView::NodeTopology,
+        "heatmap" => ActiveView::Heatmap,
+        "xray" => ActiveView::XRay,
+        "helm" => ActiveView::Helm,
+        "promql" => ActiveView::PromQl,
+        "sanitizer" => ActiveView::Sanitizer,
+        "upgrade" => ActiveView::Upgrade,
+        "security" => ActiveView::Security,
+        "capacity" => ActiveView::Capacity,
+        "rbac" => ActiveView::Rbac,
+        "reachability" => ActiveView::Reachability,
+        "timeline" => ActiveView::Timeline,
+        "ai_panel" => ActiveView::AiPanel,
+        "settings" => ActiveView::Settings,
+        _ => return None,
+    })
 }

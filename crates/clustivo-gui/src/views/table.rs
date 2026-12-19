@@ -14,7 +14,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::ResourceRecord;
+use clustivo_types::{ResourceRecord, WebhookKind, WebhookRiskLevel};
 use rune::{Align, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, SortDir, Table, TableColumn, TableStyle, TextInput,
@@ -130,6 +130,45 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     .build(k)
     .key("table-error-zoom-btn");
 
+    let autofit_btn = Button::new("Auto-Fit")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::AutoFitTableColumns);
+        })
+        .build(k)
+        .key("table-autofit-cols-btn");
+
+    let webhooks_btn = Button::new(if gui.webhooks_panel_expanded {
+        "Webhooks ●"
+    } else {
+        "Webhooks"
+    })
+    .variant(if gui.webhooks_panel_expanded {
+        ButtonVariant::Submit
+    } else {
+        ButtonVariant::Ghost
+    })
+    .control_size(ControlSize::Small)
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::ToggleWebhooksPanel);
+    })
+    .build(k)
+    .key("table-webhooks-btn");
+
+    let operators_btn = Button::new("Operators")
+        .variant(if gui.selected_operator_kind.is_some() {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectOperators);
+        })
+        .build(k)
+        .key("table-operators-btn");
+
     let mut filter_bar = row()
         .key("resource-filter-bar")
         .w_full()
@@ -138,6 +177,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .py(8.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_weak)
@@ -145,7 +185,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .child(suggest_btn)
         .child(sweep_btn)
         .child(jsonpath_btn)
+        .child(webhooks_btn)
+        .child(operators_btn)
+        .child(autofit_btn)
         .child(error_zoom_btn);
+
+    if !gui.persisted_column_widths.is_empty() {
+        filter_bar = filter_bar.child(
+            Button::new("Reset Cols")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ResetTableColumnWidths);
+                })
+                .build(k)
+                .key("table-reset-cols-btn"),
+        );
+    }
 
     if !gui.filter_query.is_empty() {
         filter_bar = filter_bar.child(
@@ -183,6 +239,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .min_h(0.0)
         .gap(0.0)
         .child(filter_bar);
+
+    // Admission Webhooks & ValidatingAdmissionPolicy Audit Banner & Rows (`F-05.8`)
+    if let Some(webhooks_el) = render_webhooks_audit_strip(ctx) {
+        container = container.child(webhooks_el);
+    }
+
+    // Auto-Activated Ecosystem Operator Micro-Views Strip & Tailored Rows (`F-05.6`)
+    if let Some(operators_el) = render_operators_microview_strip(ctx) {
+        container = container.child(operators_el);
+    }
 
     // Removable tokenized Property Filter DSL chips (`F-03.2`) + Custom Label Column bar (`F-03.5`)
     let filter_chips = tokenize_filter_chips(&gui.filter_query);
@@ -1232,4 +1298,366 @@ fn gated_button<S: GuiHost>(
     } else {
         btn
     }
+}
+
+/// Renders the Admission Webhooks & ValidatingAdmissionPolicy Audit Banner & Rows (`F-05.8`).
+fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let report = gui
+        .active_cluster_state()
+        .and_then(|c| c.webhook_report.as_ref());
+
+    let has_risk = report.is_some_and(|r| r.critical_count > 0 || r.warning_count > 0);
+    let viewing_webhook_kind = matches!(
+        gui.active_kind.kind.as_str(),
+        "MutatingWebhookConfiguration"
+            | "ValidatingWebhookConfiguration"
+            | "ValidatingAdmissionPolicy"
+    );
+    if !gui.webhooks_panel_expanded && !has_risk && !viewing_webhook_kind {
+        return None;
+    }
+
+    let (banner_bg, banner_border, pill_colors) = match report {
+        Some(r) if r.critical_count > 0 => (
+            theme.k8s.failed.bg,
+            theme.k8s.failed.border,
+            theme.k8s.failed,
+        ),
+        Some(r) if r.warning_count > 0 => (
+            theme.k8s.pending.bg,
+            theme.k8s.pending.border,
+            theme.k8s.pending,
+        ),
+        _ => (k.c.layer_01, k.c.border_weak, theme.k8s.running),
+    };
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(status_pill(tr(lang, "webhooks.title"), pill_colors, theme));
+
+    if let Some(r) = report {
+        if r.critical_count > 0 {
+            header = header.child(status_pill(
+                &format!(
+                    "{} critical ({})",
+                    r.critical_count,
+                    tr(lang, "webhooks.failure_policy_fail")
+                ),
+                theme.k8s.failed,
+                theme,
+            ));
+        }
+        if r.warning_count > 0 {
+            header = header.child(status_pill(
+                &format!("{} warnings", r.warning_count),
+                theme.k8s.pending,
+                theme,
+            ));
+        }
+        header = header.child(chip_pill(&format!("{} audited", r.entries.len()), theme));
+    }
+
+    header = header
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "webhooks.inspect"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectWebhooks);
+                })
+                .build(k)
+                .key("webhooks-inspect-refresh-btn"),
+        )
+        .child(
+            Button::new(if gui.webhooks_panel_expanded {
+                "Collapse"
+            } else {
+                "Details"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleWebhooksPanel);
+            })
+            .build(k),
+        );
+
+    let mut panel = col()
+        .key("webhooks-audit-banner")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(7.0)
+        .gap(6.0)
+        .fill(banner_bg)
+        .border(1.0, banner_border)
+        .child(header);
+
+    if gui.webhooks_panel_expanded
+        && let Some(r) = report
+    {
+        for entry in r.entries.iter().take(8) {
+            let kind_short = match entry.kind {
+                WebhookKind::MutatingWebhookConfiguration => "Mutating",
+                WebhookKind::ValidatingWebhookConfiguration => "Validating",
+                WebhookKind::ValidatingAdmissionPolicy => "AdmissionPolicy",
+            };
+            let risk_colors = match entry.risk {
+                WebhookRiskLevel::Critical => theme.k8s.failed,
+                WebhookRiskLevel::Warning => theme.k8s.pending,
+                WebhookRiskLevel::Healthy => theme.k8s.running,
+            };
+            let ep_badge = if !entry.service_exists && entry.service_name.is_some() {
+                tr(lang, "webhooks.missing_service").to_owned()
+            } else if entry.ready_endpoints == 0 && entry.service_name.is_some() {
+                tr(lang, "webhooks.zero_endpoints").to_owned()
+            } else {
+                format!("{} ready ep", entry.ready_endpoints)
+            };
+            let mut row_el = row()
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(k.c.layer_01)
+                .border(1.0, risk_colors.border)
+                .child(status_pill(kind_short, risk_colors, theme))
+                .child(
+                    text(format!("{} / {}", entry.config_name, entry.webhook_name))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(chip_pill(
+                    &format!("failurePolicy: {}", entry.failure_policy),
+                    theme,
+                ))
+                .child(status_pill(&ep_badge, risk_colors, theme));
+
+            if !entry.finding.is_empty() {
+                row_el = row_el.child(
+                    text(entry.finding.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            panel = panel.child(row_el);
+        }
+    }
+
+    Some(panel)
+}
+
+/// Renders the auto-activated Ecosystem Operator Micro-Views Strip & Tailored Rows (`F-05.6`).
+fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let summaries = gui
+        .active_cluster_state()
+        .map(|c| c.operator_summaries.as_slice())
+        .unwrap_or(&[]);
+
+    if summaries.is_empty() {
+        return None;
+    }
+
+    let mut strip = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(tr(lang, "operators.title"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+
+    for summary in summaries {
+        let op = summary.operator;
+        let active = gui.selected_operator_kind == Some(op);
+        let label = format!(
+            "{} ({}/{})",
+            summary.display_name, summary.healthy_count, summary.total_resources
+        );
+        strip = strip.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else if summary.unhealthy_count > 0 {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectOperatorMicroView(Some(op)));
+                })
+                .build(k)
+                .key(format!("operator-pill-{op:?}")),
+        );
+    }
+
+    strip = strip.child(spacer()).child(
+        Button::new(tr(lang, "operators.inspect"))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::InspectOperators);
+            })
+            .build(k)
+            .key("operators-rescan-btn"),
+    );
+
+    let mut wrapper = col()
+        .key("operators-microview-strip")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_muted)
+        .child(strip);
+
+    if let Some(sel_op) = gui.selected_operator_kind
+        && let Some(summary) = summaries.iter().find(|s| s.operator == sel_op)
+    {
+        let mut detail_col = col()
+            .key(format!("operator-microview-detail-{sel_op:?}"))
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(format!("{} — {}", summary.display_name, summary.summary))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(140.0),
+                    )
+                    .child(chip_pill(
+                        &format!("{} CRDs", summary.detected_crds.len()),
+                        theme,
+                    )),
+            );
+
+        for op_row in summary.rows.iter().take(8) {
+            let nav_key = op_row.key.clone();
+            let colors = theme.status_colors(&op_row.status, op_row.health);
+            let mut r_el = row()
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(5.0)
+                .fill(k.c.bg_deep)
+                .border(1.0, k.c.border_muted)
+                .child(status_pill(&op_row.status, colors, theme))
+                .child(
+                    text(format!(
+                        "{}: {}",
+                        op_row.key.kind.kind,
+                        op_row.key.display_qualified()
+                    ))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+                );
+            for (col_lbl, col_val) in op_row.details.iter().take(4) {
+                r_el = r_el.child(chip_pill(&format!("{col_lbl}: {col_val}"), theme));
+            }
+            r_el = r_el.child(spacer()).child(
+                Button::new("Inspect")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: nav_key.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+            for act in &op_row.quick_actions {
+                let act_key = op_row.key.clone();
+                let act_slug = act.clone();
+                let disabled = gui
+                    .action_gate_reason(
+                        Some(&op_row.key.cluster_id),
+                        RbacPerm::MutateWorkloads,
+                        true,
+                    )
+                    .is_some();
+                r_el = r_el.child(
+                    Button::new(act.clone())
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RunOperatorQuickAction {
+                                    key: act_key.clone(),
+                                    action: act_slug.clone(),
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            }
+            detail_col = detail_col.child(r_el);
+        }
+        wrapper = wrapper.child(detail_col);
+    }
+
+    Some(wrapper)
 }

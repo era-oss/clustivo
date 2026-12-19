@@ -133,15 +133,25 @@ pub fn render_shell<S: GuiHost>(
         .child(render_workspace_tab_strip(&ctx))
         .child(h_divider(k.c.border_muted));
 
-    center_col = center_col.child(
-        col()
-            .key("clustivo-main-content")
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .child(main_view),
-    );
+    let mut main_content_el = col()
+        .key("clustivo-main-content")
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(main_view);
+
+    // Click-outside Inspector Drawer close when unpinned (`F-06.1`).
+    // Child interactive controls (table rows, buttons) consume clicks before bubbling here.
+    if gui.inspector.open && gui.inspector_click_outside_close {
+        main_content_el = main_content_el.on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            if s.gui().inspector.open && s.gui().inspector_click_outside_close {
+                dispatch(s, tx, GuiAction::CloseInspector);
+            }
+        });
+    }
+
+    center_col = center_col.child(main_content_el);
 
     if gui.bottom_dock_open {
         center_col = center_col
@@ -332,6 +342,91 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     ),
             )
         }
+        UpdateState::Downloading(prog) => {
+            let p = gui.update_progress.as_ref().unwrap_or(prog);
+            let pct = (p.overall_fraction() * 100.0).round() as u32;
+            Some(
+                row()
+                    .key("update-downloading-banner")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .fill(k.c.info.bg)
+                    .child(status_pill(
+                        tr(lang, "update.stage.downloading"),
+                        k.c.info,
+                        theme,
+                    ))
+                    .child(
+                        text(format!("{pct}% • {}", p.detail))
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(
+                        Button::new(tr(lang, "update.open_modal_btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::OpenUpdateModal);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "update.cancel_download_btn"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CancelUpdate);
+                            })
+                            .build(k)
+                            .key("update-banner-cancel-btn"),
+                    ),
+            )
+        }
+        UpdateState::Verifying { detail } => Some(
+            row()
+                .key("update-verifying-banner")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(6.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .fill(k.c.info.bg)
+                .child(status_pill(
+                    tr(lang, "update.stage.verifying"),
+                    k.c.info,
+                    theme,
+                ))
+                .child(
+                    text(detail.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(
+                    Button::new(tr(lang, "update.cancel_download_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CancelUpdate);
+                        })
+                        .build(k)
+                        .key("update-banner-cancel-verify-btn"),
+                ),
+        ),
         UpdateState::StagedReady { target_version, .. } => Some(
             row()
                 .key("update-staged-banner")

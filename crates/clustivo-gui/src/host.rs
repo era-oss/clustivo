@@ -16,9 +16,10 @@ use clustivo_platform::{
 #[cfg(feature = "rune-ui")]
 use clustivo_types::{
     AiSessionId, AppProject, AppProjectSelector, CoreCommand, EphemeralContainerSpec,
-    HttpBenchmarkSpec, LogStreamId, LogStreamSpec, LogTarget, PortForwardId, PortForwardSpec,
-    PortForwardTarget, PromQlQuerySpec, ResourceKindRef, SecretPatchEntry, SweepAllFilter,
-    TerminalSessionId, TerminalSize, TerminalTarget,
+    HttpBenchmarkSpec, KeymapBinding, LogStreamId, LogStreamSpec, LogTarget, NodeTaintLabelPatch,
+    NodeTaintSpec, PortForwardId, PortForwardSpec, PortForwardTarget, PromQlQuerySpec,
+    ResourceKindRef, SecretPatchEntry, SweepAllFilter, TerminalSessionId, TerminalSize,
+    TerminalTarget,
 };
 #[cfg(feature = "rune-ui")]
 use rune::{
@@ -30,9 +31,9 @@ use rune::{
 use crate::shell::render_shell;
 #[cfg(feature = "rune-ui")]
 use crate::state::{
-    ActiveView, BottomDockTab, ConfirmActionKind, GuiAction, GuiState, GuiToastLevel, InspectorTab,
-    PaletteMode, RbacPerm, SecretEditRow, TableSortDir, TaskSlot, extract_pod_containers,
-    now_epoch_ms, remove_filter_chip,
+    ActiveView, BottomDockTab, ConfirmActionKind, DiffSubMode, GuiAction, GuiState, GuiToastLevel,
+    InspectorTab, PaletteMode, RbacPerm, SecretEditRow, StructuredResourceForm, TableSortDir,
+    TaskSlot, apply_form_to_yaml, extract_pod_containers, now_epoch_ms, remove_filter_chip,
 };
 #[cfg(feature = "rune-ui")]
 use crate::task_manager::{GuiTaskManager, SpawnPolicy};
@@ -43,6 +44,14 @@ use crate::theme::theme_color_scheme;
 const WAKE_AGE_TICK: WakeKey = WakeKey::new(1);
 #[cfg(feature = "rune-ui")]
 const WAKE_TOAST_PRUNE: WakeKey = WakeKey::new(2);
+#[cfg(feature = "rune-ui")]
+const WAKE_UPDATE_CHECK: WakeKey = WakeKey::new(3);
+#[cfg(feature = "rune-ui")]
+const WAKE_YAML_VALIDATE: WakeKey = WakeKey::new(4);
+#[cfg(feature = "rune-ui")]
+const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
+#[cfg(feature = "rune-ui")]
+const UPDATE_CHECK_INTERVAL_MS: i64 = 12 * 60 * 60 * 1_000;
 
 /// Shared host contract implemented by both [`GuiState`] (headless tests) and [`RuneAppState`]
 /// (live desktop app) so all views are 100% generic and testable without a GPU.
@@ -227,7 +236,13 @@ impl RuneAppState {
                 cluster_id: self.gui.active_cluster.clone(),
             }],
         );
+        self.tasks.spawn_commands(
+            TaskSlot::Keymaps,
+            SpawnPolicy::ReplacePrevious,
+            vec![CoreCommand::LoadKeymaps],
+        );
         if self.gui.config.update_settings.auto_check {
+            self.gui.last_periodic_update_check_ms = now_epoch_ms();
             self.tasks.spawn_commands(
                 TaskSlot::Updater,
                 SpawnPolicy::IgnoreIfRunning,
@@ -292,6 +307,15 @@ impl RuneAppState {
                 },
                 CoreCommand::ListYamlTemplates {
                     cluster_id: Some(cid.clone()),
+                },
+                CoreCommand::InspectWebhooks {
+                    cluster_id: cid.clone(),
+                },
+                CoreCommand::InspectOperators {
+                    cluster_id: cid.clone(),
+                },
+                CoreCommand::LoadUiWorkspaceState {
+                    cluster_id: cid.clone(),
                 },
                 CoreCommand::PollMetrics {
                     cluster_id: cid,
@@ -463,7 +487,22 @@ pub fn apply_action_local_with_io(
     let mut cmds = Vec::new();
     match action {
         GuiAction::SelectCluster(cid) => {
+            let prev_kind = gui.active_kind.clone();
+            let prev_clusters = gui.active_table_clusters();
+            for prev_cid in prev_clusters {
+                if prev_cid != cid {
+                    cmds.push((
+                        TaskSlot::Mutation,
+                        SpawnPolicy::AlwaysRun,
+                        CoreCommand::UnwatchResourceKind {
+                            cluster_id: prev_cid,
+                            kind: prev_kind.clone(),
+                        },
+                    ));
+                }
+            }
             gui.select_cluster_local(cid.clone());
+            gui.watched_kinds = vec![(cid.clone(), gui.active_kind.clone())];
             let ns = gui.selected_single_namespace();
             cmds.push((
                 TaskSlot::ClusterConnect(cid.clone()),
@@ -476,15 +515,50 @@ pub fn apply_action_local_with_io(
                 TaskSlot::ResourceWatch(cid.clone(), gui.active_kind.canonical_key()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
-                    cluster_ids: vec![cid],
+                    cluster_ids: vec![cid.clone()],
                     kind: gui.active_kind.clone(),
                     namespace: ns,
                 },
             ));
+            cmds.push((
+                TaskSlot::WorkspaceState,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::LoadUiWorkspaceState {
+                    cluster_id: cid.clone(),
+                },
+            ));
+            cmds.push((
+                TaskSlot::WebhooksInspect,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::InspectWebhooks {
+                    cluster_id: cid.clone(),
+                },
+            ));
+            cmds.push((
+                TaskSlot::OperatorsInspect,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::InspectOperators { cluster_id: cid },
+            ));
         }
         GuiAction::ToggleMultiCluster(cid) => {
+            let was_selected = gui.selected_clusters.contains(&cid);
             gui.toggle_multi_cluster_local(cid.clone());
+            let still_selected = gui.selected_clusters.contains(&cid);
+            if was_selected && !still_selected {
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::UnwatchResourceKind {
+                        cluster_id: cid.clone(),
+                        kind: gui.active_kind.clone(),
+                    },
+                ));
+            }
             let cluster_ids = gui.active_table_clusters();
+            gui.watched_kinds = cluster_ids
+                .iter()
+                .map(|c| (c.clone(), gui.active_kind.clone()))
+                .collect();
             cmds.push((
                 TaskSlot::ResourceWatch(cid, gui.active_kind.canonical_key()),
                 SpawnPolicy::ReplacePrevious,
@@ -552,16 +626,40 @@ pub fn apply_action_local_with_io(
             enqueue_view_refresh(gui, &mut cmds);
         }
         GuiAction::SelectResourceKind(kind) => {
+            let prev_kind = gui.active_kind.clone();
+            let cluster_ids = gui.active_table_clusters();
+            if prev_kind.canonical_key() != kind.canonical_key() {
+                for cid in &cluster_ids {
+                    cmds.push((
+                        TaskSlot::Mutation,
+                        SpawnPolicy::AlwaysRun,
+                        CoreCommand::UnwatchResourceKind {
+                            cluster_id: cid.clone(),
+                            kind: prev_kind.clone(),
+                        },
+                    ));
+                }
+            }
             gui.active_view = ActiveView::Workloads;
             gui.sweep_all.active = false;
             gui.active_kind = kind.clone();
             gui.selected_key = None;
             gui.sync_active_tab();
             gui.bump_revision();
-            let cluster_ids = gui.active_table_clusters();
             if let Some(first) = cluster_ids.first().cloned() {
+                gui.watched_kinds = cluster_ids
+                    .iter()
+                    .map(|c| (c.clone(), kind.clone()))
+                    .collect();
+                let is_webhook_kind = matches!(
+                    kind.kind.as_str(),
+                    "MutatingWebhookConfiguration"
+                        | "ValidatingWebhookConfiguration"
+                        | "ValidatingAdmissionPolicy"
+                );
+                let is_custom = kind.category == clustivo_types::ResourceCategory::Custom;
                 cmds.push((
-                    TaskSlot::ResourceWatch(first, kind.canonical_key()),
+                    TaskSlot::ResourceWatch(first.clone(), kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
                         cluster_ids,
@@ -569,6 +667,20 @@ pub fn apply_action_local_with_io(
                         namespace: gui.selected_single_namespace(),
                     },
                 ));
+                if is_webhook_kind {
+                    gui.webhooks_panel_expanded = true;
+                    cmds.push((
+                        TaskSlot::WebhooksInspect,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::InspectWebhooks { cluster_id: first },
+                    ));
+                } else if is_custom {
+                    cmds.push((
+                        TaskSlot::OperatorsInspect,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::InspectOperators { cluster_id: first },
+                    ));
+                }
             }
         }
         GuiAction::RefreshActiveView => {
@@ -576,10 +688,12 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::SetFilterQuery(q) => {
             gui.set_filter_query(q);
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::ClearFilter => {
             gui.set_filter_query(String::new());
             gui.widgets.filter_edit = rune::TextEdit::new("");
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::ToggleErrorZoom => {
             gui.error_zoom = !gui.error_zoom;
@@ -588,10 +702,6 @@ pub fn apply_action_local_with_io(
         GuiAction::SetSort { column, dir } => {
             gui.sort_column = column;
             gui.sort_dir = dir;
-            gui.bump_revision();
-        }
-        GuiAction::SelectResourceRow(key) => {
-            gui.selected_key = Some(key);
             gui.bump_revision();
         }
         GuiAction::MoveSelection(delta) => {
@@ -615,6 +725,9 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::OpenInspector { key, tab } => {
             let strip = gui.inspector.strip_managed_fields;
+            let is_secret = key.kind.kind == "Secret" || tab == InspectorTab::Secrets;
+            let tls_cid = key.cluster_id.clone();
+            let tls_ns = key.namespace.clone();
             gui.open_inspector_local(key.clone(), tab);
             cmds.push((
                 TaskSlot::ResourceInspect,
@@ -624,6 +737,16 @@ pub fn apply_action_local_with_io(
                     strip_managed_fields: strip,
                 },
             ));
+            if is_secret {
+                cmds.push((
+                    TaskSlot::TlsInspect,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::InspectTlsCerts {
+                        cluster_id: tls_cid,
+                        namespace: tls_ns,
+                    },
+                ));
+            }
         }
         GuiAction::CloseInspector => {
             gui.inspector.open = false;
@@ -677,6 +800,9 @@ pub fn apply_action_local_with_io(
                                 path,
                             },
                         ));
+                    }
+                    InspectorTab::Form => {
+                        gui.sync_form_from_inspector_yaml();
                     }
                     InspectorTab::Secrets => {
                         cmds.push((
@@ -748,10 +874,6 @@ pub fn apply_action_local_with_io(
                 gui.bump_revision();
             }
         }
-        GuiAction::SetYamlDraft(yaml) => {
-            gui.inspector.yaml_draft = yaml;
-            gui.bump_revision();
-        }
         GuiAction::TriggerDryRunYaml => {
             if let Some(cid) = gui
                 .inspector
@@ -762,6 +884,7 @@ pub fn apply_action_local_with_io(
             {
                 let yaml = gui.widgets.yaml_editor_edit.text.clone();
                 gui.inspector.yaml_draft = yaml.clone();
+                gui.run_yaml_validation(&yaml, true, now_epoch_ms());
                 cmds.push((
                     TaskSlot::ResourceInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -824,13 +947,25 @@ pub fn apply_action_local_with_io(
             if let Ok(Some(cmd)) = gui.submit_confirm_modal() {
                 cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
             }
+            gui.maybe_flush_pending_update_modal();
         }
         GuiAction::DismissConfirmModal => {
             gui.confirm_modal = None;
             gui.bump_revision();
+            gui.maybe_flush_pending_update_modal();
         }
         GuiAction::ToggleBottomDock => {
             gui.bottom_dock_open = !gui.bottom_dock_open;
+            if !gui.bottom_dock_open
+                && let Some(sid) = gui.logs.active_stream_id.take()
+            {
+                gui.logs.follow = false;
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::StopLogStream { stream_id: sid },
+                ));
+            }
             gui.bump_revision();
         }
         GuiAction::SetBottomDockTab(tab) => {
@@ -848,6 +983,17 @@ pub fn apply_action_local_with_io(
                 .clone()
                 .unwrap_or_else(|| "default".to_owned());
             let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
+            if let Some(prev_sid) = gui.logs.active_stream_id.take()
+                && prev_sid != stream_id
+            {
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::StopLogStream {
+                        stream_id: prev_sid,
+                    },
+                ));
+            }
             let target = if key.kind.kind == "Pod" {
                 LogTarget::Pod {
                     name: key.name.clone(),
@@ -862,6 +1008,7 @@ pub fn apply_action_local_with_io(
             gui.logs.active_stream_id = Some(stream_id.clone());
             gui.logs.target_label = format!("{}/{}", ns, key.name);
             gui.logs.last_stream_key = Some(key.clone());
+            gui.logs.follow = true;
             gui.logs.previous = previous;
             gui.logs.lines.clear();
             gui.bottom_dock_open = true;
@@ -886,6 +1033,46 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::ToggleLogFollow => {
             gui.logs.follow = !gui.logs.follow;
+            if !gui.logs.follow {
+                if let Some(sid) = gui.logs.active_stream_id.take() {
+                    cmds.push((
+                        TaskSlot::Mutation,
+                        SpawnPolicy::AlwaysRun,
+                        CoreCommand::StopLogStream { stream_id: sid },
+                    ));
+                }
+            } else if let Some(key) = gui.logs.last_stream_key.clone() {
+                let ns = key.namespace.unwrap_or_else(|| "default".to_owned());
+                let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
+                let target = if key.kind.kind == "Pod" {
+                    LogTarget::Pod {
+                        name: key.name,
+                        container: None,
+                    }
+                } else {
+                    LogTarget::Workload {
+                        kind: key.kind.kind,
+                        name: key.name,
+                    }
+                };
+                gui.logs.active_stream_id = Some(stream_id.clone());
+                cmds.push((
+                    TaskSlot::LogStream(stream_id.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::StartLogStream(LogStreamSpec {
+                        stream_id,
+                        cluster_id: key.cluster_id,
+                        namespace: ns,
+                        target,
+                        follow: true,
+                        previous: gui.logs.previous,
+                        timestamps: gui.logs.timestamps,
+                        tail_lines: Some(200),
+                        since_seconds: gui.logs.since_seconds,
+                        max_concurrent_streams: 20,
+                    }),
+                ));
+            }
             gui.bump_revision();
         }
         GuiAction::ToggleLogPrevious => {
@@ -1434,24 +1621,6 @@ pub fn apply_action_local_with_io(
             gui.timeline_kind_filter = kind;
             gui.bump_revision();
         }
-        GuiAction::InspectHelmRelease {
-            namespace,
-            name,
-            revision,
-        } => {
-            if let Some(cid) = gui.active_cluster.clone() {
-                cmds.push((
-                    TaskSlot::HelmInspect,
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::InspectHelmRelease {
-                        cluster_id: cid,
-                        namespace,
-                        name,
-                        revision,
-                    },
-                ));
-            }
-        }
         GuiAction::DiffHelmRevisions {
             namespace,
             name,
@@ -1534,6 +1703,7 @@ pub fn apply_action_local_with_io(
             gui.palette_mode = None;
             gui.palette_query.clear();
             gui.bump_revision();
+            gui.maybe_flush_pending_update_modal();
         }
         GuiAction::SetPaletteQuery(q) => {
             gui.palette_query = q;
@@ -1575,6 +1745,7 @@ pub fn apply_action_local_with_io(
                     cmds.extend(nested);
                 }
             }
+            gui.maybe_flush_pending_update_modal();
         }
         GuiAction::ExecuteK9sCommand(raw) => match gui.execute_k9s_command(&raw) {
             Ok(follow_ups) => {
@@ -1589,6 +1760,9 @@ pub fn apply_action_local_with_io(
         GuiAction::ToggleShortcutsHelp => {
             gui.shortcuts_help_open = !gui.shortcuts_help_open;
             gui.bump_revision();
+            if !gui.shortcuts_help_open {
+                gui.maybe_flush_pending_update_modal();
+            }
         }
         GuiAction::DismissToast(id) => {
             gui.dismiss_toast(id);
@@ -1710,13 +1884,16 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::NewWorkspaceTab => {
             gui.open_new_workspace_tab();
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::SelectWorkspaceTab(id) => {
             gui.select_workspace_tab(&id);
             enqueue_view_refresh(gui, &mut cmds);
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::CloseWorkspaceTab(id) => {
             gui.close_workspace_tab(&id);
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::ToggleSplitPane => {
             gui.split_pane_open = !gui.split_pane_open;
@@ -1781,13 +1958,24 @@ pub fn apply_action_local_with_io(
             if content.trim().is_empty() {
                 gui.push_toast(GuiToastLevel::Warn, "Save YAML", "No YAML manifest loaded");
             } else {
+                let formatted = gui.format_inspector_yaml_for_export(&content);
+                let suffix = if gui.inspector.export_neat_yaml {
+                    ".neat.yaml"
+                } else {
+                    ".yaml"
+                };
                 let name = gui
                     .inspector
                     .key
                     .as_ref()
-                    .map(|k| format!("{}-{}.yaml", k.kind.kind.to_ascii_lowercase(), k.name))
-                    .unwrap_or_else(|| "manifest.yaml".to_owned());
-                perform_atomic_export(gui, "Save YAML", &name, content.as_bytes(), live_os_io);
+                    .map(|k| format!("{}-{}{suffix}", k.kind.kind.to_ascii_lowercase(), k.name))
+                    .unwrap_or_else(|| format!("manifest{suffix}"));
+                let source = if gui.inspector.export_neat_yaml {
+                    "Export Neat YAML"
+                } else {
+                    "Save YAML"
+                };
+                perform_atomic_export(gui, source, &name, formatted.as_bytes(), live_os_io);
             }
         }
         GuiAction::CopyRawLogs => {
@@ -1927,11 +2115,13 @@ pub fn apply_action_local_with_io(
             gui.widgets.filter_edit = rune::TextEdit::new(next.clone());
             gui.set_filter_query(next);
             gui.filter_suggest_open = false;
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::RemoveFilterChip(idx) => {
             let next = remove_filter_chip(&gui.filter_query, idx);
             gui.widgets.filter_edit = rune::TextEdit::new(next.clone());
             gui.set_filter_query(next);
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::SetHoverWorkloadUid(uid) => {
             gui.hover_workload_uid = uid;
@@ -2364,10 +2554,6 @@ pub fn apply_action_local_with_io(
                     cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
                 }
             }
-        }
-        GuiAction::SetPvcResizeDraft(size) => {
-            gui.inspector.pvc_resize_draft = size;
-            gui.bump_revision();
         }
         GuiAction::SubmitPvcResize => {
             if let Some(key) = gui.inspector.key.clone() {
@@ -2874,6 +3060,7 @@ pub fn apply_action_local_with_io(
         GuiAction::CloseArgoSyncDialog => {
             gui.argo_sync_dialog_open = false;
             gui.bump_revision();
+            gui.maybe_flush_pending_update_modal();
         }
         GuiAction::ToggleArgoSyncOption(field) => {
             match field {
@@ -3389,13 +3576,44 @@ pub fn apply_action_local_with_io(
             ));
         }
         GuiAction::AddKeymapEntry { action, chord } => {
-            if !action.trim().is_empty() && !chord.trim().is_empty() {
+            let act = action.trim().to_owned();
+            let ch = chord.trim().to_owned();
+            if !act.is_empty() && !ch.is_empty() {
+                if let Some(existing) = gui.keymaps.iter_mut().find(|b| b.action == act) {
+                    existing.chord = ch.clone();
+                } else {
+                    gui.keymaps.push(KeymapBinding {
+                        action: act.clone(),
+                        chord: ch.clone(),
+                    });
+                }
+                gui.settings_dirty = true;
+                gui.bump_revision();
                 gui.push_toast(
                     GuiToastLevel::Success,
                     "Keymaps",
-                    format!("Bound `{chord}` -> `{action}` (keymaps.toml ready)."),
+                    format!("Saved `{ch}` -> `{act}` to keymaps.toml."),
                 );
+                cmds.push((
+                    TaskSlot::Keymaps,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::SaveKeymaps {
+                        bindings: gui.keymaps.clone(),
+                    },
+                ));
             }
+        }
+        GuiAction::RemoveKeymapEntry(action) => {
+            gui.keymaps.retain(|b| b.action != action);
+            gui.settings_dirty = true;
+            gui.bump_revision();
+            cmds.push((
+                TaskSlot::Keymaps,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::SaveKeymaps {
+                    bindings: gui.keymaps.clone(),
+                },
+            ));
         }
         GuiAction::AddExternalLinkTemplate { name, url_template } => {
             if !name.trim().is_empty() && !url_template.trim().is_empty() {
@@ -3528,6 +3746,8 @@ pub fn apply_action_local_with_io(
         // F-17 Auto-Updater UI
         GuiAction::CheckForUpdates { force } => {
             gui.update_state = clustivo_types::UpdateState::Checking;
+            gui.update_status.state = clustivo_types::UpdateState::Checking;
+            gui.last_periodic_update_check_ms = now_epoch_ms();
             gui.bump_revision();
             cmds.push((
                 TaskSlot::Updater,
@@ -3536,7 +3756,18 @@ pub fn apply_action_local_with_io(
             ));
         }
         GuiAction::OpenUpdateModal => {
-            gui.update_modal_open = true;
+            if gui.has_other_modal_open() {
+                gui.update_modal_pending = true;
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    "Software Update",
+                    "Update details queued and will open when the active dialog closes.",
+                );
+            } else {
+                gui.update_modal_open = true;
+                gui.update_modal_pending = false;
+                gui.update_restart_confirm_armed = false;
+            }
             gui.bump_revision();
             if matches!(gui.update_state, clustivo_types::UpdateState::Idle) {
                 cmds.push((
@@ -3548,6 +3779,7 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::CloseUpdateModal => {
             gui.update_modal_open = false;
+            gui.update_restart_confirm_armed = false;
             gui.bump_revision();
         }
         GuiAction::DismissUpdateBanner => {
@@ -3567,6 +3799,7 @@ pub fn apply_action_local_with_io(
             gui.bump_revision();
         }
         GuiAction::DownloadAndStageUpdate => {
+            gui.update_restart_confirm_armed = false;
             cmds.push((
                 TaskSlot::Updater,
                 SpawnPolicy::ReplacePrevious,
@@ -3574,14 +3807,36 @@ pub fn apply_action_local_with_io(
             ));
         }
         GuiAction::ApplyStagedUpdate => {
-            gui.quitting_for_update = true;
-            gui.update_modal_open = false;
+            if gui.active_k8s_sessions_warning().is_some() && !gui.update_restart_confirm_armed {
+                gui.update_restart_confirm_armed = true;
+                gui.update_modal_open = true;
+                gui.bump_revision();
+            } else {
+                gui.quitting_for_update = true;
+                gui.update_modal_open = false;
+                gui.update_restart_confirm_armed = false;
+                gui.bump_revision();
+                cmds.push((
+                    TaskSlot::Updater,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::ApplyStagedUpdate,
+                ));
+            }
+        }
+        GuiAction::CancelUpdate => {
+            gui.update_progress = None;
+            gui.quitting_for_update = false;
+            gui.update_restart_confirm_armed = false;
             gui.bump_revision();
             cmds.push((
                 TaskSlot::Updater,
-                SpawnPolicy::AlwaysRun,
-                CoreCommand::ApplyStagedUpdate,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::CancelUpdate,
             ));
+        }
+        GuiAction::CancelUpdateRestartConfirm => {
+            gui.update_restart_confirm_armed = false;
+            gui.bump_revision();
         }
         GuiAction::SkipUpdateVersion(version) => {
             gui.config.update_settings.skipped_version = if version.trim().is_empty() {
@@ -3590,6 +3845,7 @@ pub fn apply_action_local_with_io(
                 Some(version.clone())
             };
             gui.update_modal_open = false;
+            gui.update_restart_confirm_armed = false;
             gui.bump_revision();
             cmds.push((
                 TaskSlot::Updater,
@@ -3619,8 +3875,551 @@ pub fn apply_action_local_with_io(
                 },
             ));
         }
+
+        // Round 2 Closure Actions
+        GuiAction::CloseTerminalTab(session_id) => {
+            gui.terminal.sessions.retain(|s| s.session_id != session_id);
+            if gui.terminal.active_session_id.as_ref() == Some(&session_id) {
+                if let Some(next) = gui.terminal.sessions.first().cloned() {
+                    gui.terminal.active_session_id = Some(next.session_id);
+                    gui.terminal.target_label = next.title;
+                    gui.terminal.closed_reason = None;
+                } else {
+                    gui.terminal.active_session_id = None;
+                    gui.terminal.target_label.clear();
+                    gui.terminal.snapshot = None;
+                    gui.terminal.closed_reason = None;
+                }
+            }
+            gui.bump_revision();
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::CloseTerminal { session_id },
+            ));
+        }
+        GuiAction::StopLogStream => {
+            gui.logs.follow = false;
+            if let Some(stream_id) = gui.logs.active_stream_id.take() {
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::StopLogStream { stream_id },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleLogTimeCursorFilter => {
+            gui.logs.time_cursor_filter_active = !gui.logs.time_cursor_filter_active;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleInspectorPin => {
+            gui.inspector_click_outside_close = !gui.inspector_click_outside_close;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleInspectorCard(card_id) => {
+            if !gui.collapsed_inspector_cards.remove(&card_id) {
+                gui.collapsed_inspector_cards.insert(card_id);
+            }
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::ToggleNeatYamlExport => {
+            gui.inspector.export_neat_yaml = !gui.inspector.export_neat_yaml;
+            gui.bump_revision();
+        }
+        GuiAction::ValidateYamlNow => {
+            let yaml = if gui.inspector.yaml_editing {
+                gui.widgets.yaml_editor_edit.text.clone()
+            } else {
+                gui.inspector.yaml.clone()
+            };
+            gui.run_yaml_validation(&yaml, true, now_epoch_ms());
+            gui.bump_revision();
+        }
+        GuiAction::AskAiAboutResource => {
+            if let Some(key) = gui.inspector.key.clone() {
+                let raw_yaml = if gui.inspector.yaml_editing {
+                    gui.widgets.yaml_editor_edit.text.clone()
+                } else {
+                    gui.inspector.yaml.clone()
+                };
+                let redacted_yaml = clustivo_core::format_resource_export(
+                    &raw_yaml,
+                    gui.inspector.raw_json.as_ref(),
+                    clustivo_types::ExportFormat::CleanYaml,
+                )
+                .unwrap_or(raw_yaml);
+                let snippet: String = redacted_yaml.chars().take(1_600).collect();
+                let prompt = format!(
+                    "Review this {} `{}` (namespace: {}) and suggest a safe YAML diff fix:\n```yaml\n{}\n```",
+                    key.kind.kind,
+                    key.name,
+                    key.namespace.as_deref().unwrap_or("cluster-scoped"),
+                    snippet
+                );
+                gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                gui.active_view = ActiveView::AiPanel;
+                gui.sync_active_tab();
+                gui.bump_revision();
+                if gui.ai_agents.is_empty() {
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::ListAiAgents,
+                    ));
+                }
+            }
+        }
+        GuiAction::SyncFormFromYaml => {
+            if gui.inspector.yaml_editing {
+                gui.inspector.yaml_draft = gui.widgets.yaml_editor_edit.text.clone();
+            }
+            gui.sync_form_from_inspector_yaml();
+            gui.bump_revision();
+        }
+        GuiAction::SyncFormToYaml => {
+            match &mut gui.inspector.resource_form {
+                StructuredResourceForm::Deployment {
+                    replicas,
+                    image,
+                    container_port,
+                    ..
+                } => {
+                    if let Ok(r) = gui.widgets.form_replicas_edit.text.trim().parse::<i32>() {
+                        *replicas = r.clamp(0, 500);
+                    }
+                    *image = gui.widgets.form_image_edit.text.trim().to_owned();
+                    *container_port = gui.widgets.form_port_edit.text.trim().to_owned();
+                }
+                StructuredResourceForm::Service {
+                    service_type,
+                    port,
+                    target_port,
+                    ..
+                } => {
+                    *service_type = gui.widgets.form_service_type_edit.text.trim().to_owned();
+                    *port = gui.widgets.form_port_edit.text.trim().to_owned();
+                    *target_port = gui.widgets.form_target_port_edit.text.trim().to_owned();
+                }
+                StructuredResourceForm::Ingress {
+                    host,
+                    path,
+                    service_port,
+                    ..
+                } => {
+                    *host = gui.widgets.form_host_edit.text.trim().to_owned();
+                    *path = gui.widgets.form_path_edit.text.trim().to_owned();
+                    *service_port = gui.widgets.form_port_edit.text.trim().to_owned();
+                }
+                StructuredResourceForm::ConfigMap { .. }
+                | StructuredResourceForm::Unsupported { .. } => {}
+            }
+            let base = if gui.inspector.yaml_editing && !gui.inspector.yaml_draft.is_empty() {
+                gui.inspector.yaml_draft.clone()
+            } else {
+                gui.inspector.yaml.clone()
+            };
+            let synced = apply_form_to_yaml(&base, &gui.inspector.resource_form);
+            gui.inspector.yaml_draft = synced.clone();
+            gui.inspector.yaml_editing = true;
+            gui.widgets.yaml_editor_edit = rune::TextEdit::new(synced.clone());
+            gui.run_yaml_validation(&synced, false, now_epoch_ms());
+            gui.push_toast(
+                GuiToastLevel::Success,
+                "Form Sync",
+                "Synchronized structured form changes into YAML draft.",
+            );
+            gui.bump_revision();
+        }
+        GuiAction::AddFormKeyValue => {
+            let k = gui.widgets.form_kv_key_edit.text.trim().to_owned();
+            let v = gui.widgets.form_kv_val_edit.text.clone();
+            if !k.is_empty() {
+                let pairs = match &mut gui.inspector.resource_form {
+                    StructuredResourceForm::Deployment { env_pairs, .. } => Some(env_pairs),
+                    StructuredResourceForm::Service { selector_pairs, .. } => Some(selector_pairs),
+                    StructuredResourceForm::ConfigMap { data_entries } => Some(data_entries),
+                    _ => None,
+                };
+                if let Some(list) = pairs {
+                    if let Some(existing) = list.iter_mut().find(|(ek, _)| ek == &k) {
+                        existing.1 = v;
+                    } else {
+                        list.push((k, v));
+                    }
+                    gui.widgets.form_kv_key_edit = rune::TextEdit::new("");
+                    gui.widgets.form_kv_val_edit = rune::TextEdit::new("");
+                    let base = if gui.inspector.yaml_editing && !gui.inspector.yaml_draft.is_empty()
+                    {
+                        gui.inspector.yaml_draft.clone()
+                    } else {
+                        gui.inspector.yaml.clone()
+                    };
+                    let synced = apply_form_to_yaml(&base, &gui.inspector.resource_form);
+                    gui.inspector.yaml_draft = synced.clone();
+                    gui.inspector.yaml_editing = true;
+                    gui.widgets.yaml_editor_edit = rune::TextEdit::new(synced);
+                }
+                gui.bump_revision();
+            }
+        }
+        GuiAction::RemoveFormKeyValue(idx) => {
+            let pairs = match &mut gui.inspector.resource_form {
+                StructuredResourceForm::Deployment { env_pairs, .. } => Some(env_pairs),
+                StructuredResourceForm::Service { selector_pairs, .. } => Some(selector_pairs),
+                StructuredResourceForm::ConfigMap { data_entries } => Some(data_entries),
+                _ => None,
+            };
+            if let Some(list) = pairs
+                && idx < list.len()
+            {
+                list.remove(idx);
+                let base = if gui.inspector.yaml_editing && !gui.inspector.yaml_draft.is_empty() {
+                    gui.inspector.yaml_draft.clone()
+                } else {
+                    gui.inspector.yaml.clone()
+                };
+                let synced = apply_form_to_yaml(&base, &gui.inspector.resource_form);
+                gui.inspector.yaml_draft = synced.clone();
+                gui.inspector.yaml_editing = true;
+                gui.widgets.yaml_editor_edit = rune::TextEdit::new(synced);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetDiffSubMode(mode) => {
+            gui.inspector.diff_sub_mode = mode;
+            gui.bump_revision();
+        }
+        GuiAction::RunLocalDriftDiff(path) => {
+            let trimmed = path.trim().to_owned();
+            if !trimmed.is_empty() {
+                gui.inspector.local_drift_path = trimmed.clone();
+                gui.inspector.diff_sub_mode = DiffSubMode::LocalDrift;
+                gui.inspector.tab = InspectorTab::Diff;
+                if let Some(cid) = gui.active_cluster.clone() {
+                    cmds.push((
+                        TaskSlot::LocalDrift,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::DiffLocalManifests {
+                            cluster_id: cid,
+                            local_path: trimmed,
+                            namespace: gui.selected_single_namespace(),
+                        },
+                    ));
+                }
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SelectLocalDriftEntry(idx) => {
+            gui.inspector.local_drift_selected_idx = Some(idx);
+            if let Some(entry) = gui
+                .active_cluster_state()
+                .and_then(|c| c.local_drift_entries.get(idx))
+                .cloned()
+            {
+                let live = entry.live_yaml.unwrap_or_default();
+                let local = entry.local_yaml;
+                gui.inspector.diff_title = format!("Local Drift: {}/{}", entry.kind, entry.name);
+                gui.inspector.diff_left_label = "Live Cluster".to_owned();
+                gui.inspector.diff_right_label = "Local Manifest".to_owned();
+                gui.inspector.diff_left = live.clone();
+                gui.inspector.diff_right = local.clone();
+                let file_diff = rune_kit::diff::FileDiff::from_texts(
+                    format!("drift-{}.yaml", entry.name),
+                    &live,
+                    &local,
+                );
+                gui.widgets.yaml_diff.set_files(vec![file_diff]);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ResolveConflictUseMine => {
+            if let Some(cm) = gui.inspector.conflict_merge.take()
+                && let Some(cid) = gui
+                    .inspector
+                    .key
+                    .as_ref()
+                    .map(|k| k.cluster_id.clone())
+                    .or_else(|| gui.active_cluster.clone())
+            {
+                gui.inspector.yaml_draft = cm.user_edited_yaml.clone();
+                gui.widgets.yaml_editor_edit = rune::TextEdit::new(cm.user_edited_yaml.clone());
+                if let Ok(Some(cmd)) = gui.request_mutation(ConfirmActionKind::ApplyYaml {
+                    cluster_id: cid,
+                    yaml: cm.user_edited_yaml,
+                    force_conflicts: true,
+                }) {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ResolveConflictUseLive => {
+            if let Some(cm) = gui.inspector.conflict_merge.take() {
+                gui.inspector.yaml = cm.latest_live_yaml.clone();
+                gui.inspector.yaml_draft = cm.latest_live_yaml.clone();
+                gui.widgets.yaml_editor_edit = rune::TextEdit::new(cm.latest_live_yaml);
+                gui.inspector.tab = InspectorTab::Yaml;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::DismissConflictMerge => {
+            gui.inspector.conflict_merge = None;
+            gui.bump_revision();
+        }
+        GuiAction::SetNodeTaintEffect(effect) => {
+            gui.inspector.node_taint_effect = effect;
+            gui.bump_revision();
+        }
+        GuiAction::SubmitNodeLabelAdd => {
+            if let Some(key) = gui.inspector.key.clone() {
+                let lk = gui.widgets.node_label_key_edit.text.trim().to_owned();
+                let lv = gui.widgets.node_label_val_edit.text.trim().to_owned();
+                if lk.is_empty() {
+                    gui.push_toast(
+                        GuiToastLevel::Warn,
+                        "Node Labels",
+                        "Label key cannot be empty.",
+                    );
+                } else {
+                    let mut patch = NodeTaintLabelPatch::default();
+                    patch.add_labels.insert(lk, lv);
+                    gui.widgets.node_label_key_edit = rune::TextEdit::new("");
+                    gui.widgets.node_label_val_edit = rune::TextEdit::new("");
+                    if let Ok(Some(cmd)) =
+                        gui.request_mutation(ConfirmActionKind::PatchNodeTaintsLabels {
+                            cluster_id: key.cluster_id,
+                            node_name: key.name,
+                            patch,
+                        })
+                    {
+                        cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                    }
+                }
+            }
+        }
+        GuiAction::SubmitNodeLabelRemove(label_key) => {
+            if let Some(key) = gui.inspector.key.clone() {
+                let patch = NodeTaintLabelPatch {
+                    remove_labels: vec![label_key],
+                    ..Default::default()
+                };
+                if let Ok(Some(cmd)) =
+                    gui.request_mutation(ConfirmActionKind::PatchNodeTaintsLabels {
+                        cluster_id: key.cluster_id,
+                        node_name: key.name,
+                        patch,
+                    })
+                {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+            }
+        }
+        GuiAction::SubmitNodeTaintAdd => {
+            if let Some(key) = gui.inspector.key.clone() {
+                let tk = gui.widgets.node_taint_key_edit.text.trim().to_owned();
+                let tv = gui.widgets.node_taint_val_edit.text.trim().to_owned();
+                if tk.is_empty() {
+                    gui.push_toast(
+                        GuiToastLevel::Warn,
+                        "Node Taints",
+                        "Taint key cannot be empty.",
+                    );
+                } else {
+                    let patch = NodeTaintLabelPatch {
+                        add_taints: vec![NodeTaintSpec {
+                            key: tk,
+                            value: (!tv.is_empty()).then_some(tv),
+                            effect: gui.inspector.node_taint_effect.clone(),
+                        }],
+                        ..Default::default()
+                    };
+                    gui.widgets.node_taint_key_edit = rune::TextEdit::new("");
+                    gui.widgets.node_taint_val_edit = rune::TextEdit::new("");
+                    if let Ok(Some(cmd)) =
+                        gui.request_mutation(ConfirmActionKind::PatchNodeTaintsLabels {
+                            cluster_id: key.cluster_id,
+                            node_name: key.name,
+                            patch,
+                        })
+                    {
+                        cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                    }
+                }
+            }
+        }
+        GuiAction::SubmitNodeTaintRemove(taint_key) => {
+            if let Some(key) = gui.inspector.key.clone() {
+                let patch = NodeTaintLabelPatch {
+                    remove_taint_keys: vec![taint_key],
+                    ..Default::default()
+                };
+                if let Ok(Some(cmd)) =
+                    gui.request_mutation(ConfirmActionKind::PatchNodeTaintsLabels {
+                        cluster_id: key.cluster_id,
+                        node_name: key.name,
+                        patch,
+                    })
+                {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+            }
+        }
+        GuiAction::InspectWebhooks => {
+            gui.webhooks_panel_expanded = true;
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::WebhooksInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectWebhooks { cluster_id: cid },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleWebhooksPanel => {
+            gui.webhooks_panel_expanded = !gui.webhooks_panel_expanded;
+            if gui.webhooks_panel_expanded
+                && gui
+                    .active_cluster_state()
+                    .is_some_and(|c| c.webhook_report.is_none())
+                && let Some(cid) = gui.active_cluster.clone()
+            {
+                cmds.push((
+                    TaskSlot::WebhooksInspect,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::InspectWebhooks { cluster_id: cid },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::InspectOperators => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::OperatorsInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectOperators { cluster_id: cid },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SelectOperatorMicroView(kind) => {
+            if gui.selected_operator_kind == kind {
+                gui.selected_operator_kind = None;
+            } else {
+                gui.selected_operator_kind = kind;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::RunOperatorQuickAction { key, action } => {
+            let act_lower = action.to_ascii_lowercase();
+            let ns = key
+                .namespace
+                .clone()
+                .unwrap_or_else(|| "default".to_owned());
+            let confirm_kind = match act_lower.as_str() {
+                "start" | "stop" => {
+                    let running = act_lower == "start";
+                    let yaml = format!(
+                        "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  running: {}\n",
+                        key.kind.api_version(),
+                        key.kind.kind,
+                        key.name,
+                        ns,
+                        running
+                    );
+                    ConfirmActionKind::ApplyYaml {
+                        cluster_id: key.cluster_id.clone(),
+                        yaml,
+                        force_conflicts: false,
+                    }
+                }
+                _ => ConfirmActionKind::RolloutRestart { key },
+            };
+            if let Ok(Some(cmd)) = gui.request_mutation(confirm_kind) {
+                cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+            }
+        }
+        GuiAction::AutoFitTableColumns => {
+            let rows = gui.filtered_resources(now_epoch_ms());
+            let max_name = rows
+                .iter()
+                .map(|r| r.record.key.name.len())
+                .max()
+                .unwrap_or(16);
+            let max_ns = rows
+                .iter()
+                .filter_map(|r| r.record.key.namespace.as_ref().map(String::len))
+                .max()
+                .unwrap_or(10);
+            let max_status = rows
+                .iter()
+                .map(|r| crate::state::effective_status_label(&r.record).len())
+                .max()
+                .unwrap_or(12);
+            let max_node = rows
+                .iter()
+                .filter_map(|r| r.record.node_name.as_ref().map(String::len))
+                .max()
+                .unwrap_or(12);
+            let computed = [
+                ("name", ((max_name as f32) * 8.2 + 36.0).clamp(180.0, 420.0)),
+                (
+                    "namespace",
+                    ((max_ns as f32) * 7.8 + 28.0).clamp(96.0, 220.0),
+                ),
+                (
+                    "status",
+                    ((max_status as f32) * 7.8 + 44.0).clamp(132.0, 260.0),
+                ),
+                ("node", ((max_node as f32) * 7.8 + 28.0).clamp(110.0, 240.0)),
+            ];
+            for (col, w) in computed {
+                gui.persisted_column_widths.insert(col.to_owned(), w);
+                gui.widgets.resources_table.set_column_width(col, w);
+            }
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::ResetTableColumnWidths => {
+            for col in [
+                "name",
+                "kind",
+                "cluster",
+                "namespace",
+                "status",
+                "ready",
+                "restarts",
+                "cpu",
+                "memory",
+                "node",
+                "age",
+            ] {
+                gui.widgets.resources_table.reset_column_width(col);
+            }
+            gui.persisted_column_widths.clear();
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
     }
     cmds
+}
+
+#[cfg(feature = "rune-ui")]
+fn enqueue_save_workspace_state(
+    gui: &GuiState,
+    cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>,
+) {
+    if let Some(cid) = gui.active_cluster.clone() {
+        cmds.push((
+            TaskSlot::WorkspaceState,
+            SpawnPolicy::ReplacePrevious,
+            CoreCommand::SaveUiWorkspaceState {
+                cluster_id: cid,
+                state_json: gui.export_workspace_state_json(),
+            },
+        ));
+    }
 }
 
 #[cfg(feature = "rune-ui")]
@@ -3775,6 +4574,14 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::SecurityScan,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::ListSecurityReports {
+                    cluster_id: cid.clone(),
+                    namespace: ns.clone(),
+                },
+            ));
+            cmds.push((
+                TaskSlot::TlsInspect,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::InspectTlsCerts {
                     cluster_id: cid,
                     namespace: ns,
                 },
@@ -3981,6 +4788,45 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     {
         host.dispatch_action(tx, GuiAction::RunPortForwardBenchmark(pf_id));
         return true;
+    }
+
+    // Custom user keymaps persisted in keymaps.toml (`F-02.4`)
+    if !tx.text_focused() {
+        let custom_action = host.gui().keymaps.iter().find_map(|binding| {
+            Chord::parse(&binding.chord)
+                .ok()
+                .filter(|c| c.matches_tx(ev, tx))
+                .map(|_| binding.action.clone())
+        });
+        if let Some(act) = custom_action {
+            match act.as_str() {
+                "open_palette" => {
+                    host.dispatch_action(tx, GuiAction::OpenPalette(PaletteMode::CommandPalette));
+                    return true;
+                }
+                "toggle_sidebar" => {
+                    host.dispatch_action(tx, GuiAction::ToggleSidebar);
+                    return true;
+                }
+                "toggle_dock" => {
+                    host.dispatch_action(tx, GuiAction::ToggleBottomDock);
+                    return true;
+                }
+                "toggle_error_zoom" => {
+                    host.dispatch_action(tx, GuiAction::ToggleErrorZoom);
+                    return true;
+                }
+                "focus_filter" => {
+                    tx.focus("property-filter-input", true);
+                    return true;
+                }
+                "check_updates" => {
+                    host.dispatch_action(tx, GuiAction::OpenUpdateModal);
+                    return true;
+                }
+                _ => {}
+            }
+        }
     }
 
     if Chord::parse("mod+k").is_ok_and(|c| c.matches_tx(ev, tx))
@@ -4197,10 +5043,49 @@ fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> 
         );
         return true;
     }
-    if !state.visible {
-        return false;
+    let now = now_epoch_ms();
+    let mut changed = false;
+
+    // Periodic 12-hour F-17 background update check timer (`F-17.2`)
+    if state.gui.config.update_settings.auto_check {
+        if state.gui.last_periodic_update_check_ms == 0 {
+            state.gui.last_periodic_update_check_ms = now;
+        } else if now.saturating_sub(state.gui.last_periodic_update_check_ms)
+            >= UPDATE_CHECK_INTERVAL_MS
+        {
+            state.gui.last_periodic_update_check_ms = now;
+            state.tasks.spawn_commands(
+                TaskSlot::Updater,
+                SpawnPolicy::IgnoreIfRunning,
+                vec![CoreCommand::CheckForUpdates { force: false }],
+            );
+            state.gui.active_task_count = state.tasks.active_count();
+            changed = true;
+        }
+        tx.wake_after_key(
+            WAKE_UPDATE_CHECK,
+            Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS),
+        );
     }
-    let changed = state.gui.prune_expired_toasts(now_epoch_ms());
+
+    // Debounced validation for large (>50k-char) YAML drafts (`F-06.3`)
+    if state.gui.inspector.yaml_validation_deferred {
+        if now.saturating_sub(state.gui.inspector.yaml_last_edit_ms) >= 500 {
+            let yaml = state.gui.widgets.yaml_editor_edit.text.clone();
+            state.gui.run_yaml_validation(&yaml, true, now);
+            state.gui.bump_revision();
+            changed = true;
+        } else {
+            tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(250));
+        }
+    }
+
+    if !state.visible {
+        return changed;
+    }
+    if state.gui.prune_expired_toasts(now) {
+        changed = true;
+    }
     if !state.gui.toasts.is_empty() {
         tx.wake_after_key(WAKE_TOAST_PRUNE, Duration::from_millis(500));
     }
@@ -4344,6 +5229,12 @@ pub fn run_gui_with_handle(
         .on_ready(move |_| {
             ready_handle.update(|state, tx| {
                 state.spawn_initial_hydration();
+                if state.gui.config.update_settings.auto_check {
+                    tx.wake_after_key(
+                        WAKE_UPDATE_CHECK,
+                        Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS),
+                    );
+                }
                 tx.instant();
             });
         });

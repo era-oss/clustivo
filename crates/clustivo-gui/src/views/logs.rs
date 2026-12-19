@@ -10,7 +10,7 @@ use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, LogSearchMode};
+use crate::state::{GuiAction, LogSearchMode, parse_log_timestamp_epoch_ms};
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
 
 fn sgr_rgb(rgb: [u8; 3]) -> Color {
@@ -188,7 +188,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleLogFollow);
                 })
-                .build(k),
+                .build(k)
+                .key("logs-follow-btn"),
+        )
+        .child(
+            Button::new("Stop")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(logs.active_stream_id.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StopLogStream);
+                })
+                .build(k)
+                .key("logs-stop-stream-btn"),
         )
         .child(
             Button::new("Prev")
@@ -252,11 +264,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let query = logs.search_query.trim().to_ascii_lowercase();
     let exclude_q = logs.exclude_query.trim().to_ascii_lowercase();
+    let cursor_ms = gui.synced_time_cursor_ms;
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
     let mut shown = 0usize;
+    let mut cursor_matched = 0usize;
     let total_lines = logs.lines.len();
 
     for line in logs.lines.iter().rev().take(250).rev() {
+        let line_ts_ms = line
+            .timestamp_rfc3339
+            .as_deref()
+            .and_then(parse_log_timestamp_epoch_ms);
+        let near_cursor = match (cursor_ms, line_ts_ms) {
+            (Some(c), Some(t)) => (t - c).abs() <= 60_000,
+            _ => false,
+        };
+        if near_cursor {
+            cursor_matched += 1;
+        }
+        if logs.time_cursor_filter_active && cursor_ms.is_some() && !near_cursor {
+            continue;
+        }
         if let Some(sev_filter) = logs.severity_filter {
             let matches_sev = match sev_filter {
                 LogSeverity::Error => {
@@ -294,18 +322,44 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .min_w(0.0)
             .gap(6.0)
             .center_y()
+            .radius(4.0)
             .opacity(if line.pod_terminated { 0.55 } else { 1.0 });
+        if near_cursor {
+            r = r
+                .px(4.0)
+                .py(1.0)
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border);
+        }
 
         if logs.timestamps
             && let Some(ts) = &line.timestamp_rfc3339
         {
             let short_ts = ts.get(11..19).unwrap_or(ts.as_str());
-            r = r.child(
-                text(short_ts.to_owned())
-                    .font(theme.ty_mono_num)
-                    .color(k.c.text_faint)
-                    .shrink_by(0.0),
-            );
+            if let Some(parsed_ms) = line_ts_ms {
+                r = r.child(
+                    text(short_ts.to_owned())
+                        .role("button")
+                        .label(format!("Pin time cursor {short_ts}"))
+                        .font(theme.ty_mono_num)
+                        .color(if near_cursor {
+                            k.c.info.fg
+                        } else {
+                            k.c.text_faint
+                        })
+                        .shrink_by(0.0)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetSyncedTimeCursor(Some(parsed_ms)));
+                        }),
+                );
+            } else {
+                r = r.child(
+                    text(short_ts.to_owned())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                );
+            }
         }
 
         let pod_badge_text = if line.pod_terminated {
@@ -501,6 +555,60 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .min_h(0.0)
         .child(toolbar)
         .child(h_divider(k.c.border_weak));
+
+    // Synchronized Time-Cursor Log Sync bar (`F-10.8`)
+    if let Some(c_ms) = cursor_ms {
+        let secs = c_ms / 1_000;
+        let sync_bar = row()
+            .key("logs-time-cursor-sync-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(4.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.info.bg)
+            .border(1.0, k.c.info.border)
+            .child(status_pill("Time-Cursor Sync", k.c.info, theme))
+            .child(chip_pill(&format!("epoch {secs}s"), theme))
+            .child(chip_pill(
+                &format!("{cursor_matched} lines within ±60s"),
+                theme,
+            ))
+            .child(spacer())
+            .child(
+                Button::new(if logs.time_cursor_filter_active {
+                    "Filter ±60s ●"
+                } else {
+                    "Filter ±60s"
+                })
+                .variant(if logs.time_cursor_filter_active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleLogTimeCursorFilter);
+                })
+                .build(k)
+                .key("logs-time-cursor-filter-btn"),
+            )
+            .child(
+                Button::new("Clear Cursor")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetSyncedTimeCursor(None));
+                    })
+                    .build(k)
+                    .key("logs-time-cursor-clear-btn"),
+            );
+        root = root.child(sync_bar);
+    }
+
     if let Some(nb) = notices_bar {
         root = root.child(nb);
     }

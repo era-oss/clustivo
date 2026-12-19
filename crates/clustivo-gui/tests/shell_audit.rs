@@ -201,3 +201,115 @@ fn icon_rail_toggle_and_raw_tty_key_encoding_and_prev_namespace_rewatch() {
         );
     });
 }
+
+#[test]
+fn r2_d1_webhooks_operators_terminal_close_logs_sync_and_inspector_form_render_cleanly() {
+    run_on_large_stack(|| {
+        let mut state = build_mock_preview_state("workloads-inspector");
+        let cid = state.active_cluster.clone().expect("active cluster");
+
+        // Hydrate Admission Webhooks + Ecosystem Operators
+        state.webhooks_panel_expanded = true;
+        state.apply_core_event(clustivo_types::CoreEvent::WebhooksReady {
+            cluster_id: cid.clone(),
+            report: clustivo_types::WebhookAuditReport {
+                cluster_id: cid.clone(),
+                entries: vec![clustivo_types::WebhookAuditEntry {
+                    config_name: "gatekeeper-validating-webhook".to_owned(),
+                    webhook_name: "validation.gatekeeper.sh".to_owned(),
+                    kind: clustivo_types::WebhookKind::ValidatingWebhookConfiguration,
+                    failure_policy: "Fail".to_owned(),
+                    service_name: Some("gatekeeper-webhook-service".to_owned()),
+                    service_exists: true,
+                    ready_endpoints: 0,
+                    risk: clustivo_types::WebhookRiskLevel::Critical,
+                    finding: "failurePolicy: Fail backed by 0 ready endpoints".to_owned(),
+                    ..Default::default()
+                }],
+                critical_count: 1,
+                warning_count: 0,
+                scanned_at_epoch_ms: 1_735_000_000_000,
+            },
+        });
+        state.apply_core_event(clustivo_types::CoreEvent::OperatorsReady {
+            cluster_id: cid,
+            summaries: vec![clustivo_types::OperatorMicroViewSummary {
+                operator: clustivo_types::OperatorKind::KubeVirt,
+                display_name: "KubeVirt".to_owned(),
+                detected_crds: vec!["virtualmachines.kubevirt.io".to_owned()],
+                total_resources: 1,
+                healthy_count: 1,
+                unhealthy_count: 0,
+                health: clustivo_types::HealthLevel::Healthy,
+                summary: "1 VM running".to_owned(),
+                rows: Vec::new(),
+            }],
+        });
+        state.selected_operator_kind = Some(clustivo_types::OperatorKind::KubeVirt);
+
+        // Open Terminal dock with a session tab so × close button mounts
+        state.bottom_dock_open = true;
+        state.bottom_dock_tab = clustivo_gui::state::BottomDockTab::Terminal;
+        state
+            .terminal
+            .sessions
+            .push(clustivo_gui::state::TerminalTabMeta {
+                session_id: clustivo_types::TerminalSessionId::new("debug:node-1"),
+                title: "node-debug".to_owned(),
+                kind_badge: "node".to_owned(),
+                context_label: "staging".to_owned(),
+            });
+
+        // Switch Inspector to Form tab (Bidirectional Form <-> YAML)
+        state.inspector.tab = clustivo_gui::state::InspectorTab::Form;
+        state.sync_form_from_inspector_yaml();
+
+        // Render at both 1280x800 and narrow 960x620
+        for viewport in [(1280.0, 800.0), (960.0, 620.0)] {
+            let mut rt = Runtime::new(
+                build_mock_preview_state("workloads-inspector"),
+                view_gui,
+                viewport,
+                Env::new(true, 1.0),
+            );
+            rt.state.webhooks_panel_expanded = state.webhooks_panel_expanded;
+            rt.state.clusters = state.clusters.clone();
+            rt.state.selected_operator_kind = state.selected_operator_kind;
+            rt.state.bottom_dock_open = true;
+            rt.state.bottom_dock_tab = clustivo_gui::state::BottomDockTab::Terminal;
+            rt.state.terminal.sessions = state.terminal.sessions.clone();
+            rt.state.inspector.tab = clustivo_gui::state::InspectorTab::Form;
+            rt.state.sync_form_from_inspector_yaml();
+
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let elements = rt.elements();
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("webhooks-audit-banner")),
+                "missing webhooks-audit-banner at {viewport:?}"
+            );
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("operators-microview-strip")),
+                "missing operators-microview-strip at {viewport:?}"
+            );
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("terminal-close-tab-debug:node-1")),
+                "missing terminal-close-tab button at {viewport:?}"
+            );
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("inspector-form-tab")),
+                "missing inspector-form-tab at {viewport:?}"
+            );
+        }
+    });
+}

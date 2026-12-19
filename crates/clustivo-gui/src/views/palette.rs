@@ -201,6 +201,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             let gui = s.gui_mut();
             gui.palette_mode = None;
             gui.palette_query.clear();
+            gui.maybe_flush_pending_update_modal();
         })
         .modal_click_outside(true)
         .child(
@@ -304,7 +305,9 @@ fn mount_confirm_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<E
             },
         )
         .modal(true, |s: &mut S| {
-            s.gui_mut().confirm_modal = None;
+            let gui = s.gui_mut();
+            gui.confirm_modal = None;
+            gui.maybe_flush_pending_update_modal();
         })
         .modal_click_outside(true)
         .child(
@@ -464,6 +467,42 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         );
     }
 
+    if !ctx.gui.keymaps.is_empty() {
+        rows = rows.child(h_divider(k.c.border_muted)).child(
+            text("Custom Keymaps (keymaps.toml)")
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+        for binding in &ctx.gui.keymaps {
+            let rm_act = binding.action.clone();
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(Keybind::new(&[binding.chord.as_str()]).build(k))
+                    .child(
+                        text(binding.action.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
+                            })
+                            .build(k),
+                    ),
+            );
+        }
+    }
+
     let card = col()
         .key("shortcuts-help-modal")
         .role("dialog")
@@ -476,7 +515,9 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_strong)
         .modal(true, |s: &mut S| {
-            s.gui_mut().shortcuts_help_open = false;
+            let gui = s.gui_mut();
+            gui.shortcuts_help_open = false;
+            gui.maybe_flush_pending_update_modal();
         })
         .modal_click_outside(true)
         .child(
@@ -623,7 +664,9 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         .fill(k.c.layer_01)
         .border(1.5, k.c.border_strong)
         .modal(true, |s: &mut S| {
-            s.gui_mut().update_modal_open = false;
+            let gui = s.gui_mut();
+            gui.update_modal_open = false;
+            gui.update_restart_confirm_armed = false;
         })
         .modal_click_outside(true)
         .child(
@@ -679,6 +722,73 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 ),
         )
         .child(h_divider(k.c.border_weak));
+
+    // Install Origin + Check Schedule Snapshot Metadata (F-17.1, F-17.2)
+    let snap = &gui.update_status;
+    let mut meta_strip = row()
+        .key("update-status-snapshot-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(
+            &format!(
+                "{}: {}",
+                tr(lang, "update.install_origin_label"),
+                snap.install_origin.method_label()
+            ),
+            theme,
+        ));
+    if let Some(last_ms) = snap.last_checked_epoch_ms {
+        let age = clustivo_i18n::format_age(lang, last_ms, ctx.now_ms.max(last_ms));
+        meta_strip = meta_strip.child(chip_pill(
+            &format!("{}: {age} ago", tr(lang, "update.last_checked_label")),
+            theme,
+        ));
+    }
+    if let Some(next_ms) = snap.next_check_epoch_ms
+        && next_ms > ctx.now_ms
+    {
+        let wait = clustivo_i18n::format_age(lang, ctx.now_ms, next_ms);
+        meta_strip = meta_strip.child(chip_pill(
+            &format!("{}: in {wait}", tr(lang, "update.next_check_label")),
+            theme,
+        ));
+    }
+    card = card.child(meta_strip);
+
+    // macOS Code-Signing Anti-Downgrade Notice (F-17.5)
+    if let Some(sign_warn) = &snap.signing_warning {
+        card = card.child(
+            row()
+                .key("update-signing-warning-banner")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(theme.k8s.pending.bg)
+                .border(1.0, theme.k8s.pending.border)
+                .child(status_pill(
+                    tr(lang, "update.signing_warning_title"),
+                    theme.k8s.pending,
+                    theme,
+                ))
+                .child(
+                    text(sign_warn.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(160.0),
+                ),
+        );
+    }
 
     // Active Kubernetes Session Warning (F-17 Clustivo Guardrail)
     if let Some(session_warn) = gui.active_k8s_sessions_warning() {
@@ -890,6 +1000,18 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .wrap()
                         .w_full()
                         .min_w(0.0),
+                )
+                .child(
+                    row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
+                        Button::new(tr(lang, "update.cancel_download_btn"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CancelUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-cancel-btn"),
+                    ),
                 );
         }
         UpdateState::Verifying { detail } => {
@@ -907,6 +1029,18 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .wrap()
                         .w_full()
                         .min_w(0.0),
+                )
+                .child(
+                    row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
+                        Button::new(tr(lang, "update.cancel_download_btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CancelUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-cancel-verify-btn"),
+                    ),
                 );
         }
         UpdateState::StagedReady {
@@ -914,6 +1048,51 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             sha256_verified,
             ..
         } => {
+            let mut staged_actions = row().w_full().min_w(0.0).gap(8.0).flex_wrap().shrink();
+            if gui.update_restart_confirm_armed {
+                staged_actions = staged_actions
+                    .child(
+                        Button::new("Confirm Restart Anyway")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ApplyStagedUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-confirm-restart-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "action.cancel"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CancelUpdateRestartConfirm);
+                            })
+                            .build(k)
+                            .key("update-modal-cancel-restart-btn"),
+                    );
+            } else {
+                staged_actions = staged_actions
+                    .child(
+                        Button::new(tr(lang, "update.restart_now_btn"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ApplyStagedUpdate);
+                            })
+                            .build(k)
+                            .key("update-modal-restart-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "update.remind_later_btn"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CloseUpdateModal);
+                            })
+                            .build(k),
+                    );
+            }
             card = card
                 .child(
                     row()
@@ -937,32 +1116,18 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .wrap()
                         .w_full()
                         .min_w(0.0),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .child(
-                            Button::new(tr(lang, "update.restart_now_btn"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::ApplyStagedUpdate);
-                                })
-                                .build(k)
-                                .key("update-modal-restart-btn"),
-                        )
-                        .child(
-                            Button::new(tr(lang, "update.remind_later_btn"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::CloseUpdateModal);
-                                })
-                                .build(k),
-                        ),
                 );
+            if gui.update_restart_confirm_armed {
+                card = card.child(
+                    text("Active Kubernetes terminals, port-forwards, or unsaved YAML edits will be interrupted. Click 'Confirm Restart Anyway' to proceed.")
+                        .font(k.ty.small_medium)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            card = card.child(staged_actions);
         }
         UpdateState::ExternallyManaged { origin, release } => {
             let mgr = origin.manager_name().unwrap_or("External Package Manager");

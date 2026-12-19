@@ -117,18 +117,46 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         for sess in &term.sessions {
             let active = term.active_session_id.as_ref() == Some(&sess.session_id);
             let sid = sess.session_id.clone();
+            let close_sid = sess.session_id.clone();
+            let close_key = format!("terminal-close-tab-{}", sess.session_id.0);
             tab_strip = tab_strip.child(
-                Button::new(format!("[{}] {}", sess.kind_badge, sess.title))
-                    .variant(if active {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Ghost
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SelectTerminalTab(sid.clone()));
-                    })
-                    .build(k),
+                row()
+                    .key(format!("terminal-tab-{}", sess.session_id.0))
+                    .gap(2.0)
+                    .center_y()
+                    .radius(6.0)
+                    .fill(if active { k.c.layer_02 } else { k.c.bg_deep })
+                    .border(
+                        1.0,
+                        if active {
+                            k.c.text_accent
+                        } else {
+                            k.c.border_weak
+                        },
+                    )
+                    .child(
+                        Button::new(format!("[{}] {}", sess.kind_badge, sess.title))
+                            .variant(if active {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SelectTerminalTab(sid.clone()));
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CloseTerminalTab(close_sid.clone()));
+                            })
+                            .build(k)
+                            .key(close_key),
+                    ),
             );
         }
     }

@@ -12,28 +12,34 @@ use clustivo_types::{
     CapacityRow, CapacityRowLevel, ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport,
     CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
     ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand,
-    CoreEvent, DiscoveredCloudCluster, DrainOptions, GitOpsFleetMatrix, GitOpsTool, HealthLevel,
-    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail,
-    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult,
-    HttpBenchmarkResult, KubeletNodeStats, Language, LocalDevClusterInfo, LogChunk, LogLine,
-    LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope, NodeTopology,
-    ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, PlatformProfile, PluginActionDef,
-    PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec,
-    PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree,
-    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
+    CoreEvent, DiscoveredCloudCluster, DrainOptions, ErrorKind, GitOpsFleetMatrix, GitOpsTool,
+    HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
+    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    HelmTemplateDryRunResult, HttpBenchmarkResult, KeymapBinding, KubeletNodeStats, Language,
+    LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
+    McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
+    OpenApiSchemaDoc, OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, PlatformProfile,
+    PluginActionDef, PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId,
+    PortForwardSpec, PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary,
+    RbacSubjectTree, ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
     RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
     SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
-    ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind, UpdateChannel,
-    UpgradeReadinessReport, VtGridSnapshot, XRayTreeNode, YamlTemplateCategory, YamlTemplateEntry,
+    ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind, TrafficEdgeMetric, UpdateChannel,
+    UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot, WasmExtensionSummary,
+    WebhookAuditReport, XRayTreeNode, YamlTemplateCategory, YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
-    CapacitySubTab, ContainerFileBrowserState, DrainDialogState, HeatmapColorBy, HeatmapGroupBy,
-    JsonPathBarState, PromQlSubTab, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
-    SignInHint, SweepAllState, TimelineSubTab, WorkspaceTab, build_rightsizing_patch_yaml,
+    CapacitySubTab, ConflictMergeState, ContainerFileBrowserState, DiffSubMode, DrainDialogState,
+    HeatmapColorBy, HeatmapGroupBy, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
+    PersistedUiWorkspaceState, PromQlSubTab, RbacPerm, SecretEditRow, SecuritySubTab,
+    SettingsSubTab, SignInHint, StructuredResourceForm, SweepAllState, TimelineSubTab,
+    WorkspaceTab, YamlCrossRef, apply_form_to_yaml, build_rightsizing_patch_yaml,
     collect_dynamic_extra_columns, crd_domain_for_group, default_promql_snippets,
-    expand_external_link_template, export_topology_svg, extract_pod_containers, parse_sign_in_hint,
-    remove_filter_chip, strip_distro_version, tokenize_filter_chips,
+    expand_external_link_template, export_topology_svg, extract_node_taints,
+    extract_pod_containers, extract_yaml_cross_refs, parse_log_timestamp_epoch_ms,
+    parse_sign_in_hint, parse_yaml_to_form, remove_filter_chip, strip_distro_version,
+    tokenize_filter_chips, validate_yaml_syntax,
 };
 
 pub const FONT_SCALE_DEFAULT: f32 = 1.0;
@@ -168,6 +174,7 @@ impl ActiveView {
 pub enum InspectorTab {
     #[default]
     Overview,
+    Form,
     Yaml,
     Diff,
     Events,
@@ -178,8 +185,9 @@ pub enum InspectorTab {
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Overview,
+        Self::Form,
         Self::Yaml,
         Self::Diff,
         Self::Events,
@@ -193,6 +201,7 @@ impl InspectorTab {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Overview => "Overview",
+            Self::Form => "Form",
             Self::Yaml => "YAML",
             Self::Diff => "Diff",
             Self::Events => "Events",
@@ -320,6 +329,11 @@ pub enum ConfirmActionKind {
         node_name: String,
         options: DrainOptions,
     },
+    PatchNodeTaintsLabels {
+        cluster_id: ClusterId,
+        node_name: String,
+        patch: NodeTaintLabelPatch,
+    },
     HelmRollback {
         cluster_id: ClusterId,
         namespace: String,
@@ -427,6 +441,15 @@ impl ConfirmActionKind {
                 options: options.clone(),
                 confirmation_name,
             },
+            Self::PatchNodeTaintsLabels {
+                cluster_id,
+                node_name,
+                patch,
+            } => CoreCommand::PatchNodeTaintsLabels {
+                cluster_id: cluster_id.clone(),
+                node_name: node_name.clone(),
+                patch: patch.clone(),
+            },
             Self::HelmRollback {
                 cluster_id,
                 namespace,
@@ -486,9 +509,9 @@ impl ConfirmActionKind {
             | Self::GitOpsReconcile { key, .. }
             | Self::GitOpsSuspend { key, .. } => key.name.clone(),
             Self::ApplyYaml { cluster_id, .. } => cluster_id.0.clone(),
-            Self::CordonNode { node_name, .. } | Self::DrainNode { node_name, .. } => {
-                node_name.clone()
-            }
+            Self::CordonNode { node_name, .. }
+            | Self::DrainNode { node_name, .. }
+            | Self::PatchNodeTaintsLabels { node_name, .. } => node_name.clone(),
             Self::HelmRollback { release_name, .. } | Self::HelmUninstall { release_name, .. } => {
                 release_name.clone()
             }
@@ -517,6 +540,7 @@ impl ConfirmActionKind {
             Self::ApplyYaml { cluster_id, .. }
             | Self::CordonNode { cluster_id, .. }
             | Self::DrainNode { cluster_id, .. }
+            | Self::PatchNodeTaintsLabels { cluster_id, .. }
             | Self::HelmRollback { cluster_id, .. }
             | Self::HelmUninstall { cluster_id, .. } => cluster_id,
         }
@@ -609,6 +633,13 @@ pub enum TaskSlot {
     Presets,
     AiSession,
     McpServer,
+    WebhooksInspect,
+    OperatorsInspect,
+    LocalDrift,
+    WorkspaceState,
+    Keymaps,
+    TrafficOverlay,
+    WasmExtensions,
     Mutation,
 }
 
@@ -662,6 +693,10 @@ pub struct ClusterRuntimeState {
     pub opencost_allocations: Vec<OpenCostAllocation>,
     pub config_snapshots: Vec<ConfigSnapshotMeta>,
     pub config_snapshot_diff: Option<ConfigSnapshotDiff>,
+    pub webhook_report: Option<WebhookAuditReport>,
+    pub operator_summaries: Vec<OperatorMicroViewSummary>,
+    pub local_drift_entries: Vec<LocalDriftEntry>,
+    pub traffic_edges: Vec<TrafficEdgeMetric>,
 }
 
 /// Right Inspector Drawer state.
@@ -706,6 +741,17 @@ pub struct InspectorState {
     pub dry_run_error: Option<String>,
     pub scale_replicas_draft: i32,
     pub back_stack: Vec<ObjectKey>,
+    // Round 2 Inspector: Neat Export, Validation, 3-Way Conflict, Form <-> YAML, Local Drift, Node Taints
+    pub export_neat_yaml: bool,
+    pub yaml_validation_error: Option<String>,
+    pub yaml_validation_deferred: bool,
+    pub yaml_last_edit_ms: i64,
+    pub conflict_merge: Option<ConflictMergeState>,
+    pub diff_sub_mode: DiffSubMode,
+    pub local_drift_path: String,
+    pub local_drift_selected_idx: Option<usize>,
+    pub resource_form: StructuredResourceForm,
+    pub node_taint_effect: String,
 }
 
 impl Default for InspectorState {
@@ -753,6 +799,16 @@ impl Default for InspectorState {
             dry_run_error: None,
             scale_replicas_draft: 1,
             back_stack: Vec::new(),
+            export_neat_yaml: false,
+            yaml_validation_error: None,
+            yaml_validation_deferred: false,
+            yaml_last_edit_ms: 0,
+            conflict_merge: None,
+            diff_sub_mode: DiffSubMode::ManifestDiff,
+            local_drift_path: "./k8s".to_owned(),
+            local_drift_selected_idx: None,
+            resource_form: StructuredResourceForm::default(),
+            node_taint_effect: "NoSchedule".to_owned(),
         }
     }
 }
@@ -864,6 +920,7 @@ pub struct LogDockState {
     pub selected_json_line: Option<String>,
     pub json_drawer_open: bool,
     pub exported_hint: Option<String>,
+    pub time_cursor_filter_active: bool,
 }
 
 impl Default for LogDockState {
@@ -889,6 +946,7 @@ impl Default for LogDockState {
             selected_json_line: None,
             json_drawer_open: false,
             exported_hint: None,
+            time_cursor_filter_active: false,
         }
     }
 }
@@ -954,7 +1012,6 @@ pub enum GuiAction {
         column: String,
         dir: TableSortDir,
     },
-    SelectResourceRow(ObjectKey),
     MoveSelection(isize),
 
     // Inspector Drawer
@@ -970,7 +1027,6 @@ pub enum GuiAction {
     CloseMinimizedDrawer(String),
     ToggleManagedFields,
     ToggleYamlEditing(bool),
-    SetYamlDraft(String),
     TriggerDryRunYaml,
     RequestApplyYaml {
         force_conflicts: bool,
@@ -1041,11 +1097,6 @@ pub enum GuiAction {
     SelectRbacSubject(Option<String>),
     SelectReachabilityCell(Option<(usize, usize)>),
     SetTimelineKindFilter(Option<ChangeTimelineKind>),
-    InspectHelmRelease {
-        namespace: String,
-        name: String,
-        revision: u32,
-    },
     DiffHelmRevisions {
         namespace: String,
         name: String,
@@ -1155,7 +1206,6 @@ pub enum GuiAction {
     ToggleDrainDeleteEmptyDir,
     PreviewNodeDrain,
     ExecuteNodeDrain,
-    SetPvcResizeDraft(String),
     SubmitPvcResize,
     ExportSaKubeconfig,
 
@@ -1298,9 +1348,47 @@ pub enum GuiAction {
     DismissRollbackNotice,
     DownloadAndStageUpdate,
     ApplyStagedUpdate,
+    CancelUpdate,
+    CancelUpdateRestartConfirm,
     SkipUpdateVersion(String),
     SetUpdateChannel(UpdateChannel),
     ToggleAutoCheckUpdates,
+
+    // Round 2 Closure Actions (Terminal close, Logs stop/time-cursor, Inspector R2, Webhooks/Operators, Column widths, Keymaps)
+    CloseTerminalTab(TerminalSessionId),
+    StopLogStream,
+    ToggleLogTimeCursorFilter,
+    ToggleInspectorPin,
+    ToggleInspectorCard(String),
+    ToggleNeatYamlExport,
+    ValidateYamlNow,
+    AskAiAboutResource,
+    SyncFormFromYaml,
+    SyncFormToYaml,
+    AddFormKeyValue,
+    RemoveFormKeyValue(usize),
+    SetDiffSubMode(DiffSubMode),
+    RunLocalDriftDiff(String),
+    SelectLocalDriftEntry(usize),
+    ResolveConflictUseMine,
+    ResolveConflictUseLive,
+    DismissConflictMerge,
+    SetNodeTaintEffect(String),
+    SubmitNodeLabelAdd,
+    SubmitNodeLabelRemove(String),
+    SubmitNodeTaintAdd,
+    SubmitNodeTaintRemove(String),
+    InspectWebhooks,
+    ToggleWebhooksPanel,
+    InspectOperators,
+    SelectOperatorMicroView(Option<OperatorKind>),
+    RunOperatorQuickAction {
+        key: ObjectKey,
+        action: String,
+    },
+    AutoFitTableColumns,
+    ResetTableColumnWidths,
+    RemoveKeymapEntry(String),
 }
 
 /// Complete Clustivo UI state machine.
@@ -1385,12 +1473,26 @@ pub struct GuiState {
 
     // Auto-Updater (F-17)
     pub update_state: clustivo_types::UpdateState,
+    pub update_status: UpdateStatusSnapshot,
     pub update_progress: Option<clustivo_types::UpdateProgress>,
     pub pending_update_relaunch: Option<(String, Option<String>)>,
     pub update_modal_open: bool,
+    pub update_modal_pending: bool,
+    pub update_restart_confirm_armed: bool,
     pub update_banner_dismissed_version: Option<String>,
     pub update_rollback_notice: Option<(String, String)>,
     pub quitting_for_update: bool,
+    pub last_periodic_update_check_ms: i64,
+
+    // Round 2 Closure States (Keymaps, WASM, Watches, Inspector Cards, Column Widths, Webhooks/Operators)
+    pub keymaps: Vec<KeymapBinding>,
+    pub wasm_extensions: Vec<WasmExtensionSummary>,
+    pub watched_kinds: Vec<(ClusterId, ResourceKindRef)>,
+    pub collapsed_inspector_cards: BTreeSet<String>,
+    pub inspector_click_outside_close: bool,
+    pub persisted_column_widths: BTreeMap<String, f32>,
+    pub webhooks_panel_expanded: bool,
+    pub selected_operator_kind: Option<OperatorKind>,
 
     // Round 1 Shell, Tabs, Split Pane, Table, Catalog/Fleet & M2/M3 States
     pub sidebar_icon_rail: bool,
@@ -1541,12 +1643,24 @@ impl GuiState {
             state_revision: 1,
             reference_now_ms: None,
             update_state: clustivo_types::UpdateState::Idle,
+            update_status: UpdateStatusSnapshot::default(),
             update_progress: None,
             pending_update_relaunch: None,
             update_modal_open: false,
+            update_modal_pending: false,
+            update_restart_confirm_armed: false,
             update_banner_dismissed_version: None,
             update_rollback_notice: None,
             quitting_for_update: false,
+            last_periodic_update_check_ms: 0,
+            keymaps: Vec::new(),
+            wasm_extensions: Vec::new(),
+            watched_kinds: Vec::new(),
+            collapsed_inspector_cards: BTreeSet::new(),
+            inspector_click_outside_close: true,
+            persisted_column_widths: BTreeMap::new(),
+            webhooks_panel_expanded: false,
+            selected_operator_kind: None,
             sidebar_icon_rail: false,
             sidebar_flyout_group: None,
             collapsed_crd_domains: BTreeSet::new(),
@@ -1710,6 +1824,180 @@ impl GuiState {
         }
     }
 
+    /// Returns `true` when another blocking overlay/modal is open (used for F-17 `update_modal_pending` deferral).
+    #[must_use]
+    pub fn has_other_modal_open(&self) -> bool {
+        self.confirm_modal.is_some()
+            || self.palette_mode.is_some()
+            || self.shortcuts_help_open
+            || self.argo_sync_dialog_open
+    }
+
+    /// Opens a deferred F-17 Update modal once all other modals have closed (`F-17.6`).
+    pub fn maybe_flush_pending_update_modal(&mut self) {
+        if self.update_modal_pending && !self.has_other_modal_open() {
+            self.update_modal_pending = false;
+            self.update_modal_open = true;
+            self.update_restart_confirm_armed = false;
+            self.bump_revision();
+        }
+    }
+
+    /// Serializes per-cluster workspace tabs, filter query, column widths, and collapsed cards to JSON (`F-02.6`, `F-03.5`).
+    #[must_use]
+    pub fn export_workspace_state_json(&self) -> String {
+        #[cfg_attr(not(feature = "rune-ui"), allow(unused_mut))]
+        let mut widths = self.persisted_column_widths.clone();
+        #[cfg(feature = "rune-ui")]
+        {
+            for col in [
+                "name",
+                "kind",
+                "cluster",
+                "namespace",
+                "status",
+                "ready",
+                "restarts",
+                "cpu",
+                "memory",
+                "node",
+                "age",
+            ] {
+                if let Some(w) = self.widgets.resources_table.column_width(col) {
+                    widths.insert(col.to_owned(), w);
+                }
+            }
+        }
+        PersistedUiWorkspaceState {
+            tabs: self.workspace_tabs.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            filter_query: self.filter_query.clone(),
+            column_widths: widths,
+            collapsed_inspector_cards: self.collapsed_inspector_cards.iter().cloned().collect(),
+        }
+        .to_json_string()
+    }
+
+    /// Restores per-cluster workspace tabs, filter query, column widths, and collapsed cards from SQLite JSON (`F-02.6`, `F-03.5`).
+    pub fn restore_workspace_state_json(&mut self, raw: &str) -> bool {
+        let Some(parsed) = PersistedUiWorkspaceState::from_json_str(raw) else {
+            return false;
+        };
+        if !parsed.tabs.is_empty() {
+            self.workspace_tabs = parsed.tabs;
+            if self
+                .workspace_tabs
+                .iter()
+                .any(|t| t.id == parsed.active_tab_id)
+            {
+                self.active_tab_id = parsed.active_tab_id;
+            } else if let Some(first) = self.workspace_tabs.first() {
+                self.active_tab_id = first.id.clone();
+            }
+        }
+        if parsed.filter_query != self.filter_query {
+            self.set_filter_query(parsed.filter_query.clone());
+            #[cfg(feature = "rune-ui")]
+            {
+                self.widgets.filter_edit = rune::TextEdit::new(parsed.filter_query);
+            }
+        }
+        self.persisted_column_widths = parsed.column_widths;
+        #[cfg(feature = "rune-ui")]
+        {
+            for (col, w) in &self.persisted_column_widths {
+                self.widgets
+                    .resources_table
+                    .set_column_width(col.clone(), *w);
+            }
+        }
+        self.collapsed_inspector_cards = parsed.collapsed_inspector_cards.into_iter().collect();
+        self.bump_revision();
+        true
+    }
+
+    /// Parses the currently inspected YAML into `inspector.resource_form` and populates form inputs (`F-06.9`).
+    pub fn sync_form_from_inspector_yaml(&mut self) {
+        let kind = self
+            .inspector
+            .key
+            .as_ref()
+            .map(|k| k.kind.kind.as_str())
+            .unwrap_or("");
+        let src = if self.inspector.yaml_editing && !self.inspector.yaml_draft.is_empty() {
+            self.inspector.yaml_draft.as_str()
+        } else {
+            self.inspector.yaml.as_str()
+        };
+        let form = parse_yaml_to_form(src, kind, self.inspector.raw_json.as_ref());
+        #[cfg(feature = "rune-ui")]
+        match &form {
+            StructuredResourceForm::Deployment {
+                replicas,
+                image,
+                container_port,
+                ..
+            } => {
+                self.widgets.form_replicas_edit = rune::TextEdit::new(replicas.to_string());
+                self.widgets.form_image_edit = rune::TextEdit::new(image.clone());
+                self.widgets.form_port_edit = rune::TextEdit::new(container_port.clone());
+            }
+            StructuredResourceForm::Service {
+                service_type,
+                port,
+                target_port,
+                ..
+            } => {
+                self.widgets.form_service_type_edit = rune::TextEdit::new(service_type.clone());
+                self.widgets.form_port_edit = rune::TextEdit::new(port.clone());
+                self.widgets.form_target_port_edit = rune::TextEdit::new(target_port.clone());
+            }
+            StructuredResourceForm::Ingress {
+                host,
+                path,
+                service_port,
+                ..
+            } => {
+                self.widgets.form_host_edit = rune::TextEdit::new(host.clone());
+                self.widgets.form_path_edit = rune::TextEdit::new(path.clone());
+                self.widgets.form_port_edit = rune::TextEdit::new(service_port.clone());
+            }
+            StructuredResourceForm::ConfigMap { .. }
+            | StructuredResourceForm::Unsupported { .. } => {}
+        }
+        self.inspector.resource_form = form;
+    }
+
+    /// Formats the active inspected YAML respecting `export_neat_yaml` (`ExportFormat::NeatYaml`, `F-06.10`).
+    #[must_use]
+    pub fn format_inspector_yaml_for_export(&self, yaml_source: &str) -> String {
+        let fmt = if self.inspector.export_neat_yaml {
+            clustivo_types::ExportFormat::NeatYaml
+        } else if self.inspector.strip_managed_fields {
+            clustivo_types::ExportFormat::CleanYaml
+        } else {
+            clustivo_types::ExportFormat::RawYaml
+        };
+        let raw_opt = if self.inspector.yaml_editing {
+            None
+        } else {
+            self.inspector.raw_json.as_ref()
+        };
+        clustivo_core::format_resource_export(yaml_source, raw_opt, fmt)
+            .unwrap_or_else(|_| yaml_source.to_owned())
+    }
+
+    /// Evaluates YAML syntax validation with >50k-char debounced deferral (`F-06.3`).
+    pub fn run_yaml_validation(&mut self, yaml: &str, force: bool, now_ms: i64) {
+        if !force && yaml.len() > LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES {
+            self.inspector.yaml_validation_deferred = true;
+            self.inspector.yaml_last_edit_ms = now_ms;
+            return;
+        }
+        self.inspector.yaml_validation_deferred = false;
+        self.inspector.yaml_validation_error = validate_yaml_syntax(yaml);
+    }
+
     /// Synchronizes the active workspace tab metadata with `active_view` / `active_kind`.
     pub fn sync_active_tab(&mut self) {
         let title = if self.active_view == ActiveView::Workloads {
@@ -1815,7 +2103,9 @@ impl GuiState {
                     && self.update_banner_dismissed_version.as_deref()
                         != Some(info.latest_version.as_str())
             }
-            clustivo_types::UpdateState::StagedReady { .. } => true,
+            clustivo_types::UpdateState::Downloading(_)
+            | clustivo_types::UpdateState::Verifying { .. }
+            | clustivo_types::UpdateState::StagedReady { .. } => true,
             clustivo_types::UpdateState::ExternallyManaged {
                 release: Some(info),
                 ..
@@ -2173,6 +2463,11 @@ impl GuiState {
         self.inspector.file_browser.path = "/".to_owned();
         self.inspector.ego_graph = None;
         self.inspector.sa_kubeconfig_yaml = None;
+        self.inspector.conflict_merge = None;
+        self.inspector.yaml_validation_error = None;
+        self.inspector.yaml_validation_deferred = false;
+        self.inspector.diff_sub_mode = DiffSubMode::ManifestDiff;
+        self.sync_form_from_inspector_yaml();
 
         #[cfg(feature = "rune-ui")]
         self.widgets.inspector_pane.set_open(true);
@@ -2677,8 +2972,25 @@ impl GuiState {
                     },
                 });
             }
+            "webhooks" | "wh" | "admission" => {
+                self.active_view = ActiveView::Workloads;
+                self.webhooks_panel_expanded = true;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectWebhooks { cluster_id: cid });
+                }
+            }
+            "operators" | "ops" => {
+                self.active_view = ActiveView::Workloads;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectOperators { cluster_id: cid });
+                }
+            }
             "updates" | "update" => {
-                self.update_modal_open = true;
+                if self.has_other_modal_open() {
+                    self.update_modal_pending = true;
+                } else {
+                    self.update_modal_open = true;
+                }
                 cmds.push(CoreCommand::CheckForUpdates { force: true });
             }
             "settings" => {
@@ -2695,6 +3007,15 @@ impl GuiState {
                                 .contains(&needle)
                     }) {
                         let cid = cid.clone();
+                        let prev_kind = self.active_kind.clone();
+                        for prev_cid in self.active_table_clusters() {
+                            if prev_cid != cid {
+                                cmds.push(CoreCommand::UnwatchResourceKind {
+                                    cluster_id: prev_cid,
+                                    kind: prev_kind.clone(),
+                                });
+                            }
+                        }
                         self.select_cluster_local(cid.clone());
                         cmds.push(CoreCommand::ConnectCluster { cluster_id: cid });
                     } else {
@@ -2712,10 +3033,23 @@ impl GuiState {
                             .any(|sn| sn.eq_ignore_ascii_case(other))
                 });
                 if let Some(kind) = found {
+                    let prev_kind = self.active_kind.clone();
+                    let cluster_ids = self.active_table_clusters();
+                    if prev_kind.canonical_key() != kind.canonical_key() {
+                        for cid in &cluster_ids {
+                            cmds.push(CoreCommand::UnwatchResourceKind {
+                                cluster_id: cid.clone(),
+                                kind: prev_kind.clone(),
+                            });
+                        }
+                    }
                     self.active_view = ActiveView::Workloads;
                     self.active_kind = kind.clone();
-                    let cluster_ids = self.active_table_clusters();
                     if !cluster_ids.is_empty() {
+                        self.watched_kinds = cluster_ids
+                            .iter()
+                            .map(|c| (c.clone(), kind.clone()))
+                            .collect();
                         cmds.push(CoreCommand::WatchResourceKind {
                             cluster_ids,
                             kind,
@@ -2745,10 +3079,23 @@ impl GuiState {
             .into_iter()
             .find(|k| k.plural.eq_ignore_ascii_case(plural))
             .unwrap_or(fallback);
+        let prev_kind = self.active_kind.clone();
+        let cluster_ids = self.active_table_clusters();
+        if prev_kind.canonical_key() != kind.canonical_key() {
+            for cid in &cluster_ids {
+                cmds.push(CoreCommand::UnwatchResourceKind {
+                    cluster_id: cid.clone(),
+                    kind: prev_kind.clone(),
+                });
+            }
+        }
         self.active_view = ActiveView::Workloads;
         self.active_kind = kind.clone();
-        let cluster_ids = self.active_table_clusters();
         if !cluster_ids.is_empty() {
+            self.watched_kinds = cluster_ids
+                .iter()
+                .map(|c| (c.clone(), kind.clone()))
+                .collect();
             cmds.push(CoreCommand::WatchResourceKind {
                 cluster_ids,
                 kind,
@@ -3274,7 +3621,25 @@ impl GuiState {
                 if is_current || !self.inspector.open {
                     self.inspector.key = Some(key);
                     self.inspector.yaml = yaml.clone();
-                    if !self.inspector.yaml_editing {
+                    if let Some(cm) = &mut self.inspector.conflict_merge {
+                        cm.latest_live_yaml = yaml.clone();
+                        let left_live = cm.latest_live_yaml.clone();
+                        let right_mine = cm.user_edited_yaml.clone();
+                        self.inspector.diff_title = "3-Way Conflict Merge (409)".to_owned();
+                        self.inspector.diff_left_label = "Latest Live".to_owned();
+                        self.inspector.diff_right_label = "Your Edited Draft".to_owned();
+                        self.inspector.diff_left = left_live.clone();
+                        self.inspector.diff_right = right_mine.clone();
+                        #[cfg(feature = "rune-ui")]
+                        {
+                            let file_diff = rune_kit::diff::FileDiff::from_texts(
+                                "409-conflict-merge.yaml",
+                                &left_live,
+                                &right_mine,
+                            );
+                            self.widgets.yaml_diff.set_files(vec![file_diff]);
+                        }
+                    } else if !self.inspector.yaml_editing {
                         self.inspector.yaml_draft = yaml;
                         #[cfg(feature = "rune-ui")]
                         {
@@ -3285,6 +3650,7 @@ impl GuiState {
                     self.inspector.triage = triage;
                     self.inspector.used_by = used_by;
                     self.inspector.raw_json = Some(raw_json);
+                    self.sync_form_from_inspector_yaml();
                 }
             }
             CoreEvent::SecretRevealed { key, decoded_keys } => {
@@ -3821,10 +4187,32 @@ impl GuiState {
                 self.mcp_status = Some(st);
             }
             CoreEvent::UpdateStateChanged(state) => {
-                self.update_state = *state;
+                let next = *state;
+                if matches!(
+                    next,
+                    clustivo_types::UpdateState::Error { .. }
+                        | clustivo_types::UpdateState::Unavailable { .. }
+                        | clustivo_types::UpdateState::Idle
+                ) {
+                    self.quitting_for_update = false;
+                    self.update_restart_confirm_armed = false;
+                }
+                self.update_state = next.clone();
+                self.update_status.state = next;
             }
             CoreEvent::UpdateStatusSnapshot(snap) => {
-                self.update_state = snap.state;
+                let snap = *snap;
+                if matches!(
+                    snap.state,
+                    clustivo_types::UpdateState::Error { .. }
+                        | clustivo_types::UpdateState::Unavailable { .. }
+                        | clustivo_types::UpdateState::Idle
+                ) {
+                    self.quitting_for_update = false;
+                    self.update_restart_confirm_armed = false;
+                }
+                self.update_state = snap.state.clone();
+                self.update_status = snap;
             }
             CoreEvent::UpdateDownloadProgress(progress) => {
                 self.update_progress = Some(progress);
@@ -3835,18 +4223,113 @@ impl GuiState {
             } => {
                 self.pending_update_relaunch = Some((handoff_path, active_sessions_warning));
             }
-            // Round 2 placeholder arms (full GUI wiring lands in Wave 4 / R2-D1 & R2-D2)
-            CoreEvent::WasmExtensionsListed { .. }
-            | CoreEvent::KeymapsLoaded { .. }
-            | CoreEvent::TrafficOverlayReady { .. }
-            | CoreEvent::LocalDriftDiffReady { .. }
-            | CoreEvent::WebhooksReady { .. }
-            | CoreEvent::OperatorsReady { .. }
-            | CoreEvent::UiWorkspaceStateLoaded { .. } => {}
+            CoreEvent::WasmExtensionsListed { extensions } => {
+                self.wasm_extensions = extensions;
+            }
+            CoreEvent::KeymapsLoaded { bindings } => {
+                self.keymaps = bindings;
+            }
+            CoreEvent::TrafficOverlayReady { cluster_id, edges } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.traffic_edges = edges;
+            }
+            CoreEvent::LocalDriftDiffReady {
+                cluster_id,
+                entries,
+            } => {
+                let first_pair = entries.first().map(|e| {
+                    (
+                        e.live_yaml.clone().unwrap_or_default(),
+                        e.local_yaml.clone(),
+                        e.name.clone(),
+                    )
+                });
+                let count = entries.len();
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.local_drift_entries = entries;
+                self.inspector.local_drift_selected_idx = if count > 0 { Some(0) } else { None };
+                if let Some((live, local, name)) = first_pair {
+                    self.inspector.diff_title = format!("Local Drift: {name}");
+                    self.inspector.diff_left_label = "Live Cluster".to_owned();
+                    self.inspector.diff_right_label = "Local Manifest".to_owned();
+                    self.inspector.diff_left = live.clone();
+                    self.inspector.diff_right = local.clone();
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        let file_diff = rune_kit::diff::FileDiff::from_texts(
+                            format!("drift-{name}.yaml"),
+                            &live,
+                            &local,
+                        );
+                        self.widgets.yaml_diff.set_files(vec![file_diff]);
+                    }
+                }
+            }
+            CoreEvent::WebhooksReady { cluster_id, report } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.webhook_report = Some(report);
+            }
+            CoreEvent::OperatorsReady {
+                cluster_id,
+                summaries,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.operator_summaries = summaries;
+            }
+            CoreEvent::UiWorkspaceStateLoaded {
+                cluster_id,
+                state_json,
+            } => {
+                if self.active_cluster.as_ref() == Some(&cluster_id)
+                    && let Some(json) = state_json
+                {
+                    let _ = self.restore_workspace_state_json(&json);
+                }
+            }
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }
             CoreEvent::Error(err) => {
+                // F-17.4: Always clear quitting_for_update on backend error so tray-close behavior stays intact.
+                if self.quitting_for_update {
+                    self.quitting_for_update = false;
+                    self.update_restart_confirm_armed = false;
+                }
+                // F-06.4: Trigger 3-way conflict merge diff on 409 Conflict / resourceVersion mismatch.
+                let is_conflict = err.kind == ErrorKind::Conflict
+                    || err.message.contains("409")
+                    || err.message.contains("resourceVersion")
+                    || err.message.to_ascii_lowercase().contains("conflict");
+                if is_conflict
+                    && self.inspector.key.is_some()
+                    && !self.inspector.yaml_draft.is_empty()
+                {
+                    let base = self.inspector.yaml.clone();
+                    let mine = self.inspector.yaml_draft.clone();
+                    let live = base.clone();
+                    self.inspector.conflict_merge = Some(ConflictMergeState {
+                        base_yaml: base,
+                        user_edited_yaml: mine.clone(),
+                        latest_live_yaml: live.clone(),
+                        error_message: err.message.clone(),
+                    });
+                    self.inspector.tab = InspectorTab::Diff;
+                    self.inspector.diff_sub_mode = DiffSubMode::ManifestDiff;
+                    self.inspector.diff_title = "3-Way Conflict Merge (409)".to_owned();
+                    self.inspector.diff_left_label = "Latest Live".to_owned();
+                    self.inspector.diff_right_label = "Your Edited Draft".to_owned();
+                    self.inspector.diff_left = live.clone();
+                    self.inspector.diff_right = mine.clone();
+                    #[cfg(feature = "rune-ui")]
+                    {
+                        let file_diff = rune_kit::diff::FileDiff::from_texts(
+                            "409-conflict-merge.yaml",
+                            &live,
+                            &mine,
+                        );
+                        self.widgets.yaml_diff.set_files(vec![file_diff]);
+                    }
+                }
                 self.status_message = err.to_string();
                 self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
             }
@@ -4457,5 +4940,465 @@ mod tests {
             remove_filter_chip("status = Running restarts > 0 ip : 10.244", 1),
             "status = Running ip : 10.244"
         );
+    }
+
+    #[test]
+    fn r2_d1_k9s_unwatch_webhooks_operators_and_updater_error_reset() {
+        let mut state = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        state.select_cluster_local(cid.clone());
+
+        // Switching kind via :deploy emits UnwatchResourceKind(Pod) before WatchResourceKind(Deployment)
+        let cmds = state.execute_k9s_command(":deploy").expect(":deploy");
+        assert!(
+            cmds.iter().any(|c| matches!(
+                c,
+                CoreCommand::UnwatchResourceKind { cluster_id, kind }
+                    if cluster_id == &cid && kind.kind == "Pod"
+            )),
+            "expected UnwatchResourceKind for previous Pod watch"
+        );
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::WatchResourceKind { kind, .. } if kind.kind == "Deployment"
+        )));
+
+        // :webhooks and :operators dispatch InspectWebhooks / InspectOperators
+        let wh_cmds = state.execute_k9s_command(":webhooks").expect(":webhooks");
+        assert!(wh_cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::InspectWebhooks { cluster_id } if cluster_id == &cid
+        )));
+        let op_cmds = state.execute_k9s_command(":operators").expect(":operators");
+        assert!(op_cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::InspectOperators { cluster_id } if cluster_id == &cid
+        )));
+
+        // F-17.4: quitting_for_update resets to false on UpdateState::Error AND CoreEvent::Error
+        state.quitting_for_update = true;
+        state.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Error {
+                message: "handoff failed".to_owned(),
+            },
+        )));
+        assert!(!state.quitting_for_update);
+
+        state.quitting_for_update = true;
+        state.apply_core_event(CoreEvent::Error(AppError::internal("network dropped")));
+        assert!(!state.quitting_for_update);
+
+        // UpdateStatusSnapshot hydrates install_origin, timestamps, and signing_warning
+        let snap = UpdateStatusSnapshot {
+            state: clustivo_types::UpdateState::UpToDate {
+                current_version: "0.1.0".to_owned(),
+                checked_at_epoch_ms: Some(1_735_000_000_000),
+                from_cache: true,
+            },
+            install_origin: clustivo_types::InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            last_checked_epoch_ms: Some(1_735_000_000_000),
+            next_check_epoch_ms: Some(1_735_043_200_000),
+            signing_warning: Some("Ad-hoc signature detected".to_owned()),
+        };
+        state.apply_core_event(CoreEvent::UpdateStatusSnapshot(Box::new(snap)));
+        assert_eq!(
+            state.update_status.signing_warning.as_deref(),
+            Some("Ad-hoc signature detected")
+        );
+        assert_eq!(
+            state.update_status.next_check_epoch_ms,
+            Some(1_735_043_200_000)
+        );
+    }
+
+    #[test]
+    fn r2_d1_bidirectional_form_yaml_neat_export_cross_refs_and_409_conflict() {
+        let deploy_yaml = r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-api
+  namespace: payments
+  uid: abc-123
+  resourceVersion: "42"
+  generation: 3
+  creationTimestamp: "2026-01-01T00:00:00Z"
+spec:
+  replicas: 2
+  template:
+    spec:
+      serviceAccountName: payments-sa
+      containers:
+        - name: api
+          image: ghcr.io/org/payments:v1
+          ports:
+            - containerPort: 8080
+          envFrom:
+            - configMapRef:
+                name: payments-config
+          env:
+            - name: LOG_LEVEL
+              value: "info"
+            - name: DB_PASS
+              valueFrom:
+                secretKeyRef:
+                  name: payments-secret
+                  key: password
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: payments-pvc
+status:
+  availableReplicas: 2
+"#;
+
+        // 1. Clickable YAML cross-resource jump links
+        let refs = extract_yaml_cross_refs(deploy_yaml);
+        assert!(
+            refs.iter()
+                .any(|r| r.target_kind == "ServiceAccount" && r.name == "payments-sa")
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.target_kind == "ConfigMap" && r.name == "payments-config")
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.target_kind == "Secret" && r.name == "payments-secret")
+        );
+        assert!(
+            refs.iter()
+                .any(|r| r.target_kind == "PersistentVolumeClaim" && r.name == "payments-pvc")
+        );
+
+        // 2. Bidirectional Form <-> YAML sync
+        let mut form = parse_yaml_to_form(deploy_yaml, "Deployment", None);
+        if let StructuredResourceForm::Deployment {
+            replicas,
+            image,
+            container_port,
+            env_pairs,
+            ..
+        } = &mut form
+        {
+            assert_eq!(*replicas, 2);
+            assert_eq!(image, "ghcr.io/org/payments:v1");
+            assert_eq!(container_port, "8080");
+            *replicas = 5;
+            *image = "ghcr.io/org/payments:v2".to_owned();
+            env_pairs.push(("REGION".to_owned(), "us-east-1".to_owned()));
+        } else {
+            panic!("expected Deployment form");
+        }
+        let synced = apply_form_to_yaml(deploy_yaml, &form);
+        assert!(synced.contains("replicas: 5"));
+        assert!(synced.contains("image: ghcr.io/org/payments:v2"));
+        assert!(synced.contains("name: REGION"));
+        assert!(validate_yaml_syntax(&synced).is_none());
+
+        // 3. >50k-char debounced YAML validation
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let huge_yaml = format!("{deploy_yaml}# {}\n", "x".repeat(52_000));
+        state.run_yaml_validation(&huge_yaml, false, 1_000);
+        assert!(state.inspector.yaml_validation_deferred);
+        state.run_yaml_validation(&huge_yaml, true, 1_600);
+        assert!(!state.inspector.yaml_validation_deferred);
+        assert!(state.inspector.yaml_validation_error.is_none());
+
+        // 4. Clean GitOps Neat YAML export strips status/uid/resourceVersion/generation/creationTimestamp
+        state.inspector.export_neat_yaml = true;
+        let neat = state.format_inspector_yaml_for_export(deploy_yaml);
+        assert!(!neat.contains("resourceVersion:"));
+        assert!(!neat.contains("creationTimestamp:"));
+        assert!(!neat.contains("availableReplicas:"));
+        assert!(neat.contains("payments-api"));
+
+        // 5. 409 Conflict triggers 3-way conflict merge state & ResourceFullLoaded updates latest_live
+        let key = ObjectKey {
+            cluster_id: ClusterId::from("dev"),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("payments".to_owned()),
+            name: "payments-api".to_owned(),
+            uid: ResourceUid::from("uid-1"),
+        };
+        state.inspector.open = true;
+        state.inspector.key = Some(key.clone());
+        state.inspector.yaml = deploy_yaml.to_owned();
+        state.inspector.yaml_draft = synced.clone();
+        state.apply_core_event(CoreEvent::Error(AppError::new(
+            ErrorKind::Conflict,
+            "409 Conflict: resourceVersion mismatch",
+        )));
+        assert!(state.inspector.conflict_merge.is_some());
+        assert_eq!(state.inspector.tab, InspectorTab::Diff);
+
+        state.apply_core_event(CoreEvent::ResourceFullLoaded {
+            key,
+            yaml: "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 4\n".to_owned(),
+            triage: None,
+            used_by: Vec::new(),
+            raw_json: serde_json::json!({}),
+        });
+        assert!(
+            state
+                .inspector
+                .conflict_merge
+                .as_ref()
+                .expect("conflict merge")
+                .latest_live_yaml
+                .contains("replicas: 4")
+        );
+    }
+
+    #[test]
+    fn r2_d1_webhooks_operators_workspace_state_and_log_timestamp_sync() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("staging");
+        state.select_cluster_local(cid.clone());
+
+        // Hydrate Admission Webhooks report
+        state.apply_core_event(CoreEvent::WebhooksReady {
+            cluster_id: cid.clone(),
+            report: WebhookAuditReport {
+                cluster_id: cid.clone(),
+                entries: vec![clustivo_types::WebhookAuditEntry {
+                    config_name: "kyverno-resource-validating-webhook".to_owned(),
+                    webhook_name: "validate.kyverno.svc".to_owned(),
+                    kind: clustivo_types::WebhookKind::ValidatingWebhookConfiguration,
+                    failure_policy: "Fail".to_owned(),
+                    service_name: Some("kyverno-svc".to_owned()),
+                    service_exists: true,
+                    ready_endpoints: 0,
+                    risk: clustivo_types::WebhookRiskLevel::Critical,
+                    finding: "failurePolicy: Fail with 0 ready endpoints".to_owned(),
+                    ..Default::default()
+                }],
+                critical_count: 1,
+                warning_count: 0,
+                scanned_at_epoch_ms: 1_735_000_000_000,
+            },
+        });
+        assert_eq!(
+            state.clusters[&cid]
+                .webhook_report
+                .as_ref()
+                .map(|r| r.critical_count),
+            Some(1)
+        );
+
+        // Hydrate Ecosystem Operator micro-views
+        state.apply_core_event(CoreEvent::OperatorsReady {
+            cluster_id: cid.clone(),
+            summaries: vec![OperatorMicroViewSummary {
+                operator: OperatorKind::KubeVirt,
+                display_name: "KubeVirt".to_owned(),
+                detected_crds: vec!["virtualmachines.kubevirt.io".to_owned()],
+                total_resources: 2,
+                healthy_count: 2,
+                unhealthy_count: 0,
+                health: HealthLevel::Healthy,
+                summary: "2 VMs running".to_owned(),
+                rows: Vec::new(),
+            }],
+        });
+        assert_eq!(state.clusters[&cid].operator_summaries.len(), 1);
+        assert_eq!(
+            state.clusters[&cid].operator_summaries[0].operator,
+            OperatorKind::KubeVirt
+        );
+
+        // SQLite UI workspace state round-trip (tabs, filter, column widths, collapsed cards)
+        state.open_new_workspace_tab();
+        state.set_filter_query("status != Running".to_owned());
+        state
+            .persisted_column_widths
+            .insert("name".to_owned(), 280.0);
+        state
+            .collapsed_inspector_cards
+            .insert("external_links".to_owned());
+        let json = state.export_workspace_state_json();
+
+        let mut restored = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        restored.select_cluster_local(cid.clone());
+        restored.apply_core_event(CoreEvent::UiWorkspaceStateLoaded {
+            cluster_id: cid,
+            state_json: Some(json),
+        });
+        assert_eq!(restored.workspace_tabs.len(), 2);
+        assert_eq!(restored.filter_query, "status != Running");
+        assert_eq!(restored.persisted_column_widths.get("name"), Some(&280.0));
+        assert!(
+            restored
+                .collapsed_inspector_cards
+                .contains("external_links")
+        );
+
+        // RFC3339 log timestamp parser for Time-Cursor Log Sync (F-10.8)
+        let ts_ms = parse_log_timestamp_epoch_ms("2026-12-19T21:05:12.250Z").expect("valid ts");
+        let ts_ms_2 = parse_log_timestamp_epoch_ms("2026-12-19T21:05:42.250Z").expect("valid ts");
+        assert_eq!(ts_ms_2 - ts_ms, 30_000);
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn r2_d1_gui_action_command_dispatches_and_update_deferral_gate() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid_a = ClusterId::from(STAGING_CLUSTER_ID);
+        let cid_b = ClusterId::from(PROD_CLUSTER_ID);
+        gui.select_cluster_local(cid_a.clone());
+
+        let mut tx = rune::Tx::default();
+
+        // 1. CloseTerminalTab dispatches CoreCommand::CloseTerminal & removes tab
+        let sid = TerminalSessionId::new("debug:staging:node-1");
+        gui.terminal.sessions.push(TerminalTabMeta {
+            session_id: sid.clone(),
+            title: "node-debug (node-1)".to_owned(),
+            kind_badge: "node".to_owned(),
+            context_label: STAGING_CLUSTER_ID.to_owned(),
+        });
+        gui.terminal.active_session_id = Some(sid.clone());
+        let cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::CloseTerminalTab(sid.clone()),
+        );
+        assert!(cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::CloseTerminal { session_id } if session_id == &sid
+        )));
+        assert!(gui.terminal.sessions.is_empty());
+
+        // 2. SelectCluster dispatches UnwatchResourceKind + LoadUiWorkspaceState
+        let cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(cid_b.clone()),
+        );
+        assert!(cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::UnwatchResourceKind { cluster_id, .. } if cluster_id == &cid_a
+        )));
+        assert!(cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::LoadUiWorkspaceState { cluster_id } if cluster_id == &cid_b
+        )));
+
+        // 3. ToggleLogFollow (pause) dispatches CoreCommand::StopLogStream
+        let log_sid = clustivo_types::LogStreamId::new("logs:prod:api");
+        gui.logs.follow = true;
+        gui.logs.active_stream_id = Some(log_sid.clone());
+        let cmds = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ToggleLogFollow);
+        assert!(cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::StopLogStream { stream_id } if stream_id == &log_sid
+        )));
+
+        // 4. AddKeymapEntry updates gui.keymaps and dispatches CoreCommand::SaveKeymaps
+        let cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AddKeymapEntry {
+                action: "toggle_dock".to_owned(),
+                chord: "ctrl+shift+j".to_owned(),
+            },
+        );
+        assert_eq!(gui.keymaps.len(), 1);
+        assert!(cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::SaveKeymaps { bindings } if bindings.len() == 1
+        )));
+
+        // 5. CancelUpdate dispatches CoreCommand::CancelUpdate
+        let cmds = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::CancelUpdate);
+        assert!(
+            cmds.iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::CancelUpdate))
+        );
+
+        // 6. Queued update_modal_pending deferral when another modal is open
+        gui.shortcuts_help_open = true;
+        let _ = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::OpenUpdateModal);
+        assert!(!gui.update_modal_open);
+        assert!(gui.update_modal_pending);
+        let _ = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ToggleShortcutsHelp);
+        assert!(!gui.shortcuts_help_open);
+        assert!(gui.update_modal_open);
+        assert!(!gui.update_modal_pending);
+
+        // 7. Active-session restart confirmation gate requires 2 clicks when terminal is open
+        gui.terminal.sessions.push(TerminalTabMeta {
+            session_id: TerminalSessionId::new("local:1"),
+            title: "shell".to_owned(),
+            kind_badge: "local".to_owned(),
+            context_label: "prod".to_owned(),
+        });
+        let first_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyStagedUpdate);
+        assert!(
+            first_cmds.is_empty(),
+            "first click should arm confirmation gate"
+        );
+        assert!(gui.update_restart_confirm_armed);
+        assert!(!gui.quitting_for_update);
+        let second_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyStagedUpdate);
+        assert!(
+            second_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::ApplyStagedUpdate))
+        );
+        assert!(gui.quitting_for_update);
+
+        // 8. Opening a Secret in Inspector auto-dispatches InspectTlsCerts
+        let secret_key = ObjectKey {
+            cluster_id: cid_a.clone(),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                short_names: vec!["sec".to_owned()],
+                category: ResourceCategory::Config,
+            },
+            namespace: Some("default".to_owned()),
+            name: "tls-cert".to_owned(),
+            uid: ResourceUid::from("sec-1"),
+        };
+        let sec_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenInspector {
+                key: secret_key,
+                tab: InspectorTab::Overview,
+            },
+        );
+        assert!(
+            sec_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::InspectTlsCerts { .. }))
+        );
+
+        // 9. PatchNodeTaintsLabels dispatched cleanly for non-prod cluster
+        gui.select_cluster_local(cid_a.clone());
+        gui.inspector.key = Some(ObjectKey {
+            cluster_id: cid_a.clone(),
+            kind: ResourceKindRef::node(),
+            namespace: None,
+            name: "worker-1".to_owned(),
+            uid: ResourceUid::from("node-1"),
+        });
+        gui.widgets.node_label_key_edit = rune::TextEdit::new("pool");
+        gui.widgets.node_label_val_edit = rune::TextEdit::new("gpu");
+        let patch_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::SubmitNodeLabelAdd);
+        assert!(patch_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::PatchNodeTaintsLabels { node_name, patch, .. }
+                if node_name == "worker-1" && patch.add_labels.get("pool").map(String::as_str) == Some("gpu")
+        )));
     }
 }
