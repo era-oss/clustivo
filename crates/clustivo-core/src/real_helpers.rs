@@ -24,7 +24,7 @@ use clustivo_types::{
 use serde_json::Value;
 
 use crate::mcp::McpDataSource;
-use crate::safety::SafetyGuard;
+use crate::safety::{REDACTED_MARKER, SafetyGuard, is_sensitive_key};
 
 /// Returns current Unix epoch time in milliseconds.
 #[must_use]
@@ -334,18 +334,53 @@ pub fn secret_entries_to_updates_and_removals(
     Ok((updates, remove_keys))
 }
 
-/// Returns a copy of `snapshot` with all Kubernetes `Secret` payloads redacted prior to SQLite
-/// snapshot storage or external inspection.
+/// Returns a copy of `snapshot` with all Kubernetes `Secret` payloads, sensitive annotations
+/// (including `kubectl.kubernetes.io/last-applied-configuration`), and `extra_columns` redacted
+/// prior to SQLite snapshot storage or external inspection (`SEC-08`).
 #[must_use]
 pub fn redact_snapshot_for_storage(snapshot: &ClusterSnapshot) -> ClusterSnapshot {
     let mut copy = snapshot.clone();
     for records in copy.resources_by_kind.values_mut() {
         for rec in records.iter_mut() {
+            let is_secret = rec.key.kind.kind.eq_ignore_ascii_case("Secret");
             if let Some(ref json_val) = rec.summary_json {
                 rec.summary_json = Some(SafetyGuard::redact_json_secrets(json_val));
             }
+            for (k, v) in &mut rec.annotations {
+                if k == "kubectl.kubernetes.io/last-applied-configuration" {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(v) {
+                        *v = SafetyGuard::redact_json_secrets(&parsed).to_string();
+                    } else {
+                        *v = REDACTED_MARKER.to_owned();
+                    }
+                } else if is_sensitive_key(k) {
+                    *v = REDACTED_MARKER.to_owned();
+                } else if is_secret {
+                    *v = SafetyGuard::redact_text_secrets(v);
+                }
+            }
+            for (k, v) in &mut rec.extra_columns {
+                if is_sensitive_key(k) {
+                    *v = REDACTED_MARKER.to_owned();
+                } else {
+                    *v = SafetyGuard::redact_text_secrets(v);
+                }
+            }
         }
     }
+    copy
+}
+
+/// Returns a copy of `detail` with `manifest_yaml`, `user_values_yaml`, `default_values_yaml`,
+/// and `computed_values_yaml` unconditionally redacted via [`SafetyGuard::redact_yaml_secrets`]
+/// (`SEC-10`).
+#[must_use]
+pub fn redact_helm_release_detail(detail: &HelmReleaseDetail) -> HelmReleaseDetail {
+    let mut copy = detail.clone();
+    copy.manifest_yaml = SafetyGuard::redact_yaml_secrets(&copy.manifest_yaml);
+    copy.user_values_yaml = SafetyGuard::redact_yaml_secrets(&copy.user_values_yaml);
+    copy.default_values_yaml = SafetyGuard::redact_yaml_secrets(&copy.default_values_yaml);
+    copy.computed_values_yaml = SafetyGuard::redact_yaml_secrets(&copy.computed_values_yaml);
     copy
 }
 
@@ -531,23 +566,18 @@ fn strip_managed_fields_in_place(value: &mut Value) {
 
 /// Formats a Kubernetes manifest in [`ExportFormat::RawYaml`], [`ExportFormat::CleanYaml`],
 /// [`ExportFormat::NeatYaml`] (via `clustivo_k8s::codec::strip_neat_gitops_yaml`), or
-/// [`ExportFormat::Json`], always redacting `Secret` data (`F-06.10`).
+/// [`ExportFormat::Json`], always redacting `Secret` data and sensitive fields (`F-06.10`, `SEC-10`).
 pub fn format_resource_export(
     yaml: &str,
     raw_json: Option<&Value>,
     format: ExportFormat,
 ) -> Result<String, AppError> {
     if let Some(json_val) = raw_json {
-        let is_secret = json_val.get("kind").and_then(Value::as_str) == Some("Secret");
-        let mut safe_val = if is_secret {
-            SafetyGuard::redact_json_secrets(json_val)
-        } else {
-            json_val.clone()
-        };
+        let mut safe_val = SafetyGuard::redact_json_secrets(json_val);
         return match format {
             ExportFormat::RawYaml => {
-                if !yaml.trim().is_empty() && !is_secret {
-                    Ok(yaml.to_owned())
+                if !yaml.trim().is_empty() {
+                    Ok(SafetyGuard::redact_yaml_secrets(yaml))
                 } else {
                     json_to_yaml(&safe_val)
                 }
@@ -557,8 +587,8 @@ pub fn format_resource_export(
                 json_to_yaml(&safe_val)
             }
             ExportFormat::NeatYaml => {
-                let source_yaml = if !yaml.trim().is_empty() && !is_secret {
-                    yaml.to_owned()
+                let source_yaml = if !yaml.trim().is_empty() {
+                    SafetyGuard::redact_yaml_secrets(yaml)
                 } else {
                     json_to_yaml(&safe_val)?
                 };
@@ -568,11 +598,7 @@ pub fn format_resource_export(
         };
     }
 
-    let safe_yaml = if yaml.lines().any(|l| l.trim() == "kind: Secret") {
-        SafetyGuard::redact_yaml_secrets(yaml)
-    } else {
-        yaml.to_owned()
-    };
+    let safe_yaml = SafetyGuard::redact_yaml_secrets(yaml);
 
     match format {
         ExportFormat::RawYaml => Ok(safe_yaml),
@@ -580,6 +606,7 @@ pub fn format_resource_export(
             let mut docs = parse_yaml_documents(&safe_yaml)?;
             let mut out = Vec::with_capacity(docs.len());
             for doc in &mut docs {
+                *doc = SafetyGuard::redact_json_secrets(doc);
                 strip_managed_fields_in_place(doc);
                 out.push(json_to_yaml(doc)?.trim_end().to_owned());
             }
@@ -587,7 +614,10 @@ pub fn format_resource_export(
         }
         ExportFormat::NeatYaml => strip_neat_gitops_yaml(&safe_yaml),
         ExportFormat::Json => {
-            let docs = parse_yaml_documents(&safe_yaml)?;
+            let docs: Vec<Value> = parse_yaml_documents(&safe_yaml)?
+                .into_iter()
+                .map(|doc| SafetyGuard::redact_json_secrets(&doc))
+                .collect();
             if docs.len() == 1 {
                 Ok(serde_json::to_string_pretty(&docs[0])?)
             } else {

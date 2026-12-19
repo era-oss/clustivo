@@ -10,8 +10,8 @@ use std::time::Duration;
 use clustivo_core::CoreBackend;
 #[cfg(feature = "rune-ui")]
 use clustivo_platform::{
-    StandardPaths, copy_to_clipboard, copy_to_clipboard_with_auto_clear, open_external_url,
-    validate_external_url, write_export_file_atomic,
+    copy_to_clipboard, copy_to_clipboard_with_auto_clear, open_external_url, validate_external_url,
+    write_export_file_atomic,
 };
 #[cfg(feature = "rune-ui")]
 use clustivo_types::{
@@ -353,10 +353,7 @@ pub fn apply_action_local(
 
 #[cfg(feature = "rune-ui")]
 fn default_export_path(filename: &str) -> std::path::PathBuf {
-    let base = StandardPaths::resolve()
-        .map(|p| p.data_dir.join("exports"))
-        .unwrap_or_else(|_| std::env::temp_dir().join("clustivo-exports"));
-    base.join(filename)
+    crate::state::default_export_path(filename)
 }
 
 #[cfg(feature = "rune-ui")]
@@ -367,13 +364,27 @@ fn perform_clipboard_copy(
     sensitive: bool,
     live_os_io: bool,
 ) {
-    gui.last_clipboard_text = Some(content.to_owned());
+    // Never retain sensitive secret values in long-lived GUI state (`SEC-16`).
+    if sensitive {
+        gui.last_clipboard_text = None;
+    } else {
+        gui.last_clipboard_text = Some(content.to_owned());
+    }
     if live_os_io {
         let res = if sensitive {
             if tokio::runtime::Handle::try_current().is_ok() {
                 copy_to_clipboard_with_auto_clear(content, Duration::from_secs(30)).map(|_| ())
             } else {
-                copy_to_clipboard(content)
+                copy_to_clipboard(content).map(|()| {
+                    drop(
+                        std::thread::Builder::new()
+                            .name("clustivo-clipboard-clear".to_owned())
+                            .spawn(|| {
+                                std::thread::sleep(Duration::from_secs(30));
+                                drop(copy_to_clipboard(""));
+                            }),
+                    );
+                })
             }
         } else {
             copy_to_clipboard(content)
@@ -945,7 +956,25 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::SubmitConfirmModal => {
             if let Ok(Some(cmd)) = gui.submit_confirm_modal() {
-                cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                if let CoreCommand::OpenTerminal {
+                    ref session_id,
+                    target: TerminalTarget::NodeDebugShell { ref node_name, .. },
+                    ..
+                } = cmd
+                {
+                    gui.terminal.active_session_id = Some(session_id.clone());
+                    gui.terminal.target_label = format!("node-debug ({node_name})");
+                    gui.bottom_dock_open = true;
+                    gui.bottom_dock_tab = BottomDockTab::Terminal;
+                    gui.bump_revision();
+                    cmds.push((
+                        TaskSlot::Terminal(session_id.clone()),
+                        SpawnPolicy::ReplacePrevious,
+                        cmd,
+                    ));
+                } else {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
             }
             gui.maybe_flush_pending_update_modal();
         }
@@ -1128,9 +1157,9 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::OpenTerminalForPod { key } => {
             if let Some(reason) =
-                gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, false)
+                gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true)
             {
-                gui.push_toast(GuiToastLevel::Warn, "RBAC", reason);
+                gui.push_toast(GuiToastLevel::Warn, "SafetyGuard / RBAC", reason);
             } else {
                 let ns = key
                     .namespace
@@ -1208,26 +1237,30 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::OpenNodeDebugShell { node_name } => {
             if let Some(cid) = gui.active_cluster.clone() {
-                let session_id = TerminalSessionId::new(format!("debug:{cid}:{node_name}"));
-                gui.terminal.active_session_id = Some(session_id.clone());
-                gui.terminal.target_label = format!("node-debug ({node_name})");
-                gui.bottom_dock_open = true;
-                gui.bottom_dock_tab = BottomDockTab::Terminal;
-                gui.bump_revision();
-                cmds.push((
-                    TaskSlot::Terminal(session_id.clone()),
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::OpenTerminal {
-                        session_id,
-                        target: TerminalTarget::NodeDebugShell {
-                            cluster_id: cid,
-                            node_name,
-                            image: "nicolaka/netshoot:latest".to_owned(),
-                            confirmation_name: None,
-                        },
-                        size: TerminalSize::default(),
-                    },
-                ));
+                let gate_reason = gui
+                    .action_gate_reason(Some(&cid), RbacPerm::MutateWorkloads, true)
+                    .or_else(|| gui.action_gate_reason(Some(&cid), RbacPerm::ExecPods, true));
+                if let Some(reason) = gate_reason {
+                    gui.push_toast(GuiToastLevel::Warn, "SafetyGuard / RBAC", reason);
+                } else if let Ok(Some(cmd)) =
+                    gui.request_mutation(ConfirmActionKind::OpenNodeDebugShell {
+                        cluster_id: cid,
+                        node_name: node_name.clone(),
+                        image: "nicolaka/netshoot:latest".to_owned(),
+                    })
+                    && let CoreCommand::OpenTerminal { ref session_id, .. } = cmd
+                {
+                    gui.terminal.active_session_id = Some(session_id.clone());
+                    gui.terminal.target_label = format!("node-debug ({node_name})");
+                    gui.bottom_dock_open = true;
+                    gui.bottom_dock_tab = BottomDockTab::Terminal;
+                    gui.bump_revision();
+                    cmds.push((
+                        TaskSlot::Terminal(session_id.clone()),
+                        SpawnPolicy::ReplacePrevious,
+                        cmd,
+                    ));
+                }
             }
         }
         GuiAction::SelectTerminalTab(session_id) => {
@@ -1806,7 +1839,7 @@ pub fn apply_action_local_with_io(
             ));
         }
         GuiAction::ToggleClusterReadOnly(cid) => {
-            let entry = gui.config.cluster_overrides.entry(cid.clone()).or_default();
+            let entry = gui.config.cluster_override_or_inferred_mut(&cid);
             entry.read_only = !entry.read_only;
             let locked = entry.read_only;
             if let Some(cs) = gui.clusters.get_mut(&cid) {
@@ -2587,17 +2620,23 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::ExportSaKubeconfig => {
             if let Some(key) = gui.inspector.key.clone() {
-                let ns = key.namespace.unwrap_or_else(|| "default".to_owned());
-                cmds.push((
-                    TaskSlot::ResourceInspect,
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::ExportServiceAccountKubeconfig {
-                        cluster_id: key.cluster_id,
-                        namespace: ns,
-                        service_account: key.name,
-                        expiration_seconds: 3600,
-                    },
-                ));
+                if let Some(reason) =
+                    gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+                {
+                    gui.push_toast(GuiToastLevel::Warn, "SafetyGuard / RBAC", reason);
+                } else {
+                    let ns = key.namespace.unwrap_or_else(|| "default".to_owned());
+                    cmds.push((
+                        TaskSlot::ResourceInspect,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::ExportServiceAccountKubeconfig {
+                            cluster_id: key.cluster_id,
+                            namespace: ns,
+                            service_account: key.name,
+                            expiration_seconds: 3600,
+                        },
+                    ));
+                }
             }
         }
 
@@ -2664,9 +2703,9 @@ pub fn apply_action_local_with_io(
         }
         GuiAction::AttachPodTerminal { key } => {
             if let Some(reason) =
-                gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, false)
+                gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true)
             {
-                gui.push_toast(GuiToastLevel::Warn, "RBAC", reason);
+                gui.push_toast(GuiToastLevel::Warn, "SafetyGuard / RBAC", reason);
             } else {
                 let ns = key
                     .namespace
@@ -2707,9 +2746,12 @@ pub fn apply_action_local_with_io(
             }
         }
         GuiAction::AttachDebugContainer { key } => {
-            if let Some(reason) =
-                gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true)
-            {
+            let gate_reason = gui
+                .action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true)
+                .or_else(|| {
+                    gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+                });
+            if let Some(reason) = gate_reason {
                 gui.push_toast(GuiToastLevel::Warn, "SafetyGuard / RBAC", reason);
             } else {
                 let image = {
@@ -2721,19 +2763,17 @@ pub fn apply_action_local_with_io(
                     }
                 };
                 let target_container = gui.terminal.selected_container.clone();
-                cmds.push((
-                    TaskSlot::Mutation,
-                    SpawnPolicy::AlwaysRun,
-                    CoreCommand::AttachEphemeralContainer {
-                        key,
-                        spec: EphemeralContainerSpec {
-                            name: format!("debug-{}", now_epoch_ms() % 10_000),
-                            image,
-                            target_container,
-                            command: vec!["/bin/sh".to_owned()],
-                        },
-                    },
-                ));
+                let spec = EphemeralContainerSpec {
+                    name: format!("debug-{}", now_epoch_ms() % 10_000),
+                    image,
+                    target_container,
+                    command: vec!["/bin/sh".to_owned()],
+                };
+                if let Ok(Some(cmd)) =
+                    gui.request_mutation(ConfirmActionKind::AttachEphemeralContainer { key, spec })
+                {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
             }
         }
         GuiAction::ResizeTerminal { cols, rows } => {
@@ -3767,7 +3807,7 @@ pub fn apply_action_local_with_io(
             cluster_id,
             profile_id,
         } => {
-            let entry = gui.config.cluster_overrides.entry(cluster_id).or_default();
+            let entry = gui.config.cluster_override_or_inferred_mut(&cluster_id);
             entry.network_profile_id = profile_id;
             gui.settings_dirty = true;
             gui.push_toast(
@@ -3784,7 +3824,7 @@ pub fn apply_action_local_with_io(
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
             let display_name = gui.cluster_display_name(&cluster_id);
-            let entry = gui.config.cluster_overrides.entry(cluster_id).or_default();
+            let entry = gui.config.cluster_override_or_inferred_mut(&cluster_id);
             entry.ca_bundle_path = cleaned.clone();
             gui.settings_dirty = false;
             cmds.push((

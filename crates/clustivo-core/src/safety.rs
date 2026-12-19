@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use clustivo_platform::LocalStore;
 use clustivo_types::{
     AppConfig, AppError, ClusterCatalogEntry, ClusterEnvironment, ClusterId, ClusterUserSettings,
-    CoreCommand,
+    CoreCommand, TerminalTarget,
 };
 use serde_json::Value;
 
@@ -39,6 +39,10 @@ pub enum MutationAction {
     DrainNode,
     EvictPod,
     SecretEdit,
+    NodeDebugShell,
+    PodExec,
+    PodAttach,
+    ExportServiceAccountKubeconfig,
     HelmInstall,
     HelmUpgrade,
     HelmRollback,
@@ -61,6 +65,10 @@ impl MutationAction {
             Self::DrainNode => "drain_node",
             Self::EvictPod => "evict_pod",
             Self::SecretEdit => "secret_edit",
+            Self::NodeDebugShell => "node_debug_shell",
+            Self::PodExec => "pod_exec",
+            Self::PodAttach => "pod_attach",
+            Self::ExportServiceAccountKubeconfig => "export_service_account_kubeconfig",
             Self::HelmInstall => "helm_install",
             Self::HelmUpgrade => "helm_upgrade",
             Self::HelmRollback => "helm_rollback",
@@ -90,6 +98,22 @@ impl MutationAction {
             CoreCommand::DrainNode { options, .. } if !options.dry_run => Some(Self::DrainNode),
             CoreCommand::EvictPod { .. } => Some(Self::EvictPod),
             CoreCommand::PatchSecretData { .. } => Some(Self::SecretEdit),
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::NodeDebugShell { .. },
+                ..
+            } => Some(Self::NodeDebugShell),
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::PodExec { .. },
+                ..
+            } => Some(Self::PodExec),
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::PodAttach { .. },
+                ..
+            }
+            | CoreCommand::AttachPod { .. } => Some(Self::PodAttach),
+            CoreCommand::ExportServiceAccountKubeconfig { .. } => {
+                Some(Self::ExportServiceAccountKubeconfig)
+            }
             CoreCommand::RolloutPause { .. }
             | CoreCommand::RolloutResume { .. }
             | CoreCommand::RolloutRollback { .. }
@@ -123,6 +147,7 @@ impl MutationAction {
             Self::DeleteResource { force: false }
             | Self::DrainNode
             | Self::HelmUninstall
+            | Self::NodeDebugShell
             | Self::ApplyYaml {
                 force_conflicts: true,
             } => is_production,
@@ -134,6 +159,9 @@ impl MutationAction {
             | Self::CordonNode
             | Self::EvictPod
             | Self::SecretEdit
+            | Self::PodExec
+            | Self::PodAttach
+            | Self::ExportServiceAccountKubeconfig
             | Self::HelmInstall
             | Self::HelmUpgrade
             | Self::HelmRollback
@@ -257,6 +285,7 @@ impl SafetyGuard {
             return Ok(());
         };
 
+        let yaml_name_owned: Option<String>;
         let (resource_name, confirmation_name) = match cmd {
             CoreCommand::DeleteResource {
                 key,
@@ -277,6 +306,31 @@ impl SafetyGuard {
                 confirmation_name,
                 ..
             } => (Some(release_name.as_str()), confirmation_name.as_deref()),
+            CoreCommand::OpenTerminal {
+                target:
+                    TerminalTarget::NodeDebugShell {
+                        node_name,
+                        confirmation_name,
+                        ..
+                    },
+                ..
+            } => (Some(node_name.as_str()), confirmation_name.as_deref()),
+            CoreCommand::ApplyYaml {
+                cluster_id,
+                yaml,
+                confirmation_name,
+                ..
+            } => {
+                yaml_name_owned = extract_yaml_object_name(yaml);
+                let expected = if confirmation_name.is_some()
+                    && yaml_name_owned.as_deref() == confirmation_name.as_deref()
+                {
+                    yaml_name_owned.as_deref()
+                } else {
+                    Some(cluster_id.as_str())
+                };
+                (expected, confirmation_name.as_deref())
+            }
             CoreCommand::ScaleWorkload { key, .. } | CoreCommand::RolloutRestart { key } => {
                 (Some(key.name.as_str()), None)
             }
@@ -308,21 +362,15 @@ impl SafetyGuard {
                 action.as_str()
             )));
         }
-        if Self::is_effective_production(cluster_id, config)
-            && matches!(
-                action,
-                MutationAction::DeleteResource { .. }
-                    | MutationAction::ForceFinalize
-                    | MutationAction::DrainNode
-                    | MutationAction::HelmUninstall
-            )
-            && let Some(expected) = resource_name
-            && confirmation_name != Some(expected)
-        {
-            return Err(AppError::confirmation_required(format!(
-                "type `{expected}` to confirm `{}` in Production cluster `{cluster_id}`",
-                action.as_str()
-            )));
+        let is_prod = Self::is_effective_production(cluster_id, config);
+        if action.is_high_risk_in(is_prod) {
+            let expected = resource_name.unwrap_or(cluster_id.as_str());
+            if confirmation_name != Some(expected) {
+                return Err(AppError::confirmation_required(format!(
+                    "type `{expected}` to confirm `{}` in cluster `{cluster_id}`",
+                    action.as_str()
+                )));
+            }
         }
         Ok(())
     }
@@ -381,65 +429,31 @@ impl SafetyGuard {
     }
 
     /// Redacts secret values inside a YAML manifest or diff string (`kind: Secret`
-    /// `data:`/`stringData:` sections and inline credential key/value lines).
+    /// `data:`/`stringData:` sections, flow mappings, multi-line block scalars, PEM blocks,
+    /// `last-applied-configuration`, and inline credential key/value lines).
     #[must_use]
     pub fn redact_yaml_secrets(yaml: &str) -> String {
-        let mut out = Vec::new();
-        let mut is_secret_doc = false;
-        let mut secret_block_indent: Option<usize> = None;
+        let lines: Vec<&str> = yaml.lines().collect();
+        let mut out = Vec::with_capacity(lines.len());
 
-        for line in yaml.lines() {
-            let trimmed = line.trim();
-            if trimmed == "---" {
-                is_secret_doc = false;
-                secret_block_indent = None;
-                out.push(line.to_owned());
-                continue;
+        // Split by `---` document boundaries so we can pre-scan each document for `kind: Secret`
+        // (catching `data:` / `stringData:` even when written BEFORE `kind: Secret`).
+        let mut doc_start = 0_usize;
+        while doc_start < lines.len() {
+            let mut doc_end = doc_start;
+            while doc_end < lines.len() && !is_yaml_doc_separator(lines[doc_end]) {
+                doc_end += 1;
             }
+            let doc_lines = &lines[doc_start..doc_end];
+            let is_secret_doc = doc_lines.iter().any(|l| is_secret_kind_line(l));
+            redact_yaml_doc_lines(doc_lines, is_secret_doc, &mut out);
 
-            let indent = line.len().saturating_sub(line.trim_start().len());
-            if let Some(block_indent) = secret_block_indent {
-                if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= block_indent {
-                    secret_block_indent = None;
-                } else if let Some((key_part, _)) = trimmed.split_once(':') {
-                    let prefix = &line[..indent];
-                    out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
-                    continue;
-                } else {
-                    out.push(line.to_owned());
-                    continue;
-                }
+            if doc_end < lines.len() {
+                out.push(lines[doc_end].to_owned());
+                doc_start = doc_end + 1;
+            } else {
+                break;
             }
-
-            if trimmed.eq_ignore_ascii_case("kind: Secret")
-                || trimmed.eq_ignore_ascii_case("kind: \"Secret\"")
-                || trimmed.eq_ignore_ascii_case("kind: 'Secret'")
-            {
-                is_secret_doc = true;
-                out.push(line.to_owned());
-                continue;
-            }
-
-            if is_secret_doc && (trimmed == "data:" || trimmed == "stringData:") {
-                secret_block_indent = Some(indent);
-                out.push(line.to_owned());
-                continue;
-            }
-
-            if let Some((key_part, val_part)) = trimmed.split_once(':') {
-                let key_clean = key_part.trim().trim_matches('"').trim_matches('\'');
-                let val_trimmed = val_part.trim();
-                if is_sensitive_key(key_clean)
-                    && !val_trimmed.is_empty()
-                    && !val_trimmed.starts_with('#')
-                {
-                    let prefix = &line[..indent];
-                    out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
-                    continue;
-                }
-            }
-
-            out.push(line.to_owned());
         }
 
         let mut joined = out.join("\n");
@@ -449,38 +463,37 @@ impl SafetyGuard {
         joined
     }
 
-    /// Scrubs YAML secrets, bearer tokens, JWTs, and common API token formats from free-form text
-    /// before sending to AI models, MCP clients, or persisting to audit logs.
+    /// Scrubs YAML secrets, PEM private key blocks, bearer/basic auth headers, JWTs,
+    /// and common API token formats from free-form text (including compact JSON, env
+    /// assignments, and query strings) before sending to AI models, MCP clients, or audit logs.
     #[must_use]
     pub fn redact_text_secrets(text: &str) -> String {
         let yaml_scrubbed = Self::redact_yaml_secrets(text);
         let mut out_lines = Vec::new();
+        let mut in_pem_block = false;
+
         for line in yaml_scrubbed.lines() {
-            let scrubbed_words: Vec<String> = line
-                .split(' ')
-                .map(|token| {
-                    let clean = token.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
-                    if looks_like_inline_secret_token(clean) {
-                        REDACTED_MARKER.to_owned()
-                    } else {
-                        token.to_owned()
-                    }
-                })
-                .collect();
-            let mut joined = scrubbed_words.join(" ");
-            // Scrub `Bearer <anything>` case-insensitively
-            let lower = joined.to_ascii_lowercase();
-            if let Some(idx) = lower.find("bearer ") {
-                let after = idx + "bearer ".len();
-                let end = joined[after..]
-                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ','))
-                    .map_or(joined.len(), |rel| after + rel);
-                if end > after {
-                    joined.replace_range(after..end, REDACTED_MARKER);
+            if is_pem_private_key_begin(line) {
+                in_pem_block = true;
+                out_lines.push(REDACTED_MARKER.to_owned());
+                if is_pem_private_key_end(line) {
+                    in_pem_block = false;
                 }
+                continue;
             }
-            out_lines.push(joined);
+            if in_pem_block {
+                if is_pem_private_key_end(line) {
+                    in_pem_block = false;
+                }
+                out_lines.push(REDACTED_MARKER.to_owned());
+                continue;
+            }
+
+            let scrubbed_auth = scrub_all_http_auth_schemes(line);
+            let scrubbed_tokens = scrub_delimited_secret_tokens(&scrubbed_auth);
+            out_lines.push(scrubbed_tokens);
         }
+
         let mut res = out_lines.join("\n");
         if text.ends_with('\n') {
             res.push('\n');
@@ -576,6 +589,59 @@ impl SafetyGuard {
                 format!("Pod/{}", key.display_qualified()),
                 format!("{summary} (container={}, image={})", spec.name, spec.image),
             ),
+            CoreCommand::OpenTerminal {
+                target:
+                    TerminalTarget::NodeDebugShell {
+                        node_name, image, ..
+                    },
+                ..
+            } => (
+                format!("Node/{node_name}"),
+                format!("{summary} (image={image})"),
+            ),
+            CoreCommand::OpenTerminal {
+                target:
+                    TerminalTarget::PodExec {
+                        namespace,
+                        pod,
+                        container,
+                        ..
+                    },
+                ..
+            } => (
+                format!("Pod/{namespace}/{pod}"),
+                format!("{summary} (container={container})"),
+            ),
+            CoreCommand::OpenTerminal {
+                target:
+                    TerminalTarget::PodAttach {
+                        namespace,
+                        pod,
+                        container,
+                        ..
+                    },
+                ..
+            }
+            | CoreCommand::AttachPod {
+                namespace,
+                pod,
+                container,
+                ..
+            } => (
+                format!("Pod/{namespace}/{pod}"),
+                format!("{summary} (container={container})"),
+            ),
+            CoreCommand::ExportServiceAccountKubeconfig {
+                namespace,
+                service_account,
+                expiration_seconds,
+                ..
+            } => (
+                format!("ServiceAccount/{namespace}/{service_account}"),
+                format!(
+                    "{summary} (expiration_seconds={expiration_seconds}, token={REDACTED_MARKER})"
+                ),
+            ),
             CoreCommand::HelmInstall(spec) => (
                 format!("HelmRelease/{}/{}", spec.namespace, spec.release_name),
                 Self::redact_yaml_secrets(summary),
@@ -648,9 +714,9 @@ fn redact_object_leaves(value: &Value) -> Value {
     }
 }
 
-fn is_sensitive_key(key: &str) -> bool {
-    let lower = key.to_ascii_lowercase();
-    matches!(
+pub(crate) fn is_sensitive_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    if matches!(
         lower.as_str(),
         "password"
             | "passwd"
@@ -663,11 +729,358 @@ fn is_sensitive_key(key: &str) -> bool {
             | "apikey"
             | "secret"
             | "secret_key"
+            | "secretkey"
             | "private_key"
+            | "privatekey"
             | "authorization"
             | "bearer"
+            | "cookie"
+            | "set-cookie"
             | "aws_secret_access_key"
-    )
+            | "tls.key"
+            | "client-key-data"
+            | "ssh-privatekey"
+            | ".dockerconfigjson"
+            | ".dockercfg"
+            | "kubeconfig"
+            | "database_url"
+            | "connection_string"
+            | "signing_key"
+            | "master_key"
+            | "x-api-key"
+    ) {
+        return true;
+    }
+    lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("private_key")
+        || lower.contains("private-key")
+        || lower.contains("privatekey")
+        || lower.contains("secret_key")
+        || lower.contains("secret-key")
+        || lower.contains("secretkey")
+        || lower.contains("api_key")
+        || lower.contains("api-key")
+        || lower.contains("apikey")
+        || lower.contains("access_token")
+        || lower.contains("refresh_token")
+        || lower.contains("id_token")
+        || lower.contains("client_secret")
+        || lower.contains("auth_token")
+        || lower.contains("bearer_token")
+        || lower.contains("signing_key")
+        || lower.contains("master_key")
+        || lower.contains("database_url")
+        || lower.contains("connection_string")
+        || lower.ends_with("_secret")
+        || lower.ends_with("-secret")
+        || lower.ends_with("_token")
+        || lower.ends_with("-token")
+        || lower.ends_with(".key")
+}
+
+fn strip_optional_diff_marker(line: &str) -> (&str, &str) {
+    if let Some(rest) = line.strip_prefix('+')
+        && !rest.starts_with("++")
+    {
+        return ("+", rest);
+    }
+    if let Some(rest) = line.strip_prefix('-')
+        && !rest.starts_with("--")
+    {
+        return ("-", rest);
+    }
+    ("", line)
+}
+
+fn is_yaml_doc_separator(line: &str) -> bool {
+    let (_, body) = strip_optional_diff_marker(line);
+    body.trim() == "---"
+}
+
+fn is_secret_kind_line(line: &str) -> bool {
+    let (_, body) = strip_optional_diff_marker(line);
+    let trimmed = body.trim();
+    trimmed.eq_ignore_ascii_case("kind: Secret")
+        || trimmed.eq_ignore_ascii_case("kind: \"Secret\"")
+        || trimmed.eq_ignore_ascii_case("kind: 'Secret'")
+}
+
+fn is_yaml_block_scalar_indicator(val: &str) -> bool {
+    let t = val.trim();
+    t.starts_with('|') || t.starts_with('>')
+}
+
+fn is_pem_private_key_begin(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper.contains("-----BEGIN ") && upper.contains("PRIVATE KEY-----")
+}
+
+fn is_pem_private_key_end(line: &str) -> bool {
+    let upper = line.to_ascii_uppercase();
+    upper.contains("-----END ") && upper.contains("PRIVATE KEY-----")
+}
+
+fn redact_last_applied_value(raw_val: &str) -> String {
+    let trimmed = raw_val.trim();
+    if trimmed.is_empty() {
+        return REDACTED_MARKER.to_owned();
+    }
+    // Unwrap YAML single/double-quoted JSON string when present.
+    let candidate = if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
+        trimmed[1..trimmed.len() - 1].replace("''", "'")
+    } else if trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2 {
+        serde_json::from_str::<String>(trimmed)
+            .unwrap_or_else(|_| trimmed[1..trimmed.len() - 1].to_owned())
+    } else {
+        trimmed.to_owned()
+    };
+    if let Ok(parsed) = serde_json::from_str::<Value>(&candidate) {
+        let redacted = SafetyGuard::redact_json_secrets(&parsed);
+        let serialized = redacted.to_string();
+        serde_json::to_string(&serialized).unwrap_or_else(|_| REDACTED_MARKER.to_owned())
+    } else {
+        REDACTED_MARKER.to_owned()
+    }
+}
+
+fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<String>) {
+    let mut secret_block_indent: Option<usize> = None;
+    let mut redacted_scalar_indent: Option<usize> = None;
+    let mut in_pem_block = false;
+
+    for &line in doc_lines {
+        let (diff_prefix, body) = strip_optional_diff_marker(line);
+        let trimmed = body.trim();
+        let indent = body.len().saturating_sub(body.trim_start().len());
+        let prefix = format!("{diff_prefix}{}", &body[..indent]);
+
+        if is_pem_private_key_begin(body) {
+            in_pem_block = true;
+            out.push(format!("{prefix}{REDACTED_MARKER}"));
+            if is_pem_private_key_end(body) {
+                in_pem_block = false;
+            }
+            continue;
+        }
+        if in_pem_block {
+            if is_pem_private_key_end(body) {
+                in_pem_block = false;
+            }
+            out.push(format!("{prefix}{REDACTED_MARKER}"));
+            continue;
+        }
+
+        if let Some(scalar_indent) = redacted_scalar_indent {
+            if trimmed.is_empty() || indent > scalar_indent {
+                if !trimmed.is_empty() {
+                    out.push(format!("{prefix}{REDACTED_MARKER}"));
+                } else {
+                    out.push(line.to_owned());
+                }
+                continue;
+            }
+            redacted_scalar_indent = None;
+        }
+
+        if let Some(block_indent) = secret_block_indent {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= block_indent {
+                secret_block_indent = None;
+            } else if trimmed.is_empty() || trimmed.starts_with('#') {
+                out.push(line.to_owned());
+                continue;
+            } else if let Some((key_part, val_part)) = trimmed.split_once(':') {
+                out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                if is_yaml_block_scalar_indicator(val_part) {
+                    redacted_scalar_indent = Some(indent);
+                }
+                continue;
+            } else {
+                // Multi-line continuation inside Secret `data:` / `stringData:` must never leak.
+                out.push(format!("{prefix}{REDACTED_MARKER}"));
+                continue;
+            }
+        }
+
+        if is_secret_doc && let Some((key_part, val_part)) = trimmed.split_once(':') {
+            let key_clean = key_part.trim().trim_matches('"').trim_matches('\'');
+            if key_clean == "data" || key_clean == "stringData" {
+                let val_trimmed = val_part.trim();
+                if val_trimmed.is_empty() || val_trimmed.starts_with('#') {
+                    secret_block_indent = Some(indent);
+                    out.push(line.to_owned());
+                    continue;
+                }
+                // Flow mapping (`data: { password: "secret" }`) or inline value
+                if val_trimmed != "{}" && val_trimmed != "null" && val_trimmed != "~" {
+                    out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                    if is_yaml_block_scalar_indicator(val_trimmed) {
+                        redacted_scalar_indent = Some(indent);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        if let Some((key_part, val_part)) = trimmed.split_once(':') {
+            let key_clean = key_part.trim().trim_matches('"').trim_matches('\'');
+            let val_trimmed = val_part.trim();
+            if key_clean == "kubectl.kubernetes.io/last-applied-configuration" {
+                if is_yaml_block_scalar_indicator(val_trimmed) {
+                    out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                    redacted_scalar_indent = Some(indent);
+                } else {
+                    let redacted_val = redact_last_applied_value(val_trimmed);
+                    out.push(format!("{prefix}{key_part}: {redacted_val}"));
+                }
+                continue;
+            }
+            if is_sensitive_key(key_clean)
+                && !val_trimmed.is_empty()
+                && !val_trimmed.starts_with('#')
+            {
+                out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                if is_yaml_block_scalar_indicator(val_trimmed) {
+                    redacted_scalar_indent = Some(indent);
+                }
+                continue;
+            }
+        }
+
+        out.push(line.to_owned());
+    }
+}
+
+fn scrub_all_http_auth_schemes(line: &str) -> String {
+    let mut out = line.to_owned();
+    for scheme in ["bearer ", "basic "] {
+        let mut search_from = 0_usize;
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let Some(rel_idx) = lower[search_from..].find(scheme) else {
+                break;
+            };
+            let idx = search_from + rel_idx;
+            let after = idx + scheme.len();
+            if after >= out.len() {
+                break;
+            }
+            let end = out[after..]
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '"' | '\'' | ',' | ';' | ')' | ']' | '}' | '&' | '\\' | '<' | '>'
+                        )
+                })
+                .map_or(out.len(), |rel| after + rel);
+            if end > after {
+                if &out[after..end] != REDACTED_MARKER {
+                    out.replace_range(after..end, REDACTED_MARKER);
+                    search_from = after + REDACTED_MARKER.len();
+                } else {
+                    search_from = end;
+                }
+            } else {
+                search_from = after;
+            }
+        }
+    }
+    out
+}
+
+fn is_secret_delimiter(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            '=' | ':'
+                | '"'
+                | '\''
+                | '&'
+                | '?'
+                | ','
+                | ';'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+        )
+}
+
+fn scrub_delimited_secret_tokens(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut prev_key: Option<String> = None;
+    let mut last_delim: Option<char> = None;
+    let mut idx = 0_usize;
+
+    while idx < line.len() {
+        let Some(ch) = line[idx..].chars().next() else {
+            break;
+        };
+        if is_secret_delimiter(ch) {
+            out.push(ch);
+            if matches!(ch, '=' | ':') {
+                last_delim = Some(ch);
+            } else if !ch.is_whitespace() && !matches!(ch, '"' | '\'') {
+                prev_key = None;
+                last_delim = Some(ch);
+            }
+            idx += ch.len_utf8();
+            continue;
+        }
+
+        let start = idx;
+        while let Some(c) = line[idx..].chars().next() {
+            if is_secret_delimiter(c) {
+                break;
+            }
+            idx += c.len_utf8();
+        }
+        let tok = &line[start..idx];
+
+        let should_redact_by_key = matches!(last_delim, Some('=' | ':'))
+            && prev_key.as_deref().is_some_and(is_sensitive_key)
+            && !tok.is_empty()
+            && tok != REDACTED_MARKER
+            && tok != "null"
+            && tok != "true"
+            && tok != "false";
+
+        if looks_like_inline_secret_token(tok) || should_redact_by_key {
+            out.push_str(REDACTED_MARKER);
+            prev_key = None;
+            last_delim = None;
+        } else {
+            out.push_str(tok);
+            prev_key = Some(tok.to_owned());
+            last_delim = None;
+        }
+    }
+    out
+}
+
+fn extract_yaml_object_name(yaml: &str) -> Option<String> {
+    let mut in_metadata = false;
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        let indent = line.len().saturating_sub(line.trim_start().len());
+        if trimmed == "---" && in_metadata {
+            break;
+        }
+        if indent == 0 {
+            in_metadata = trimmed == "metadata:";
+        } else if in_metadata && let Some(v) = trimmed.strip_prefix("name:") {
+            let name = v.trim().trim_matches('"').trim_matches('\'');
+            if !name.is_empty() {
+                return Some(name.to_owned());
+            }
+        }
+    }
+    None
 }
 
 fn extract_yaml_object_ref(yaml: &str) -> Option<String> {

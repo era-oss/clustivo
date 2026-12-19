@@ -16,6 +16,26 @@ use crate::http_local::http_request;
 
 const OPENCOST_TIMEOUT: Duration = Duration::from_secs(10);
 
+fn percent_encode_query_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Builds the OpenCost `/allocation` query URL with `window` strictly percent-encoded (`SEC-12`).
+#[must_use]
+pub fn build_opencost_allocation_url(base_url: &str, window: &str) -> String {
+    let base_trimmed = base_url.trim().trim_end_matches('/');
+    let encoded_window = percent_encode_query_component(window.trim());
+    format!("{base_trimmed}/allocation?window={encoded_window}&aggregate=namespace&accumulate=true")
+}
+
 /// Fetches OpenCost `/allocation` data when an endpoint is configured and reachable; otherwise
 /// computes honest local-first estimates from `snapshot` + `pricing` (`estimated = true`).
 pub async fn fetch_opencost_allocations(
@@ -42,10 +62,7 @@ pub async fn fetch_opencost_allocations(
         });
 
     if let Some(base) = configured_url {
-        let base_trimmed = base.trim_end_matches('/');
-        let url = format!(
-            "{base_trimmed}/allocation?window={effective_window}&aggregate=namespace&accumulate=true"
-        );
+        let url = build_opencost_allocation_url(&base, effective_window);
         if let Ok(resp) = http_request("GET", &url, &[], None, OPENCOST_TIMEOUT).await
             && (200..300).contains(&resp.status_code)
             && let Ok(parsed) =

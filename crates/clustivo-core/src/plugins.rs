@@ -16,8 +16,9 @@ use clustivo_platform::{PluginsFile, StandardPaths, load_plugins_or_default, sav
 use clustivo_types::{
     AppConfig, AppError, ClusterId, ErrorKind, ObjectKey, PluginActionDef, PluginExecutionResult,
 };
+use tokio::io::AsyncReadExt;
 
-use crate::safety::{MutationAction, SafetyGuard};
+use crate::safety::SafetyGuard;
 
 /// Maximum runtime allowed for a synchronous foreground plugin execution.
 pub const DEFAULT_PLUGIN_TIMEOUT: Duration = Duration::from_secs(60);
@@ -76,7 +77,8 @@ pub fn save_plugins(paths: &StandardPaths, plugins: &[PluginActionDef]) -> Resul
     )
 }
 
-/// Validates a [`PluginActionDef`] to prevent shell injection (`sh -c`, `cmd /c`, etc.).
+/// Validates a [`PluginActionDef`] to prevent shell injection (`sh -c`, `bash -ec`, `cmd /c`,
+/// `env sh -c`, script interpreter one-liners, etc.) (`SEC-06`).
 pub fn validate_plugin(def: &PluginActionDef) -> Result<(), AppError> {
     if def.id.trim().is_empty() {
         return Err(AppError::validation("plugin `id` must not be empty"));
@@ -103,78 +105,210 @@ pub fn validate_plugin(def: &PluginActionDef) -> Result<(), AppError> {
             def.id
         )));
     }
-    let bin_name = std::path::Path::new(cmd)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(cmd)
-        .to_ascii_lowercase();
-    let is_shell_wrapper = matches!(
-        bin_name.as_str(),
-        "sh" | "bash" | "zsh" | "dash" | "fish" | "cmd" | "cmd.exe" | "powershell" | "pwsh"
-    );
-    let has_shell_eval_flag = def.args.iter().any(|a| {
-        let lower = a.trim().to_ascii_lowercase();
-        matches!(
-            lower.as_str(),
-            "-c" | "-lc" | "-ic" | "/c" | "/k" | "-command" | "-encodedcommand"
-        )
-    });
-    if is_shell_wrapper && has_shell_eval_flag {
+
+    let raw_bin = cmd.rsplit(['/', '\\']).next().unwrap_or(cmd).trim();
+    let bin_lower = raw_bin.to_ascii_lowercase();
+    let bin_stem = bin_lower
+        .strip_suffix(".exe")
+        .or_else(|| bin_lower.strip_suffix(".cmd"))
+        .or_else(|| bin_lower.strip_suffix(".bat"))
+        .or_else(|| bin_lower.strip_suffix(".com"))
+        .unwrap_or(&bin_lower);
+
+    let is_disallowed_wrapper_or_interpreter = matches!(
+        bin_stem,
+        "env" | "xargs" | "perl" | "ruby" | "node" | "nodejs" | "osascript" | "python"
+    ) || bin_stem.starts_with("python2")
+        || bin_stem.starts_with("python3");
+
+    if is_disallowed_wrapper_or_interpreter {
         return Err(AppError::validation(format!(
-            "plugin `{}` cannot invoke shell wrapper `{bin_name}` with eval flag; pass executable and explicit `args` instead",
+            "plugin `{}` cannot invoke wrapper or script interpreter `{raw_bin}`; specify the target CLI executable directly",
+            def.id
+        )));
+    }
+
+    let is_posix_shell = matches!(
+        bin_stem,
+        "sh" | "bash" | "zsh" | "dash" | "fish" | "ash" | "ksh" | "csh" | "tcsh"
+    );
+    let is_cmd_shell = bin_stem == "cmd";
+    let is_powershell = matches!(bin_stem, "powershell" | "pwsh");
+
+    if is_posix_shell && def.args.iter().any(|a| is_posix_shell_eval_flag(a)) {
+        return Err(AppError::validation(format!(
+            "plugin `{}` cannot invoke shell wrapper `{raw_bin}` with eval flag; pass executable and explicit `args` instead",
+            def.id
+        )));
+    }
+    if is_cmd_shell && def.args.iter().any(|a| is_cmd_eval_flag(a)) {
+        return Err(AppError::validation(format!(
+            "plugin `{}` cannot invoke shell wrapper `{raw_bin}` with eval flag; pass executable and explicit `args` instead",
+            def.id
+        )));
+    }
+    if is_powershell && def.args.iter().any(|a| is_powershell_eval_flag(a)) {
+        return Err(AppError::validation(format!(
+            "plugin `{}` cannot invoke shell wrapper `{raw_bin}` with eval flag; pass executable and explicit `args` instead",
             def.id
         )));
     }
     Ok(())
 }
 
+fn is_posix_shell_eval_flag(arg: &str) -> bool {
+    let lower = arg.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "-c" | "--command") || lower.starts_with("-c=") {
+        return true;
+    }
+    // Combined short flags like `-ec`, `-xc`, `-lc`, `-ic`, `-ceu`
+    if let Some(short) = lower.strip_prefix('-')
+        && !short.starts_with('-')
+        && !short.is_empty()
+        && short.bytes().all(|b| b.is_ascii_alphabetic())
+        && short.contains('c')
+    {
+        return true;
+    }
+    false
+}
+
+fn is_cmd_eval_flag(arg: &str) -> bool {
+    let lower = arg.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "/c" | "/k" | "/r" | "-c" | "-k" | "-r")
+        || lower.starts_with("/c")
+        || lower.starts_with("/k")
+        || lower.starts_with("/r")
+}
+
+fn is_powershell_eval_flag(arg: &str) -> bool {
+    let lower = arg.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "-c" | "-e" | "-ec" | "-enc" | "-command" | "-encodedcommand" | "/c" | "/e"
+    ) {
+        return true;
+    }
+    let normalized = lower.strip_prefix('/').map_or(lower.as_str(), |_| &lower);
+    if let Some(flag_body) = normalized
+        .strip_prefix('-')
+        .or_else(|| normalized.strip_prefix('/'))
+    {
+        let body = flag_body.strip_prefix('-').unwrap_or(flag_body);
+        if !body.is_empty() && ("command".starts_with(body) || "encodedcommand".starts_with(body)) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Expands `$CONTEXT`, `$NAMESPACE`, `$NAME`, `$KIND`, and `$CONTAINER` placeholders
-/// inside an explicit argument token (never interpreted by a shell).
+/// inside an explicit argument token in a single pass (never re-expanding substituted values
+/// and never interpreted by a shell) (`SEC-06`).
 #[must_use]
 pub fn expand_plugin_arg(template: &str, ctx: &PluginContext) -> String {
-    let mut out = template.to_owned();
-    let pairs: &[(&str, &str)] = &[
-        ("$CONTEXT", ctx.context.as_deref().unwrap_or("")),
+    let placeholders: &[(&str, &str)] = &[
         ("$NAMESPACE", ctx.namespace.as_deref().unwrap_or("")),
+        ("$CONTAINER", ctx.container.as_deref().unwrap_or("")),
+        ("$CONTEXT", ctx.context.as_deref().unwrap_or("")),
         ("$NAME", ctx.name.as_deref().unwrap_or("")),
         ("$KIND", ctx.kind.as_deref().unwrap_or("")),
-        ("$CONTAINER", ctx.container.as_deref().unwrap_or("")),
     ];
-    for (needle, val) in pairs {
-        if out.contains(needle) {
-            out = out.replace(needle, val);
+
+    let mut out = String::with_capacity(template.len());
+    let mut idx = 0_usize;
+    while idx < template.len() {
+        let rest = &template[idx..];
+        if rest.starts_with('$')
+            && let Some((needle, val)) = placeholders.iter().find(|(n, _)| rest.starts_with(*n))
+        {
+            out.push_str(val);
+            idx += needle.len();
+            continue;
         }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        idx += ch.len_utf8();
     }
     out
 }
 
+/// Safely truncates plugin output at or below `max_bytes` on a valid UTF-8 character boundary,
+/// appending a truncation marker without ever panicking on multi-byte characters (`SEC-06`).
+#[must_use]
+pub fn truncate_plugin_output(raw: &str, max_bytes: usize) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_owned();
+    }
+    let mut end = max_bytes.min(raw.len());
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + 16);
+    out.push_str(&raw[..end]);
+    out.push_str("\n...[truncated]");
+    out
+}
+
+async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(r) = reader else {
+        return Ok((Vec::new(), false));
+    };
+    let mut buf = Vec::new();
+    let mut limited = r.take((max_bytes + 1) as u64);
+    limited.read_to_end(&mut buf).await?;
+    let truncated = buf.len() > max_bytes;
+    if truncated {
+        buf.truncate(max_bytes);
+    }
+    Ok((buf, truncated))
+}
+
 /// Executes a validated declarative action plugin with explicit argv and environment variables.
 ///
-/// When `def.confirm` is `true` (indicating a mutating plugin action), enforces [`SafetyGuard`]
-/// global and per-cluster Read-Only locks before spawning.
+/// Enforces [`SafetyGuard`] global and per-cluster Read-Only locks on ALL plugins unless
+/// `def.read_only_safe == true`, and requires explicit caller-supplied `confirmation_name` for
+/// Production `confirm = true` plugins (`SEC-06`).
 pub async fn execute_plugin_action(
     def: &PluginActionDef,
     ctx: &PluginContext,
     config: &AppConfig,
     cluster_id: Option<&ClusterId>,
+    confirmation_name: Option<&str>,
     timeout: Duration,
 ) -> Result<PluginExecutionResult, AppError> {
     validate_plugin(def)?;
 
-    if def.confirm {
-        if let Some(cid) = cluster_id {
-            SafetyGuard::check_mutation_action(
-                MutationAction::ApplyYaml {
-                    force_conflicts: false,
-                },
-                cid,
-                ctx.name.as_deref(),
-                ctx.name.as_deref(),
-                config,
-            )?;
-        } else if config.global_read_only {
+    if !def.read_only_safe {
+        if config.global_read_only {
             return Err(AppError::read_only_blocked(format!(
-                "mutating plugin `{}` blocked: global read-only mode is enabled",
+                "plugin `{}` blocked: global read-only mode is enabled",
+                def.id
+            )));
+        }
+        if let Some(cid) = cluster_id
+            && SafetyGuard::is_effective_read_only(cid, config)
+        {
+            return Err(AppError::read_only_blocked(format!(
+                "plugin `{}` blocked: cluster `{cid}` is in read-only mode",
+                def.id
+            )));
+        }
+    }
+
+    if def.confirm
+        && let Some(cid) = cluster_id
+        && SafetyGuard::is_effective_production(cid, config)
+    {
+        let expected = ctx.name.as_deref().unwrap_or(def.id.as_str());
+        if confirmation_name != Some(expected) {
+            return Err(AppError::confirmation_required(format!(
+                "type `{expected}` to confirm plugin `{}` in Production cluster `{cid}`",
                 def.id
             )));
         }
@@ -190,7 +324,8 @@ pub async fn execute_plugin_action(
     cmd.args(&expanded_args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
 
     if cfg!(target_os = "macos")
         && let Some(path) = resolve_login_shell_path().await
@@ -223,7 +358,7 @@ pub async fn execute_plugin_action(
     }
 
     let started = Instant::now();
-    let child = cmd.spawn().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             AppError::new(
                 ErrorKind::Unsupported,
@@ -251,30 +386,51 @@ pub async fn execute_plugin_action(
         });
     }
 
-    let output = tokio::time::timeout(timeout, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            AppError::new(
-                ErrorKind::Internal,
-                format!("plugin `{}` timed out after {}s", def.id, timeout.as_secs()),
-            )
-        })?
-        .map_err(|err| AppError::internal(format!("plugin `{}` wait error: {err}", def.id)))?;
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
 
-    let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if stdout.len() > MAX_PLUGIN_OUTPUT_BYTES {
-        stdout.truncate(MAX_PLUGIN_OUTPUT_BYTES);
+    let wait_res = tokio::time::timeout(timeout, async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_bounded_stream(child_stdout, MAX_PLUGIN_OUTPUT_BYTES),
+            read_bounded_stream(child_stderr, MAX_PLUGIN_OUTPUT_BYTES),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
+    })
+    .await;
+
+    let ((stdout_bytes, stdout_truncated), (stderr_bytes, stderr_truncated), status) =
+        match wait_res {
+            Ok(Ok(tuple)) => tuple,
+            Ok(Err(err)) => {
+                return Err(AppError::internal(format!(
+                    "plugin `{}` wait error: {err}",
+                    def.id
+                )));
+            }
+            Err(_) => {
+                drop(child.kill().await);
+                return Err(AppError::new(
+                    ErrorKind::Internal,
+                    format!("plugin `{}` timed out after {}s", def.id, timeout.as_secs()),
+                ));
+            }
+        };
+
+    let stdout_raw = String::from_utf8_lossy(&stdout_bytes);
+    let mut stdout = truncate_plugin_output(&stdout_raw, MAX_PLUGIN_OUTPUT_BYTES);
+    if stdout_truncated && !stdout.ends_with("\n...[truncated]") {
         stdout.push_str("\n...[truncated]");
     }
-    if stderr.len() > MAX_PLUGIN_OUTPUT_BYTES {
-        stderr.truncate(MAX_PLUGIN_OUTPUT_BYTES);
+    let stderr_raw = String::from_utf8_lossy(&stderr_bytes);
+    let mut stderr = truncate_plugin_output(&stderr_raw, MAX_PLUGIN_OUTPUT_BYTES);
+    if stderr_truncated && !stderr.ends_with("\n...[truncated]") {
         stderr.push_str("\n...[truncated]");
     }
 
     Ok(PluginExecutionResult {
         plugin_id: def.id.clone(),
-        exit_code: output.status.code().unwrap_or(-1),
+        exit_code: status.code().unwrap_or(-1),
         stdout: SafetyGuard::redact_text_secrets(&stdout),
         stderr: SafetyGuard::redact_text_secrets(&stderr),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),

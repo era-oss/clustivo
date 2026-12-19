@@ -16,6 +16,8 @@ use clustivo_types::{
 };
 use serde_json::Value;
 
+use crate::safety::SafetyGuard;
+
 /// Stable prefix included when the local `trivy` binary is not installed.
 pub const TRIVY_NOT_INSTALLED_CODE: &str = "TrivyNotInstalled";
 
@@ -49,68 +51,80 @@ pub async fn run_trivy_cli_scan(
         .unwrap_or_else(|| std::ffi::OsStr::new("trivy"));
 
     let mut temp_file_path = None;
-    let (args, report_kind, resource_name, image_opt) =
-        if let Some(img) = target_image.map(str::trim).filter(|s| !s.is_empty()) {
-            let format = if include_sbom { "cyclonedx" } else { "json" };
-            let args = vec![
-                "image".to_owned(),
-                "--format".to_owned(),
-                format.to_owned(),
-                "--quiet".to_owned(),
-                img.to_owned(),
-            ];
-            (
-                args,
-                if include_sbom {
-                    SecurityReportKind::SbomReport
-                } else {
-                    SecurityReportKind::TrivyCliImage
-                },
-                img.to_owned(),
-                Some(img.to_owned()),
-            )
-        } else if let Some(yaml) = manifest_yaml.filter(|s| !s.trim().is_empty()) {
-            let seq = TRIVY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let tmp_path = std::env::temp_dir().join(format!(
-                "clustivo-trivy-{}-{now_epoch_ms}-{seq}.yaml",
-                std::process::id(),
-            ));
-            let mut opts = OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path).map_err(|err| {
-                AppError::internal(format!("failed creating temp manifest for trivy: {err}"))
-            })?;
-            if let Err(err) = file.write_all(yaml.as_bytes()).and_then(|()| file.flush()) {
-                drop(file);
-                drop(std::fs::remove_file(&tmp_path));
-                return Err(AppError::internal(format!(
-                    "failed writing temp manifest for trivy: {err}"
-                )));
-            }
-            let args = vec![
-                "config".to_owned(),
-                "--format".to_owned(),
-                "json".to_owned(),
-                "--quiet".to_owned(),
-                tmp_path.display().to_string(),
-            ];
-            temp_file_path = Some(tmp_path);
-            (
-                args,
-                SecurityReportKind::TrivyCliManifest,
-                "manifest-scan".to_owned(),
-                None,
-            )
-        } else {
-            return Err(AppError::validation(
-                "Trivy scan requires either `target_image` or `manifest_yaml`",
-            ));
-        };
+    let (args, report_kind, resource_name, image_opt) = if let Some(img) =
+        target_image.map(str::trim).filter(|s| !s.is_empty())
+    {
+        if img.starts_with('-') || img.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(AppError::validation(format!(
+                "invalid Trivy target image `{img}`: must not start with `-` or contain whitespace/control characters"
+            )));
+        }
+        let format = if include_sbom { "cyclonedx" } else { "json" };
+        let args = vec![
+            "image".to_owned(),
+            "--format".to_owned(),
+            format.to_owned(),
+            "--quiet".to_owned(),
+            "--".to_owned(),
+            img.to_owned(),
+        ];
+        (
+            args,
+            if include_sbom {
+                SecurityReportKind::SbomReport
+            } else {
+                SecurityReportKind::TrivyCliImage
+            },
+            img.to_owned(),
+            Some(img.to_owned()),
+        )
+    } else if let Some(yaml) = manifest_yaml.filter(|s| !s.trim().is_empty()) {
+        let redacted_yaml = SafetyGuard::redact_yaml_secrets(yaml);
+        let seq = TRIVY_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "clustivo-trivy-{}-{now_epoch_ms}-{seq}.yaml",
+            std::process::id(),
+        ));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path).map_err(|err| {
+            AppError::internal(format!("failed creating temp manifest for trivy: {err}"))
+        })?;
+        if let Err(err) = file
+            .write_all(redacted_yaml.as_bytes())
+            .and_then(|()| file.flush())
+        {
+            drop(file);
+            drop(std::fs::remove_file(&tmp_path));
+            return Err(AppError::internal(format!(
+                "failed writing temp manifest for trivy: {err}"
+            )));
+        }
+        let args = vec![
+            "config".to_owned(),
+            "--format".to_owned(),
+            "json".to_owned(),
+            "--quiet".to_owned(),
+            "--".to_owned(),
+            tmp_path.display().to_string(),
+        ];
+        temp_file_path = Some(tmp_path);
+        (
+            args,
+            SecurityReportKind::TrivyCliManifest,
+            "manifest-scan".to_owned(),
+            None,
+        )
+    } else {
+        return Err(AppError::validation(
+            "Trivy scan requires either `target_image` or `manifest_yaml`",
+        ));
+    };
 
     let mut cmd = command_no_window(bin);
     cmd.args(&args)

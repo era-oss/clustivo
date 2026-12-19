@@ -11,19 +11,26 @@
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clustivo_analysis::{TopologyOptions, build_topology, run_sanitizer};
+use clustivo_platform::updater::crypto::Sha256Hasher;
 use clustivo_types::{
-    AppError, ClusterId, ClusterSnapshot, ErrorKind, McpConfig, McpServerState, TopologyLayoutKind,
+    AppError, ClusterId, ClusterSnapshot, ErrorKind, McpConfig, McpServerState, RedactedSecret,
+    ResourceRecord, TopologyLayoutKind,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
 use crate::safety::SafetyGuard;
 
 const MAX_MCP_REQUEST_BYTES: usize = 512 * 1024;
+const MAX_MCP_CONCURRENT_CONNECTIONS: usize = 64;
+const DEFAULT_MCP_IO_TIMEOUT: Duration = Duration::from_secs(10);
+static MCP_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Read-only data provider supplying snapshots & logs to the loopback MCP server.
 pub trait McpDataSource: Send + Sync {
@@ -40,6 +47,7 @@ pub struct LocalMcpServer {
     active_clients: Arc<AtomicU32>,
     request_count: Arc<AtomicU64>,
     last_error: RwLock<Option<String>>,
+    auth_token: RwLock<Option<RedactedSecret>>,
     cancel: RwLock<Option<CancellationToken>>,
 }
 
@@ -68,8 +76,18 @@ impl LocalMcpServer {
             active_clients: Arc::new(AtomicU32::new(0)),
             request_count: Arc::new(AtomicU64::new(0)),
             last_error: RwLock::new(None),
+            auth_token: RwLock::new(None),
             cancel: RwLock::new(None),
         }
+    }
+
+    /// Returns the active bearer authentication token required on MCP HTTP requests (`SEC-13`).
+    #[must_use]
+    pub fn active_auth_token(&self) -> Option<String> {
+        self.auth_token
+            .read()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.expose_secret().to_owned()))
     }
 
     /// Returns the current [`McpServerState`].
@@ -95,6 +113,18 @@ impl LocalMcpServer {
         &self,
         config: McpConfig,
         data_source: Arc<dyn McpDataSource>,
+    ) -> Result<McpServerState, AppError> {
+        self.start_with_io_timeout(config, data_source, DEFAULT_MCP_IO_TIMEOUT)
+            .await
+    }
+
+    /// Starts the localhost-only MCP JSON-RPC 2.0 server with a custom per-connection I/O timeout
+    /// (defaults to 10 seconds in [`Self::start`]; configurable for deterministic timeout tests).
+    pub async fn start_with_io_timeout(
+        &self,
+        config: McpConfig,
+        data_source: Arc<dyn McpDataSource>,
+        io_timeout: Duration,
     ) -> Result<McpServerState, AppError> {
         let bind = config.bind_address.trim();
         if bind != "127.0.0.1" {
@@ -132,6 +162,14 @@ impl LocalMcpServer {
             .map(|a| a.port())
             .unwrap_or(config.port);
 
+        let effective_token = config
+            .auth_token
+            .as_ref()
+            .map(|s| s.expose_secret().trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(generate_session_bearer_token);
+        let auth_secret = Arc::new(RedactedSecret::new(effective_token));
+
         let token = CancellationToken::new();
         if let Ok(mut g) = self.cancel.write() {
             *g = Some(token.clone());
@@ -142,6 +180,9 @@ impl LocalMcpServer {
         if let Ok(mut g) = self.last_error.write() {
             *g = None;
         }
+        if let Ok(mut g) = self.auth_token.write() {
+            *g = Some((*auth_secret).clone());
+        }
         self.bound_port
             .store(u32::from(local_port), Ordering::SeqCst);
         self.running.store(true, Ordering::SeqCst);
@@ -149,13 +190,25 @@ impl LocalMcpServer {
         let active_clients = Arc::clone(&self.active_clients);
         let request_count = Arc::clone(&self.request_count);
         let cfg_arc = Arc::new(config);
+        let conn_semaphore = Arc::new(Semaphore::new(MAX_MCP_CONCURRENT_CONNECTIONS));
 
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = token.cancelled() => break,
                     accepted = listener.accept() => {
-                        let Ok((stream, _peer)) = accepted else {
+                        let Ok((mut stream, _peer)) = accepted else {
+                            continue;
+                        };
+                        let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
+                            drop(
+                                write_http_status_response(
+                                    &mut stream,
+                                    "503 Service Unavailable",
+                                    "{\"error\":\"too many concurrent MCP connections\"}",
+                                )
+                                .await,
+                            );
                             continue;
                         };
                         let ds = Arc::clone(&data_source);
@@ -163,9 +216,23 @@ impl LocalMcpServer {
                         let clients = Arc::clone(&active_clients);
                         let reqs = Arc::clone(&request_count);
                         let conn_cancel = token.child_token();
+                        let auth = Arc::clone(&auth_secret);
                         tokio::spawn(async move {
+                            let _permit = permit;
                             clients.fetch_add(1, Ordering::SeqCst);
-                            drop(handle_connection(stream, ds, cfg, reqs, conn_cancel).await);
+                            drop(
+                                handle_connection(
+                                    stream,
+                                    local_port,
+                                    auth,
+                                    ds,
+                                    cfg,
+                                    reqs,
+                                    conn_cancel,
+                                    io_timeout,
+                                )
+                                .await,
+                            );
                             clients.fetch_sub(1, Ordering::SeqCst);
                         });
                     }
@@ -183,88 +250,94 @@ impl LocalMcpServer {
         {
             tok.cancel();
         }
+        if let Ok(mut g) = self.auth_token.write() {
+            *g = None;
+        }
         self.running.store(false, Ordering::SeqCst);
         self.bound_port.store(0, Ordering::SeqCst);
         self.status()
     }
 }
 
-async fn handle_connection(
-    mut stream: TcpStream,
-    data_source: Arc<dyn McpDataSource>,
-    config: Arc<McpConfig>,
-    request_count: Arc<AtomicU64>,
-    cancel: CancellationToken,
-) -> Result<(), std::io::Error> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0_u8; 4096];
-
-    let read_res = tokio::select! {
-        () = cancel.cancelled() => return Ok(()),
-        res = async {
-            loop {
-                let n = stream.read(&mut chunk).await?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-                if buf.len() >= MAX_MCP_REQUEST_BYTES {
-                    break;
-                }
-                if let Some(body_done) = http_request_complete(&buf)
-                    && body_done
-                {
-                    break;
-                }
-                // Also support raw newline-delimited JSON-RPC framing if not HTTP.
-                if !buf.starts_with(b"POST ") && !buf.starts_with(b"GET ") && buf.contains(&b'\n') {
-                    break;
-                }
-            }
-            Ok::<(), std::io::Error>(())
-        } => res,
-    };
-    read_res?;
-
-    if buf.is_empty() {
-        return Ok(());
-    }
-
-    request_count.fetch_add(1, Ordering::SeqCst);
-
-    let is_http = buf.starts_with(b"POST ") || buf.starts_with(b"GET ");
-    let body_str = if is_http {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            String::from_utf8_lossy(&buf[pos + 4..]).into_owned()
-        } else {
-            String::new()
+fn generate_session_bearer_token() -> String {
+    let mut entropy = [0_u8; 32];
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            drop(f.read_exact(&mut entropy));
         }
-    } else {
-        String::from_utf8_lossy(&buf).into_owned()
-    };
-
-    let response_json = dispatch_jsonrpc_message(&body_str, data_source.as_ref(), &config);
-    let response_body = response_json.to_string();
-
-    if is_http {
-        let http_resp = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-            response_body.len(),
-            response_body
-        );
-        stream.write_all(http_resp.as_bytes()).await?;
-    } else {
-        stream.write_all(response_body.as_bytes()).await?;
-        stream.write_all(b"\n").await?;
     }
+    let mut hasher = Sha256Hasher::new();
+    hasher.update(&entropy);
+    let seq = MCP_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&pid.to_le_bytes());
+    hasher.update(&nanos.to_le_bytes());
+    let ptr_addr = (&seq as *const u64) as usize;
+    hasher.update(&ptr_addr.to_le_bytes());
+    hasher.finalize_hex()
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0_u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn write_http_status_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: &str,
+) -> Result<(), std::io::Error> {
+    let resp = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream.write_all(resp.as_bytes()).await?;
     stream.flush().await
 }
 
-fn http_request_complete(buf: &[u8]) -> Option<bool> {
+fn is_allowed_mcp_host(host: &str, bound_port: u16) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1"
+        || h == "localhost"
+        || h == format!("127.0.0.1:{bound_port}")
+        || h == format!("localhost:{bound_port}")
+}
+
+fn is_allowed_mcp_origin(origin: &str, bound_port: u16) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == format!("http://127.0.0.1:{bound_port}") || o == format!("http://localhost:{bound_port}")
+}
+
+enum HttpReadStatus {
+    Incomplete,
+    Complete,
+    TooLarge,
+}
+
+fn inspect_http_buffer(buf: &[u8]) -> Option<HttpReadStatus> {
     if !buf.starts_with(b"POST ") && !buf.starts_with(b"GET ") {
         return None;
     }
-    let header_end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Some(if buf.len() > MAX_MCP_REQUEST_BYTES {
+            HttpReadStatus::TooLarge
+        } else {
+            HttpReadStatus::Incomplete
+        });
+    };
     let headers = std::str::from_utf8(&buf[..header_end]).ok()?;
     let content_len = headers
         .lines()
@@ -277,8 +350,218 @@ fn http_request_complete(buf: &[u8]) -> Option<bool> {
             }
         })
         .unwrap_or(0);
+    if content_len > MAX_MCP_REQUEST_BYTES || header_end + 4 + content_len > MAX_MCP_REQUEST_BYTES {
+        return Some(HttpReadStatus::TooLarge);
+    }
     let received_body = buf.len().saturating_sub(header_end + 4);
-    Some(received_body >= content_len)
+    if received_body >= content_len {
+        Some(HttpReadStatus::Complete)
+    } else {
+        Some(HttpReadStatus::Incomplete)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_connection(
+    mut stream: TcpStream,
+    bound_port: u16,
+    expected_token: Arc<RedactedSecret>,
+    data_source: Arc<dyn McpDataSource>,
+    config: Arc<McpConfig>,
+    request_count: Arc<AtomicU64>,
+    cancel: CancellationToken,
+    io_timeout: Duration,
+) -> Result<(), std::io::Error> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0_u8; 4096];
+    let mut too_large = false;
+
+    let read_outcome = tokio::select! {
+        () = cancel.cancelled() => return Ok(()),
+        res = tokio::time::timeout(io_timeout, async {
+            loop {
+                let n = stream.read(&mut chunk).await?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(status) = inspect_http_buffer(&buf) {
+                    match status {
+                        HttpReadStatus::Complete => break,
+                        HttpReadStatus::TooLarge => {
+                            too_large = true;
+                            break;
+                        }
+                        HttpReadStatus::Incomplete => {}
+                    }
+                } else {
+                    if buf.len() > MAX_MCP_REQUEST_BYTES {
+                        too_large = true;
+                        break;
+                    }
+                    if buf.contains(&b'\n') {
+                        break;
+                    }
+                }
+            }
+            Ok::<(), std::io::Error>(())
+        }) => res,
+    };
+
+    match read_outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return Err(err),
+        Err(_) => {
+            drop(
+                tokio::time::timeout(
+                    io_timeout,
+                    write_http_status_response(
+                        &mut stream,
+                        "408 Request Timeout",
+                        "{\"error\":\"MCP request timed out\"}",
+                    ),
+                )
+                .await,
+            );
+            return Ok(());
+        }
+    }
+
+    if too_large {
+        drop(
+            tokio::time::timeout(
+                io_timeout,
+                write_http_status_response(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "{\"error\":\"MCP request exceeds maximum allowed size\"}",
+                ),
+            )
+            .await,
+        );
+        return Ok(());
+    }
+
+    if buf.is_empty() {
+        return Ok(());
+    }
+
+    let is_http = buf.starts_with(b"POST ") || buf.starts_with(b"GET ");
+    let body_str = if is_http {
+        let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+            drop(
+                tokio::time::timeout(
+                    io_timeout,
+                    write_http_status_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        "{\"error\":\"malformed HTTP headers\"}",
+                    ),
+                )
+                .await,
+            );
+            return Ok(());
+        };
+        let header_text = String::from_utf8_lossy(&buf[..header_end]);
+        let mut host_header: Option<&str> = None;
+        let mut origin_header: Option<&str> = None;
+        let mut auth_header: Option<&str> = None;
+        for line in header_text.lines().skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                let k_trim = k.trim();
+                let v_trim = v.trim();
+                if k_trim.eq_ignore_ascii_case("host") {
+                    host_header = Some(v_trim);
+                } else if k_trim.eq_ignore_ascii_case("origin") {
+                    origin_header = Some(v_trim);
+                } else if k_trim.eq_ignore_ascii_case("authorization") {
+                    auth_header = Some(v_trim);
+                }
+            }
+        }
+
+        // Anti-DNS-rebinding & CSRF checks (`SEC-13`)
+        if !host_header.is_some_and(|h| is_allowed_mcp_host(h, bound_port)) {
+            drop(
+                tokio::time::timeout(
+                    io_timeout,
+                    write_http_status_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "{\"error\":\"disallowed or missing Host header\"}",
+                    ),
+                )
+                .await,
+            );
+            return Ok(());
+        }
+        if let Some(origin) = origin_header
+            && !is_allowed_mcp_origin(origin, bound_port)
+        {
+            drop(
+                tokio::time::timeout(
+                    io_timeout,
+                    write_http_status_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "{\"error\":\"cross-origin MCP requests are forbidden\"}",
+                    ),
+                )
+                .await,
+            );
+            return Ok(());
+        }
+
+        // Constant-time Bearer authentication check (`SEC-13`)
+        let provided_token = auth_header.and_then(|val| {
+            let mut parts = val.splitn(2, ' ');
+            let scheme = parts.next()?;
+            let tok = parts.next()?.trim();
+            scheme.eq_ignore_ascii_case("bearer").then_some(tok)
+        });
+        let expected_bytes = expected_token.expose_secret().as_bytes();
+        let authorized =
+            provided_token.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes));
+        if !authorized {
+            drop(
+                tokio::time::timeout(
+                    io_timeout,
+                    write_http_status_response(
+                        &mut stream,
+                        "401 Unauthorized",
+                        "{\"error\":\"missing or invalid MCP bearer token\"}",
+                    ),
+                )
+                .await,
+            );
+            return Ok(());
+        }
+
+        String::from_utf8_lossy(&buf[header_end + 4..]).into_owned()
+    } else {
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    request_count.fetch_add(1, Ordering::SeqCst);
+
+    let response_json = dispatch_jsonrpc_message(&body_str, data_source.as_ref(), &config);
+    let response_body = response_json.to_string();
+
+    let write_res = tokio::time::timeout(io_timeout, async {
+        if is_http {
+            write_http_status_response(&mut stream, "200 OK", &response_body).await
+        } else {
+            stream.write_all(response_body.as_bytes()).await?;
+            stream.write_all(b"\n").await?;
+            stream.flush().await
+        }
+    })
+    .await;
+
+    match write_res {
+        Ok(res) => res,
+        Err(_) => Ok(()),
+    }
 }
 
 /// Pure JSON-RPC 2.0 MCP dispatcher (testable both directly and over loopback TCP).
@@ -457,6 +740,9 @@ fn handle_tool_call(
             let mut rows = Vec::new();
             for records in snap.resources_by_kind.values() {
                 for rec in records {
+                    if !record_allowed(rec, config) {
+                        continue;
+                    }
                     if let Some(kf) = kind_filter
                         && !rec.key.kind.kind.eq_ignore_ascii_case(kf)
                     {
@@ -464,11 +750,6 @@ fn handle_tool_call(
                     }
                     if let Some(ns) = ns_filter
                         && rec.key.namespace.as_deref() != Some(ns)
-                    {
-                        continue;
-                    }
-                    if let Some(ref rec_ns) = rec.key.namespace
-                        && !namespace_allowed(rec_ns, config)
                     {
                         continue;
                     }
@@ -505,24 +786,20 @@ fn handle_tool_call(
             let snap = data_source
                 .get_snapshot(&cid)
                 .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
+            // Filter by namespace/cluster-scope/kind policy BEFORE matching so restricted
+            // namespaces and hidden kinds return the exact same generic `not found` error
+            // (preventing existence/namespace-name oracle leaks, `SEC-13`).
             let found = snap
                 .resources_by_kind
                 .values()
                 .flatten()
+                .filter(|r| record_allowed(r, config))
                 .find(|r| {
                     r.key.kind.kind.eq_ignore_ascii_case(kind)
                         && r.key.name == name
                         && (ns.is_none() || r.key.namespace.as_deref() == ns)
                 })
                 .ok_or_else(|| (-32602, format!("resource `{kind}/{name}` not found")))?;
-            if let Some(ref rec_ns) = found.key.namespace
-                && !namespace_allowed(rec_ns, config)
-            {
-                return Err((
-                    -32602,
-                    format!("namespace `{rec_ns}` is not in MCP allowed_namespaces"),
-                ));
-            }
             let raw = found.summary_json.clone().unwrap_or_else(|| {
                 json!({
                     "kind": found.key.kind.kind,
@@ -567,14 +844,10 @@ fn handle_tool_call(
                 .ok_or_else(|| (-32602, format!("cluster `{cid}` snapshot not available")))?;
             let scoped_snap = scope_snapshot_to_allowed_namespaces(raw_snap, config);
             let mut report = run_sanitizer(&scoped_snap, crate::real_helpers::current_epoch_ms());
-            if !config.allowed_namespaces.is_empty() {
-                report.findings.retain(|f| {
-                    f.target
-                        .namespace
-                        .as_deref()
-                        .is_none_or(|ns| namespace_allowed(ns, config))
-                });
-            }
+            report.findings.retain(|f| {
+                kind_allowed(&f.target.kind.kind, config)
+                    && namespace_opt_allowed(f.target.namespace.as_deref(), config)
+            });
             serde_json::to_value(report).map_err(|e| (-32603, e.to_string()))
         }
         "get_topology" => {
@@ -600,19 +873,15 @@ fn handle_tool_call(
                     ..TopologyOptions::default()
                 },
             );
-            if !config.allowed_namespaces.is_empty() {
-                graph.nodes.retain(|n| {
-                    n.key
-                        .namespace
-                        .as_deref()
-                        .is_none_or(|node_ns| namespace_allowed(node_ns, config))
-                });
-                let kept_ids: std::collections::HashSet<&str> =
-                    graph.nodes.iter().map(|n| n.id.as_str()).collect();
-                graph.edges.retain(|e| {
-                    kept_ids.contains(e.from.as_str()) && kept_ids.contains(e.to.as_str())
-                });
-            }
+            graph.nodes.retain(|n| {
+                kind_allowed(&n.key.kind.kind, config)
+                    && namespace_opt_allowed(n.key.namespace.as_deref(), config)
+            });
+            let kept_ids: std::collections::HashSet<&str> =
+                graph.nodes.iter().map(|n| n.id.as_str()).collect();
+            graph
+                .edges
+                .retain(|e| kept_ids.contains(e.from.as_str()) && kept_ids.contains(e.to.as_str()));
             Ok(json!({
                 "cluster_id": cid.0,
                 "node_count": graph.nodes.len(),
@@ -657,21 +926,42 @@ fn namespace_allowed(ns: &str, config: &McpConfig) -> bool {
     config.allowed_namespaces.is_empty() || config.allowed_namespaces.iter().any(|a| a == ns)
 }
 
+fn namespace_opt_allowed(ns: Option<&str>, config: &McpConfig) -> bool {
+    match ns {
+        Some(n) => namespace_allowed(n, config),
+        None => config.allowed_namespaces.is_empty() || config.allow_cluster_scoped,
+    }
+}
+
+fn kind_allowed(kind: &str, config: &McpConfig) -> bool {
+    if config
+        .denied_kinds
+        .iter()
+        .any(|d| d.eq_ignore_ascii_case(kind))
+    {
+        return false;
+    }
+    config.allowed_kinds.is_empty()
+        || config
+            .allowed_kinds
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(kind))
+}
+
+fn record_allowed(rec: &ResourceRecord, config: &McpConfig) -> bool {
+    kind_allowed(&rec.key.kind.kind, config)
+        && namespace_opt_allowed(rec.key.namespace.as_deref(), config)
+}
+
 fn scope_snapshot_to_allowed_namespaces(
     mut snap: ClusterSnapshot,
     config: &McpConfig,
 ) -> ClusterSnapshot {
-    if config.allowed_namespaces.is_empty() {
-        return snap;
+    if !config.allowed_namespaces.is_empty() {
+        snap.namespaces.retain(|ns| namespace_allowed(ns, config));
     }
-    snap.namespaces.retain(|ns| namespace_allowed(ns, config));
     for records in snap.resources_by_kind.values_mut() {
-        records.retain(|rec| {
-            rec.key
-                .namespace
-                .as_deref()
-                .is_none_or(|ns| namespace_allowed(ns, config))
-        });
+        records.retain(|rec| record_allowed(rec, config));
     }
     snap
 }

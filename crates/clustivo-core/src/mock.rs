@@ -33,6 +33,7 @@ use crate::mock_seed::{
     MockClusterState, MockWorld, b64_decode, build_mock_world, default_mock_config,
     mock_triage_for_pod,
 };
+use crate::real_helpers::redact_helm_release_detail;
 use crate::safety::SafetyGuard;
 
 #[derive(Clone, Debug)]
@@ -441,6 +442,12 @@ impl MockCoreBackend {
 
     pub(crate) fn mcp_server(&self) -> &LocalMcpServer {
         &self.mcp_server
+    }
+
+    /// Returns the active MCP server bearer token when the local MCP server is running (`SEC-13`).
+    #[must_use]
+    pub fn mcp_auth_token(&self) -> Option<String> {
+        self.mcp_server.active_auth_token()
     }
 
     pub(crate) fn next_snapshot_seq(&self) -> u64 {
@@ -1906,13 +1913,19 @@ impl CoreBackend for MockCoreBackend {
                 }
                 Ok(())
             }
-            CoreCommand::OpenTerminal {
-                session_id,
-                target,
+            ref open_cmd @ CoreCommand::OpenTerminal {
+                ref session_id,
+                ref target,
                 size,
             } => {
+                if let TerminalTarget::NodeDebugShell { ref node_name, .. } = *target {
+                    self.audit(
+                        open_cmd,
+                        &format!("Opened node debug shell on `{node_name}`"),
+                    );
+                }
                 let snapshot = {
-                    let state = MockTerminalState::new(&target, size);
+                    let state = MockTerminalState::new(target, size);
                     let snap = state.snapshot();
                     if let Ok(mut guard) = self.terminals.write() {
                         guard.insert(session_id.clone(), state);
@@ -1922,7 +1935,7 @@ impl CoreBackend for MockCoreBackend {
                 drop(
                     events
                         .send(CoreEvent::TerminalFrameUpdated {
-                            session_id,
+                            session_id: session_id.clone(),
                             snapshot,
                         })
                         .await,
@@ -2133,7 +2146,7 @@ impl CoreBackend for MockCoreBackend {
                     cluster
                         .helm_revisions
                         .get(&(namespace.clone(), name.clone(), revision))
-                        .cloned()
+                        .map(redact_helm_release_detail)
                         .ok_or_else(|| {
                             AppError::not_found(format!(
                                 "helm release `{namespace}/{name}` rev {revision} not found"
@@ -2165,6 +2178,7 @@ impl CoreBackend for MockCoreBackend {
                     let from = cluster
                         .helm_revisions
                         .get(&(namespace.clone(), name.clone(), from_rev))
+                        .map(redact_helm_release_detail)
                         .ok_or_else(|| {
                             AppError::not_found(format!(
                                 "helm release `{namespace}/{name}` rev {from_rev} not found"
@@ -2173,12 +2187,13 @@ impl CoreBackend for MockCoreBackend {
                     let to = cluster
                         .helm_revisions
                         .get(&(namespace.clone(), name.clone(), to_rev))
+                        .map(redact_helm_release_detail)
                         .ok_or_else(|| {
                             AppError::not_found(format!(
                                 "helm release `{namespace}/{name}` rev {to_rev} not found"
                             ))
                         })?;
-                    Self::compute_helm_diff(from, to)
+                    Self::compute_helm_diff(&from, &to)
                 };
                 drop(events.send(CoreEvent::HelmRevisionDiffReady(diff)).await);
                 Ok(())
@@ -2839,10 +2854,17 @@ impl CoreBackend for MockCoreBackend {
                 plugin_id,
                 cluster_id,
                 target,
+                confirmation_name,
                 ..
             } => {
-                self.mock_run_plugin_action(plugin_id, cluster_id, target, &events)
-                    .await
+                self.mock_run_plugin_action(
+                    plugin_id,
+                    cluster_id,
+                    target,
+                    confirmation_name,
+                    &events,
+                )
+                .await
             }
             CoreCommand::ExportWorkspacePreset { name } => {
                 self.mock_export_workspace_preset(name, &events).await

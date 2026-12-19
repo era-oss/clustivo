@@ -7,7 +7,8 @@
 //! - Verifies `.wasm` binary magic (`\0asm`), WASM v1 header (`01 00 00 00`), size bounds,
 //!   and structural section framing without executing untrusted bytecode.
 
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use clustivo_platform::StandardPaths;
 use clustivo_types::{AppError, ErrorKind, WasmExtensionSummary};
@@ -174,14 +175,7 @@ pub fn parse_extension_manifest_toml(raw: &str) -> Result<WasmExtensionManifest,
     let entrypoint_wasm = entrypoint_wasm
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::validation("extension manifest missing `entrypoint_wasm`"))?;
-    if entrypoint_wasm.contains("..")
-        || Path::new(&entrypoint_wasm).is_absolute()
-        || !entrypoint_wasm.ends_with(".wasm")
-    {
-        return Err(AppError::validation(format!(
-            "extension `entrypoint_wasm` `{entrypoint_wasm}` must be a relative `.wasm` filename"
-        )));
-    }
+    validate_entrypoint_wasm_path(&entrypoint_wasm)?;
 
     Ok(WasmExtensionManifest {
         id,
@@ -250,10 +244,36 @@ pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppErro
 }
 
 /// Loads and validates a single extension directory containing `clustivo-extension.toml`
-/// and its referenced `.wasm` module binary.
+/// and its referenced `.wasm` module binary, enforcing symlink rejection, canonical directory
+/// containment, and bounded streaming reads (`SEC-14`).
 pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppError> {
+    let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
+        AppError::new(
+            ErrorKind::Config,
+            format!(
+                "failed resolving WASM extension dir `{}`: {e}",
+                dir.display()
+            ),
+        )
+    })?;
     let manifest_path = dir.join("clustivo-extension.toml");
-    let raw = std::fs::read_to_string(&manifest_path).map_err(|e| {
+    ensure_regular_non_symlink(&manifest_path, "WASM extension manifest")?;
+    let canonical_manifest = std::fs::canonicalize(&manifest_path).map_err(|e| {
+        AppError::new(
+            ErrorKind::Config,
+            format!(
+                "failed resolving WASM extension manifest `{}`: {e}",
+                manifest_path.display()
+            ),
+        )
+    })?;
+    if !canonical_manifest.starts_with(&canonical_dir) {
+        return Err(AppError::validation(format!(
+            "WASM extension manifest `{}` escapes extension directory",
+            manifest_path.display()
+        )));
+    }
+    let raw = std::fs::read_to_string(&canonical_manifest).map_err(|e| {
         AppError::new(
             ErrorKind::Config,
             format!(
@@ -264,18 +284,102 @@ pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppErr
     })?;
     let manifest = parse_extension_manifest_toml(&raw)?;
     let wasm_path = dir.join(&manifest.entrypoint_wasm);
-    let wasm_bytes = std::fs::read(&wasm_path).map_err(|e| {
+    ensure_regular_non_symlink(&wasm_path, "WASM module")?;
+    let canonical_wasm = std::fs::canonicalize(&wasm_path).map_err(|e| {
         AppError::new(
             ErrorKind::Config,
-            format!("failed reading WASM module `{}`: {e}", wasm_path.display()),
+            format!(
+                "failed resolving WASM module `{}`: {e}",
+                wasm_path.display()
+            ),
         )
     })?;
+    if !canonical_wasm.starts_with(&canonical_dir) {
+        return Err(AppError::validation(format!(
+            "WASM module `{}` escapes extension directory",
+            wasm_path.display()
+        )));
+    }
+
+    let file = std::fs::File::open(&canonical_wasm).map_err(|e| {
+        AppError::new(
+            ErrorKind::Config,
+            format!("failed opening WASM module `{}`: {e}", wasm_path.display()),
+        )
+    })?;
+    let mut wasm_bytes = Vec::new();
+    file.take((MAX_WASM_MODULE_BYTES + 1) as u64)
+        .read_to_end(&mut wasm_bytes)
+        .map_err(|e| {
+            AppError::new(
+                ErrorKind::Config,
+                format!("failed reading WASM module `{}`: {e}", wasm_path.display()),
+            )
+        })?;
+    if wasm_bytes.len() > MAX_WASM_MODULE_BYTES {
+        return Err(AppError::validation(format!(
+            "WASM binary exceeds max allowed size ({MAX_WASM_MODULE_BYTES} bytes)"
+        )));
+    }
     let binary_info = verify_wasm_binary_header(&wasm_bytes)?;
     Ok(LoadedWasmExtension {
         manifest,
-        wasm_path,
+        wasm_path: canonical_wasm,
         binary_info,
     })
+}
+
+fn validate_entrypoint_wasm_path(entrypoint_wasm: &str) -> Result<(), AppError> {
+    if entrypoint_wasm.is_empty()
+        || !entrypoint_wasm.ends_with(".wasm")
+        || entrypoint_wasm.contains('\\')
+        || entrypoint_wasm.contains(':')
+        || entrypoint_wasm.chars().any(char::is_control)
+    {
+        return Err(AppError::validation(format!(
+            "extension `entrypoint_wasm` `{entrypoint_wasm}` must be a relative `.wasm` filename"
+        )));
+    }
+    let mut saw_normal = false;
+    for comp in Path::new(entrypoint_wasm).components() {
+        match comp {
+            Component::Normal(_) => saw_normal = true,
+            Component::CurDir => {}
+            Component::Prefix(_) | Component::RootDir | Component::ParentDir => {
+                return Err(AppError::validation(format!(
+                    "extension `entrypoint_wasm` `{entrypoint_wasm}` contains disallowed path component"
+                )));
+            }
+        }
+    }
+    if !saw_normal {
+        return Err(AppError::validation(format!(
+            "extension `entrypoint_wasm` `{entrypoint_wasm}` must name a `.wasm` file"
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_regular_non_symlink(path: &Path, label: &str) -> Result<(), AppError> {
+    let meta = std::fs::symlink_metadata(path).map_err(|e| {
+        AppError::new(
+            ErrorKind::Config,
+            format!("failed inspecting {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::validation(format!(
+            "{label} `{}` must not be a symlink",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "{label} `{}` must be a regular file",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Converts a validated [`LoadedWasmExtension`] into a UI-ready [`WasmExtensionSummary`].
@@ -365,6 +469,11 @@ fn decode_leb128_u32(input: &[u8]) -> Result<(u32, usize), AppError> {
     let mut result = 0_u32;
     let mut shift = 0_u32;
     for (idx, &byte) in input.iter().enumerate().take(5) {
+        if idx == 4 && (byte & 0xf0) != 0 {
+            return Err(AppError::validation(
+                "LEB128 u32 overflow in WASM section length",
+            ));
+        }
         result |= u32::from(byte & 0x7f) << shift;
         if (byte & 0x80) == 0 {
             return Ok((result, idx + 1));

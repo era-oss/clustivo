@@ -53,7 +53,7 @@ use crate::real_helpers::{
     load_sanitizer_suppressions, normalize_keymap_bindings, redact_snapshot_for_storage,
     resolve_user_home_dir, secret_entries_to_updates_and_removals,
 };
-use crate::safety::{MutationAction, SafetyGuard};
+use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
 use crate::security::{extract_trivy_operator_reports, run_trivy_cli_scan};
 use crate::wasm_abi::discover_wasm_extension_summaries;
 
@@ -1035,9 +1035,10 @@ impl RealCoreBackend {
             dry_run: true,
             ..HelmChartOptions::default()
         };
-        let res = cli
+        let mut res = cli
             .template_dry_run_result(&scope, &release_name, &chart_ref, &opts)
             .await?;
+        res.rendered_yaml = SafetyGuard::redact_yaml_secrets(&res.rendered_yaml);
         drop(events.send(CoreEvent::HelmTemplateDryRunReady(res)).await);
         Ok(())
     }
@@ -1353,9 +1354,10 @@ impl RealCoreBackend {
             )?;
         }
 
-        // Persist non-secret Prometheus endpoint metadata into AppConfig.
+        // Persist non-secret Prometheus endpoint metadata into AppConfig without downgrading
+        // inferred Production/read-only cluster defaults (`SEC-02`).
         let mut cfg = self.config();
-        let entry = cfg.cluster_overrides.entry(cluster_id.clone()).or_default();
+        let entry = cfg.cluster_override_or_inferred_mut(&cluster_id);
         entry.prometheus = Some(clustivo_types::PrometheusConfig {
             service_namespace: None,
             service_name: None,
@@ -1442,6 +1444,16 @@ impl RealCoreBackend {
                 expiration_seconds,
             )
             .await?;
+        drop(SafetyGuard::record_action_audit(
+            self.store(),
+            &cluster_id,
+            MutationAction::ExportServiceAccountKubeconfig,
+            &format!("ServiceAccount/{namespace}/{service_account}"),
+            &format!(
+                "Exported ServiceAccount kubeconfig (expiration_seconds={expiration_seconds}, token={REDACTED_MARKER})"
+            ),
+            current_epoch_ms(),
+        ));
         drop(
             events
                 .send(CoreEvent::ServiceAccountKubeconfigExported {
@@ -1725,6 +1737,7 @@ impl RealCoreBackend {
         cluster_id: Option<ClusterId>,
         target: Option<ObjectKey>,
         container: Option<String>,
+        confirmation_name: Option<String>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let plugins = load_plugins(&self.paths())?;
@@ -1755,6 +1768,7 @@ impl RealCoreBackend {
             &ctx,
             &cfg,
             effective_cid.as_ref(),
+            confirmation_name.as_deref(),
             DEFAULT_PLUGIN_TIMEOUT,
         )
         .await?;
@@ -2171,13 +2185,31 @@ impl RealCoreBackend {
             }
         }
 
-        let entries = compute_local_drift(
+        // Unconditionally redact both local and live manifests before diffing (`SEC-10`).
+        let redacted_local_docs: Vec<(String, String)> = rendered
+            .documents
+            .iter()
+            .map(|(source, yaml)| (source.clone(), SafetyGuard::redact_yaml_secrets(yaml)))
+            .collect();
+        let redacted_live_manifests: Vec<Value> = live_manifests
+            .iter()
+            .map(SafetyGuard::redact_json_secrets)
+            .collect();
+
+        let mut entries = compute_local_drift(
             rendered.source_kind,
-            &rendered.documents,
-            &live_manifests,
+            &redacted_local_docs,
+            &redacted_live_manifests,
             namespace.as_deref(),
             false,
         );
+        for entry in &mut entries {
+            entry.local_yaml = SafetyGuard::redact_yaml_secrets(&entry.local_yaml);
+            if let Some(ref live) = entry.live_yaml {
+                entry.live_yaml = Some(SafetyGuard::redact_yaml_secrets(live));
+            }
+            entry.summary = SafetyGuard::redact_yaml_secrets(&entry.summary);
+        }
         drop(
             events
                 .send(CoreEvent::LocalDriftDiffReady {

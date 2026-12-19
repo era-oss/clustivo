@@ -7,24 +7,26 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
+use clustivo_platform::StandardPaths;
 use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiEvent, AppConfig, AppError, AppProject, ArgoSyncOptions,
     CapacityRow, CapacityRowLevel, ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport,
     CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
     ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand,
-    CoreEvent, DiscoveredCloudCluster, DrainOptions, ErrorKind, GitOpsFleetMatrix, GitOpsTool,
-    HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
-    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
-    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, KeymapBinding,
-    KubeletNodeStats, Language, LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine,
-    LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch,
-    NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, OperatorKind,
-    OperatorMicroViewSummary, PlatformProfile, PluginActionDef, PluginExecutionResult,
-    PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec, PortForwardStatus,
-    PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix,
-    ResourceCategory, ResourceKindRef, ResourceRecord, RightsizingRecommendation, SanitizerReport,
-    SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry, SecurityReportSummary, SidebarPersona,
-    SshConfigHost, TerminalSessionId, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
+    CoreEvent, DiscoveredCloudCluster, DrainOptions, EphemeralContainerSpec, ErrorKind,
+    GitOpsFleetMatrix, GitOpsTool, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
+    HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
+    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult,
+    KeymapBinding, KubeletNodeStats, Language, LocalDevClusterInfo, LocalDriftEntry, LogChunk,
+    LogLine, LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope,
+    NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation,
+    OperatorKind, OperatorMicroViewSummary, PlatformProfile, PluginActionDef,
+    PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec,
+    PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree,
+    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
+    RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
+    SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
+    TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
     TrafficEdgeMetric, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot,
     WasmExtensionSummary, WebhookAuditReport, XRayTreeNode, YamlTemplateCategory,
     YamlTemplateEntry,
@@ -58,6 +60,44 @@ pub fn clamp_font_scale(scale: f32) -> f32 {
     } else {
         FONT_SCALE_DEFAULT
     }
+}
+
+/// Sanitizes an export filename to a single safe basename component, stripping `/`, `\`, `..`,
+/// drive prefixes (`:`), and control characters (`SEC-14`).
+#[must_use]
+pub fn sanitize_export_filename(filename: &str) -> String {
+    let tail = filename.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if tail.is_empty() || tail == "." || tail == ".." {
+        return "export.txt".to_owned();
+    }
+    let cleaned: String = tail
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':'))
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let collapsed = cleaned.replace("..", "_");
+    let trimmed = collapsed.trim_matches('.');
+    if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        "export.txt".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// Computes an atomic export destination strictly inside the Clustivo `exports/` directory
+/// using [`sanitize_export_filename`] (`SEC-14`).
+#[must_use]
+pub fn default_export_path(filename: &str) -> std::path::PathBuf {
+    let base = StandardPaths::resolve()
+        .map(|p| p.data_dir.join("exports"))
+        .unwrap_or_else(|_| std::env::temp_dir().join("clustivo-exports"));
+    base.join(sanitize_export_filename(filename))
 }
 
 /// Current epoch timestamp in milliseconds.
@@ -365,6 +405,15 @@ pub enum ConfirmActionKind {
         tool: GitOpsTool,
         suspend: bool,
     },
+    OpenNodeDebugShell {
+        cluster_id: ClusterId,
+        node_name: String,
+        image: String,
+    },
+    AttachEphemeralContainer {
+        key: ObjectKey,
+        spec: EphemeralContainerSpec,
+    },
 }
 
 impl ConfirmActionKind {
@@ -495,6 +544,24 @@ impl ConfirmActionKind {
                 tool: *tool,
                 suspend: *suspend,
             },
+            Self::OpenNodeDebugShell {
+                cluster_id,
+                node_name,
+                image,
+            } => CoreCommand::OpenTerminal {
+                session_id: TerminalSessionId::new(format!("debug:{cluster_id}:{node_name}")),
+                target: TerminalTarget::NodeDebugShell {
+                    cluster_id: cluster_id.clone(),
+                    node_name: node_name.clone(),
+                    image: image.clone(),
+                    confirmation_name,
+                },
+                size: TerminalSize::default(),
+            },
+            Self::AttachEphemeralContainer { key, spec } => CoreCommand::AttachEphemeralContainer {
+                key: key.clone(),
+                spec: spec.clone(),
+            },
         }
     }
 
@@ -516,11 +583,13 @@ impl ConfirmActionKind {
             | Self::PatchSecretData { key, .. }
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
-            | Self::GitOpsSuspend { key, .. } => key.name.clone(),
+            | Self::GitOpsSuspend { key, .. }
+            | Self::AttachEphemeralContainer { key, .. } => key.name.clone(),
             Self::ApplyYaml { cluster_id, .. } => cluster_id.0.clone(),
             Self::CordonNode { node_name, .. }
             | Self::DrainNode { node_name, .. }
-            | Self::PatchNodeTaintsLabels { node_name, .. } => node_name.clone(),
+            | Self::PatchNodeTaintsLabels { node_name, .. }
+            | Self::OpenNodeDebugShell { node_name, .. } => node_name.clone(),
             Self::HelmInstall(spec) => spec.release_name.clone(),
             Self::HelmUpgrade(spec) => spec.release_name.clone(),
             Self::HelmRollback { release_name, .. } | Self::HelmUninstall { release_name, .. } => {
@@ -547,13 +616,15 @@ impl ConfirmActionKind {
             | Self::PatchSecretData { key, .. }
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
-            | Self::GitOpsSuspend { key, .. } => &key.cluster_id,
+            | Self::GitOpsSuspend { key, .. }
+            | Self::AttachEphemeralContainer { key, .. } => &key.cluster_id,
             Self::HelmInstall(spec) => &spec.cluster_id,
             Self::HelmUpgrade(spec) => &spec.cluster_id,
             Self::ApplyYaml { cluster_id, .. }
             | Self::CordonNode { cluster_id, .. }
             | Self::DrainNode { cluster_id, .. }
             | Self::PatchNodeTaintsLabels { cluster_id, .. }
+            | Self::OpenNodeDebugShell { cluster_id, .. }
             | Self::HelmRollback { cluster_id, .. }
             | Self::HelmUninstall { cluster_id, .. } => cluster_id,
         }
@@ -2186,7 +2257,8 @@ impl GuiState {
             .and_then(|id| self.clusters.get(id))
     }
 
-    /// Returns `true` if `cluster_id` is currently read-only (global or per-cluster).
+    /// Returns `true` if `cluster_id` is currently read-only (global, explicit per-cluster
+    /// override, or auto-inferred Production read-only lock aligned with `SafetyGuard`, `SEC-02`).
     #[must_use]
     pub fn is_read_only(&self, cluster_id: Option<&ClusterId>) -> bool {
         if self.config.global_read_only {
@@ -2195,26 +2267,34 @@ impl GuiState {
         let Some(cid) = cluster_id.or(self.active_cluster.as_ref()) else {
             return false;
         };
-        self.config.is_cluster_read_only(cid)
-            || self.clusters.get(cid).is_some_and(|c| c.entry.read_only)
+        if self.config.cluster_overrides.contains_key(cid) {
+            SafetyGuard::is_effective_read_only(cid, &self.config)
+        } else {
+            SafetyGuard::is_effective_read_only(cid, &self.config)
+                || self.clusters.get(cid).is_some_and(|c| c.entry.read_only)
+        }
     }
 
-    /// Returns `true` if `cluster_id` is tagged as Production.
+    /// Returns `true` if `cluster_id` is effectively Production (explicit or auto-inferred,
+    /// aligned with `SafetyGuard::is_effective_production`, `SEC-02`).
     #[must_use]
     pub fn is_production(&self, cluster_id: Option<&ClusterId>) -> bool {
         let Some(cid) = cluster_id.or(self.active_cluster.as_ref()) else {
             return false;
         };
-        self.config.is_cluster_production(cid)
+        SafetyGuard::is_effective_production(cid, &self.config)
     }
 
     /// Returns the display environment for a cluster.
     #[must_use]
     pub fn cluster_environment(&self, cid: &ClusterId) -> ClusterEnvironment {
-        self.config
-            .cluster_overrides
-            .get(cid)
-            .map_or(ClusterEnvironment::Development, |ov| ov.environment)
+        if let Some(ov) = self.config.cluster_overrides.get(cid) {
+            ov.environment
+        } else if SafetyGuard::is_effective_production(cid, &self.config) {
+            ClusterEnvironment::Production
+        } else {
+            ClusterEnvironment::Development
+        }
     }
 
     /// Returns the human-friendly display name for a cluster.
@@ -2538,6 +2618,9 @@ impl GuiState {
             key.display_qualified()
         );
         let title = format!("{}: {}", key.kind.kind, key.name);
+        // Never retain plaintext decoded Kubernetes Secret values in memory when minimizing
+        // an inspector tab (`SEC-16`).
+        self.inspector.decoded_secrets.clear();
         let entry = MinimizedDrawerTab {
             id: id.clone(),
             key,
@@ -2546,7 +2629,7 @@ impl GuiState {
             yaml: self.inspector.yaml.clone(),
             triage: self.inspector.triage.clone(),
             used_by: self.inspector.used_by.clone(),
-            decoded_secrets: self.inspector.decoded_secrets.clone(),
+            decoded_secrets: BTreeMap::new(),
         };
         if let Some(existing) = self.minimized_drawers.iter_mut().find(|d| d.id == id) {
             *existing = entry;
@@ -2648,6 +2731,8 @@ impl GuiState {
                     | ConfirmActionKind::HelmRollback { .. }
                     | ConfirmActionKind::HelmUninstall { .. }
                     | ConfirmActionKind::GitOpsSync { .. }
+                    | ConfirmActionKind::OpenNodeDebugShell { .. }
+                    | ConfirmActionKind::AttachEphemeralContainer { .. }
             );
 
         if needs_modal {
@@ -2962,6 +3047,7 @@ impl GuiState {
                     "Global Read-Only mode disabled"
                 };
                 self.push_toast(GuiToastLevel::Info, "SafetyGuard", status);
+                cmds.push(CoreCommand::SaveConfig(self.config.clone()));
             }
             "timeline" => {
                 self.active_view = ActiveView::Timeline;
@@ -5793,5 +5879,279 @@ status:
             CoreCommand::SaveConfig(cfg)
                 if cfg.cluster_overrides.get(&cid).is_some_and(|ov| ov.read_only)
         )));
+    }
+
+    // =======================================================================
+    // Code Review Round 1 GUI Security Regression Tests (`SEC-01`, `SEC-02`, `SEC-07`, `SEC-14`, `SEC-16`)
+    // =======================================================================
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn gui_open_node_debug_shell_blocked_in_read_only_and_prompts_confirm_in_prod() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        let prod_cid = ClusterId::from("prod-us-east-1");
+        gui.active_cluster = Some(prod_cid.clone());
+
+        // 1. Auto-prod cluster is read-only -> OpenNodeDebugShell blocked without dispatching OpenTerminal.
+        let blocked_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenNodeDebugShell {
+                node_name: "node-01".to_owned(),
+            },
+        );
+        assert!(blocked_cmds.is_empty());
+        assert!(gui.confirm_modal.is_none());
+
+        // 2. Unlocking read-only on prod -> OpenNodeDebugShell opens ConfirmModalState requiring typed node name.
+        gui.config
+            .cluster_override_or_inferred_mut(&prod_cid)
+            .read_only = false;
+        let prompt_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenNodeDebugShell {
+                node_name: "node-01".to_owned(),
+            },
+        );
+        assert!(prompt_cmds.is_empty());
+        let modal = gui
+            .confirm_modal
+            .as_ref()
+            .expect("OpenNodeDebugShell must open ConfirmModalState");
+        assert!(modal.is_production);
+        assert_eq!(modal.requires_typed_name.as_deref(), Some("node-01"));
+
+        // 3. Submitting with typed node name emits OpenTerminal with confirmation_name set.
+        crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetConfirmInput("node-01".to_owned()),
+        );
+        let confirmed_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::SubmitConfirmModal);
+        assert!(confirmed_cmds.iter().any(|(_, _, cmd)| matches!(
+            cmd,
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::NodeDebugShell {
+                    node_name,
+                    confirmation_name: Some(conf),
+                    ..
+                },
+                ..
+            } if node_name == "node-01" && conf == "node-01"
+        )));
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn assigning_network_profile_or_ca_bundle_preserves_prod_read_only_lock() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        let prod_cid = ClusterId::from("prod-eu-west-1");
+        assert!(gui.is_read_only(Some(&prod_cid)));
+        assert!(gui.is_production(Some(&prod_cid)));
+
+        crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AssignClusterNetworkProfile {
+                cluster_id: prod_cid.clone(),
+                profile_id: Some("corp-proxy".to_owned()),
+            },
+        );
+        assert!(
+            gui.is_read_only(Some(&prod_cid)),
+            "AssignClusterNetworkProfile must preserve auto-prod read_only"
+        );
+        assert!(
+            gui.is_production(Some(&prod_cid)),
+            "AssignClusterNetworkProfile must preserve auto-prod Production environment"
+        );
+
+        let prod_cid_ca = ClusterId::from("prod-ap-south-1");
+        crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetClusterCaBundlePath {
+                cluster_id: prod_cid_ca.clone(),
+                path: Some("/etc/ssl/corp-ca.pem".to_owned()),
+            },
+        );
+        assert!(
+            gui.is_read_only(Some(&prod_cid_ca)),
+            "SetClusterCaBundlePath must preserve auto-prod read_only"
+        );
+        assert!(
+            gui.is_production(Some(&prod_cid_ca)),
+            "SetClusterCaBundlePath must preserve auto-prod Production environment"
+        );
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn toggle_cluster_read_only_on_auto_prod_preserves_production_environment() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        let prod_cid = ClusterId::from("prod-billing");
+        assert!(gui.is_read_only(Some(&prod_cid)));
+        assert!(gui.is_production(Some(&prod_cid)));
+
+        // First click unlocks an auto-prod cluster (true -> false) while keeping Production env.
+        crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ToggleClusterReadOnly(prod_cid.clone()),
+        );
+        assert!(!gui.is_read_only(Some(&prod_cid)));
+        assert!(
+            gui.is_production(Some(&prod_cid)),
+            "ToggleClusterReadOnly must preserve Production environment"
+        );
+        assert_eq!(
+            gui.cluster_environment(&prod_cid),
+            ClusterEnvironment::Production
+        );
+    }
+
+    #[test]
+    fn k9s_ro_command_emits_save_config_command() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        assert!(!gui.config.global_read_only);
+
+        let cmds = gui.execute_k9s_command(":ro").unwrap();
+        assert!(gui.config.global_read_only);
+        assert!(cmds.iter().any(|c| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg) if cfg.global_read_only
+        )));
+
+        let cmds2 = gui.execute_k9s_command(":readonly").unwrap();
+        assert!(!gui.config.global_read_only);
+        assert!(cmds2.iter().any(|c| matches!(
+            c,
+            CoreCommand::SaveConfig(cfg) if !cfg.global_read_only
+        )));
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn gui_pod_exec_attach_blocked_in_read_only_and_debug_container_prompts_confirm() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        let prod_cid = ClusterId::from("prod-payments");
+        let pod_key = ObjectKey {
+            cluster_id: prod_cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "api-0".to_owned(),
+            uid: clustivo_types::ResourceUid::from("pod-1"),
+        };
+
+        // Pod exec & attach blocked in read-only prod.
+        let exec_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenTerminalForPod {
+                key: pod_key.clone(),
+            },
+        );
+        assert!(exec_cmds.is_empty());
+
+        let attach_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AttachPodTerminal {
+                key: pod_key.clone(),
+            },
+        );
+        assert!(attach_cmds.is_empty());
+
+        // Unlock prod -> AttachDebugContainer routes through ConfirmModalState.
+        gui.config
+            .cluster_override_or_inferred_mut(&prod_cid)
+            .read_only = false;
+        let debug_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AttachDebugContainer { key: pod_key },
+        );
+        assert!(debug_cmds.is_empty());
+        assert!(matches!(
+            gui.confirm_modal.as_ref().map(|m| &m.action),
+            Some(ConfirmActionKind::AttachEphemeralContainer { .. })
+        ));
+    }
+
+    #[test]
+    fn container_path_and_default_export_path_reject_backslash_and_traversal() {
+        let evil =
+            r"..\..\..\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\evil.bat";
+        let sanitized = sanitize_export_filename(evil);
+        assert!(!sanitized.contains('\\'));
+        assert!(!sanitized.contains('/'));
+        assert!(!sanitized.contains(".."));
+        assert_eq!(sanitized, "evil.bat");
+
+        let export_path = default_export_path(evil);
+        let file_name = export_path.file_name().unwrap().to_string_lossy();
+        assert_eq!(file_name, "evil.bat");
+        assert!(
+            export_path
+                .parent()
+                .is_some_and(|p| p.ends_with("exports") || p.ends_with("clustivo-exports")),
+            "export path escaped exports directory: {}",
+            export_path.display()
+        );
+
+        assert_eq!(sanitize_export_filename("../../.."), "export.txt");
+        assert_eq!(sanitize_export_filename("C:secret.yaml"), "Csecret.yaml");
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn sensitive_clipboard_copy_does_not_persist_in_state_and_minimizing_inspector_clears_decoded_secrets()
+     {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+        gui.last_clipboard_text = Some("previous-non-sensitive".to_owned());
+
+        // Sensitive copy must NOT cache secret in `gui.last_clipboard_text`.
+        crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::CopyText {
+                label: "Secret value".to_owned(),
+                text: "TOP_SECRET_PASSWORD_123".to_owned(),
+                sensitive: true,
+            },
+        );
+        assert!(gui.last_clipboard_text.is_none());
+
+        // Minimizing inspector tab clears `decoded_secrets` both in inspector and minimized tab.
+        gui.inspector.open = true;
+        gui.inspector.key = Some(ObjectKey {
+            cluster_id: ClusterId::from("dev-1"),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                short_names: vec!["sec".to_owned()],
+                category: ResourceCategory::Config,
+            },
+            namespace: Some("default".to_owned()),
+            name: "db-secret".to_owned(),
+            uid: clustivo_types::ResourceUid::from("sec-1"),
+        });
+        gui.inspector
+            .decoded_secrets
+            .insert("password".to_owned(), "SUPER_SECRET_DB_PW".to_owned());
+
+        assert!(gui.minimize_inspector_to_dock());
+        assert!(gui.inspector.decoded_secrets.is_empty());
+        assert!(gui.minimized_drawers[0].decoded_secrets.is_empty());
     }
 }

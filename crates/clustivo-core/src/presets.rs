@@ -3,32 +3,70 @@
 //! Exports only team-shareable preferences (aliases, custom label columns, sanitized external
 //! link templates, PromQL snippets, validated plugins, guardrail policy packs, application
 //! projects, and keymaps). Strips ALL kubeconfig paths, secrets, tokens, credentials,
-//! embedded URL userinfo/query tokens, and OS Keychain references.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! embedded URL userinfo/query/fragment tokens, and OS Keychain references.
+//!
+//! Uses pure in-memory TOML serialization/deserialization (zero temporary files, `SEC-14`)
+//! and refuses to overwrite `plugins.toml` on import unless explicitly opted in (`SEC-06`).
 
 use clustivo_platform::{
     KeymapsFile, LocalStore, PluginsFile, PoliciesFile, PromQlFile, StandardPaths,
     load_keymaps_or_default, load_plugins_or_default, load_policies_or_default,
-    load_promql_snippets_or_default, read_toml_or_default, save_config_atomic, save_keymaps_atomic,
-    save_plugins_atomic, save_policies_atomic, save_promql_snippets_atomic, write_toml_atomic,
+    load_promql_snippets_or_default, save_config_atomic, save_keymaps_atomic, save_plugins_atomic,
+    save_policies_atomic, save_promql_snippets_atomic,
 };
 use clustivo_types::{AppConfig, AppError, ExternalLinkTemplate, WorkspacePresetBundle};
+use serde_json::{Map, Number, Value};
 
 use crate::plugins::validate_plugin;
 use crate::safety::SafetyGuard;
 
-static PRESET_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+fn is_sensitive_url_param(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "token"
+            | "access_token"
+            | "id_token"
+            | "refresh_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "authorization"
+            | "auth"
+            | "bearer"
+            | "session"
+            | "session_token"
+    )
+}
 
-/// Strips embedded userinfo (`user:pass@`) and sensitive query parameters (`token=`, `api_key=`,
-/// `password=`, `secret=`, `auth=`) from an external observability URL template.
+fn scrub_kv_segment(segment: &str) -> String {
+    let safe_params: Vec<&str> = segment
+        .split('&')
+        .filter(|pair| {
+            if let Some((key, _)) = pair.split_once('=') {
+                !is_sensitive_url_param(key.trim())
+            } else {
+                true
+            }
+        })
+        .collect();
+    safe_params.join("&")
+}
+
+/// Strips embedded userinfo (`user:pass@`) and sensitive query/fragment parameters (`token=`,
+/// `access_token=`, `api_key=`, `password=`, `secret=`, `auth=`) from an external observability
+/// URL template (`SEC-22`).
 #[must_use]
 pub fn sanitize_url_template(raw: &str) -> String {
     let trimmed = raw.trim();
-    // Strip embedded userinfo after `://`
+    // Strip embedded userinfo strictly within the authority (before `/`, `?`, or `#`).
     let without_userinfo = if let Some(scheme_end) = trimmed.find("://") {
         let after_scheme = &trimmed[scheme_end + 3..];
-        let authority_end = after_scheme.find('/').unwrap_or(after_scheme.len());
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
         let authority = &after_scheme[..authority_end];
         if let Some(at_pos) = authority.rfind('@') {
             format!(
@@ -44,33 +82,31 @@ pub fn sanitize_url_template(raw: &str) -> String {
         trimmed.to_owned()
     };
 
-    let Some((base, query)) = without_userinfo.split_once('?') else {
-        return without_userinfo;
+    let (before_frag, frag_opt) = match without_userinfo.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (without_userinfo.as_str(), None),
     };
-    let safe_params: Vec<&str> = query
-        .split('&')
-        .filter(|pair| {
-            let key = pair.split('=').next().unwrap_or("").to_ascii_lowercase();
-            !matches!(
-                key.as_str(),
-                "token"
-                    | "access_token"
-                    | "api_key"
-                    | "apikey"
-                    | "key"
-                    | "password"
-                    | "passwd"
-                    | "secret"
-                    | "authorization"
-                    | "auth"
-            )
-        })
-        .collect();
-    if safe_params.is_empty() {
-        base.to_owned()
+
+    let mut out = if let Some((base, query)) = before_frag.split_once('?') {
+        let scrubbed_query = scrub_kv_segment(query);
+        if scrubbed_query.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base}?{scrubbed_query}")
+        }
     } else {
-        format!("{base}?{}", safe_params.join("&"))
+        before_frag.to_owned()
+    };
+
+    if let Some(frag) = frag_opt {
+        let scrubbed_frag = scrub_kv_segment(frag);
+        if !scrubbed_frag.is_empty() {
+            out.push('#');
+            out.push_str(&scrubbed_frag);
+        }
     }
+
+    out
 }
 
 /// Checks whether a serialized TOML workspace preset contains any forbidden secret or credential keys.
@@ -87,7 +123,8 @@ pub fn contains_forbidden_secret_fields(raw_toml: &str) -> bool {
         || lower.contains("akia")
 }
 
-/// Builds and serializes a strictly sanitized [`WorkspacePresetBundle`] into pretty TOML.
+/// Builds and serializes a strictly sanitized [`WorkspacePresetBundle`] into pretty TOML
+/// completely in memory (zero temporary files).
 pub fn export_workspace_preset(
     name: &str,
     config: &AppConfig,
@@ -168,13 +205,29 @@ pub fn export_workspace_preset(
 }
 
 /// Validates and merges a sanitized TOML [`WorkspacePresetBundle`] into local workspace state
-/// without overwriting cluster credentials, kubeconfig paths, or read-only safety locks.
+/// without overwriting cluster credentials, kubeconfig paths, read-only safety locks, or
+/// executable plugin definitions (`allow_import_plugins = false` by default, `SEC-06`).
 pub fn import_workspace_preset(
     toml_content: &str,
     config: &mut AppConfig,
     paths: &StandardPaths,
     store: &LocalStore,
     persist_files: bool,
+) -> Result<(WorkspacePresetBundle, String), AppError> {
+    import_workspace_preset_with_options(toml_content, config, paths, store, persist_files, false)
+}
+
+/// Validates and merges a sanitized TOML [`WorkspacePresetBundle`] into local workspace state.
+///
+/// Executable plugin definitions are ONLY written to `plugins.toml` when BOTH `persist_files`
+/// AND `allow_import_plugins` are explicitly `true` (`SEC-06`).
+pub fn import_workspace_preset_with_options(
+    toml_content: &str,
+    config: &mut AppConfig,
+    paths: &StandardPaths,
+    store: &LocalStore,
+    persist_files: bool,
+    allow_import_plugins: bool,
 ) -> Result<(WorkspacePresetBundle, String), AppError> {
     if toml_content.trim().is_empty() {
         return Err(AppError::validation("workspace preset TOML is empty"));
@@ -224,6 +277,7 @@ pub fn import_workspace_preset(
         }
     }
 
+    let mut imported_plugins_count = 0_usize;
     if persist_files {
         save_config_atomic(paths, config)?;
         if !bundle.promql_snippets.is_empty() {
@@ -242,7 +296,7 @@ pub fn import_workspace_preset(
                 },
             )?;
         }
-        if !bundle.plugins.is_empty() {
+        if allow_import_plugins && !bundle.plugins.is_empty() {
             let mut file = load_plugins_or_default(paths).unwrap_or_default();
             for p in &bundle.plugins {
                 if let Some(pos) = file.plugins.iter().position(|x| x.id == p.id) {
@@ -251,6 +305,7 @@ pub fn import_workspace_preset(
                     file.plugins.push(p.clone());
                 }
             }
+            imported_plugins_count = bundle.plugins.len();
             save_plugins_atomic(
                 paths,
                 &PluginsFile {
@@ -287,41 +342,649 @@ pub fn import_workspace_preset(
         }
     }
 
+    let skipped_plugins = bundle.plugins.len().saturating_sub(imported_plugins_count);
+    let plugins_note = if skipped_plugins > 0 {
+        format!("{imported_plugins_count} plugins ({skipped_plugins} skipped; opt-in required)")
+    } else {
+        format!("{imported_plugins_count} plugins")
+    };
     let summary = format!(
-        "Imported preset `{}` ({} aliases, {} links, {} snippets, {} plugins, {} policy packs, {} projects)",
+        "Imported preset `{}` ({} aliases, {} links, {} snippets, {plugins_note}, {} policy packs, {} projects)",
         bundle.name,
         bundle.aliases.len(),
         bundle.external_links.len(),
         bundle.promql_snippets.len(),
-        bundle.plugins.len(),
         bundle.policy_packs.len(),
         bundle.app_projects.len(),
     );
     Ok((bundle, summary))
 }
 
+// ---------------------------------------------------------------------------
+// Pure in-memory TOML serializer & parser for WorkspacePresetBundle (SEC-14)
+// ---------------------------------------------------------------------------
+
 fn serialize_bundle_to_toml(bundle: &WorkspacePresetBundle) -> Result<String, AppError> {
-    let seq = PRESET_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "clustivo-preset-export-{}-{seq}.toml",
-        std::process::id()
-    ));
-    write_toml_atomic(&tmp_path, bundle)?;
-    let content = std::fs::read_to_string(&tmp_path)
-        .map_err(|e| AppError::config(format!("failed reading serialized preset: {e}")));
-    drop(std::fs::remove_file(&tmp_path));
-    content
+    let val = serde_json::to_value(bundle)
+        .map_err(|e| AppError::config(format!("failed serializing workspace preset: {e}")))?;
+    let Some(map) = val.as_object() else {
+        return Err(AppError::config("workspace preset must serialize as table"));
+    };
+    let mut out = String::new();
+    emit_toml_table(&mut out, &[], map);
+    Ok(out)
+}
+
+fn format_toml_key(key: &str) -> String {
+    if !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        key.to_owned()
+    } else {
+        format_toml_string(key)
+    }
+}
+
+fn format_toml_path(path: &[String]) -> String {
+    path.iter()
+        .map(|s| format_toml_key(s))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+fn format_toml_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn is_array_of_tables(arr: &[Value]) -> bool {
+    !arr.is_empty() && arr.iter().all(Value::is_object)
+}
+
+fn format_toml_inline_value(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(format_toml_string(s)),
+        Value::Array(items) => {
+            let parts: Vec<String> = items.iter().filter_map(format_toml_inline_value).collect();
+            Some(format!("[{}]", parts.join(", ")))
+        }
+        Value::Object(map) => {
+            let parts: Vec<String> = map
+                .iter()
+                .filter_map(|(k, v)| {
+                    format_toml_inline_value(v).map(|fv| format!("{} = {fv}", format_toml_key(k)))
+                })
+                .collect();
+            Some(format!("{{ {} }}", parts.join(", ")))
+        }
+    }
+}
+
+fn emit_toml_table(out: &mut String, prefix: &[String], map: &Map<String, Value>) {
+    // 1. Emit inline key-values first (scalars and non-table arrays)
+    for (k, v) in map {
+        match v {
+            Value::Null | Value::Object(_) => {}
+            Value::Array(arr) if is_array_of_tables(arr) => {}
+            other => {
+                if let Some(rendered) = format_toml_inline_value(other) {
+                    out.push_str(&format!("{} = {rendered}\n", format_toml_key(k)));
+                }
+            }
+        }
+    }
+
+    // 2. Emit sub-tables `[prefix.k]`
+    for (k, v) in map {
+        if let Value::Object(sub) = v {
+            let mut next_prefix = prefix.to_vec();
+            next_prefix.push(k.clone());
+            if !out.is_empty() && !out.ends_with("\n\n") {
+                out.push('\n');
+            }
+            out.push_str(&format!("[{}]\n", format_toml_path(&next_prefix)));
+            emit_toml_table(out, &next_prefix, sub);
+        }
+    }
+
+    // 3. Emit arrays of tables `[[prefix.k]]`
+    for (k, v) in map {
+        if let Value::Array(arr) = v
+            && is_array_of_tables(arr)
+        {
+            let mut next_prefix = prefix.to_vec();
+            next_prefix.push(k.clone());
+            let header = format_toml_path(&next_prefix);
+            for item in arr {
+                if let Some(sub) = item.as_object() {
+                    if !out.is_empty() && !out.ends_with("\n\n") {
+                        out.push('\n');
+                    }
+                    out.push_str(&format!("[[{header}]]\n"));
+                    emit_toml_table(out, &next_prefix, sub);
+                }
+            }
+        }
+    }
 }
 
 fn parse_bundle_from_toml(toml_content: &str) -> Result<WorkspacePresetBundle, AppError> {
-    let seq = PRESET_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = std::env::temp_dir().join(format!(
-        "clustivo-preset-import-{}-{seq}.toml",
-        std::process::id()
-    ));
-    std::fs::write(&tmp_path, toml_content.as_bytes())
-        .map_err(|e| AppError::config(format!("failed staging preset TOML: {e}")))?;
-    let parsed = read_toml_or_default::<WorkspacePresetBundle>(&tmp_path);
-    drop(std::fs::remove_file(&tmp_path));
-    parsed
+    let val = parse_toml_document(toml_content)?;
+    serde_json::from_value::<WorkspacePresetBundle>(val)
+        .map_err(|e| AppError::config(format!("failed deserializing workspace preset TOML: {e}")))
+}
+
+struct TomlParser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> TomlParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+
+    fn skip_inline_ws(&mut self) {
+        while matches!(self.peek(), Some(' ' | '\t')) {
+            self.bump();
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+                self.bump();
+            }
+            if self.peek() == Some('#') {
+                while let Some(c) = self.bump() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_key_path(&mut self) -> Result<Vec<String>, AppError> {
+        let mut path = Vec::new();
+        loop {
+            self.skip_inline_ws();
+            let seg = self.parse_key_segment()?;
+            path.push(seg);
+            self.skip_inline_ws();
+            if self.peek() == Some('.') {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        Ok(path)
+    }
+
+    fn parse_key_segment(&mut self) -> Result<String, AppError> {
+        match self.peek() {
+            Some('"') => self.parse_basic_string(),
+            Some('\'') => self.parse_literal_string(),
+            Some(_) => {
+                let start = self.pos;
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+                if self.pos == start {
+                    return Err(AppError::config(format!(
+                        "invalid TOML key at byte {}",
+                        self.pos
+                    )));
+                }
+                Ok(self.src[start..self.pos].to_owned())
+            }
+            None => Err(AppError::config("unexpected EOF while parsing TOML key")),
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Result<String, AppError> {
+        if self.rest().starts_with("\"\"\"") {
+            self.pos += 3;
+            if self.rest().starts_with("\r\n") {
+                self.pos += 2;
+            } else if self.rest().starts_with('\n') {
+                self.pos += 1;
+            }
+            let mut out = String::new();
+            while !self.rest().is_empty() {
+                if self.rest().starts_with("\"\"\"") {
+                    self.pos += 3;
+                    return Ok(out);
+                }
+                let Some(ch) = self.bump() else {
+                    break;
+                };
+                if ch == '\\' {
+                    self.parse_escape(&mut out, true)?;
+                } else {
+                    out.push(ch);
+                }
+            }
+            return Err(AppError::config("unterminated multi-line TOML string"));
+        }
+
+        if self.bump() != Some('"') {
+            return Err(AppError::config("expected `\"`"));
+        }
+        let mut out = String::new();
+        while let Some(ch) = self.bump() {
+            match ch {
+                '"' => return Ok(out),
+                '\\' => self.parse_escape(&mut out, false)?,
+                '\n' | '\r' => {
+                    return Err(AppError::config("unterminated single-line TOML string"));
+                }
+                other => out.push(other),
+            }
+        }
+        Err(AppError::config("unterminated TOML string"))
+    }
+
+    fn parse_escape(&mut self, out: &mut String, multiline: bool) -> Result<(), AppError> {
+        let Some(esc) = self.bump() else {
+            return Err(AppError::config("unterminated TOML escape"));
+        };
+        match esc {
+            '"' => out.push('"'),
+            '\\' => out.push('\\'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'b' => out.push('\u{08}'),
+            'f' => out.push('\u{0c}'),
+            'u' => {
+                let code = self.parse_hex_digits(4)?;
+                let ch = char::from_u32(code)
+                    .ok_or_else(|| AppError::config("invalid \\u escape in TOML"))?;
+                out.push(ch);
+            }
+            'U' => {
+                let code = self.parse_hex_digits(8)?;
+                let ch = char::from_u32(code)
+                    .ok_or_else(|| AppError::config("invalid \\U escape in TOML"))?;
+                out.push(ch);
+            }
+            ' ' | '\t' | '\r' | '\n' if multiline => {
+                while matches!(self.peek(), Some(' ' | '\t' | '\r' | '\n')) {
+                    self.bump();
+                }
+            }
+            other => {
+                return Err(AppError::config(format!(
+                    "unsupported TOML escape `\\{other}`"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn parse_hex_digits(&mut self, count: usize) -> Result<u32, AppError> {
+        if self.rest().len() < count {
+            return Err(AppError::config("truncated unicode escape in TOML"));
+        }
+        let slice = &self.rest()[..count];
+        let val = u32::from_str_radix(slice, 16)
+            .map_err(|_| AppError::config("invalid hex unicode escape in TOML"))?;
+        self.pos += count;
+        Ok(val)
+    }
+
+    fn parse_literal_string(&mut self) -> Result<String, AppError> {
+        if self.rest().starts_with("'''") {
+            self.pos += 3;
+            if self.rest().starts_with("\r\n") {
+                self.pos += 2;
+            } else if self.rest().starts_with('\n') {
+                self.pos += 1;
+            }
+            let Some(end_rel) = self.rest().find("'''") else {
+                return Err(AppError::config(
+                    "unterminated multi-line literal TOML string",
+                ));
+            };
+            let content = self.rest()[..end_rel].to_owned();
+            self.pos += end_rel + 3;
+            return Ok(content);
+        }
+
+        if self.bump() != Some('\'') {
+            return Err(AppError::config("expected `'`"));
+        }
+        let start = self.pos;
+        while let Some(ch) = self.bump() {
+            if ch == '\'' {
+                return Ok(self.src[start..self.pos - 1].to_owned());
+            }
+            if ch == '\n' || ch == '\r' {
+                return Err(AppError::config("unterminated literal TOML string"));
+            }
+        }
+        Err(AppError::config("unterminated literal TOML string"))
+    }
+
+    fn parse_value(&mut self) -> Result<Value, AppError> {
+        self.skip_inline_ws();
+        match self.peek() {
+            Some('"') => Ok(Value::String(self.parse_basic_string()?)),
+            Some('\'') => Ok(Value::String(self.parse_literal_string()?)),
+            Some('[') => self.parse_array(),
+            Some('{') => self.parse_inline_table(),
+            Some(_) => self.parse_bare_value(),
+            None => Err(AppError::config("unexpected EOF while parsing TOML value")),
+        }
+    }
+
+    fn parse_array(&mut self) -> Result<Value, AppError> {
+        self.bump(); // `[`
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.peek() == Some(']') {
+                self.bump();
+                return Ok(Value::Array(items));
+            }
+            items.push(self.parse_value()?);
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some(']') => {
+                    self.bump();
+                    return Ok(Value::Array(items));
+                }
+                _ => {
+                    return Err(AppError::config(format!(
+                        "expected `,` or `]` in TOML array at byte {}",
+                        self.pos
+                    )));
+                }
+            }
+        }
+    }
+
+    fn parse_inline_table(&mut self) -> Result<Value, AppError> {
+        self.bump(); // `{`
+        let mut obj = Map::new();
+        loop {
+            self.skip_inline_ws();
+            if self.peek() == Some('}') {
+                self.bump();
+                return Ok(Value::Object(obj));
+            }
+            let path = self.parse_key_path()?;
+            self.skip_inline_ws();
+            if self.bump() != Some('=') {
+                return Err(AppError::config("expected `=` in TOML inline table"));
+            }
+            let val = self.parse_value()?;
+            insert_dotted_key(&mut obj, &path, val)?;
+            self.skip_inline_ws();
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some('}') => {
+                    self.bump();
+                    return Ok(Value::Object(obj));
+                }
+                _ => {
+                    return Err(AppError::config("expected `,` or `}` in TOML inline table"));
+                }
+            }
+        }
+    }
+
+    fn parse_bare_value(&mut self) -> Result<Value, AppError> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if matches!(c, ' ' | '\t' | '\r' | '\n' | '#' | ',' | ']' | '}') {
+                break;
+            }
+            self.bump();
+        }
+        let raw = &self.src[start..self.pos];
+        if raw.is_empty() {
+            return Err(AppError::config(format!(
+                "empty TOML value at byte {}",
+                self.pos
+            )));
+        }
+        if raw == "true" {
+            return Ok(Value::Bool(true));
+        }
+        if raw == "false" {
+            return Ok(Value::Bool(false));
+        }
+        let cleaned = raw.replace('_', "");
+        if let Some(hex) = cleaned.strip_prefix("0x") {
+            let n = i64::from_str_radix(hex, 16)
+                .map_err(|_| AppError::config(format!("invalid hex integer `{raw}`")))?;
+            return Ok(Value::Number(Number::from(n)));
+        }
+        if let Some(oct) = cleaned.strip_prefix("0o") {
+            let n = i64::from_str_radix(oct, 8)
+                .map_err(|_| AppError::config(format!("invalid octal integer `{raw}`")))?;
+            return Ok(Value::Number(Number::from(n)));
+        }
+        if let Some(bin) = cleaned.strip_prefix("0b") {
+            let n = i64::from_str_radix(bin, 2)
+                .map_err(|_| AppError::config(format!("invalid binary integer `{raw}`")))?;
+            return Ok(Value::Number(Number::from(n)));
+        }
+        if let Ok(i) = cleaned.parse::<i64>() {
+            return Ok(Value::Number(Number::from(i)));
+        }
+        if let Ok(u) = cleaned.parse::<u64>() {
+            return Ok(Value::Number(Number::from(u)));
+        }
+        if let Ok(f) = cleaned.parse::<f64>()
+            && let Some(num) = Number::from_f64(f)
+        {
+            return Ok(Value::Number(num));
+        }
+        Err(AppError::config(format!("invalid TOML bare value `{raw}`")))
+    }
+}
+
+fn parse_toml_document(src: &str) -> Result<Value, AppError> {
+    let mut parser = TomlParser::new(src);
+    let mut root = Map::new();
+    let mut active_table: Vec<String> = Vec::new();
+
+    loop {
+        parser.skip_ws_and_comments();
+        let Some(ch) = parser.peek() else {
+            break;
+        };
+
+        if ch == '[' {
+            if parser.rest().starts_with("[[") {
+                parser.pos += 2;
+                let path = parser.parse_key_path()?;
+                parser.skip_inline_ws();
+                if !parser.rest().starts_with("]]") {
+                    return Err(AppError::config(
+                        "expected `]]` closing TOML array-of-tables",
+                    ));
+                }
+                parser.pos += 2;
+                ensure_array_table_element(&mut root, &path)?;
+                active_table = path;
+            } else {
+                parser.bump();
+                let path = parser.parse_key_path()?;
+                parser.skip_inline_ws();
+                if parser.bump() != Some(']') {
+                    return Err(AppError::config("expected `]` closing TOML table header"));
+                }
+                ensure_table_path(&mut root, &path)?;
+                active_table = path;
+            }
+            parser.skip_inline_ws();
+            if parser.peek() == Some('#') {
+                while let Some(c) = parser.bump() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            } else if matches!(parser.peek(), Some('\r' | '\n') | None) {
+                if parser.peek() == Some('\r') {
+                    parser.bump();
+                }
+                if parser.peek() == Some('\n') {
+                    parser.bump();
+                }
+            } else {
+                return Err(AppError::config(
+                    "unexpected trailing tokens after TOML header",
+                ));
+            }
+        } else {
+            let key_path = parser.parse_key_path()?;
+            parser.skip_inline_ws();
+            if parser.bump() != Some('=') {
+                return Err(AppError::config(format!(
+                    "expected `=` in TOML assignment at byte {}",
+                    parser.pos
+                )));
+            }
+            let val = parser.parse_value()?;
+            let target = resolve_active_table_mut(&mut root, &active_table)?;
+            insert_dotted_key(target, &key_path, val)?;
+
+            parser.skip_inline_ws();
+            if parser.peek() == Some('#') {
+                while let Some(c) = parser.bump() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+            } else if matches!(parser.peek(), Some('\r' | '\n') | None) {
+                if parser.peek() == Some('\r') {
+                    parser.bump();
+                }
+                if parser.peek() == Some('\n') {
+                    parser.bump();
+                }
+            } else {
+                return Err(AppError::config(
+                    "unexpected trailing tokens after TOML assignment",
+                ));
+            }
+        }
+    }
+
+    Ok(Value::Object(root))
+}
+
+fn ensure_table_path<'a>(
+    root: &'a mut Map<String, Value>,
+    path: &[String],
+) -> Result<&'a mut Map<String, Value>, AppError> {
+    let mut current = root;
+    for seg in path {
+        let entry = current
+            .entry(seg.clone())
+            .or_insert_with(|| Value::Object(Map::new()));
+        current = match entry {
+            Value::Object(map) => map,
+            Value::Array(arr) => arr
+                .last_mut()
+                .and_then(Value::as_object_mut)
+                .ok_or_else(|| AppError::config(format!("TOML path conflict at `{seg}`")))?,
+            _ => {
+                return Err(AppError::config(format!("TOML key `{seg}` is not a table")));
+            }
+        };
+    }
+    Ok(current)
+}
+
+fn ensure_array_table_element(
+    root: &mut Map<String, Value>,
+    path: &[String],
+) -> Result<(), AppError> {
+    let Some((last, parents)) = path.split_last() else {
+        return Err(AppError::config("empty TOML array-of-tables path"));
+    };
+    let parent = ensure_table_path(root, parents)?;
+    let entry = parent
+        .entry(last.clone())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let Value::Array(arr) = entry else {
+        return Err(AppError::config(format!(
+            "TOML key `{last}` is not an array of tables"
+        )));
+    };
+    arr.push(Value::Object(Map::new()));
+    Ok(())
+}
+
+fn resolve_active_table_mut<'a>(
+    root: &'a mut Map<String, Value>,
+    path: &[String],
+) -> Result<&'a mut Map<String, Value>, AppError> {
+    if path.is_empty() {
+        return Ok(root);
+    }
+    ensure_table_path(root, path)
+}
+
+fn insert_dotted_key(
+    table: &mut Map<String, Value>,
+    path: &[String],
+    val: Value,
+) -> Result<(), AppError> {
+    let Some((last, parents)) = path.split_last() else {
+        return Err(AppError::config("empty TOML key path"));
+    };
+    let target = ensure_table_path(table, parents)?;
+    target.insert(last.clone(), val);
+    Ok(())
 }

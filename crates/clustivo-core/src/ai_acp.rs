@@ -23,8 +23,9 @@ use clustivo_types::{
     ClusterId, ClusterSnapshot, CoreCommand, ErrorKind, ObjectKey,
 };
 use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
 
-use crate::http_local::http_request;
+use crate::http_local::{http_request, is_loopback_http_url};
 use crate::safety::SafetyGuard;
 
 const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
@@ -289,6 +290,7 @@ pub async fn run_ai_prompt(
                     endpoint,
                     model,
                     api_key.as_deref(),
+                    ai_config.allow_insecure_http,
                     &safe_prompt,
                     &safe_context,
                 )
@@ -398,10 +400,30 @@ async fn call_ollama_generate(
         .to_owned())
 }
 
+/// Refuses transmitting an `Authorization` header over a non-loopback plaintext `http://`
+/// endpoint unless `allow_insecure_http` is explicitly opted in (`SEC-12`).
+pub fn validate_ai_http_auth_transport(
+    url: &str,
+    has_auth: bool,
+    allow_insecure_http: bool,
+) -> Result<(), AppError> {
+    if has_auth
+        && url.trim().to_ascii_lowercase().starts_with("http://")
+        && !is_loopback_http_url(url)
+        && !allow_insecure_http
+    {
+        return Err(AppError::validation(
+            "refusing to send AI Authorization token over non-loopback `http://` endpoint (use `https://` or set `ai_config.allow_insecure_http = true`)",
+        ));
+    }
+    Ok(())
+}
+
 async fn call_openai_compatible(
     endpoint_url: &str,
     model: &str,
     api_key: Option<&str>,
+    allow_insecure_http: bool,
     prompt: &str,
     context: &str,
 ) -> Result<String, AppError> {
@@ -411,6 +433,9 @@ async fn call_openai_compatible(
     } else {
         format!("{trimmed}/v1/chat/completions")
     };
+    let has_auth = api_key.is_some_and(|k| !k.is_empty());
+    validate_ai_http_auth_transport(&url, has_auth, allow_insecure_http)?;
+
     let payload = json!({
         "model": model,
         "messages": [
@@ -465,25 +490,34 @@ async fn call_local_acp_cli(
     let combined = format!(
         "Read-only Kubernetes diagnosis (do not apply mutations).\nContext:\n{context}\n\nRequest:\n{prompt}"
     );
+    // Pass prompt/context via stdin (never process `argv`) and strip `KUBECONFIG` when no
+    // scoped ephemeral kubeconfig is attached (`SEC-16`).
     let mut cmd = command_no_window(agent_id);
-    cmd.args(["--print", &combined])
-        .stdin(Stdio::null())
+    cmd.arg("--print")
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
     if let Some(guard) = scoped_kubeconfig {
         cmd.env("KUBECONFIG", guard.path());
+    } else {
+        cmd.env_remove("KUBECONFIG");
     }
     if cfg!(target_os = "macos")
         && let Some(path) = resolve_login_shell_path().await
     {
         cmd.env("PATH", path);
     }
-    let child = cmd.spawn().map_err(|e| {
+    let mut child = cmd.spawn().map_err(|e| {
         AppError::new(
             ErrorKind::Unsupported,
             format!("local ACP agent `{agent_id}` not available: {e}"),
         )
     })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        drop(stdin.write_all(combined.as_bytes()).await);
+        drop(stdin.shutdown().await);
+    }
     let output = tokio::time::timeout(AI_HTTP_TIMEOUT, child.wait_with_output())
         .await
         .map_err(|_| AppError::internal(format!("ACP agent `{agent_id}` timed out")))?

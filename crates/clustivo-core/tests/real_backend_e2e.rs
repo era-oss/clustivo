@@ -1174,6 +1174,9 @@ async fn real_backend_e2e_round1_auto_prod_watcher_mutations_sqlite_v2_and_mcp()
     assert!(mcp_state.running);
     assert_eq!(mcp_state.bind_address, "127.0.0.1");
 
+    let mcp_token = backend
+        .mcp_auth_token()
+        .expect("running MCP server must expose session bearer token");
     let mut stream = TcpStream::connect(("127.0.0.1", mcp_state.port))
         .await
         .unwrap();
@@ -1185,7 +1188,7 @@ async fn real_backend_e2e_round1_auto_prod_watcher_mutations_sqlite_v2_and_mcp()
     })
     .to_string();
     let req = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {mcp_token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );

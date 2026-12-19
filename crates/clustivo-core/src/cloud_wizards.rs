@@ -11,12 +11,61 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use clustivo_platform::StandardPaths;
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
+use clustivo_platform::{StandardPaths, enforce_private_file_permissions, ensure_private_dir};
 use clustivo_types::{AppError, CloudProviderKind, DiscoveredCloudCluster, ErrorKind};
 use serde_json::Value;
 
 const CLOUD_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Strictly validates a cloud CLI identifier (`cluster.name`, `region`, `account_or_project`)
+/// against flag injection (`SEC-03`): non-empty, no leading `-`, allowlist `[A-Za-z0-9._:/-]`.
+pub fn validate_cloud_cli_token<'a>(field: &str, value: &'a str) -> Result<&'a str, AppError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation(format!(
+            "cloud {field} must not be empty"
+        )));
+    }
+    if trimmed.starts_with('-') {
+        return Err(AppError::validation(format!(
+            "cloud {field} `{trimmed}` must not start with `-`"
+        )));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
+    {
+        return Err(AppError::validation(format!(
+            "cloud {field} `{trimmed}` contains disallowed characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+/// Validates all CLI-interpolated fields of a [`DiscoveredCloudCluster`] (`SEC-03`).
+pub fn validate_discovered_cloud_cluster(cluster: &DiscoveredCloudCluster) -> Result<(), AppError> {
+    validate_cloud_cli_token("cluster name", &cluster.name)?;
+    match cluster.provider {
+        CloudProviderKind::AwsEks => {
+            validate_cloud_cli_token("region", &cluster.region)?;
+            if !cluster.account_or_project.trim().is_empty() {
+                validate_cloud_cli_token("account_or_project", &cluster.account_or_project)?;
+            }
+        }
+        CloudProviderKind::AzureAks => {
+            if !cluster.region.trim().is_empty() {
+                validate_cloud_cli_token("region", &cluster.region)?;
+            }
+            validate_cloud_cli_token("resource group", &cluster.account_or_project)?;
+        }
+        CloudProviderKind::GcpGke => {
+            validate_cloud_cli_token("region", &cluster.region)?;
+            validate_cloud_cli_token("project", &cluster.account_or_project)?;
+        }
+    }
+    Ok(())
+}
 
 /// Discovers clusters for `provider` by invoking the local `aws`, `az`, or `gcloud` CLI.
 pub async fn discover_cloud_clusters(
@@ -25,6 +74,10 @@ pub async fn discover_cloud_clusters(
     existing_contexts: &HashSet<String>,
     binary_override: Option<&Path>,
 ) -> Result<Vec<DiscoveredCloudCluster>, AppError> {
+    let validated_region = match region.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(r) => Some(validate_cloud_cli_token("region", r)?),
+        None => None,
+    };
     let (default_bin, args) = match provider {
         CloudProviderKind::AwsEks => {
             let mut a = vec![
@@ -33,9 +86,9 @@ pub async fn discover_cloud_clusters(
                 "--output".to_owned(),
                 "json".to_owned(),
             ];
-            if let Some(r) = region.filter(|s| !s.trim().is_empty()) {
+            if let Some(r) = validated_region {
                 a.push("--region".to_owned());
-                a.push(r.trim().to_owned());
+                a.push(r.to_owned());
             }
             ("aws", a)
         }
@@ -55,8 +108,8 @@ pub async fn discover_cloud_clusters(
                 "list".to_owned(),
                 "--format=json".to_owned(),
             ];
-            if let Some(r) = region.filter(|s| !s.trim().is_empty()) {
-                a.push(format!("--zone={}", r.trim()));
+            if let Some(r) = validated_region {
+                a.push(format!("--zone={r}"));
             }
             ("gcloud", a)
         }
@@ -268,11 +321,12 @@ pub fn build_import_command_args(
                 "container".to_owned(),
                 "clusters".to_owned(),
                 "get-credentials".to_owned(),
-                cluster.name.clone(),
                 "--region".to_owned(),
                 cluster.region.clone(),
                 "--project".to_owned(),
                 cluster.account_or_project.clone(),
+                "--".to_owned(),
+                cluster.name.clone(),
             ],
             Some(("KUBECONFIG", target_str)),
         ),
@@ -280,17 +334,16 @@ pub fn build_import_command_args(
 }
 
 /// Executes a non-destructive cloud cluster kubeconfig import into an isolated Clustivo-managed
-/// directory (`<config_dir>/cloud-kubeconfigs/`), leaving `~/.kube/config` completely untouched.
+/// directory (`<config_dir>/cloud-kubeconfigs/`, `0o700` on Unix; imported file `0o600` on Unix),
+/// leaving `~/.kube/config` completely untouched (`SEC-03`, `SEC-19`).
 pub async fn import_cloud_cluster_non_destructive(
     cluster: &DiscoveredCloudCluster,
     paths: &StandardPaths,
     binary_override: Option<&Path>,
 ) -> Result<PathBuf, AppError> {
-    if cluster.name.trim().is_empty() {
-        return Err(AppError::validation("cloud cluster name must not be empty"));
-    }
+    validate_discovered_cloud_cluster(cluster)?;
     let dir = paths.config_dir.join("cloud-kubeconfigs");
-    std::fs::create_dir_all(&dir)
+    ensure_private_dir(&dir)
         .map_err(|e| AppError::config(format!("failed creating cloud-kubeconfigs dir: {e}")))?;
 
     let safe_name: String = cluster
@@ -316,6 +369,14 @@ pub async fn import_cloud_cluster_non_destructive(
         .map(Path::as_os_str)
         .unwrap_or_else(|| std::ffi::OsStr::new(default_bin));
     let _ = run_cloud_cli(bin, &args, extra_env.as_ref()).await?;
+    if target_file.exists() {
+        enforce_private_file_permissions(&target_file).map_err(|e| {
+            AppError::config(format!(
+                "failed setting private permissions on imported kubeconfig `{}`: {e}",
+                target_file.display()
+            ))
+        })?;
+    }
     Ok(target_file)
 }
 

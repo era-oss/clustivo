@@ -43,12 +43,13 @@ use crate::mcp::StaticMcpDataSource;
 use crate::mock::MockCoreBackend;
 use crate::mock_seed::{MockClusterState, b64_decode, b64_encode};
 use crate::opencost::estimate_local_allocations;
+use crate::plugins::load_plugins;
 use crate::presets::{export_workspace_preset, import_workspace_preset};
 use crate::real_helpers::{
     collect_gitops_apps_from_snapshot, convert_node_topology, extract_all_snapshot_manifests,
     normalize_keymap_bindings, redact_snapshot_for_storage, secret_entries_to_updates_and_removals,
 };
-use crate::safety::SafetyGuard;
+use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
 use crate::wasm_abi::{CLUSTIVO_WASM_ABI_VERSION, discover_wasm_extension_summaries};
 
 impl MockCoreBackend {
@@ -1152,10 +1153,11 @@ impl MockCoreBackend {
         values_yaml: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let rendered_yaml = format!(
+        let raw_rendered_yaml = format!(
             "---\n# Source: {chart_ref}/templates/deployment.yaml\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {release_name}\n  namespace: {namespace}\nspec:\n  replicas: 2\n# values:\n# {}\n",
             values_yaml.replace('\n', "\n# ")
         );
+        let rendered_yaml = SafetyGuard::redact_yaml_secrets(&raw_rendered_yaml);
         drop(
             events
                 .send(CoreEvent::HelmTemplateDryRunReady(
@@ -1311,7 +1313,7 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         if let Ok(mut cfg) = self.config.write() {
-            let entry = cfg.cluster_overrides.entry(cluster_id.clone()).or_default();
+            let entry = cfg.cluster_override_or_inferred_mut(&cluster_id);
             entry.prometheus = Some(clustivo_types::PrometheusConfig {
                 service_namespace: None,
                 service_name: None,
@@ -1390,6 +1392,16 @@ impl MockCoreBackend {
         let kubeconfig_yaml = format!(
             "apiVersion: v1\nkind: Config\ncurrent-context: {service_account}@{cluster_id}\nclusters:\n  - name: {cluster_id}\n    cluster:\n      server: https://mock.k8s.local\ncontexts:\n  - name: {service_account}@{cluster_id}\n    context:\n      cluster: {cluster_id}\n      namespace: {namespace}\n      user: {service_account}\nusers:\n  - name: {service_account}\n    user:\n      token: mock-sa-token-exp-{expiration_seconds}s\n"
         );
+        drop(SafetyGuard::record_action_audit(
+            self.store(),
+            &cluster_id,
+            MutationAction::ExportServiceAccountKubeconfig,
+            &format!("ServiceAccount/{namespace}/{service_account}"),
+            &format!(
+                "Exported ServiceAccount kubeconfig (expiration_seconds={expiration_seconds}, token={REDACTED_MARKER})"
+            ),
+            self.mock_now_ms(),
+        ));
         drop(
             events
                 .send(CoreEvent::ServiceAccountKubeconfigExported {
@@ -1686,8 +1698,48 @@ impl MockCoreBackend {
         plugin_id: String,
         cluster_id: Option<ClusterId>,
         target: Option<ObjectKey>,
+        confirmation_name: Option<String>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let effective_cid = cluster_id
+            .clone()
+            .or_else(|| target.as_ref().map(|k| k.cluster_id.clone()));
+        let plugin_def = load_plugins(&self.paths())
+            .ok()
+            .and_then(|list| list.into_iter().find(|p| p.id == plugin_id));
+        let read_only_safe = plugin_def.as_ref().is_some_and(|p| p.read_only_safe);
+        if !read_only_safe {
+            if cfg.global_read_only {
+                return Err(AppError::read_only_blocked(format!(
+                    "plugin `{plugin_id}` blocked: global read-only mode is enabled"
+                )));
+            }
+            if let Some(ref cid) = effective_cid
+                && SafetyGuard::is_effective_read_only(cid, &cfg)
+            {
+                return Err(AppError::read_only_blocked(format!(
+                    "plugin `{plugin_id}` blocked: cluster `{cid}` is in read-only mode"
+                )));
+            }
+        }
+        if let Some(ref def) = plugin_def
+            && def.confirm
+            && let Some(ref cid) = effective_cid
+            && SafetyGuard::is_effective_production(cid, &cfg)
+        {
+            let expected = target
+                .as_ref()
+                .map(|k| k.name.as_str())
+                .unwrap_or(def.id.as_str());
+            if confirmation_name.as_deref() != Some(expected) {
+                return Err(AppError::confirmation_required(format!(
+                    "type `{expected}` to confirm plugin `{}` in Production cluster `{cid}`",
+                    def.id
+                )));
+            }
+        }
+
         let target_str = target
             .as_ref()
             .map(ObjectKey::display_qualified)
@@ -2104,8 +2156,12 @@ impl MockCoreBackend {
         let trimmed = local_path.trim();
         let path = std::path::Path::new(trimmed);
 
-        let entries = if !trimmed.is_empty() && path.is_dir() {
-            let live_manifests = extract_all_snapshot_manifests(&snap, namespace.as_deref());
+        let mut entries = if !trimmed.is_empty() && path.is_dir() {
+            let live_manifests: Vec<Value> =
+                extract_all_snapshot_manifests(&snap, namespace.as_deref())
+                    .iter()
+                    .map(SafetyGuard::redact_json_secrets)
+                    .collect();
             let mut opts = LocalDriftOptions {
                 include_cluster_only: false,
                 ..LocalDriftOptions::default()
@@ -2166,6 +2222,14 @@ impl MockCoreBackend {
                 },
             ]
         };
+
+        for entry in &mut entries {
+            entry.local_yaml = SafetyGuard::redact_yaml_secrets(&entry.local_yaml);
+            if let Some(ref live) = entry.live_yaml {
+                entry.live_yaml = Some(SafetyGuard::redact_yaml_secrets(live));
+            }
+            entry.summary = SafetyGuard::redact_yaml_secrets(&entry.summary);
+        }
 
         drop(
             events

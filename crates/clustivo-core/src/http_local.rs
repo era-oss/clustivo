@@ -6,6 +6,7 @@
 //! `command_no_window` passing sensitive headers on stdin (`-K -`) so API keys never
 //! appear on process `argv`.
 
+use std::net::IpAddr;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -16,6 +17,80 @@ use tokio::net::TcpStream;
 
 /// Maximum HTTP response payload accepted by Layer 2 integrations (16 MiB).
 const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Returns `true` when `url` is an `http://` URL targeting a loopback address (`localhost`,
+/// `127.0.0.0/8`, or `[::1]` / `::1`) (`SEC-12`).
+#[must_use]
+pub fn is_loopback_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("HTTP://"))
+    else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return false;
+    }
+    let host = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, _)) = after_open.split_once(']') else {
+            return false;
+        };
+        ipv6
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn contains_crlf_or_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+fn validate_http_method(method: &str) -> Result<(), AppError> {
+    if method.is_empty() || !method.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-') {
+        return Err(AppError::validation(format!(
+            "invalid HTTP method `{method}`"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_token_no_ws(label: &str, value: &str) -> Result<(), AppError> {
+    if value.is_empty() || contains_crlf_or_control(value) || value.chars().any(char::is_whitespace)
+    {
+        return Err(AppError::validation(format!(
+            "invalid HTTP {label}: contains control characters or whitespace"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_http_headers(headers: &[(&str, &str)]) -> Result<(), AppError> {
+    for (k, v) in headers {
+        if k.is_empty()
+            || contains_crlf_or_control(k)
+            || k.contains(':')
+            || k.chars().any(char::is_whitespace)
+        {
+            return Err(AppError::validation(format!(
+                "invalid HTTP header name `{k}`"
+            )));
+        }
+        if contains_crlf_or_control(v) {
+            return Err(AppError::validation(format!(
+                "invalid HTTP header value for `{k}`: contains control characters"
+            )));
+        }
+    }
+    Ok(())
+}
 
 /// Parsed HTTP response returned by [`http_request`].
 #[derive(Clone, Debug)]
@@ -32,7 +107,14 @@ pub async fn http_request(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<HttpResponse, AppError> {
+    validate_http_method(method)?;
+    validate_http_headers(headers)?;
     let trimmed = url.trim();
+    if contains_crlf_or_control(trimmed) || trimmed.chars().any(char::is_whitespace) {
+        return Err(AppError::validation(
+            "HTTP URL contains disallowed control characters or whitespace",
+        ));
+    }
     if let Some(rest) = trimmed.strip_prefix("http://") {
         http_plain_request(method, rest, headers, body, timeout).await
     } else if trimmed.starts_with("https://") {
@@ -55,9 +137,8 @@ async fn http_plain_request(
         Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
         None => (without_scheme, "/"),
     };
-    if authority.is_empty() {
-        return Err(AppError::validation("HTTP URL missing host"));
-    }
+    validate_http_token_no_ws("authority", authority)?;
+    validate_http_token_no_ws("path", path_and_query)?;
     let addr = if authority.contains(':') {
         authority.to_owned()
     } else {
@@ -78,9 +159,7 @@ async fn http_plain_request(
         if k.eq_ignore_ascii_case("content-length") {
             has_content_length = true;
         }
-        let safe_k = k.replace(['\r', '\n'], "");
-        let safe_v = v.replace(['\r', '\n'], "");
-        req.push_str(&format!("{safe_k}: {safe_v}\r\n"));
+        req.push_str(&format!("{k}: {v}\r\n"));
     }
     if !body_bytes.is_empty() && !has_content_length {
         req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
@@ -171,6 +250,23 @@ fn decode_chunked_body(raw: &[u8]) -> Result<Vec<u8>, AppError> {
     Ok(out)
 }
 
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let Some(r) = reader else {
+        return Ok((Vec::new(), false));
+    };
+    let mut buf = Vec::new();
+    let mut limited = r.take((limit + 1) as u64);
+    limited.read_to_end(&mut buf).await?;
+    let exceeded = buf.len() > limit;
+    if exceeded {
+        buf.truncate(limit);
+    }
+    Ok((buf, exceeded))
+}
+
 async fn https_curl_request(
     method: &str,
     url: &str,
@@ -184,11 +280,7 @@ async fn https_curl_request(
     config_payload.push_str(&format!("url = \"{}\"\n", escape_curl_str(url)));
     config_payload.push_str(&format!("request = \"{}\"\n", escape_curl_str(method)));
     for (k, v) in headers {
-        let header_line = format!(
-            "{}: {}",
-            k.replace(['\r', '\n'], ""),
-            v.replace(['\r', '\n'], "")
-        );
+        let header_line = format!("{k}: {v}");
         config_payload.push_str(&format!("header = \"{}\"\n", escape_curl_str(&header_line)));
     }
     if let Some(b) = body {
@@ -196,8 +288,16 @@ async fn https_curl_request(
     }
 
     let timeout_secs = timeout.as_secs().max(1).to_string();
+    let max_filesize = MAX_HTTP_RESPONSE_BYTES.to_string();
     let mut cmd = command_no_window("curl");
+    // `-q` MUST be the very first argument so `~/.curlrc` cannot inject `--insecure` or `-L`.
     cmd.args([
+        "-q",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--max-filesize",
+        &max_filesize,
         "--silent",
         "--show-error",
         "--max-time",
@@ -209,7 +309,8 @@ async fn https_curl_request(
     ])
     .stdin(Stdio::piped())
     .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
 
     let mut child = cmd.spawn().map_err(|e| {
         AppError::new(
@@ -223,20 +324,48 @@ async fn https_curl_request(
         drop(stdin);
     }
 
-    let output = tokio::time::timeout(timeout + Duration::from_secs(2), child.wait_with_output())
-        .await
-        .map_err(|_| AppError::new(ErrorKind::Network, "HTTPS request timed out"))?
-        .map_err(|e| AppError::new(ErrorKind::Network, format!("HTTPS process error: {e}")))?;
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let wait_res = tokio::time::timeout(timeout + Duration::from_secs(2), async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_capped(child_stdout, MAX_HTTP_RESPONSE_BYTES),
+            read_capped(child_stderr, 64 * 1024),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
+    })
+    .await;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let ((stdout_bytes, stdout_exceeded), (stderr_bytes, _), status) = match wait_res {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(e)) => {
+            return Err(AppError::new(
+                ErrorKind::Network,
+                format!("HTTPS process error: {e}"),
+            ));
+        }
+        Err(_) => {
+            drop(child.kill().await);
+            return Err(AppError::new(ErrorKind::Network, "HTTPS request timed out"));
+        }
+    };
+
+    if stdout_exceeded {
+        return Err(AppError::new(
+            ErrorKind::Network,
+            format!("HTTPS response exceeded max size ({MAX_HTTP_RESPONSE_BYTES} bytes)"),
+        ));
+    }
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
         return Err(AppError::new(
             ErrorKind::Network,
             format!("HTTPS request failed: {stderr}"),
         ));
     }
 
-    let full = String::from_utf8_lossy(&output.stdout);
+    let full = String::from_utf8_lossy(&stdout_bytes);
     let (body_part, code_part) = full.rsplit_once('\n').unwrap_or(("", full.as_ref()));
     let status_code = code_part.trim().parse::<u16>().unwrap_or(200);
     Ok(HttpResponse {

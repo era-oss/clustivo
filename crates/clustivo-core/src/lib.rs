@@ -5,7 +5,7 @@
 
 pub mod ai_acp;
 pub mod cloud_wizards;
-mod http_local;
+pub mod http_local;
 pub mod mcp;
 pub mod mock;
 mod mock_ops;
@@ -30,27 +30,32 @@ use tokio_util::sync::CancellationToken;
 pub use ai_acp::{
     AiApprovalStore, AiPromptOutcome, PendingAiProposal, build_redacted_ai_context,
     create_scoped_agent_kubeconfig, discover_ai_agents, outcome_to_events, run_ai_prompt,
+    validate_ai_http_auth_transport,
 };
 pub use cloud_wizards::{
     build_import_command_args, discover_cloud_clusters, import_cloud_cluster_non_destructive,
     parse_aks_clusters_json, parse_eks_clusters_json, parse_gke_clusters_json,
+    validate_cloud_cli_token, validate_discovered_cloud_cluster,
 };
 pub use mcp::{LocalMcpServer, McpDataSource, StaticMcpDataSource, dispatch_jsonrpc_message};
 pub use mock::MockCoreBackend;
 pub use mock_seed::{DEV_CLUSTER_ID, PROD_CLUSTER_ID, STAGING_CLUSTER_ID};
 pub use opencost::{
-    estimate_local_allocations, fetch_opencost_allocations, parse_opencost_allocation_json,
+    build_opencost_allocation_url, estimate_local_allocations, fetch_opencost_allocations,
+    parse_opencost_allocation_json,
 };
 pub use plugins::{
     DEFAULT_PLUGIN_TIMEOUT, PluginContext, execute_plugin_action, expand_plugin_arg, load_plugins,
-    save_plugins, validate_plugin,
+    save_plugins, truncate_plugin_output, validate_plugin,
 };
 pub use presets::{
     contains_forbidden_secret_fields, export_workspace_preset, import_workspace_preset,
-    sanitize_url_template,
+    import_workspace_preset_with_options, sanitize_url_template,
 };
 pub use real::RealCoreBackend;
-pub use real_helpers::format_resource_export;
+pub use real_helpers::{
+    format_resource_export, redact_helm_release_detail, redact_snapshot_for_storage,
+};
 pub use safety::{ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard};
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,
@@ -60,8 +65,9 @@ pub use updater::{
     ConditionalReleaseFetch, UpdateEngine, UpdateInstallPlan, build_active_sessions_warning,
     check_github_release_cached_with, evaluate_macos_signing_warning, host_dist_target_triple,
     inspect_macos_signing_warning_with, interpret_github_http_response, is_newer_version,
-    parse_github_releases_json_for_channel, plan_update_install, select_bundle_asset,
-    select_checksum_url, select_minisig_url, strip_release_install_boilerplate, strip_v_prefix,
+    parse_github_releases_json_for_channel, plan_update_install, resolve_update_target_binary,
+    select_bundle_asset, select_checksum_url, select_minisig_url,
+    strip_release_install_boilerplate, strip_v_prefix,
 };
 pub use wasm_abi::{
     CLUSTIVO_WASM_ABI_VERSION, LoadedWasmExtension, MAX_WASM_MODULE_BYTES, WASM_BINARY_VERSION_1,

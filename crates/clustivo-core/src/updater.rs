@@ -10,12 +10,14 @@ use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clustivo_platform::updater::crypto::{
-    MAX_SELF_UPDATE_DOWNLOAD_BYTES, Sha256Hasher, compiled_release_minisign_pubkey,
-    extract_binary_from_archive_file_to_path, is_elf_payload, is_msi_payload,
-    parse_sha256_checksum, read_file_head, verify_download, verify_sha256sums_minisig,
+    MAX_SELF_UPDATE_DOWNLOAD_BYTES, MinisignPublicKey, Sha256Hasher,
+    compiled_release_minisign_pubkey, extract_binary_from_archive_file_to_path, is_elf_payload,
+    is_msi_payload, parse_sha256_checksum, read_file_head, verify_download,
+    verify_sha256sums_minisig,
 };
 use clustivo_platform::updater::http::{
     HttpClientError, HttpRequestOptions, execute as http_execute,
@@ -30,7 +32,7 @@ use clustivo_platform::updater::trampoline::{
     StageUpdateRequest, handoff_manifest_path, read_handoff_manifest,
     spawn_staged_update_trampoline, stage_and_verify_update,
 };
-use clustivo_platform::{StandardPaths, write_export_file_atomic};
+use clustivo_platform::{StandardPaths, ensure_private_dir, write_export_file_atomic};
 use clustivo_types::{
     AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin, OsKind,
     PlatformProfile, ReleaseAsset, UpdateChannel, UpdateProgress, UpdateReleaseInfo,
@@ -61,23 +63,65 @@ struct ParsedSemver<'a> {
     prerelease: Option<&'a str>,
 }
 
+const MAX_SEMVER_LEN: usize = 64;
+static UPDATE_STAGE_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_valid_semver_ident_list(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.split('.').all(|seg| {
+            !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 fn split_semver_parts(raw: &str) -> Option<ParsedSemver<'_>> {
-    let without_v = strip_v_prefix(raw);
-    let without_build = without_v.split('+').next().unwrap_or(without_v);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_SEMVER_LEN {
+        return None;
+    }
+    let without_v = strip_v_prefix(trimmed);
+    if without_v.is_empty()
+        || without_v
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+
+    let (without_build, build_opt) = match without_v.split_once('+') {
+        Some((before, build)) => (before, Some(build)),
+        None => (without_v, None),
+    };
+    if let Some(build) = build_opt
+        && !is_valid_semver_ident_list(build)
+    {
+        return None;
+    }
+
     let (core, prerelease) = match without_build.split_once('-') {
         Some((c, p)) => {
-            let trimmed = p.trim();
-            (c, (!trimmed.is_empty()).then_some(trimmed))
+            if !is_valid_semver_ident_list(p) {
+                return None;
+            }
+            (c, Some(p))
         }
         None => (without_build, None),
     };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let major_s = parts.next()?;
+    let minor_s = parts.next()?;
+    let patch_s = parts.next()?;
     if parts.next().is_some() {
         return None;
     }
+    if ![major_s, minor_s, patch_s]
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let major = major_s.parse::<u64>().ok()?;
+    let minor = minor_s.parse::<u64>().ok()?;
+    let patch = patch_s.parse::<u64>().ok()?;
     Some(ParsedSemver {
         triple: (major, minor, patch),
         prerelease,
@@ -1020,6 +1064,7 @@ struct UpdaterRuntimeState {
     next_check_epoch_ms: Option<i64>,
     signing_warning: Option<String>,
     active_download_cancel: Option<CancellationToken>,
+    override_minisign_pubkey: Option<MinisignPublicKey>,
 }
 
 /// Thread-safe auto-updater engine composed inside [`crate::RealCoreBackend`].
@@ -1030,6 +1075,21 @@ pub struct UpdateEngine {
 }
 
 impl UpdateEngine {
+    /// Installs a test-only Minisign verifying key override for deterministic staging tests.
+    pub fn set_test_minisign_pubkey(&self, pubkey: Option<MinisignPublicKey>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.override_minisign_pubkey = pubkey;
+        }
+    }
+
+    fn effective_minisign_pubkey(&self) -> Result<Option<MinisignPublicKey>, AppError> {
+        if let Ok(guard) = self.inner.read()
+            && let Some(pk) = guard.override_minisign_pubkey.clone()
+        {
+            return Ok(Some(pk));
+        }
+        compiled_release_minisign_pubkey()
+    }
     /// Creates an updater engine targeting `era-oss/clustivo` and detecting the current install origin.
     #[must_use]
     pub fn new(profile: &PlatformProfile) -> Self {
@@ -1363,6 +1423,14 @@ impl UpdateEngine {
             });
         }
 
+        // Fail closed when no release Minisign public key is compiled into this build (`SEC-04`).
+        let compiled_pk = self.effective_minisign_pubkey()?;
+        let pubkey = compiled_pk.ok_or_else(|| {
+            AppError::validation(
+                "This build has no compiled release signing key; download updates manually from GitHub Releases",
+            )
+        })?;
+
         on_progress(UpdateProgress::stage(
             UpdateStage::Verifying,
             format!("Fetching checksum manifest for {}", plan.asset_name),
@@ -1384,39 +1452,40 @@ impl UpdateEngine {
             ))
         })?;
 
-        // Fail-closed Minisign verification whenever a release pubkey is compiled in
-        let compiled_pk = compiled_release_minisign_pubkey()?;
-        if let Some(ref pubkey) = compiled_pk {
-            let sig_url = plan.minisig_url.as_deref().ok_or_else(|| {
-                AppError::validation(format!(
-                    "release v{} publishes no paired `.minisig` signature for `{}`; refusing unverified update",
-                    info.latest_version, plan.asset_name
-                ))
-            })?;
-            let sig_opts = HttpRequestOptions::updater_get(sig_url, MINISIG_DOC_MAX_BYTES);
-            let sig_resp = http_execute(&sig_opts, cancel).map_err(map_http_err)?;
-            if !(200..300).contains(&sig_resp.status) {
-                return Err(AppError::validation(format!(
-                    "Minisign signature fetch returned HTTP {}",
-                    sig_resp.status
-                )));
-            }
-            let sig_text = String::from_utf8(sig_resp.body)
-                .map_err(|e| AppError::validation(format!("invalid UTF-8 in .minisig: {e}")))?;
-            verify_sha256sums_minisig(&sha_resp.body, &sig_text, Some(pubkey))?;
+        // Fail-closed Minisign verification over SHA256SUMS manifest.
+        let sig_url = plan.minisig_url.as_deref().ok_or_else(|| {
+            AppError::validation(format!(
+                "release v{} publishes no paired `.minisig` signature for `{}`; refusing unverified update",
+                info.latest_version, plan.asset_name
+            ))
+        })?;
+        let sig_opts = HttpRequestOptions::updater_get(sig_url, MINISIG_DOC_MAX_BYTES);
+        let sig_resp = http_execute(&sig_opts, cancel).map_err(map_http_err)?;
+        if !(200..300).contains(&sig_resp.status) {
+            return Err(AppError::validation(format!(
+                "Minisign signature fetch returned HTTP {}",
+                sig_resp.status
+            )));
+        }
+        let sig_text = String::from_utf8(sig_resp.body)
+            .map_err(|e| AppError::validation(format!("invalid UTF-8 in .minisig: {e}")))?;
+        verify_sha256sums_minisig(&sha_resp.body, &sig_text, Some(&pubkey))?;
+
+        if plan.asset_name.is_empty()
+            || plan.asset_name.contains('/')
+            || plan.asset_name.contains('\\')
+            || plan.asset_name.contains("..")
+            || plan.asset_name.chars().any(char::is_control)
+        {
+            return Err(AppError::validation(format!(
+                "invalid release asset filename `{}`",
+                plan.asset_name
+            )));
         }
 
         let staging_root = paths.cache_dir.join("updates");
-        std::fs::create_dir_all(&staging_root)?;
-        let stage_dir = staging_root.join(format!(
-            "clustivo-update-{}-{}",
-            info.latest_version,
-            std::process::id()
-        ));
-        if stage_dir.exists() {
-            drop(std::fs::remove_dir_all(&stage_dir));
-        }
-        std::fs::create_dir_all(&stage_dir)?;
+        ensure_private_dir(&staging_root)?;
+        let stage_dir = create_unique_private_stage_dir(&staging_root)?;
         let download_path = stage_dir.join(&plan.asset_name);
 
         on_progress(UpdateProgress {
@@ -1462,7 +1531,7 @@ impl UpdateEngine {
             return Err(err);
         }
 
-        let target_exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("clustivo"));
+        let target_exe = resolve_update_target_binary(&self.origin);
         let (staged_binary, pending_msi, pending_dmg, macos_bundle, run_smoke) = match &self.origin
         {
             InstallOrigin::StandaloneBinary { .. } => {
@@ -1588,6 +1657,56 @@ impl UpdateEngine {
         let warning = build_active_sessions_warning(active_terminals, active_port_forwards);
         Ok((mpath.to_string_lossy().into_owned(), warning))
     }
+}
+
+/// Resolves the on-disk binary path that the update trampoline should replace and relaunch.
+///
+/// For `InstallOrigin::LinuxAppImage`, this targets `appimage_path` on disk rather than
+/// `std::env::current_exe()` (which points inside the read-only FUSE mount, `SEC-05`).
+#[must_use]
+pub fn resolve_update_target_binary(origin: &InstallOrigin) -> PathBuf {
+    match origin {
+        InstallOrigin::LinuxAppImage { appimage_path } => PathBuf::from(appimage_path),
+        _ => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("clustivo")),
+    }
+}
+
+fn create_unique_private_stage_dir(staging_root: &Path) -> Result<PathBuf, AppError> {
+    let pid = std::process::id();
+    for attempt in 0..64_u64 {
+        let seq = UPDATE_STAGE_DIR_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut hasher = Sha256Hasher::new();
+        hasher.update(&pid.to_le_bytes());
+        hasher.update(&seq.to_le_bytes());
+        hasher.update(&nanos.to_le_bytes());
+        hasher.update(&attempt.to_le_bytes());
+        let token = &hasher.finalize_hex()[..24];
+        let candidate = staging_root.join(format!("clustivo-update-{token}"));
+
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(AppError::internal(format!(
+                    "failed creating private update stage dir `{}`: {err}",
+                    candidate.display()
+                )));
+            }
+        }
+    }
+    Err(AppError::internal(
+        "failed allocating unique private update staging directory after 64 attempts",
+    ))
 }
 
 /// Builds a concise K8s active-session restart warning when live terminals or port-forwards exist.

@@ -47,7 +47,8 @@ use crate::mcp::LocalMcpServer;
 use crate::real_helpers::{
     LogStreamIndex, apply_watch_batch_to_snapshot, cached_events_for_pod, catalog_for_config,
     compute_used_by_refs, current_epoch_ms, format_resource_export, load_helm_releases_for_cluster,
-    load_sanitizer_suppressions, merge_metrics_series, strip_volatile_yaml_fields,
+    load_sanitizer_suppressions, merge_metrics_series, redact_helm_release_detail,
+    strip_volatile_yaml_fields,
 };
 use crate::safety::{MutationAction, SafetyGuard};
 use crate::updater::UpdateEngine;
@@ -185,6 +186,12 @@ impl RealCoreBackend {
 
     pub(crate) fn mcp_server(&self) -> &LocalMcpServer {
         &self.mcp_server
+    }
+
+    /// Returns the active MCP server bearer token when the local MCP server is running (`SEC-13`).
+    #[must_use]
+    pub fn mcp_auth_token(&self) -> Option<String> {
+        self.mcp_server.active_auth_token()
     }
 
     /// Exposes the composed [`UpdateEngine`] (for diagnostics and deterministic tests).
@@ -1178,8 +1185,16 @@ impl RealCoreBackend {
                 image,
                 ..
             } => {
-                let spec = NodeDebugPodSpec::for_node(node_name, image);
+                let spec = NodeDebugPodSpec::for_node(node_name.clone(), image.clone());
                 let (ns, pod_name) = self.pool.create_node_debug_pod(&cluster_id, &spec).await?;
+                drop(SafetyGuard::record_action_audit(
+                    &self.store,
+                    &cluster_id,
+                    MutationAction::NodeDebugShell,
+                    &format!("Node/{node_name}"),
+                    &format!("Opened privileged node debug pod `{ns}/{pod_name}` (image={image})"),
+                    current_epoch_ms(),
+                ));
                 if let Ok(mut guard) = self.debug_pods.write() {
                     guard.insert(
                         session_id.clone(),
@@ -1190,10 +1205,36 @@ impl RealCoreBackend {
                         },
                     );
                 }
-                let opts = PodExecOptions::interactive_shell(ns, pod_name, None, Vec::new());
-                let exec = self.pool.exec_pod(&cluster_id, &opts).await?;
+                let opts = PodExecOptions::interactive_shell(
+                    ns.clone(),
+                    pod_name.clone(),
+                    None,
+                    Vec::new(),
+                );
+                let exec = match self.pool.exec_pod(&cluster_id, &opts).await {
+                    Ok(exec) => exec,
+                    Err(err) => {
+                        if let Ok(mut guard) = self.debug_pods.write() {
+                            guard.remove(&session_id);
+                        }
+                        drop(
+                            self.pool
+                                .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
+                                .await,
+                        );
+                        return Err(err);
+                    }
+                };
                 let parts = exec.into_io_parts();
                 let (Some(stdout), Some(stdin)) = (parts.stdout, parts.stdin) else {
+                    if let Ok(mut guard) = self.debug_pods.write() {
+                        guard.remove(&session_id);
+                    }
+                    drop(
+                        self.pool
+                            .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
+                            .await,
+                    );
                     return Err(AppError::internal("debug pod session missing stdio"));
                 };
                 let resize_tx = parts.resize.unwrap_or_else(|| {
@@ -1940,7 +1981,7 @@ impl CoreBackend for RealCoreBackend {
                     .await?;
                 let detail = map
                     .get(&(namespace.clone(), name.clone(), revision))
-                    .cloned()
+                    .map(redact_helm_release_detail)
                     .ok_or_else(|| {
                         AppError::not_found(format!(
                             "helm release `{namespace}/{name}` rev {revision} not found"
@@ -1965,6 +2006,7 @@ impl CoreBackend for RealCoreBackend {
                     .await?;
                 let from = map
                     .get(&(namespace.clone(), name.clone(), from_rev))
+                    .map(redact_helm_release_detail)
                     .ok_or_else(|| {
                         AppError::not_found(format!(
                             "helm release `{namespace}/{name}` rev {from_rev} not found"
@@ -1972,12 +2014,13 @@ impl CoreBackend for RealCoreBackend {
                     })?;
                 let to = map
                     .get(&(namespace.clone(), name.clone(), to_rev))
+                    .map(redact_helm_release_detail)
                     .ok_or_else(|| {
                         AppError::not_found(format!(
                             "helm release `{namespace}/{name}` rev {to_rev} not found"
                         ))
                     })?;
-                let diff = diff_helm_revisions(from, to);
+                let diff = diff_helm_revisions(&from, &to);
                 drop(events.send(CoreEvent::HelmRevisionDiffReady(diff)).await);
                 Ok(())
             }
@@ -2504,10 +2547,17 @@ impl CoreBackend for RealCoreBackend {
                 cluster_id,
                 target,
                 container,
-                ..
+                confirmation_name,
             } => {
-                self.handle_run_plugin_action(plugin_id, cluster_id, target, container, &events)
-                    .await
+                self.handle_run_plugin_action(
+                    plugin_id,
+                    cluster_id,
+                    target,
+                    container,
+                    confirmation_name,
+                    &events,
+                )
+                .await
             }
             CoreCommand::ExportWorkspacePreset { name } => {
                 self.handle_export_workspace_preset(name, &events).await
