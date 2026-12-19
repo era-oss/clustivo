@@ -23,6 +23,8 @@ use crate::error::map_kube_error;
 
 struct ActiveForward {
     cancel: CancellationToken,
+    local_host: String,
+    bound_local_port: u16,
 }
 
 /// Shared live atomic statistics for a single port-forward listener.
@@ -87,6 +89,8 @@ impl PortForwardManager {
             spec.id.clone(),
             ActiveForward {
                 cancel: cancel.clone(),
+                local_host: host.to_owned(),
+                bound_local_port: bound_port,
             },
         );
 
@@ -138,6 +142,15 @@ impl PortForwardManager {
     #[must_use]
     pub fn active_count(&self) -> usize {
         self.forwards.len()
+    }
+
+    /// Returns the bound local `(host, port)` for an active port-forward (used by the built-in
+    /// HTTP burst benchmark runner `F-09.3`).
+    #[must_use]
+    pub fn bound_endpoint(&self, id: &PortForwardId) -> Option<(String, u16)> {
+        self.forwards
+            .get(id)
+            .map(|entry| (entry.local_host.clone(), entry.bound_local_port))
     }
 }
 

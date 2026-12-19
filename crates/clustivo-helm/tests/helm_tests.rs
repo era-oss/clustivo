@@ -6,15 +6,23 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clustivo_helm::{
-    GitOpsAppDetail, HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, argocd_refresh_patch,
-    build_install_args, build_rollback_args, build_template_args, build_uninstall_args,
-    build_upgrade_args, decode_helm_configmap_data, decode_helm_secret_data,
-    decode_helm_secret_data_with_limit, decode_helm_storage_object, diff_helm_revisions,
-    diff_hunks, flux_reconcile_patch, flux_suspend_patch, format_unified_diff,
-    parse_argocd_application, parse_flux_git_repository, parse_flux_helm_release,
-    parse_flux_kustomization, parse_gitops_object, parse_helm_storage_name, parse_rfc3339_epoch_ms,
+    ArgoSyncResourceTarget, GitOpsAppDetail, HelmChartOptions, HelmCli, HelmCliError, HelmCliScope,
+    LocalManifestSource, SchemaFieldType, SemVer, VersionSkewLevel, argocd_refresh_patch,
+    argocd_sync_patch, argocd_terminate_patch, build_gitops_fleet_matrix, build_install_args,
+    build_kustomize_args, build_rollback_args, build_show_args, build_template_args,
+    build_uninstall_args, build_upgrade_args, decode_helm_configmap_data, decode_helm_secret_data,
+    decode_helm_secret_data_with_limit, decode_helm_storage_object, detect_local_manifest_source,
+    detect_version_skew, diff_helm_revisions, diff_hunks, extract_schema_json_from_show_all,
+    extract_values_form_schema_from_str, flux_reconcile_patch, flux_suspend_patch,
+    format_unified_diff, lookup_fleet_cell, parse_argocd_app_project, parse_argocd_application,
+    parse_argocd_application_set, parse_cli_warnings, parse_flux_git_repository,
+    parse_flux_helm_release, parse_flux_kustomization, parse_gitops_object,
+    parse_helm_storage_name, parse_rfc3339_epoch_ms, parse_semver, validate_values_against_schema,
 };
-use clustivo_types::{ClusterId, ErrorKind, GitOpsTool, HelmDiffLineKind, HelmStorageDriver};
+use clustivo_types::{
+    ArgoSyncOptions, ClusterId, ErrorKind, GitOpsAppSummary, GitOpsTool, HelmDiffLineKind,
+    HelmStorageDriver,
+};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use serde_json::{Value, json};
@@ -460,4 +468,461 @@ fn parses_argocd_and_flux_gitops_objects_and_patches() {
         "2026-01-01T00:00:00Z"
     );
     assert_eq!(flux_suspend_patch(true)["spec"]["suspend"], true);
+}
+
+#[test]
+fn parses_argocd_application_set_and_app_project() {
+    let cid = ClusterId::from("mgmt-cluster");
+
+    let appset = json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "ApplicationSet",
+        "metadata": { "name": "fleet-payments", "namespace": "argocd" },
+        "spec": {
+            "generators": [
+                { "list": { "elements": [ { "env": "dev" }, { "env": "prod" } ] } },
+                { "clusters": { "selector": { "matchLabels": { "tier": "prod" } } } },
+                { "git": { "repoURL": "https://github.com/org/fleet.git" } },
+                { "matrix": { "generators": [ {}, {} ] } }
+            ],
+            "template": {
+                "metadata": { "name": "payments-{{env}}", "namespace": "argocd" },
+                "spec": {
+                    "project": "platform",
+                    "source": {
+                        "repoURL": "https://github.com/org/payments.git",
+                        "targetRevision": "release-2.0"
+                    },
+                    "destination": {
+                        "server": "https://prod.example.com",
+                        "namespace": "payments"
+                    }
+                }
+            }
+        },
+        "status": {
+            "conditions": [
+                {
+                    "type": "ErrorOccurred",
+                    "status": "False",
+                    "message": "Successfully generated parameters",
+                    "lastTransitionTime": "2026-03-01T10:00:00Z"
+                }
+            ]
+        }
+    });
+
+    let summary = parse_argocd_application_set(&cid, &appset).expect("parse appset");
+    assert_eq!(summary.name, "fleet-payments");
+    assert_eq!(summary.template_project, "platform");
+    assert_eq!(summary.template_target_revision, "release-2.0");
+    assert_eq!(summary.template_destination_namespace, "payments");
+    assert_eq!(summary.generators.len(), 4);
+    assert_eq!(summary.generators[0].kind, "list");
+    assert_eq!(summary.generators[0].detail, "2 element(s)");
+    assert_eq!(summary.generators[1].kind, "clusters");
+    assert_eq!(summary.generators[1].detail, "tier=prod");
+    assert_eq!(summary.generators[2].kind, "git");
+    assert_eq!(
+        summary.generators[2].detail,
+        "https://github.com/org/fleet.git"
+    );
+    assert_eq!(summary.generators[3].kind, "matrix");
+    assert_eq!(summary.generators[3].detail, "2 nested generator(s)");
+    assert_eq!(summary.conditions.len(), 1);
+    assert_eq!(summary.conditions[0].condition_type, "ErrorOccurred");
+
+    let project = json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "AppProject",
+        "metadata": { "name": "platform", "namespace": "argocd" },
+        "spec": {
+            "description": "Core platform services",
+            "sourceRepos": ["https://github.com/org/*"],
+            "destinations": [
+                { "server": "https://kubernetes.default.svc", "namespace": "platform", "name": "in-cluster" }
+            ],
+            "clusterResourceWhitelist": [
+                { "group": "", "kind": "Namespace" }
+            ],
+            "clusterResourceBlacklist": [
+                { "group": "rbac.authorization.k8s.io", "kind": "ClusterRole" }
+            ],
+            "namespaceResourceWhitelist": [
+                { "group": "apps", "kind": "Deployment" }
+            ],
+            "roles": [ { "name": "dev" }, { "name": "ops" } ]
+        }
+    });
+
+    let proj = parse_argocd_app_project(&cid, &project).expect("parse app project");
+    assert_eq!(proj.name, "platform");
+    assert_eq!(proj.description, "Core platform services");
+    assert_eq!(proj.source_repos, vec!["https://github.com/org/*"]);
+    assert_eq!(proj.destinations.len(), 1);
+    assert_eq!(proj.destinations[0].namespace, "platform");
+    assert_eq!(proj.cluster_resource_whitelist.len(), 1);
+    assert_eq!(proj.cluster_resource_whitelist[0].kind, "Namespace");
+    assert_eq!(proj.cluster_resource_blacklist.len(), 1);
+    assert_eq!(proj.namespace_resource_whitelist.len(), 1);
+    assert_eq!(proj.roles_count, 2);
+}
+
+#[test]
+fn builds_argocd_sync_patch_with_full_options_and_resource_subset() {
+    let opts = ArgoSyncOptions {
+        prune: true,
+        dry_run: true,
+        apply_only: true,
+        force: true,
+        revision: Some("v2.4.1".to_owned()),
+    };
+    let resources = vec![
+        ArgoSyncResourceTarget {
+            group: "apps".to_owned(),
+            kind: "Deployment".to_owned(),
+            name: "payments-api".to_owned(),
+            namespace: Some("payments".to_owned()),
+        },
+        ArgoSyncResourceTarget {
+            group: String::new(),
+            kind: "Service".to_owned(),
+            name: "payments-svc".to_owned(),
+            namespace: None,
+        },
+    ];
+
+    let patch = argocd_sync_patch(&opts, &resources);
+    let sync = &patch["operation"]["sync"];
+    assert_eq!(sync["prune"], true);
+    assert_eq!(sync["dryRun"], true);
+    assert_eq!(sync["revision"], "v2.4.1");
+    assert_eq!(sync["syncOptions"], json!(["ApplyOnly=true"]));
+    assert_eq!(sync["syncStrategy"]["apply"]["force"], true);
+    assert_eq!(sync["resources"].as_array().unwrap().len(), 2);
+    assert_eq!(sync["resources"][0]["kind"], "Deployment");
+    assert_eq!(sync["resources"][0]["namespace"], "payments");
+    assert!(sync["resources"][1].get("namespace").is_none());
+
+    let default_patch = argocd_sync_patch(&ArgoSyncOptions::default(), &[]);
+    assert_eq!(default_patch["operation"]["sync"]["prune"], false);
+    assert_eq!(default_patch["operation"]["sync"]["dryRun"], false);
+    assert!(default_patch["operation"]["sync"].get("revision").is_none());
+    assert!(
+        default_patch["operation"]["sync"]
+            .get("syncOptions")
+            .is_none()
+    );
+    assert!(
+        default_patch["operation"]["sync"]
+            .get("syncStrategy")
+            .is_none()
+    );
+    assert!(
+        default_patch["operation"]["sync"]
+            .get("resources")
+            .is_none()
+    );
+
+    assert!(argocd_terminate_patch()["operation"].is_null());
+}
+
+#[test]
+fn builds_multi_cluster_gitops_fleet_matrix() {
+    let apps = vec![
+        GitOpsAppSummary {
+            cluster_id: ClusterId::from("prod-eu"),
+            tool: GitOpsTool::ArgoCd,
+            namespace: "argocd".to_owned(),
+            name: "payments".to_owned(),
+            sync_status: "Synced".to_owned(),
+            health_status: "Healthy".to_owned(),
+            revision: "abc123".to_owned(),
+            source_url: "https://git/payments".to_owned(),
+            suspended: false,
+            message: None,
+        },
+        GitOpsAppSummary {
+            cluster_id: ClusterId::from("prod-us"),
+            tool: GitOpsTool::FluxKustomization,
+            namespace: "flux-system".to_owned(),
+            name: "ingress".to_owned(),
+            sync_status: "OutOfSync".to_owned(),
+            health_status: "Degraded".to_owned(),
+            revision: "main@111".to_owned(),
+            source_url: "GitRepository/infra".to_owned(),
+            suspended: false,
+            message: Some("drift detected".to_owned()),
+        },
+        GitOpsAppSummary {
+            cluster_id: ClusterId::from("prod-us"),
+            tool: GitOpsTool::FluxHelmRelease,
+            namespace: "flux-system".to_owned(),
+            name: "payments".to_owned(),
+            sync_status: "Suspended".to_owned(),
+            health_status: "Unknown".to_owned(),
+            revision: "1.4.0".to_owned(),
+            source_url: "repo/payments".to_owned(),
+            suspended: true,
+            message: None,
+        },
+    ];
+
+    let matrix = build_gitops_fleet_matrix(&apps);
+    assert_eq!(
+        matrix.clusters,
+        vec![ClusterId::from("prod-eu"), ClusterId::from("prod-us")]
+    );
+    assert_eq!(matrix.apps, vec!["ingress", "payments"]);
+    assert_eq!(matrix.cells.len(), 3);
+
+    let eu_payments =
+        lookup_fleet_cell(&matrix, "payments", &ClusterId::from("prod-eu")).expect("eu cell");
+    assert_eq!(eu_payments.tool, GitOpsTool::ArgoCd);
+    assert_eq!(eu_payments.sync_status, "Synced");
+
+    let us_payments =
+        lookup_fleet_cell(&matrix, "payments", &ClusterId::from("prod-us")).expect("us cell");
+    assert_eq!(us_payments.tool, GitOpsTool::FluxHelmRelease);
+    assert!(us_payments.suspended);
+
+    assert!(lookup_fleet_cell(&matrix, "ingress", &ClusterId::from("prod-eu")).is_none());
+}
+
+#[test]
+fn extracts_helm_values_schema_and_validates_values() {
+    let schema_json = r##"{
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "title": "Payments API Chart",
+        "description": "Configuration options",
+        "type": "object",
+        "required": ["replicaCount", "image"],
+        "definitions": {
+            "envMode": {
+                "type": "string",
+                "enum": ["dev", "staging", "prod"],
+                "default": "dev"
+            }
+        },
+        "properties": {
+            "replicaCount": {
+                "type": "integer",
+                "description": "Number of pods",
+                "default": 2,
+                "minimum": 1,
+                "maximum": 20
+            },
+            "cpuWeight": {
+                "type": ["number", "null"],
+                "exclusiveMinimum": 0.0
+            },
+            "enabled": {
+                "type": "boolean",
+                "default": true
+            },
+            "mode": {
+                "$ref": "#/definitions/envMode"
+            },
+            "image": {
+                "type": "object",
+                "required": ["repository"],
+                "properties": {
+                    "repository": { "type": "string", "minLength": 3 },
+                    "tag": { "type": "string", "default": "latest" }
+                }
+            },
+            "hosts": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "type": "string", "format": "hostname" }
+            }
+        }
+    }"##;
+
+    let form = extract_values_form_schema_from_str(schema_json).expect("extract schema");
+    assert_eq!(form.title.as_deref(), Some("Payments API Chart"));
+    assert_eq!(form.fields.len(), 6);
+
+    let find = |k: &str| form.fields.iter().find(|f| f.key == k).expect("field");
+    assert_eq!(find("replicaCount").field_type, SchemaFieldType::Integer);
+    assert!(find("replicaCount").required);
+    assert_eq!(find("replicaCount").constraints.minimum, Some(1.0));
+    assert_eq!(find("replicaCount").constraints.maximum, Some(20.0));
+    assert_eq!(find("cpuWeight").field_type, SchemaFieldType::Number);
+    assert_eq!(find("enabled").field_type, SchemaFieldType::Boolean);
+    assert_eq!(find("mode").field_type, SchemaFieldType::Enum);
+    assert_eq!(find("mode").constraints.enum_values.len(), 3);
+    assert_eq!(find("image").field_type, SchemaFieldType::Object);
+    assert_eq!(find("image").children.len(), 2);
+    assert_eq!(find("hosts").field_type, SchemaFieldType::Array);
+    assert!(find("hosts").constraints.unique_items);
+    assert_eq!(
+        find("hosts")
+            .item_schema
+            .as_ref()
+            .unwrap()
+            .constraints
+            .format
+            .as_deref(),
+        Some("hostname")
+    );
+
+    let valid = json!({
+        "replicaCount": 3,
+        "cpuWeight": 1.5,
+        "enabled": true,
+        "mode": "prod",
+        "image": { "repository": "ghcr.io/org/api", "tag": "v1.0" },
+        "hosts": ["a.example.com", "b.example.com"]
+    });
+    assert!(validate_values_against_schema(&form, &valid).is_empty());
+
+    let invalid = json!({
+        "replicaCount": 0,
+        "cpuWeight": 0.0,
+        "mode": "unknown",
+        "image": { "repository": "x" },
+        "hosts": ["dup.example.com", "dup.example.com"]
+    });
+    let errs = validate_values_against_schema(&form, &invalid);
+    assert!(errs.len() >= 5, "expected multiple errors, got: {errs:?}");
+}
+
+#[test]
+fn detects_cli_version_skew_for_kubectl_and_helm() {
+    assert_eq!(
+        parse_semver("v1.31.2+k3s1"),
+        Some(SemVer {
+            major: 1,
+            minor: 31,
+            patch: 2
+        })
+    );
+    assert_eq!(
+        parse_semver(r#"{"clientVersion":{"gitVersion":"v1.30.4"}}"#),
+        Some(SemVer {
+            major: 1,
+            minor: 30,
+            patch: 4
+        })
+    );
+    assert_eq!(
+        parse_semver("v3.16.3+g7877b45"),
+        Some(SemVer {
+            major: 3,
+            minor: 16,
+            patch: 3
+        })
+    );
+
+    let kubectl_ok = detect_version_skew("kubectl", "v1.32.0", "v1.31.4");
+    assert_eq!(kubectl_ok.level, VersionSkewLevel::Compatible);
+    assert_eq!(kubectl_ok.minor_delta, Some(1));
+
+    let kubectl_warn = detect_version_skew("kubectl", "v1.29.0", "v1.31.4");
+    assert_eq!(kubectl_warn.level, VersionSkewLevel::MinorSkewWarning);
+    assert_eq!(kubectl_warn.minor_delta, Some(-2));
+
+    let kubectl_bad = detect_version_skew("kubectl", "v1.27.0", "v1.31.4");
+    assert_eq!(kubectl_bad.level, VersionSkewLevel::UnsupportedSkew);
+
+    let helm_ok = detect_version_skew("helm", "v3.16.4", "v1.31.0");
+    assert_eq!(helm_ok.level, VersionSkewLevel::Compatible);
+
+    let helm_warn = detect_version_skew("helm", "v3.16.4", "v1.32.0");
+    assert_eq!(helm_warn.level, VersionSkewLevel::MinorSkewWarning);
+
+    let helm_bad = detect_version_skew("helm", "v3.12.0", "v1.32.0");
+    assert_eq!(helm_bad.level, VersionSkewLevel::UnsupportedSkew);
+
+    let helm_v2 = detect_version_skew("helm", "v2.17.0", "v1.31.0");
+    assert_eq!(helm_v2.level, VersionSkewLevel::UnsupportedSkew);
+
+    let unknown = detect_version_skew("kubectl", "unknown", "v1.31.0");
+    assert_eq!(unknown.level, VersionSkewLevel::Unknown);
+}
+
+#[test]
+fn show_args_warnings_and_local_manifest_detection() {
+    assert_eq!(
+        build_show_args("readme", "bitnami/nginx", Some("18.1.0")),
+        vec!["show", "readme", "bitnami/nginx", "--version", "18.1.0"]
+    );
+    assert_eq!(
+        build_kustomize_args(std::path::Path::new("/tmp/overlay")),
+        vec!["kustomize", "/tmp/overlay"]
+    );
+
+    let warnings = parse_cli_warnings(
+        "INFO ok\nWARNING: Kubernetes configuration file is group-readable\nlevel=warn\nwarning: deprecated API\n",
+    );
+    assert_eq!(warnings.len(), 2);
+
+    let show_all = "name: demo\nversion: 1.0.0\n---\n{\"$schema\":\"https://json-schema.org/draft-07/schema#\",\"properties\":{\"replicas\":{\"type\":\"integer\"}}}\n---\n# Demo README\n";
+    let extracted = extract_schema_json_from_show_all(show_all).expect("extracted schema");
+    assert!(extracted.get("properties").is_some());
+
+    // Local dir detection & plain YAML render
+    let base = std::env::temp_dir().join(format!("clustivo-helm-test-{}", std::process::id()));
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("clean stale temp dir");
+    }
+    let chart_dir = base.join("chart");
+    let kust_dir = base.join("kust");
+    let yaml_dir = base.join("plain");
+    std::fs::create_dir_all(&chart_dir).unwrap();
+    std::fs::create_dir_all(&kust_dir).unwrap();
+    std::fs::create_dir_all(&yaml_dir).unwrap();
+    std::fs::write(chart_dir.join("Chart.yaml"), "name: demo\nversion: 0.1.0\n").unwrap();
+    std::fs::write(
+        chart_dir.join("values.schema.json"),
+        r#"{"type":"object","properties":{"replicas":{"type":"integer"}}}"#,
+    )
+    .unwrap();
+    std::fs::write(kust_dir.join("kustomization.yaml"), "resources: []\n").unwrap();
+    std::fs::write(yaml_dir.join("01-ns.yaml"), "kind: Namespace\n").unwrap();
+    std::fs::write(yaml_dir.join("02-cm.yml"), "kind: ConfigMap\n").unwrap();
+
+    assert!(matches!(
+        detect_local_manifest_source(&chart_dir).unwrap(),
+        LocalManifestSource::HelmChart(_)
+    ));
+    assert!(matches!(
+        detect_local_manifest_source(&kust_dir).unwrap(),
+        LocalManifestSource::KustomizeDir(_)
+    ));
+    assert!(matches!(
+        detect_local_manifest_source(&yaml_dir).unwrap(),
+        LocalManifestSource::PlainYamlDir(_)
+    ));
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let cli = HelmCli::new();
+        let schema = cli
+            .show_schema(&chart_dir.display().to_string(), None)
+            .await
+            .expect("local schema")
+            .expect("schema present");
+        assert!(schema.get("properties").is_some());
+
+        let rendered = cli
+            .render_local_directory(
+                &yaml_dir,
+                "plain-release",
+                &HelmCliScope::default(),
+                &HelmChartOptions::default(),
+            )
+            .await
+            .expect("render plain yaml dir");
+        assert!(rendered.rendered_yaml.contains("kind: Namespace"));
+        assert!(rendered.rendered_yaml.contains("---"));
+        assert!(rendered.rendered_yaml.contains("kind: ConfigMap"));
+    });
+
+    std::fs::remove_dir_all(&base).expect("cleanup temp dir");
 }

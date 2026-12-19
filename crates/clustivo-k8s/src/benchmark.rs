@@ -1,0 +1,439 @@
+//! Built-in `hey`-style HTTP/1.1 latency/RPS burst benchmark runner targeting local port-forward
+//! loopback endpoints (`F-09.3`).
+//!
+//! Strictly bounded in concurrency, request count, per-request timeout, and total duration, and
+//! restricted to loopback hosts (`127.0.0.1`, `localhost`, `::1`).
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clustivo_types::{AppError, HttpBenchmarkResult, HttpBenchmarkSpec};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+/// Hard upper bound on total requests in a single burst benchmark run.
+pub const MAX_BENCHMARK_REQUESTS: u32 = 10_000;
+/// Hard upper bound on concurrent workers.
+pub const MAX_BENCHMARK_CONCURRENCY: u32 = 128;
+/// Hard upper bound on overall benchmark wall-clock execution duration.
+pub const MAX_BENCHMARK_DURATION: Duration = Duration::from_secs(60);
+
+const MIN_TIMEOUT_MS: u64 = 100;
+const MAX_TIMEOUT_MS: u64 = 30_000;
+
+/// Runs a bounded `hey`-style HTTP/1.1 burst benchmark against a local port-forward loopback
+/// `(local_host, local_port)` endpoint using parameters from `spec`.
+pub async fn run_http_benchmark_for_endpoint(
+    local_host: &str,
+    local_port: u16,
+    spec: &HttpBenchmarkSpec,
+    cancel: CancellationToken,
+) -> Result<HttpBenchmarkResult, AppError> {
+    let host = local_host.trim();
+    if !is_loopback_host(host) {
+        return Err(AppError::validation(format!(
+            "HTTP benchmark only permits loopback port-forward targets, got `{host}`"
+        )));
+    }
+    if local_port == 0 {
+        return Err(AppError::validation(
+            "HTTP benchmark requires a non-zero bound local port",
+        ));
+    }
+
+    let method = validate_method(&spec.method)?;
+    let path = normalize_path(&spec.path)?;
+    let total_requests = spec.total_requests.clamp(1, MAX_BENCHMARK_REQUESTS);
+    let concurrency = spec
+        .concurrency
+        .clamp(1, MAX_BENCHMARK_CONCURRENCY)
+        .min(total_requests);
+    let per_req_timeout = Duration::from_millis(if spec.timeout_ms == 0 {
+        5_000
+    } else {
+        spec.timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+    });
+
+    let raw_request = Arc::new(build_http1_request(
+        &method,
+        &path,
+        host,
+        local_port,
+        &spec.headers,
+    )?);
+    let connect_addr = Arc::new(format_socket_addr(host, local_port));
+    let url = format!("http://{connect_addr}{path}");
+
+    let sem = Arc::new(Semaphore::new(concurrency as usize));
+    let started = Instant::now();
+    let deadline = started + MAX_BENCHMARK_DURATION;
+
+    let mut handles = Vec::with_capacity(total_requests as usize);
+    for _ in 0..total_requests {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            break;
+        }
+        let permit = tokio::select! {
+            () = cancel.cancelled() => break,
+            p = Arc::clone(&sem).acquire_owned() => match p {
+                Ok(permit) => permit,
+                Err(_) => break,
+            },
+        };
+
+        let addr = Arc::clone(&connect_addr);
+        let req_bytes = Arc::clone(&raw_request);
+        let req_cancel = cancel.child_token();
+
+        handles.push(tokio::spawn(async move {
+            let _permit = permit;
+            let req_start = Instant::now();
+            let outcome = tokio::select! {
+                () = req_cancel.cancelled() => Err(()),
+                res = tokio::time::timeout(per_req_timeout, execute_single_http1_request(&addr, &req_bytes)) => {
+                    match res {
+                        Ok(Ok(code)) => Ok(code),
+                        _ => Err(()),
+                    }
+                }
+            };
+            let elapsed_ms = req_start.elapsed().as_secs_f64() * 1000.0;
+            (outcome, elapsed_ms)
+        }));
+    }
+
+    let mut latencies_ms = Vec::with_capacity(handles.len());
+    let mut status_counts: BTreeMap<u16, u32> = BTreeMap::new();
+    let mut succeeded: u32 = 0;
+    let mut failed: u32 = 0;
+
+    for handle in handles {
+        match handle.await {
+            Ok((Ok(code), latency_ms)) => {
+                succeeded = succeeded.saturating_add(1);
+                *status_counts.entry(code).or_insert(0) += 1;
+                latencies_ms.push(latency_ms);
+            }
+            _ => {
+                failed = failed.saturating_add(1);
+            }
+        }
+    }
+
+    let elapsed = started.elapsed();
+    let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let secs = elapsed.as_secs_f64().max(0.000_001);
+    let completed = succeeded.saturating_add(failed);
+    let requests_per_sec = f64::from(completed) / secs;
+
+    latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let p50_ms = compute_percentile(&latencies_ms, 50.0);
+    let p95_ms = compute_percentile(&latencies_ms, 95.0);
+    let p99_ms = compute_percentile(&latencies_ms, 99.0);
+    let histogram_buckets = build_latency_histogram(&latencies_ms);
+
+    Ok(HttpBenchmarkResult {
+        port_forward_id: spec.port_forward_id.clone(),
+        url,
+        total_requests: completed,
+        succeeded,
+        failed,
+        duration_ms,
+        requests_per_sec,
+        p50_ms,
+        p95_ms,
+        p99_ms,
+        status_counts,
+        histogram_buckets,
+    })
+}
+
+async fn execute_single_http1_request(addr: &str, request_bytes: &[u8]) -> Result<u16, ()> {
+    let mut stream = TcpStream::connect(addr).await.map_err(|_| ())?;
+    stream.write_all(request_bytes).await.map_err(|_| ())?;
+    stream.flush().await.map_err(|_| ())?;
+
+    // Read headers (bounded) and parse HTTP status code.
+    let mut buf = Vec::with_capacity(2048);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        let n = stream.read(&mut tmp).await.map_err(|_| ())?;
+        if n == 0 {
+            break None;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break Some(pos);
+        }
+        if buf.len() > 64 * 1024 {
+            return Err(());
+        }
+    };
+
+    let header_len = header_end.unwrap_or(buf.len());
+    let header_str = String::from_utf8_lossy(&buf[..header_len]);
+    let status_line = header_str.lines().next().ok_or(())?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or(())?;
+
+    // Parse Content-Length to drain remaining body cleanly if known (bounded).
+    let content_length = header_str.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        if k.trim().eq_ignore_ascii_case("content-length") {
+            v.trim().parse::<usize>().ok()
+        } else {
+            None
+        }
+    });
+
+    if let Some(expected_body_len) = content_length {
+        let body_start = header_end.map_or(buf.len(), |p| p + 4);
+        let mut received = buf.len().saturating_sub(body_start);
+        while received < expected_body_len {
+            let n = stream.read(&mut tmp).await.map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            received = received.saturating_add(n);
+        }
+    } else if header_end.is_some() {
+        // Drain briefly until server closes `Connection: close` response (capped at 1 MiB).
+        let mut drained = 0usize;
+        while drained < 1024 * 1024 {
+            let n = stream.read(&mut tmp).await.map_err(|_| ())?;
+            if n == 0 {
+                break;
+            }
+            drained = drained.saturating_add(n);
+        }
+    }
+
+    Ok(code)
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") || host.starts_with("127.")
+}
+
+fn format_socket_addr(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+fn validate_method(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    let method = if trimmed.is_empty() {
+        "GET".to_owned()
+    } else {
+        trimmed.to_ascii_uppercase()
+    };
+    if matches!(
+        method.as_str(),
+        "GET" | "HEAD" | "POST" | "PUT" | "DELETE" | "PATCH" | "OPTIONS"
+    ) {
+        Ok(method)
+    } else {
+        Err(AppError::validation(format!(
+            "unsupported HTTP benchmark method `{method}`"
+        )))
+    }
+}
+
+fn normalize_path(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains(' ') {
+        return Err(AppError::validation(
+            "HTTP benchmark path contains invalid whitespace or control characters",
+        ));
+    }
+    if trimmed.is_empty() {
+        Ok("/".to_owned())
+    } else if trimmed.starts_with('/') {
+        Ok(trimmed.to_owned())
+    } else {
+        Ok(format!("/{trimmed}"))
+    }
+}
+
+fn build_http1_request(
+    method: &str,
+    path: &str,
+    host: &str,
+    port: u16,
+    headers: &BTreeMap<String, String>,
+) -> Result<Vec<u8>, AppError> {
+    let host_hdr = format_socket_addr(host, port);
+    let mut raw = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: clustivo-bench/0.1\r\nConnection: close\r\n"
+    );
+    for (k, v) in headers {
+        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+            return Err(AppError::validation(format!(
+                "HTTP benchmark header `{k}` contains forbidden CR/LF characters"
+            )));
+        }
+        if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        raw.push_str(k.trim());
+        raw.push_str(": ");
+        raw.push_str(v.trim());
+        raw.push_str("\r\n");
+    }
+    raw.push_str("\r\n");
+    Ok(raw.into_bytes())
+}
+
+/// Computes the nearest-rank percentile (`0.0..=100.0`) from a pre-sorted slice of latencies.
+#[must_use]
+pub fn compute_percentile(sorted_ms: &[f64], percentile: f64) -> f64 {
+    if sorted_ms.is_empty() {
+        return 0.0;
+    }
+    let clamped = percentile.clamp(0.0, 100.0);
+    let rank = ((clamped / 100.0) * sorted_ms.len() as f64).ceil() as usize;
+    let idx = rank.saturating_sub(1).min(sorted_ms.len() - 1);
+    sorted_ms[idx]
+}
+
+/// Groups sorted latency observations (in ms) into human-readable histogram buckets.
+#[must_use]
+pub fn build_latency_histogram(sorted_ms: &[f64]) -> Vec<(String, u32)> {
+    let mut b_lt5 = 0u32;
+    let mut b_5_20 = 0u32;
+    let mut b_20_50 = 0u32;
+    let mut b_50_100 = 0u32;
+    let mut b_100_250 = 0u32;
+    let mut b_250_500 = 0u32;
+    let mut b_500_1000 = 0u32;
+    let mut b_gt1000 = 0u32;
+
+    for &ms in sorted_ms {
+        if ms < 5.0 {
+            b_lt5 += 1;
+        } else if ms < 20.0 {
+            b_5_20 += 1;
+        } else if ms < 50.0 {
+            b_20_50 += 1;
+        } else if ms < 100.0 {
+            b_50_100 += 1;
+        } else if ms < 250.0 {
+            b_100_250 += 1;
+        } else if ms < 500.0 {
+            b_250_500 += 1;
+        } else if ms < 1000.0 {
+            b_500_1000 += 1;
+        } else {
+            b_gt1000 += 1;
+        }
+    }
+
+    vec![
+        ("<5ms".to_owned(), b_lt5),
+        ("5-20ms".to_owned(), b_5_20),
+        ("20-50ms".to_owned(), b_20_50),
+        ("50-100ms".to_owned(), b_50_100),
+        ("100-250ms".to_owned(), b_100_250),
+        ("250-500ms".to_owned(), b_250_500),
+        ("500ms-1s".to_owned(), b_500_1000),
+        (">1s".to_owned(), b_gt1000),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::PortForwardId;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn computes_percentiles_and_histogram() {
+        let samples = vec![
+            1.0, 2.0, 10.0, 25.0, 60.0, 150.0, 300.0, 750.0, 1200.0, 1500.0,
+        ];
+        assert!((compute_percentile(&samples, 50.0) - 60.0).abs() < 1e-6);
+        assert!((compute_percentile(&samples, 95.0) - 1500.0).abs() < 1e-6);
+        assert!((compute_percentile(&samples, 99.0) - 1500.0).abs() < 1e-6);
+        let hist = build_latency_histogram(&samples);
+        assert_eq!(hist[0], ("<5ms".to_owned(), 2));
+        assert_eq!(hist[7], (">1s".to_owned(), 2));
+    }
+
+    #[tokio::test]
+    async fn benchmarks_local_loopback_http_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cancel_srv = CancellationToken::new();
+        let srv_tok = cancel_srv.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = srv_tok.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    drop(stream.read(&mut buf).await);
+                    let resp =
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+                    drop(stream.write_all(resp).await);
+                    drop(stream.flush().await);
+                });
+            }
+        });
+
+        let spec = HttpBenchmarkSpec {
+            port_forward_id: PortForwardId::new("pf-bench"),
+            path: "/healthz".to_owned(),
+            method: "GET".to_owned(),
+            total_requests: 20,
+            concurrency: 4,
+            timeout_ms: 2_000,
+            headers: BTreeMap::new(),
+        };
+        let result =
+            run_http_benchmark_for_endpoint("127.0.0.1", port, &spec, CancellationToken::new())
+                .await
+                .unwrap();
+        cancel_srv.cancel();
+
+        assert_eq!(result.total_requests, 20);
+        assert_eq!(result.succeeded, 20);
+        assert_eq!(result.failed, 0);
+        assert_eq!(result.status_counts.get(&200).copied(), Some(20));
+        assert!(result.requests_per_sec > 0.0);
+        assert!(result.p99_ms >= result.p50_ms);
+    }
+
+    #[tokio::test]
+    async fn rejects_non_loopback_benchmark_target() {
+        let spec = HttpBenchmarkSpec {
+            port_forward_id: PortForwardId::new("pf-bad"),
+            path: "/".to_owned(),
+            method: "GET".to_owned(),
+            total_requests: 5,
+            concurrency: 1,
+            timeout_ms: 1_000,
+            headers: BTreeMap::new(),
+        };
+        let err =
+            run_http_benchmark_for_endpoint("10.0.0.5", 8080, &spec, CancellationToken::new())
+                .await
+                .unwrap_err();
+        assert!(err.message.contains("loopback"));
+    }
+}

@@ -64,8 +64,14 @@ struct FakeKubeState {
     failing_readyz_checks: Vec<String>,
     /// RBAC simulation mode.
     rbac_mode: Option<FakeRbacMode>,
-    /// Recorded `X-Scope-OrgID` headers received via the Prometheus API service proxy.
+    /// Recorded `X-Scope-OrgID` headers received via Prometheus proxy or external endpoints.
     recorded_prom_org_ids: Vec<Option<String>>,
+    /// Recorded `Authorization` headers received via external Prometheus endpoints.
+    recorded_prom_auth_headers: Vec<Option<String>>,
+    /// Recorded PromQL `query` parameter strings received.
+    recorded_prom_queries: Vec<String>,
+    /// Recorded SSA apply order (`"Kind/name"`) for dependency-ordering assertions.
+    recorded_apply_order: Vec<String>,
     /// Recorded TTY resize JSON payloads received over `/exec` WebSocket channel 4.
     recorded_exec_resizes: Vec<Value>,
     /// Monotonic resourceVersion counter.
@@ -95,6 +101,7 @@ pub struct FakeKubeServer {
     watch_tx: broadcast::Sender<WatchNotification>,
     force_unauthorized: Arc<AtomicBool>,
     disable_aggregated_discovery: Arc<AtomicBool>,
+    disable_openapi_v3: Arc<AtomicBool>,
     ssar_calls: Arc<AtomicU64>,
     ssrr_calls: Arc<AtomicU64>,
 }
@@ -139,6 +146,7 @@ impl FakeKubeServer {
         let cancel = CancellationToken::new();
         let force_unauthorized = Arc::new(AtomicBool::new(false));
         let disable_aggregated_discovery = Arc::new(AtomicBool::new(false));
+        let disable_openapi_v3 = Arc::new(AtomicBool::new(false));
         let ssar_calls = Arc::new(AtomicU64::new(0));
         let ssrr_calls = Arc::new(AtomicU64::new(0));
 
@@ -148,6 +156,7 @@ impl FakeKubeServer {
             cancel: cancel.clone(),
             force_unauthorized: Arc::clone(&force_unauthorized),
             disable_aggregated_discovery: Arc::clone(&disable_aggregated_discovery),
+            disable_openapi_v3: Arc::clone(&disable_openapi_v3),
             ssar_calls: Arc::clone(&ssar_calls),
             ssrr_calls: Arc::clone(&ssrr_calls),
         };
@@ -175,6 +184,7 @@ impl FakeKubeServer {
             watch_tx,
             force_unauthorized,
             disable_aggregated_discovery,
+            disable_openapi_v3,
             ssar_calls,
             ssrr_calls,
         })
@@ -378,6 +388,11 @@ impl FakeKubeServer {
             .store(disabled, Ordering::SeqCst);
     }
 
+    /// Toggles disabling `/openapi/v3` (tests `/openapi/v2` fallback).
+    pub fn set_disable_openapi_v3(&self, disabled: bool) {
+        self.disable_openapi_v3.store(disabled, Ordering::SeqCst);
+    }
+
     #[must_use]
     pub fn ssar_call_count(&self) -> u64 {
         self.ssar_calls.load(Ordering::SeqCst)
@@ -394,6 +409,36 @@ impl FakeKubeServer {
             .read()
             .map(|g| g.recorded_prom_org_ids.clone())
             .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn recorded_prom_auth_headers(&self) -> Vec<Option<String>> {
+        self.state
+            .read()
+            .map(|g| g.recorded_prom_auth_headers.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn recorded_prom_queries(&self) -> Vec<String> {
+        self.state
+            .read()
+            .map(|g| g.recorded_prom_queries.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn recorded_apply_order(&self) -> Vec<String> {
+        self.state
+            .read()
+            .map(|g| g.recorded_apply_order.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_recorded_apply_order(&self) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.recorded_apply_order.clear();
+        }
     }
 
     #[must_use]
@@ -416,6 +461,7 @@ struct ServerContext {
     cancel: CancellationToken,
     force_unauthorized: Arc<AtomicBool>,
     disable_aggregated_discovery: Arc<AtomicBool>,
+    disable_openapi_v3: Arc<AtomicBool>,
     ssar_calls: Arc<AtomicU64>,
     ssrr_calls: Arc<AtomicU64>,
 }
@@ -751,9 +797,47 @@ fn route_http_request(
         );
     }
 
-    // 5. Prometheus API Service Proxy (/api/v1/namespaces/{ns}/services/{svc}/proxy/api/v1/query*)
-    if req.method == "GET" && path.contains("/proxy/api/v1/query") {
+    // 5. OpenAPI v3 & v2 Schema Endpoints
+    if req.method == "GET" && (path == "/openapi/v3" || path.starts_with("/openapi/v3/")) {
+        return handle_openapi_v3(path, ctx);
+    }
+    if req.method == "GET" && path == "/openapi/v2" {
+        return json_ok(200, &mock_openapi_v2_doc());
+    }
+
+    // 5b. Kubelet Node Stats Summary (/api/v1/nodes/{name}/proxy/stats/summary)
+    if req.method == "GET"
+        && path.starts_with("/api/v1/nodes/")
+        && path.ends_with("/proxy/stats/summary")
+    {
+        return handle_kubelet_stats_summary(path);
+    }
+
+    // 5c. Prometheus API Service Proxy & Direct External Prometheus Endpoints
+    if req.method == "GET"
+        && (path.contains("/proxy/api/v1/query")
+            || path == "/api/v1/query"
+            || path == "/api/v1/query_range"
+            || path.ends_with("/api/v1/query")
+            || path.ends_with("/api/v1/query_range"))
+    {
         return handle_prometheus_proxy(req, ctx);
+    }
+    if req.method == "GET"
+        && (path.contains("/proxy/api/v1/alerts")
+            || path == "/api/v1/alerts"
+            || path.ends_with("/api/v1/alerts"))
+    {
+        return handle_prometheus_alerts(req, ctx);
+    }
+
+    // 5d. ServiceAccount TokenRequest (/api/v1/namespaces/{ns}/serviceaccounts/{sa}/token)
+    if req.method == "POST"
+        && path.starts_with("/api/v1/namespaces/")
+        && path.contains("/serviceaccounts/")
+        && path.ends_with("/token")
+    {
+        return handle_sa_token_request(req, path);
     }
 
     // 6. Pod Logs (/api/v1/namespaces/{ns}/pods/{pod}/log)
@@ -891,8 +975,14 @@ fn handle_prometheus_proxy(
     ctx: &ServerContext,
 ) -> (u16, &'static str, Vec<u8>) {
     let org_id = req.header("x-scope-orgid").map(str::to_owned);
+    let auth = req.header("authorization").map(str::to_owned);
+    let query = req.query_param("query").unwrap_or_default();
     if let Ok(mut guard) = ctx.state.write() {
         guard.recorded_prom_org_ids.push(org_id);
+        guard.recorded_prom_auth_headers.push(auth);
+        if !query.is_empty() {
+            guard.recorded_prom_queries.push(query);
+        }
     }
 
     let now_secs = now_epoch_ms() / 1000;
@@ -938,6 +1028,255 @@ fn handle_prometheus_proxy(
             }
         }),
     )
+}
+
+fn handle_prometheus_alerts(
+    req: &ParsedHttpRequest,
+    ctx: &ServerContext,
+) -> (u16, &'static str, Vec<u8>) {
+    let org_id = req.header("x-scope-orgid").map(str::to_owned);
+    let auth = req.header("authorization").map(str::to_owned);
+    if let Ok(mut guard) = ctx.state.write() {
+        guard.recorded_prom_org_ids.push(org_id);
+        guard.recorded_prom_auth_headers.push(auth);
+    }
+
+    json_ok(
+        200,
+        &json!({
+            "status": "success",
+            "data": {
+                "alerts": [
+                    {
+                        "labels": {
+                            "alertname": "KubePodCrashLooping",
+                            "severity": "critical",
+                            "namespace": "default",
+                            "pod": "web-0"
+                        },
+                        "annotations": {
+                            "summary": "Pod default/web-0 is restarting frequently"
+                        },
+                        "state": "firing",
+                        "activeAt": "2026-01-01T00:10:00Z"
+                    },
+                    {
+                        "labels": {
+                            "alertname": "NodeFilesystemAlmostOutOfSpace",
+                            "severity": "warning",
+                            "node": "worker-1"
+                        },
+                        "annotations": {
+                            "description": "Node worker-1 disk usage > 85%"
+                        },
+                        "state": "pending",
+                        "activeAt": "2026-01-01T00:12:00Z"
+                    }
+                ]
+            }
+        }),
+    )
+}
+
+fn handle_kubelet_stats_summary(path: &str) -> (u16, &'static str, Vec<u8>) {
+    let node_name = path
+        .strip_prefix("/api/v1/nodes/")
+        .and_then(|s| s.strip_suffix("/proxy/stats/summary"))
+        .unwrap_or("worker-1");
+    json_ok(
+        200,
+        &json!({
+            "node": {
+                "nodeName": node_name,
+                "fs": {
+                    "usedBytes": 12_000_000_000_u64,
+                    "capacityBytes": 50_000_000_000_u64,
+                    "availableBytes": 38_000_000_000_u64
+                },
+                "runtime": {
+                    "imageFs": {
+                        "usedBytes": 4_500_000_000_u64
+                    }
+                },
+                "cpu": { "psi": { "some": { "avg10": 1.25 } } },
+                "memory": { "psi": { "some": { "avg10": 0.5 } } },
+                "io": { "psi": { "some": { "avg10": 0.25 } } }
+            },
+            "pods": [{
+                "podRef": { "name": "web-0", "namespace": "default" },
+                "volume": [{
+                    "name": "data-vol",
+                    "pvcRef": { "name": "data-expandable", "namespace": "default" },
+                    "usedBytes": 3_000_000_000_u64,
+                    "capacityBytes": 10_737_418_240_u64,
+                    "availableBytes": 7_737_418_240_u64,
+                    "inodesUsed": 150_u64,
+                    "inodes": 655_360_u64
+                }]
+            }]
+        }),
+    )
+}
+
+fn handle_sa_token_request(req: &ParsedHttpRequest, path: &str) -> (u16, &'static str, Vec<u8>) {
+    // /api/v1/namespaces/{ns}/serviceaccounts/{sa}/token
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let ns = segs.get(3).copied().unwrap_or("default");
+    let sa = segs.get(5).copied().unwrap_or("default");
+    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+    let exp = body
+        .pointer("/spec/expirationSeconds")
+        .and_then(Value::as_u64)
+        .unwrap_or(3600);
+    json_ok(
+        201,
+        &json!({
+            "apiVersion": "authentication.k8s.io/v1",
+            "kind": "TokenRequest",
+            "metadata": { "name": sa, "namespace": ns },
+            "spec": { "expirationSeconds": exp },
+            "status": {
+                "token": format!("fakekube-sa-token-{ns}-{sa}-{exp}"),
+                "expirationTimestamp": "2027-01-01T00:00:00Z"
+            }
+        }),
+    )
+}
+
+fn handle_openapi_v3(path: &str, ctx: &ServerContext) -> (u16, &'static str, Vec<u8>) {
+    if ctx.disable_openapi_v3.load(Ordering::SeqCst) {
+        return json_ok(
+            404,
+            &status_json(404, "NotFound", "openapi v3 disabled in fakekube"),
+        );
+    }
+    match path {
+        "/openapi/v3" => json_ok(
+            200,
+            &json!({
+                "paths": {
+                    "api/v1": { "serverRelativeURL": "/openapi/v3/api/v1?hash=abc123" },
+                    "apis/apps/v1": { "serverRelativeURL": "/openapi/v3/apis/apps/v1?hash=def456" }
+                }
+            }),
+        ),
+        "/openapi/v3/api/v1" => json_ok(
+            200,
+            &json!({
+                "openapi": "3.0.0",
+                "components": {
+                    "schemas": {
+                        "io.k8s.api.core.v1.PodSpec": {
+                            "type": "object",
+                            "required": ["containers"],
+                            "properties": {
+                                "restartPolicy": {
+                                    "type": "string",
+                                    "description": "Restart policy for all containers within the pod.",
+                                    "enum": ["Always", "OnFailure", "Never"]
+                                },
+                                "containers": {
+                                    "type": "array",
+                                    "description": "List of containers belonging to the pod.",
+                                    "items": { "type": "object" }
+                                }
+                            }
+                        },
+                        "io.k8s.api.core.v1.Pod": {
+                            "type": "object",
+                            "description": "Pod is a collection of containers that can run on a host.",
+                            "x-kubernetes-group-version-kind": [
+                                { "group": "", "version": "v1", "kind": "Pod" }
+                            ],
+                            "required": ["spec"],
+                            "properties": {
+                                "spec": {
+                                    "description": "Specification of the desired behavior of the pod.",
+                                    "allOf": [{ "$ref": "#/components/schemas/io.k8s.api.core.v1.PodSpec" }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        ),
+        "/openapi/v3/apis/apps/v1" => json_ok(
+            200,
+            &json!({
+                "openapi": "3.0.0",
+                "components": {
+                    "schemas": {
+                        "io.k8s.api.apps.v1.DeploymentSpec": {
+                            "type": "object",
+                            "properties": {
+                                "replicas": {
+                                    "type": "integer",
+                                    "format": "int32",
+                                    "description": "Number of desired pods."
+                                },
+                                "paused": {
+                                    "type": "boolean",
+                                    "description": "Indicates that the deployment is paused."
+                                }
+                            }
+                        },
+                        "io.k8s.api.apps.v1.Deployment": {
+                            "type": "object",
+                            "description": "Deployment enables declarative updates for Pods and ReplicaSets.",
+                            "x-kubernetes-group-version-kind": [
+                                { "group": "apps", "version": "v1", "kind": "Deployment" }
+                            ],
+                            "properties": {
+                                "spec": {
+                                    "allOf": [{ "$ref": "#/components/schemas/io.k8s.api.apps.v1.DeploymentSpec" }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        ),
+        _ => json_ok(
+            404,
+            &status_json(404, "NotFound", &format!("unknown openapi path {path}")),
+        ),
+    }
+}
+
+fn mock_openapi_v2_doc() -> Value {
+    json!({
+        "swagger": "2.0",
+        "definitions": {
+            "io.k8s.api.core.v1.Pod": {
+                "type": "object",
+                "description": "Pod (Swagger v2 fallback).",
+                "x-kubernetes-group-version-kind": [
+                    { "group": "", "version": "v1", "kind": "Pod" }
+                ],
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "description": "Pod specification."
+                    }
+                }
+            },
+            "io.k8s.api.apps.v1.Deployment": {
+                "type": "object",
+                "description": "Deployment (Swagger v2 fallback).",
+                "x-kubernetes-group-version-kind": [
+                    { "group": "apps", "version": "v1", "kind": "Deployment" }
+                ],
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "properties": {
+                            "replicas": { "type": "integer", "format": "int32" }
+                        }
+                    }
+                }
+            }
+        }
+    })
 }
 
 fn handle_pod_logs(req: &ParsedHttpRequest, ctx: &ServerContext) -> (u16, &'static str, Vec<u8>) {
@@ -1275,6 +1614,13 @@ fn handle_patch_object(
     }
 
     if let Ok(mut guard) = ctx.state.write() {
+        if is_ssa {
+            let kind = merged
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown");
+            guard.recorded_apply_order.push(format!("{kind}/{name}"));
+        }
         let (rv_num, rv_str) = guard.bump_rv();
         if let Some(meta) = merged.get_mut("metadata").and_then(Value::as_object_mut) {
             meta.insert("resourceVersion".to_owned(), Value::String(rv_str));
@@ -1595,6 +1941,44 @@ async fn handle_websocket_upgrade(
             }
         }
         return;
+    }
+
+    // Handle non-interactive container file browser commands (`ls` / `cat`) deterministically.
+    let commands = req.query_params("command");
+    if let Some(first_cmd) = commands.first().map(String::as_str) {
+        if first_cmd == "ls" {
+            let listing = "\
+total 12\n\
+drwxr-xr-x 2 root root 4096 Jan 10 12:00 .\n\
+drwxr-xr-x 5 root root 4096 Jan 10 12:00 ..\n\
+drwxr-xr-x 2 root root 4096 Jan 10 12:01 conf.d\n\
+-rw-r--r-- 1 root root   24 Jan 10 12:02 nginx.conf\n";
+            let mut out = Vec::with_capacity(1 + listing.len());
+            out.push(1);
+            out.extend_from_slice(listing.as_bytes());
+            let _ = write_ws_frame(stream, 0x2, &out).await.ok();
+            let status = json!({ "metadata": {}, "status": "Success" }).to_string();
+            let mut st_frame = Vec::with_capacity(1 + status.len());
+            st_frame.push(3);
+            st_frame.extend_from_slice(status.as_bytes());
+            let _ = write_ws_frame(stream, 0x2, &st_frame).await.ok();
+            let _ = write_ws_frame(stream, 0x8, &[]).await.ok();
+            return;
+        }
+        if first_cmd == "cat" {
+            let file_body = "server { listen 8080; }\n# mock container file payload\n";
+            let mut out = Vec::with_capacity(1 + file_body.len());
+            out.push(1);
+            out.extend_from_slice(file_body.as_bytes());
+            let _ = write_ws_frame(stream, 0x2, &out).await.ok();
+            let status = json!({ "metadata": {}, "status": "Success" }).to_string();
+            let mut st_frame = Vec::with_capacity(1 + status.len());
+            st_frame.push(3);
+            st_frame.extend_from_slice(status.as_bytes());
+            let _ = write_ws_frame(stream, 0x2, &st_frame).await.ok();
+            let _ = write_ws_frame(stream, 0x8, &[]).await.ok();
+            return;
+        }
     }
 
     // Exec / Attach WebSocket protocol (channel 0=stdin, 1=stdout, 2=stderr, 3=status, 4=resize)
@@ -2106,6 +2490,225 @@ fn seed_default_objects(state: &mut FakeKubeState) {
         }),
     );
 
+    insert(
+        "/apis/apps/v1/replicasets",
+        "default",
+        "web-rev1",
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": "web-rev1",
+                "namespace": "default",
+                "uid": "uid-rs-web-1",
+                "resourceVersion": "21",
+                "annotations": { "deployment.kubernetes.io/revision": "1" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "name": "web",
+                    "uid": "uid-deploy-web"
+                }]
+            },
+            "spec": {
+                "replicas": 0,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": {
+                    "metadata": { "labels": { "app": "web", "pod-template-hash": "rev1hash" } },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:1.25" }] }
+                }
+            }
+        }),
+    );
+
+    insert(
+        "/apis/apps/v1/replicasets",
+        "default",
+        "web-rev2",
+        json!({
+            "apiVersion": "apps/v1",
+            "kind": "ReplicaSet",
+            "metadata": {
+                "name": "web-rev2",
+                "namespace": "default",
+                "uid": "uid-rs-web-2",
+                "resourceVersion": "22",
+                "annotations": { "deployment.kubernetes.io/revision": "2" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "Deployment",
+                    "name": "web",
+                    "uid": "uid-deploy-web"
+                }]
+            },
+            "spec": {
+                "replicas": 2,
+                "selector": { "matchLabels": { "app": "web" } },
+                "template": {
+                    "metadata": { "labels": { "app": "web", "pod-template-hash": "rev2hash" } },
+                    "spec": { "containers": [{ "name": "nginx", "image": "nginx:1.27" }] }
+                }
+            }
+        }),
+    );
+
+    insert(
+        "/apis/batch/v1/cronjobs",
+        "default",
+        "nightly-backup",
+        json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {
+                "name": "nightly-backup",
+                "namespace": "default",
+                "uid": "uid-cj-backup",
+                "resourceVersion": "23"
+            },
+            "spec": {
+                "schedule": "0 2 * * *",
+                "suspend": false,
+                "jobTemplate": {
+                    "metadata": { "labels": { "job-group": "backup" } },
+                    "spec": {
+                        "template": {
+                            "spec": {
+                                "restartPolicy": "OnFailure",
+                                "containers": [{ "name": "backup", "image": "busybox:1.36" }]
+                            }
+                        }
+                    }
+                }
+            }
+        }),
+    );
+
+    insert(
+        "/apis/storage.k8s.io/v1/storageclasses",
+        "",
+        "fast-ssd",
+        json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "fast-ssd",
+                "uid": "uid-sc-fast",
+                "resourceVersion": "24",
+                "annotations": { "storageclass.kubernetes.io/is-default-class": "true" }
+            },
+            "provisioner": "ebs.csi.aws.com",
+            "allowVolumeExpansion": true
+        }),
+    );
+
+    insert(
+        "/apis/storage.k8s.io/v1/storageclasses",
+        "",
+        "legacy-hdd",
+        json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "StorageClass",
+            "metadata": {
+                "name": "legacy-hdd",
+                "uid": "uid-sc-legacy",
+                "resourceVersion": "25"
+            },
+            "provisioner": "kubernetes.io/no-provisioner",
+            "allowVolumeExpansion": false
+        }),
+    );
+
+    insert(
+        "/api/v1/persistentvolumeclaims",
+        "default",
+        "data-expandable",
+        json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": "data-expandable",
+                "namespace": "default",
+                "uid": "uid-pvc-exp",
+                "resourceVersion": "26"
+            },
+            "spec": {
+                "storageClassName": "fast-ssd",
+                "resources": { "requests": { "storage": "10Gi" } }
+            },
+            "status": { "phase": "Bound" }
+        }),
+    );
+
+    insert(
+        "/api/v1/persistentvolumeclaims",
+        "default",
+        "data-fixed",
+        json!({
+            "apiVersion": "v1",
+            "kind": "PersistentVolumeClaim",
+            "metadata": {
+                "name": "data-fixed",
+                "namespace": "default",
+                "uid": "uid-pvc-fixed",
+                "resourceVersion": "27"
+            },
+            "spec": {
+                "storageClassName": "legacy-hdd",
+                "resources": { "requests": { "storage": "10Gi" } }
+            },
+            "status": { "phase": "Bound" }
+        }),
+    );
+
+    insert(
+        "/apis/networking.k8s.io/v1/ingressclasses",
+        "",
+        "nginx",
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IngressClass",
+            "metadata": {
+                "name": "nginx",
+                "uid": "uid-ic-nginx",
+                "resourceVersion": "28",
+                "annotations": { "ingressclass.kubernetes.io/is-default-class": "true" }
+            },
+            "spec": { "controller": "k8s.io/ingress-nginx" }
+        }),
+    );
+
+    insert(
+        "/apis/networking.k8s.io/v1/ingressclasses",
+        "",
+        "traefik",
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IngressClass",
+            "metadata": {
+                "name": "traefik",
+                "uid": "uid-ic-traefik",
+                "resourceVersion": "29"
+            },
+            "spec": { "controller": "traefik.io/ingress-controller" }
+        }),
+    );
+
+    insert(
+        "/api/v1/serviceaccounts",
+        "default",
+        "deployer",
+        json!({
+            "apiVersion": "v1",
+            "kind": "ServiceAccount",
+            "metadata": {
+                "name": "deployer",
+                "namespace": "default",
+                "uid": "uid-sa-deployer",
+                "resourceVersion": "30"
+            }
+        }),
+    );
+
     state.node_metrics = vec![json!({
         "apiVersion": "metrics.k8s.io/v1beta1",
         "kind": "NodeMetrics",
@@ -2155,6 +2758,8 @@ fn aggregated_core_discovery() -> Value {
                     agg_res("services", "Service", "Namespaced"),
                     agg_res("configmaps", "ConfigMap", "Namespaced"),
                     agg_res("secrets", "Secret", "Namespaced"),
+                    agg_res("persistentvolumeclaims", "PersistentVolumeClaim", "Namespaced"),
+                    agg_res("serviceaccounts", "ServiceAccount", "Namespaced"),
                     agg_res("events", "Event", "Namespaced"),
                     agg_res("nodes", "Node", "Cluster"),
                     agg_res("namespaces", "Namespace", "Cluster")
@@ -2201,6 +2806,7 @@ fn aggregated_apis_discovery() -> Value {
                     "freshness": "Current",
                     "resources": [
                         agg_res("ingresses", "Ingress", "Namespaced"),
+                        agg_res("ingressclasses", "IngressClass", "Cluster"),
                         agg_res("networkpolicies", "NetworkPolicy", "Namespaced")
                     ]
                 }]

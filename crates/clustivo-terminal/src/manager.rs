@@ -9,7 +9,9 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::emulator::{KeyModifiers, TerminalGridSnapshot, TerminalKey, TerminalSession};
-use crate::pty::{LocalPtyConfig, LocalPtyTransport};
+use crate::pty::{
+    EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, LocalPtyConfig, LocalPtyTransport,
+};
 use crate::remote::RemoteStreamTransport;
 use crate::transport::TerminalTransport;
 
@@ -93,6 +95,26 @@ impl TerminalManager {
             },
         );
         Ok(snapshot)
+    }
+
+    /// Opens a local PTY session backed by a freshly generated RAII [`EphemeralKubeconfigGuard`]
+    /// locked to the specified single cluster context (`F-08.3`).
+    pub fn open_local_scoped(
+        &self,
+        session_id: TerminalSessionId,
+        mut config: LocalPtyConfig,
+        kubeconfig_spec: &EphemeralKubeconfigSpec,
+        output_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> Result<VtGridSnapshot, AppError> {
+        let guard = Arc::new(EphemeralKubeconfigGuard::for_context(kubeconfig_spec)?);
+        config.ephemeral_kubeconfig = Some(guard);
+        if config.context_name.is_none() {
+            config.context_name = Some(kubeconfig_spec.context_name.clone());
+        }
+        if config.namespace.is_none() {
+            config.namespace = kubeconfig_spec.namespace.clone();
+        }
+        self.open_local(session_id, config, output_tx)
     }
 
     /// Opens a remote stream session (for K8s pod `exec`, `attach`, or node debug shell).

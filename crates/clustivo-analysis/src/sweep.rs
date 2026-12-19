@@ -1,0 +1,1071 @@
+//! Pure-Rust Exhaustive `:all` Resource Sweep (`F-03.6`), RFC 9535 JSONPath Projection &
+//! Export Helper (`F-03.7`), and Event Burst Histogram Bucketing (`F-10.6`).
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+
+use clustivo_types::{
+    ClusterSnapshot, JsonPathQueryResult, JsonPathQueryRow, ResourceRecord, SweepAllFilter,
+    SweepAllResult,
+};
+use serde_json::{Map, Value, json};
+
+use crate::helpers::{all_resources, json_str, parse_rfc3339_epoch_ms, resources_of_kind};
+
+/// Default record ceiling for `:all` exhaustive sweeps when caller does not specify a cap.
+pub const DEFAULT_SWEEP_MAX_RECORDS: usize = 50_000;
+
+// =========================================================================
+// 1. Exhaustive `:all` (`ketall`) Cross-Kind Resource Sweep (F-03.6)
+// =========================================================================
+
+/// Evaluates a Kubernetes-style comma-separated label selector (`a=b,c!=d,e,!f`).
+#[must_use]
+pub fn matches_label_selector_str(selector: &str, labels: &BTreeMap<String, String>) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    for term in trimmed.split(',') {
+        let t = term.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = t.split_once("!=") {
+            if labels.get(k.trim()).map(String::as_str) == Some(v.trim()) {
+                return false;
+            }
+        } else if let Some((k, v)) = t.split_once("==") {
+            if labels.get(k.trim()).map(String::as_str) != Some(v.trim()) {
+                return false;
+            }
+        } else if let Some((k, v)) = t.split_once('=') {
+            if labels.get(k.trim()).map(String::as_str) != Some(v.trim()) {
+                return false;
+            }
+        } else if let Some(key) = t.strip_prefix('!') {
+            if labels.contains_key(key.trim()) {
+                return false;
+            }
+        } else if !labels.contains_key(t) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Sweeps all resources across one or more [`ClusterSnapshot`]s using [`SweepAllFilter`].
+#[must_use]
+pub fn sweep_all_resources(
+    snapshots: &[&ClusterSnapshot],
+    filter: &SweepAllFilter,
+    now_epoch_ms: i64,
+    max_records: usize,
+) -> SweepAllResult {
+    let limit = if max_records == 0 {
+        DEFAULT_SWEEP_MAX_RECORDS
+    } else {
+        max_records
+    };
+    let excluded: HashSet<String> = filter
+        .exclude_kinds
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .filter(|k| !k.is_empty())
+        .collect();
+    let cutoff_ms = filter
+        .since_seconds
+        .filter(|s| *s > 0)
+        .map(|s| now_epoch_ms.saturating_sub(s.saturating_mul(1_000)));
+
+    let mut scanned_kinds: HashSet<String> = HashSet::new();
+    let mut records: Vec<ResourceRecord> = Vec::new();
+    let mut truncated = false;
+
+    for snap in snapshots {
+        if !filter.cluster_ids.is_empty()
+            && !filter.cluster_ids.iter().any(|c| c == &snap.cluster_id)
+        {
+            continue;
+        }
+
+        for rec in all_resources(snap) {
+            scanned_kinds.insert(rec.key.kind.canonical_key());
+
+            if is_kind_excluded(&rec.key.kind, &excluded) {
+                continue;
+            }
+            if let Some(ref ns_filter) = filter.namespace
+                && !ns_filter.is_empty()
+                && rec.key.namespace.as_deref() != Some(ns_filter.as_str())
+            {
+                continue;
+            }
+            if let Some(ref sel) = filter.label_selector
+                && !matches_label_selector_str(sel, &rec.labels)
+            {
+                continue;
+            }
+            if let Some(cutoff) = cutoff_ms
+                && rec.created_at_epoch_ms < cutoff
+            {
+                continue;
+            }
+
+            if records.len() >= limit {
+                truncated = true;
+                continue;
+            }
+            records.push(rec.clone());
+        }
+    }
+
+    records.sort_by(|a, b| {
+        b.created_at_epoch_ms
+            .cmp(&a.created_at_epoch_ms)
+            .then_with(|| a.key.cluster_id.cmp(&b.key.cluster_id))
+            .then_with(|| a.key.kind.kind.cmp(&b.key.kind.kind))
+            .then_with(|| a.key.namespace.cmp(&b.key.namespace))
+            .then_with(|| a.key.name.cmp(&b.key.name))
+    });
+
+    SweepAllResult {
+        records,
+        scanned_kinds: scanned_kinds.len(),
+        truncated,
+    }
+}
+
+fn is_kind_excluded(kind: &clustivo_types::ResourceKindRef, excluded: &HashSet<String>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    excluded.contains(&kind.kind.to_ascii_lowercase())
+        || excluded.contains(&kind.plural.to_ascii_lowercase())
+        || kind
+            .short_names
+            .iter()
+            .any(|s| excluded.contains(&s.to_ascii_lowercase()))
+}
+
+// =========================================================================
+// 2. Pure-Rust RFC 9535 JSONPath Engine & Export Helper (F-03.7)
+// =========================================================================
+
+/// Error returned when parsing a malformed RFC 9535 JSONPath expression.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonPathError {
+    pub message: String,
+    pub position: usize,
+}
+
+impl fmt::Display for JsonPathError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "JSONPath error at {}: {}", self.position, self.message)
+    }
+}
+
+impl std::error::Error for JsonPathError {}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PathSegment {
+    Child(String),
+    Index(isize),
+    Wildcard,
+    Slice {
+        start: Option<isize>,
+        end: Option<isize>,
+        step: isize,
+    },
+    RecursiveChild(String),
+    RecursiveWildcard,
+    Filter(FilterExpr),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum FilterExpr {
+    And(Box<FilterExpr>, Box<FilterExpr>),
+    Or(Box<FilterExpr>, Box<FilterExpr>),
+    Not(Box<FilterExpr>),
+    Exists(Vec<PathSegment>),
+    Compare {
+        path: Vec<PathSegment>,
+        op: CmpOp,
+        literal: FilterLiteral,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum FilterLiteral {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+    Null,
+}
+
+/// Evaluates an RFC 9535 JSONPath expression against a `serde_json::Value`.
+///
+/// Supports `$`, `.field`, `['field']`/`["field"]`, `[idx]` (including negative indices),
+/// `[*]`/`.*`, `[start:end:step]` slices, recursive descent `..field` / `..[*]`,
+/// and filter predicates `[?@.key == 'val' && @.count > 0]`.
+pub fn eval_jsonpath<'a>(
+    root: &'a Value,
+    expression: &str,
+) -> Result<Vec<&'a Value>, JsonPathError> {
+    let segments = parse_jsonpath(expression)?;
+    Ok(eval_segments(root, &segments))
+}
+
+/// Evaluates an RFC 9535 JSONPath expression across a list of [`ResourceRecord`]s.
+pub fn run_jsonpath_query(
+    records: &[&ResourceRecord],
+    expression: &str,
+) -> Result<JsonPathQueryResult, JsonPathError> {
+    let segments = parse_jsonpath(expression)?;
+    let mut rows = Vec::new();
+    let mut matched_count = 0usize;
+
+    for rec in records {
+        let doc = synthesize_record_json(rec);
+        let hits = eval_segments(&doc, &segments);
+        if !hits.is_empty() {
+            matched_count += 1;
+            let values = hits.into_iter().map(format_json_scalar).collect();
+            rows.push(JsonPathQueryRow {
+                key: rec.key.clone(),
+                values,
+            });
+        }
+    }
+
+    Ok(JsonPathQueryResult {
+        expression: expression.trim().to_owned(),
+        rows,
+        matched_count,
+    })
+}
+
+/// Exports a [`JsonPathQueryResult`] to RFC 4180 CSV (`cluster,namespace,kind,name,values`).
+#[must_use]
+pub fn export_jsonpath_csv(result: &JsonPathQueryResult) -> String {
+    let mut out = String::from("cluster,namespace,kind,name,value\n");
+    for row in &result.rows {
+        let cluster = csv_escape(row.key.cluster_id.as_str());
+        let ns = csv_escape(row.key.namespace.as_deref().unwrap_or(""));
+        let kind = csv_escape(&row.key.kind.kind);
+        let name = csv_escape(&row.key.name);
+        let joined = csv_escape(&row.values.join("; "));
+        out.push_str(&format!("{cluster},{ns},{kind},{name},{joined}\n"));
+    }
+    out
+}
+
+/// Exports a [`JsonPathQueryResult`] to pretty-printed JSON.
+#[must_use]
+pub fn export_jsonpath_json(result: &JsonPathQueryResult) -> String {
+    serde_json::to_string_pretty(result).unwrap_or_else(|_| "{}".to_owned())
+}
+
+/// Synthesizes a complete Kubernetes JSON view for a [`ResourceRecord`] so standard metadata/status
+/// paths (`.metadata.name`, `.metadata.labels`, `.status.phase`, `.spec.*`) always resolve cleanly.
+pub(crate) fn synthesize_record_json(rec: &ResourceRecord) -> Value {
+    let mut root = match &rec.summary_json {
+        Some(Value::Object(map)) => map.clone(),
+        _ => Map::new(),
+    };
+
+    root.entry("apiVersion")
+        .or_insert_with(|| Value::String(rec.key.kind.api_version()));
+    root.entry("kind")
+        .or_insert_with(|| Value::String(rec.key.kind.kind.clone()));
+
+    let meta_val = root
+        .entry("metadata")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(meta) = meta_val {
+        meta.entry("name")
+            .or_insert_with(|| Value::String(rec.key.name.clone()));
+        if let Some(ref ns) = rec.key.namespace {
+            meta.entry("namespace")
+                .or_insert_with(|| Value::String(ns.clone()));
+        }
+        if !rec.key.uid.as_str().is_empty() {
+            meta.entry("uid")
+                .or_insert_with(|| Value::String(rec.key.uid.as_str().to_owned()));
+        }
+        if !rec.resource_version.is_empty() {
+            meta.entry("resourceVersion")
+                .or_insert_with(|| Value::String(rec.resource_version.clone()));
+        }
+        if !rec.labels.is_empty() {
+            let lbls: Map<String, Value> = rec
+                .labels
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            meta.entry("labels").or_insert_with(|| Value::Object(lbls));
+        }
+        if !rec.annotations.is_empty() {
+            let anns: Map<String, Value> = rec
+                .annotations
+                .iter()
+                .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                .collect();
+            meta.entry("annotations")
+                .or_insert_with(|| Value::Object(anns));
+        }
+    }
+
+    let status_val = root
+        .entry("status")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Value::Object(status) = status_val
+        && !rec.status_phase.is_empty()
+    {
+        status
+            .entry("phase")
+            .or_insert_with(|| Value::String(rec.status_phase.clone()));
+    }
+
+    Value::Object(root)
+}
+
+fn format_json_scalar(v: &Value) -> String {
+    match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::String(s) => s.clone(),
+        Value::Array(_) | Value::Object(_) => v.to_string(),
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_owned()
+    }
+}
+
+fn eval_segments<'a>(root: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value> {
+    let mut current: Vec<&'a Value> = vec![root];
+
+    for seg in segments {
+        let mut next: Vec<&'a Value> = Vec::new();
+        for node in current {
+            match seg {
+                PathSegment::Child(key) => {
+                    if let Some(v) = node.get(key.as_str()) {
+                        next.push(v);
+                    }
+                }
+                PathSegment::Index(idx) => {
+                    if let Some(arr) = node.as_array()
+                        && let Some(resolved) = resolve_index(*idx, arr.len())
+                        && let Some(v) = arr.get(resolved)
+                    {
+                        next.push(v);
+                    }
+                }
+                PathSegment::Wildcard => match node {
+                    Value::Array(arr) => next.extend(arr.iter()),
+                    Value::Object(map) => next.extend(map.values()),
+                    _ => {}
+                },
+                PathSegment::Slice { start, end, step } => {
+                    if let Some(arr) = node.as_array() {
+                        eval_slice(arr, *start, *end, *step, &mut next);
+                    }
+                }
+                PathSegment::RecursiveChild(key) => {
+                    collect_recursive_child(node, key, &mut next);
+                }
+                PathSegment::RecursiveWildcard => {
+                    collect_recursive_all(node, &mut next);
+                }
+                PathSegment::Filter(expr) => match node {
+                    Value::Array(arr) => {
+                        for item in arr {
+                            if eval_filter(item, expr) {
+                                next.push(item);
+                            }
+                        }
+                    }
+                    Value::Object(map) => {
+                        for item in map.values() {
+                            if eval_filter(item, expr) {
+                                next.push(item);
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        current = next;
+        if current.is_empty() {
+            break;
+        }
+    }
+
+    current
+}
+
+fn resolve_index(idx: isize, len: usize) -> Option<usize> {
+    if idx >= 0 {
+        usize::try_from(idx).ok().filter(|&i| i < len)
+    } else {
+        let abs = idx.unsigned_abs();
+        len.checked_sub(abs)
+    }
+}
+
+fn eval_slice<'a>(
+    arr: &'a [Value],
+    start: Option<isize>,
+    end: Option<isize>,
+    step: isize,
+    out: &mut Vec<&'a Value>,
+) {
+    if step == 0 || arr.is_empty() {
+        return;
+    }
+    let len = arr.len() as isize;
+    let norm = |idx: isize| if idx < 0 { len + idx } else { idx };
+
+    if step > 0 {
+        let s = start.map_or(0, norm).clamp(0, len);
+        let e = end.map_or(len, norm).clamp(0, len);
+        let mut i = s;
+        while i < e {
+            if let Ok(u) = usize::try_from(i)
+                && let Some(v) = arr.get(u)
+            {
+                out.push(v);
+            }
+            i += step;
+        }
+    } else {
+        let s = start.map_or(len - 1, norm).clamp(-1, len - 1);
+        let e = end.map_or(-1, norm).clamp(-1, len - 1);
+        let mut i = s;
+        while i > e {
+            if let Ok(u) = usize::try_from(i)
+                && let Some(v) = arr.get(u)
+            {
+                out.push(v);
+            }
+            i += step;
+        }
+    }
+}
+
+fn collect_recursive_child<'a>(node: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(map) => {
+            if let Some(v) = map.get(key) {
+                out.push(v);
+            }
+            for v in map.values() {
+                collect_recursive_child(v, key, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                collect_recursive_child(v, key, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_recursive_all<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+    match node {
+        Value::Object(map) => {
+            for v in map.values() {
+                out.push(v);
+                collect_recursive_all(v, out);
+            }
+        }
+        Value::Array(arr) => {
+            for v in arr {
+                out.push(v);
+                collect_recursive_all(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn eval_filter(item: &Value, expr: &FilterExpr) -> bool {
+    match expr {
+        FilterExpr::And(l, r) => eval_filter(item, l) && eval_filter(item, r),
+        FilterExpr::Or(l, r) => eval_filter(item, l) || eval_filter(item, r),
+        FilterExpr::Not(inner) => !eval_filter(item, inner),
+        FilterExpr::Exists(segs) => !eval_segments(item, segs).is_empty(),
+        FilterExpr::Compare { path, op, literal } => {
+            let hits = eval_segments(item, path);
+            let Some(val) = hits.first().copied() else {
+                return false;
+            };
+            compare_value(val, *op, literal)
+        }
+    }
+}
+
+fn compare_value(val: &Value, op: CmpOp, lit: &FilterLiteral) -> bool {
+    match (val, lit) {
+        (Value::String(s), FilterLiteral::Str(rhs)) => match op {
+            CmpOp::Eq => s == rhs,
+            CmpOp::Ne => s != rhs,
+            CmpOp::Lt => s < rhs,
+            CmpOp::Le => s <= rhs,
+            CmpOp::Gt => s > rhs,
+            CmpOp::Ge => s >= rhs,
+        },
+        (Value::Number(n), FilterLiteral::Num(rhs)) => {
+            let Some(lhs) = n.as_f64() else {
+                return false;
+            };
+            match op {
+                CmpOp::Eq => (lhs - rhs).abs() < f64::EPSILON,
+                CmpOp::Ne => (lhs - rhs).abs() >= f64::EPSILON,
+                CmpOp::Lt => lhs < *rhs,
+                CmpOp::Le => lhs <= *rhs,
+                CmpOp::Gt => lhs > *rhs,
+                CmpOp::Ge => lhs >= *rhs,
+            }
+        }
+        (Value::Bool(b), FilterLiteral::Bool(rhs)) => match op {
+            CmpOp::Eq => b == rhs,
+            CmpOp::Ne => b != rhs,
+            _ => false,
+        },
+        (Value::Null, FilterLiteral::Null) => matches!(op, CmpOp::Eq),
+        (_, FilterLiteral::Null) => matches!(op, CmpOp::Ne),
+        _ => matches!(op, CmpOp::Ne),
+    }
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    const fn new(src: &'a str) -> Self {
+        Self { src, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.rest().chars().next()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_ascii_whitespace() {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn err(&self, msg: impl Into<String>) -> JsonPathError {
+        JsonPathError {
+            message: msg.into(),
+            position: self.pos,
+        }
+    }
+
+    fn parse_segments(&mut self, stop_chars: &[char]) -> Result<Vec<PathSegment>, JsonPathError> {
+        let mut segs = Vec::new();
+        while let Some(c) = self.peek() {
+            if stop_chars.contains(&c) {
+                break;
+            }
+            match c {
+                '.' => {
+                    self.pos += 1;
+                    if self.peek() == Some('.') {
+                        self.pos += 1;
+                        if self.peek() == Some('*') {
+                            self.pos += 1;
+                            segs.push(PathSegment::RecursiveWildcard);
+                        } else if self.peek() == Some('[') {
+                            self.pos += 1;
+                            self.skip_ws();
+                            if self.peek() == Some('*') {
+                                self.pos += 1;
+                                self.skip_ws();
+                                self.expect_char(']')?;
+                                segs.push(PathSegment::RecursiveWildcard);
+                            } else {
+                                let key = self.parse_quoted_string()?;
+                                self.skip_ws();
+                                self.expect_char(']')?;
+                                segs.push(PathSegment::RecursiveChild(key));
+                            }
+                        } else {
+                            let ident = self.parse_ident()?;
+                            segs.push(PathSegment::RecursiveChild(ident));
+                        }
+                    } else if self.peek() == Some('*') {
+                        self.pos += 1;
+                        segs.push(PathSegment::Wildcard);
+                    } else {
+                        let ident = self.parse_ident()?;
+                        segs.push(PathSegment::Child(ident));
+                    }
+                }
+                '[' => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    let seg = self.parse_bracket_selector()?;
+                    self.skip_ws();
+                    self.expect_char(']')?;
+                    segs.push(seg);
+                }
+                _ => {
+                    return Err(self.err(format!("unexpected character '{c}'")));
+                }
+            }
+        }
+        Ok(segs)
+    }
+
+    fn parse_bracket_selector(&mut self) -> Result<PathSegment, JsonPathError> {
+        match self.peek() {
+            Some('*') => {
+                self.pos += 1;
+                Ok(PathSegment::Wildcard)
+            }
+            Some('\'') | Some('"') => {
+                let s = self.parse_quoted_string()?;
+                Ok(PathSegment::Child(s))
+            }
+            Some('?') => {
+                self.pos += 1;
+                self.skip_ws();
+                let expr = self.parse_filter_or()?;
+                Ok(PathSegment::Filter(expr))
+            }
+            Some(_) => self.parse_index_or_slice(),
+            None => Err(self.err("unterminated '[' selector")),
+        }
+    }
+
+    fn parse_index_or_slice(&mut self) -> Result<PathSegment, JsonPathError> {
+        let start_pos = self.pos;
+        let first = self.try_parse_isize();
+        self.skip_ws();
+        if self.peek() == Some(':') {
+            self.pos += 1;
+            self.skip_ws();
+            let second = self.try_parse_isize();
+            self.skip_ws();
+            let step = if self.peek() == Some(':') {
+                self.pos += 1;
+                self.skip_ws();
+                self.try_parse_isize().unwrap_or(1)
+            } else {
+                1
+            };
+            Ok(PathSegment::Slice {
+                start: first,
+                end: second,
+                step,
+            })
+        } else if let Some(idx) = first {
+            Ok(PathSegment::Index(idx))
+        } else {
+            self.pos = start_pos;
+            Err(self.err("expected array index, slice, wildcard, or quoted key"))
+        }
+    }
+
+    fn parse_filter_or(&mut self) -> Result<FilterExpr, JsonPathError> {
+        let mut lhs = self.parse_filter_and()?;
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with("||") {
+                self.pos += 2;
+                self.skip_ws();
+                let rhs = self.parse_filter_and()?;
+                lhs = FilterExpr::Or(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_filter_and(&mut self) -> Result<FilterExpr, JsonPathError> {
+        let mut lhs = self.parse_filter_atom()?;
+        loop {
+            self.skip_ws();
+            if self.rest().starts_with("&&") {
+                self.pos += 2;
+                self.skip_ws();
+                let rhs = self.parse_filter_atom()?;
+                lhs = FilterExpr::And(Box::new(lhs), Box::new(rhs));
+            } else {
+                break;
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn parse_filter_atom(&mut self) -> Result<FilterExpr, JsonPathError> {
+        self.skip_ws();
+        if self.peek() == Some('!') {
+            self.pos += 1;
+            let inner = self.parse_filter_atom()?;
+            return Ok(FilterExpr::Not(Box::new(inner)));
+        }
+        if self.peek() == Some('(') {
+            self.pos += 1;
+            let inner = self.parse_filter_or()?;
+            self.skip_ws();
+            self.expect_char(')')?;
+            return Ok(inner);
+        }
+        if self.peek() != Some('@') {
+            return Err(self.err("filter predicate must begin with '@'"));
+        }
+        self.pos += 1;
+        let path = self.parse_segments(&[' ', '\t', ')', ']', '=', '!', '<', '>', '&', '|'])?;
+        self.skip_ws();
+
+        let op = if self.rest().starts_with("==") {
+            self.pos += 2;
+            Some(CmpOp::Eq)
+        } else if self.rest().starts_with("!=") {
+            self.pos += 2;
+            Some(CmpOp::Ne)
+        } else if self.rest().starts_with("<=") {
+            self.pos += 2;
+            Some(CmpOp::Le)
+        } else if self.rest().starts_with(">=") {
+            self.pos += 2;
+            Some(CmpOp::Ge)
+        } else if self.rest().starts_with('<') {
+            self.pos += 1;
+            Some(CmpOp::Lt)
+        } else if self.rest().starts_with('>') {
+            self.pos += 1;
+            Some(CmpOp::Gt)
+        } else {
+            None
+        };
+
+        if let Some(cmp_op) = op {
+            self.skip_ws();
+            let literal = self.parse_filter_literal()?;
+            Ok(FilterExpr::Compare {
+                path,
+                op: cmp_op,
+                literal,
+            })
+        } else {
+            Ok(FilterExpr::Exists(path))
+        }
+    }
+
+    fn parse_filter_literal(&mut self) -> Result<FilterLiteral, JsonPathError> {
+        match self.peek() {
+            Some('\'') | Some('"') => Ok(FilterLiteral::Str(self.parse_quoted_string()?)),
+            _ if self.rest().starts_with("true") => {
+                self.pos += 4;
+                Ok(FilterLiteral::Bool(true))
+            }
+            _ if self.rest().starts_with("false") => {
+                self.pos += 5;
+                Ok(FilterLiteral::Bool(false))
+            }
+            _ if self.rest().starts_with("null") => {
+                self.pos += 4;
+                Ok(FilterLiteral::Null)
+            }
+            _ => {
+                let start = self.pos;
+                if self.peek() == Some('-') {
+                    self.pos += 1;
+                }
+                while let Some(c) = self.peek() {
+                    if c.is_ascii_digit() || c == '.' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let raw = &self.src[start..self.pos];
+                let num: f64 = raw
+                    .parse()
+                    .map_err(|_| self.err(format!("invalid literal '{raw}'")))?;
+                Ok(FilterLiteral::Num(num))
+            }
+        }
+    }
+
+    fn parse_ident(&mut self) -> Result<String, JsonPathError> {
+        let start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(self.err("expected field identifier"));
+        }
+        Ok(self.src[start..self.pos].to_owned())
+    }
+
+    fn parse_quoted_string(&mut self) -> Result<String, JsonPathError> {
+        let quote = self
+            .peek()
+            .filter(|c| *c == '\'' || *c == '"')
+            .ok_or_else(|| self.err("expected quoted string"))?;
+        self.pos += 1;
+        let mut out = String::new();
+        while let Some(c) = self.peek() {
+            self.pos += c.len_utf8();
+            if c == '\\' {
+                if let Some(esc) = self.peek() {
+                    self.pos += esc.len_utf8();
+                    match esc {
+                        'n' => out.push('\n'),
+                        't' => out.push('\t'),
+                        'r' => out.push('\r'),
+                        other => out.push(other),
+                    }
+                }
+            } else if c == quote {
+                return Ok(out);
+            } else {
+                out.push(c);
+            }
+        }
+        Err(self.err("unterminated quoted string"))
+    }
+
+    fn try_parse_isize(&mut self) -> Option<isize> {
+        let start = self.pos;
+        if self.peek() == Some('-') {
+            self.pos += 1;
+        }
+        let digit_start = self.pos;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        if self.pos == digit_start {
+            self.pos = start;
+            return None;
+        }
+        self.src[start..self.pos].parse::<isize>().ok()
+    }
+
+    fn expect_char(&mut self, expected: char) -> Result<(), JsonPathError> {
+        if self.peek() == Some(expected) {
+            self.pos += expected.len_utf8();
+            Ok(())
+        } else {
+            Err(self.err(format!("expected '{expected}'")))
+        }
+    }
+}
+
+fn parse_jsonpath(expression: &str) -> Result<Vec<PathSegment>, JsonPathError> {
+    let trimmed = expression.trim();
+    if trimmed.is_empty() {
+        return Err(JsonPathError {
+            message: "empty JSONPath expression".to_owned(),
+            position: 0,
+        });
+    }
+    let mut parser = Parser::new(trimmed);
+    // Accept both RFC 9535 `$.spec...` and kubectl shorthand `.spec...`
+    if parser.peek() == Some('$') {
+        parser.pos += 1;
+    } else if parser.peek() != Some('.') && parser.peek() != Some('[') {
+        return Err(parser.err("JSONPath expression must start with '$' or '.'"));
+    }
+    let segs = parser.parse_segments(&[])?;
+    if parser.pos < trimmed.len() {
+        return Err(parser.err("unexpected trailing characters in JSONPath"));
+    }
+    Ok(segs)
+}
+
+// =========================================================================
+// 3. Event Burst Histogram Bucketing (F-10.6)
+// =========================================================================
+
+/// Single time bucket in an [`EventBurstHistogram`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventBurstBucket {
+    pub start_epoch_ms: i64,
+    pub end_epoch_ms: i64,
+    pub normal_count: u32,
+    pub warning_count: u32,
+    pub total_count: u32,
+    pub top_reasons: Vec<(String, u32)>,
+}
+
+/// Bucketed Kubernetes Event frequency histogram with burst anomaly detection (`F-10.6`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EventBurstHistogram {
+    pub bucket_width_ms: i64,
+    pub buckets: Vec<EventBurstBucket>,
+    pub total_normal: u32,
+    pub total_warning: u32,
+    pub peak_bucket_index: Option<usize>,
+    pub burst_detected: bool,
+}
+
+/// Computes an Event Burst Histogram over `window_ms` divided into `bucket_count` equal buckets.
+#[must_use]
+pub fn compute_event_burst_histogram(
+    snapshot: &ClusterSnapshot,
+    namespace: Option<&str>,
+    warnings_only: bool,
+    window_ms: i64,
+    bucket_count: usize,
+    now_epoch_ms: i64,
+) -> EventBurstHistogram {
+    let n_buckets = bucket_count.clamp(1, 240);
+    let effective_window = window_ms.max(n_buckets as i64 * 1_000);
+    let bucket_width_ms = (effective_window / n_buckets as i64).max(1);
+    let start_window = now_epoch_ms - bucket_width_ms * n_buckets as i64;
+
+    let mut buckets: Vec<EventBurstBucket> = (0..n_buckets)
+        .map(|i| {
+            let b_start = start_window + (i as i64) * bucket_width_ms;
+            EventBurstBucket {
+                start_epoch_ms: b_start,
+                end_epoch_ms: b_start + bucket_width_ms,
+                ..EventBurstBucket::default()
+            }
+        })
+        .collect();
+    let mut reason_counts: Vec<BTreeMap<String, u32>> = vec![BTreeMap::new(); n_buckets];
+
+    let mut total_normal = 0u32;
+    let mut total_warning = 0u32;
+
+    for ev in resources_of_kind(snapshot, "Event") {
+        if let Some(ns_filter) = namespace
+            && ev.key.namespace.as_deref() != Some(ns_filter)
+        {
+            continue;
+        }
+        let j = ev.summary_json.as_ref();
+        let ev_type = j.and_then(|v| json_str(v, &["type"])).unwrap_or("Normal");
+        let is_warning = ev_type.eq_ignore_ascii_case("Warning");
+        if warnings_only && !is_warning {
+            continue;
+        }
+        let reason = j
+            .and_then(|v| json_str(v, &["reason"]))
+            .unwrap_or("Event")
+            .to_owned();
+        let count = j
+            .and_then(|v| v.get("count").and_then(Value::as_u64))
+            .and_then(|c| u32::try_from(c).ok())
+            .filter(|&c| c > 0)
+            .unwrap_or(1);
+        let ts = j
+            .and_then(|v| {
+                json_str(v, &["eventTime"])
+                    .or_else(|| json_str(v, &["lastTimestamp"]))
+                    .or_else(|| json_str(v, &["firstTimestamp"]))
+            })
+            .and_then(parse_rfc3339_epoch_ms)
+            .unwrap_or(ev.created_at_epoch_ms);
+
+        if ts < start_window || ts > now_epoch_ms {
+            continue;
+        }
+        let raw_idx = ((ts - start_window) / bucket_width_ms) as usize;
+        let idx = raw_idx.min(n_buckets - 1);
+
+        if is_warning {
+            buckets[idx].warning_count = buckets[idx].warning_count.saturating_add(count);
+            total_warning = total_warning.saturating_add(count);
+        } else {
+            buckets[idx].normal_count = buckets[idx].normal_count.saturating_add(count);
+            total_normal = total_normal.saturating_add(count);
+        }
+        buckets[idx].total_count = buckets[idx].total_count.saturating_add(count);
+        *reason_counts[idx].entry(reason).or_insert(0) += count;
+    }
+
+    let mut peak_idx = None;
+    let mut peak_val = 0u32;
+    let total_all = total_normal.saturating_add(total_warning);
+
+    for (idx, bucket) in buckets.iter_mut().enumerate() {
+        let mut reasons: Vec<(String, u32)> = reason_counts[idx].clone().into_iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        reasons.truncate(3);
+        bucket.top_reasons = reasons;
+
+        if bucket.total_count > peak_val {
+            peak_val = bucket.total_count;
+            peak_idx = Some(idx);
+        }
+    }
+
+    let avg = f64::from(total_all) / (n_buckets as f64);
+    let burst_detected = peak_val >= 3 && (f64::from(peak_val) >= avg * 3.0);
+
+    EventBurstHistogram {
+        bucket_width_ms,
+        buckets,
+        total_normal,
+        total_warning,
+        peak_bucket_index: peak_idx,
+        burst_detected,
+    }
+}
+
+/// Helper converting an [`EventBurstHistogram`] to a lightweight JSON payload for exports.
+#[must_use]
+pub fn event_histogram_to_json(hist: &EventBurstHistogram) -> Value {
+    json!({
+        "bucket_width_ms": hist.bucket_width_ms,
+        "total_normal": hist.total_normal,
+        "total_warning": hist.total_warning,
+        "peak_bucket_index": hist.peak_bucket_index,
+        "burst_detected": hist.burst_detected,
+        "buckets": hist.buckets.iter().map(|b| json!({
+            "start_epoch_ms": b.start_epoch_ms,
+            "end_epoch_ms": b.end_epoch_ms,
+            "normal_count": b.normal_count,
+            "warning_count": b.warning_count,
+            "total_count": b.total_count,
+            "top_reasons": b.top_reasons,
+        })).collect::<Vec<_>>(),
+    })
+}

@@ -756,3 +756,853 @@ async fn rbac_ssar_shortcut_ssrr_lru_cache_control_plane_and_metrics_prom_proxy(
             .all(|h| h.as_deref() == Some("tenant-prod-eu"))
     );
 }
+
+#[tokio::test]
+async fn ssh_bastion_tunnel_lifecycle_and_rate_limiter_integration() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use clustivo_k8s::{SshTunnelEndpointHook, SshTunnelHandle, SshTunnelSpec};
+    use clustivo_types::{AppError, NetworkProfile, NetworkTransport};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let server = FakeKubeServer::start().await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let kc_path = dir.path().join("bastion-kc.yaml");
+    server.write_kubeconfig(&kc_path, "bastion-ctx").unwrap();
+
+    // Stand up a tiny local RFC 1928 SOCKS5 proxy forwarding connections to `fakekube` so we prove
+    // `kube::Client` actually routes through the SSH tunnel's `socks5h://127.0.0.1:<port>` endpoint!
+    let target_addr = server.url().trim_start_matches("http://").to_owned();
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_cancel = CancellationToken::new();
+    {
+        let hits = Arc::clone(&proxy_hits);
+        let tok = proxy_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = tok.cancelled() => break,
+                    res = proxy_listener.accept() => res,
+                };
+                let Ok((mut client_stream, _)) = accepted else {
+                    break;
+                };
+                let target = target_addr.clone();
+                let hits_clone = Arc::clone(&hits);
+                tokio::spawn(async move {
+                    // 1. SOCKS5 method negotiation: [VER=5, NMETHODS, METHODS...]
+                    let mut hdr = [0u8; 2];
+                    if client_stream.read_exact(&mut hdr).await.is_err() || hdr[0] != 5 {
+                        return;
+                    }
+                    let mut methods = vec![0u8; usize::from(hdr[1])];
+                    if client_stream.read_exact(&mut methods).await.is_err() {
+                        return;
+                    }
+                    // Reply: NO AUTHENTICATION REQUIRED (0x00).
+                    if client_stream.write_all(&[5, 0]).await.is_err() {
+                        return;
+                    }
+
+                    // 2. SOCKS5 CONNECT request: [VER=5, CMD=1, RSV=0, ATYP, DST.ADDR, DST.PORT]
+                    let mut req_hdr = [0u8; 4];
+                    if client_stream.read_exact(&mut req_hdr).await.is_err() || req_hdr[1] != 1 {
+                        return;
+                    }
+                    match req_hdr[3] {
+                        1 => {
+                            let mut ipv4 = [0u8; 4];
+                            if client_stream.read_exact(&mut ipv4).await.is_err() {
+                                return;
+                            }
+                        }
+                        3 => {
+                            let mut len = [0u8; 1];
+                            if client_stream.read_exact(&mut len).await.is_err() {
+                                return;
+                            }
+                            let mut domain = vec![0u8; usize::from(len[0])];
+                            if client_stream.read_exact(&mut domain).await.is_err() {
+                                return;
+                            }
+                        }
+                        4 => {
+                            let mut ipv6 = [0u8; 16];
+                            if client_stream.read_exact(&mut ipv6).await.is_err() {
+                                return;
+                            }
+                        }
+                        _ => return,
+                    }
+                    let mut port_buf = [0u8; 2];
+                    if client_stream.read_exact(&mut port_buf).await.is_err() {
+                        return;
+                    }
+
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let Ok(mut upstream) = TcpStream::connect(&target).await else {
+                        return;
+                    };
+                    // Reply: succeeded, bound 127.0.0.1:0.
+                    let reply = [5, 0, 0, 1, 127, 0, 0, 1, 0, 0];
+                    if client_stream.write_all(&reply).await.is_err() {
+                        return;
+                    }
+                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream)
+                        .await
+                        .ok();
+                });
+            }
+        });
+    }
+
+    struct ManagedTestHook {
+        proxy_port: u16,
+        stopped_flag: Arc<AtomicBool>,
+    }
+    impl SshTunnelEndpointHook for ManagedTestHook {
+        fn resolve_endpoint(&self, _spec: &SshTunnelSpec) -> Result<http::Uri, AppError> {
+            format!("socks5h://127.0.0.1:{}", self.proxy_port)
+                .parse()
+                .map_err(|e| AppError::config(format!("{e}")))
+        }
+
+        fn open_tunnel(
+            &self,
+            spec: &SshTunnelSpec,
+        ) -> Result<(http::Uri, Option<SshTunnelHandle>), AppError> {
+            let uri = self.resolve_endpoint(spec)?;
+            let flag = Arc::clone(&self.stopped_flag);
+            let handle = SshTunnelHandle::from_virtual(spec.clone(), move || {
+                flag.store(true, Ordering::SeqCst);
+            });
+            Ok((uri, Some(handle)))
+        }
+    }
+
+    let tunnel_stopped = Arc::new(AtomicBool::new(false));
+    let pool = ClusterPool::with_rate_limit(100.0, 2);
+    pool.set_ssh_tunnel_hook(Some(Arc::new(ManagedTestHook {
+        proxy_port,
+        stopped_flag: Arc::clone(&tunnel_stopped),
+    })));
+
+    let catalog = KubeconfigCatalog::from_paths([&kc_path]);
+    let contexts = pool.reload_from_catalog(&catalog).unwrap();
+    let cid = contexts[0].entry.cluster_id.clone();
+
+    let profile = NetworkProfile {
+        id: "ssh-bastion".to_owned(),
+        name: "Prod Bastion".to_owned(),
+        transport: NetworkTransport::SshBastion {
+            host_alias: "prod-jump".to_owned(),
+            ssh_config_path: None,
+            dynamic_socks_port: proxy_port,
+        },
+        no_proxy: Vec::new(),
+        keychain_secret_ref: None,
+    };
+
+    let session = pool
+        .connect_with_profile(&cid, Some(&profile), None)
+        .await
+        .unwrap();
+    assert!(session.has_active_ssh_tunnel());
+    assert_eq!(session.ssh_tunnel_spec().unwrap().host_alias, "prod-jump");
+    assert!(!tunnel_stopped.load(Ordering::SeqCst));
+    assert!(proxy_hits.load(Ordering::SeqCst) > 0);
+
+    // Exercise client-side rate limiter deterministically (burst=1, 3 concurrent calls throttle cleanly).
+    pool.set_rate_limit(25.0, 1);
+    let (r1, r2, r3) = tokio::join!(
+        pool.list_namespaces(&cid),
+        pool.list_namespaces(&cid),
+        pool.list_namespaces(&cid),
+    );
+    assert!(r1.is_ok() && r2.is_ok() && r3.is_ok());
+    assert!(pool.rate_limiter().total_acquired() >= 4);
+    assert!(pool.rate_limiter().total_throttled() >= 1);
+
+    // Disconnecting cleanly terminates the owned SSH bastion tunnel.
+    pool.disconnect(&cid).await.unwrap();
+    assert!(tunnel_stopped.load(Ordering::SeqCst));
+    proxy_cancel.cancel();
+}
+
+#[tokio::test]
+async fn exec_plugin_device_code_sso_parser_captures_live_stderr_on_timeout() {
+    use clustivo_k8s::{DetectedAuthProvider, ResolvedKubeContext, probe_exec_plugin};
+    use clustivo_types::ClusterCatalogEntry;
+    use std::path::PathBuf;
+
+    let ctx = ResolvedKubeContext {
+        entry: ClusterCatalogEntry::default(),
+        kubeconfig_path: PathBuf::from("/tmp/kc"),
+        context_name: "aks-prod".to_owned(),
+        cluster_name: "aks-prod".to_owned(),
+        user_name: Some("aks-user".to_owned()),
+        detected_auth: DetectedAuthProvider::AzureAks {
+            binary: "kubelogin".to_owned(),
+        },
+        exec_command: Some("sh".to_owned()),
+        exec_args: vec![
+            "-c".to_owned(),
+            "echo 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ZXCV12345 to authenticate.' >&2; sleep 30".to_owned(),
+        ],
+        exec_env: BTreeMap::new(),
+    };
+
+    let err = probe_exec_plugin(&ctx, Duration::from_millis(350))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::SignInNeeded);
+    assert!(err.message.contains("https://microsoft.com/devicelogin"));
+    assert!(err.message.contains("ZXCV12345"));
+    let detail = err.detail.unwrap_or_default();
+    assert!(detail.contains("Verification URL: https://microsoft.com/devicelogin"));
+    assert!(detail.contains("User Code: ZXCV12345"));
+    assert!(detail.contains("Provider: Azure / Entra ID"));
+    assert!(detail.contains("Plugin stderr: \""));
+}
+
+#[tokio::test]
+async fn rollout_watching_multi_pod_logs_auto_attaches_and_detaches_pods() {
+    let server = FakeKubeServer::start().await.unwrap();
+    server.set_pod_logs(
+        "default",
+        "web-0",
+        "nginx",
+        false,
+        vec!["INFO initial pod web-0 ready".to_owned()],
+    );
+    server.set_pod_logs(
+        "default",
+        "web-rollout-1",
+        "nginx",
+        false,
+        vec!["INFO rollout pod web-rollout-1 started".to_owned()],
+    );
+
+    let pool = ClusterPool::new();
+    let cid = ClusterId::from("rollout-logs-cluster");
+    pool.connect_with_kube_config(cid.clone(), server.kube_config().unwrap())
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::channel(64);
+    let cancel = CancellationToken::new();
+    let spec = LogStreamSpec {
+        stream_id: LogStreamId::new("rollout-watch"),
+        cluster_id: cid.clone(),
+        namespace: "default".to_owned(),
+        target: LogTarget::Workload {
+            kind: "Deployment".to_owned(),
+            name: "web".to_owned(),
+        },
+        follow: true,
+        previous: false,
+        timestamps: false,
+        tail_lines: Some(50),
+        since_seconds: None,
+        max_concurrent_streams: 20,
+    };
+
+    let stream_task = tokio::spawn({
+        let cancel = cancel.clone();
+        async move { pool.stream_logs(spec, tx, cancel).await }
+    });
+
+    // Wait for initial pod `web-0` log line.
+    let mut saw_initial_pod = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            && chunk.lines.iter().any(|l| l.pod_name == "web-0")
+        {
+            saw_initial_pod = true;
+            break;
+        }
+    }
+    assert!(saw_initial_pod, "expected initial web-0 log line");
+
+    // Simulate a rolling update spawning a new Pod matching `app=web`.
+    server.upsert_object(
+        "/api/v1/pods",
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web-rollout-1",
+                "namespace": "default",
+                "labels": { "app": "web" }
+            },
+            "spec": {
+                "containers": [{ "name": "nginx", "image": "nginx:1.28" }]
+            },
+            "status": { "phase": "Running" }
+        }),
+    );
+
+    let mut saw_new_pod_attach = false;
+    let mut saw_new_pod_line = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline2 && !(saw_new_pod_attach && saw_new_pod_line) {
+        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            if chunk
+                .notices
+                .iter()
+                .any(|n| n.contains("Attached pod `web-rollout-1/nginx`"))
+            {
+                saw_new_pod_attach = true;
+            }
+            if chunk
+                .lines
+                .iter()
+                .any(|l| l.pod_name == "web-rollout-1" && l.plain_text.contains("rollout pod"))
+            {
+                saw_new_pod_line = true;
+            }
+        }
+    }
+    assert!(
+        saw_new_pod_attach,
+        "expected attach notice for web-rollout-1"
+    );
+    assert!(saw_new_pod_line, "expected log line from web-rollout-1");
+
+    // Delete the rolled-out pod and verify detach notice fires.
+    server.delete_object("/api/v1/pods", "default", "web-rollout-1");
+    let mut saw_detach = false;
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline3 {
+        if let Ok(Some(chunk)) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+            && chunk
+                .notices
+                .iter()
+                .any(|n| n.contains("web-rollout-1") && n.contains("detached"))
+        {
+            saw_detach = true;
+            break;
+        }
+    }
+    assert!(saw_detach, "expected detach notice when pod deleted");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), stream_task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn m2_m3_mutations_rollout_cronjob_evict_pvc_ingressclass_taints_multidoc_sa_and_files() {
+    use clustivo_types::{NodeTaintLabelPatch, NodeTaintSpec};
+
+    let server = FakeKubeServer::start().await.unwrap();
+    let pool = ClusterPool::new();
+    let cid = ClusterId::from("m2-m3-cluster");
+    pool.connect_with_kube_config(cid.clone(), server.kube_config().unwrap())
+        .await
+        .unwrap();
+
+    // 1. Rollout pause, resume, and rollback (previous & explicit revision).
+    let deploy_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef::deployment(),
+        namespace: Some("default".to_owned()),
+        name: "web".to_owned(),
+        uid: ResourceUid::from("uid-deploy-web"),
+    };
+    pool.rollout_pause(&deploy_key).await.unwrap();
+    assert_eq!(
+        server
+            .get_object("/apis/apps/v1/deployments", "default", "web")
+            .unwrap()["spec"]["paused"],
+        true
+    );
+    pool.rollout_resume(&deploy_key).await.unwrap();
+    assert_eq!(
+        server
+            .get_object("/apis/apps/v1/deployments", "default", "web")
+            .unwrap()["spec"]["paused"],
+        false
+    );
+    let rolled_prev = pool.rollout_rollback(&deploy_key, None).await.unwrap();
+    assert_eq!(rolled_prev, 1);
+    let deploy_after = server
+        .get_object("/apis/apps/v1/deployments", "default", "web")
+        .unwrap();
+    assert_eq!(
+        deploy_after["spec"]["template"]["spec"]["containers"][0]["image"],
+        "nginx:1.25"
+    );
+    assert!(
+        deploy_after["spec"]["template"]["metadata"]["labels"]
+            .get("pod-template-hash")
+            .is_none()
+    );
+    let rolled_explicit = pool.rollout_rollback(&deploy_key, Some(2)).await.unwrap();
+    assert_eq!(rolled_explicit, 2);
+    assert_eq!(
+        server
+            .get_object("/apis/apps/v1/deployments", "default", "web")
+            .unwrap()["spec"]["template"]["spec"]["containers"][0]["image"],
+        "nginx:1.27"
+    );
+
+    // 2. CronJob manual trigger & suspend.
+    let cj_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef {
+            group: "batch".to_owned(),
+            version: "v1".to_owned(),
+            kind: "CronJob".to_owned(),
+            plural: "cronjobs".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        },
+        namespace: Some("default".to_owned()),
+        name: "nightly-backup".to_owned(),
+        uid: ResourceUid::from("uid-cj-backup"),
+    };
+    let job_name = pool.trigger_cronjob(&cj_key).await.unwrap();
+    let created_job = server
+        .get_object("/apis/batch/v1/jobs", "default", &job_name)
+        .unwrap();
+    assert_eq!(
+        created_job["metadata"]["annotations"]["cronjob.kubernetes.io/instantiate"],
+        "manual"
+    );
+    assert_eq!(
+        created_job["metadata"]["ownerReferences"][0]["name"],
+        "nightly-backup"
+    );
+    assert!(pool.suspend_job_or_cronjob(&cj_key, true).await.unwrap());
+    assert_eq!(
+        server
+            .get_object("/apis/batch/v1/cronjobs", "default", "nightly-backup")
+            .unwrap()["spec"]["suspend"],
+        true
+    );
+
+    // 3. Single-pod Eviction respecting PDB 429 vs allowed eviction.
+    server.mark_pdb_protected("default", "web-0");
+    let pod_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef::pod(),
+        namespace: Some("default".to_owned()),
+        name: "web-0".to_owned(),
+        uid: ResourceUid::from("uid-pod-web-0"),
+    };
+    let pdb_err = pool.evict_pod(&pod_key, Some(30)).await.unwrap_err();
+    assert_eq!(pdb_err.kind, ErrorKind::Conflict);
+    assert!(pdb_err.message.contains("PodDisruptionBudget"));
+
+    // 4. PVC resize: allowed on expandable StorageClass, blocked on non-expandable & shrink.
+    let pvc_kind = ResourceKindRef {
+        group: String::new(),
+        version: "v1".to_owned(),
+        kind: "PersistentVolumeClaim".to_owned(),
+        plural: "persistentvolumeclaims".to_owned(),
+        namespaced: true,
+        ..ResourceKindRef::default()
+    };
+    let exp_pvc_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: pvc_kind.clone(),
+        namespace: Some("default".to_owned()),
+        name: "data-expandable".to_owned(),
+        uid: ResourceUid::from("uid-pvc-exp"),
+    };
+    let resized = pool.resize_pvc(&exp_pvc_key, "25Gi").await.unwrap();
+    assert_eq!(resized, "25Gi");
+    assert_eq!(
+        server
+            .get_object(
+                "/api/v1/persistentvolumeclaims",
+                "default",
+                "data-expandable"
+            )
+            .unwrap()["spec"]["resources"]["requests"]["storage"],
+        "25Gi"
+    );
+    let shrink_err = pool.resize_pvc(&exp_pvc_key, "5Gi").await.unwrap_err();
+    assert_eq!(shrink_err.kind, ErrorKind::Validation);
+
+    let fixed_pvc_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: pvc_kind,
+        namespace: Some("default".to_owned()),
+        name: "data-fixed".to_owned(),
+        uid: ResourceUid::from("uid-pvc-fixed"),
+    };
+    let blocked_err = pool.resize_pvc(&fixed_pvc_key, "20Gi").await.unwrap_err();
+    assert_eq!(blocked_err.kind, ErrorKind::Validation);
+    assert!(blocked_err.message.contains("allowVolumeExpansion"));
+    assert_eq!(
+        server
+            .get_object("/api/v1/persistentvolumeclaims", "default", "data-fixed")
+            .unwrap()["spec"]["resources"]["requests"]["storage"],
+        "10Gi"
+    );
+
+    // 5. Set default IngressClass clears previous default & marks target default.
+    let ic_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef {
+            group: "networking.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "IngressClass".to_owned(),
+            plural: "ingressclasses".to_owned(),
+            namespaced: false,
+            ..ResourceKindRef::default()
+        },
+        namespace: None,
+        name: "traefik".to_owned(),
+        uid: ResourceUid::from("uid-ic-traefik"),
+    };
+    pool.set_default_ingress_class(&ic_key).await.unwrap();
+    assert_eq!(
+        server
+            .get_object("/apis/networking.k8s.io/v1/ingressclasses", "", "nginx")
+            .unwrap()["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"],
+        "false"
+    );
+    assert_eq!(
+        server
+            .get_object("/apis/networking.k8s.io/v1/ingressclasses", "", "traefik")
+            .unwrap()["metadata"]["annotations"]["ingressclass.kubernetes.io/is-default-class"],
+        "true"
+    );
+
+    // 6. Patch Node taints & labels.
+    let mut add_labels = BTreeMap::new();
+    add_labels.insert("pool".to_owned(), "gpu".to_owned());
+    pool.patch_node_taints_labels(
+        &cid,
+        "worker-1",
+        &NodeTaintLabelPatch {
+            add_labels,
+            remove_labels: Vec::new(),
+            add_taints: vec![NodeTaintSpec {
+                key: "dedicated".to_owned(),
+                value: Some("ml".to_owned()),
+                effect: "NoSchedule".to_owned(),
+            }],
+            remove_taint_keys: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let node_after = server.get_object("/api/v1/nodes", "", "worker-1").unwrap();
+    assert_eq!(node_after["metadata"]["labels"]["pool"], "gpu");
+    assert_eq!(node_after["spec"]["taints"][0]["key"], "dedicated");
+
+    // 7. Multi-document dependency-ordered Server-Side Apply.
+    server.clear_recorded_apply_order();
+    let unordered_yaml = r#"
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-hpa
+  namespace: payments
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: payments
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-svc
+  namespace: payments
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-cfg
+  namespace: payments
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: api-sa
+  namespace: payments
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: payments
+"#;
+    let outcome = pool
+        .apply_yaml(&cid, unordered_yaml, false, false)
+        .await
+        .unwrap();
+    assert_eq!(outcome.applied_objects.len(), 6);
+    assert_eq!(
+        server.recorded_apply_order(),
+        vec![
+            "Namespace/payments",
+            "ServiceAccount/api-sa",
+            "ConfigMap/api-cfg",
+            "Service/api-svc",
+            "Deployment/api",
+            "HorizontalPodAutoscaler/api-hpa",
+        ]
+    );
+
+    // 8. Export ServiceAccount kubeconfig via authentication.k8s.io/v1 TokenRequest.
+    let sa_kc = pool
+        .export_service_account_kubeconfig(&cid, "default", "deployer", 7200)
+        .await
+        .unwrap();
+    assert!(sa_kc.contains("fakekube-sa-token-default-deployer-7200"));
+    assert!(sa_kc.contains(&server.url()));
+    assert!(sa_kc.contains("deployer"));
+
+    // 9. Opt-in container file listing & bounded reading via exec_pod.
+    let files = pool
+        .list_container_files(&pod_key, "nginx", "/etc/nginx")
+        .await
+        .unwrap();
+    assert_eq!(files.len(), 2);
+    assert!(files.iter().any(|f| f.name == "conf.d" && f.is_dir));
+    assert!(files.iter().any(|f| f.name == "nginx.conf" && !f.is_dir));
+
+    let content = pool
+        .read_container_file(&pod_key, "nginx", "/etc/nginx/nginx.conf", 16)
+        .await
+        .unwrap();
+    assert!(content.truncated);
+    assert_eq!(content.total_bytes, 16);
+    assert_eq!(content.utf8_preview.as_deref(), Some("server { listen "));
+
+    // Path traversal must be rejected before invoking exec.
+    let bad_path = pool
+        .read_container_file(&pod_key, "nginx", "/etc/../etc/shadow", 64)
+        .await
+        .unwrap_err();
+    assert_eq!(bad_path.kind, ErrorKind::Validation);
+}
+
+#[tokio::test]
+async fn observability_kubelet_external_prom_alerts_openapi_v3_v2_sweep_all_and_benchmark() {
+    use clustivo_types::{
+        ExternalPrometheusConfig, HttpBenchmarkSpec, PromQlQueryKind, PromQlQuerySpec,
+        PrometheusAlertState, PrometheusAuthKind, SweepAllFilter,
+    };
+
+    let server = FakeKubeServer::start().await.unwrap();
+    let pool = ClusterPool::new();
+    let cid = ClusterId::from("obs-cluster");
+    pool.connect_with_kube_config(cid.clone(), server.kube_config().unwrap())
+        .await
+        .unwrap();
+
+    // 1. Kubelet nodes/<name>/proxy/stats/summary fetcher.
+    let stats = pool
+        .fetch_kubelet_node_stats(&cid, "worker-1")
+        .await
+        .unwrap();
+    assert_eq!(stats.fs_used_bytes, 12_000_000_000);
+    assert_eq!(stats.image_fs_used_bytes, Some(4_500_000_000));
+    assert_eq!(stats.volumes.len(), 1);
+    assert_eq!(stats.volumes[0].pvc_name, "data-expandable");
+    assert_eq!(stats.volumes[0].inodes_used, Some(150));
+
+    // 2. In-cluster Prometheus proxy alerts + CFS/OOM metrics helper.
+    let proxy_alerts = pool.list_prometheus_alerts(&cid).await.unwrap();
+    assert_eq!(proxy_alerts.len(), 2);
+    assert_eq!(proxy_alerts[0].name, "KubePodCrashLooping");
+    assert_eq!(proxy_alerts[0].state, PrometheusAlertState::Firing);
+
+    let session = pool.session(&cid).unwrap();
+    let prom_svc = pool.discover_prometheus(&cid).await.unwrap().unwrap();
+    let cfs_oom = session
+        .metrics
+        .query_cfs_throttling_and_oom(&session.client, &prom_svc, Some("default"), Some("web-0"))
+        .await
+        .unwrap();
+    assert_eq!(cfs_oom.cfs_throttling.len(), 1);
+    assert_eq!(cfs_oom.oom_kills.len(), 1);
+
+    // 3. External Prometheus / Mimir HTTP client (Bearer auth, X-Scope-OrgID, cluster label injection).
+    pool.configure_external_prometheus(
+        &cid,
+        ExternalPrometheusConfig {
+            external_url: server.url(),
+            path_prefix: None,
+            tenant_org_id: Some("mimir-tenant-42".to_owned()),
+            cluster_label: Some("prod-us-east".to_owned()),
+            auth_kind: PrometheusAuthKind::BearerToken,
+            username: None,
+            keychain_secret_ref: None,
+            ca_cert_path: None,
+            insecure_skip_tls_verify: false,
+        },
+        Some("super-secret-bearer"),
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+
+    let prom_res = pool
+        .run_promql_query(
+            &PromQlQuerySpec {
+                cluster_id: cid.clone(),
+                query: r#"sum(rate(container_cpu_usage_seconds_total{namespace="default"}[5m]))"#
+                    .to_owned(),
+                kind: PromQlQueryKind::Instant,
+                start_epoch_ms: None,
+                end_epoch_ms: None,
+                step_secs: None,
+            },
+            MetricUnit::Millicores,
+        )
+        .await
+        .unwrap();
+    assert!(!prom_res.empty_samples);
+    assert_eq!(
+        prom_res.series[0].source,
+        MetricsSourceKind::PrometheusExternal
+    );
+    assert!(prom_res.query.contains(r#"cluster="prod-us-east""#));
+    assert!(
+        server
+            .recorded_prom_auth_headers()
+            .iter()
+            .any(|h| h.as_deref() == Some("Bearer super-secret-bearer"))
+    );
+    assert!(
+        server
+            .recorded_prom_org_ids()
+            .iter()
+            .any(|h| h.as_deref() == Some("mimir-tenant-42"))
+    );
+    assert!(
+        server
+            .recorded_prom_queries()
+            .iter()
+            .any(|q| q.contains(r#"cluster="prod-us-east""#))
+    );
+
+    let ext_alerts = pool.list_prometheus_alerts(&cid).await.unwrap();
+    assert_eq!(ext_alerts.len(), 2);
+
+    // 4. OpenAPI v3 fetcher + LRU cache + OpenAPI v2 fallback.
+    let pod_schema = pool.fetch_openapi_schema(&cid, "v1", "Pod").await.unwrap();
+    assert_eq!(pod_schema.source_spec, "openapi/v3");
+    assert_eq!(pod_schema.fields.len(), 1);
+    let spec_field = &pod_schema.fields[0];
+    assert_eq!(spec_field.name, "spec");
+    assert!(spec_field.required);
+    let rp = spec_field
+        .children
+        .iter()
+        .find(|f| f.name == "restartPolicy")
+        .unwrap();
+    assert_eq!(rp.enum_values, vec!["Always", "OnFailure", "Never"]);
+    assert_eq!(session.openapi.cached_count(), 1);
+
+    // Disable /openapi/v3 and clear cache -> falls back seamlessly to /openapi/v2.
+    server.set_disable_openapi_v3(true);
+    session.openapi.clear();
+    let deploy_schema = pool
+        .fetch_openapi_schema(&cid, "apps/v1", "Deployment")
+        .await
+        .unwrap();
+    assert_eq!(deploy_schema.source_spec, "openapi/v2");
+    assert!(deploy_schema.description.contains("Swagger v2 fallback"));
+
+    // 5. Exhaustive `:all` sweep with exclude filter.
+    let sweep = pool
+        .sweep_all_resources(&SweepAllFilter {
+            cluster_ids: vec![cid.clone()],
+            namespace: Some("default".to_owned()),
+            exclude_kinds: vec!["Secret".to_owned(), "ReplicaSet".to_owned()],
+            label_selector: None,
+            since_seconds: None,
+        })
+        .await
+        .unwrap();
+    assert!(sweep.scanned_kinds >= 5);
+    assert!(sweep.records.iter().any(|r| r.key.kind.kind == "Pod"));
+    assert!(
+        sweep
+            .records
+            .iter()
+            .any(|r| r.key.kind.kind == "Deployment")
+    );
+    assert!(sweep.records.iter().any(|r| r.key.kind.kind == "Widget"));
+    assert!(!sweep.records.iter().any(|r| r.key.kind.kind == "Secret"));
+    assert!(
+        !sweep
+            .records
+            .iter()
+            .any(|r| r.key.kind.kind == "ReplicaSet")
+    );
+
+    // 6. Built-in `hey`-style HTTP benchmark against loopback endpoint.
+    let bench_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let bench_port = bench_listener.local_addr().unwrap().port();
+    let bench_srv_cancel = CancellationToken::new();
+    let srv_tok = bench_srv_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                () = srv_tok.cancelled() => break,
+                res = bench_listener.accept() => res,
+            };
+            let Ok((mut s, _)) = accepted else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                drop(s.read(&mut buf).await);
+                drop(
+                    s.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\npong",
+                    )
+                    .await,
+                );
+                drop(s.flush().await);
+            });
+        }
+    });
+
+    let bench_spec = HttpBenchmarkSpec {
+        port_forward_id: PortForwardId::new("pf-bench-e2e"),
+        path: "/ping".to_owned(),
+        method: "GET".to_owned(),
+        total_requests: 30,
+        concurrency: 6,
+        timeout_ms: 2_000,
+        headers: BTreeMap::new(),
+    };
+    let bench_res = clustivo_k8s::run_http_benchmark_for_endpoint(
+        "127.0.0.1",
+        bench_port,
+        &bench_spec,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    bench_srv_cancel.cancel();
+
+    assert_eq!(bench_res.total_requests, 30);
+    assert_eq!(bench_res.succeeded, 30);
+    assert_eq!(bench_res.failed, 0);
+    assert_eq!(bench_res.status_counts.get(&200).copied(), Some(30));
+    assert!(bench_res.requests_per_sec > 0.0);
+    assert!(bench_res.p99_ms >= bench_res.p95_ms);
+    assert!(bench_res.p95_ms >= bench_res.p50_ms);
+    assert_eq!(bench_res.histogram_buckets.len(), 8);
+}

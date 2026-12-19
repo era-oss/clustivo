@@ -1,6 +1,11 @@
 //! Argo CD and Flux CD dynamic CRD inspectors and reconcile/suspend patch builders.
 
-use clustivo_types::{AppError, ClusterId, ErrorKind, GitOpsAppSummary, GitOpsTool};
+use std::collections::BTreeSet;
+
+use clustivo_types::{
+    AppError, ArgoSyncOptions, ClusterId, ErrorKind, GitOpsAppSummary, GitOpsFleetCell,
+    GitOpsFleetMatrix, GitOpsTool,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -373,6 +378,423 @@ pub fn flux_suspend_patch(suspended: bool) -> Value {
             "suspend": suspended
         }
     })
+}
+
+/// Summary of a single generator entry on an Argo CD `ApplicationSet`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoGeneratorSummary {
+    /// Generator kind (e.g. `list`, `clusters`, `git`, `matrix`, `merge`, `pullRequest`, `scmProvider`, `plugin`).
+    pub kind: String,
+    /// Compact human-readable detail extracted from the generator spec.
+    pub detail: String,
+}
+
+/// Status condition extracted from an Argo CD `ApplicationSet` or `Application`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoStatusCondition {
+    pub condition_type: String,
+    pub status: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_transition_time: Option<String>,
+}
+
+/// Parsed summary for an Argo CD `ApplicationSet` (`argoproj.io/v1alpha1`) (`F-12.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoApplicationSetSummary {
+    pub cluster_id: ClusterId,
+    pub namespace: String,
+    pub name: String,
+    pub generators: Vec<ArgoGeneratorSummary>,
+    pub template_name: String,
+    pub template_namespace: String,
+    pub template_project: String,
+    pub template_repo_url: String,
+    pub template_target_revision: String,
+    pub template_destination_namespace: String,
+    pub template_destination_server: String,
+    pub conditions: Vec<ArgoStatusCondition>,
+}
+
+/// Destination entry inside an Argo CD `AppProject`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoProjectDestination {
+    pub server: String,
+    pub namespace: String,
+    pub name: String,
+}
+
+/// Group/Kind resource whitelist or blacklist entry inside an Argo CD `AppProject`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoGroupKind {
+    pub group: String,
+    pub kind: String,
+}
+
+/// Parsed summary for an Argo CD `AppProject` (`argoproj.io/v1alpha1`) (`F-12.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoAppProjectSummary {
+    pub cluster_id: ClusterId,
+    pub namespace: String,
+    pub name: String,
+    pub description: String,
+    pub source_repos: Vec<String>,
+    pub destinations: Vec<ArgoProjectDestination>,
+    pub cluster_resource_whitelist: Vec<ArgoGroupKind>,
+    pub cluster_resource_blacklist: Vec<ArgoGroupKind>,
+    pub namespace_resource_whitelist: Vec<ArgoGroupKind>,
+    pub roles_count: usize,
+}
+
+/// Specific resource selector for partial Argo CD Sync operations (`F-12.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoSyncResourceTarget {
+    #[serde(default)]
+    pub group: String,
+    pub kind: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+}
+
+/// Parses an Argo CD `ApplicationSet` (`argoproj.io/v1alpha1`) (`F-12.3`).
+pub fn parse_argocd_application_set(
+    cluster_id: &ClusterId,
+    obj: &Value,
+) -> Result<ArgoApplicationSetSummary, AppError> {
+    let name = str_at(obj, "/metadata/name")
+        .ok_or_else(|| AppError::validation("Argo CD ApplicationSet missing metadata.name"))?
+        .to_owned();
+    let namespace = str_at(obj, "/metadata/namespace")
+        .unwrap_or("argocd")
+        .to_owned();
+
+    let generators = obj
+        .pointer("/spec/generators")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(parse_argo_generator).collect())
+        .unwrap_or_default();
+
+    let template_name = str_at(obj, "/spec/template/metadata/name")
+        .unwrap_or("")
+        .to_owned();
+    let template_namespace = str_at(obj, "/spec/template/metadata/namespace")
+        .unwrap_or("")
+        .to_owned();
+    let template_project = str_at(obj, "/spec/template/spec/project")
+        .unwrap_or("default")
+        .to_owned();
+    let template_repo_url = str_at(obj, "/spec/template/spec/source/repoURL")
+        .or_else(|| {
+            obj.pointer("/spec/template/spec/sources/0/repoURL")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned();
+    let template_target_revision = str_at(obj, "/spec/template/spec/source/targetRevision")
+        .or_else(|| {
+            obj.pointer("/spec/template/spec/sources/0/targetRevision")
+                .and_then(Value::as_str)
+        })
+        .unwrap_or("")
+        .to_owned();
+    let template_destination_namespace = str_at(obj, "/spec/template/spec/destination/namespace")
+        .unwrap_or("")
+        .to_owned();
+    let template_destination_server = str_at(obj, "/spec/template/spec/destination/server")
+        .or_else(|| str_at(obj, "/spec/template/spec/destination/name"))
+        .unwrap_or("")
+        .to_owned();
+
+    let conditions = obj
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|c| ArgoStatusCondition {
+                    condition_type: str_at(c, "/type").unwrap_or("").to_owned(),
+                    status: str_at(c, "/status").unwrap_or("Unknown").to_owned(),
+                    message: str_at(c, "/message").unwrap_or("").to_owned(),
+                    last_transition_time: str_at(c, "/lastTransitionTime").map(str::to_owned),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ArgoApplicationSetSummary {
+        cluster_id: cluster_id.clone(),
+        namespace,
+        name,
+        generators,
+        template_name,
+        template_namespace,
+        template_project,
+        template_repo_url,
+        template_target_revision,
+        template_destination_namespace,
+        template_destination_server,
+        conditions,
+    })
+}
+
+fn parse_argo_generator(generator: &Value) -> ArgoGeneratorSummary {
+    let Some(map) = generator.as_object() else {
+        return ArgoGeneratorSummary {
+            kind: "unknown".to_owned(),
+            detail: String::new(),
+        };
+    };
+    let Some((kind, body)) = map.iter().next() else {
+        return ArgoGeneratorSummary {
+            kind: "unknown".to_owned(),
+            detail: String::new(),
+        };
+    };
+    let detail = match kind.as_str() {
+        "list" => {
+            let count = body
+                .get("elements")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!("{count} element(s)")
+        }
+        "git" => str_at(body, "/repoURL").unwrap_or("").to_owned(),
+        "clusters" => body
+            .pointer("/selector/matchLabels")
+            .and_then(Value::as_object)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_else(|| "all clusters".to_owned()),
+        "matrix" | "merge" => {
+            let nested = body
+                .get("generators")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len);
+            format!("{nested} nested generator(s)")
+        }
+        "pullRequest" => {
+            if let Some(repo) = str_at(body, "/github/repo") {
+                format!("github:{repo}")
+            } else if let Some(proj) = str_at(body, "/gitlab/project") {
+                format!("gitlab:{proj}")
+            } else {
+                String::new()
+            }
+        }
+        "scmProvider" => str_at(body, "/github/organization")
+            .or_else(|| str_at(body, "/gitlab/group"))
+            .unwrap_or("")
+            .to_owned(),
+        _ => String::new(),
+    };
+    ArgoGeneratorSummary {
+        kind: kind.clone(),
+        detail,
+    }
+}
+
+/// Parses an Argo CD `AppProject` (`argoproj.io/v1alpha1`) (`F-12.3`).
+pub fn parse_argocd_app_project(
+    cluster_id: &ClusterId,
+    obj: &Value,
+) -> Result<ArgoAppProjectSummary, AppError> {
+    let name = str_at(obj, "/metadata/name")
+        .ok_or_else(|| AppError::validation("Argo CD AppProject missing metadata.name"))?
+        .to_owned();
+    let namespace = str_at(obj, "/metadata/namespace")
+        .unwrap_or("argocd")
+        .to_owned();
+    let description = str_at(obj, "/spec/description").unwrap_or("").to_owned();
+
+    let source_repos = obj
+        .pointer("/spec/sourceRepos")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let destinations = obj
+        .pointer("/spec/destinations")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|d| ArgoProjectDestination {
+                    server: str_at(d, "/server").unwrap_or("").to_owned(),
+                    namespace: str_at(d, "/namespace").unwrap_or("").to_owned(),
+                    name: str_at(d, "/name").unwrap_or("").to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cluster_resource_whitelist = parse_group_kind_list(obj, "/spec/clusterResourceWhitelist");
+    let cluster_resource_blacklist = parse_group_kind_list(obj, "/spec/clusterResourceBlacklist");
+    let namespace_resource_whitelist =
+        parse_group_kind_list(obj, "/spec/namespaceResourceWhitelist");
+
+    let roles_count = obj
+        .pointer("/spec/roles")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+
+    Ok(ArgoAppProjectSummary {
+        cluster_id: cluster_id.clone(),
+        namespace,
+        name,
+        description,
+        source_repos,
+        destinations,
+        cluster_resource_whitelist,
+        cluster_resource_blacklist,
+        namespace_resource_whitelist,
+        roles_count,
+    })
+}
+
+fn parse_group_kind_list(obj: &Value, pointer: &str) -> Vec<ArgoGroupKind> {
+    obj.pointer(pointer)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .map(|item| ArgoGroupKind {
+                    group: str_at(item, "/group").unwrap_or("").to_owned(),
+                    kind: str_at(item, "/kind").unwrap_or("").to_owned(),
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Builds a merge-patch triggering an Argo CD `Application` sync operation (`F-12.3`).
+///
+/// Supports `prune`, `dry_run`, `apply_only`, `force`, `revision`, and optional partial
+/// resource selection via `resources`.
+#[must_use]
+pub fn argocd_sync_patch(options: &ArgoSyncOptions, resources: &[ArgoSyncResourceTarget]) -> Value {
+    let mut sync = serde_json::Map::new();
+    sync.insert("prune".to_owned(), Value::Bool(options.prune));
+    sync.insert("dryRun".to_owned(), Value::Bool(options.dry_run));
+
+    if let Some(rev) = options.revision.as_deref()
+        && !rev.trim().is_empty()
+    {
+        sync.insert("revision".to_owned(), Value::String(rev.trim().to_owned()));
+    }
+
+    let mut sync_options = Vec::new();
+    if options.apply_only {
+        sync_options.push(Value::String("ApplyOnly=true".to_owned()));
+    }
+    if !sync_options.is_empty() {
+        sync.insert("syncOptions".to_owned(), Value::Array(sync_options));
+    }
+
+    if options.force {
+        sync.insert(
+            "syncStrategy".to_owned(),
+            json!({
+                "apply": {
+                    "force": true
+                }
+            }),
+        );
+    }
+
+    if !resources.is_empty() {
+        let targets = resources
+            .iter()
+            .map(|r| {
+                let mut m = serde_json::Map::new();
+                m.insert("group".to_owned(), Value::String(r.group.clone()));
+                m.insert("kind".to_owned(), Value::String(r.kind.clone()));
+                m.insert("name".to_owned(), Value::String(r.name.clone()));
+                if let Some(ns) = &r.namespace
+                    && !ns.is_empty()
+                {
+                    m.insert("namespace".to_owned(), Value::String(ns.clone()));
+                }
+                Value::Object(m)
+            })
+            .collect();
+        sync.insert("resources".to_owned(), Value::Array(targets));
+    }
+
+    json!({
+        "operation": {
+            "initiatedBy": {
+                "username": "clustivo",
+                "automated": false
+            },
+            "sync": Value::Object(sync)
+        }
+    })
+}
+
+/// Builds a merge-patch terminating an in-flight Argo CD operation.
+#[must_use]
+pub fn argocd_terminate_patch() -> Value {
+    json!({
+        "operation": null
+    })
+}
+
+/// Builds a deterministic multi-cluster GitOps Fleet sync matrix across Argo CD & Flux apps (`F-12.4`).
+#[must_use]
+pub fn build_gitops_fleet_matrix(apps: &[GitOpsAppSummary]) -> GitOpsFleetMatrix {
+    let mut cluster_set = BTreeSet::new();
+    let mut app_set = BTreeSet::new();
+    let mut cells = Vec::with_capacity(apps.len());
+
+    for app in apps {
+        cluster_set.insert(app.cluster_id.clone());
+        app_set.insert(app.name.clone());
+        cells.push(GitOpsFleetCell {
+            cluster_id: app.cluster_id.clone(),
+            app_name: app.name.clone(),
+            namespace: app.namespace.clone(),
+            tool: app.tool,
+            sync_status: app.sync_status.clone(),
+            health_status: app.health_status.clone(),
+            revision: app.revision.clone(),
+            suspended: app.suspended,
+        });
+    }
+
+    cells.sort_by(|a, b| {
+        a.app_name
+            .cmp(&b.app_name)
+            .then_with(|| a.cluster_id.cmp(&b.cluster_id))
+            .then_with(|| a.namespace.cmp(&b.namespace))
+    });
+
+    GitOpsFleetMatrix {
+        clusters: cluster_set.into_iter().collect(),
+        apps: app_set.into_iter().collect(),
+        cells,
+    }
+}
+
+/// Looks up a single `(app_name, cluster_id)` cell inside a [`GitOpsFleetMatrix`].
+#[must_use]
+pub fn lookup_fleet_cell<'a>(
+    matrix: &'a GitOpsFleetMatrix,
+    app_name: &str,
+    cluster_id: &ClusterId,
+) -> Option<&'a GitOpsFleetCell> {
+    matrix
+        .cells
+        .iter()
+        .find(|c| c.app_name == app_name && &c.cluster_id == cluster_id)
 }
 
 fn str_at<'a>(val: &'a Value, pointer: &str) -> Option<&'a str> {

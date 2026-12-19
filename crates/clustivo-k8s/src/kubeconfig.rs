@@ -16,8 +16,18 @@ use kube::config::{AuthInfo, KubeConfigOptions, Kubeconfig};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-use crate::error::{SignInRequired, ensure_rustls_provider, looks_like_sign_in_failure};
-use crate::network::{SshTunnelEndpointHook, apply_network_profile_to_kube_config};
+use crate::error::{
+    SignInRequired, ensure_rustls_provider, looks_like_sign_in_failure, parse_device_code_hint,
+};
+use crate::network::{
+    ResolvedNetworkEndpoint, SshTunnelEndpointHook, TlsOverrideOptions,
+    apply_network_profile_to_kube_config, apply_tls_override_to_kube_config,
+    validate_client_key_not_encrypted,
+};
+
+/// Maximum wait window for interactive device-code SSO exec plugins (15 minutes).
+pub const MAX_INTERACTIVE_EXEC_WAIT: Duration = Duration::from_secs(15 * 60);
+const MAX_EXEC_PROBE_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Recognized cloud/OIDC authentication mechanism extracted from a kubeconfig user entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -507,7 +517,10 @@ pub fn detect_auth_provider(
 }
 
 /// Runs an exec credential plugin preflight using `clustivo_platform::command_no_window`
-/// (ensuring `CREATE_NO_WINDOW` on Windows) and surfaces expired/SSO failures as [`SignInRequired`].
+/// (ensuring `CREATE_NO_WINDOW` on Windows) with bounded wait and incremental stdout/stderr
+/// capture. Any expired-session or interactive device-code prompt (`aws sso`, `az login`,
+/// `kubelogin`, `gcloud`) is surfaced as structured [`SignInRequired`] details (including
+/// verification URL, user code, and quoted stderr) even if the plugin blocks until `timeout`.
 pub async fn probe_exec_plugin(
     ctx: &ResolvedKubeContext,
     timeout: Duration,
@@ -522,66 +535,150 @@ pub async fn probe_exec_plugin(
         ));
     }
 
+    let bounded_timeout = timeout.min(MAX_INTERACTIVE_EXEC_WAIT);
     let mut cmd = command_no_window(command);
     cmd.args(&ctx.exec_args)
         .envs(&ctx.exec_env)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
 
-    let output = tokio::time::timeout(timeout, cmd.output())
-        .await
-        .map_err(|_| {
-            SignInRequired::new(
-                command,
-                format!(
-                    "exec plugin `{command}` timed out after {}s waiting for credentials",
-                    timeout.as_secs()
-                ),
-            )
-            .into_app_error()
-        })?
-        .map_err(|err| {
-            AppError::new(
-                ErrorKind::Auth,
-                format!("failed to invoke exec plugin `{command}`: {err}"),
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let combined = if stderr.is_empty() { stdout } else { stderr };
-        let lower = combined.to_ascii_lowercase();
-        let sign_in = SignInRequired::new(command, combined).with_exit_code(output.status.code());
-        if looks_like_sign_in_failure(&lower) || ctx.detected_auth.is_exec_plugin() {
-            return Err(sign_in.into_app_error());
-        }
-        return Err(AppError::new(ErrorKind::Auth, sign_in.to_string()));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         AppError::new(
             ErrorKind::Auth,
-            format!("exec plugin `{command}` emitted invalid ExecCredential JSON: {err}"),
+            format!("failed to invoke exec plugin `{command}`: {err}"),
         )
     })?;
-    let token = parsed
-        .pointer("/status/token")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    Ok(token)
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move { read_bounded_pipe(stdout_pipe).await });
+    let stderr_task = tokio::spawn(async move { read_bounded_pipe(stderr_pipe).await });
+
+    let status_res = tokio::time::timeout(bounded_timeout, child.wait()).await;
+
+    match status_res {
+        Err(_) => {
+            // Timed out waiting (often an interactive device-code prompt waiting on browser auth).
+            drop(child.kill().await);
+            drop(child.wait().await);
+            let stdout_bytes = tokio::time::timeout(Duration::from_millis(250), stdout_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let stderr_bytes = tokio::time::timeout(Duration::from_millis(250), stderr_task)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+            let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+            let combined = combine_plugin_streams(&stderr, &stdout);
+            let fallback = format!(
+                "exec plugin `{command}` timed out after {}s waiting for credentials",
+                bounded_timeout.as_secs()
+            );
+            let detail_text = if combined.is_empty() {
+                fallback
+            } else {
+                combined
+            };
+            let hint = parse_device_code_hint(&detail_text);
+            let sign_in = SignInRequired::new(command, detail_text).with_device_code(hint);
+            Err(sign_in.into_app_error())
+        }
+        Ok(Err(err)) => Err(AppError::new(
+            ErrorKind::Auth,
+            format!("failed waiting on exec plugin `{command}`: {err}"),
+        )),
+        Ok(Ok(status)) => {
+            let stdout_bytes = stdout_task.await.unwrap_or_default();
+            let stderr_bytes = stderr_task.await.unwrap_or_default();
+            let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+
+            if !status.success() {
+                let combined = combine_plugin_streams(&stderr, stdout.trim());
+                let lower = combined.to_ascii_lowercase();
+                let hint = parse_device_code_hint(&combined);
+                let sign_in = SignInRequired::new(command, combined)
+                    .with_exit_code(status.code())
+                    .with_device_code(hint);
+                if looks_like_sign_in_failure(&lower)
+                    || sign_in.device_code.is_some()
+                    || ctx.detected_auth.is_exec_plugin()
+                {
+                    return Err(sign_in.into_app_error());
+                }
+                return Err(AppError::new(ErrorKind::Auth, sign_in.to_string()));
+            }
+
+            let parsed: serde_json::Value = serde_json::from_str(&stdout).map_err(|err| {
+                let combined = combine_plugin_streams(&stderr, stdout.trim());
+                if let Some(hint) = parse_device_code_hint(&combined) {
+                    return SignInRequired::new(command, combined)
+                        .with_device_code(Some(hint))
+                        .into_app_error();
+                }
+                AppError::new(
+                    ErrorKind::Auth,
+                    format!("exec plugin `{command}` emitted invalid ExecCredential JSON: {err}"),
+                )
+            })?;
+            let token = parsed
+                .pointer("/status/token")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            Ok(token)
+        }
+    }
 }
 
-/// Builds a [`kube::Config`] from a resolved kubeconfig context and optional [`NetworkProfile`],
-/// always ensuring the `rustls` `aws-lc-rs` crypto provider is installed.
-pub async fn build_kube_config_for_context(
+async fn read_bounded_pipe<R>(pipe: Option<R>) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let Some(mut reader) = pipe else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while out.len() < MAX_EXEC_PROBE_CAPTURE_BYTES {
+        match reader.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = MAX_EXEC_PROBE_CAPTURE_BYTES - out.len();
+                out.extend_from_slice(&chunk[..n.min(remaining)]);
+            }
+        }
+    }
+    out
+}
+
+fn combine_plugin_streams(stderr: &str, stdout: &str) -> String {
+    match (stderr.is_empty(), stdout.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => stderr.to_owned(),
+        (true, false) => stdout.to_owned(),
+        (false, false) => format!("{stderr}\n{stdout}"),
+    }
+}
+
+/// Builds a [`kube::Config`] together with any resolved [`ResolvedNetworkEndpoint`] from a
+/// kubeconfig context, optional [`NetworkProfile`], and optional per-cluster [`TlsOverrideOptions`].
+/// Always ensures the `rustls` `aws-lc-rs` crypto provider is installed and validates that client
+/// private keys are not passphrase-encrypted.
+pub async fn build_kube_config_with_options(
     ctx: &ResolvedKubeContext,
     network_profile: Option<&NetworkProfile>,
     proxy_secret: Option<&str>,
     ssh_hook: Option<&Arc<dyn SshTunnelEndpointHook>>,
-) -> Result<kube::Config, AppError> {
+    tls_override: Option<&TlsOverrideOptions>,
+) -> Result<(kube::Config, Option<ResolvedNetworkEndpoint>), AppError> {
     ensure_rustls_provider();
     let kc = Kubeconfig::read_from(&ctx.kubeconfig_path).map_err(|err| {
         AppError::new(
@@ -608,12 +705,38 @@ pub async fn build_kube_config_for_context(
                 ),
             )
         })?;
-    if let Some(profile) = network_profile {
-        apply_network_profile_to_kube_config(&mut cfg, profile, proxy_secret, ssh_hook)?;
+
+    validate_client_key_not_encrypted(&cfg.auth_info)?;
+    if let Some(tls) = tls_override {
+        apply_tls_override_to_kube_config(&mut cfg, tls)?;
     }
+
+    let resolved_net = match network_profile {
+        Some(profile) => Some(apply_network_profile_to_kube_config(
+            &mut cfg,
+            profile,
+            proxy_secret,
+            ssh_hook,
+        )?),
+        None => None,
+    };
+
     // Disable kube's automatic 429 retry layer so PDB eviction 429s surface immediately
     // and WatchManager controls its own bounded exponential backoff.
     cfg.default_retry = false;
+    Ok((cfg, resolved_net))
+}
+
+/// Builds a [`kube::Config`] from a resolved kubeconfig context and optional [`NetworkProfile`],
+/// always ensuring the `rustls` `aws-lc-rs` crypto provider is installed.
+pub async fn build_kube_config_for_context(
+    ctx: &ResolvedKubeContext,
+    network_profile: Option<&NetworkProfile>,
+    proxy_secret: Option<&str>,
+    ssh_hook: Option<&Arc<dyn SshTunnelEndpointHook>>,
+) -> Result<kube::Config, AppError> {
+    let (cfg, _) =
+        build_kube_config_with_options(ctx, network_profile, proxy_secret, ssh_hook, None).await?;
     Ok(cfg)
 }
 

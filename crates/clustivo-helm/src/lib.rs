@@ -1,15 +1,19 @@
 //! Layer 1 pure-Rust Helm v3 release decoder, revision diffing, Helm CLI orchestrator,
-//! and Argo CD / Flux GitOps adapters.
+//! `values.schema.json` dynamic form schema extractor, and Argo CD / Flux GitOps adapters.
 
 pub mod cli;
 pub mod decoder;
 pub mod diff;
 pub mod gitops;
+pub mod schema;
 
 pub use cli::{
-    HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, HelmCommandOutput, HelmRepoEntry,
-    HelmSearchEntry, build_install_args, build_repo_add_args, build_rollback_args,
-    build_template_args, build_uninstall_args, build_upgrade_args,
+    CliVersionSkewReport, HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, HelmCommandOutput,
+    HelmRepoEntry, HelmSearchEntry, HelmTemplateDryRunDiff, LocalManifestSource, SemVer,
+    VersionSkewLevel, build_install_args, build_kustomize_args, build_repo_add_args,
+    build_rollback_args, build_show_args, build_template_args, build_uninstall_args,
+    build_upgrade_args, detect_local_manifest_source, detect_version_skew,
+    extract_schema_json_from_show_all, parse_cli_warnings, parse_semver,
 };
 pub use decoder::{
     HELM_RELEASE_NAME_PREFIX, MAX_HELM_RELEASE_BYTES, decode_helm_configmap_data,
@@ -19,7 +23,16 @@ pub use decoder::{
 };
 pub use diff::{HelmDiffHunk, diff_helm_revisions, diff_hunks, diff_text, format_unified_diff};
 pub use gitops::{
-    FluxGitRepositorySummary, GitOpsAppDetail, GitOpsManagedResource, argocd_refresh_patch,
-    flux_reconcile_patch, flux_suspend_patch, parse_argocd_application, parse_flux_git_repository,
-    parse_flux_helm_release, parse_flux_kustomization, parse_gitops_object,
+    ArgoAppProjectSummary, ArgoApplicationSetSummary, ArgoGeneratorSummary, ArgoGroupKind,
+    ArgoProjectDestination, ArgoStatusCondition, ArgoSyncResourceTarget, FluxGitRepositorySummary,
+    GitOpsAppDetail, GitOpsManagedResource, argocd_refresh_patch, argocd_sync_patch,
+    argocd_terminate_patch, build_gitops_fleet_matrix, flux_reconcile_patch, flux_suspend_patch,
+    lookup_fleet_cell, parse_argocd_app_project, parse_argocd_application,
+    parse_argocd_application_set, parse_flux_git_repository, parse_flux_helm_release,
+    parse_flux_kustomization, parse_gitops_object,
+};
+pub use schema::{
+    HelmValuesFormSchema, SchemaConstraints, SchemaFieldDescriptor, SchemaFieldType,
+    extract_values_form_schema, extract_values_form_schema_from_str,
+    validate_values_against_schema,
 };

@@ -7,13 +7,21 @@
 
 use std::ffi::OsStr;
 use std::io::ErrorKind as IoErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
-use clustivo_types::{AppError, ErrorKind};
+use clustivo_types::{
+    AppError, ErrorKind, HelmChartReadme, HelmDiffLine, HelmTemplateDryRunResult,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::io::AsyncWriteExt;
+
+use crate::diff::{diff_text, format_unified_diff};
+
+/// Maximum cumulative bytes read when rendering a plain YAML directory locally (`16 MiB`).
+const MAX_LOCAL_YAML_DIR_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Cluster/namespace scoping flags explicitly pinned on every cluster-facing `helm` invocation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -54,6 +62,59 @@ pub struct HelmSearchEntry {
     pub app_version: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// Rendered `helm template --dry-run` output diffed against a live or previous release manifest.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HelmTemplateDryRunDiff {
+    pub result: HelmTemplateDryRunResult,
+    pub diff_lines: Vec<HelmDiffLine>,
+    pub added: usize,
+    pub removed: usize,
+    pub unified_diff: String,
+}
+
+/// Detected local manifest source inside a directory (`F-06.9`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalManifestSource {
+    HelmChart(PathBuf),
+    KustomizeDir(PathBuf),
+    PlainYamlDir(PathBuf),
+}
+
+/// Parsed semantic version (`major.minor.patch`) for CLI/cluster skew detection (`F-08.5`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SemVer {
+    pub major: u32,
+    pub minor: u32,
+    pub patch: u32,
+}
+
+impl std::fmt::Display for SemVer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "v{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// Compatibility classification between a local CLI tool and a target Kubernetes cluster.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VersionSkewLevel {
+    Compatible,
+    MinorSkewWarning,
+    UnsupportedSkew,
+    Unknown,
+}
+
+/// Result of comparing local `kubectl` or `helm` CLI version against cluster minor version (`F-08.5`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CliVersionSkewReport {
+    pub tool: String,
+    pub local_version: Option<SemVer>,
+    pub cluster_version: Option<SemVer>,
+    pub minor_delta: Option<i32>,
+    pub level: VersionSkewLevel,
+    pub message: String,
 }
 
 /// Output captured from a `helm` subprocess execution.
@@ -293,9 +354,202 @@ impl HelmCli {
         chart: &str,
         opts: &HelmChartOptions,
     ) -> Result<String, HelmCliError> {
+        let out = self
+            .template_dry_run_result(scope, release, chart, opts)
+            .await?;
+        Ok(out.rendered_yaml)
+    }
+
+    /// Executes `helm template <release> <chart> --dry-run ...`, returning rendered YAML and
+    /// any parsed stderr warnings (`F-12.2`).
+    pub async fn template_dry_run_result(
+        &self,
+        scope: &HelmCliScope,
+        release: &str,
+        chart: &str,
+        opts: &HelmChartOptions,
+    ) -> Result<HelmTemplateDryRunResult, HelmCliError> {
         let args = build_template_args(scope, release, chart, opts);
         let out = self.run(&args, opts.values_yaml.as_deref()).await?;
+        Ok(HelmTemplateDryRunResult {
+            release_name: release.to_owned(),
+            rendered_yaml: out.stdout,
+            warnings: parse_cli_warnings(&out.stderr),
+        })
+    }
+
+    /// Executes `helm template --dry-run` and diffs the rendered manifest against a live or
+    /// previous release manifest (`F-12.2`, `F-06.9`).
+    pub async fn template_dry_run_diff(
+        &self,
+        scope: &HelmCliScope,
+        release: &str,
+        chart: &str,
+        opts: &HelmChartOptions,
+        baseline_manifest_yaml: &str,
+    ) -> Result<HelmTemplateDryRunDiff, HelmCliError> {
+        let result = self
+            .template_dry_run_result(scope, release, chart, opts)
+            .await?;
+        let (diff_lines, added, removed) = diff_text(baseline_manifest_yaml, &result.rendered_yaml);
+        let unified_diff = format_unified_diff(
+            "current",
+            "rendered",
+            baseline_manifest_yaml,
+            &result.rendered_yaml,
+            3,
+        );
+        Ok(HelmTemplateDryRunDiff {
+            result,
+            diff_lines,
+            added,
+            removed,
+            unified_diff,
+        })
+    }
+
+    /// Executes `helm show readme <chart> [--version <v>]` (`F-12.2`).
+    pub async fn show_readme(
+        &self,
+        chart: &str,
+        version: Option<&str>,
+    ) -> Result<String, HelmCliError> {
+        let args = build_show_args("readme", chart, version);
+        let out = self.run(&args, None).await?;
         Ok(out.stdout)
+    }
+
+    /// Executes `helm show values <chart> [--version <v>]` (`F-12.2`).
+    pub async fn show_values(
+        &self,
+        chart: &str,
+        version: Option<&str>,
+    ) -> Result<String, HelmCliError> {
+        let args = build_show_args("values", chart, version);
+        let out = self.run(&args, None).await?;
+        Ok(out.stdout)
+    }
+
+    /// Executes `helm show chart <chart> [--version <v>]` (`F-12.2`).
+    pub async fn show_chart(
+        &self,
+        chart: &str,
+        version: Option<&str>,
+    ) -> Result<String, HelmCliError> {
+        let args = build_show_args("chart", chart, version);
+        let out = self.run(&args, None).await?;
+        Ok(out.stdout)
+    }
+
+    /// Loads `values.schema.json` from a local chart directory when present, or attempts to
+    /// extract a JSON Schema document from `helm show all` (`F-12.5`).
+    pub async fn show_schema(
+        &self,
+        chart: &str,
+        version: Option<&str>,
+    ) -> Result<Option<Value>, HelmCliError> {
+        let local_path = Path::new(chart);
+        if local_path.is_dir() {
+            let schema_path = local_path.join("values.schema.json");
+            if schema_path.is_file() {
+                let raw =
+                    std::fs::read_to_string(&schema_path).map_err(|err| HelmCliError::Io {
+                        message: format!("failed reading {}: {err}", schema_path.display()),
+                    })?;
+                let parsed: Value =
+                    serde_json::from_str(&raw).map_err(|err| HelmCliError::ParseError {
+                        context: "values.schema.json".to_owned(),
+                        message: err.to_string(),
+                    })?;
+                return Ok(Some(parsed));
+            }
+            return Ok(None);
+        }
+
+        let args = build_show_args("all", chart, version);
+        let out = self.run(&args, None).await?;
+        Ok(extract_schema_json_from_show_all(&out.stdout))
+    }
+
+    /// Fetches chart README, default values YAML, and optional `values.schema.json` (`F-12.2`).
+    pub async fn show_chart_readme(
+        &self,
+        chart: &str,
+        version: Option<&str>,
+    ) -> Result<HelmChartReadme, HelmCliError> {
+        let readme_markdown = self.show_readme(chart, version).await.unwrap_or_default();
+        let default_values_yaml = self.show_values(chart, version).await?;
+        let values_schema_json = self.show_schema(chart, version).await.unwrap_or(None);
+        Ok(HelmChartReadme {
+            chart_ref: chart.to_owned(),
+            version: version.map(str::to_owned),
+            readme_markdown,
+            default_values_yaml,
+            values_schema_json,
+        })
+    }
+
+    /// Renders a local Helm chart, Kustomize overlay, or plain YAML directory into manifests
+    /// suitable for live cluster drift diffing (`F-06.9`).
+    pub async fn render_local_directory(
+        &self,
+        dir: &Path,
+        release_name: &str,
+        scope: &HelmCliScope,
+        opts: &HelmChartOptions,
+    ) -> Result<HelmTemplateDryRunResult, HelmCliError> {
+        match detect_local_manifest_source(dir)? {
+            LocalManifestSource::HelmChart(path) => {
+                let chart_str = path.display().to_string();
+                self.template_dry_run_result(scope, release_name, &chart_str, opts)
+                    .await
+            }
+            LocalManifestSource::KustomizeDir(path) => {
+                let args = build_kustomize_args(&path);
+                let out = self.run_binary(OsStr::new("kubectl"), &args, None).await?;
+                Ok(HelmTemplateDryRunResult {
+                    release_name: release_name.to_owned(),
+                    rendered_yaml: out.stdout,
+                    warnings: parse_cli_warnings(&out.stderr),
+                })
+            }
+            LocalManifestSource::PlainYamlDir(path) => {
+                let rendered_yaml = read_plain_yaml_directory(&path)?;
+                Ok(HelmTemplateDryRunResult {
+                    release_name: release_name.to_owned(),
+                    rendered_yaml,
+                    warnings: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Detects version skew between the configured local `helm` binary and the cluster (`F-08.5`).
+    pub async fn check_helm_version_skew(
+        &self,
+        cluster_version: &str,
+    ) -> Result<CliVersionSkewReport, HelmCliError> {
+        let local_raw = self.version().await?;
+        Ok(detect_version_skew("helm", &local_raw, cluster_version))
+    }
+
+    /// Detects version skew between a local `kubectl` binary and the cluster (`F-08.5`).
+    pub async fn check_kubectl_version_skew(
+        &self,
+        kubectl_binary: Option<&Path>,
+        cluster_version: &str,
+    ) -> Result<CliVersionSkewReport, HelmCliError> {
+        let bin = kubectl_binary
+            .map(Path::as_os_str)
+            .unwrap_or_else(|| OsStr::new("kubectl"));
+        let args = vec![
+            "version".to_owned(),
+            "--client".to_owned(),
+            "-o".to_owned(),
+            "json".to_owned(),
+        ];
+        let out = self.run_binary(bin, &args, None).await?;
+        Ok(detect_version_skew("kubectl", &out.stdout, cluster_version))
     }
 
     async fn run(
@@ -303,7 +557,17 @@ impl HelmCli {
         args: &[String],
         stdin_payload: Option<&str>,
     ) -> Result<HelmCommandOutput, HelmCliError> {
-        let mut cmd = command_no_window(&self.binary);
+        self.run_binary(self.binary.as_os_str(), args, stdin_payload)
+            .await
+    }
+
+    async fn run_binary(
+        &self,
+        binary: &OsStr,
+        args: &[String],
+        stdin_payload: Option<&str>,
+    ) -> Result<HelmCommandOutput, HelmCliError> {
+        let mut cmd = command_no_window(binary);
         cmd.args(args)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -313,7 +577,7 @@ impl HelmCli {
                 Stdio::null()
             });
 
-        // Hydrate login-shell PATH on macOS GUI launches so Homebrew `helm` is discovered.
+        // Hydrate login-shell PATH on macOS GUI launches so Homebrew `helm`/`kubectl` are discovered.
         if cfg!(target_os = "macos")
             && let Some(path) = resolve_login_shell_path().await
         {
@@ -323,7 +587,7 @@ impl HelmCli {
         let mut child = cmd.spawn().map_err(|err| {
             if err.kind() == IoErrorKind::NotFound {
                 HelmCliError::NotInstalled {
-                    binary: self.binary.display().to_string(),
+                    binary: Path::new(binary).display().to_string(),
                 }
             } else {
                 HelmCliError::Io {
@@ -465,6 +729,294 @@ pub fn build_template_args(
     append_scope_args(&mut args, scope);
     append_chart_options(&mut args, opts, true);
     args
+}
+
+/// Builds explicit args for `helm show <subcommand> <chart> [--version <v>]`.
+#[must_use]
+pub fn build_show_args(subcommand: &str, chart: &str, version: Option<&str>) -> Vec<String> {
+    let mut args = vec!["show".to_owned(), subcommand.to_owned(), chart.to_owned()];
+    if let Some(ver) = version
+        && !ver.is_empty()
+    {
+        args.push("--version".to_owned());
+        args.push(ver.to_owned());
+    }
+    args
+}
+
+/// Builds explicit args for `kubectl kustomize <dir>`.
+#[must_use]
+pub fn build_kustomize_args(dir: &Path) -> Vec<String> {
+    vec!["kustomize".to_owned(), dir.display().to_string()]
+}
+
+/// Extracts warning lines from `helm` or `kubectl` stderr output.
+#[must_use]
+pub fn parse_cli_warnings(stderr: &str) -> Vec<String> {
+    stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            let lower = line.to_ascii_lowercase();
+            lower.starts_with("warning") || lower.contains("warning:")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Scans `helm show all` output for an embedded JSON Schema document (`values.schema.json`).
+#[must_use]
+pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value> {
+    for section in show_all_stdout.split("\n---") {
+        let trimmed = section.trim();
+        let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
+            continue;
+        };
+        if end <= start {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end])
+            && (val.get("$schema").is_some() || val.get("properties").is_some())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Classifies a local directory as a Helm chart, Kustomize overlay, or plain YAML directory (`F-06.9`).
+pub fn detect_local_manifest_source(dir: &Path) -> Result<LocalManifestSource, HelmCliError> {
+    if !dir.is_dir() {
+        return Err(HelmCliError::Io {
+            message: format!("path `{}` is not a directory", dir.display()),
+        });
+    }
+    if dir.join("Chart.yaml").is_file() || dir.join("Chart.yml").is_file() {
+        return Ok(LocalManifestSource::HelmChart(dir.to_path_buf()));
+    }
+    if dir.join("kustomization.yaml").is_file()
+        || dir.join("kustomization.yml").is_file()
+        || dir.join("Kustomization").is_file()
+    {
+        return Ok(LocalManifestSource::KustomizeDir(dir.to_path_buf()));
+    }
+    Ok(LocalManifestSource::PlainYamlDir(dir.to_path_buf()))
+}
+
+fn read_plain_yaml_directory(dir: &Path) -> Result<String, HelmCliError> {
+    let entries = std::fs::read_dir(dir).map_err(|err| HelmCliError::Io {
+        message: format!("failed reading directory `{}`: {err}", dir.display()),
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| HelmCliError::Io {
+            message: err.to_string(),
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && let Some(ext) = path.extension().and_then(OsStr::to_str)
+            && (ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
+        {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut combined = String::new();
+    let mut total_bytes: u64 = 0;
+    for path in files {
+        let meta = std::fs::metadata(&path).map_err(|err| HelmCliError::Io {
+            message: err.to_string(),
+        })?;
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > MAX_LOCAL_YAML_DIR_BYTES {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "local YAML directory exceeds maximum size limit of {MAX_LOCAL_YAML_DIR_BYTES} bytes"
+                ),
+            });
+        }
+        let content = std::fs::read_to_string(&path).map_err(|err| HelmCliError::Io {
+            message: format!("failed reading `{}`: {err}", path.display()),
+        })?;
+        if !combined.is_empty() {
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+            combined.push_str("---\n");
+        }
+        combined.push_str(&content);
+    }
+    Ok(combined)
+}
+
+/// Parses a semantic version (`major.minor[.patch]`) out of CLI or Kubernetes version output (`F-08.5`).
+#[must_use]
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    if let Ok(json) = serde_json::from_str::<Value>(raw)
+        && let Some(git_ver) = json
+            .pointer("/clientVersion/gitVersion")
+            .or_else(|| json.pointer("/serverVersion/gitVersion"))
+            .or_else(|| json.get("gitVersion"))
+            .and_then(Value::as_str)
+        && let Some(sv) = parse_semver(git_ver)
+    {
+        return Some(sv);
+    }
+
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut end = i;
+            while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+                end += 1;
+            }
+            let token = raw.get(start..end)?;
+            let mut parts = token.split('.');
+            if let (Some(maj_s), Some(min_s)) = (parts.next(), parts.next())
+                && let (Ok(major), Ok(minor)) = (maj_s.parse::<u32>(), min_s.parse::<u32>())
+            {
+                let patch = parts
+                    .next()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(0);
+                return Some(SemVer {
+                    major,
+                    minor,
+                    patch,
+                });
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Compares a local `kubectl` or `helm` CLI version against a target Kubernetes cluster version (`F-08.5`).
+///
+/// - For `kubectl`: follows Kubernetes's `±1` minor version skew policy.
+/// - For `helm`: maps Helm v3 minor versions (`3.x`) to supported Kubernetes minors (`[x+12, x+15]`).
+#[must_use]
+pub fn detect_version_skew(tool: &str, local_raw: &str, cluster_raw: &str) -> CliVersionSkewReport {
+    let local_version = parse_semver(local_raw);
+    let cluster_version = parse_semver(cluster_raw);
+
+    let (Some(local), Some(cluster)) = (local_version, cluster_version) else {
+        return CliVersionSkewReport {
+            tool: tool.to_owned(),
+            local_version,
+            cluster_version,
+            minor_delta: None,
+            level: VersionSkewLevel::Unknown,
+            message: format!("unable to parse `{tool}` or cluster version for skew check"),
+        };
+    };
+
+    let is_helm = tool.eq_ignore_ascii_case("helm");
+    if is_helm {
+        if local.major < 3 {
+            return CliVersionSkewReport {
+                tool: tool.to_owned(),
+                local_version,
+                cluster_version,
+                minor_delta: None,
+                level: VersionSkewLevel::UnsupportedSkew,
+                message: format!(
+                    "Helm {local} is unsupported for Kubernetes {cluster}; upgrade to Helm v3+"
+                ),
+            };
+        }
+        if local.major == 3 && cluster.major == 1 {
+            // Helm v3 supports roughly Kubernetes minor versions [helm.minor + 12, helm.minor + 15]
+            // (e.g. Helm 3.16 <-> K8s 1.28–1.31, Helm 3.17 <-> K8s 1.29–1.32).
+            let max_supported = local.minor.saturating_add(15) as i32;
+            let min_supported = max_supported.saturating_sub(3);
+            let cluster_minor = cluster.minor as i32;
+            let minor_delta = max_supported - cluster_minor;
+            let (level, message) = if cluster_minor >= min_supported
+                && cluster_minor <= max_supported
+            {
+                (
+                    VersionSkewLevel::Compatible,
+                    format!("Helm {local} is compatible with Kubernetes {cluster}"),
+                )
+            } else if cluster_minor == min_supported - 1 || cluster_minor == max_supported + 1 {
+                (
+                    VersionSkewLevel::MinorSkewWarning,
+                    format!(
+                        "Helm {local} is slightly skewed from Kubernetes {cluster} (expected 1.{min_supported}–1.{max_supported})"
+                    ),
+                )
+            } else {
+                (
+                    VersionSkewLevel::UnsupportedSkew,
+                    format!(
+                        "Helm {local} is outside the supported range for Kubernetes {cluster} (expected 1.{min_supported}–1.{max_supported})"
+                    ),
+                )
+            };
+            return CliVersionSkewReport {
+                tool: tool.to_owned(),
+                local_version,
+                cluster_version,
+                minor_delta: Some(minor_delta),
+                level,
+                message,
+            };
+        }
+        return CliVersionSkewReport {
+            tool: tool.to_owned(),
+            local_version,
+            cluster_version,
+            minor_delta: None,
+            level: VersionSkewLevel::Compatible,
+            message: format!("Helm {local} checked against Kubernetes {cluster}"),
+        };
+    }
+
+    if local.major != cluster.major {
+        return CliVersionSkewReport {
+            tool: tool.to_owned(),
+            local_version,
+            cluster_version,
+            minor_delta: None,
+            level: VersionSkewLevel::UnsupportedSkew,
+            message: format!("{tool} {local} major version does not match cluster {cluster}"),
+        };
+    }
+
+    let delta = local.minor as i32 - cluster.minor as i32;
+    let abs_delta = delta.unsigned_abs();
+    let (level, message) = match abs_delta {
+        0 | 1 => (
+            VersionSkewLevel::Compatible,
+            format!("{tool} {local} is compatible with cluster {cluster} (skew {delta:+})"),
+        ),
+        2 => (
+            VersionSkewLevel::MinorSkewWarning,
+            format!(
+                "{tool} {local} is skewed by {delta:+} minor versions from cluster {cluster} (recommended ±1)"
+            ),
+        ),
+        _ => (
+            VersionSkewLevel::UnsupportedSkew,
+            format!(
+                "{tool} {local} is skewed by {delta:+} minor versions from cluster {cluster} (unsupported; policy is ±1)"
+            ),
+        ),
+    };
+
+    CliVersionSkewReport {
+        tool: tool.to_owned(),
+        local_version,
+        cluster_version,
+        minor_delta: Some(delta),
+        level,
+        message,
+    }
 }
 
 fn append_scope_args(args: &mut Vec<String>, scope: &HelmCliScope) {

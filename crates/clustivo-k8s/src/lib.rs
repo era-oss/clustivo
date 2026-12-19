@@ -1,7 +1,8 @@
 //! Layer 1 Kubernetes API engine (`kube`, aggregated discovery, reflectors, mutations,
-//! logs/exec/port-forward, RBAC SSAR/SSRR, control-plane probing, metrics/Prometheus proxy,
-//! and the `fakekube` in-process mock Kubernetes server).
+//! logs/exec/port-forward, RBAC SSAR/SSRR, control-plane probing, metrics/Prometheus/kubelet,
+//! OpenAPI v3 schema cache, HTTP burst benchmark, and the `fakekube` in-process mock K8s server).
 
+pub mod benchmark;
 pub mod codec;
 pub mod control_plane;
 pub mod discovery;
@@ -16,35 +17,65 @@ pub mod logs;
 pub mod metrics;
 pub mod mutations;
 pub mod network;
+pub mod openapi;
 pub mod pool;
 pub mod portforward;
 pub mod projection;
 pub mod rbac;
 pub mod watch;
 
+pub use benchmark::{
+    MAX_BENCHMARK_CONCURRENCY, MAX_BENCHMARK_DURATION, MAX_BENCHMARK_REQUESTS,
+    build_latency_histogram, compute_percentile, run_http_benchmark_for_endpoint,
+};
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
-pub use discovery::{DiscoveredResource, DiscoveryCache, PrinterColumnSpec};
-pub use error::{SignInRequired, ensure_rustls_provider, is_sign_in_error, map_kube_error};
+pub use discovery::{
+    DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache, PrinterColumnSpec,
+    sweep_all_resources,
+};
+pub use error::{
+    DeviceCodeHint, SignInRequired, detect_encrypted_client_key, ensure_rustls_provider,
+    is_sign_in_error, map_kube_error, parse_device_code_hint, parse_pem_ca_bundle,
+    quote_stderr_for_display,
+};
 pub use exec::{
     NodeDebugPodSpec, PodExecIoParts, PodExecOptions, PodExecSession, attach_ephemeral_container,
     attach_pod, create_node_debug_pod, delete_node_debug_pod, exec_pod,
 };
 pub use kubeconfig::{
-    DetectedAuthProvider, KubeconfigCatalog, KubeconfigWatcher, ResolvedKubeContext,
-    build_kube_config_for_context, detect_auth_provider, parse_kubeconfig_file,
-    parse_kubeconfig_str, probe_exec_plugin, stable_cluster_id,
+    DetectedAuthProvider, KubeconfigCatalog, KubeconfigWatcher, MAX_INTERACTIVE_EXEC_WAIT,
+    ResolvedKubeContext, build_kube_config_for_context, build_kube_config_with_options,
+    detect_auth_provider, parse_kubeconfig_file, parse_kubeconfig_str, probe_exec_plugin,
+    stable_cluster_id,
 };
-pub use logs::{DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, fetch_pod_logs_once, stream_logs};
-pub use metrics::{DiscoveredPrometheusService, MetricsClient, parse_prometheus_response};
+pub use logs::{
+    DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, fetch_pod_logs_once, stream_logs,
+    stream_logs_watching_rollout,
+};
+pub use metrics::{
+    CfsAndOomMetrics, DiscoveredPrometheusService, ExternalPrometheusClient,
+    ExternalPrometheusClientCert, MetricsClient, inject_cluster_label_into_promql,
+    parse_kubelet_stats_summary, parse_prometheus_alerts_response, parse_prometheus_response,
+    promql_cpu_cfs_throttling, promql_node_psi, promql_oom_kills,
+};
 pub use mutations::{
-    ApplyOutcome, DrainOptions, DrainReport, SSA_FIELD_MANAGER, apply_yaml, cordon_node,
-    delete_resource, drain_node, fetch_resource_yaml, force_finalize, patch_secret_data,
-    reveal_secret, rollout_restart, scale_workload, uncordon_node,
+    ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES, SSA_FIELD_MANAGER,
+    apply_yaml, cordon_node, delete_resource, drain_node, evict_pod,
+    export_service_account_kubeconfig, fetch_resource_yaml, force_finalize, list_container_files,
+    manifest_dependency_tier, parse_ls_la_output, patch_node_taints_labels, patch_secret_data,
+    read_container_file, resize_pvc, reveal_secret, rollout_pause, rollout_restart, rollout_resume,
+    rollout_rollback, sanitize_container_path, scale_workload, set_default_ingress_class,
+    sort_manifests_by_dependency, suspend_job_or_cronjob, trigger_cronjob, uncordon_node,
 };
 pub use network::{
-    DefaultSshTunnelHook, ResolvedNetworkEndpoint, SshTunnelEndpointHook, SshTunnelHandle,
-    SshTunnelSpec, apply_network_profile_to_kube_config, matches_no_proxy,
-    resolve_network_endpoint,
+    ApiRateLimiter, DefaultSshTunnelHook, ResolvedNetworkEndpoint, SshTunnelEndpointHook,
+    SshTunnelHandle, SshTunnelSpec, TlsOverrideOptions, apply_network_profile_to_kube_config,
+    apply_tls_override_to_kube_config, matches_no_proxy, resolve_network_endpoint,
+    validate_client_key_not_encrypted,
+};
+pub use openapi::{
+    DEFAULT_OPENAPI_CACHE_CAPACITY, OpenApiSchemaCache, group_version_index_key,
+    parse_openapi_v2_document, parse_openapi_v3_document,
 };
 pub use pool::{ClusterPool, ClusterSession};
 pub use portforward::{PortForwardManager, resolve_target_pod};

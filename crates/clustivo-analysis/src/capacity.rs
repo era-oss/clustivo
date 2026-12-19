@@ -1,68 +1,21 @@
 //! Unified `kube-capacity` matrix (`Cluster -> NodePool -> Node -> Pod -> Container`),
-//! namespace rollups, and local-first rightsizing recommendations with configurable pricing.
+//! namespace rollups, and local-first rightsizing recommendations with VPA correlation,
+//! PDB/single-replica guardrails, PR-ready strategic-merge patches, and configurable pricing.
 
 use std::collections::BTreeMap;
 
 use clustivo_types::{
-    CapacityRow, CapacityRowLevel, ClusterId, ClusterSnapshot, CpuMillicores, MemoryBytes,
-    ResourceRecord,
+    CapacityRow, CapacityRowLevel, ClusterSnapshot, CpuMillicores, MemoryBytes, ResourceRecord,
 };
+pub use clustivo_types::{LocalPricingConfig, RightsizingKind, RightsizingRecommendation};
 use serde_json::Value;
 
 use crate::helpers::{json_at, resources_of_kind};
 use crate::node_topology::{detect_node_pool, extract_node_allocatable, extract_pod_gpu_request};
-
-/// Configurable local pricing assumptions for rough FinOps savings estimates (`estimated: true`).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LocalPricingConfig {
-    /// Cost per vCPU-hour in USD.
-    pub cpu_per_core_hour_usd: f64,
-    /// Cost per GiB-hour in USD.
-    pub memory_per_gib_hour_usd: f64,
-    /// Cost per GPU-hour in USD.
-    pub gpu_per_hour_usd: f64,
-    /// Hours per billing month (default 730).
-    pub hours_per_month: f64,
-}
-
-impl Default for LocalPricingConfig {
-    fn default() -> Self {
-        Self {
-            cpu_per_core_hour_usd: 0.042,
-            memory_per_gib_hour_usd: 0.005,
-            gpu_per_hour_usd: 1.15,
-            hours_per_month: 730.0,
-        }
-    }
-}
-
-/// Reason a workload/pod was flagged for rightsizing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RightsizingKind {
-    Idle,
-    Overprovisioned,
-    OomRisk,
-    MissingRequests,
-}
-
-/// Actionable rightsizing recommendation derived locally from requests vs actual usage.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RightsizingRecommendation {
-    pub cluster_id: ClusterId,
-    pub namespace: String,
-    pub pod_name: String,
-    pub kind: RightsizingKind,
-    pub current_cpu_request_m: u64,
-    pub current_mem_request_bytes: u64,
-    pub observed_cpu_usage_m: u64,
-    pub observed_mem_usage_bytes: u64,
-    pub suggested_cpu_request_m: u64,
-    pub suggested_mem_request_bytes: u64,
-    pub estimated_monthly_savings_usd: f64,
-    /// Always `true` — indicates local heuristic estimate rather than cloud invoice billing.
-    pub estimated: bool,
-    pub summary: String,
-}
+use crate::rightsizing::{
+    assess_workload_reliability, generate_rightsizing_patch_yaml, index_vpas,
+    primary_container_name,
+};
 
 /// Aggregates unified `kube-capacity` rows across one or more cluster snapshots.
 #[must_use]
@@ -134,7 +87,9 @@ pub fn compute_namespace_capacity(snapshot: &ClusterSnapshot) -> Vec<CapacityRow
     out
 }
 
-/// Computes local-first rightsizing recommendations using configurable pricing estimates.
+/// Computes local-first rightsizing recommendations using live usage metrics, VPA (`autoscaling.k8s.io/v1`)
+/// targets, PDB/single-replica reliability guardrails (`F-14.3`), PR-ready strategic-merge YAML patches,
+/// and configurable local pricing estimates.
 #[must_use]
 pub fn compute_rightsizing_recommendations(
     snapshots: &[&ClusterSnapshot],
@@ -142,6 +97,8 @@ pub fn compute_rightsizing_recommendations(
 ) -> Vec<RightsizingRecommendation> {
     let mut recs = Vec::new();
     for snap in snapshots {
+        let vpas = index_vpas(snap);
+
         for pod in resources_of_kind(snap, "Pod") {
             let ns = pod
                 .key
@@ -154,8 +111,34 @@ pub fn compute_rightsizing_recommendations(
             let cpu_use = pod.cpu_usage_m;
             let mem_use = pod.mem_usage_bytes;
 
+            let guardrail = assess_workload_reliability(snap, pod);
+            let container_name = primary_container_name(pod);
+            let vpa = vpas.get(&(
+                ns.clone(),
+                guardrail.owner_kind.clone(),
+                guardrail.owner_name.clone(),
+            ));
+            let vpa_target_cpu_m = vpa.and_then(|v| v.total_target_cpu_m());
+            let vpa_target_mem_bytes = vpa.and_then(|v| v.total_target_mem_bytes());
+
             // Missing requests
             if cpu_req == 0 && mem_req == 0 {
+                let suggested_cpu = vpa_target_cpu_m
+                    .or_else(|| cpu_use.map(|u| (u * 5 / 4).max(25)))
+                    .unwrap_or(100);
+                let suggested_mem = vpa_target_mem_bytes
+                    .or_else(|| mem_use.map(|u| (u * 5 / 4).max(32 * 1024 * 1024)))
+                    .unwrap_or(128 * 1024 * 1024);
+                let patch_yaml = generate_rightsizing_patch_yaml(
+                    &guardrail.owner_kind,
+                    &guardrail.owner_name,
+                    &ns,
+                    &container_name,
+                    suggested_cpu,
+                    suggested_mem,
+                    Some(suggested_cpu.saturating_mul(2)),
+                    Some(suggested_mem.saturating_mul(3) / 2),
+                );
                 recs.push(RightsizingRecommendation {
                     cluster_id: snap.cluster_id.clone(),
                     namespace: ns,
@@ -165,26 +148,41 @@ pub fn compute_rightsizing_recommendations(
                     current_mem_request_bytes: 0,
                     observed_cpu_usage_m: cpu_use.unwrap_or(0),
                     observed_mem_usage_bytes: mem_use.unwrap_or(0),
-                    suggested_cpu_request_m: cpu_use.map(|u| (u * 5 / 4).max(25)).unwrap_or(100),
-                    suggested_mem_request_bytes: mem_use
-                        .map(|u| (u * 5 / 4).max(32 * 1024 * 1024))
-                        .unwrap_or(128 * 1024 * 1024),
+                    suggested_cpu_request_m: suggested_cpu,
+                    suggested_mem_request_bytes: suggested_mem,
                     estimated_monthly_savings_usd: 0.0,
                     estimated: true,
                     summary:
                         "No CPU/memory requests set; scheduling efficiency cannot be guaranteed."
                             .to_owned(),
+                    vpa_target_cpu_m,
+                    vpa_target_mem_bytes,
+                    single_replica_risk: guardrail.single_replica_risk,
+                    pdb_protected: guardrail.pdb_protected,
+                    patch_yaml: Some(patch_yaml),
                 });
                 continue;
             }
 
-            let (Some(cu), Some(mu)) = (cpu_use, mem_use) else {
-                continue;
-            };
-
-            // OOM Risk
-            if is_oom_risk(mem_lim, Some(mu)) {
-                let suggested_mem = (mu * 3 / 2).max(mem_lim + 64 * 1024 * 1024);
+            // OOM Risk (when observed memory usage is >=85% of memory limit)
+            if let Some(mu) = mem_use
+                && is_oom_risk(mem_lim, Some(mu))
+            {
+                let suggested_cpu = vpa_target_cpu_m.unwrap_or(cpu_req);
+                let suggested_mem = vpa_target_mem_bytes
+                    .unwrap_or((mu * 3 / 2).max(mem_lim + 64 * 1024 * 1024))
+                    .max(mu * 5 / 4);
+                let suggested_mem_lim = (suggested_mem * 5 / 4).max(mem_lim + 64 * 1024 * 1024);
+                let patch_yaml = generate_rightsizing_patch_yaml(
+                    &guardrail.owner_kind,
+                    &guardrail.owner_name,
+                    &ns,
+                    &container_name,
+                    suggested_cpu,
+                    suggested_mem,
+                    pod.cpu_limit_m,
+                    Some(suggested_mem_lim),
+                );
                 recs.push(RightsizingRecommendation {
                     cluster_id: snap.cluster_id.clone(),
                     namespace: ns,
@@ -192,9 +190,9 @@ pub fn compute_rightsizing_recommendations(
                     kind: RightsizingKind::OomRisk,
                     current_cpu_request_m: cpu_req,
                     current_mem_request_bytes: mem_req,
-                    observed_cpu_usage_m: cu,
+                    observed_cpu_usage_m: cpu_use.unwrap_or(0),
                     observed_mem_usage_bytes: mu,
-                    suggested_cpu_request_m: cpu_req,
+                    suggested_cpu_request_m: suggested_cpu,
                     suggested_mem_request_bytes: suggested_mem,
                     estimated_monthly_savings_usd: 0.0,
                     estimated: true,
@@ -203,9 +201,23 @@ pub fn compute_rightsizing_recommendations(
                         MemoryBytes(mu).format_binary(),
                         MemoryBytes(mem_lim).format_binary()
                     ),
+                    vpa_target_cpu_m,
+                    vpa_target_mem_bytes,
+                    single_replica_risk: guardrail.single_replica_risk,
+                    pdb_protected: guardrail.pdb_protected,
+                    patch_yaml: Some(patch_yaml),
                 });
                 continue;
             }
+
+            // Determine effective observed vs target metrics (preferring live usage, falling back to VPA target).
+            let (cu, mu, vpa_driven) = match (cpu_use, mem_use) {
+                (Some(c), Some(m)) => (c, m, false),
+                _ => match (vpa_target_cpu_m, vpa_target_mem_bytes) {
+                    (Some(vc), Some(vm)) => (vc, vm, true),
+                    _ => continue,
+                },
+            };
 
             // Idle or Overprovisioned
             let cpu_ratio = if cpu_req > 0 {
@@ -219,14 +231,24 @@ pub fn compute_rightsizing_recommendations(
                 1.0
             };
 
-            let is_idle = cpu_ratio < 0.05 && mem_ratio < 0.15;
-            let is_over = cpu_ratio < 0.25 || mem_ratio < 0.30;
+            let is_idle = !vpa_driven && cpu_ratio < 0.05 && mem_ratio < 0.15;
+            let is_over = if vpa_driven {
+                cpu_ratio < 0.70 || mem_ratio < 0.70
+            } else {
+                cpu_ratio < 0.25 || mem_ratio < 0.30
+            };
 
             if is_idle || is_over {
-                let suggested_cpu = ((cu as f64 * 1.35).ceil() as u64).max(10).min(cpu_req);
-                let suggested_mem = ((mu as f64 * 1.30).ceil() as u64)
+                let heuristic_cpu = ((cu as f64 * 1.35).ceil() as u64).max(10).min(cpu_req);
+                let heuristic_mem = ((mu as f64 * 1.30).ceil() as u64)
                     .max(16 * 1024 * 1024)
                     .min(mem_req);
+                let suggested_cpu = vpa_target_cpu_m
+                    .map(|v| v.max(10).min(cpu_req))
+                    .unwrap_or(heuristic_cpu);
+                let suggested_mem = vpa_target_mem_bytes
+                    .map(|v| v.max(16 * 1024 * 1024).min(mem_req))
+                    .unwrap_or(heuristic_mem);
 
                 let cpu_saved_cores = cpu_req.saturating_sub(suggested_cpu) as f64 / 1000.0;
                 let mem_saved_gib =
@@ -241,6 +263,38 @@ pub fn compute_rightsizing_recommendations(
                     } else {
                         RightsizingKind::Overprovisioned
                     };
+                    let patch_yaml = generate_rightsizing_patch_yaml(
+                        &guardrail.owner_kind,
+                        &guardrail.owner_name,
+                        &ns,
+                        &container_name,
+                        suggested_cpu,
+                        suggested_mem,
+                        pod.cpu_limit_m.map(|l| l.max(suggested_cpu)),
+                        pod.mem_limit_bytes.map(|l| l.max(suggested_mem)),
+                    );
+                    let mut summary = if is_idle {
+                        "Pod appears idle (<5% CPU, <15% mem requested).".to_owned()
+                    } else if vpa_driven {
+                        format!(
+                            "VPA recommends lowering requests to {} CPU / {} memory (from {} / {}).",
+                            CpuMillicores(suggested_cpu).format_human(),
+                            MemoryBytes(suggested_mem).format_binary(),
+                            CpuMillicores(cpu_req).format_human(),
+                            MemoryBytes(mem_req).format_binary()
+                        )
+                    } else {
+                        format!(
+                            "Overprovisioned: using {} of {} CPU, {} of {} memory.",
+                            CpuMillicores(cu).format_human(),
+                            CpuMillicores(cpu_req).format_human(),
+                            MemoryBytes(mu).format_binary(),
+                            MemoryBytes(mem_req).format_binary()
+                        )
+                    };
+                    if guardrail.single_replica_risk {
+                        summary.push_str(" [Single-replica risk]");
+                    }
                     recs.push(RightsizingRecommendation {
                         cluster_id: snap.cluster_id.clone(),
                         namespace: ns,
@@ -248,23 +302,18 @@ pub fn compute_rightsizing_recommendations(
                         kind,
                         current_cpu_request_m: cpu_req,
                         current_mem_request_bytes: mem_req,
-                        observed_cpu_usage_m: cu,
-                        observed_mem_usage_bytes: mu,
+                        observed_cpu_usage_m: cpu_use.unwrap_or(0),
+                        observed_mem_usage_bytes: mem_use.unwrap_or(0),
                         suggested_cpu_request_m: suggested_cpu,
                         suggested_mem_request_bytes: suggested_mem,
                         estimated_monthly_savings_usd: (monthly_savings * 100.0).round() / 100.0,
                         estimated: true,
-                        summary: if is_idle {
-                            "Pod appears idle (<5% CPU, <15% mem requested).".to_owned()
-                        } else {
-                            format!(
-                                "Overprovisioned: using {} of {} CPU, {} of {} memory.",
-                                CpuMillicores(cu).format_human(),
-                                CpuMillicores(cpu_req).format_human(),
-                                MemoryBytes(mu).format_binary(),
-                                MemoryBytes(mem_req).format_binary()
-                            )
-                        },
+                        summary,
+                        vpa_target_cpu_m,
+                        vpa_target_mem_bytes,
+                        single_replica_risk: guardrail.single_replica_risk,
+                        pdb_protected: guardrail.pdb_protected,
+                        patch_yaml: Some(patch_yaml),
                     });
                 }
             }

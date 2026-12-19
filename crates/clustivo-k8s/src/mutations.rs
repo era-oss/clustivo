@@ -1,27 +1,43 @@
-//! Resource read/write operations: YAML fetch (`managedFields` stripping), Server-Side Apply
-//! (`Patch::Apply` + `dry_run`), scale, rollout restart, cordon/uncordon/PDB-aware drain,
-//! delete/force-delete, force-finalize, and in-place Secret Base64 decode/encode patching.
+//! Resource read/write operations: YAML fetch (`managedFields` stripping), dependency-ordered
+//! Server-Side Apply (`Patch::Apply` + `dry_run`), scale, rollout restart/pause/resume/rollback,
+//! CronJob trigger/suspend, Pod eviction, safe PVC resize, default IngressClass toggle,
+//! cordon/uncordon/PDB-aware drain, Node taints/labels, delete/force-delete, force-finalize,
+//! in-place Secret Base64 decode/encode patching, ServiceAccount `TokenRequest` kubeconfig export,
+//! and opt-in path-sanitized container file listing/reading.
 
 use std::collections::BTreeMap;
 
-use clustivo_types::{AppError, ErrorKind, ObjectKey, ResourceKindRef};
+use clustivo_types::{
+    AppError, ContainerFileContent, ContainerFileEntry, DrainPdbRisk, ErrorKind, MemoryBytes,
+    NodeTaintLabelPatch, ObjectKey, ResourceKindRef,
+};
+pub use clustivo_types::{DrainOptions, DrainReport};
+use http::Request;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{
     Api, DeleteParams, DynamicObject, EvictParams, ListParams, Patch, PatchParams, PostParams,
 };
 use kube::discovery::ApiResource;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
+use tokio::io::AsyncReadExt;
 
 use crate::codec::{
-    build_secret_data_patch, decode_secret_data_map, format_rfc3339_utc, json_to_yaml,
-    now_epoch_ms, parse_yaml_documents, strip_managed_fields_in_place,
+    base64_encode, build_secret_data_patch, decode_secret_data_map, format_rfc3339_utc,
+    json_to_yaml, now_epoch_ms, parse_yaml_documents, strip_managed_fields_in_place,
 };
 use crate::discovery::{DiscoveryCache, split_api_version};
 use crate::error::map_kube_error;
+use crate::exec::{PodExecOptions, exec_pod};
 
 /// Field manager name used for all Clustivo Server-Side Apply operations.
 pub const SSA_FIELD_MANAGER: &str = "clustivo";
+
+/// Upper cap (1 MiB) for opt-in container file reads via `exec`.
+pub const MAX_CONTAINER_FILE_READ_BYTES: usize = 1024 * 1024;
+const MAX_CONTAINER_LIST_OUTPUT_BYTES: usize = 512 * 1024;
+const DEFAULT_INGRESS_CLASS_ANNOTATION: &str = "ingressclass.kubernetes.io/is-default-class";
+const DEFAULT_STORAGE_CLASS_ANNOTATION: &str = "storageclass.kubernetes.io/is-default-class";
 
 /// Result of a single- or multi-document Server-Side Apply (or dry-run apply).
 #[derive(Clone, Debug)]
@@ -30,36 +46,6 @@ pub struct ApplyOutcome {
     pub applied_objects: Vec<String>,
     pub resulting_yaml: String,
     pub warnings: Vec<String>,
-}
-
-/// Options controlling safe PDB-aware Node draining.
-#[derive(Clone, Debug)]
-pub struct DrainOptions {
-    pub grace_period_seconds: Option<i64>,
-    pub ignore_daemonsets: bool,
-    pub delete_emptydir_data: bool,
-    pub cordon_first: bool,
-}
-
-impl Default for DrainOptions {
-    fn default() -> Self {
-        Self {
-            grace_period_seconds: None,
-            ignore_daemonsets: true,
-            delete_emptydir_data: false,
-            cordon_first: true,
-        }
-    }
-}
-
-/// Summary report returned after draining a Node.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct DrainReport {
-    pub node_name: String,
-    pub cordoned: bool,
-    pub evicted_pods: Vec<String>,
-    pub skipped_pods: Vec<String>,
-    pub pdb_blocked_pods: Vec<String>,
 }
 
 /// Fetches a Kubernetes object as both clean YAML (optionally stripping `metadata.managedFields`)
@@ -84,8 +70,59 @@ pub async fn fetch_resource_yaml(
     Ok((yaml, json))
 }
 
-/// Applies one or more YAML Kubernetes manifests via Server-Side Apply (`Patch::Apply`),
-/// supporting server-side dry-run (`dryRun=All`) and optional conflict forcing.
+/// Returns the topological dependency tier for a Kubernetes manifest `kind` so multi-document
+/// applies create prerequisites before dependent objects:
+/// `Namespace`/`CRD` -> `ServiceAccount`/RBAC/Classes -> `ConfigMap`/`Secret`/`PVC` ->
+/// `Service`/`Ingress`/Network -> Workloads -> `HPA`/`PDB`/Webhooks -> Custom Resources.
+#[must_use]
+pub fn manifest_dependency_tier(kind: &str) -> u8 {
+    match kind {
+        "Namespace" | "CustomResourceDefinition" => 0,
+        "ServiceAccount" | "ClusterRole" | "Role" | "ClusterRoleBinding" | "RoleBinding"
+        | "StorageClass" | "PriorityClass" | "IngressClass" | "GatewayClass" | "DeviceClass" => 1,
+        "ConfigMap"
+        | "Secret"
+        | "ResourceQuota"
+        | "LimitRange"
+        | "PersistentVolume"
+        | "PersistentVolumeClaim" => 2,
+        "Service" | "Endpoints" | "EndpointSlice" | "Ingress" | "Gateway" | "HTTPRoute"
+        | "GRPCRoute" | "NetworkPolicy" => 3,
+        "Deployment"
+        | "StatefulSet"
+        | "DaemonSet"
+        | "ReplicaSet"
+        | "ReplicationController"
+        | "Pod"
+        | "Job"
+        | "CronJob" => 4,
+        "HorizontalPodAutoscaler"
+        | "VerticalPodAutoscaler"
+        | "PodDisruptionBudget"
+        | "ValidatingWebhookConfiguration"
+        | "MutatingWebhookConfiguration" => 5,
+        _ => 6,
+    }
+}
+
+/// Topologically orders multi-document YAML manifests by Kubernetes resource dependency tier,
+/// preserving relative declaration order within the same tier.
+#[must_use]
+pub fn sort_manifests_by_dependency(docs: Vec<Value>) -> Vec<Value> {
+    let mut indexed: Vec<(u8, usize, Value)> = docs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, doc)| {
+            let kind = doc.get("kind").and_then(Value::as_str).unwrap_or_default();
+            (manifest_dependency_tier(kind), idx, doc)
+        })
+        .collect();
+    indexed.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+    indexed.into_iter().map(|(_, _, doc)| doc).collect()
+}
+
+/// Applies one or more YAML Kubernetes manifests in dependency order via Server-Side Apply
+/// (`Patch::Apply`), supporting server-side dry-run (`dryRun=All`) and optional conflict forcing.
 pub async fn apply_yaml(
     client: &Client,
     discovery: &DiscoveryCache,
@@ -93,7 +130,7 @@ pub async fn apply_yaml(
     dry_run: bool,
     force_conflicts: bool,
 ) -> Result<ApplyOutcome, AppError> {
-    let docs = parse_yaml_documents(yaml)?;
+    let docs = sort_manifests_by_dependency(parse_yaml_documents(yaml)?);
     let mut applied_objects = Vec::with_capacity(docs.len());
     let mut rendered_docs = Vec::with_capacity(docs.len());
     let mut warnings = Vec::new();
@@ -216,6 +253,637 @@ pub async fn rollout_restart(
     Ok(restarted_at)
 }
 
+/// Pauses rollout progression on a Deployment (`spec.paused = true`).
+pub async fn rollout_pause(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+) -> Result<(), AppError> {
+    set_deployment_paused(client, discovery, key, true).await
+}
+
+/// Resumes a paused Deployment rollout (`spec.paused = false`).
+pub async fn rollout_resume(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+) -> Result<(), AppError> {
+    set_deployment_paused(client, discovery, key, false).await
+}
+
+async fn set_deployment_paused(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+    paused: bool,
+) -> Result<(), AppError> {
+    if key.kind.kind != "Deployment" {
+        return Err(AppError::validation(format!(
+            "rollout pause/resume only supports Deployments, got {}",
+            key.kind.kind
+        )));
+    }
+    let api = dynamic_api_for_key(client, discovery, key)?;
+    let patch = json!({ "spec": { "paused": paused } });
+    let verb = if paused { "pause" } else { "resume" };
+    api.patch(&key.name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .map_err(|err| {
+            map_kube_error(&format!("rollout {verb} {}", key.display_qualified()), &err)
+        })?;
+    Ok(())
+}
+
+/// Rolls a Deployment back to `to_revision` (or the previous ReplicaSet revision when `None`)
+/// by copying the target ReplicaSet's `spec.template` (minus `pod-template-hash`) onto the
+/// Deployment. Returns the revision number rolled back to.
+pub async fn rollout_rollback(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+    to_revision: Option<u32>,
+) -> Result<u32, AppError> {
+    if key.kind.kind != "Deployment" {
+        return Err(AppError::validation(format!(
+            "rollout rollback only supports Deployments, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("Deployment rollback requires a namespace"))?;
+
+    let deploy_api = dynamic_api_for_key(client, discovery, key)?;
+    let deploy = deploy_api
+        .get(&key.name)
+        .await
+        .map_err(|err| map_kube_error(&format!("get {}", key.display_qualified()), &err))?;
+    let deploy_uid = deploy.metadata.uid.as_deref();
+
+    let rs_kind = ResourceKindRef {
+        group: "apps".to_owned(),
+        version: "v1".to_owned(),
+        kind: "ReplicaSet".to_owned(),
+        plural: "replicasets".to_owned(),
+        namespaced: true,
+        ..ResourceKindRef::default()
+    };
+    let (rs_ar, _) = discovery.api_resource_for(&rs_kind);
+    let rs_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &rs_ar);
+    let rs_list = rs_api
+        .list(&ListParams::default())
+        .await
+        .map_err(|err| map_kube_error(&format!("list replicasets in {ns}"), &err))?;
+
+    let mut owned_revs: Vec<(u32, DynamicObject)> = Vec::new();
+    for rs in rs_list.items {
+        let is_owned = rs.metadata.owner_references.as_ref().is_some_and(|refs| {
+            refs.iter().any(|owner| {
+                owner.kind == "Deployment"
+                    && (owner.name == key.name || deploy_uid.is_some_and(|uid| owner.uid == uid))
+            })
+        });
+        if !is_owned {
+            continue;
+        }
+        let rev = rs
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("deployment.kubernetes.io/revision"))
+            .and_then(|v| v.parse::<u32>().ok());
+        if let Some(r) = rev {
+            owned_revs.push((r, rs));
+        }
+    }
+    owned_revs.sort_by_key(|(rev, _)| *rev);
+
+    let (target_rev, target_rs) = match to_revision {
+        Some(requested) => owned_revs
+            .into_iter()
+            .find(|(rev, _)| *rev == requested)
+            .ok_or_else(|| {
+                AppError::not_found(format!(
+                    "Deployment `{ns}/{}` has no ReplicaSet for revision {requested}",
+                    key.name
+                ))
+            })?,
+        None => {
+            if owned_revs.len() < 2 {
+                return Err(AppError::validation(format!(
+                    "Deployment `{ns}/{}` has no previous revision to roll back to",
+                    key.name
+                )));
+            }
+            owned_revs.remove(owned_revs.len() - 2)
+        }
+    };
+
+    let mut template = target_rs
+        .data
+        .pointer("/spec/template")
+        .cloned()
+        .ok_or_else(|| {
+            AppError::validation(format!(
+                "ReplicaSet for revision {target_rev} is missing spec.template"
+            ))
+        })?;
+    // Strip pod-template-hash just like `kubectl rollout undo`.
+    if let Some(labels) = template
+        .pointer_mut("/metadata/labels")
+        .and_then(Value::as_object_mut)
+    {
+        labels.remove("pod-template-hash");
+    }
+
+    let patch = json!({
+        "metadata": {
+            "annotations": {
+                "kubernetes.io/change-cause": format!("Rolled back to revision {target_rev} via Clustivo")
+            }
+        },
+        "spec": {
+            "template": template
+        }
+    });
+    deploy_api
+        .patch(&key.name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .map_err(|err| {
+            map_kube_error(
+                &format!("rollout rollback {}", key.display_qualified()),
+                &err,
+            )
+        })?;
+
+    Ok(target_rev)
+}
+
+/// Creates a manual `batch/v1` `Job` from a `CronJob`'s `spec.jobTemplate`, preserving labels,
+/// annotations (`cronjob.kubernetes.io/instantiate: manual`), and `ownerReferences`.
+pub async fn trigger_cronjob(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+) -> Result<String, AppError> {
+    if key.kind.kind != "CronJob" {
+        return Err(AppError::validation(format!(
+            "trigger_cronjob only supports CronJobs, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("CronJob trigger requires a namespace"))?;
+
+    let cj_api = dynamic_api_for_key(client, discovery, key)?;
+    let cj = cj_api
+        .get(&key.name)
+        .await
+        .map_err(|err| map_kube_error(&format!("get {}", key.display_qualified()), &err))?;
+
+    let job_template = cj.data.pointer("/spec/jobTemplate").ok_or_else(|| {
+        AppError::validation(format!(
+            "CronJob `{ns}/{}` is missing spec.jobTemplate",
+            key.name
+        ))
+    })?;
+    let job_spec = job_template
+        .get("spec")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+
+    let mut annotations = Map::new();
+    if let Some(tpl_ann) = job_template
+        .pointer("/metadata/annotations")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in tpl_ann {
+            annotations.insert(k.clone(), v.clone());
+        }
+    }
+    annotations.insert(
+        "cronjob.kubernetes.io/instantiate".to_owned(),
+        Value::String("manual".to_owned()),
+    );
+
+    let mut labels = Map::new();
+    if let Some(tpl_labels) = job_template
+        .pointer("/metadata/labels")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in tpl_labels {
+            labels.insert(k.clone(), v.clone());
+        }
+    }
+
+    let suffix = now_epoch_ms().unsigned_abs() % 1_000_000;
+    let prefix: String = key
+        .name
+        .chars()
+        .take(45)
+        .collect::<String>()
+        .trim_end_matches('-')
+        .to_owned();
+    let job_name = format!("{prefix}-manual-{suffix:06}");
+
+    let cj_uid = cj.metadata.uid.clone().unwrap_or_else(|| key.uid.0.clone());
+
+    let job_val = json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": {
+            "name": job_name,
+            "namespace": ns,
+            "labels": Value::Object(labels),
+            "annotations": Value::Object(annotations),
+            "ownerReferences": [{
+                "apiVersion": "batch/v1",
+                "kind": "CronJob",
+                "name": key.name,
+                "uid": cj_uid,
+                "controller": true,
+                "blockOwnerDeletion": true
+            }]
+        },
+        "spec": job_spec
+    });
+    let job_obj: DynamicObject = serde_json::from_value(job_val)?;
+
+    let job_kind = ResourceKindRef {
+        group: "batch".to_owned(),
+        version: "v1".to_owned(),
+        kind: "Job".to_owned(),
+        plural: "jobs".to_owned(),
+        namespaced: true,
+        ..ResourceKindRef::default()
+    };
+    let (job_ar, _) = discovery.api_resource_for(&job_kind);
+    let jobs_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &job_ar);
+    let created = jobs_api
+        .create(&PostParams::default(), &job_obj)
+        .await
+        .map_err(|err| {
+            map_kube_error(
+                &format!("create manual Job for {}", key.display_qualified()),
+                &err,
+            )
+        })?;
+    Ok(created.metadata.name.unwrap_or(job_name))
+}
+
+/// Suspends (`suspend = true`) or resumes (`suspend = false`) a `batch/v1` `Job` or `CronJob`.
+pub async fn suspend_job_or_cronjob(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+    suspend: bool,
+) -> Result<bool, AppError> {
+    if !matches!(key.kind.kind.as_str(), "Job" | "CronJob") {
+        return Err(AppError::validation(format!(
+            "suspend_job_or_cronjob only supports Job or CronJob, got {}",
+            key.kind.kind
+        )));
+    }
+    let api = dynamic_api_for_key(client, discovery, key)?;
+    let patch = json!({ "spec": { "suspend": suspend } });
+    api.patch(&key.name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .map_err(|err| {
+            map_kube_error(
+                &format!("suspend={} {}", suspend, key.display_qualified()),
+                &err,
+            )
+        })?;
+    Ok(suspend)
+}
+
+/// Evicts a single Pod via the `policy/v1` `Eviction` subresource, preserving PodDisruptionBudget
+/// HTTP `429 TooManyRequests` rejections as [`ErrorKind::Conflict`].
+pub async fn evict_pod(
+    client: &Client,
+    key: &ObjectKey,
+    grace_period_seconds: Option<i64>,
+) -> Result<(), AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "evict_pod only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("evict_pod requires a namespace"))?;
+
+    let pods: Api<Pod> = Api::namespaced(client.clone(), ns);
+    let mut dp = DeleteParams::default();
+    if let Some(grace) = grace_period_seconds {
+        dp.grace_period_seconds = Some(u32::try_from(grace.max(0)).unwrap_or(0));
+    }
+    let ep = EvictParams {
+        delete_options: Some(dp),
+        post_options: PostParams::default(),
+    };
+
+    match pods.evict(&key.name, &ep).await {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 429 => Err(AppError::new(
+            ErrorKind::Conflict,
+            format!(
+                "eviction of pod {ns}/{} blocked by PodDisruptionBudget (429)",
+                key.name
+            ),
+        )
+        .with_detail(status.message)),
+        Err(err) => Err(map_kube_error(
+            &format!("evict pod {ns}/{}", key.name),
+            &err,
+        )),
+    }
+}
+
+/// Safely resizes a `PersistentVolumeClaim` after verifying:
+/// 1. `new_size` is a valid positive Kubernetes storage quantity and does not shrink the claim.
+/// 2. The PVC's backing `StorageClass` has `allowVolumeExpansion: true`.
+pub async fn resize_pvc(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+    new_size: &str,
+) -> Result<String, AppError> {
+    if key.kind.kind != "PersistentVolumeClaim" {
+        return Err(AppError::validation(format!(
+            "resize_pvc only supports PersistentVolumeClaim, got {}",
+            key.kind.kind
+        )));
+    }
+    let trimmed_size = new_size.trim();
+    let new_bytes = MemoryBytes::parse_k8s(trimmed_size)
+        .map_err(|err| AppError::validation(format!("invalid PVC size `{trimmed_size}`: {err}")))?
+        .as_bytes();
+    if new_bytes == 0 {
+        return Err(AppError::validation("PVC size must be greater than zero"));
+    }
+
+    let pvc_api = dynamic_api_for_key(client, discovery, key)?;
+    let pvc = pvc_api
+        .get(&key.name)
+        .await
+        .map_err(|err| map_kube_error(&format!("get {}", key.display_qualified()), &err))?;
+
+    if let Some(current_str) = pvc
+        .data
+        .pointer("/spec/resources/requests/storage")
+        .and_then(Value::as_str)
+        && let Ok(current_bytes) = MemoryBytes::parse_k8s(current_str).map(MemoryBytes::as_bytes)
+        && new_bytes <= current_bytes
+    {
+        return Err(AppError::validation(format!(
+            "PVC `{}` cannot be shrunk or kept equal (requested `{trimmed_size}` <= current `{current_str}`)",
+            key.display_qualified()
+        )));
+    }
+
+    let sc_kind = ResourceKindRef {
+        group: "storage.k8s.io".to_owned(),
+        version: "v1".to_owned(),
+        kind: "StorageClass".to_owned(),
+        plural: "storageclasses".to_owned(),
+        namespaced: false,
+        ..ResourceKindRef::default()
+    };
+    let (sc_ar, _) = discovery.api_resource_for(&sc_kind);
+    let sc_api: Api<DynamicObject> = Api::all_with(client.clone(), &sc_ar);
+
+    let sc_name_opt = pvc
+        .data
+        .pointer("/spec/storageClassName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let sc_obj = match sc_name_opt {
+        Some(sc_name) => sc_api
+            .get(&sc_name)
+            .await
+            .map_err(|err| map_kube_error(&format!("get StorageClass/{sc_name}"), &err))?,
+        None => {
+            let list = sc_api
+                .list(&ListParams::default())
+                .await
+                .map_err(|err| map_kube_error("list StorageClasses", &err))?;
+            list.items
+                .into_iter()
+                .find(|sc| {
+                    sc.metadata
+                        .annotations
+                        .as_ref()
+                        .and_then(|a| a.get(DEFAULT_STORAGE_CLASS_ANNOTATION))
+                        .is_some_and(|v| v == "true")
+                })
+                .ok_or_else(|| {
+                    AppError::validation(
+                        "PVC has no spec.storageClassName and no default StorageClass was found",
+                    )
+                })?
+        }
+    };
+
+    let sc_name = sc_obj.metadata.name.as_deref().unwrap_or("<unknown>");
+    let allow_expansion = sc_obj
+        .data
+        .get("allowVolumeExpansion")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if !allow_expansion {
+        return Err(AppError::validation(format!(
+            "cannot resize PVC `{}`: StorageClass `{sc_name}` does not have allowVolumeExpansion: true",
+            key.display_qualified()
+        )));
+    }
+
+    let patch = json!({
+        "spec": {
+            "resources": {
+                "requests": {
+                    "storage": trimmed_size
+                }
+            }
+        }
+    });
+    pvc_api
+        .patch(&key.name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .map_err(|err| map_kube_error(&format!("resize {}", key.display_qualified()), &err))?;
+    Ok(trimmed_size.to_owned())
+}
+
+/// Marks `key` as the cluster's default `IngressClass`, clearing
+/// `ingressclass.kubernetes.io/is-default-class` on any previously default `IngressClass`.
+pub async fn set_default_ingress_class(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+) -> Result<(), AppError> {
+    if key.kind.kind != "IngressClass" {
+        return Err(AppError::validation(format!(
+            "set_default_ingress_class only supports IngressClass, got {}",
+            key.kind.kind
+        )));
+    }
+    let ic_kind = ResourceKindRef {
+        group: "networking.k8s.io".to_owned(),
+        version: "v1".to_owned(),
+        kind: "IngressClass".to_owned(),
+        plural: "ingressclasses".to_owned(),
+        namespaced: false,
+        ..ResourceKindRef::default()
+    };
+    let (ic_ar, _) = discovery.api_resource_for(&ic_kind);
+    let ic_api: Api<DynamicObject> = Api::all_with(client.clone(), &ic_ar);
+
+    let list = ic_api
+        .list(&ListParams::default())
+        .await
+        .map_err(|err| map_kube_error("list IngressClasses", &err))?;
+
+    let mut found_target = false;
+    for ic in &list.items {
+        let name = ic.metadata.name.as_deref().unwrap_or_default();
+        if name == key.name {
+            found_target = true;
+            continue;
+        }
+        let is_default = ic
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(DEFAULT_INGRESS_CLASS_ANNOTATION))
+            .is_some_and(|v| v == "true");
+        if is_default {
+            let clear_patch = json!({
+                "metadata": {
+                    "annotations": {
+                        DEFAULT_INGRESS_CLASS_ANNOTATION: "false"
+                    }
+                }
+            });
+            ic_api
+                .patch(name, &PatchParams::default(), &Patch::Merge(&clear_patch))
+                .await
+                .map_err(|err| {
+                    map_kube_error(&format!("clear default IngressClass/{name}"), &err)
+                })?;
+        }
+    }
+
+    if !found_target {
+        return Err(AppError::not_found(format!(
+            "IngressClass `{}` not found",
+            key.name
+        )));
+    }
+
+    let set_patch = json!({
+        "metadata": {
+            "annotations": {
+                DEFAULT_INGRESS_CLASS_ANNOTATION: "true"
+            }
+        }
+    });
+    ic_api
+        .patch(
+            &key.name,
+            &PatchParams::default(),
+            &Patch::Merge(&set_patch),
+        )
+        .await
+        .map_err(|err| map_kube_error(&format!("set default IngressClass/{}", key.name), &err))?;
+    Ok(())
+}
+
+/// Applies batch label additions/removals and taint additions/removals to a Kubernetes `Node`.
+pub async fn patch_node_taints_labels(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    node_name: &str,
+    patch_spec: &NodeTaintLabelPatch,
+) -> Result<(), AppError> {
+    let (ar, _) = discovery.api_resource_for(&ResourceKindRef::node());
+    let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+    let node = api
+        .get(node_name)
+        .await
+        .map_err(|err| map_kube_error(&format!("get node/{node_name}"), &err))?;
+
+    let mut patch_root = Map::new();
+
+    if !patch_spec.add_labels.is_empty() || !patch_spec.remove_labels.is_empty() {
+        let mut labels_patch = Map::new();
+        for (k, v) in &patch_spec.add_labels {
+            labels_patch.insert(k.clone(), Value::String(v.clone()));
+        }
+        for k in &patch_spec.remove_labels {
+            labels_patch.insert(k.clone(), Value::Null);
+        }
+        patch_root.insert("metadata".to_owned(), json!({ "labels": labels_patch }));
+    }
+
+    if !patch_spec.add_taints.is_empty() || !patch_spec.remove_taint_keys.is_empty() {
+        let existing_taints = node
+            .data
+            .pointer("/spec/taints")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut next_taints: Vec<Value> = existing_taints
+            .into_iter()
+            .filter(|t| {
+                let k = t.get("key").and_then(Value::as_str).unwrap_or_default();
+                let eff = t.get("effect").and_then(Value::as_str).unwrap_or_default();
+                let removed = patch_spec.remove_taint_keys.iter().any(|rk| rk == k);
+                let replaced = patch_spec
+                    .add_taints
+                    .iter()
+                    .any(|at| at.key == k && at.effect == eff);
+                !removed && !replaced
+            })
+            .collect();
+
+        for taint in &patch_spec.add_taints {
+            let mut obj = Map::new();
+            obj.insert("key".to_owned(), Value::String(taint.key.clone()));
+            if let Some(val) = &taint.value {
+                obj.insert("value".to_owned(), Value::String(val.clone()));
+            }
+            obj.insert("effect".to_owned(), Value::String(taint.effect.clone()));
+            next_taints.push(Value::Object(obj));
+        }
+
+        patch_root.insert("spec".to_owned(), json!({ "taints": next_taints }));
+    }
+
+    if patch_root.is_empty() {
+        return Ok(());
+    }
+
+    api.patch(
+        node_name,
+        &PatchParams::default(),
+        &Patch::Merge(&Value::Object(patch_root)),
+    )
+    .await
+    .map_err(|err| map_kube_error(&format!("patch node/{node_name} taints/labels"), &err))?;
+    Ok(())
+}
+
 /// Cordons (`unschedulable = true`) or uncordons (`unschedulable = false`) a Kubernetes Node.
 pub async fn set_node_unschedulable(
     client: &Client,
@@ -258,6 +926,7 @@ pub async fn uncordon_node(
 /// pods using `emptyDir` fail validation unless `options.delete_emptydir_data` is enabled;
 /// HTTP `429 TooManyRequests` responses from active PodDisruptionBudgets are recorded in
 /// [`DrainReport::pdb_blocked_pods`] rather than force-deleting the pod.
+/// When `options.dry_run` is `true`, computes reliability risks without cordoning or evicting.
 pub async fn drain_node(
     client: &Client,
     discovery: &DiscoveryCache,
@@ -266,10 +935,11 @@ pub async fn drain_node(
 ) -> Result<DrainReport, AppError> {
     let mut report = DrainReport {
         node_name: node_name.to_owned(),
+        dry_run: options.dry_run,
         ..DrainReport::default()
     };
 
-    if options.cordon_first {
+    if options.cordon_first && !options.dry_run {
         cordon_node(client, discovery, node_name).await?;
         report.cordoned = true;
     }
@@ -324,9 +994,41 @@ pub async fn drain_node(
             .and_then(|s| s.volumes.as_ref())
             .is_some_and(|vols| vols.iter().any(|v| v.empty_dir.is_some()));
         if has_emptydir && !options.delete_emptydir_data {
+            if options.dry_run {
+                report.risks.push(DrainPdbRisk {
+                    pod_name: pod_name.clone(),
+                    namespace: pod_ns.clone(),
+                    pdb_name: None,
+                    is_single_replica: false,
+                    reason: "Pod uses emptyDir local storage".to_owned(),
+                });
+                report.skipped_pods.push(qualified);
+                continue;
+            }
             return Err(AppError::validation(format!(
                 "cannot drain node `{node_name}`: pod `{qualified}` uses emptyDir local storage (enable delete_emptydir_data)"
             )));
+        }
+
+        let is_standalone = pod
+            .metadata
+            .owner_references
+            .as_ref()
+            .is_none_or(Vec::is_empty);
+        if is_standalone {
+            report.risks.push(DrainPdbRisk {
+                pod_name: pod_name.clone(),
+                namespace: pod_ns.clone(),
+                pdb_name: None,
+                is_single_replica: true,
+                reason: "Standalone pod without controller ownerReference will not be recreated"
+                    .to_owned(),
+            });
+        }
+
+        if options.dry_run {
+            report.evicted_pods.push(qualified);
+            continue;
         }
 
         let ns_pods: Api<Pod> = Api::namespaced(client.clone(), &pod_ns);
@@ -344,6 +1046,13 @@ pub async fn drain_node(
             Err(kube::Error::Api(status)) if status.code == 429 => {
                 // PodDisruptionBudget blocked this eviction.
                 report.pdb_blocked_pods.push(qualified);
+                report.risks.push(DrainPdbRisk {
+                    pod_name,
+                    namespace: pod_ns,
+                    pdb_name: None,
+                    is_single_replica: false,
+                    reason: format!("Blocked by PodDisruptionBudget: {}", status.message),
+                });
             }
             Err(kube::Error::Api(status)) if status.code == 404 => {
                 // Pod already terminated concurrently.
@@ -439,6 +1148,348 @@ pub async fn patch_secret_data(
     decode_secret_data_map(&json)
 }
 
+/// Requests a short-lived ServiceAccount bearer token via `authentication.k8s.io/v1` `TokenRequest`
+/// (`POST /api/v1/namespaces/{ns}/serviceaccounts/{sa}/token`) and renders a self-contained
+/// read-only kubeconfig YAML targeting `server_url`.
+pub async fn export_service_account_kubeconfig(
+    client: &Client,
+    cluster_name: &str,
+    server_url: &str,
+    ca_data_base64: Option<&str>,
+    namespace: &str,
+    service_account: &str,
+    expiration_seconds: u64,
+) -> Result<String, AppError> {
+    if namespace.trim().is_empty() || service_account.trim().is_empty() {
+        return Err(AppError::validation(
+            "namespace and service_account must be non-empty",
+        ));
+    }
+    let clamped_exp = expiration_seconds.clamp(600, 31_536_000);
+    let uri = format!("/api/v1/namespaces/{namespace}/serviceaccounts/{service_account}/token");
+    let body = serde_json::to_vec(&json!({
+        "apiVersion": "authentication.k8s.io/v1",
+        "kind": "TokenRequest",
+        "spec": {
+            "expirationSeconds": clamped_exp
+        }
+    }))?;
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(&uri)
+        .header("content-type", "application/json")
+        .body(body)
+        .map_err(|err| AppError::internal(format!("failed to build TokenRequest: {err}")))?;
+
+    let resp_text = client.request_text(req).await.map_err(|err| {
+        map_kube_error(
+            &format!("TokenRequest for ServiceAccount {namespace}/{service_account}"),
+            &err,
+        )
+    })?;
+
+    let resp_json: Value = serde_json::from_str(&resp_text)?;
+    let token = resp_json
+        .pointer("/status/token")
+        .and_then(Value::as_str)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| {
+            AppError::internal(format!(
+                "TokenRequest response for {namespace}/{service_account} contained no status.token"
+            ))
+        })?;
+
+    let context_name = format!("{service_account}@{cluster_name}");
+    let mut cluster_obj = Map::new();
+    cluster_obj.insert("server".to_owned(), Value::String(server_url.to_owned()));
+    if let Some(ca_b64) = ca_data_base64
+        && !ca_b64.trim().is_empty()
+    {
+        cluster_obj.insert(
+            "certificate-authority-data".to_owned(),
+            Value::String(ca_b64.trim().to_owned()),
+        );
+    }
+
+    let kubeconfig_val = json!({
+        "apiVersion": "v1",
+        "kind": "Config",
+        "current-context": context_name,
+        "clusters": [{
+            "name": cluster_name,
+            "cluster": Value::Object(cluster_obj)
+        }],
+        "contexts": [{
+            "name": context_name,
+            "context": {
+                "cluster": cluster_name,
+                "namespace": namespace,
+                "user": service_account
+            }
+        }],
+        "users": [{
+            "name": service_account,
+            "user": {
+                "token": token
+            }
+        }]
+    });
+    json_to_yaml(&kubeconfig_val)
+}
+
+/// Strictly validates and normalizes an absolute container path for opt-in file browser helpers,
+/// rejecting traversal (`..`), NUL/control characters, and non-absolute paths.
+pub fn sanitize_container_path(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("container path must not be empty"));
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err(AppError::validation(
+            "container path contains forbidden control characters",
+        ));
+    }
+    if !trimmed.starts_with('/') {
+        return Err(AppError::validation(format!(
+            "container path `{trimmed}` must be absolute (start with `/`)"
+        )));
+    }
+
+    let mut normalized_parts: Vec<&str> = Vec::new();
+    for segment in trimmed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                return Err(AppError::validation(format!(
+                    "container path `{trimmed}` must not contain `..` traversal segments"
+                )));
+            }
+            part => normalized_parts.push(part),
+        }
+    }
+
+    if normalized_parts.is_empty() {
+        Ok("/".to_owned())
+    } else {
+        Ok(format!("/{}", normalized_parts.join("/")))
+    }
+}
+
+/// Opt-in helper listing files inside a running Pod container via non-interactive `exec_pod`
+/// (`ls -la -- <sanitized_path>`) with strictly bounded output capture.
+pub async fn list_container_files(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+) -> Result<Vec<ContainerFileEntry>, AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "list_container_files only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("list_container_files requires a namespace"))?;
+    let sanitized = sanitize_container_path(path)?;
+
+    let opts = PodExecOptions {
+        namespace: ns.to_owned(),
+        pod: key.name.clone(),
+        container: if container.trim().is_empty() {
+            None
+        } else {
+            Some(container.to_owned())
+        },
+        command: vec![
+            "ls".to_owned(),
+            "-la".to_owned(),
+            "--".to_owned(),
+            sanitized.clone(),
+        ],
+        tty: false,
+        stdin: false,
+        stdout: true,
+        stderr: true,
+    };
+
+    let mut session = exec_pod(client, &opts).await?;
+    let stdout_bytes = match session.take_stdout() {
+        Some(mut reader) => read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES).await,
+        None => Vec::new(),
+    };
+    let stderr_bytes = match session.take_stderr() {
+        Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+        None => Vec::new(),
+    };
+    drop(session.join().await);
+
+    if stdout_bytes.is_empty() && !stderr_bytes.is_empty() {
+        let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        if !err_msg.is_empty() {
+            return Err(AppError::new(
+                ErrorKind::Internal,
+                format!("container file listing failed for `{sanitized}`: {err_msg}"),
+            ));
+        }
+    }
+
+    let text = String::from_utf8_lossy(&stdout_bytes);
+    Ok(parse_ls_la_output(&sanitized, &text))
+}
+
+/// Opt-in helper reading a bounded prefix of a file inside a running Pod container via
+/// non-interactive `exec_pod` (`cat -- <sanitized_path>`), strictly capping memory at
+/// `max_bytes.clamp(1, MAX_CONTAINER_FILE_READ_BYTES)`.
+pub async fn read_container_file(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+    max_bytes: usize,
+) -> Result<ContainerFileContent, AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "read_container_file only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("read_container_file requires a namespace"))?;
+    let sanitized = sanitize_container_path(path)?;
+    let limit = max_bytes.clamp(1, MAX_CONTAINER_FILE_READ_BYTES);
+
+    let opts = PodExecOptions {
+        namespace: ns.to_owned(),
+        pod: key.name.clone(),
+        container: if container.trim().is_empty() {
+            None
+        } else {
+            Some(container.to_owned())
+        },
+        command: vec!["cat".to_owned(), "--".to_owned(), sanitized.clone()],
+        tty: false,
+        stdin: false,
+        stdout: true,
+        stderr: true,
+    };
+
+    let mut session = exec_pod(client, &opts).await?;
+    let mut raw = match session.take_stdout() {
+        Some(mut reader) => read_stream_bounded(&mut reader, limit + 1).await,
+        None => Vec::new(),
+    };
+    let stderr_bytes = match session.take_stderr() {
+        Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+        None => Vec::new(),
+    };
+
+    let truncated = raw.len() > limit;
+    if truncated {
+        raw.truncate(limit);
+        session.abort();
+    } else {
+        drop(session.join().await);
+    }
+
+    if raw.is_empty() && !stderr_bytes.is_empty() {
+        let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        if !err_msg.is_empty() {
+            return Err(AppError::new(
+                ErrorKind::Internal,
+                format!("container file read failed for `{sanitized}`: {err_msg}"),
+            ));
+        }
+    }
+
+    let total_bytes = raw.len() as u64;
+    let bytes_base64 = base64_encode(&raw);
+    let utf8_preview = String::from_utf8(raw).ok();
+
+    Ok(ContainerFileContent {
+        path: sanitized,
+        bytes_base64,
+        utf8_preview,
+        truncated,
+        total_bytes,
+    })
+}
+
+async fn read_stream_bounded<R>(reader: &mut R, limit: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut out = Vec::new();
+    let mut buf = [0u8; 8192];
+    while out.len() < limit {
+        let to_read = buf.len().min(limit - out.len());
+        match reader.read(&mut buf[..to_read]).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => out.extend_from_slice(&buf[..n]),
+        }
+    }
+    out
+}
+
+/// Parses POSIX / BusyBox `ls -la` directory listing lines into [`ContainerFileEntry`] records.
+#[must_use]
+pub fn parse_ls_la_output(dir_path: &str, output: &str) -> Vec<ContainerFileEntry> {
+    let base = dir_path.trim_end_matches('/');
+    let mut entries = Vec::new();
+
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("total ") {
+            continue;
+        }
+        // Standard `ls -la` columns: mode links owner group size mon day time_or_year name...
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 9 {
+            continue;
+        }
+        let mode = parts[0];
+        let first_char = mode.chars().next().unwrap_or('-');
+        if !matches!(first_char, '-' | 'd' | 'l' | 'b' | 'c' | 'p' | 's') {
+            continue;
+        }
+        let size_bytes = parts[4].parse::<u64>().unwrap_or(0);
+        let modified_hint = Some(format!("{} {} {}", parts[5], parts[6], parts[7]));
+        let raw_name = parts[8..].join(" ");
+        let name = if first_char == 'l' {
+            raw_name
+                .split_once(" -> ")
+                .map_or(raw_name.as_str(), |(n, _)| n)
+                .to_owned()
+        } else {
+            raw_name
+        };
+        if name == "." || name == ".." || name.is_empty() {
+            continue;
+        }
+        let full_path = if base.is_empty() {
+            format!("/{name}")
+        } else {
+            format!("{base}/{name}")
+        };
+        entries.push(ContainerFileEntry {
+            name,
+            path: full_path,
+            is_dir: first_char == 'd',
+            size_bytes,
+            mode: mode.to_owned(),
+            modified_hint,
+        });
+    }
+    entries
+}
+
 fn dynamic_api_for_key(
     client: &Client,
     discovery: &DiscoveryCache,
@@ -490,4 +1541,75 @@ fn resolve_manifest_api_resource(
             | "GatewayClass"
     );
     (ar, !cluster_scoped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorts_multi_doc_manifests_in_dependency_order() {
+        let docs = vec![
+            json!({ "apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": { "name": "hpa" } }),
+            json!({ "apiVersion": "apps/v1", "kind": "Deployment", "metadata": { "name": "web" } }),
+            json!({ "apiVersion": "v1", "kind": "Service", "metadata": { "name": "web-svc" } }),
+            json!({ "apiVersion": "v1", "kind": "ConfigMap", "metadata": { "name": "cfg" } }),
+            json!({ "apiVersion": "v1", "kind": "ServiceAccount", "metadata": { "name": "sa" } }),
+            json!({ "apiVersion": "v1", "kind": "Namespace", "metadata": { "name": "app-ns" } }),
+            json!({ "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": { "name": "crds" } }),
+        ];
+        let sorted = sort_manifests_by_dependency(docs);
+        let kinds: Vec<&str> = sorted
+            .iter()
+            .filter_map(|v| v.get("kind").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "Namespace",
+                "CustomResourceDefinition",
+                "ServiceAccount",
+                "ConfigMap",
+                "Service",
+                "Deployment",
+                "HorizontalPodAutoscaler"
+            ]
+        );
+    }
+
+    #[test]
+    fn container_path_sanitization_blocks_traversal_and_control_chars() {
+        assert_eq!(
+            sanitize_container_path("/etc/nginx/").unwrap(),
+            "/etc/nginx"
+        );
+        assert_eq!(sanitize_container_path("/").unwrap(), "/");
+        assert_eq!(
+            sanitize_container_path("/var/log//app.log").unwrap(),
+            "/var/log/app.log"
+        );
+        assert!(sanitize_container_path("relative/path").is_err());
+        assert!(sanitize_container_path("/etc/../shadow").is_err());
+        assert!(sanitize_container_path("/tmp/foo\nbar").is_err());
+        assert!(sanitize_container_path("/tmp/foo\0bar").is_err());
+    }
+
+    #[test]
+    fn parses_ls_la_entries_cleanly() {
+        let sample = "\
+total 16
+drwxr-xr-x 2 root root 4096 Jan 10 12:00 .
+drwxr-xr-x 5 root root 4096 Jan 10 12:00 ..
+drwxr-xr-x 2 root root 4096 Jan 10 12:01 conf.d
+-rw-r--r-- 1 root root  512 Jan 10 12:02 nginx.conf
+lrwxrwxrwx 1 root root   11 Jan 10 12:02 current -> nginx.conf
+";
+        let entries = parse_ls_la_output("/etc/nginx", sample);
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].path, "/etc/nginx/conf.d");
+        assert!(!entries[1].is_dir);
+        assert_eq!(entries[1].size_bytes, 512);
+        assert_eq!(entries[2].name, "current");
+    }
 }

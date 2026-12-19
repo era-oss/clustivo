@@ -13,11 +13,15 @@ pub use emulator::{
     TerminalSelection, TerminalSession, encode_bracketed_paste, encode_key,
 };
 pub use logs::{
-    DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_LINES, LogEngine, LogExportFormat, LogFilter,
-    LogFilterMode, LogViewOptions, POD_COLOR_PALETTE, color_index_for_pod, color_rgb,
-    detect_severity, looks_like_json, parse_ansi_spans,
+    DEFAULT_MAX_LOG_BYTES, DEFAULT_MAX_LOG_LINES, JsonLogField, LogEngine, LogExportFormat,
+    LogFilter, LogFilterMode, LogViewOptions, POD_COLOR_PALETTE, PrettyJsonLogLine,
+    build_raw_lines_clipboard, color_index_for_pod, color_rgb, detect_severity, looks_like_json,
+    parse_ansi_spans, parse_relative_since_seconds, pretty_format_json_line,
 };
 pub use manager::TerminalManager;
-pub use pty::{LocalPtyConfig, LocalPtyTransport, default_shell};
+pub use pty::{
+    EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, LocalPtyConfig, LocalPtyTransport,
+    default_shell, hydrate_login_path, merge_env_for_pty, render_single_context_kubeconfig,
+};
 pub use remote::RemoteStreamTransport;
 pub use transport::TerminalTransport;

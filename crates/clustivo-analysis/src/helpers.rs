@@ -457,7 +457,7 @@ pub(crate) fn parse_x509_not_after_ms(raw: &[u8]) -> Option<i64> {
     parse_asn1_time_ms(na_tag, na_str)
 }
 
-fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+pub(crate) fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     let tag = *input.first()?;
     let len_byte = *input.get(1)?;
     let (len, hdr) = if len_byte & 0x80 == 0 {
@@ -480,7 +480,7 @@ fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
     Some((tag, &input[hdr..end], &input[end..]))
 }
 
-fn parse_asn1_time_ms(tag: u8, s: &str) -> Option<i64> {
+pub(crate) fn parse_asn1_time_ms(tag: u8, s: &str) -> Option<i64> {
     match tag {
         // UTCTime: YYMMDDHHMMSSZ
         0x17 if s.len() >= 13 => {

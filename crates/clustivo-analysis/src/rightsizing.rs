@@ -1,0 +1,524 @@
+//! Pure-Rust VPA (`autoscaling.k8s.io/v1`) recommendation parser, PR-ready YAML strategic-merge
+//! patch generator, and PDB / single-replica reliability guardrails (`F-14.1`, `F-14.3`).
+
+use std::collections::{BTreeMap, HashMap};
+
+use clustivo_types::{ClusterSnapshot, CpuMillicores, DrainPdbRisk, MemoryBytes, ResourceRecord};
+use serde_json::Value;
+
+use crate::helpers::{
+    extract_workload_selector, is_platform_namespace, json_at, json_i64, json_str,
+    owner_ref_tuples, resources_of_kind,
+};
+
+/// Parsed container bounds from `VerticalPodAutoscaler.status.recommendation.containerRecommendations`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VpaContainerRecommendation {
+    pub container_name: String,
+    pub lower_cpu_m: Option<u64>,
+    pub lower_mem_bytes: Option<u64>,
+    pub target_cpu_m: Option<u64>,
+    pub target_mem_bytes: Option<u64>,
+    pub uncapped_cpu_m: Option<u64>,
+    pub uncapped_mem_bytes: Option<u64>,
+    pub upper_cpu_m: Option<u64>,
+    pub upper_mem_bytes: Option<u64>,
+}
+
+/// Parsed `autoscaling.k8s.io/v1` `VerticalPodAutoscaler` resource.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedVpa {
+    pub namespace: String,
+    pub name: String,
+    pub target_kind: String,
+    pub target_name: String,
+    pub update_mode: String,
+    pub container_recommendations: Vec<VpaContainerRecommendation>,
+}
+
+impl ParsedVpa {
+    /// Sum of `target` CPU millicores across all container recommendations.
+    #[must_use]
+    pub fn total_target_cpu_m(&self) -> Option<u64> {
+        let mut any = false;
+        let mut sum = 0u64;
+        for c in &self.container_recommendations {
+            if let Some(v) = c.target_cpu_m {
+                any = true;
+                sum = sum.saturating_add(v);
+            }
+        }
+        any.then_some(sum)
+    }
+
+    /// Sum of `target` memory bytes across all container recommendations.
+    #[must_use]
+    pub fn total_target_mem_bytes(&self) -> Option<u64> {
+        let mut any = false;
+        let mut sum = 0u64;
+        for c in &self.container_recommendations {
+            if let Some(v) = c.target_mem_bytes {
+                any = true;
+                sum = sum.saturating_add(v);
+            }
+        }
+        any.then_some(sum)
+    }
+}
+
+/// Reliability guardrail assessment for a Pod or owning workload (`F-14.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkloadReliabilityGuardrail {
+    pub owner_kind: String,
+    pub owner_name: String,
+    pub replicas: Option<i64>,
+    pub single_replica_risk: bool,
+    pub pdb_protected: bool,
+    pub pdb_name: Option<String>,
+    pub pdb_blocks_disruption: bool,
+    pub has_pod_anti_affinity: bool,
+    pub warnings: Vec<String>,
+}
+
+/// Parses all `VerticalPodAutoscaler` (`autoscaling.k8s.io/v1`) objects in a [`ClusterSnapshot`].
+#[must_use]
+pub fn parse_vpa_recommendations(snapshot: &ClusterSnapshot) -> Vec<ParsedVpa> {
+    let mut out = Vec::new();
+    for vpa in resources_of_kind(snapshot, "VerticalPodAutoscaler") {
+        let Some(j) = vpa.summary_json.as_ref() else {
+            continue;
+        };
+        let ns = vpa
+            .key
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let target_kind = json_str(j, &["spec", "targetRef", "kind"])
+            .unwrap_or("")
+            .to_owned();
+        let target_name = json_str(j, &["spec", "targetRef", "name"])
+            .unwrap_or("")
+            .to_owned();
+        if target_kind.is_empty() || target_name.is_empty() {
+            continue;
+        }
+        let update_mode = json_str(j, &["spec", "updatePolicy", "updateMode"])
+            .unwrap_or("Auto")
+            .to_owned();
+
+        let mut container_recommendations = Vec::new();
+        if let Some(arr) = json_at(j, &["status", "recommendation", "containerRecommendations"])
+            .and_then(Value::as_array)
+        {
+            for item in arr {
+                let cname = item
+                    .get("containerName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("app")
+                    .to_owned();
+                container_recommendations.push(VpaContainerRecommendation {
+                    container_name: cname,
+                    lower_cpu_m: parse_cpu_at(item, &["lowerBound", "cpu"]),
+                    lower_mem_bytes: parse_mem_at(item, &["lowerBound", "memory"]),
+                    target_cpu_m: parse_cpu_at(item, &["target", "cpu"]),
+                    target_mem_bytes: parse_mem_at(item, &["target", "memory"]),
+                    uncapped_cpu_m: parse_cpu_at(item, &["uncappedTarget", "cpu"]),
+                    uncapped_mem_bytes: parse_mem_at(item, &["uncappedTarget", "memory"]),
+                    upper_cpu_m: parse_cpu_at(item, &["upperBound", "cpu"]),
+                    upper_mem_bytes: parse_mem_at(item, &["upperBound", "memory"]),
+                });
+            }
+        }
+
+        out.push(ParsedVpa {
+            namespace: ns,
+            name: vpa.key.name.clone(),
+            target_kind,
+            target_name,
+            update_mode,
+            container_recommendations,
+        });
+    }
+
+    out.sort_by(|a, b| {
+        a.namespace
+            .cmp(&b.namespace)
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// Generates a PR-ready Kubernetes strategic-merge patch YAML snippet for rightsizing container
+/// CPU/memory requests and optional limits.
+#[must_use]
+pub fn generate_rightsizing_patch_yaml(
+    target_kind: &str,
+    target_name: &str,
+    namespace: &str,
+    container_name: &str,
+    cpu_request_m: u64,
+    mem_request_bytes: u64,
+    cpu_limit_m: Option<u64>,
+    mem_limit_bytes: Option<u64>,
+) -> String {
+    let api_version = match target_kind {
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => "apps/v1",
+        "Job" | "CronJob" => "batch/v1",
+        _ => "v1",
+    };
+    let cpu_req_str = format_k8s_cpu(cpu_request_m);
+    let mem_req_str = format_k8s_memory(mem_request_bytes);
+
+    let limits_block = match (cpu_limit_m, mem_limit_bytes) {
+        (Some(cl), Some(ml)) => format!(
+            "\n          limits:\n            cpu: \"{}\"\n            memory: \"{}\"",
+            format_k8s_cpu(cl),
+            format_k8s_memory(ml)
+        ),
+        (None, Some(ml)) => format!(
+            "\n          limits:\n            memory: \"{}\"",
+            format_k8s_memory(ml)
+        ),
+        (Some(cl), None) => format!(
+            "\n          limits:\n            cpu: \"{}\"",
+            format_k8s_cpu(cl)
+        ),
+        (None, None) => String::new(),
+    };
+
+    if target_kind == "Pod" {
+        let pod_limits = limits_block.replace("\n          ", "\n      ");
+        return format!(
+            "apiVersion: {api_version}\nkind: Pod\nmetadata:\n  name: {target_name}\n  namespace: {namespace}\nspec:\n  containers:\n    - name: {container_name}\n      resources:\n        requests:\n          cpu: \"{cpu_req_str}\"\n          memory: \"{mem_req_str}\"{pod_limits}\n"
+        );
+    }
+
+    if target_kind == "CronJob" {
+        let cj_limits = limits_block.replace("\n          ", "\n                  ");
+        return format!(
+            "apiVersion: {api_version}\nkind: CronJob\nmetadata:\n  name: {target_name}\n  namespace: {namespace}\nspec:\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n            - name: {container_name}\n              resources:\n                requests:\n                  cpu: \"{cpu_req_str}\"\n                  memory: \"{mem_req_str}\"{cj_limits}\n"
+        );
+    }
+
+    format!(
+        "apiVersion: {api_version}\nkind: {target_kind}\nmetadata:\n  name: {target_name}\n  namespace: {namespace}\nspec:\n  template:\n    spec:\n      containers:\n        - name: {container_name}\n          resources:\n            requests:\n              cpu: \"{cpu_req_str}\"\n              memory: \"{mem_req_str}\"{limits_block}\n"
+    )
+}
+
+/// Resolves the top-level controller `(kind, name, replicas)` for a Pod inside a snapshot.
+#[must_use]
+pub fn resolve_pod_owner_workload<'a>(
+    snapshot: &'a ClusterSnapshot,
+    pod: &ResourceRecord,
+) -> (String, String, Option<i64>, Option<&'a ResourceRecord>) {
+    let ns = pod.key.namespace.as_deref();
+    let owners = owner_ref_tuples(pod);
+
+    // Index ReplicaSets, Deployments, StatefulSets, DaemonSets by (ns, name)
+    let find_rec = |kind: &str, name: &str| -> Option<&'a ResourceRecord> {
+        resources_of_kind(snapshot, kind)
+            .into_iter()
+            .find(|r| r.key.namespace.as_deref() == ns && r.key.name == name)
+    };
+
+    for (_, kind, name) in &owners {
+        if kind == "ReplicaSet" {
+            if let Some(rs) = find_rec("ReplicaSet", name) {
+                for (_, rs_owner_kind, rs_owner_name) in owner_ref_tuples(rs) {
+                    if rs_owner_kind == "Deployment" {
+                        let deploy = find_rec("Deployment", &rs_owner_name);
+                        let replicas = deploy.and_then(extract_desired_replicas);
+                        return (rs_owner_kind, rs_owner_name, replicas, deploy);
+                    }
+                }
+                let replicas = extract_desired_replicas(rs);
+                return (kind.clone(), name.clone(), replicas, Some(rs));
+            }
+            // Heuristic fallback if ReplicaSet object isn't cached: trim `-<hash>` suffix
+            if let Some((deploy_name, _)) = name.rsplit_once('-')
+                && let Some(deploy) = find_rec("Deployment", deploy_name)
+            {
+                let replicas = extract_desired_replicas(deploy);
+                return (
+                    "Deployment".to_owned(),
+                    deploy_name.to_owned(),
+                    replicas,
+                    Some(deploy),
+                );
+            }
+        } else if matches!(
+            kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "Job"
+        ) {
+            let rec = find_rec(kind, name);
+            let replicas = rec.and_then(extract_desired_replicas);
+            return (kind.clone(), name.clone(), replicas, rec);
+        }
+    }
+
+    ("Pod".to_owned(), pod.key.name.clone(), Some(1), None)
+}
+
+/// Evaluates PDB protection, single-replica risk, and anti-affinity guardrails for a Pod (`F-14.3`).
+#[must_use]
+pub fn assess_workload_reliability(
+    snapshot: &ClusterSnapshot,
+    pod: &ResourceRecord,
+) -> WorkloadReliabilityGuardrail {
+    let ns = pod.key.namespace.as_deref().unwrap_or("default");
+    let (owner_kind, owner_name, replicas, owner_rec) = resolve_pod_owner_workload(snapshot, pod);
+
+    let is_daemonset = owner_kind == "DaemonSet";
+    let single_replica_risk = !is_daemonset && replicas.is_some_and(|r| r <= 1);
+
+    let mut pdb_protected = false;
+    let mut pdb_name = None;
+    let mut pdb_blocks_disruption = false;
+
+    for pdb in resources_of_kind(snapshot, "PodDisruptionBudget") {
+        if pdb.key.namespace.as_deref() != Some(ns) {
+            continue;
+        }
+        let Some(sel) = extract_workload_selector(pdb) else {
+            continue;
+        };
+        if !sel.matches(&pod.labels) {
+            continue;
+        }
+        pdb_protected = true;
+        pdb_name = Some(pdb.key.name.clone());
+        if let Some(j) = pdb.summary_json.as_ref() {
+            let disruptions = json_i64(j, &["status", "disruptionsAllowed"]);
+            let max_unavail_zero = match json_at(j, &["spec", "maxUnavailable"]) {
+                Some(Value::Number(n)) => n.as_i64() == Some(0),
+                Some(Value::String(s)) => s.trim() == "0" || s.trim() == "0%",
+                _ => false,
+            };
+            let min_avail_full = match json_at(j, &["spec", "minAvailable"]) {
+                Some(Value::String(s)) => s.trim() == "100%",
+                Some(Value::Number(n)) => n
+                    .as_i64()
+                    .is_some_and(|m| replicas.is_some_and(|r| r > 0 && m >= r)),
+                _ => false,
+            };
+            if disruptions == Some(0) || max_unavail_zero || min_avail_full {
+                pdb_blocks_disruption = true;
+            }
+        }
+        break;
+    }
+
+    let has_pod_anti_affinity = pod
+        .summary_json
+        .as_ref()
+        .and_then(|j| json_at(j, &["spec", "affinity", "podAntiAffinity"]))
+        .is_some()
+        || owner_rec
+            .and_then(|r| r.summary_json.as_ref())
+            .and_then(|j| {
+                json_at(
+                    j,
+                    &["spec", "template", "spec", "affinity", "podAntiAffinity"],
+                )
+            })
+            .is_some();
+
+    let mut warnings = Vec::new();
+    if single_replica_risk {
+        warnings.push(format!(
+            "Single-replica {owner_kind} '{owner_name}' risks downtime during rolling restart or node drain."
+        ));
+    }
+    if !pdb_protected && !is_daemonset && !is_platform_namespace(ns) {
+        warnings.push(format!(
+            "No PodDisruptionBudget matches pods of {owner_kind} '{owner_name}'."
+        ));
+    }
+    if pdb_blocks_disruption && let Some(ref p) = pdb_name {
+        warnings.push(format!(
+            "PodDisruptionBudget '{p}' currently allows 0 disruptions and will block eviction."
+        ));
+    }
+
+    WorkloadReliabilityGuardrail {
+        owner_kind,
+        owner_name,
+        replicas,
+        single_replica_risk,
+        pdb_protected,
+        pdb_name,
+        pdb_blocks_disruption,
+        has_pod_anti_affinity,
+        warnings,
+    }
+}
+
+/// Computes PDB & single-replica drain preview risks for every Pod scheduled on `node_name` (`F-14.3`).
+#[must_use]
+pub fn assess_drain_pdb_risks(snapshot: &ClusterSnapshot, node_name: &str) -> Vec<DrainPdbRisk> {
+    let mut risks = Vec::new();
+
+    for pod in resources_of_kind(snapshot, "Pod") {
+        if pod.node_name.as_deref() != Some(node_name) {
+            continue;
+        }
+        let ns = pod
+            .key
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let guardrail = assess_workload_reliability(snapshot, pod);
+
+        // Skip DaemonSet pods (normally ignored by drain)
+        if guardrail.owner_kind == "DaemonSet" {
+            continue;
+        }
+
+        if guardrail.pdb_blocks_disruption {
+            risks.push(DrainPdbRisk {
+                pod_name: pod.key.name.clone(),
+                namespace: ns,
+                pdb_name: guardrail.pdb_name,
+                is_single_replica: guardrail.single_replica_risk,
+                reason: format!(
+                    "PDB blocks eviction (disruptionsAllowed == 0) for {}/{}",
+                    guardrail.owner_kind, guardrail.owner_name
+                ),
+            });
+        } else if guardrail.single_replica_risk {
+            risks.push(DrainPdbRisk {
+                pod_name: pod.key.name.clone(),
+                namespace: ns,
+                pdb_name: guardrail.pdb_name,
+                is_single_replica: true,
+                reason: format!(
+                    "Single-replica {} '{}' will experience downtime if evicted",
+                    guardrail.owner_kind, guardrail.owner_name
+                ),
+            });
+        } else if !guardrail.pdb_protected && !is_platform_namespace(&ns) {
+            risks.push(DrainPdbRisk {
+                pod_name: pod.key.name.clone(),
+                namespace: ns,
+                pdb_name: None,
+                is_single_replica: false,
+                reason: format!(
+                    "No PDB protects {} '{}'; concurrent drains may cause availability loss",
+                    guardrail.owner_kind, guardrail.owner_name
+                ),
+            });
+        }
+    }
+
+    risks.sort_by(|a, b| {
+        b.pdb_name
+            .is_some()
+            .cmp(&a.pdb_name.is_some())
+            .then_with(|| b.is_single_replica.cmp(&a.is_single_replica))
+            .then_with(|| a.namespace.cmp(&b.namespace))
+            .then_with(|| a.pod_name.cmp(&b.pod_name))
+    });
+    risks
+}
+
+/// Indexes parsed VPAs by `(namespace, target_kind, target_name)` for O(1) lookup during rightsizing.
+pub(crate) fn index_vpas(
+    snapshot: &ClusterSnapshot,
+) -> HashMap<(String, String, String), ParsedVpa> {
+    let mut map = HashMap::new();
+    for vpa in parse_vpa_recommendations(snapshot) {
+        map.insert(
+            (
+                vpa.namespace.clone(),
+                vpa.target_kind.clone(),
+                vpa.target_name.clone(),
+            ),
+            vpa,
+        );
+    }
+    map
+}
+
+/// Extracts the primary container name of a Pod (falling back to `"app"`).
+pub(crate) fn primary_container_name(pod: &ResourceRecord) -> String {
+    pod.summary_json
+        .as_ref()
+        .and_then(|j| json_at(j, &["spec", "containers"]))
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("app")
+        .to_owned()
+}
+
+/// Summarizes reliability guardrail counts across a cluster snapshot (for dashboards).
+#[must_use]
+pub fn summarize_reliability_guardrails(
+    snapshot: &ClusterSnapshot,
+) -> BTreeMap<&'static str, usize> {
+    let mut single_replica = 0usize;
+    let mut missing_pdb = 0usize;
+    let mut blocking_pdb = 0usize;
+
+    for pod in resources_of_kind(snapshot, "Pod") {
+        let g = assess_workload_reliability(snapshot, pod);
+        if g.single_replica_risk {
+            single_replica += 1;
+        }
+        if !g.pdb_protected && g.owner_kind != "DaemonSet" {
+            missing_pdb += 1;
+        }
+        if g.pdb_blocks_disruption {
+            blocking_pdb += 1;
+        }
+    }
+
+    let mut out = BTreeMap::new();
+    out.insert("single_replica_pods", single_replica);
+    out.insert("unprotected_by_pdb_pods", missing_pdb);
+    out.insert("blocking_pdb_pods", blocking_pdb);
+    out
+}
+
+fn extract_desired_replicas(rec: &ResourceRecord) -> Option<i64> {
+    rec.summary_json
+        .as_ref()
+        .and_then(|j| json_i64(j, &["spec", "replicas"]))
+        .or_else(|| rec.ready_ratio.map(|(_, desired)| i64::from(desired)))
+}
+
+fn parse_cpu_at(root: &Value, path: &[&str]) -> Option<u64> {
+    json_str(root, path)
+        .and_then(|s| CpuMillicores::parse_k8s(s).ok())
+        .map(CpuMillicores::as_millicores)
+}
+
+fn parse_mem_at(root: &Value, path: &[&str]) -> Option<u64> {
+    json_str(root, path)
+        .and_then(|s| MemoryBytes::parse_k8s(s).ok())
+        .map(MemoryBytes::as_bytes)
+}
+
+fn format_k8s_cpu(millicores: u64) -> String {
+    if millicores == 0 {
+        "10m".to_owned()
+    } else if millicores.is_multiple_of(1000) {
+        format!("{}", millicores / 1000)
+    } else {
+        format!("{millicores}m")
+    }
+}
+
+fn format_k8s_memory(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes == 0 {
+        return "32Mi".to_owned();
+    }
+    if bytes >= GIB && bytes.is_multiple_of(GIB) {
+        return format!("{}Gi", bytes / GIB);
+    }
+    let mib = bytes.div_ceil(MIB).max(1);
+    format!("{mib}Mi")
+}

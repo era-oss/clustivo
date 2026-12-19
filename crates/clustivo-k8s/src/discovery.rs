@@ -1,15 +1,24 @@
 //! Aggregated Kubernetes API discovery cache (with legacy fallback) and CRD
 //! `additionalPrinterColumns` metadata extraction.
 
-use std::collections::BTreeMap;
-use std::sync::RwLock;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, RwLock};
 
-use clustivo_types::{AppError, ResourceCategory, ResourceKindRef};
+use clustivo_types::{
+    AppError, ClusterId, ResourceCategory, ResourceKindRef, SweepAllFilter, SweepAllResult,
+};
 use kube::Client;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams};
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope, verbs};
+use tokio::sync::Semaphore;
 
+use crate::codec::now_epoch_ms;
 use crate::error::map_kube_error;
+use crate::projection::project_dynamic_object;
+
+/// Default hard cap on total records returned by an exhaustive `:all` (`ketall`) sweep.
+pub const DEFAULT_SWEEP_ALL_MAX_RECORDS: usize = 10_000;
+const MAX_SWEEP_CONCURRENCY: usize = 8;
 
 /// Descriptor for a CRD `additionalPrinterColumns` entry used when projecting `DynamicObject`s.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +129,16 @@ impl DiscoveryCache {
         self.resources
             .read()
             .map(|guard| guard.values().map(|r| r.kind_ref.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns all discovered resources (including [`ApiResource`], [`ApiCapabilities`], and
+    /// CRD printer columns) in deterministic canonical order.
+    #[must_use]
+    pub fn list_discovered_resources(&self) -> Vec<DiscoveredResource> {
+        self.resources
+            .read()
+            .map(|guard| guard.values().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -365,6 +384,154 @@ pub fn extract_printer_columns_from_crd(
             by_gvk.insert(format!("{group}/{version_name}/{kind}"), specs);
         }
     }
+}
+
+/// Performs an exhaustive `:all` (`ketall`-style) sweep across all discoverable listable kinds
+/// in a cluster, applying exclude filters, optional namespace/label selector, optional creation
+/// recency window (`since_seconds`), partial-RBAC tolerance (`403`/`404`/`405` skipped), and
+/// bounded concurrency (`F-03.6`).
+pub async fn sweep_all_resources(
+    client: &Client,
+    cluster_id: &ClusterId,
+    discovery: &DiscoveryCache,
+    filter: &SweepAllFilter,
+    max_records: usize,
+) -> Result<SweepAllResult, AppError> {
+    let mut discovered = discovery.list_discovered_resources();
+    if discovered.is_empty() {
+        let _ = discovery.refresh(client).await?;
+        discovered = discovery.list_discovered_resources();
+    }
+
+    let exclude_lower: HashSet<String> = filter
+        .exclude_kinds
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let ns_scope = filter
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let candidates: Vec<DiscoveredResource> = discovered
+        .into_iter()
+        .filter(|res| res.capabilities.supports_operation(verbs::LIST))
+        .filter(|res| {
+            // When scoped to a specific namespace, only list namespaced resources.
+            ns_scope.is_none() || res.kind_ref.namespaced
+        })
+        .filter(|res| !is_kind_excluded(&res.kind_ref, &exclude_lower))
+        .collect();
+
+    let scanned_kinds = candidates.len();
+    let cap = max_records.max(1);
+    let cutoff_epoch_ms = filter
+        .since_seconds
+        .filter(|&s| s > 0)
+        .map(|s| now_epoch_ms().saturating_sub(s.saturating_mul(1000)));
+
+    let sem = Arc::new(Semaphore::new(MAX_SWEEP_CONCURRENCY));
+    let mut handles = Vec::with_capacity(candidates.len());
+
+    for res in candidates {
+        let permit_sem = Arc::clone(&sem);
+        let client = client.clone();
+        let cid = cluster_id.clone();
+        let ns_owned = ns_scope.map(str::to_owned);
+        let label_selector = filter.label_selector.clone();
+
+        handles.push(tokio::spawn(async move {
+            let Ok(_permit) = permit_sem.acquire_owned().await else {
+                return Vec::new();
+            };
+            let api: Api<DynamicObject> = match (&ns_owned, res.kind_ref.namespaced) {
+                (Some(ns), true) => Api::namespaced_with(client, ns, &res.api_resource),
+                _ => Api::all_with(client, &res.api_resource),
+            };
+            let mut lp = ListParams::default();
+            if let Some(ref sel) = label_selector
+                && !sel.trim().is_empty()
+            {
+                lp = lp.labels(sel.trim());
+            }
+            match api.list(&lp).await {
+                Ok(list) => list
+                    .items
+                    .into_iter()
+                    .map(|obj| {
+                        project_dynamic_object(&cid, &res.kind_ref, &obj, &res.printer_columns)
+                    })
+                    .filter(|rec| {
+                        cutoff_epoch_ms.is_none_or(|cutoff| rec.created_at_epoch_ms >= cutoff)
+                    })
+                    .collect(),
+                Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 405 | 422) => {
+                    Vec::new()
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        kind = %res.kind_ref.canonical_key(),
+                        error = %err,
+                        "skipping kind during :all sweep"
+                    );
+                    Vec::new()
+                }
+            }
+        }));
+    }
+
+    let mut records = Vec::new();
+    let mut truncated = false;
+    for handle in handles {
+        if let Ok(mut batch) = handle.await {
+            if records.len() >= cap {
+                if !batch.is_empty() {
+                    truncated = true;
+                }
+                continue;
+            }
+            let remaining = cap - records.len();
+            if batch.len() > remaining {
+                batch.truncate(remaining);
+                truncated = true;
+            }
+            records.extend(batch);
+        }
+    }
+
+    records.sort_by(|a, b| {
+        a.key
+            .kind
+            .kind
+            .cmp(&b.key.kind.kind)
+            .then_with(|| a.key.namespace.cmp(&b.key.namespace))
+            .then_with(|| a.key.name.cmp(&b.key.name))
+    });
+
+    Ok(SweepAllResult {
+        records,
+        scanned_kinds,
+        truncated,
+    })
+}
+
+fn is_kind_excluded(kind_ref: &ResourceKindRef, excluded: &HashSet<String>) -> bool {
+    if excluded.is_empty() {
+        return false;
+    }
+    let kind_l = kind_ref.kind.to_ascii_lowercase();
+    let plural_l = kind_ref.plural.to_ascii_lowercase();
+    let canonical_l = kind_ref.canonical_key().to_ascii_lowercase();
+    excluded.contains(&kind_l)
+        || excluded.contains(&plural_l)
+        || excluded.contains(&canonical_l)
+        || kind_ref
+            .short_names
+            .iter()
+            .any(|s| excluded.contains(&s.to_ascii_lowercase()))
 }
 
 #[cfg(test)]

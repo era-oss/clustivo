@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anstyle_parse::{Params, Parser, Perform};
 use clustivo_types::{LogLine, LogSeverity, LogSpan, LogStreamId};
@@ -76,6 +77,10 @@ pub struct LogFilter {
     pub min_severity: Option<LogSeverity>,
     pub pod_filter: Option<String>,
     pub container_filter: Option<String>,
+    /// Optional relative lookback window in seconds (e.g. `300` for `5m`) (`F-07.3`).
+    pub since_seconds: Option<u64>,
+    /// Optional reference UTC epoch ms used when evaluating `since_seconds` (defaults to now).
+    pub now_epoch_ms: Option<i64>,
 }
 
 /// Per-stream UI view toggles persisted inside [`LogEngine`].
@@ -103,6 +108,23 @@ impl Default for LogViewOptions {
 pub enum LogExportFormat {
     PlainText,
     Ndjson,
+    /// Strips pod, container, timestamp prefixes, and ANSI escapes for clean clipboard copy (`F-07.3`).
+    RawLinesOnly,
+}
+
+/// Key/value summary entry produced by [`pretty_format_json_line`] for the JSON side drawer (`F-07.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JsonLogField {
+    pub key: String,
+    pub value: String,
+    pub value_type: &'static str,
+}
+
+/// Pretty-printed JSON payload plus structured top-level key/value fields (`F-07.2`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrettyJsonLogLine {
+    pub pretty_json: String,
+    pub fields: Vec<JsonLogField>,
 }
 
 #[derive(Default)]
@@ -110,6 +132,9 @@ struct StreamBuffer {
     lines: VecDeque<LogLine>,
     total_bytes: usize,
     options: LogViewOptions,
+    include_pattern: Option<String>,
+    exclude_pattern: Option<String>,
+    since_seconds: Option<u64>,
 }
 
 impl StreamBuffer {
@@ -318,9 +343,22 @@ impl LogEngine {
         };
         let mut fuzzy_buf = Vec::new();
 
+        let cutoff_epoch_ms = filter.since_seconds.map(|secs| {
+            let now_ms = filter.now_epoch_ms.unwrap_or_else(current_epoch_ms);
+            let window_ms = i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            now_ms.saturating_sub(window_ms)
+        });
+
         lines
             .into_iter()
             .filter(|line| {
+                if let Some(cutoff) = cutoff_epoch_ms
+                    && let Some(ts) = line.timestamp_rfc3339.as_deref()
+                    && let Some(line_ms) = parse_rfc3339_epoch_ms(ts)
+                    && line_ms < cutoff
+                {
+                    return false;
+                }
                 if let Some(pod) = &filter.pod_filter
                     && !line.pod_name.contains(pod.as_str())
                 {
@@ -390,12 +428,123 @@ impl LogEngine {
         entry.options = options;
     }
 
-    /// Exports buffered lines for `stream_id` to plain text or NDJSON.
+    /// Sets (or clears) the active include regex pattern for `stream_id` (`F-07.3`).
+    ///
+    /// Rejects invalid regular expressions without overwriting the existing pattern.
+    pub fn set_include_pattern(
+        &self,
+        stream_id: &LogStreamId,
+        pattern: Option<String>,
+    ) -> Result<(), String> {
+        let normalized = normalize_optional_pattern(pattern)?;
+        let mut entry = self.streams.entry(stream_id.clone()).or_default();
+        entry.include_pattern = normalized;
+        Ok(())
+    }
+
+    /// Returns the active include regex pattern for `stream_id`.
+    #[must_use]
+    pub fn include_pattern(&self, stream_id: &LogStreamId) -> Option<String> {
+        self.streams
+            .get(stream_id)
+            .and_then(|b| b.include_pattern.clone())
+    }
+
+    /// Sets (or clears) the active exclude regex pattern for `stream_id` (`F-07.3`).
+    ///
+    /// Rejects invalid regular expressions without overwriting the existing pattern.
+    pub fn set_exclude_pattern(
+        &self,
+        stream_id: &LogStreamId,
+        pattern: Option<String>,
+    ) -> Result<(), String> {
+        let normalized = normalize_optional_pattern(pattern)?;
+        let mut entry = self.streams.entry(stream_id.clone()).or_default();
+        entry.exclude_pattern = normalized;
+        Ok(())
+    }
+
+    /// Returns the active exclude regex pattern for `stream_id`.
+    #[must_use]
+    pub fn exclude_pattern(&self, stream_id: &LogStreamId) -> Option<String> {
+        self.streams
+            .get(stream_id)
+            .and_then(|b| b.exclude_pattern.clone())
+    }
+
+    /// Sets (or clears) the relative `since` time-window (in seconds) for `stream_id` (`F-07.3`).
+    pub fn set_since_seconds(&self, stream_id: &LogStreamId, since_seconds: Option<u64>) {
+        let mut entry = self.streams.entry(stream_id.clone()).or_default();
+        entry.since_seconds = since_seconds;
+    }
+
+    /// Returns the active relative `since` time-window (in seconds) for `stream_id`.
+    #[must_use]
+    pub fn since_seconds(&self, stream_id: &LogStreamId) -> Option<u64> {
+        self.streams.get(stream_id).and_then(|b| b.since_seconds)
+    }
+
+    /// Returns buffered lines filtered by the stream's configured include/exclude regexes and
+    /// relative `since` time window (`F-07.3`).
+    #[must_use]
+    pub fn filtered_lines(&self, stream_id: &LogStreamId) -> Vec<LogLine> {
+        self.filtered_lines_at(stream_id, None)
+    }
+
+    /// Deterministic variant of [`Self::filtered_lines`] accepting an explicit reference epoch ms.
+    #[must_use]
+    pub fn filtered_lines_at(
+        &self,
+        stream_id: &LogStreamId,
+        now_epoch_ms: Option<i64>,
+    ) -> Vec<LogLine> {
+        let (include_regex, exclude_regex, since_seconds) = self
+            .streams
+            .get(stream_id)
+            .map(|b| {
+                (
+                    b.include_pattern.clone(),
+                    b.exclude_pattern.clone(),
+                    b.since_seconds,
+                )
+            })
+            .unwrap_or((None, None, None));
+        let filter = LogFilter {
+            include_regex,
+            exclude_regex,
+            since_seconds,
+            now_epoch_ms,
+            ..LogFilter::default()
+        };
+        self.filter(stream_id, &filter)
+    }
+
+    /// Exports buffered lines for `stream_id` to plain text, NDJSON, or raw lines only.
     #[must_use]
     pub fn export(&self, stream_id: &LogStreamId, format: LogExportFormat) -> String {
         let options = self.view_options(stream_id);
         let lines = self.merged_lines(stream_id);
         format_export(&lines, format, options.show_timestamps)
+    }
+
+    /// Exports lines matching `filter` in the requested format.
+    #[must_use]
+    pub fn export_filtered(
+        &self,
+        stream_id: &LogStreamId,
+        filter: &LogFilter,
+        format: LogExportFormat,
+    ) -> String {
+        let options = self.view_options(stream_id);
+        let lines = self.filter(stream_id, filter);
+        format_export(&lines, format, options.show_timestamps)
+    }
+
+    /// Builds a clipboard string containing only raw stripped log lines (no prefixes/timestamps) (`F-07.3`).
+    #[must_use]
+    pub fn export_raw_lines(&self, stream_id: &LogStreamId) -> String {
+        let lines = self.merged_lines(stream_id);
+        build_raw_lines_clipboard(&lines)
     }
 
     /// Clears all buffered lines for `stream_id`.
@@ -410,6 +559,34 @@ impl LogEngine {
     pub fn remove_stream(&self, stream_id: &LogStreamId) {
         self.streams.remove(stream_id);
     }
+}
+
+/// Builds a newline-delimited clipboard string containing only stripped plain log lines,
+/// omitting timestamps, pod/container prefixes, and ANSI escapes (`F-07.3`).
+#[must_use]
+pub fn build_raw_lines_clipboard(lines: &[LogLine]) -> String {
+    let mut out = String::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&line.plain_text);
+    }
+    out
+}
+
+fn normalize_optional_pattern(pattern: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = pattern else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    RegexBuilder::new(&raw)
+        .case_insensitive(true)
+        .build()
+        .map_err(|err| format!("invalid regex `{raw}`: {err}"))?;
+    Ok(Some(raw))
 }
 
 fn format_export(lines: &[LogLine], format: LogExportFormat, show_timestamps: bool) -> String {
@@ -431,6 +608,9 @@ fn format_export(lines: &[LogLine], format: LogExportFormat, show_timestamps: bo
                 out.push_str(&line.plain_text);
                 out.push('\n');
             }
+        }
+        LogExportFormat::RawLinesOnly => {
+            return build_raw_lines_clipboard(lines);
         }
         LogExportFormat::Ndjson => {
             for line in lines {
@@ -502,6 +682,503 @@ fn severity_rank(sev: LogSeverity) -> u8 {
 pub fn looks_like_json(plain_text: &str) -> bool {
     let trimmed = plain_text.trim();
     trimmed.starts_with('{') && trimmed.ends_with('}') && trimmed.contains(':')
+}
+
+/// Parses a relative time-window string (`"30s"`, `"5m"`, `"1h"`, `"24h"`, `"7d"`, or plain seconds)
+/// into seconds for `LogFilter::since_seconds` (`F-07.3`).
+#[must_use]
+pub fn parse_relative_since_seconds(input: &str) -> Option<u64> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last = trimmed.as_bytes().last().copied()?;
+    if last.is_ascii_digit() {
+        return trimmed.parse::<u64>().ok();
+    }
+    let num_str = trimmed.get(..trimmed.len() - 1)?.trim();
+    let num = num_str.parse::<u64>().ok()?;
+    let multiplier = match last {
+        b's' | b'S' => 1,
+        b'm' | b'M' => 60,
+        b'h' | b'H' => 3_600,
+        b'd' | b'D' => 86_400,
+        b'w' | b'W' => 604_800,
+        _ => return None,
+    };
+    num.checked_mul(multiplier)
+}
+
+/// Parses a structured JSON log line into a pretty-printed string and ordered key/value field list
+/// suitable for the JSON log inspector side drawer (`F-07.2`).
+#[must_use]
+pub fn pretty_format_json_line(line: &str) -> Option<PrettyJsonLogLine> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let mut parser = JsonParser::new(trimmed);
+    let value = parser.parse_value(0)?;
+    parser.skip_ws();
+    if !parser.is_eof() {
+        return None;
+    }
+    let JsonValue::Object(entries) = &value else {
+        return None;
+    };
+
+    let fields = entries
+        .iter()
+        .map(|(key, val)| JsonLogField {
+            key: key.clone(),
+            value: format_json_field_value(val),
+            value_type: json_value_type(val),
+        })
+        .collect();
+
+    let mut pretty_json = String::new();
+    write_pretty_json(&value, 0, &mut pretty_json);
+
+    Some(PrettyJsonLogLine {
+        pretty_json,
+        fields,
+    })
+}
+
+const MAX_JSON_DEPTH: usize = 32;
+
+#[derive(Clone, Debug)]
+enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(String),
+    String(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+struct JsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.bytes.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Option<u8> {
+        let b = self.bytes.get(self.pos).copied()?;
+        self.pos += 1;
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<JsonValue> {
+        if depth > MAX_JSON_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b'"' => self.parse_string().map(JsonValue::String),
+            b't' => self.parse_literal(b"true", JsonValue::Bool(true)),
+            b'f' => self.parse_literal(b"false", JsonValue::Bool(false)),
+            b'n' => self.parse_literal(b"null", JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number().map(JsonValue::Number),
+            _ => None,
+        }
+    }
+
+    fn parse_literal(&mut self, lit: &[u8], val: JsonValue) -> Option<JsonValue> {
+        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
+            self.pos += lit.len();
+            Some(val)
+        } else {
+            None
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<JsonValue> {
+        if self.next_byte() != Some(b'{') {
+            return None;
+        }
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.next_byte() != Some(b':') {
+                return None;
+            }
+            let val = self.parse_value(depth)?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => return Some(JsonValue::Object(entries)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<JsonValue> {
+        if self.next_byte() != Some(b'[') {
+            return None;
+        }
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(JsonValue::Array(items));
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val);
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b']' => return Some(JsonValue::Array(items)),
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.next_byte() != Some(b'"') {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            if b == b'"' {
+                self.pos += 1;
+                return Some(out);
+            }
+            if b == b'\\' {
+                self.pos += 1;
+                let esc = self.next_byte()?;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let code = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&code) {
+                            if self.next_byte() != Some(b'\\') || self.next_byte() != Some(b'u') {
+                                return None;
+                            }
+                            let low = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return None;
+                            }
+                            let combined = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            out.push(char::from_u32(combined)?);
+                        } else {
+                            out.push(char::from_u32(u32::from(code))?);
+                        }
+                    }
+                    _ => return None,
+                }
+            } else if b < 0x20 {
+                return None;
+            } else {
+                let rest = self.src.get(self.pos..)?;
+                let ch = rest.chars().next()?;
+                out.push(ch);
+                self.pos += ch.len_utf8();
+            }
+        }
+        None
+    }
+
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let slice = self.src.get(self.pos..self.pos + 4)?;
+        self.pos += 4;
+        u16::from_str_radix(slice, 16).ok()
+    }
+
+    fn parse_number(&mut self) -> Option<String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let int_start = self.pos;
+        match self.peek()? {
+            b'0' => self.pos += 1,
+            b'1'..=b'9' => {
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return None,
+        }
+        if self.pos == int_start {
+            return None;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            let frac_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == frac_start {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        self.src.get(start..self.pos).map(str::to_owned)
+    }
+}
+
+fn json_value_type(val: &JsonValue) -> &'static str {
+    match val {
+        JsonValue::Null => "null",
+        JsonValue::Bool(_) => "boolean",
+        JsonValue::Number(_) => "number",
+        JsonValue::String(_) => "string",
+        JsonValue::Array(_) => "array",
+        JsonValue::Object(_) => "object",
+    }
+}
+
+fn format_json_field_value(val: &JsonValue) -> String {
+    match val {
+        JsonValue::Null => "null".to_owned(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Number(n) => n.clone(),
+        JsonValue::String(s) => s.clone(),
+        JsonValue::Array(_) | JsonValue::Object(_) => {
+            let mut compact = String::new();
+            write_compact_json(val, &mut compact);
+            compact
+        }
+    }
+}
+
+fn write_compact_json(val: &JsonValue, out: &mut String) {
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Number(n) => out.push_str(n),
+        JsonValue::String(s) => {
+            out.push('"');
+            push_json_escaped(out, s);
+            out.push('"');
+        }
+        JsonValue::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_compact_json(item, out);
+            }
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            out.push('{');
+            for (i, (k, v)) in entries.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_json_escaped(out, k);
+                out.push_str("\":");
+                write_compact_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
+fn write_pretty_json(val: &JsonValue, indent: usize, out: &mut String) {
+    match val {
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        JsonValue::Number(n) => out.push_str(n),
+        JsonValue::String(s) => {
+            out.push('"');
+            push_json_escaped(out, s);
+            out.push('"');
+        }
+        JsonValue::Array(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            for (i, item) in items.iter().enumerate() {
+                push_indent(out, indent + 1);
+                write_pretty_json(item, indent + 1, out);
+                if i + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, indent);
+            out.push(']');
+        }
+        JsonValue::Object(entries) => {
+            if entries.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (i, (k, v)) in entries.iter().enumerate() {
+                push_indent(out, indent + 1);
+                out.push('"');
+                push_json_escaped(out, k);
+                out.push_str("\": ");
+                write_pretty_json(v, indent + 1, out);
+                if i + 1 < entries.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            push_indent(out, indent);
+            out.push('}');
+        }
+    }
+}
+
+fn push_indent(out: &mut String, levels: usize) {
+    for _ in 0..levels {
+        out.push_str("  ");
+    }
+}
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+}
+
+fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
+    let s = input.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+
+    let year = s.get(0..4)?.parse::<i64>().ok()?;
+    let month = s.get(5..7)?.parse::<u32>().ok()?;
+    let day = s.get(8..10)?.parse::<u32>().ok()?;
+    let hour = s.get(11..13)?.parse::<i64>().ok()?;
+    let minute = s.get(14..16)?.parse::<i64>().ok()?;
+    let second = s.get(17..19)?.parse::<i64>().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = s.get(19..)?;
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let frac = after_dot.get(..digits_len)?;
+        let mut scale = 100i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = after_dot.get(digits_len..)?;
+    }
+
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if let Some(off) = rest.strip_prefix('+') {
+        parse_tz_offset_secs(off)?
+    } else {
+        let off = rest.strip_prefix('-')?;
+        -parse_tz_offset_secs(off)?
+    };
+
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?
+        .checked_sub(offset_secs)?;
+    total_secs.checked_mul(1_000)?.checked_add(millis)
+}
+
+fn parse_tz_offset_secs(off: &str) -> Option<i64> {
+    if off.len() != 5 || off.as_bytes().get(2) != Some(&b':') {
+        return None;
+    }
+    let h = off.get(0..2)?.parse::<i64>().ok()?;
+    let m = off.get(3..5)?.parse::<i64>().ok()?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(h * 3_600 + m * 60)
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 /// Heuristically detects log severity from plain-text or JSON log lines.
