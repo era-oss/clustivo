@@ -2,8 +2,9 @@
 //! `EndpointSlice` resolution, cancellation handles, auto-rebind, and live connection/byte stats.
 
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use clustivo_types::{
     AppError, ErrorKind, PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus,
@@ -16,16 +17,23 @@ use kube::Client;
 use kube::api::{Api, ListParams};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::codec::now_epoch_ms;
 use crate::error::map_kube_error;
 
+const LISTENER_STOP_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const CONN_SHUTDOWN_GRACE: Duration = Duration::from_millis(500);
+const STOPPED_STATUS_SEND_TIMEOUT: Duration = Duration::from_millis(500);
+
 struct ActiveForward {
+    generation: u64,
     cancel: CancellationToken,
     local_host: String,
     bound_local_port: u16,
+    listener_dropped_rx: watch::Receiver<bool>,
 }
 
 /// Shared live atomic statistics for a single port-forward listener.
@@ -36,10 +44,47 @@ struct ForwardStats {
     bytes_out: AtomicU64,
 }
 
+/// Guarantees listener-release signaling, generation-checked map cleanup, and cancellation bridge
+/// teardown even if the accept-loop task exits early or is aborted.
+struct ForwardCleanupGuard {
+    id: PortForwardId,
+    generation: u64,
+    forwards: Arc<DashMap<PortForwardId, ActiveForward>>,
+    exiting: Arc<DashMap<PortForwardId, (u64, watch::Receiver<bool>)>>,
+    listener_dropped_tx: watch::Sender<bool>,
+    on_exit_cancel: Option<CancellationToken>,
+}
+
+impl Drop for ForwardCleanupGuard {
+    fn drop(&mut self) {
+        self.listener_dropped_tx.send_replace(true);
+        self.forwards
+            .remove_if(&self.id, |_, active| active.generation == self.generation);
+        self.exiting
+            .remove_if(&self.id, |_, (gen_id, _)| *gen_id == self.generation);
+        if let Some(tok) = self.on_exit_cancel.take() {
+            tok.cancel();
+        }
+    }
+}
+
 /// Manages local TCP <-> Kubernetes Pod/Service port-forward tunnels for a cluster.
-#[derive(Default)]
 pub struct PortForwardManager {
-    forwards: DashMap<PortForwardId, ActiveForward>,
+    forwards: Arc<DashMap<PortForwardId, ActiveForward>>,
+    exiting: Arc<DashMap<PortForwardId, (u64, watch::Receiver<bool>)>>,
+    next_gen: AtomicU64,
+}
+
+impl Default for PortForwardManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PortForwardManager {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
 }
 
 impl std::fmt::Debug for PortForwardManager {
@@ -53,7 +98,11 @@ impl std::fmt::Debug for PortForwardManager {
 impl PortForwardManager {
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            forwards: Arc::new(DashMap::new()),
+            exiting: Arc::new(DashMap::new()),
+            next_gen: AtomicU64::new(1),
+        }
     }
 
     /// Starts a local TCP listener forwarding connections into the target Pod (or Service
@@ -66,6 +115,31 @@ impl PortForwardManager {
         updates: mpsc::Sender<PortForwardStatus>,
         parent_cancel: CancellationToken,
     ) -> Result<u16, AppError> {
+        self.start_with_exit_token(client, spec, updates, parent_cancel, None)
+            .await
+    }
+
+    /// Crate-internal variant that cancels `on_exit_cancel` when start fails or the accept loop
+    /// exits, allowing `ClusterPool` cancellation bridges to exit without leaking tasks.
+    pub(crate) async fn start_with_exit_token(
+        &self,
+        client: Client,
+        spec: PortForwardSpec,
+        updates: mpsc::Sender<PortForwardStatus>,
+        parent_cancel: CancellationToken,
+        on_exit_cancel: Option<CancellationToken>,
+    ) -> Result<u16, AppError> {
+        // Ensure `on_exit_cancel` is cancelled if we return early with an error before spawning.
+        struct EarlyExitGuard(Option<CancellationToken>);
+        impl Drop for EarlyExitGuard {
+            fn drop(&mut self) {
+                if let Some(tok) = self.0.take() {
+                    tok.cancel();
+                }
+            }
+        }
+        let mut early_exit = EarlyExitGuard(on_exit_cancel);
+
         let host = if spec.local_host.trim().is_empty() {
             "127.0.0.1"
         } else {
@@ -76,6 +150,27 @@ impl PortForwardManager {
                 "refusing to bind port-forward to non-loopback host `{host}` without explicit allow_non_loopback opt-in"
             )));
         }
+
+        // Stop and await any prior listener for `spec.id` BEFORE binding so fixed-port restarts
+        // never fail with `EADDRINUSE`.
+        let prev_rx = if let Some((_, prev)) = self.forwards.remove(&spec.id) {
+            prev.cancel.cancel();
+            Some(prev.listener_dropped_rx)
+        } else {
+            self.exiting.remove(&spec.id).map(|(_, (_, rx))| rx)
+        };
+        if let Some(mut rx) = prev_rx {
+            let wait_res = tokio::select! {
+                biased;
+                () = parent_cancel.cancelled() => return Err(AppError::cancelled()),
+                res = tokio::time::timeout(
+                    LISTENER_STOP_WAIT_TIMEOUT,
+                    rx.wait_for(|&dropped| dropped),
+                ) => res,
+            };
+            drop(wait_res);
+        }
+
         let bind_addr = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]:{}", spec.local_port)
         } else {
@@ -89,20 +184,28 @@ impl PortForwardManager {
         })?;
         let bound_port = listener.local_addr().map_err(AppError::from)?.port();
 
-        let (resolved_pod, remote_port) = resolve_target_pod(&client, &spec).await?;
+        let (resolved_pod, remote_port) = tokio::select! {
+            biased;
+            () = parent_cancel.cancelled() => return Err(AppError::cancelled()),
+            res = resolve_target_pod(&client, &spec) => res?,
+        };
 
+        let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let cancel = parent_cancel.child_token();
-        if let Some((_, prev)) = self.forwards.remove(&spec.id) {
-            prev.cancel.cancel();
-        }
-        self.forwards.insert(
+        let (listener_dropped_tx, listener_dropped_rx) = watch::channel(false);
+
+        if let Some(prev) = self.forwards.insert(
             spec.id.clone(),
             ActiveForward {
+                generation,
                 cancel: cancel.clone(),
                 local_host: host.to_owned(),
                 bound_local_port: bound_port,
+                listener_dropped_rx,
             },
-        );
+        ) {
+            prev.cancel.cancel();
+        }
 
         let started_at_epoch_ms = now_epoch_ms();
         let stats = Arc::new(ForwardStats::default());
@@ -116,7 +219,16 @@ impl PortForwardManager {
             bytes_out: 0,
             started_at_epoch_ms,
         };
-        drop(updates.send(initial_status).await);
+        let _ = send_status_cancellable(&updates, initial_status, &cancel).await;
+
+        let cleanup = ForwardCleanupGuard {
+            id: spec.id.clone(),
+            generation,
+            forwards: Arc::clone(&self.forwards),
+            exiting: Arc::clone(&self.exiting),
+            listener_dropped_tx,
+            on_exit_cancel: early_exit.0.take(),
+        };
 
         tokio::spawn(run_accept_loop(
             client,
@@ -129,6 +241,7 @@ impl PortForwardManager {
             stats,
             updates,
             cancel,
+            cleanup,
         ));
 
         Ok(bound_port)
@@ -137,6 +250,8 @@ impl PortForwardManager {
     /// Stops and removes an active port-forward by ID.
     pub fn stop(&self, id: &PortForwardId) {
         if let Some((_, active)) = self.forwards.remove(id) {
+            self.exiting
+                .insert(id.clone(), (active.generation, active.listener_dropped_rx));
             active.cancel.cancel();
         }
     }
@@ -164,147 +279,235 @@ impl PortForwardManager {
     }
 }
 
+async fn send_status_cancellable(
+    updates: &mpsc::Sender<PortForwardStatus>,
+    status: PortForwardStatus,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        res = updates.send(status) => res.is_ok(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_accept_loop(
     client: Client,
     listener: TcpListener,
     spec: PortForwardSpec,
     bound_local_port: u16,
-    mut current_pod: String,
-    mut current_remote_port: u16,
+    initial_pod: String,
+    initial_remote_port: u16,
     started_at_epoch_ms: i64,
     stats: Arc<ForwardStats>,
     updates: mpsc::Sender<PortForwardStatus>,
     cancel: CancellationToken,
+    cleanup: ForwardCleanupGuard,
 ) {
+    let target_state = Arc::new(RwLock::new((initial_pod, initial_remote_port)));
+    let mut conn_tasks: JoinSet<()> = JoinSet::new();
+
     loop {
-        let accepted = tokio::select! {
-            () = cancel.cancelled() => break,
-            res = listener.accept() => res,
+        let accepted = if conn_tasks.is_empty() {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                res = listener.accept() => res,
+            }
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                _ = conn_tasks.join_next() => continue,
+                res = listener.accept() => res,
+            }
         };
 
         let Ok((stream, _peer)) = accepted else {
             break;
         };
 
-        // For Service targets with auto_reconnect, re-resolve ready pod if needed when opening.
-        let pods_api: Api<Pod> = Api::namespaced(client.clone(), &spec.namespace);
-        let mut pf_res = pods_api
-            .portforward(&current_pod, &[current_remote_port])
-            .await;
+        while conn_tasks.try_join_next().is_some() {}
 
-        if pf_res.is_err()
-            && spec.auto_reconnect
-            && matches!(spec.target, PortForwardTarget::Service { .. })
-        {
-            drop(
-                updates
-                    .send(snapshot_status(
-                        &spec,
-                        bound_local_port,
-                        Some(current_pod.clone()),
-                        PortForwardState::Rebinding(
-                            "re-resolving ready Service endpoint".to_owned(),
-                        ),
-                        &stats,
-                        started_at_epoch_ms,
-                    ))
-                    .await,
-            );
-            if let Ok((new_pod, new_port)) = resolve_target_pod(&client, &spec).await {
-                current_pod = new_pod;
-                current_remote_port = new_port;
-                pf_res = pods_api
-                    .portforward(&current_pod, &[current_remote_port])
-                    .await;
-            }
-        }
-
-        let mut pf = match pf_res {
-            Ok(pf) => pf,
-            Err(err) => {
-                let app_err = map_kube_error(
-                    &format!(
-                        "portforward {}/{current_pod}:{current_remote_port}",
-                        spec.namespace
-                    ),
-                    &err,
-                );
-                drop(
-                    updates
-                        .send(snapshot_status(
-                            &spec,
-                            bound_local_port,
-                            Some(current_pod.clone()),
-                            PortForwardState::Error(app_err.message),
-                            &stats,
-                            started_at_epoch_ms,
-                        ))
-                        .await,
-                );
-                continue;
-            }
-        };
-
-        let Some(upstream) = pf.take_stream(current_remote_port) else {
-            continue;
-        };
-
+        let conn_client = client.clone();
         let conn_stats = Arc::clone(&stats);
         let conn_updates = updates.clone();
         let conn_spec = spec.clone();
-        let conn_pod = current_pod.clone();
+        let conn_target = Arc::clone(&target_state);
         let conn_cancel = cancel.child_token();
 
-        tokio::spawn(async move {
+        conn_tasks.spawn(async move {
+            let (mut pod_name, mut remote_port) = conn_target
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| (String::new(), 0));
+
+            let pods_api: Api<Pod> = Api::namespaced(conn_client.clone(), &conn_spec.namespace);
+            let ports = [remote_port];
+            let mut pf_res = tokio::select! {
+                biased;
+                () = conn_cancel.cancelled() => return,
+                res = pods_api.portforward(&pod_name, &ports) => res,
+            };
+
+            if pf_res.is_err()
+                && conn_spec.auto_reconnect
+                && matches!(conn_spec.target, PortForwardTarget::Service { .. })
+            {
+                let _ = send_status_cancellable(
+                    &conn_updates,
+                    snapshot_status(
+                        &conn_spec,
+                        bound_local_port,
+                        Some(pod_name.clone()),
+                        PortForwardState::Rebinding(
+                            "re-resolving ready Service endpoint".to_owned(),
+                        ),
+                        &conn_stats,
+                        started_at_epoch_ms,
+                    ),
+                    &conn_cancel,
+                )
+                .await;
+
+                let resolved = tokio::select! {
+                    biased;
+                    () = conn_cancel.cancelled() => return,
+                    res = resolve_target_pod(&conn_client, &conn_spec) => res,
+                };
+                if let Ok((new_pod, new_port)) = resolved {
+                    pod_name = new_pod;
+                    remote_port = new_port;
+                    if let Ok(mut g) = conn_target.write() {
+                        *g = (pod_name.clone(), remote_port);
+                    }
+                    let retry_ports = [remote_port];
+                    pf_res = tokio::select! {
+                        biased;
+                        () = conn_cancel.cancelled() => return,
+                        res = pods_api.portforward(&pod_name, &retry_ports) => res,
+                    };
+                }
+            }
+
+            let mut pf = match pf_res {
+                Ok(pf) => pf,
+                Err(err) => {
+                    if !conn_cancel.is_cancelled() {
+                        let app_err = map_kube_error(
+                            &format!(
+                                "portforward {}/{pod_name}:{remote_port}",
+                                conn_spec.namespace
+                            ),
+                            &err,
+                        );
+                        let _ = send_status_cancellable(
+                            &conn_updates,
+                            snapshot_status(
+                                &conn_spec,
+                                bound_local_port,
+                                Some(pod_name),
+                                PortForwardState::Error(app_err.message),
+                                &conn_stats,
+                                started_at_epoch_ms,
+                            ),
+                            &conn_cancel,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+            };
+
+            let Some(upstream) = pf.take_stream(remote_port) else {
+                pf.abort();
+                return;
+            };
+
             conn_stats
                 .active_connections
                 .fetch_add(1, Ordering::Relaxed);
-            drop(
-                conn_updates
-                    .send(snapshot_status(
-                        &conn_spec,
-                        bound_local_port,
-                        Some(conn_pod.clone()),
-                        PortForwardState::Active,
-                        &conn_stats,
-                        started_at_epoch_ms,
-                    ))
-                    .await,
-            );
+            let _ = send_status_cancellable(
+                &conn_updates,
+                snapshot_status(
+                    &conn_spec,
+                    bound_local_port,
+                    Some(pod_name.clone()),
+                    PortForwardState::Active,
+                    &conn_stats,
+                    started_at_epoch_ms,
+                ),
+                &conn_cancel,
+            )
+            .await;
 
-            pump_connection(stream, upstream, Arc::clone(&conn_stats), conn_cancel).await;
+            pump_connection(
+                stream,
+                upstream,
+                Arc::clone(&conn_stats),
+                conn_cancel.clone(),
+            )
+            .await;
             pf.abort();
 
             conn_stats
                 .active_connections
                 .fetch_sub(1, Ordering::Relaxed);
-            drop(
-                conn_updates
-                    .send(snapshot_status(
+            if !conn_cancel.is_cancelled() {
+                let _ = send_status_cancellable(
+                    &conn_updates,
+                    snapshot_status(
                         &conn_spec,
                         bound_local_port,
-                        Some(conn_pod),
+                        Some(pod_name),
                         PortForwardState::Active,
                         &conn_stats,
                         started_at_epoch_ms,
-                    ))
-                    .await,
-            );
+                    ),
+                    &conn_cancel,
+                )
+                .await;
+            }
         });
     }
 
+    // Drop listener immediately so the OS port is released before awaiting active connections.
+    drop(listener);
+    cleanup.listener_dropped_tx.send_replace(true);
+
+    // Ensure all per-connection tasks are cancelled and joined/aborted BEFORE emitting `Stopped`
+    // so no task can ever emit a late `Active` status after `Stopped`.
+    cancel.cancel();
+    let drain_res = tokio::time::timeout(CONN_SHUTDOWN_GRACE, async {
+        while conn_tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drain_res.is_err() {
+        conn_tasks.abort_all();
+        while conn_tasks.join_next().await.is_some() {}
+    }
+
+    // Release map entries and exit bridge before final terminal status.
+    drop(cleanup);
+
+    let last_pod = target_state.read().ok().map(|g| g.0.clone());
     drop(
-        updates
-            .send(snapshot_status(
+        tokio::time::timeout(
+            STOPPED_STATUS_SEND_TIMEOUT,
+            updates.send(snapshot_status(
                 &spec,
                 bound_local_port,
-                Some(current_pod),
+                last_pod,
                 PortForwardState::Stopped,
                 &stats,
                 started_at_epoch_ms,
-            ))
-            .await,
+            )),
+        )
+        .await,
     );
 }
 

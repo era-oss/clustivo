@@ -43,8 +43,8 @@ pub use error::{
     parse_pem_ca_bundle, quote_stderr_for_display,
 };
 pub use exec::{
-    NodeDebugPodSpec, PodExecIoParts, PodExecOptions, PodExecSession, attach_ephemeral_container,
-    attach_pod, create_node_debug_pod, delete_node_debug_pod, exec_pod,
+    NodeDebugPodSpec, PodExecCleanupGuard, PodExecIoParts, PodExecOptions, PodExecSession,
+    attach_ephemeral_container, attach_pod, create_node_debug_pod, delete_node_debug_pod, exec_pod,
 };
 pub use kubeconfig::{
     DetectedAuthProvider, InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog,
@@ -75,8 +75,9 @@ pub use mutations::{
     sort_manifests_by_dependency, suspend_job_or_cronjob, trigger_cronjob, uncordon_node,
 };
 pub use network::{
-    ApiRateLimiter, DefaultSshTunnelHook, ResolvedNetworkEndpoint, SshTunnelEndpointHook,
-    SshTunnelHandle, SshTunnelSpec, TlsOverrideOptions, apply_network_profile_to_kube_config,
+    ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook,
+    ResolvedNetworkEndpoint, SSH_TUNNEL_STDERR_RING_BYTES, SshTunnelEndpointHook, SshTunnelHandle,
+    SshTunnelSpec, TlsOverrideOptions, apply_network_profile_to_kube_config,
     apply_tls_override_to_kube_config, matches_no_proxy, resolve_network_endpoint,
     validate_client_key_not_encrypted, validate_client_key_not_encrypted_with_base_dir,
 };
@@ -84,7 +85,7 @@ pub use openapi::{
     DEFAULT_OPENAPI_CACHE_CAPACITY, OpenApiSchemaCache, group_version_index_key,
     parse_openapi_v2_document, parse_openapi_v3_document,
 };
-pub use pool::{ClusterPool, ClusterSession};
+pub use pool::{ClusterPool, ClusterSession, active_cancel_bridge_count};
 pub use portforward::{PortForwardManager, resolve_target_pod};
 pub use projection::{compute_derived_pod_health, eval_simple_jsonpath, project_dynamic_object};
 pub use rbac::{RbacEvaluator, rules_allow};

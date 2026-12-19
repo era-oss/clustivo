@@ -20,15 +20,30 @@ pub const DEBUG_POD_MANAGED_LABEL_KEY: &str = "app.kubernetes.io/managed-by";
 pub const DEBUG_POD_MANAGED_LABEL_VALUE: &str = "clustivo";
 
 /// Active bidirectional Pod `exec` or `attach` WebSocket session backed by [`AttachedProcess`].
+///
+/// Dropping a [`PodExecSession`] without calling [`Self::join`] or [`Self::into_io_parts`]
+/// automatically aborts the underlying WebSocket pump and TTY resize forwarding task.
 pub struct PodExecSession {
-    attached: AttachedProcess,
+    attached: Option<AttachedProcess>,
     resize_tx: Option<mpsc::Sender<TerminalSize>>,
     resize_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for PodExecSession {
+    fn drop(&mut self) {
+        if let Some(attached) = self.attached.take() {
+            attached.abort();
+        }
+        if let Some(task) = self.resize_task.take() {
+            task.abort();
+        }
+    }
 }
 
 impl std::fmt::Debug for PodExecSession {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PodExecSession")
+            .field("active", &self.attached.is_some())
             .field("has_resize", &self.resize_tx.is_some())
             .finish()
     }
@@ -55,7 +70,7 @@ impl PodExecSession {
         };
 
         Self {
-            attached,
+            attached: Some(attached),
             resize_tx,
             resize_task,
         }
@@ -63,17 +78,17 @@ impl PodExecSession {
 
     /// Takes the async `stdin` writer for sending bytes into the remote container.
     pub fn take_stdin(&mut self) -> Option<WriteHalf<SimplexStream>> {
-        self.attached.stdin()
+        self.attached.as_mut().and_then(AttachedProcess::stdin)
     }
 
     /// Takes the async `stdout` reader for streaming container stdout bytes.
     pub fn take_stdout(&mut self) -> Option<ReadHalf<SimplexStream>> {
-        self.attached.stdout()
+        self.attached.as_mut().and_then(AttachedProcess::stdout)
     }
 
     /// Takes the async `stderr` reader (available when `tty = false`).
     pub fn take_stderr(&mut self) -> Option<ReadHalf<SimplexStream>> {
-        self.attached.stderr()
+        self.attached.as_mut().and_then(AttachedProcess::stderr)
     }
 
     /// Returns a cloneable Tokio [`mpsc::Sender<TerminalSize>`] for forwarding TTY resize events.
@@ -96,7 +111,9 @@ impl PodExecSession {
 
     /// Aborts the underlying WebSocket pump immediately.
     pub fn abort(&self) {
-        self.attached.abort();
+        if let Some(attached) = &self.attached {
+            attached.abort();
+        }
         if let Some(task) = &self.resize_task {
             task.abort();
         }
@@ -104,12 +121,15 @@ impl PodExecSession {
 
     /// Waits cleanly for the remote process to terminate and returns its status message (if any).
     pub async fn join(mut self) -> Result<Option<String>, AppError> {
-        let status_fut = self.attached.take_status();
+        let Some(mut attached) = self.attached.take() else {
+            return Ok(None);
+        };
+        let status_fut = attached.take_status();
         drop(self.resize_tx.take());
         if let Some(task) = self.resize_task.take() {
             task.abort();
         }
-        self.attached
+        attached
             .join()
             .await
             .map_err(|err| AppError::internal(format!("remote exec session error: {err}")))?;
@@ -125,28 +145,74 @@ impl PodExecSession {
     }
 
     /// Splits into concrete `AsyncWrite` stdin, `AsyncRead` stdout, optional `AsyncRead` stderr,
-    /// and optional resize sender so Layer 2 (`clustivo-core`) can bridge into `clustivo-terminal`.
+    /// optional resize sender, and an RAII [`PodExecCleanupGuard`] so Layer 2 (`clustivo-core`)
+    /// can bridge into `clustivo-terminal` without leaking the WebSocket pump or resize task.
     pub fn into_io_parts(mut self) -> PodExecIoParts {
-        let stdin = self
-            .attached
-            .stdin()
+        let mut attached = self.attached.take();
+        let stdin = attached
+            .as_mut()
+            .and_then(AttachedProcess::stdin)
             .map(|w| Box::new(w) as Box<dyn AsyncWrite + Unpin + Send>);
-        let stdout = self
-            .attached
-            .stdout()
+        let stdout = attached
+            .as_mut()
+            .and_then(AttachedProcess::stdout)
             .map(|r| Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
-        let stderr = self
-            .attached
-            .stderr()
+        let stderr = attached
+            .as_mut()
+            .and_then(AttachedProcess::stderr)
             .map(|r| Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
         let resize = self.resize_tx.take();
+        let resize_task = self.resize_task.take();
         PodExecIoParts {
             stdin,
             stdout,
             stderr,
             resize,
-            attached: self.attached,
+            cleanup: PodExecCleanupGuard {
+                attached,
+                resize_task,
+            },
         }
+    }
+}
+
+/// RAII cleanup guard returned inside [`PodExecIoParts`]. Dropping this guard aborts both the
+/// underlying Kubernetes [`AttachedProcess`] WebSocket pump and the TTY resize forwarder task.
+pub struct PodExecCleanupGuard {
+    attached: Option<AttachedProcess>,
+    resize_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for PodExecCleanupGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodExecCleanupGuard")
+            .field("active", &self.attached.is_some())
+            .field("has_resize_task", &self.resize_task.is_some())
+            .finish()
+    }
+}
+
+impl PodExecCleanupGuard {
+    /// Explicitly aborts the underlying WebSocket pump and resize forwarding task.
+    pub fn abort(&mut self) {
+        if let Some(attached) = self.attached.take() {
+            attached.abort();
+        }
+        if let Some(task) = self.resize_task.take() {
+            task.abort();
+        }
+    }
+
+    /// Returns `true` if either the attached process handle or resize task has not been aborted yet.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.attached.is_some() || self.resize_task.is_some()
+    }
+}
+
+impl Drop for PodExecCleanupGuard {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 
@@ -156,7 +222,7 @@ pub struct PodExecIoParts {
     pub stdout: Option<Box<dyn AsyncRead + Unpin + Send>>,
     pub stderr: Option<Box<dyn AsyncRead + Unpin + Send>>,
     pub resize: Option<mpsc::Sender<TerminalSize>>,
-    pub attached: AttachedProcess,
+    pub cleanup: PodExecCleanupGuard,
 }
 
 /// Parameters for opening an interactive or non-interactive Pod `exec` session.

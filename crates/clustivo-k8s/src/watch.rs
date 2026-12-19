@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clustivo_types::{
@@ -17,6 +18,7 @@ use kube::discovery::ApiResource;
 use kube::runtime::reflector::{self, Store};
 use kube::runtime::watcher::{self, Event as WatcherEvent};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
@@ -47,16 +49,43 @@ pub struct WatchKey {
 }
 
 struct ActiveWatch {
+    watch_gen: u64,
     cancel: CancellationToken,
     store: Store<DynamicObject>,
     kind: ResourceKindRef,
     printer_columns: Vec<PrinterColumnSpec>,
 }
 
+/// Removes an exited reflector entry from `watches` (only if its generation still matches) and
+/// cancels any linked exit token so cancellation bridges always exit deterministically.
+struct WatchCleanupGuard {
+    watches: Arc<DashMap<WatchKey, ActiveWatch>>,
+    key: WatchKey,
+    watch_gen: u64,
+    on_exit_cancel: Option<CancellationToken>,
+}
+
+impl Drop for WatchCleanupGuard {
+    fn drop(&mut self) {
+        self.watches
+            .remove_if(&self.key, |_, active| active.watch_gen == self.watch_gen);
+        if let Some(tok) = self.on_exit_cancel.take() {
+            tok.cancel();
+        }
+    }
+}
+
 /// Manages lazy `watcher` + `reflector` + `Store<DynamicObject>` streams for a single cluster.
 pub struct WatchManager {
     cluster_id: ClusterId,
-    watches: DashMap<WatchKey, ActiveWatch>,
+    watches: Arc<DashMap<WatchKey, ActiveWatch>>,
+    next_gen: AtomicU64,
+}
+
+impl Drop for WatchManager {
+    fn drop(&mut self) {
+        self.stop_all();
+    }
 }
 
 impl std::fmt::Debug for WatchManager {
@@ -73,8 +102,15 @@ impl WatchManager {
     pub fn new(cluster_id: ClusterId) -> Self {
         Self {
             cluster_id,
-            watches: DashMap::new(),
+            watches: Arc::new(DashMap::new()),
+            next_gen: AtomicU64::new(1),
         }
+    }
+
+    /// Returns the number of currently registered reflector watches.
+    #[must_use]
+    pub fn active_watch_count(&self) -> usize {
+        self.watches.len()
     }
 
     /// Starts (or replaces) a reflector-backed watch for `(kind, namespace)`.
@@ -89,31 +125,95 @@ impl WatchManager {
         tx: mpsc::Sender<Result<WatchBatch, AppError>>,
         parent_cancel: CancellationToken,
     ) -> WatchKey {
+        self.start_watch_with_exit_token(
+            client,
+            discovery,
+            kind,
+            namespace,
+            tx,
+            parent_cancel,
+            None,
+        )
+    }
+
+    /// Crate-internal variant that also cancels `on_exit_cancel` when the reflector exits,
+    /// allowing `ClusterPool` cancellation bridges to terminate cleanly without leaking.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_watch_with_exit_token(
+        &self,
+        client: Client,
+        discovery: &DiscoveryCache,
+        kind: ResourceKindRef,
+        namespace: Option<String>,
+        tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+        parent_cancel: CancellationToken,
+        on_exit_cancel: Option<CancellationToken>,
+    ) -> WatchKey {
         let key = WatchKey {
             kind_canonical: kind.canonical_key(),
             namespace: namespace.clone(),
         };
-        if let Some((_, prev)) = self.watches.remove(&key) {
-            prev.cancel.cancel();
-        }
+        let watch_gen = self.next_gen.fetch_add(1, Ordering::Relaxed);
 
         let (ar, printer_columns) = discovery.api_resource_for(&kind);
         let writer = reflector::store::Writer::<DynamicObject>::new(ar.clone());
         let store = writer.as_reader();
         let cancel = parent_cancel.child_token();
 
-        self.watches.insert(
+        // Atomically insert and cancel any previously registered watch for the exact same key.
+        if let Some(prev) = self.watches.insert(
             key.clone(),
             ActiveWatch {
+                watch_gen,
                 cancel: cancel.clone(),
-                store: store.clone(),
+                store,
                 kind: kind.clone(),
                 printer_columns: printer_columns.clone(),
             },
-        );
+        ) {
+            prev.cancel.cancel();
+        }
+
+        // Cancel stale watches for OTHER namespaces of the same kind (and if a newer generation
+        // for the same kind already superseded us concurrently, immediately self-evict).
+        let mut superseded = false;
+        let mut stale_keys = Vec::new();
+        for entry in self.watches.iter() {
+            if entry.key().kind_canonical == key.kind_canonical && entry.key() != &key {
+                if entry.value().watch_gen < watch_gen {
+                    stale_keys.push(entry.key().clone());
+                } else {
+                    superseded = true;
+                }
+            }
+        }
+        for stale_key in stale_keys {
+            if let Some((_, stale)) = self
+                .watches
+                .remove_if(&stale_key, |_, active| active.watch_gen < watch_gen)
+            {
+                stale.cancel.cancel();
+            }
+        }
+        if superseded {
+            self.watches
+                .remove_if(&key, |_, active| active.watch_gen == watch_gen);
+            cancel.cancel();
+            if let Some(tok) = on_exit_cancel {
+                tok.cancel();
+            }
+            return key;
+        }
 
         let cluster_id = self.cluster_id.clone();
+        let cleanup = WatchCleanupGuard {
+            watches: Arc::clone(&self.watches),
+            key: key.clone(),
+            watch_gen,
+            on_exit_cancel,
+        };
         tokio::spawn(async move {
+            let _cleanup = cleanup;
             run_reflector_loop(
                 cluster_id,
                 client,
@@ -203,7 +303,8 @@ impl WatchManager {
 
     /// Lists resources across a list of explicit namespaces capped at
     /// [`MAX_CONCURRENT_NAMESPACE_LISTS`] (16) concurrent requests—used as a safe fallback when
-    /// cluster-wide listing returns `403 Forbidden`.
+    /// cluster-wide listing returns `403 Forbidden`. Uses [`JoinSet`] so remaining tasks are
+    /// aborted automatically on early error or caller drop.
     pub async fn list_namespaces_fallback(
         &self,
         client: &Client,
@@ -213,7 +314,7 @@ impl WatchManager {
     ) -> Result<Vec<ResourceRecord>, AppError> {
         let (ar, printer_columns) = discovery.api_resource_for(kind);
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACE_LISTS));
-        let mut handles = Vec::with_capacity(namespaces.len());
+        let mut join_set = JoinSet::new();
 
         for ns in namespaces {
             let permit_sem = Arc::clone(&semaphore);
@@ -224,7 +325,7 @@ impl WatchManager {
             let kind_cloned = kind.clone();
             let cols = printer_columns.clone();
 
-            handles.push(tokio::spawn(async move {
+            join_set.spawn(async move {
                 let _permit = permit_sem
                     .acquire_owned()
                     .await
@@ -242,17 +343,42 @@ impl WatchManager {
                     }
                     Err(err) => Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err)),
                 }
-            }));
+            });
         }
 
         let mut all = Vec::new();
-        for handle in handles {
-            let chunk = handle.await.map_err(|err| {
+        while let Some(res) = join_set.join_next().await {
+            let chunk = res.map_err(|err| {
                 AppError::internal(format!("namespace list task failed: {err}"))
             })??;
             all.extend(chunk);
         }
         Ok(all)
+    }
+}
+
+async fn send_watch_item(
+    tx: &mpsc::Sender<Result<WatchBatch, AppError>>,
+    item: Result<WatchBatch, AppError>,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        res = tx.send(item) => res.is_ok(),
+    }
+}
+
+fn is_watch_gone_410(err: &watcher::Error) -> bool {
+    match err {
+        watcher::Error::WatchError(status) => status.code == 410,
+        watcher::Error::InitialListFailed(kube::Error::Api(status))
+        | watcher::Error::WatchStartFailed(kube::Error::Api(status))
+        | watcher::Error::WatchFailed(kube::Error::Api(status)) => status.code == 410,
+        _ => false,
     }
 }
 
@@ -283,6 +409,7 @@ async fn run_reflector_loop(
 
     loop {
         let next_event = tokio::select! {
+            biased;
             () = cancel.cancelled() => break,
             ev = reflected.next() => ev,
         };
@@ -317,38 +444,42 @@ async fn run_reflector_loop(
                     }
 
                     if init_buffer.is_empty() {
-                        if tx
-                            .send(Ok(WatchBatch {
+                        if !send_watch_item(
+                            &tx,
+                            Ok(WatchBatch {
                                 cluster_id: cluster_id.clone(),
                                 kind: kind.clone(),
                                 is_reset: true,
                                 upserts: Vec::new(),
                                 deletes: Vec::new(),
-                            }))
-                            .await
-                            .is_err()
+                            }),
+                            &cancel,
+                        )
+                        .await
                         {
                             break;
                         }
                     } else {
                         for (idx, chunk) in init_buffer.chunks(INITIAL_CHUNK_SIZE).enumerate() {
-                            if tx
-                                .send(Ok(WatchBatch {
+                            if !send_watch_item(
+                                &tx,
+                                Ok(WatchBatch {
                                     cluster_id: cluster_id.clone(),
                                     kind: kind.clone(),
                                     is_reset: idx == 0,
                                     upserts: chunk.to_vec(),
                                     deletes: Vec::new(),
-                                }))
-                                .await
-                                .is_err()
+                                }),
+                                &cancel,
+                            )
+                            .await
                             {
                                 return;
                             }
                         }
                     }
                 } else {
-                    // Reconnect delta diff against previous store state!
+                    // Reconnect delta diff against previous store state, chunked at INITIAL_CHUNK_SIZE.
                     let mut next_rvs = HashMap::with_capacity(init_buffer.len());
                     let mut upserts = Vec::new();
                     for rec in init_buffer.drain(..) {
@@ -367,19 +498,43 @@ async fn run_reflector_loop(
                         .collect();
                     known_rvs = next_rvs;
 
-                    if (!upserts.is_empty() || !deletes.is_empty())
-                        && tx
-                            .send(Ok(WatchBatch {
-                                cluster_id: cluster_id.clone(),
-                                kind: kind.clone(),
-                                is_reset: false,
-                                upserts,
-                                deletes,
-                            }))
+                    if upserts.is_empty() {
+                        if !deletes.is_empty()
+                            && !send_watch_item(
+                                &tx,
+                                Ok(WatchBatch {
+                                    cluster_id: cluster_id.clone(),
+                                    kind: kind.clone(),
+                                    is_reset: false,
+                                    upserts: Vec::new(),
+                                    deletes,
+                                }),
+                                &cancel,
+                            )
                             .await
-                            .is_err()
-                    {
-                        break;
+                        {
+                            break;
+                        }
+                    } else {
+                        let mut pending_deletes = deletes;
+                        for chunk in upserts.chunks(INITIAL_CHUNK_SIZE) {
+                            let batch_deletes = std::mem::take(&mut pending_deletes);
+                            if !send_watch_item(
+                                &tx,
+                                Ok(WatchBatch {
+                                    cluster_id: cluster_id.clone(),
+                                    kind: kind.clone(),
+                                    is_reset: false,
+                                    upserts: chunk.to_vec(),
+                                    deletes: batch_deletes,
+                                }),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                        }
                     }
                 }
                 init_buffer.clear();
@@ -388,16 +543,18 @@ async fn run_reflector_loop(
                 backoff_ms = 500;
                 let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                 known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
-                if tx
-                    .send(Ok(WatchBatch {
+                if !send_watch_item(
+                    &tx,
+                    Ok(WatchBatch {
                         cluster_id: cluster_id.clone(),
                         kind: kind.clone(),
                         is_reset: false,
                         upserts: vec![rec],
                         deletes: Vec::new(),
-                    }))
-                    .await
-                    .is_err()
+                    }),
+                    &cancel,
+                )
+                .await
                 {
                     break;
                 }
@@ -407,31 +564,43 @@ async fn run_reflector_loop(
                 let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
                 let uid = rec.key.uid;
                 known_rvs.remove(&uid);
-                if tx
-                    .send(Ok(WatchBatch {
+                if !send_watch_item(
+                    &tx,
+                    Ok(WatchBatch {
                         cluster_id: cluster_id.clone(),
                         kind: kind.clone(),
                         is_reset: false,
                         upserts: Vec::new(),
                         deletes: vec![uid],
-                    }))
-                    .await
-                    .is_err()
+                    }),
+                    &cancel,
+                )
+                .await
                 {
                     break;
                 }
             }
             Err(watch_err) => {
+                if is_watch_gone_410(&watch_err) {
+                    tracing::debug!(
+                        cluster = %cluster_id,
+                        resource = %ar.plural,
+                        error = %watch_err,
+                        "watch received 410 Gone (etcd compaction); relisting silently"
+                    );
+                    backoff_ms = 500;
+                    continue;
+                }
                 let app_err = classify_watcher_error(&ar.plural, &watch_err);
                 let halt = is_sign_in_error(&app_err) || app_err.kind == ErrorKind::Forbidden;
-                drop(tx.send(Err(app_err)).await);
-                if halt {
+                if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
                     break;
                 }
                 // Bounded exponential backoff (500ms -> 1s -> 2s -> ... -> 30s) honoring cancellation.
                 let delay = Duration::from_millis(backoff_ms);
                 backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break,
                     () = tokio::time::sleep(delay) => {}
                 }

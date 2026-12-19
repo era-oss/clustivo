@@ -8,11 +8,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use clustivo_types::{
     AppError, LogChunk, LogLine, LogSeverity, LogStreamSpec, LogTarget, ResourceKindRef,
 };
-use futures_util::{AsyncBufReadExt, StreamExt};
+use futures_util::{AsyncBufReadExt, FutureExt, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, DynamicObject, ListParams, LogParams, WatchEvent, WatchParams};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::discovery::DiscoveryCache;
@@ -20,6 +21,81 @@ use crate::error::{is_sign_in_error, map_kube_error};
 
 /// Default maximum concurrent container log streams per Stern-style log tab.
 pub const DEFAULT_MAX_LOG_STREAMS: usize = 20;
+
+const STREAM_EXIT_GRACE_MS: u64 = 250;
+const ROLLOUT_RECONCILE_TICK_SECS: u64 = 1;
+const RAPID_EOF_THRESHOLD_SECS: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StreamExitReason {
+    /// Stream reached clean EOF after opening HTTP 200 or was cancelled cleanly.
+    Completed,
+    /// Opening `/log` failed (e.g. HTTP 400 ContainerCreating) or stream broke with an error.
+    Failed,
+}
+
+type ActiveStreamMap =
+    HashMap<(String, String), (CancellationToken, tokio::task::JoinHandle<StreamExitReason>)>;
+
+/// Ensures all spawned per-container log stream tasks are cancelled and aborted if the parent
+/// rollout watcher future is dropped early.
+struct ActiveStreamsGuard {
+    streams: ActiveStreamMap,
+}
+
+impl ActiveStreamsGuard {
+    fn new() -> Self {
+        Self {
+            streams: HashMap::new(),
+        }
+    }
+
+    async fn shutdown_all(&mut self) {
+        let mut handles = Vec::with_capacity(self.streams.len());
+        for (_, (child_cancel, handle)) in self.streams.drain() {
+            child_cancel.cancel();
+            handles.push(handle);
+        }
+        let grace = tokio::time::timeout(
+            std::time::Duration::from_millis(STREAM_EXIT_GRACE_MS),
+            async {
+                for handle in &mut handles {
+                    drop(handle.await);
+                }
+            },
+        )
+        .await;
+        if grace.is_err() {
+            for handle in handles {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl Drop for ActiveStreamsGuard {
+    fn drop(&mut self) {
+        for (_, (child_cancel, handle)) in self.streams.drain() {
+            child_cancel.cancel();
+            handle.abort();
+        }
+    }
+}
+
+async fn send_chunk_cancellable(
+    tx: &mpsc::Sender<LogChunk>,
+    chunk: LogChunk,
+    cancel: &CancellationToken,
+) -> bool {
+    if cancel.is_cancelled() {
+        return false;
+    }
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        res = tx.send(chunk) => res.is_ok(),
+    }
+}
 
 /// Resolved `(pod_name, container_name)` pair to stream logs from.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,8 +132,12 @@ pub async fn stream_logs(
         spec.max_concurrent_streams
     };
 
-    let (targets, total_matching_pods, mut notices) =
-        resolve_log_targets(&client, discovery, &spec, max_streams).await?;
+    let resolved = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        res = resolve_log_targets(&client, discovery, &spec, max_streams) => res?,
+    };
+    let (targets, total_matching_pods, mut notices) = resolved;
 
     let active_pod_count = targets.len();
     if total_matching_pods > active_pod_count {
@@ -70,36 +150,42 @@ pub async fn stream_logs(
             "No matching pods found in namespace `{}`",
             spec.namespace
         ));
-        drop(
-            tx.send(LogChunk {
+        let _ = send_chunk_cancellable(
+            &tx,
+            LogChunk {
                 stream_id: spec.stream_id.clone(),
                 lines: Vec::new(),
                 active_pod_count: 0,
                 total_matching_pods,
                 notices,
-            })
-            .await,
-        );
+            },
+            &cancel,
+        )
+        .await;
         return Ok(());
     }
 
-    if !notices.is_empty() {
-        drop(
-            tx.send(LogChunk {
+    if !notices.is_empty()
+        && !send_chunk_cancellable(
+            &tx,
+            LogChunk {
                 stream_id: spec.stream_id.clone(),
                 lines: Vec::new(),
                 active_pod_count,
                 total_matching_pods,
                 notices: std::mem::take(&mut notices),
-            })
-            .await,
-        );
+            },
+            &cancel,
+        )
+        .await
+    {
+        return Ok(());
     }
 
     let seq_counter = Arc::new(AtomicU64::new(1));
     let active_count = Arc::new(AtomicUsize::new(active_pod_count));
     let total_count = Arc::new(AtomicUsize::new(total_matching_pods));
-    let mut handles = Vec::with_capacity(targets.len());
+    let mut join_set = JoinSet::new();
 
     for target in targets {
         let client = client.clone();
@@ -110,7 +196,7 @@ pub async fn stream_logs(
         let active_ref = Arc::clone(&active_count);
         let total_ref = Arc::clone(&total_count);
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             stream_single_container(
                 client,
                 spec_cloned,
@@ -121,12 +207,32 @@ pub async fn stream_logs(
                 tx_cloned,
                 cancel_cloned,
             )
-            .await;
-        }));
+            .await
+        });
     }
 
-    for handle in handles {
-        drop(handle.await);
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                let grace = tokio::time::timeout(
+                    std::time::Duration::from_millis(STREAM_EXIT_GRACE_MS),
+                    async {
+                        while join_set.join_next().await.is_some() {}
+                    },
+                )
+                .await;
+                if grace.is_err() {
+                    join_set.abort_all();
+                }
+                break;
+            }
+            next = join_set.join_next() => {
+                if next.is_none() {
+                    break;
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -149,9 +255,11 @@ pub async fn stream_logs_watching_rollout(
 
     let selector = match &spec.target {
         LogTarget::LabelSelector(sel) => sel.clone(),
-        LogTarget::Workload { kind, name } => {
-            resolve_workload_selector(&client, discovery, &spec.namespace, kind, name).await?
-        }
+        LogTarget::Workload { kind, name } => tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(()),
+            res = resolve_workload_selector(&client, discovery, &spec.namespace, kind, name) => res?,
+        },
         LogTarget::Pod { name, .. } => {
             return Err(AppError::validation(format!(
                 "rollout-watching log mode requires a Workload or LabelSelector target (got Pod/{name})"
@@ -161,10 +269,11 @@ pub async fn stream_logs_watching_rollout(
 
     let pods_api: Api<Pod> = Api::namespaced(client.clone(), &spec.namespace);
     let lp = ListParams::default().labels(&selector);
-    let initial_list = pods_api
-        .list(&lp)
-        .await
-        .map_err(|err| map_kube_error("list pods for rollout log watch", &err))?;
+    let initial_list = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        res = pods_api.list(&lp) => res.map_err(|err| map_kube_error("list pods for rollout log watch", &err))?,
+    };
     let mut resource_version = initial_list
         .metadata
         .resource_version
@@ -175,16 +284,14 @@ pub async fn stream_logs_watching_rollout(
     let total_count = Arc::new(AtomicUsize::new(0));
 
     let mut matching_targets: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut active_streams: HashMap<
-        (String, String),
-        (CancellationToken, tokio::task::JoinHandle<()>),
-    > = HashMap::new();
+    let mut completed_streams: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut streams_guard = ActiveStreamsGuard::new();
 
     for pod in initial_list.items {
         if is_pod_terminated(&pod) {
             continue;
         }
-        for target in targets_for_pod(&pod) {
+        for target in attachable_targets_for_pod(&pod) {
             matching_targets.insert((target.pod_name, target.container_name));
         }
     }
@@ -195,7 +302,8 @@ pub async fn stream_logs_watching_rollout(
         &spec,
         max_streams,
         &matching_targets,
-        &mut active_streams,
+        &mut streams_guard.streams,
+        &mut completed_streams,
         &active_count,
         &total_count,
         &seq_counter,
@@ -209,28 +317,37 @@ pub async fn stream_logs_watching_rollout(
             "Waiting for pods matching `{selector}` in namespace `{}`",
             spec.namespace
         ));
-    } else if matching_targets.len() > active_streams.len() {
+    } else if matching_targets.len() > streams_guard.streams.len() {
         initial_notices.push(format!(
             "Streaming {} of {} matching container streams (capped at {max_streams})",
-            active_streams.len(),
+            streams_guard.streams.len(),
             matching_targets.len()
         ));
     }
 
-    if !initial_notices.is_empty() {
-        drop(
-            tx.send(LogChunk {
+    if !initial_notices.is_empty()
+        && !send_chunk_cancellable(
+            &tx,
+            LogChunk {
                 stream_id: spec.stream_id.clone(),
                 lines: Vec::new(),
                 active_pod_count: active_count.load(Ordering::Relaxed),
                 total_matching_pods: total_count.load(Ordering::Relaxed),
                 notices: initial_notices,
-            })
-            .await,
-        );
+            },
+            &cancel,
+        )
+        .await
+    {
+        streams_guard.shutdown_all().await;
+        active_count.store(0, Ordering::Relaxed);
+        return Ok(());
     }
 
     let mut backoff_ms: u64 = 200;
+    let mut reconcile_tick =
+        tokio::time::interval(std::time::Duration::from_secs(ROLLOUT_RECONCILE_TICK_SECS));
+    reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     'watch_loop: loop {
         if cancel.is_cancelled() || tx.is_closed() {
@@ -239,47 +356,87 @@ pub async fn stream_logs_watching_rollout(
 
         let wp = WatchParams::default().labels(&selector);
         let watch_res = tokio::select! {
+            biased;
             () = cancel.cancelled() => break 'watch_loop,
             res = pods_api.watch(&wp, &resource_version) => res,
         };
 
         let mut stream = match watch_res {
-            Ok(s) => {
-                backoff_ms = 200;
-                s.boxed()
-            }
+            Ok(s) => s.boxed(),
             Err(err) => {
                 let app_err = map_kube_error("watch pods for rollout logs", &err);
                 if is_sign_in_error(&app_err) {
-                    drop(
-                        tx.send(LogChunk {
+                    let _ = send_chunk_cancellable(
+                        &tx,
+                        LogChunk {
                             stream_id: spec.stream_id.clone(),
                             lines: Vec::new(),
                             active_pod_count: active_count.load(Ordering::Relaxed),
                             total_matching_pods: total_count.load(Ordering::Relaxed),
                             notices: vec![app_err.message],
-                        })
-                        .await,
-                    );
+                        },
+                        &cancel,
+                    )
+                    .await;
                     break 'watch_loop;
                 }
                 tokio::select! {
+                    biased;
                     () = cancel.cancelled() => break 'watch_loop,
                     () = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
                 }
-                backoff_ms = (backoff_ms * 2).min(5_000);
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
                 continue 'watch_loop;
             }
         };
 
+        let watch_opened_at = tokio::time::Instant::now();
+        let mut need_backoff = false;
+
         loop {
             let next_evt = tokio::select! {
+                biased;
                 () = cancel.cancelled() => break 'watch_loop,
+                _ = reconcile_tick.tick() => {
+                    let mut notices = Vec::new();
+                    reconcile_rollout_streams(
+                        &client,
+                        &spec,
+                        max_streams,
+                        &matching_targets,
+                        &mut streams_guard.streams,
+                        &mut completed_streams,
+                        &active_count,
+                        &total_count,
+                        &seq_counter,
+                        &tx,
+                        &cancel,
+                        &mut notices,
+                    );
+                    if !notices.is_empty()
+                        && !send_chunk_cancellable(
+                            &tx,
+                            LogChunk {
+                                stream_id: spec.stream_id.clone(),
+                                lines: Vec::new(),
+                                active_pod_count: active_count.load(Ordering::Relaxed),
+                                total_matching_pods: total_count.load(Ordering::Relaxed),
+                                notices,
+                            },
+                            &cancel,
+                        )
+                        .await
+                    {
+                        break 'watch_loop;
+                    }
+                    continue;
+                }
                 evt = stream.next() => evt,
             };
 
             match next_evt {
                 Some(Ok(WatchEvent::Added(pod) | WatchEvent::Modified(pod))) => {
+                    backoff_ms = 200;
                     if let Some(rv) = &pod.metadata.resource_version {
                         resource_version = rv.clone();
                     }
@@ -289,13 +446,14 @@ pub async fn stream_logs_watching_rollout(
                         let detached = detach_pod_streams(
                             &pod_name,
                             &mut matching_targets,
-                            &mut active_streams,
+                            &mut streams_guard.streams,
+                            &mut completed_streams,
                         );
                         if detached > 0 {
                             notices.push(format!("Detached terminated pod `{pod_name}`"));
                         }
                     } else {
-                        for target in targets_for_pod(&pod) {
+                        for target in attachable_targets_for_pod(&pod) {
                             matching_targets.insert((target.pod_name, target.container_name));
                         }
                     }
@@ -304,7 +462,8 @@ pub async fn stream_logs_watching_rollout(
                         &spec,
                         max_streams,
                         &matching_targets,
-                        &mut active_streams,
+                        &mut streams_guard.streams,
+                        &mut completed_streams,
                         &active_count,
                         &total_count,
                         &seq_counter,
@@ -313,28 +472,35 @@ pub async fn stream_logs_watching_rollout(
                         &mut notices,
                     );
                     if !notices.is_empty()
-                        && tx
-                            .send(LogChunk {
+                        && !send_chunk_cancellable(
+                            &tx,
+                            LogChunk {
                                 stream_id: spec.stream_id.clone(),
                                 lines: Vec::new(),
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
-                            })
-                            .await
-                            .is_err()
+                            },
+                            &cancel,
+                        )
+                        .await
                     {
                         break 'watch_loop;
                     }
                 }
                 Some(Ok(WatchEvent::Deleted(pod))) => {
+                    backoff_ms = 200;
                     if let Some(rv) = &pod.metadata.resource_version {
                         resource_version = rv.clone();
                     }
                     let pod_name = pod.metadata.name.clone().unwrap_or_default();
                     let mut notices = Vec::new();
-                    let detached =
-                        detach_pod_streams(&pod_name, &mut matching_targets, &mut active_streams);
+                    let detached = detach_pod_streams(
+                        &pod_name,
+                        &mut matching_targets,
+                        &mut streams_guard.streams,
+                        &mut completed_streams,
+                    );
                     if detached > 0 {
                         notices.push(format!("Pod `{pod_name}` deleted; detached log stream"));
                     }
@@ -343,7 +509,8 @@ pub async fn stream_logs_watching_rollout(
                         &spec,
                         max_streams,
                         &matching_targets,
-                        &mut active_streams,
+                        &mut streams_guard.streams,
+                        &mut completed_streams,
                         &active_count,
                         &total_count,
                         &seq_counter,
@@ -352,21 +519,24 @@ pub async fn stream_logs_watching_rollout(
                         &mut notices,
                     );
                     if !notices.is_empty()
-                        && tx
-                            .send(LogChunk {
+                        && !send_chunk_cancellable(
+                            &tx,
+                            LogChunk {
                                 stream_id: spec.stream_id.clone(),
                                 lines: Vec::new(),
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
-                            })
-                            .await
-                            .is_err()
+                            },
+                            &cancel,
+                        )
+                        .await
                     {
                         break 'watch_loop;
                     }
                 }
                 Some(Ok(WatchEvent::Bookmark(bm))) => {
+                    backoff_ms = 200;
                     resource_version = bm.metadata.resource_version;
                 }
                 Some(Ok(WatchEvent::Error(status))) => {
@@ -374,14 +544,90 @@ pub async fn stream_logs_watching_rollout(
                         break 'watch_loop;
                     }
                     if status.code == 410 {
-                        // Relist to recover from expired resourceVersion.
-                        if let Ok(relist) = pods_api.list(&lp).await {
+                        // Relist to recover from expired resourceVersion and reconcile added/deleted pods.
+                        let relist_res = tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => break 'watch_loop,
+                            res = pods_api.list(&lp) => res,
+                        };
+                        if let Ok(relist) = relist_res {
                             resource_version = relist
                                 .metadata
                                 .resource_version
                                 .unwrap_or_else(|| "0".to_owned());
+                            let mut new_targets: BTreeSet<(String, String)> = BTreeSet::new();
+                            for pod in relist.items {
+                                if is_pod_terminated(&pod) {
+                                    continue;
+                                }
+                                for target in attachable_targets_for_pod(&pod) {
+                                    new_targets.insert((target.pod_name, target.container_name));
+                                }
+                            }
+                            let mut notices = Vec::new();
+                            let stale_active: Vec<(String, String)> = streams_guard
+                                .streams
+                                .keys()
+                                .filter(|k| !new_targets.contains(*k))
+                                .cloned()
+                                .collect();
+                            let mut detached_pods: BTreeSet<String> = BTreeSet::new();
+                            for key in stale_active {
+                                if let Some((child_cancel, handle)) =
+                                    streams_guard.streams.remove(&key)
+                                {
+                                    child_cancel.cancel();
+                                    handle.abort();
+                                    detached_pods.insert(key.0);
+                                }
+                            }
+                            let stale_completed: Vec<(String, String)> = completed_streams
+                                .iter()
+                                .filter(|k| !new_targets.contains(*k))
+                                .cloned()
+                                .collect();
+                            for key in stale_completed {
+                                completed_streams.remove(&key);
+                                detached_pods.insert(key.0);
+                            }
+                            for pod_name in detached_pods {
+                                notices
+                                    .push(format!("Pod `{pod_name}` deleted; detached log stream"));
+                            }
+                            matching_targets = new_targets;
+                            reconcile_rollout_streams(
+                                &client,
+                                &spec,
+                                max_streams,
+                                &matching_targets,
+                                &mut streams_guard.streams,
+                                &mut completed_streams,
+                                &active_count,
+                                &total_count,
+                                &seq_counter,
+                                &tx,
+                                &cancel,
+                                &mut notices,
+                            );
+                            if !notices.is_empty()
+                                && !send_chunk_cancellable(
+                                    &tx,
+                                    LogChunk {
+                                        stream_id: spec.stream_id.clone(),
+                                        lines: Vec::new(),
+                                        active_pod_count: active_count.load(Ordering::Relaxed),
+                                        total_matching_pods: total_count.load(Ordering::Relaxed),
+                                        notices,
+                                    },
+                                    &cancel,
+                                )
+                                .await
+                            {
+                                break 'watch_loop;
+                            }
                         }
                     }
+                    need_backoff = true;
                     break;
                 }
                 Some(Err(err)) => {
@@ -389,18 +635,31 @@ pub async fn stream_logs_watching_rollout(
                     if is_sign_in_error(&app_err) {
                         break 'watch_loop;
                     }
+                    need_backoff = true;
                     break;
                 }
-                None => break,
+                None => {
+                    if watch_opened_at.elapsed()
+                        < std::time::Duration::from_secs(RAPID_EOF_THRESHOLD_SECS)
+                    {
+                        need_backoff = true;
+                    }
+                    break;
+                }
             }
+        }
+
+        if need_backoff {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => break 'watch_loop,
+                () = tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)) => {}
+            }
+            backoff_ms = (backoff_ms.saturating_mul(2)).min(5_000);
         }
     }
 
-    // Cancel and join all active container streams cleanly.
-    for (_, (child_cancel, handle)) in active_streams.drain() {
-        child_cancel.cancel();
-        drop(handle.await);
-    }
+    streams_guard.shutdown_all().await;
     active_count.store(0, Ordering::Relaxed);
     Ok(())
 }
@@ -413,6 +672,38 @@ fn is_pod_terminated(pod: &Pod) -> bool {
         pod.status.as_ref().and_then(|s| s.phase.as_deref()),
         Some("Succeeded" | "Failed")
     )
+}
+
+fn is_container_waiting_to_start(pod: &Pod, container_name: &str) -> bool {
+    let Some(statuses) = pod
+        .status
+        .as_ref()
+        .and_then(|s| s.container_statuses.as_ref())
+    else {
+        return false;
+    };
+    let Some(cs) = statuses.iter().find(|cs| cs.name == container_name) else {
+        return false;
+    };
+    let Some(state) = cs.state.as_ref() else {
+        return false;
+    };
+    if state.running.is_some() || state.terminated.is_some() {
+        return false;
+    }
+    state.waiting.as_ref().is_some_and(|w| {
+        matches!(
+            w.reason.as_deref(),
+            None | Some("ContainerCreating" | "PodInitializing")
+        )
+    })
+}
+
+fn attachable_targets_for_pod(pod: &Pod) -> Vec<ResolvedLogTarget> {
+    targets_for_pod(pod)
+        .into_iter()
+        .filter(|target| !is_container_waiting_to_start(pod, &target.container_name))
+        .collect()
 }
 
 fn targets_for_pod(pod: &Pod) -> Vec<ResolvedLogTarget> {
@@ -440,10 +731,8 @@ fn targets_for_pod(pod: &Pod) -> Vec<ResolvedLogTarget> {
 fn detach_pod_streams(
     pod_name: &str,
     matching_targets: &mut BTreeSet<(String, String)>,
-    active_streams: &mut HashMap<
-        (String, String),
-        (CancellationToken, tokio::task::JoinHandle<()>),
-    >,
+    active_streams: &mut ActiveStreamMap,
+    completed_streams: &mut BTreeSet<(String, String)>,
 ) -> usize {
     matching_targets.retain(|(p, _)| p != pod_name);
     let keys: Vec<(String, String)> = active_streams
@@ -451,14 +740,36 @@ fn detach_pod_streams(
         .filter(|(p, _)| p == pod_name)
         .cloned()
         .collect();
-    let count = keys.len();
+    let mut count = keys.len();
     for key in keys {
         if let Some((child_cancel, handle)) = active_streams.remove(&key) {
             child_cancel.cancel();
             handle.abort();
         }
     }
+    let before_completed = completed_streams.len();
+    completed_streams.retain(|(p, _)| p != pod_name);
+    count = count.saturating_add(before_completed.saturating_sub(completed_streams.len()));
     count
+}
+
+fn prune_finished_streams(
+    active_streams: &mut ActiveStreamMap,
+    completed_streams: &mut BTreeSet<(String, String)>,
+) {
+    let finished_keys: Vec<(String, String)> = active_streams
+        .iter()
+        .filter(|(_, (_, handle))| handle.is_finished())
+        .map(|(k, _)| k.clone())
+        .collect();
+    for key in finished_keys {
+        if let Some((child_cancel, handle)) = active_streams.remove(&key) {
+            child_cancel.cancel();
+            if matches!(handle.now_or_never(), Some(Ok(StreamExitReason::Completed))) {
+                completed_streams.insert(key);
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -467,10 +778,8 @@ fn reconcile_rollout_streams(
     spec: &LogStreamSpec,
     max_streams: usize,
     matching_targets: &BTreeSet<(String, String)>,
-    active_streams: &mut HashMap<
-        (String, String),
-        (CancellationToken, tokio::task::JoinHandle<()>),
-    >,
+    active_streams: &mut ActiveStreamMap,
+    completed_streams: &mut BTreeSet<(String, String)>,
     active_count: &Arc<AtomicUsize>,
     total_count: &Arc<AtomicUsize>,
     seq_counter: &Arc<AtomicU64>,
@@ -478,6 +787,7 @@ fn reconcile_rollout_streams(
     parent_cancel: &CancellationToken,
     notices: &mut Vec<String>,
 ) {
+    prune_finished_streams(active_streams, completed_streams);
     total_count.store(matching_targets.len(), Ordering::Relaxed);
 
     for (pod_name, container_name) in matching_targets {
@@ -485,7 +795,7 @@ fn reconcile_rollout_streams(
             break;
         }
         let key = (pod_name.clone(), container_name.clone());
-        if active_streams.contains_key(&key) {
+        if active_streams.contains_key(&key) || completed_streams.contains(&key) {
             continue;
         }
         let child_cancel = parent_cancel.child_token();
@@ -567,7 +877,7 @@ async fn stream_single_container(
     seq_counter: Arc<AtomicU64>,
     tx: mpsc::Sender<LogChunk>,
     cancel: CancellationToken,
-) {
+) -> StreamExitReason {
     let pods: Api<Pod> = Api::namespaced(client, &spec.namespace);
     let lp = LogParams {
         container: if target.container_name.is_empty() {
@@ -584,7 +894,11 @@ async fn stream_single_container(
     };
 
     let color_idx = deterministic_pod_color_index(&target.pod_name);
-    let stream_res = pods.log_stream(&target.pod_name, &lp).await;
+    let stream_res = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return StreamExitReason::Completed,
+        res = pods.log_stream(&target.pod_name, &lp) => res,
+    };
     let reader = match stream_res {
         Ok(r) => r,
         Err(err) => {
@@ -595,17 +909,19 @@ async fn stream_single_container(
                 ),
                 &err,
             );
-            drop(
-                tx.send(LogChunk {
+            let _ = send_chunk_cancellable(
+                &tx,
+                LogChunk {
                     stream_id: spec.stream_id.clone(),
                     lines: Vec::new(),
                     active_pod_count: active_pod_count.load(Ordering::Relaxed),
                     total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                     notices: vec![app_err.message],
-                })
-                .await,
-            );
-            return;
+                },
+                &cancel,
+            )
+            .await;
+            return StreamExitReason::Failed;
         }
     };
 
@@ -613,20 +929,28 @@ async fn stream_single_container(
     let mut batch = Vec::with_capacity(64);
     let mut flush_interval = tokio::time::interval(std::time::Duration::from_millis(40));
     flush_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut exit_reason = StreamExitReason::Completed;
 
     loop {
         tokio::select! {
+            biased;
             () = cancel.cancelled() => break,
             _ = flush_interval.tick() => {
                 if !batch.is_empty() {
                     let drained = std::mem::take(&mut batch);
-                    if tx.send(LogChunk {
-                        stream_id: spec.stream_id.clone(),
-                        lines: drained,
-                        active_pod_count: active_pod_count.load(Ordering::Relaxed),
-                        total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
-                        notices: Vec::new(),
-                    }).await.is_err() {
+                    if !send_chunk_cancellable(
+                        &tx,
+                        LogChunk {
+                            stream_id: spec.stream_id.clone(),
+                            lines: drained,
+                            active_pod_count: active_pod_count.load(Ordering::Relaxed),
+                            total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
+                            notices: Vec::new(),
+                        },
+                        &cancel,
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -645,33 +969,42 @@ async fn stream_single_container(
                         ));
                         if batch.len() >= 128 {
                             let drained = std::mem::take(&mut batch);
-                            if tx.send(LogChunk {
-                                stream_id: spec.stream_id.clone(),
-                                lines: drained,
-                                active_pod_count: active_pod_count.load(Ordering::Relaxed),
-                                total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
-                                notices: Vec::new(),
-                            }).await.is_err() {
+                            if !send_chunk_cancellable(
+                                &tx,
+                                LogChunk {
+                                    stream_id: spec.stream_id.clone(),
+                                    lines: drained,
+                                    active_pod_count: active_pod_count.load(Ordering::Relaxed),
+                                    total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
+                                    notices: Vec::new(),
+                                },
+                                &cancel,
+                            )
+                            .await
+                            {
                                 break;
                             }
                         }
                     }
                     Some(Err(io_err)) => {
+                        exit_reason = StreamExitReason::Failed;
                         let notice = format!(
                             "log stream interrupted for {}/{}: {io_err}",
                             target.pod_name, target.container_name
                         );
                         let drained = std::mem::take(&mut batch);
-                        drop(
-                            tx.send(LogChunk {
+                        let _ = send_chunk_cancellable(
+                            &tx,
+                            LogChunk {
                                 stream_id: spec.stream_id.clone(),
                                 lines: drained,
                                 active_pod_count: active_pod_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                                 notices: vec![notice],
-                            })
-                            .await,
-                        );
+                            },
+                            &cancel,
+                        )
+                        .await;
                         break;
                     }
                     None => break,
@@ -680,18 +1013,21 @@ async fn stream_single_container(
         }
     }
 
-    if !batch.is_empty() {
-        drop(
-            tx.send(LogChunk {
+    if !batch.is_empty() && !cancel.is_cancelled() {
+        let _ = send_chunk_cancellable(
+            &tx,
+            LogChunk {
                 stream_id: spec.stream_id,
                 lines: batch,
                 active_pod_count: active_pod_count.load(Ordering::Relaxed),
                 total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                 notices: Vec::new(),
-            })
-            .await,
-        );
+            },
+            &cancel,
+        )
+        .await;
     }
+    exit_reason
 }
 
 async fn resolve_log_targets(

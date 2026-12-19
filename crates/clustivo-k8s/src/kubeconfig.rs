@@ -623,10 +623,10 @@ where
     let (line_tx, mut line_rx) = mpsc::channel::<(bool, String)>(128);
 
     let stdout_tx = line_tx.clone();
-    let stdout_task =
+    let mut stdout_task =
         tokio::spawn(async move { stream_bounded_lines(stdout_pipe, false, stdout_tx).await });
     let stderr_tx = line_tx.clone();
-    let stderr_task =
+    let mut stderr_task =
         tokio::spawn(async move { stream_bounded_lines(stderr_pipe, true, stderr_tx).await });
     drop(line_tx);
 
@@ -663,30 +663,60 @@ where
         TimedOut,
     }
 
+    let mut pipes_closed = false;
+    let mut exited_status: Option<std::io::Result<std::process::ExitStatus>> = None;
+
     let exit = loop {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => {
-                break WaitExit::Cancelled;
+        if let Some(status) = exited_status.take() {
+            if pipes_closed {
+                break WaitExit::Exited(status);
             }
-            maybe_line = line_rx.recv() => {
-                if let Some((is_stderr, line)) = maybe_line {
-                    handle_line(is_stderr, line);
-                } else {
-                    // Both pipes reached EOF; now await process exit or cancel/timeout.
-                    break tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => WaitExit::Cancelled,
-                        () = &mut deadline => WaitExit::TimedOut,
-                        status = child.wait() => WaitExit::Exited(status),
-                    };
+            // Child already exited; keep draining `line_rx` until EOF (both reader tasks drop
+            // their `line_tx` clones) so >128 buffered lines can never deadlock reader tasks.
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    break WaitExit::Cancelled;
+                }
+                () = &mut deadline => {
+                    break WaitExit::TimedOut;
+                }
+                maybe_line = line_rx.recv() => {
+                    if let Some((is_stderr, line)) = maybe_line {
+                        handle_line(is_stderr, line);
+                        exited_status = Some(status);
+                    } else {
+                        break WaitExit::Exited(status);
+                    }
                 }
             }
-            () = &mut deadline => {
-                break WaitExit::TimedOut;
-            }
-            status = child.wait() => {
-                break WaitExit::Exited(status);
+        } else if pipes_closed {
+            // Both pipes reached EOF; now await process exit or cancel/timeout.
+            break tokio::select! {
+                biased;
+                () = cancel.cancelled() => WaitExit::Cancelled,
+                () = &mut deadline => WaitExit::TimedOut,
+                status = child.wait() => WaitExit::Exited(status),
+            };
+        } else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => {
+                    break WaitExit::Cancelled;
+                }
+                maybe_line = line_rx.recv() => {
+                    if let Some((is_stderr, line)) = maybe_line {
+                        handle_line(is_stderr, line);
+                    } else {
+                        pipes_closed = true;
+                    }
+                }
+                () = &mut deadline => {
+                    break WaitExit::TimedOut;
+                }
+                status = child.wait() => {
+                    exited_status = Some(status);
+                }
             }
         }
     };
@@ -695,10 +725,20 @@ where
         WaitExit::Cancelled => {
             drop(child.kill().await);
             drop(child.wait().await);
-            drop(tokio::time::timeout(Duration::from_millis(200), stdout_task).await);
-            drop(tokio::time::timeout(Duration::from_millis(200), stderr_task).await);
             while let Ok((is_stderr, line)) = line_rx.try_recv() {
                 handle_line(is_stderr, line);
+            }
+            // Drop receiver before awaiting readers so any blocked `tx.send()` unblocks immediately.
+            drop(line_rx);
+            let (out_res, err_res) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(200), &mut stdout_task),
+                tokio::time::timeout(Duration::from_millis(200), &mut stderr_task),
+            );
+            if out_res.is_err() {
+                stdout_task.abort();
+            }
+            if err_res.is_err() {
+                stderr_task.abort();
             }
             Err(AppError::new(
                 ErrorKind::Cancelled,
@@ -709,19 +749,44 @@ where
             // Timed out waiting (often an interactive device-code prompt waiting on browser auth).
             drop(child.kill().await);
             drop(child.wait().await);
-            let stdout_bytes = tokio::time::timeout(Duration::from_millis(250), stdout_task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            let stderr_bytes = tokio::time::timeout(Duration::from_millis(250), stderr_task)
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .unwrap_or_default();
-            while let Ok((is_stderr, line)) = line_rx.try_recv() {
-                handle_line(is_stderr, line);
+            // Drain remaining lines concurrently within the grace window so reader tasks never
+            // stall on a full `line_tx` channel before returning their captured bytes.
+            let grace = tokio::time::sleep(Duration::from_millis(250));
+            tokio::pin!(grace);
+            loop {
+                tokio::select! {
+                    biased;
+                    maybe_line = line_rx.recv() => {
+                        if let Some((is_stderr, line)) = maybe_line {
+                            handle_line(is_stderr, line);
+                        } else {
+                            break;
+                        }
+                    }
+                    () = &mut grace => break,
+                }
             }
+            drop(line_rx);
+            let (out_res, err_res) = tokio::join!(
+                tokio::time::timeout(Duration::from_millis(50), &mut stdout_task),
+                tokio::time::timeout(Duration::from_millis(50), &mut stderr_task),
+            );
+            let stdout_bytes = match out_res {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    stdout_task.abort();
+                    Vec::new()
+                }
+            };
+            let stderr_bytes = match err_res {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(_)) => Vec::new(),
+                Err(_) => {
+                    stderr_task.abort();
+                    Vec::new()
+                }
+            };
             let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
             let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
             let combined = combine_plugin_streams(&stderr, &stdout);
@@ -738,16 +803,21 @@ where
             let sign_in = SignInRequired::new(command, detail_text).with_device_code(hint);
             Err(sign_in.into_app_error())
         }
-        WaitExit::Exited(Err(err)) => Err(AppError::new(
-            ErrorKind::Auth,
-            format!("failed waiting on exec plugin `{command}`: {err}"),
-        )),
+        WaitExit::Exited(Err(err)) => {
+            drop(line_rx);
+            stdout_task.abort();
+            stderr_task.abort();
+            Err(AppError::new(
+                ErrorKind::Auth,
+                format!("failed waiting on exec plugin `{command}`: {err}"),
+            ))
+        }
         WaitExit::Exited(Ok(status)) => {
+            // `line_rx` has already been drained to `None` before reaching `WaitExit::Exited`,
+            // guaranteeing both reader tasks have dropped their senders and exited cleanly.
+            drop(line_rx);
             let stdout_bytes = stdout_task.await.unwrap_or_default();
             let stderr_bytes = stderr_task.await.unwrap_or_default();
-            while let Some((is_stderr, line)) = line_rx.recv().await {
-                handle_line(is_stderr, line);
-            }
             let stdout = String::from_utf8_lossy(&stdout_bytes).to_string();
             let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
 
@@ -1385,5 +1455,103 @@ sleep 30
         let full_err = format!("{err:?} {}", err.detail.clone().unwrap_or_default());
         assert!(!full_err.contains("never-leak-me-999"));
         assert!(full_err.contains("session expired"));
+    }
+
+    #[tokio::test]
+    async fn interactive_exec_plugin_does_not_deadlock_with_more_than_128_output_lines() {
+        // Print 300 lines to stderr (exceeding the 128-slot `line_tx` channel capacity) and a
+        // valid ExecCredential JSON on stdout, then exit immediately.
+        let script = r#"
+i=1
+while [ "$i" -le 300 ]; do
+    echo "verbose-debug-line-$i" >&2
+    i=$((i + 1))
+done
+printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"over-128-lines-token"}}'
+"#;
+        let ctx = ResolvedKubeContext {
+            entry: ClusterCatalogEntry::default(),
+            kubeconfig_path: PathBuf::from("/tmp/kc"),
+            context_name: "verbose-exec".to_owned(),
+            cluster_name: "verbose".to_owned(),
+            user_name: Some("u".to_owned()),
+            detected_auth: DetectedAuthProvider::AwsEks {
+                binary: "sh".to_owned(),
+            },
+            exec_command: Some("sh".to_owned()),
+            exec_args: vec!["-c".to_owned(), script.to_owned()],
+            exec_env: BTreeMap::new(),
+        };
+
+        let mut progress_count = 0usize;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_interactive_exec_plugin(
+                &ctx,
+                Duration::from_secs(10),
+                CancellationToken::new(),
+                |ev| {
+                    if ev.is_stderr {
+                        progress_count += 1;
+                    }
+                },
+            ),
+        )
+        .await
+        .expect("exec plugin with >128 lines must not deadlock")
+        .unwrap();
+
+        assert_eq!(outcome.token.as_deref(), Some("over-128-lines-token"));
+        assert!(
+            progress_count >= 300,
+            "expected all 300 stderr progress lines, got {progress_count}"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_exec_plugin_aborts_pipe_readers_on_cancel_with_grandchild() {
+        // Spawn a background grandchild that inherits stdout/stderr and sleeps briefly, while
+        // the parent signals readiness and waits. Cancelling must return promptly even though
+        // the grandchild keeps pipe FDs open past the 200ms reader grace window.
+        let script = r#"
+(sleep 3) &
+echo "ready-for-cancel" >&2
+sleep 3
+"#;
+        let ctx = ResolvedKubeContext {
+            entry: ClusterCatalogEntry::default(),
+            kubeconfig_path: PathBuf::from("/tmp/kc"),
+            context_name: "grandchild-exec".to_owned(),
+            cluster_name: "grandchild".to_owned(),
+            user_name: Some("u".to_owned()),
+            detected_auth: DetectedAuthProvider::AwsEks {
+                binary: "sh".to_owned(),
+            },
+            exec_command: Some("sh".to_owned()),
+            exec_args: vec!["-c".to_owned(), script.to_owned()],
+            exec_env: BTreeMap::new(),
+        };
+
+        let cancel = CancellationToken::new();
+        let cancel_cb = cancel.clone();
+        let started = tokio::time::Instant::now();
+        let err = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_interactive_exec_plugin(&ctx, Duration::from_secs(15), cancel, |ev| {
+                if ev.stream_line.contains("ready-for-cancel") {
+                    cancel_cb.cancel();
+                }
+            }),
+        )
+        .await
+        .expect("cancel with grandchild holding pipes must return promptly")
+        .unwrap_err();
+
+        assert_eq!(err.kind, ErrorKind::Cancelled);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "cancel took too long: {:?}",
+            started.elapsed()
+        );
     }
 }

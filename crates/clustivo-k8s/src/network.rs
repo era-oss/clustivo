@@ -1,6 +1,7 @@
 //! Named HTTP/HTTPS/SOCKS5 proxy, managed SSH bastion tunnel lifecycle, client-side QPS/burst
 //! rate limiting, and per-cluster TLS CA override helpers for `kube::Config`.
 
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,7 +12,10 @@ use clustivo_platform::command_no_window;
 use clustivo_types::{AppError, ErrorKind, NetworkProfile, NetworkTransport};
 use http::Uri;
 use kube::config::AuthInfo;
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::codec::base64_decode;
@@ -463,13 +467,22 @@ pub struct DefaultSshTunnelHook;
 
 impl SshTunnelEndpointHook for DefaultSshTunnelHook {}
 
+/// Maximum retained tail of OpenSSH `stderr` output kept in memory for diagnostics (8 KiB).
+pub const SSH_TUNNEL_STDERR_RING_BYTES: usize = 8 * 1024;
+/// Default bounded wait for OpenSSH dynamic SOCKS5 port readiness before running API discovery.
+pub const DEFAULT_SSH_TUNNEL_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Running child handle for a managed OpenSSH dynamic tunnel (`kill_on_drop(true)`).
-/// Dropping this handle synchronously terminates the tunnel subprocess and triggers any stop hook.
+/// Dropping this handle synchronously terminates the tunnel subprocess, cancels its stderr
+/// draining task, and triggers any stop hook.
 pub struct SshTunnelHandle {
     spec: SshTunnelSpec,
     child: Mutex<Option<tokio::process::Child>>,
     active: AtomicBool,
     on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    stderr_buf: Arc<Mutex<VecDeque<u8>>>,
+    stderr_cancel: CancellationToken,
+    stderr_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl std::fmt::Debug for SshTunnelHandle {
@@ -488,14 +501,65 @@ impl Drop for SshTunnelHandle {
 }
 
 impl SshTunnelHandle {
-    /// Wraps an already-spawned child process in a managed [`SshTunnelHandle`].
+    /// Wraps an already-spawned child process in a managed [`SshTunnelHandle`], taking
+    /// `child.stderr` and draining it continuously into a bounded ~8 KiB ring buffer so OpenSSH
+    /// can never block on a full OS stderr pipe.
     #[must_use]
-    pub fn from_process(spec: SshTunnelSpec, child: tokio::process::Child) -> Self {
+    pub fn from_process(spec: SshTunnelSpec, mut child: tokio::process::Child) -> Self {
+        let stderr_pipe = child.stderr.take();
+        let stderr_buf = Arc::new(Mutex::new(VecDeque::with_capacity(
+            SSH_TUNNEL_STDERR_RING_BYTES,
+        )));
+        let stderr_cancel = CancellationToken::new();
+
+        let stderr_task = if let Some(mut pipe) = stderr_pipe
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let buf_ref = Arc::clone(&stderr_buf);
+            let tok = stderr_cancel.clone();
+            Some(tokio::spawn(async move {
+                let mut chunk = [0u8; 2048];
+                loop {
+                    let read_res = tokio::select! {
+                        biased;
+                        () = tok.cancelled() => break,
+                        res = pipe.read(&mut chunk) => res,
+                    };
+                    match read_res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if let Ok(mut ring) = buf_ref.lock() {
+                                let bytes = &chunk[..n];
+                                if bytes.len() >= SSH_TUNNEL_STDERR_RING_BYTES {
+                                    ring.clear();
+                                    ring.extend(
+                                        &bytes[bytes.len() - SSH_TUNNEL_STDERR_RING_BYTES..],
+                                    );
+                                } else {
+                                    let overflow = (ring.len() + bytes.len())
+                                        .saturating_sub(SSH_TUNNEL_STDERR_RING_BYTES);
+                                    if overflow > 0 {
+                                        ring.drain(..overflow);
+                                    }
+                                    ring.extend(bytes);
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
+
         Self {
             spec,
             child: Mutex::new(Some(child)),
             active: AtomicBool::new(true),
             on_stop: Mutex::new(None),
+            stderr_buf,
+            stderr_cancel,
+            stderr_task: Mutex::new(stderr_task),
         }
     }
 
@@ -511,6 +575,9 @@ impl SshTunnelHandle {
             child: Mutex::new(None),
             active: AtomicBool::new(true),
             on_stop: Mutex::new(Some(Box::new(on_stop))),
+            stderr_buf: Arc::new(Mutex::new(VecDeque::new())),
+            stderr_cancel: CancellationToken::new(),
+            stderr_task: Mutex::new(None),
         }
     }
 
@@ -524,9 +591,125 @@ impl SshTunnelHandle {
         self.active.load(Ordering::SeqCst)
     }
 
+    /// Returns the bounded tail (~8 KiB) of captured tunnel `stderr` diagnostics.
+    #[must_use]
+    pub fn recent_stderr(&self) -> String {
+        self.stderr_buf
+            .lock()
+            .ok()
+            .map(|ring| {
+                let bytes: Vec<u8> = ring.iter().copied().collect();
+                String::from_utf8_lossy(&bytes).trim().to_owned()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Waits asynchronously until `127.0.0.1:<dynamic_socks_port>` accepts TCP connections,
+    /// racing against early child process exit (`try_wait`), `timeout`, and `cancel`.
+    /// Virtual handles (with no child process) return `Ok(())` immediately.
+    pub async fn wait_until_ready(
+        &self,
+        timeout: Duration,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        let has_child = self.child.lock().ok().is_some_and(|g| g.is_some());
+        if !has_child {
+            return Ok(());
+        }
+
+        let port = self.spec.dynamic_socks_port;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            if cancel.is_cancelled() {
+                return Err(AppError::cancelled());
+            }
+
+            // Check whether the tunnel process exited prematurely before opening the SOCKS port.
+            let early_exit = self
+                .child
+                .lock()
+                .ok()
+                .and_then(|mut g| g.as_mut().and_then(|c| c.try_wait().transpose()));
+            if let Some(wait_res) = early_exit {
+                self.active.store(false, Ordering::SeqCst);
+                let stderr_tail = self.recent_stderr();
+                let detail = if stderr_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_tail}")
+                };
+                return match wait_res {
+                    Ok(status) => Err(AppError::new(
+                        ErrorKind::Network,
+                        format!(
+                            "SSH tunnel to `{}` exited prematurely ({status}) before opening 127.0.0.1:{port}{detail}",
+                            self.spec.host_alias
+                        ),
+                    )),
+                    Err(err) => Err(AppError::new(
+                        ErrorKind::Network,
+                        format!(
+                            "failed checking SSH tunnel process for `{}`: {err}{detail}",
+                            self.spec.host_alias
+                        ),
+                    )),
+                };
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                let stderr_tail = self.recent_stderr();
+                let detail = if stderr_tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {stderr_tail}")
+                };
+                return Err(AppError::new(
+                    ErrorKind::Network,
+                    format!(
+                        "SSH tunnel to `{}` did not become ready on 127.0.0.1:{port} within {}ms{detail}",
+                        self.spec.host_alias,
+                        timeout.as_millis()
+                    ),
+                ));
+            }
+
+            let probe_budget = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(150));
+            let connect_res = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(AppError::cancelled()),
+                res = tokio::time::timeout(probe_budget, TcpStream::connect(("127.0.0.1", port))) => res,
+            };
+            if let Ok(Ok(_stream)) = connect_res {
+                return Ok(());
+            }
+
+            let sleep_budget = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(25));
+            if sleep_budget.is_zero() {
+                continue;
+            }
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(AppError::cancelled()),
+                () = tokio::time::sleep(sleep_budget) => {}
+            }
+        }
+    }
+
     /// Synchronously initiates child termination (safe to invoke from `Drop` or non-async teardown).
     pub fn stop_sync(&self) {
         self.active.store(false, Ordering::SeqCst);
+        self.stderr_cancel.cancel();
+        if let Ok(mut guard) = self.stderr_task.lock()
+            && let Some(handle) = guard.take()
+        {
+            handle.abort();
+        }
         if let Ok(mut guard) = self.child.lock()
             && let Some(mut child) = guard.take()
         {
@@ -539,13 +722,26 @@ impl SshTunnelHandle {
         }
     }
 
-    /// Cleanly terminates the tunnel process and awaits process exit.
+    /// Cleanly terminates the tunnel process and awaits process exit and stderr drainer teardown.
     pub async fn stop(&self) {
         self.active.store(false, Ordering::SeqCst);
+        self.stderr_cancel.cancel();
         let child_opt = self.child.lock().ok().and_then(|mut guard| guard.take());
         if let Some(mut child) = child_opt {
             drop(child.kill().await);
             drop(child.wait().await);
+        }
+        let task_opt = self
+            .stderr_task
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some(mut task) = task_opt
+            && tokio::time::timeout(Duration::from_millis(100), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
         }
         let hook_opt = self.on_stop.lock().ok().and_then(|mut guard| guard.take());
         if let Some(cb) = hook_opt {
@@ -1121,5 +1317,128 @@ mod tests {
         assert!(!dbg_str.contains("alice:"));
         assert!(dbg_str.contains("[REDACTED]"));
         assert!(dbg_str.contains("proxy.corp.local:8080"));
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_drains_stderr_without_blocking_child_past_pipe_capacity() {
+        // Emit >256 KiB to stderr (far exceeding Linux/macOS/Windows 16–64 KiB pipe buffers),
+        // then print a marker to stdout (which we inspect via a sentinel file) and keep running
+        // until `handle.stop().await` terminates it cleanly.
+        let dir = tempfile::tempdir().unwrap();
+        let sentinel = dir.path().join("done.marker");
+        let sentinel_str = sentinel.to_string_lossy().replace('\'', "'\\''");
+        let script = format!(
+            "head -c 262144 /dev/zero | tr '\\0' 'X' >&2; printf 'TAIL-MARKER\\n' >&2; touch '{sentinel_str}'; sleep 30"
+        );
+
+        let mut cmd = command_no_window("sh");
+        cmd.args(["-c", &script])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().unwrap();
+        let spec = SshTunnelSpec {
+            host_alias: "bastion-stderr".to_owned(),
+            ssh_config_path: None,
+            dynamic_socks_port: 10820,
+        };
+        let handle = SshTunnelHandle::from_process(spec, child);
+
+        // Wait via bounded async poll for the sentinel file proving the child finished writing
+        // 256 KiB to stderr without blocking on a full pipe.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !sentinel.exists() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(
+            sentinel.exists(),
+            "child blocked writing >256 KiB to stderr pipe"
+        );
+
+        // Wait briefly for the drainer task to observe TAIL-MARKER, then verify ring cap.
+        let marker_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < marker_deadline && !handle.recent_stderr().contains("TAIL-MARKER") {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let tail = handle.recent_stderr();
+        assert!(
+            tail.contains("TAIL-MARKER"),
+            "expected recent_stderr to retain latest tail"
+        );
+        assert!(
+            tail.len() <= SSH_TUNNEL_STDERR_RING_BYTES,
+            "stderr ring buffer exceeded 8 KiB cap: {}",
+            tail.len()
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), handle.stop())
+            .await
+            .expect("SshTunnelHandle::stop must terminate cleanly");
+        assert!(!handle.is_active());
+    }
+
+    #[tokio::test]
+    async fn ssh_tunnel_waits_for_socks_port_readiness_or_early_exit() {
+        // Case 1: Child exits immediately with failure -> wait_until_ready detects early exit
+        // promptly without waiting the full 5s timeout.
+        let mut fail_cmd = command_no_window("sh");
+        fail_cmd
+            .args(["-c", "echo 'permission denied' >&2; exit 255"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let fail_child = fail_cmd.spawn().unwrap();
+        let fail_spec = SshTunnelSpec {
+            host_alias: "bastion-fail".to_owned(),
+            ssh_config_path: None,
+            dynamic_socks_port: 1,
+        };
+        let fail_handle = SshTunnelHandle::from_process(fail_spec, fail_child);
+        let t0 = Instant::now();
+        let err = fail_handle
+            .wait_until_ready(Duration::from_secs(5), CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(err.message.contains("exited prematurely"));
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "early exit took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // Case 2: Child stays alive and local TCP listener accepts on dynamic_socks_port ->
+        // wait_until_ready succeeds promptly.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_task = tokio::spawn(async move {
+            drop(listener.accept().await);
+        });
+
+        let mut ok_cmd = command_no_window("sh");
+        ok_cmd
+            .args(["-c", "sleep 30"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let ok_child = ok_cmd.spawn().unwrap();
+        let ok_spec = SshTunnelSpec {
+            host_alias: "bastion-ok".to_owned(),
+            ssh_config_path: None,
+            dynamic_socks_port: port,
+        };
+        let ok_handle = SshTunnelHandle::from_process(ok_spec, ok_child);
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            ok_handle.wait_until_ready(Duration::from_secs(5), CancellationToken::new()),
+        )
+        .await
+        .expect("readiness wait should succeed promptly")
+        .unwrap();
+        ok_handle.stop().await;
+        drop(accept_task.await);
     }
 }

@@ -67,14 +67,24 @@ pub async fn run_http_benchmark_for_endpoint(
     let sem = Arc::new(Semaphore::new(concurrency as usize));
     let started = Instant::now();
     let deadline = started + MAX_BENCHMARK_DURATION;
+    let run_cancel = cancel.child_token();
 
-    let mut handles = Vec::with_capacity(total_requests as usize);
+    let mut join_set = tokio::task::JoinSet::new();
+    let deadline_sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(deadline_sleep);
+
     for _ in 0..total_requests {
-        if cancel.is_cancelled() || Instant::now() >= deadline {
+        if run_cancel.is_cancelled() || Instant::now() >= deadline {
+            run_cancel.cancel();
             break;
         }
         let permit = tokio::select! {
-            () = cancel.cancelled() => break,
+            biased;
+            () = run_cancel.cancelled() => break,
+            () = &mut deadline_sleep => {
+                run_cancel.cancel();
+                break;
+            }
             p = Arc::clone(&sem).acquire_owned() => match p {
                 Ok(permit) => permit,
                 Err(_) => break,
@@ -82,12 +92,13 @@ pub async fn run_http_benchmark_for_endpoint(
         };
 
         let req_bytes = Arc::clone(&raw_request);
-        let req_cancel = cancel.child_token();
+        let req_cancel = run_cancel.child_token();
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             let _permit = permit;
             let req_start = Instant::now();
             let outcome = tokio::select! {
+                biased;
                 () = req_cancel.cancelled() => Err(()),
                 res = tokio::time::timeout(per_req_timeout, execute_single_http1_request(verified_addr, &req_bytes)) => {
                     match res {
@@ -98,16 +109,31 @@ pub async fn run_http_benchmark_for_endpoint(
             };
             let elapsed_ms = req_start.elapsed().as_secs_f64() * 1000.0;
             (outcome, elapsed_ms)
-        }));
+        });
     }
 
-    let mut latencies_ms = Vec::with_capacity(handles.len());
+    let mut latencies_ms = Vec::with_capacity(join_set.len());
     let mut status_counts: BTreeMap<u16, u32> = BTreeMap::new();
     let mut succeeded: u32 = 0;
     let mut failed: u32 = 0;
 
-    for handle in handles {
-        match handle.await {
+    while !join_set.is_empty() {
+        let next = if run_cancel.is_cancelled() {
+            join_set.join_next().await
+        } else {
+            tokio::select! {
+                biased;
+                () = &mut deadline_sleep => {
+                    run_cancel.cancel();
+                    continue;
+                }
+                res = join_set.join_next() => res,
+            }
+        };
+        let Some(res) = next else {
+            break;
+        };
+        match res {
             Ok((Ok(code), latency_ms)) => {
                 succeeded = succeeded.saturating_add(1);
                 *status_counts.entry(code).or_insert(0) += 1;
@@ -625,5 +651,102 @@ mod tests {
             build_http1_request("GET", "/healthz", "127.0.0.1", 8080, &valid_headers).unwrap();
         let req_str = String::from_utf8(req).unwrap();
         assert!(req_str.contains("X-Trace-Id: abc-123\r\n"));
+    }
+
+    #[tokio::test]
+    async fn http_benchmark_drop_aborts_in_flight_requests_cleanly() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted_count = Arc::new(AtomicUsize::new(0));
+        let closed_count = Arc::new(AtomicUsize::new(0));
+        let all_accepted = Arc::new(Notify::new());
+        let all_closed = Arc::new(Notify::new());
+        let srv_cancel = CancellationToken::new();
+
+        let target_conns = 4usize;
+        let srv_task = tokio::spawn({
+            let accepted = Arc::clone(&accepted_count);
+            let closed = Arc::clone(&closed_count);
+            let notify_acc = Arc::clone(&all_accepted);
+            let notify_cls = Arc::clone(&all_closed);
+            let cancel = srv_cancel.clone();
+            async move {
+                loop {
+                    let next = tokio::select! {
+                        () = cancel.cancelled() => break,
+                        res = listener.accept() => res,
+                    };
+                    let Ok((mut stream, _)) = next else {
+                        break;
+                    };
+                    let acc = Arc::clone(&accepted);
+                    let cls = Arc::clone(&closed);
+                    let n_acc = Arc::clone(&notify_acc);
+                    let n_cls = Arc::clone(&notify_cls);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        drop(stream.read(&mut buf).await);
+                        if acc.fetch_add(1, Ordering::AcqRel) + 1 >= target_conns {
+                            n_acc.notify_waiters();
+                        }
+                        // Hold connection open without replying until the client aborts/closes.
+                        loop {
+                            match stream.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        if cls.fetch_add(1, Ordering::AcqRel) + 1 >= target_conns {
+                            n_cls.notify_waiters();
+                        }
+                    });
+                }
+            }
+        });
+
+        let spec = HttpBenchmarkSpec {
+            port_forward_id: PortForwardId::new("pf-drop-bench"),
+            path: "/slow".to_owned(),
+            method: "GET".to_owned(),
+            total_requests: 16,
+            concurrency: target_conns as u32,
+            timeout_ms: 30_000,
+            headers: BTreeMap::new(),
+        };
+
+        // Run benchmark in a spawned task and abort/drop it without cancelling `bench_cancel`.
+        let bench_cancel = CancellationToken::new();
+        let bench_handle = tokio::spawn({
+            let cancel = bench_cancel.clone();
+            async move { run_http_benchmark_for_endpoint("127.0.0.1", port, &spec, cancel).await }
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while accepted_count.load(Ordering::Acquire) < target_conns {
+                all_accepted.notified().await;
+            }
+        })
+        .await
+        .expect("benchmark should open concurrent requests");
+
+        // Drop the benchmark future (via task abort) WITHOUT calling `bench_cancel.cancel()`.
+        bench_handle.abort();
+        drop(bench_handle.await);
+
+        // Because `JoinSet` aborts all spawned request tasks on drop, every server connection must
+        // observe client disconnect immediately instead of lingering for 30s.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while closed_count.load(Ordering::Acquire) < target_conns {
+                all_closed.notified().await;
+            }
+        })
+        .await
+        .expect("dropping benchmark future must abort all in-flight HTTP tasks");
+
+        srv_cancel.cancel();
+        drop(srv_task.await);
     }
 }

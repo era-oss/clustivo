@@ -434,7 +434,7 @@ pub async fn sweep_all_resources(
         .map(|s| now_epoch_ms().saturating_sub(s.saturating_mul(1000)));
 
     let sem = Arc::new(Semaphore::new(MAX_SWEEP_CONCURRENCY));
-    let mut handles = Vec::with_capacity(candidates.len());
+    let mut join_set = tokio::task::JoinSet::new();
 
     for res in candidates {
         let permit_sem = Arc::clone(&sem);
@@ -443,7 +443,7 @@ pub async fn sweep_all_resources(
         let ns_owned = ns_scope.map(str::to_owned);
         let label_selector = filter.label_selector.clone();
 
-        handles.push(tokio::spawn(async move {
+        join_set.spawn(async move {
             let Ok(_permit) = permit_sem.acquire_owned().await else {
                 return Vec::new();
             };
@@ -480,16 +480,17 @@ pub async fn sweep_all_resources(
                     Vec::new()
                 }
             }
-        }));
+        });
     }
 
     let mut records = Vec::new();
     let mut truncated = false;
-    for handle in handles {
-        if let Ok(mut batch) = handle.await {
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(mut batch) = res {
             if records.len() >= cap {
                 if !batch.is_empty() {
                     truncated = true;
+                    break;
                 }
                 continue;
             }
@@ -499,8 +500,13 @@ pub async fn sweep_all_resources(
                 truncated = true;
             }
             records.extend(batch);
+            if truncated && records.len() >= cap {
+                break;
+            }
         }
     }
+    // Dropping `join_set` automatically aborts any remaining tasks if cap truncation occurred.
+    drop(join_set);
 
     records.sort_by(|a, b| {
         a.key

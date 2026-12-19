@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ use crate::exec::{
 };
 use crate::kubeconfig::{
     InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog, ResolvedKubeContext,
-    build_kube_config_with_options, probe_exec_plugin, wait_for_interactive_exec_plugin,
+    build_kube_config_with_options, wait_for_interactive_exec_plugin,
 };
 use crate::logs::stream_logs;
 use crate::metrics::{
@@ -50,8 +51,8 @@ use crate::mutations::{
     uncordon_node,
 };
 use crate::network::{
-    ApiRateLimiter, DefaultSshTunnelHook, SshTunnelEndpointHook, SshTunnelHandle, SshTunnelSpec,
-    TlsOverrideOptions,
+    ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook, SshTunnelEndpointHook,
+    SshTunnelHandle, SshTunnelSpec, TlsOverrideOptions,
 };
 use crate::openapi::OpenApiSchemaCache;
 use crate::portforward::PortForwardManager;
@@ -238,12 +239,77 @@ impl ClusterSession {
     }
 }
 
+static ACTIVE_CANCEL_BRIDGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the number of currently live cancellation-bridge tasks across all [`ClusterPool`]s
+/// (intended for lifecycle leak verification in tests).
+#[must_use]
+pub fn active_cancel_bridge_count() -> usize {
+    ACTIVE_CANCEL_BRIDGES.load(Ordering::Acquire)
+}
+
+/// RAII guard that cancels a linked child token when dropped so its cancellation-bridge task
+/// exits deterministically even when an operation finishes naturally without caller cancellation.
+struct CancelLinkGuard {
+    linked: CancellationToken,
+}
+
+impl Drop for CancelLinkGuard {
+    fn drop(&mut self) {
+        self.linked.cancel();
+    }
+}
+
+struct BridgeCounterGuard;
+impl Drop for BridgeCounterGuard {
+    fn drop(&mut self) {
+        ACTIVE_CANCEL_BRIDGES.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// Links `caller_cancel` onto a child of `session_cancel` without leaking a background task:
+/// the bridge exits immediately as soon as EITHER `caller_cancel` OR `linked` cancels.
+fn link_cancellation_detached(
+    session_cancel: &CancellationToken,
+    caller_cancel: CancellationToken,
+) -> CancellationToken {
+    let linked = session_cancel.child_token();
+    let linked_task = linked.clone();
+    ACTIVE_CANCEL_BRIDGES.fetch_add(1, Ordering::AcqRel);
+    tokio::spawn(async move {
+        let _counter_guard = BridgeCounterGuard;
+        tokio::select! {
+            biased;
+            () = caller_cancel.cancelled() => {
+                linked_task.cancel();
+            }
+            () = linked_task.cancelled() => {}
+        }
+    });
+    linked
+}
+
+/// Scoped variant of [`link_cancellation_detached`] returning an RAII [`CancelLinkGuard`] that
+/// cancels `linked` when dropped.
+fn link_cancellation(
+    session_cancel: &CancellationToken,
+    caller_cancel: CancellationToken,
+) -> (CancellationToken, CancelLinkGuard) {
+    let linked = link_cancellation_detached(session_cancel, caller_cancel);
+    let guard = CancelLinkGuard {
+        linked: linked.clone(),
+    };
+    (linked, guard)
+}
+
 /// Fault-isolated concurrent multi-cluster connection pool.
 #[derive(Default)]
 pub struct ClusterPool {
     catalog_contexts: DashMap<ClusterId, ResolvedKubeContext>,
     sessions: DashMap<ClusterId, Arc<ClusterSession>>,
     states: DashMap<ClusterId, ClusterConnectionState>,
+    connect_epochs: DashMap<ClusterId, u64>,
+    connect_cancels: DashMap<ClusterId, (u64, CancellationToken)>,
     ssh_hook: RwLock<Option<Arc<dyn SshTunnelEndpointHook>>>,
     tls_overrides: DashMap<ClusterId, TlsOverrideOptions>,
     rate_limiter: Arc<ApiRateLimiter>,
@@ -306,7 +372,7 @@ impl ClusterPool {
     }
 
     /// Configures or clears a per-cluster custom CA bundle file path override (`F-01.8`),
-    /// preserving any other existing [`TlsOverrideOptions`] flags for the cluster.
+    /// atomically preserving any other existing [`TlsOverrideOptions`] flags for the cluster.
     pub fn set_cluster_ca_bundle_path(
         &self,
         cluster_id: &ClusterId,
@@ -314,13 +380,13 @@ impl ClusterPool {
     ) {
         match ca_bundle_path.filter(|p| !p.as_os_str().is_empty()) {
             Some(path) => {
-                let mut opts = self
-                    .tls_overrides
-                    .get(cluster_id)
-                    .map(|r| r.value().clone())
-                    .unwrap_or_default();
-                opts.ca_bundle_path = Some(path);
-                self.tls_overrides.insert(cluster_id.clone(), opts);
+                self.tls_overrides
+                    .entry(cluster_id.clone())
+                    .and_modify(|opts| opts.ca_bundle_path = Some(path.clone()))
+                    .or_insert_with(|| TlsOverrideOptions {
+                        ca_bundle_path: Some(path),
+                        ..TlsOverrideOptions::default()
+                    });
             }
             None => {
                 if let Some(mut entry) = self.tls_overrides.get_mut(cluster_id) {
@@ -392,6 +458,44 @@ impl ClusterPool {
         Ok(contexts)
     }
 
+    fn begin_connect_attempt(
+        &self,
+        cluster_id: &ClusterId,
+        caller_cancel: CancellationToken,
+    ) -> (u64, CancellationToken, CancelLinkGuard) {
+        let epoch = {
+            let mut entry = self.connect_epochs.entry(cluster_id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1).max(1);
+            *entry
+        };
+        let attempt_cancel = CancellationToken::new();
+        if let Some((_, prev)) = self
+            .connect_cancels
+            .insert(cluster_id.clone(), (epoch, attempt_cancel.clone()))
+        {
+            prev.cancel();
+        }
+        let (linked, guard) = link_cancellation(&attempt_cancel, caller_cancel);
+        (epoch, linked, guard)
+    }
+
+    fn clear_connect_cancel_if_epoch(&self, cluster_id: &ClusterId, epoch: u64) {
+        self.connect_cancels
+            .remove_if(cluster_id, |_, (e, _)| *e == epoch);
+    }
+
+    fn set_state_if_epoch_current(
+        &self,
+        cluster_id: &ClusterId,
+        epoch: u64,
+        state: ClusterConnectionState,
+    ) {
+        let guard = self.connect_epochs.get(cluster_id);
+        if guard.as_deref() == Some(&epoch) {
+            self.states.insert(cluster_id.clone(), state);
+        }
+    }
+
     /// Connects a cluster directly from an explicit [`kube::Config`] (ideal for tests, `fakekube`,
     /// or custom proxy/TLS configurations), refreshing API discovery immediately.
     pub async fn connect_with_kube_config(
@@ -399,8 +503,31 @@ impl ClusterPool {
         cluster_id: ClusterId,
         kube_config: kube::Config,
     ) -> Result<Arc<ClusterSession>, AppError> {
-        self.connect_with_kube_config_and_tunnel(cluster_id, kube_config, None)
+        self.connect_with_kube_config_cancellable(cluster_id, kube_config, CancellationToken::new())
             .await
+    }
+
+    /// Cancellable variant of [`Self::connect_with_kube_config`] guarded by per-cluster connect
+    /// epochs so a concurrent [`Self::disconnect`] cancels and tears down the in-flight session.
+    pub async fn connect_with_kube_config_cancellable(
+        &self,
+        cluster_id: ClusterId,
+        kube_config: kube::Config,
+        cancel: CancellationToken,
+    ) -> Result<Arc<ClusterSession>, AppError> {
+        let (epoch, attempt_cancel, _cancel_guard) =
+            self.begin_connect_attempt(&cluster_id, cancel);
+        let res = self
+            .connect_with_kube_config_and_tunnel(
+                cluster_id.clone(),
+                kube_config,
+                None,
+                epoch,
+                attempt_cancel,
+            )
+            .await;
+        self.clear_connect_cancel_if_epoch(&cluster_id, epoch);
+        res
     }
 
     async fn connect_with_kube_config_and_tunnel(
@@ -408,10 +535,17 @@ impl ClusterPool {
         cluster_id: ClusterId,
         kube_config: kube::Config,
         ssh_tunnel: Option<SshTunnelHandle>,
+        epoch: u64,
+        cancel: CancellationToken,
     ) -> Result<Arc<ClusterSession>, AppError> {
         ensure_rustls_provider();
-        self.states
-            .insert(cluster_id.clone(), ClusterConnectionState::Connecting);
+        if cancel.is_cancelled() {
+            if let Some(handle) = ssh_tunnel {
+                handle.stop().await;
+            }
+            return Err(AppError::cancelled());
+        }
+        self.set_state_if_epoch_current(&cluster_id, epoch, ClusterConnectionState::Connecting);
         let server_url = kube_config.cluster_url.to_string();
         let ca_b64 = extract_ca_pem_base64(&kube_config);
         let client = match Client::try_from(kube_config) {
@@ -421,8 +555,9 @@ impl ClusterPool {
                     handle.stop().await;
                 }
                 let mapped = map_kube_error(&format!("connect {cluster_id}"), &err);
-                self.states.insert(
-                    cluster_id,
+                self.set_state_if_epoch_current(
+                    &cluster_id,
+                    epoch,
                     ClusterConnectionState::Error(mapped.message.clone()),
                 );
                 return Err(mapped);
@@ -440,37 +575,85 @@ impl ClusterPool {
             session.attach_ssh_tunnel(handle);
         }
 
-        session.rate_limiter.acquire().await;
-        if let Err(err) = session.discovery.refresh(&session.client).await {
+        let acquire_cancelled = tokio::select! {
+            biased;
+            () = cancel.cancelled() => true,
+            () = session.rate_limiter.acquire() => false,
+        };
+        if acquire_cancelled {
             session.shutdown_async().await;
-            let state = if is_sign_in_error(&err) {
-                ClusterConnectionState::SignInNeeded(err.message.clone())
-            } else {
-                ClusterConnectionState::Error(err.message.clone())
-            };
-            self.states.insert(cluster_id, state);
+            return Err(AppError::cancelled());
+        }
+
+        let refresh_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => Err(AppError::cancelled()),
+            res = session.discovery.refresh(&session.client) => res,
+        };
+        if let Err(err) = refresh_res {
+            session.shutdown_async().await;
+            if err.kind != ErrorKind::Cancelled {
+                let state = if is_sign_in_error(&err) {
+                    ClusterConnectionState::SignInNeeded(err.message.clone())
+                } else {
+                    ClusterConnectionState::Error(err.message.clone())
+                };
+                self.set_state_if_epoch_current(&cluster_id, epoch, state);
+            }
             return Err(err);
         }
 
-        if let Some(prev) = self
-            .sessions
-            .insert(cluster_id.clone(), Arc::clone(&session))
-        {
+        // Atomically commit the connected session ONLY if neither `cancel` fired nor
+        // `disconnect()` / a newer `connect()` advanced `connect_epochs`.
+        let replaced = {
+            let epoch_guard = self.connect_epochs.get(&cluster_id);
+            let still_current = !cancel.is_cancelled() && epoch_guard.as_deref() == Some(&epoch);
+            if !still_current {
+                drop(epoch_guard);
+                session.shutdown_async().await;
+                return Err(AppError::cancelled());
+            }
+            let prev = self
+                .sessions
+                .insert(cluster_id.clone(), Arc::clone(&session));
+            self.states
+                .insert(cluster_id.clone(), ClusterConnectionState::Connected);
+            prev
+        };
+        if let Some(prev) = replaced {
             prev.shutdown_async().await;
         }
-        self.states
-            .insert(cluster_id, ClusterConnectionState::Connected);
         Ok(session)
     }
 
     /// Connects a cataloged cluster using an optional [`NetworkProfile`] and proxy credential.
     /// When `network_profile` specifies an SSH bastion tunnel (and is not bypassed by `no_proxy`),
-    /// spawns and attaches the managed [`SshTunnelHandle`] onto the resulting [`ClusterSession`].
+    /// spawns, awaits SOCKS5 TCP readiness, and attaches the managed [`SshTunnelHandle`] onto the
+    /// resulting [`ClusterSession`].
     pub async fn connect_with_profile(
         &self,
         cluster_id: &ClusterId,
         network_profile: Option<&NetworkProfile>,
         proxy_secret: Option<&str>,
+    ) -> Result<Arc<ClusterSession>, AppError> {
+        self.connect_with_profile_cancellable(
+            cluster_id,
+            network_profile,
+            proxy_secret,
+            CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Cancellable variant of [`Self::connect_with_profile`] guarded by per-cluster connect epochs
+    /// so `disconnect()` or caller cancellation during exec preflight, SSH tunnel startup, or API
+    /// discovery tears down all in-flight resources and never resurrects a disconnected session.
+    pub async fn connect_with_profile_cancellable(
+        &self,
+        cluster_id: &ClusterId,
+        network_profile: Option<&NetworkProfile>,
+        proxy_secret: Option<&str>,
+        cancel: CancellationToken,
     ) -> Result<Arc<ClusterSession>, AppError> {
         let ctx = self
             .catalog_contexts
@@ -482,52 +665,99 @@ impl ClusterPool {
                 ))
             })?;
 
-        self.states
-            .insert(cluster_id.clone(), ClusterConnectionState::Connecting);
+        let (epoch, attempt_cancel, _cancel_guard) = self.begin_connect_attempt(cluster_id, cancel);
+        self.set_state_if_epoch_current(cluster_id, epoch, ClusterConnectionState::Connecting);
 
-        if ctx.detected_auth.is_exec_plugin()
-            && let Err(err) = probe_exec_plugin(&ctx, Duration::from_secs(15)).await
-        {
-            let state = if is_sign_in_error(&err) {
-                ClusterConnectionState::SignInNeeded(
-                    err.detail.clone().unwrap_or_else(|| err.message.clone()),
+        let res = async {
+            if ctx.detected_auth.is_exec_plugin()
+                && let Err(err) = wait_for_interactive_exec_plugin(
+                    &ctx,
+                    Duration::from_secs(15),
+                    attempt_cancel.clone(),
+                    |_| {},
                 )
-            } else {
-                ClusterConnectionState::Error(err.message.clone())
+                .await
+            {
+                if err.kind != ErrorKind::Cancelled {
+                    let state = if is_sign_in_error(&err) {
+                        ClusterConnectionState::SignInNeeded(
+                            err.detail.clone().unwrap_or_else(|| err.message.clone()),
+                        )
+                    } else {
+                        ClusterConnectionState::Error(err.message.clone())
+                    };
+                    self.set_state_if_epoch_current(cluster_id, epoch, state);
+                }
+                return Err(err);
+            }
+
+            if attempt_cancel.is_cancelled() {
+                return Err(AppError::cancelled());
+            }
+
+            let hook = self.ssh_hook.read().ok().and_then(|g| g.clone());
+            let tls_override = self
+                .tls_overrides
+                .get(cluster_id)
+                .map(|r| r.value().clone());
+            let (mut kube_cfg, resolved_net) = tokio::select! {
+                biased;
+                () = attempt_cancel.cancelled() => return Err(AppError::cancelled()),
+                res = build_kube_config_with_options(
+                    &ctx,
+                    network_profile,
+                    proxy_secret,
+                    hook.as_ref(),
+                    tls_override.as_ref(),
+                ) => res?,
             };
-            self.states.insert(cluster_id.clone(), state);
-            return Err(err);
-        }
 
-        let hook = self.ssh_hook.read().ok().and_then(|g| g.clone());
-        let tls_override = self
-            .tls_overrides
-            .get(cluster_id)
-            .map(|r| r.value().clone());
-        let (mut kube_cfg, resolved_net) = build_kube_config_with_options(
-            &ctx,
-            network_profile,
-            proxy_secret,
-            hook.as_ref(),
-            tls_override.as_ref(),
-        )
-        .await?;
+            let mut ssh_handle = None;
+            if let Some(net) = resolved_net
+                && !net.bypassed_by_no_proxy
+                && let Some(spec) = net.ssh_tunnel_spec
+            {
+                if attempt_cancel.is_cancelled() {
+                    return Err(AppError::cancelled());
+                }
+                let (proxy_uri, handle) = match hook.as_ref() {
+                    Some(h) => h.open_tunnel(&spec)?,
+                    None => DefaultSshTunnelHook.open_tunnel(&spec)?,
+                };
+                if let Some(ref h) = handle
+                    && let Err(err) = h
+                        .wait_until_ready(DEFAULT_SSH_TUNNEL_READY_TIMEOUT, attempt_cancel.clone())
+                        .await
+                {
+                    if let Some(h_owned) = handle {
+                        h_owned.stop().await;
+                    }
+                    if err.kind != ErrorKind::Cancelled {
+                        self.set_state_if_epoch_current(
+                            cluster_id,
+                            epoch,
+                            ClusterConnectionState::Error(err.message.clone()),
+                        );
+                    }
+                    return Err(err);
+                }
+                kube_cfg.proxy_url = Some(proxy_uri);
+                ssh_handle = handle;
+            }
 
-        let mut ssh_handle = None;
-        if let Some(net) = resolved_net
-            && !net.bypassed_by_no_proxy
-            && let Some(spec) = net.ssh_tunnel_spec
-        {
-            let (proxy_uri, handle) = match hook.as_ref() {
-                Some(h) => h.open_tunnel(&spec)?,
-                None => DefaultSshTunnelHook.open_tunnel(&spec)?,
-            };
-            kube_cfg.proxy_url = Some(proxy_uri);
-            ssh_handle = handle;
-        }
-
-        self.connect_with_kube_config_and_tunnel(cluster_id.clone(), kube_cfg, ssh_handle)
+            self.connect_with_kube_config_and_tunnel(
+                cluster_id.clone(),
+                kube_cfg,
+                ssh_handle,
+                epoch,
+                attempt_cancel,
+            )
             .await
+        }
+        .await;
+
+        self.clear_connect_cancel_if_epoch(cluster_id, epoch);
+        res
     }
 
     /// Connects a cataloged cluster (preserving the Phase 2 `ClusterPool::connect` signature).
@@ -536,9 +766,17 @@ impl ClusterPool {
         Ok(())
     }
 
-    /// Disconnects a cluster, cancelling all active watches, port-forwards, and cleanly
-    /// terminating any managed SSH bastion tunnel process.
+    /// Disconnects a cluster, advancing its connect epoch and cancelling any in-flight connect
+    /// attempt, all active watches, port-forwards, and cleanly terminating any managed SSH bastion
+    /// tunnel process.
     pub async fn disconnect(&self, cluster_id: &ClusterId) -> Result<(), AppError> {
+        {
+            let mut entry = self.connect_epochs.entry(cluster_id.clone()).or_insert(0);
+            *entry = entry.wrapping_add(1).max(1);
+        }
+        if let Some((_, (_, cancel))) = self.connect_cancels.remove(cluster_id) {
+            cancel.cancel();
+        }
         if let Some((_, session)) = self.sessions.remove(cluster_id) {
             session.shutdown_async().await;
         }
@@ -917,17 +1155,17 @@ impl ClusterPool {
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
         let session = self.session(&spec.cluster_id)?;
-        let linked_cancel = session.cancel.child_token();
-        tokio::spawn({
-            let linked = linked_cancel.clone();
-            async move {
-                cancel.cancelled().await;
-                linked.cancel();
-            }
-        });
+        let linked_cancel = link_cancellation_detached(&session.cancel, cancel);
+        let exit_token = linked_cancel.clone();
         let _bound = session
             .port_forwards
-            .start(session.client.clone(), spec, updates, linked_cancel)
+            .start_with_exit_token(
+                session.client.clone(),
+                spec,
+                updates,
+                linked_cancel,
+                Some(exit_token),
+            )
             .await?;
         Ok(())
     }
@@ -963,21 +1201,16 @@ impl ClusterPool {
         cancel: CancellationToken,
     ) -> Result<WatchKey, AppError> {
         let session = self.session(cluster_id)?;
-        let linked = session.cancel.child_token();
-        tokio::spawn({
-            let linked = linked.clone();
-            async move {
-                cancel.cancelled().await;
-                linked.cancel();
-            }
-        });
-        Ok(session.watches.start_watch(
+        let linked = link_cancellation_detached(&session.cancel, cancel);
+        let exit_token = linked.clone();
+        Ok(session.watches.start_watch_with_exit_token(
             session.client.clone(),
             &session.discovery,
             kind,
             namespace,
             tx,
             linked,
+            Some(exit_token),
         ))
     }
 
@@ -1245,14 +1478,7 @@ impl ClusterPool {
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
         let session = self.session(&spec.cluster_id)?;
-        let linked = session.cancel.child_token();
-        tokio::spawn({
-            let linked = linked.clone();
-            async move {
-                cancel.cancelled().await;
-                linked.cancel();
-            }
-        });
+        let (linked, _cancel_guard) = link_cancellation(&session.cancel, cancel);
         stream_logs(session.client.clone(), &session.discovery, spec, tx, linked).await
     }
 
@@ -1409,4 +1635,41 @@ fn extract_ca_pem_base64(cfg: &kube::Config) -> Option<String> {
         pem.push_str("-----END CERTIFICATE-----\n");
     }
     Some(base64_encode(pem.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn set_cluster_ca_bundle_path_preserves_concurrent_tls_override_flags() {
+        let pool = Arc::new(ClusterPool::new());
+        let cid = ClusterId::from("tls-atomic-cluster");
+        pool.set_cluster_tls_override(
+            &cid,
+            Some(TlsOverrideOptions {
+                merge_with_existing_roots: true,
+                insecure_skip_tls_verify: Some(true),
+                ..TlsOverrideOptions::default()
+            }),
+        );
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for idx in 0..32 {
+            let p = Arc::clone(&pool);
+            let c = cid.clone();
+            tasks.spawn(async move {
+                p.set_cluster_ca_bundle_path(
+                    &c,
+                    Some(PathBuf::from(format!("/etc/certs/ca-{idx}.pem"))),
+                );
+            });
+        }
+        while tasks.join_next().await.is_some() {}
+
+        let final_opts = pool.cluster_tls_override(&cid).expect("override present");
+        assert!(final_opts.merge_with_existing_roots);
+        assert_eq!(final_opts.insecure_skip_tls_verify, Some(true));
+        assert!(final_opts.ca_bundle_path.is_some());
+    }
 }
