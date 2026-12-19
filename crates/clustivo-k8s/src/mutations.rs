@@ -6,6 +6,7 @@
 //! and opt-in path-sanitized container file listing/reading.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use clustivo_types::{
     AppError, ContainerFileContent, ContainerFileEntry, DrainPdbRisk, ErrorKind, MemoryBytes,
@@ -35,6 +36,8 @@ pub const SSA_FIELD_MANAGER: &str = "clustivo";
 
 /// Upper cap (1 MiB) for opt-in container file reads via `exec`.
 pub const MAX_CONTAINER_FILE_READ_BYTES: usize = 1024 * 1024;
+/// Bounded timeout for non-interactive container file listing/reading via `exec` (`SEC-21`).
+pub const CONTAINER_FILE_EXEC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONTAINER_LIST_OUTPUT_BYTES: usize = 512 * 1024;
 const DEFAULT_INGRESS_CLASS_ANNOTATION: &str = "ingressclass.kubernetes.io/is-default-class";
 const DEFAULT_STORAGE_CLASS_ANNOTATION: &str = "storageclass.kubernetes.io/is-default-class";
@@ -1148,6 +1151,36 @@ pub async fn patch_secret_data(
     decode_secret_data_map(&json)
 }
 
+fn is_valid_rfc1123_dns_label(label: &str) -> bool {
+    let bytes = label.as_bytes();
+    if bytes.is_empty() || bytes.len() > 63 {
+        return false;
+    }
+    let is_alnum = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    if !is_alnum(bytes[0]) || !is_alnum(bytes[bytes.len() - 1]) {
+        return false;
+    }
+    bytes.iter().all(|&b| is_alnum(b) || b == b'-')
+}
+
+fn validate_rfc1123_dns_label(field: &str, value: &str) -> Result<(), AppError> {
+    if !is_valid_rfc1123_dns_label(value) {
+        return Err(AppError::validation(format!(
+            "invalid {field} `{value}`: must be a valid RFC 1123 DNS label (`[a-z0-9-]`, max 63 chars)"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rfc1123_dns_subdomain(field: &str, value: &str) -> Result<(), AppError> {
+    if value.is_empty() || value.len() > 253 || !value.split('.').all(is_valid_rfc1123_dns_label) {
+        return Err(AppError::validation(format!(
+            "invalid {field} `{value}`: must be a valid RFC 1123 DNS subdomain (`[a-z0-9.-]`, max 253 chars)"
+        )));
+    }
+    Ok(())
+}
+
 /// Requests a short-lived ServiceAccount bearer token via `authentication.k8s.io/v1` `TokenRequest`
 /// (`POST /api/v1/namespaces/{ns}/serviceaccounts/{sa}/token`) and renders a self-contained
 /// read-only kubeconfig YAML targeting `server_url`.
@@ -1160,11 +1193,8 @@ pub async fn export_service_account_kubeconfig(
     service_account: &str,
     expiration_seconds: u64,
 ) -> Result<String, AppError> {
-    if namespace.trim().is_empty() || service_account.trim().is_empty() {
-        return Err(AppError::validation(
-            "namespace and service_account must be non-empty",
-        ));
-    }
+    validate_rfc1123_dns_label("namespace", namespace)?;
+    validate_rfc1123_dns_subdomain("service_account", service_account)?;
     let clamped_exp = expiration_seconds.clamp(600, 31_536_000);
     let uri = format!("/api/v1/namespaces/{namespace}/serviceaccounts/{service_account}/token");
     let body = serde_json::to_vec(&json!({
@@ -1239,7 +1269,7 @@ pub async fn export_service_account_kubeconfig(
 }
 
 /// Strictly validates and normalizes an absolute container path for opt-in file browser helpers,
-/// rejecting traversal (`..`), NUL/control characters, and non-absolute paths.
+/// rejecting traversal (`..`), backslashes (`\`), NUL/control characters, and non-absolute paths.
 pub fn sanitize_container_path(raw: &str) -> Result<String, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1248,6 +1278,11 @@ pub fn sanitize_container_path(raw: &str) -> Result<String, AppError> {
     if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
         return Err(AppError::validation(
             "container path contains forbidden control characters",
+        ));
+    }
+    if trimmed.contains('\\') {
+        return Err(AppError::validation(
+            "container path must not contain backslashes (`\\`)",
         ));
     }
     if !trimmed.starts_with('/') {
@@ -1277,12 +1312,23 @@ pub fn sanitize_container_path(raw: &str) -> Result<String, AppError> {
 }
 
 /// Opt-in helper listing files inside a running Pod container via non-interactive `exec_pod`
-/// (`ls -la -- <sanitized_path>`) with strictly bounded output capture.
+/// (`ls -la -- <sanitized_path>`) with strictly bounded output capture and execution timeout.
 pub async fn list_container_files(
     client: &Client,
     key: &ObjectKey,
     container: &str,
     path: &str,
+) -> Result<Vec<ContainerFileEntry>, AppError> {
+    list_container_files_with_timeout(client, key, container, path, CONTAINER_FILE_EXEC_TIMEOUT)
+        .await
+}
+
+async fn list_container_files_with_timeout(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+    timeout: Duration,
 ) -> Result<Vec<ContainerFileEntry>, AppError> {
     if key.kind.kind != "Pod" {
         return Err(AppError::validation(format!(
@@ -1317,16 +1363,31 @@ pub async fn list_container_files(
         stderr: true,
     };
 
-    let mut session = exec_pod(client, &opts).await?;
-    let stdout_bytes = match session.take_stdout() {
-        Some(mut reader) => read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES).await,
-        None => Vec::new(),
-    };
-    let stderr_bytes = match session.take_stderr() {
-        Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-        None => Vec::new(),
-    };
-    drop(session.join().await);
+    let (stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, async {
+        let mut session = exec_pod(client, &opts).await?;
+        let stdout_bytes = match session.take_stdout() {
+            Some(mut reader) => {
+                read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES).await
+            }
+            None => Vec::new(),
+        };
+        let stderr_bytes = match session.take_stderr() {
+            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+            None => Vec::new(),
+        };
+        drop(session.join().await);
+        Ok::<(Vec<u8>, Vec<u8>), AppError>((stdout_bytes, stderr_bytes))
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!(
+                "container file listing timed out after {}ms for `{sanitized}`",
+                timeout.as_millis()
+            ),
+        )
+    })??;
 
     if stdout_bytes.is_empty() && !stderr_bytes.is_empty() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
@@ -1344,13 +1405,32 @@ pub async fn list_container_files(
 
 /// Opt-in helper reading a bounded prefix of a file inside a running Pod container via
 /// non-interactive `exec_pod` (`cat -- <sanitized_path>`), strictly capping memory at
-/// `max_bytes.clamp(1, MAX_CONTAINER_FILE_READ_BYTES)`.
+/// `max_bytes.clamp(1, MAX_CONTAINER_FILE_READ_BYTES)` and enforcing a bounded execution timeout.
 pub async fn read_container_file(
     client: &Client,
     key: &ObjectKey,
     container: &str,
     path: &str,
     max_bytes: usize,
+) -> Result<ContainerFileContent, AppError> {
+    read_container_file_with_timeout(
+        client,
+        key,
+        container,
+        path,
+        max_bytes,
+        CONTAINER_FILE_EXEC_TIMEOUT,
+    )
+    .await
+}
+
+async fn read_container_file_with_timeout(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+    max_bytes: usize,
+    timeout: Duration,
 ) -> Result<ContainerFileContent, AppError> {
     if key.kind.kind != "Pod" {
         return Err(AppError::validation(format!(
@@ -1381,23 +1461,36 @@ pub async fn read_container_file(
         stderr: true,
     };
 
-    let mut session = exec_pod(client, &opts).await?;
-    let mut raw = match session.take_stdout() {
-        Some(mut reader) => read_stream_bounded(&mut reader, limit + 1).await,
-        None => Vec::new(),
-    };
-    let stderr_bytes = match session.take_stderr() {
-        Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-        None => Vec::new(),
-    };
+    let (raw, stderr_bytes, truncated) = tokio::time::timeout(timeout, async {
+        let mut session = exec_pod(client, &opts).await?;
+        let mut raw = match session.take_stdout() {
+            Some(mut reader) => read_stream_bounded(&mut reader, limit + 1).await,
+            None => Vec::new(),
+        };
+        let stderr_bytes = match session.take_stderr() {
+            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+            None => Vec::new(),
+        };
 
-    let truncated = raw.len() > limit;
-    if truncated {
-        raw.truncate(limit);
-        session.abort();
-    } else {
-        drop(session.join().await);
-    }
+        let truncated = raw.len() > limit;
+        if truncated {
+            raw.truncate(limit);
+            session.abort();
+        } else {
+            drop(session.join().await);
+        }
+        Ok::<(Vec<u8>, Vec<u8>, bool), AppError>((raw, stderr_bytes, truncated))
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!(
+                "container file read timed out after {}ms for `{sanitized}`",
+                timeout.as_millis()
+            ),
+        )
+    })??;
 
     if raw.is_empty() && !stderr_bytes.is_empty() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
@@ -1611,5 +1704,137 @@ lrwxrwxrwx 1 root root   11 Jan 10 12:02 current -> nginx.conf
         assert!(!entries[1].is_dir);
         assert_eq!(entries[1].size_bytes, 512);
         assert_eq!(entries[2].name, "current");
+    }
+
+    #[tokio::test]
+    async fn export_sa_kubeconfig_rejects_path_traversal_in_namespace_or_sa_name() {
+        crate::error::ensure_rustls_provider();
+        let cfg = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let client = Client::try_from(cfg).unwrap();
+
+        for bad in [
+            "",
+            "../kube-system",
+            "default/../../secrets",
+            "default\\evil",
+            "default?foo=bar",
+            "default#frag",
+            "default space",
+            "default\nnewline",
+            "UPPER",
+            "-leading-dash",
+            "trailing-dash-",
+            "a..b",
+        ] {
+            let err_ns = export_service_account_kubeconfig(
+                &client,
+                "prod",
+                "https://api.example:6443",
+                None,
+                bad,
+                "deployer",
+                3600,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err_ns.kind,
+                ErrorKind::Validation,
+                "expected Validation error for namespace `{bad:?}`"
+            );
+
+            let err_sa = export_service_account_kubeconfig(
+                &client,
+                "prod",
+                "https://api.example:6443",
+                None,
+                "default",
+                bad,
+                3600,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(
+                err_sa.kind,
+                ErrorKind::Validation,
+                "expected Validation error for service_account `{bad:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn container_path_rejects_backslash_and_traversal() {
+        for bad in [
+            r"/tmp/..\evil.bat",
+            r"/..\..\..\Windows\Startup\evil.bat",
+            r"/var/log\app.log",
+            "/etc/../shadow",
+            "/tmp/a\0b",
+            "/tmp/a\nb",
+        ] {
+            assert!(
+                sanitize_container_path(bad).is_err(),
+                "expected sanitize_container_path to reject `{bad:?}`"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn container_file_browser_enforces_exec_timeout() {
+        crate::error::ensure_rustls_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Accept TCP connections and stall forever without writing any response.
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+
+        let mut cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        cfg.default_retry = false;
+        let client = Client::try_from(cfg).unwrap();
+        let key = ObjectKey {
+            cluster_id: clustivo_types::ClusterId::from("test"),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("default".to_owned()),
+            name: "app-0".to_owned(),
+            uid: clustivo_types::ResourceUid::new("uid-1"),
+        };
+
+        let list_err = list_container_files_with_timeout(
+            &client,
+            &key,
+            "app",
+            "/etc",
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            list_err.message.contains("timed out"),
+            "expected timeout error, got: {}",
+            list_err.message
+        );
+
+        let read_err = read_container_file_with_timeout(
+            &client,
+            &key,
+            "app",
+            "/etc/hosts",
+            1024,
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            read_err.message.contains("timed out"),
+            "expected timeout error, got: {}",
+            read_err.message
+        );
+
+        stall_task.abort();
     }
 }

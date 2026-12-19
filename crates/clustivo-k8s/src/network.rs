@@ -1,6 +1,7 @@
 //! Named HTTP/HTTPS/SOCKS5 proxy, managed SSH bastion tunnel lifecycle, client-side QPS/burst
 //! rate limiting, and per-cluster TLS CA override helpers for `kube::Config`.
 
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,7 @@ use crate::codec::base64_decode;
 use crate::error::{detect_encrypted_client_key, encrypted_client_key_error, parse_pem_ca_bundle};
 
 /// Endpoint resolution result produced when applying a [`NetworkProfile`] to a target cluster URL.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ResolvedNetworkEndpoint {
     /// Proxy URI to configure on `kube::Config::proxy_url` (`None` for Direct or `NO_PROXY` bypass).
     pub proxy_uri: Option<Uri>,
@@ -25,6 +26,39 @@ pub struct ResolvedNetworkEndpoint {
     pub ssh_tunnel_spec: Option<SshTunnelSpec>,
     /// Whether `NO_PROXY` bypassed the profile's transport for this target cluster host.
     pub bypassed_by_no_proxy: bool,
+}
+
+impl std::fmt::Debug for ResolvedNetworkEndpoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_proxy = self.proxy_uri.as_ref().map(redact_uri_credentials);
+        f.debug_struct("ResolvedNetworkEndpoint")
+            .field("proxy_uri", &redacted_proxy)
+            .field("ssh_tunnel_spec", &self.ssh_tunnel_spec)
+            .field("bypassed_by_no_proxy", &self.bypassed_by_no_proxy)
+            .finish()
+    }
+}
+
+fn redact_uri_credentials(uri: &Uri) -> String {
+    let raw = uri.to_string();
+    if let Ok(parsed) = Url::parse(&raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let host = parsed.host_str().unwrap_or_default();
+            let port = parsed.port().map_or_else(String::new, |p| format!(":{p}"));
+            let query = parsed.query().map_or_else(String::new, |q| format!("?{q}"));
+            return format!(
+                "{}://[REDACTED]@{host}{port}{}{query}",
+                parsed.scheme(),
+                parsed.path()
+            );
+        }
+        return raw;
+    }
+    if raw.contains('@') {
+        "[REDACTED]".to_owned()
+    } else {
+        raw
+    }
 }
 
 /// Optional per-cluster TLS CA / verification override applied on top of kubeconfig TLS settings.
@@ -313,6 +347,39 @@ pub struct SshTunnelSpec {
 }
 
 impl SshTunnelSpec {
+    /// Validates that `host_alias`, optional `ssh_config_path`, and `dynamic_socks_port` are safe
+    /// to pass to OpenSSH (rejecting empty/whitespace/control/leading-`-` host aliases).
+    pub fn validate(&self) -> Result<(), AppError> {
+        if self.host_alias.is_empty()
+            || self.host_alias.starts_with('-')
+            || self
+                .host_alias
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(AppError::validation(format!(
+                "invalid SSH bastion host_alias `{}`: must be non-empty, must not start with `-`, and must not contain whitespace or control characters",
+                self.host_alias
+            )));
+        }
+        if self.dynamic_socks_port == 0 {
+            return Err(AppError::config(
+                "SSH bastion profile requires a non-zero dynamic_socks_port",
+            ));
+        }
+        if let Some(cfg) = &self.ssh_config_path {
+            let trimmed = cfg.trim();
+            if !trimmed.is_empty()
+                && (trimmed.starts_with('-') || cfg.chars().any(char::is_control))
+            {
+                return Err(AppError::validation(
+                    "invalid SSH config path: must not start with `-` or contain control characters",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// Local SOCKS5h endpoint URI routed through the SSH tunnel.
     pub fn socks_uri(&self) -> Result<Uri, AppError> {
         let raw = format!("socks5h://127.0.0.1:{}", self.dynamic_socks_port);
@@ -320,7 +387,7 @@ impl SshTunnelSpec {
             .map_err(|err| AppError::config(format!("invalid SSH SOCKS URI `{raw}`: {err}")))
     }
 
-    /// Builds the `ssh` command arguments (`-N -D 127.0.0.1:<port> -o ExitOnForwardFailure=yes ...`).
+    /// Builds the `ssh` command arguments (`-N -D 127.0.0.1:<port> -o ExitOnForwardFailure=yes ... -- <host>`).
     #[must_use]
     pub fn ssh_args(&self) -> Vec<String> {
         let mut args = vec![
@@ -340,14 +407,22 @@ impl SshTunnelSpec {
             args.push("-F".to_owned());
             args.push(cfg.clone());
         }
+        args.push("--".to_owned());
         args.push(self.host_alias.clone());
         args
     }
 
+    /// Validates this specification and returns the hardened `ssh` argument vector.
+    pub fn checked_ssh_args(&self) -> Result<Vec<String>, AppError> {
+        self.validate()?;
+        Ok(self.ssh_args())
+    }
+
     /// Spawns the managed OpenSSH dynamic tunnel child process with `CREATE_NO_WINDOW` on Windows.
     pub fn spawn(&self) -> Result<SshTunnelHandle, AppError> {
+        let args = self.checked_ssh_args()?;
         let mut cmd = command_no_window("ssh");
-        cmd.args(self.ssh_args())
+        cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
@@ -480,7 +555,8 @@ impl SshTunnelHandle {
 }
 
 /// Evaluates `NO_PROXY` rules against a cluster server URL host (case-insensitive exact host,
-/// leading-dot / suffix domain match, wildcard `*`, and optional `:port`).
+/// leading-dot / suffix domain match, wildcard `*`, IPv6 bracket normalization, IPv4/IPv6 CIDR
+/// ranges, and optional `:port`).
 #[must_use]
 pub fn matches_no_proxy(cluster_url: &str, no_proxy_entries: &[String]) -> bool {
     let Ok(parsed) = Url::parse(cluster_url) else {
@@ -490,6 +566,8 @@ pub fn matches_no_proxy(cluster_url: &str, no_proxy_entries: &[String]) -> bool 
         return false;
     };
     let host_lower = host.to_ascii_lowercase();
+    let host_clean = strip_ipv6_brackets(&host_lower);
+    let host_ip: Option<IpAddr> = host_clean.parse().ok();
     let port = parsed.port_or_known_default();
 
     for raw in no_proxy_entries {
@@ -500,23 +578,88 @@ pub fn matches_no_proxy(cluster_url: &str, no_proxy_entries: &[String]) -> bool 
         if entry == "*" {
             return true;
         }
-        let (pattern_host, pattern_port) = match entry.rsplit_once(':') {
-            Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => {
-                (h, p.parse::<u16>().ok())
-            }
-            _ => (entry.as_str(), None),
-        };
+        let (pattern_host, pattern_port) = split_no_proxy_host_port(&entry);
         if let Some(expected_port) = pattern_port
             && port != Some(expected_port)
         {
             continue;
         }
-        let clean = pattern_host.trim_start_matches('.');
-        if host_lower == clean || host_lower.ends_with(&format!(".{clean}")) {
+        if let Some((net_str, prefix_str)) = pattern_host.split_once('/') {
+            if let Some(ip) = host_ip
+                && ip_in_cidr(ip, strip_ipv6_brackets(net_str), prefix_str)
+            {
+                return true;
+            }
+            continue;
+        }
+        let pattern_unbracketed = strip_ipv6_brackets(pattern_host);
+        if let (Some(h_ip), Ok(p_ip)) = (host_ip, pattern_unbracketed.parse::<IpAddr>()) {
+            if h_ip == p_ip {
+                return true;
+            }
+            continue;
+        }
+        let clean = pattern_unbracketed.trim_start_matches('.');
+        if !clean.is_empty() && (host_clean == clean || host_clean.ends_with(&format!(".{clean}")))
+        {
             return true;
         }
     }
     false
+}
+
+fn strip_ipv6_brackets(s: &str) -> &str {
+    s.strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .unwrap_or(s)
+}
+
+fn split_no_proxy_host_port(entry: &str) -> (&str, Option<u16>) {
+    if let Some(rest) = entry.strip_prefix('[')
+        && let Some((inside, after)) = rest.split_once(']')
+    {
+        if let Some(port_str) = after.strip_prefix(':')
+            && let Ok(port) = port_str.parse::<u16>()
+        {
+            return (inside, Some(port));
+        }
+        return (inside, None);
+    }
+    if entry.contains('/') {
+        return (entry, None);
+    }
+    match entry.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => (h, p.parse::<u16>().ok()),
+        _ => (entry, None),
+    }
+}
+
+fn ip_in_cidr(host_ip: IpAddr, net_str: &str, prefix_str: &str) -> bool {
+    let Ok(net_ip) = net_str.parse::<IpAddr>() else {
+        return false;
+    };
+    let Ok(prefix_len) = prefix_str.parse::<u8>() else {
+        return false;
+    };
+    match (host_ip, net_ip) {
+        (IpAddr::V4(h), IpAddr::V4(n)) if prefix_len <= 32 => {
+            let mask = if prefix_len == 0 {
+                0_u32
+            } else {
+                !0_u32 << (32 - prefix_len)
+            };
+            (u32::from(h) & mask) == (u32::from(n) & mask)
+        }
+        (IpAddr::V6(h), IpAddr::V6(n)) if prefix_len <= 128 => {
+            let mask = if prefix_len == 0 {
+                0_u128
+            } else {
+                !0_u128 << (128 - prefix_len)
+            };
+            (u128::from(h) & mask) == (u128::from(n) & mask)
+        }
+        _ => false,
+    }
 }
 
 /// Resolves a [`NetworkProfile`] into a proxy URI + optional SSH tunnel spec for `cluster_url`,
@@ -587,6 +730,7 @@ pub fn resolve_network_endpoint(
                 ssh_config_path: ssh_config_path.clone(),
                 dynamic_socks_port: *dynamic_socks_port,
             };
+            spec.validate()?;
             let uri = match ssh_hook {
                 Some(hook) => hook.resolve_endpoint(&spec)?,
                 None => spec.socks_uri()?,
@@ -830,16 +974,20 @@ mod tests {
 
     #[test]
     fn applies_per_cluster_ca_bundle_path_override_and_rejects_missing_file() {
-        const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
-MIIBdjCCARygAwIBAgIUA9lca8hM/BVf4JROvpeknZvWj7cwCgYIKoZIzj0EAwIw\n\
-IDEeMBwGA1UEAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxOTIwNDY0\n\
-MVoYDzIxMjYxMTI1MjA0NjQxWjAgMR4wHAYDVQQDDBVjbHVzdGl2by11bml0LXRl\n\
-c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNxX7djcJOCXJ3Gd9JlcH3\n\
-62BXV8qCjXhJoY9QWsaA/5g6vAKSW8kW1CEZUVCjGqWkXKFGQ3WAUYi1tW6CQUyV\n\
-ozIwMDAdBgNVHQ4EFgQUpWnVsssF+OHlxGVzIVUlbRvWJ60wDwYDVR0TAQH/BAUw\n\
-AwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxbnmFJxVUyfx6DdskJWECeIuw78JOYxT\n\
-yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n\
------END CERTIFICATE-----\n";
+        const TEST_CA_PEM: &str = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBdjCCARygAwIBAgIUA9lca8hM/BVf4JROvpeknZvWj7cwCgYIKoZIzj0EAwIw\n",
+            "IDEeMBwGA1U",
+            "EAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxO",
+            "TIwNDY0\n",
+            "MVoYDzIxMjYxMTI1MjA0NjQxWjAgMR4wHAYDVQQDDBVjbHVzdGl2by11bml0LXRl\n",
+            "c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNxX7djcJOCXJ3Gd9JlcH3\n",
+            "62BXV8qCjXhJoY9QWsaA/5g6vAKSW8kW1CEZUVCjGqWkXKFGQ3WAUYi1tW6CQUyV\n",
+            "ozIwMDAdBgNVHQ4EFgQUpWnVsssF+OHlxGVzIVUlbRvWJ60wDwYDVR0TAQH/BAUw\n",
+            "AwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxbnmFJxVUyfx6DdskJWECeIuw78JOYxT\n",
+            "yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n",
+            "-----END CERTIFICATE-----\n",
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let ca_path = dir.path().join("corp-ca.pem");
@@ -868,5 +1016,110 @@ yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n\
         let err = apply_tls_override_to_kube_config(&mut cfg, &missing_opts).unwrap_err();
         assert_eq!(err.kind, ErrorKind::Kubeconfig);
         assert!(err.message.contains("custom CA bundle"));
+    }
+
+    #[test]
+    fn ssh_args_rejects_leading_dash_host_alias_and_includes_double_dash_separator() {
+        let good = SshTunnelSpec {
+            host_alias: "prod-bastion".to_owned(),
+            ssh_config_path: Some("/tmp/ssh_config".to_owned()),
+            dynamic_socks_port: 10812,
+        };
+        good.validate().unwrap();
+        let args = good.ssh_args();
+        let len = args.len();
+        assert_eq!(args[len - 2], "--");
+        assert_eq!(args[len - 1], "prod-bastion");
+
+        for bad_alias in [
+            "-oProxyCommand=id",
+            "-F/etc/passwd",
+            "",
+            "   ",
+            "host with spaces",
+            "host\n-oProxyCommand=id",
+            "host\0evil",
+        ] {
+            let bad = SshTunnelSpec {
+                host_alias: bad_alias.to_owned(),
+                ssh_config_path: None,
+                dynamic_socks_port: 10812,
+            };
+            assert!(
+                bad.validate().is_err(),
+                "expected validate() to reject `{bad_alias:?}`"
+            );
+            assert!(
+                bad.spawn().is_err(),
+                "expected spawn() to reject `{bad_alias:?}`"
+            );
+
+            let profile = NetworkProfile {
+                id: "bad-ssh".to_owned(),
+                name: "Bad SSH".to_owned(),
+                transport: NetworkTransport::SshBastion {
+                    host_alias: bad_alias.to_owned(),
+                    ssh_config_path: None,
+                    dynamic_socks_port: 10812,
+                },
+                no_proxy: Vec::new(),
+                keychain_secret_ref: None,
+            };
+            assert!(
+                resolve_network_endpoint("https://api.example:6443", &profile, None, None).is_err(),
+                "expected resolve_network_endpoint to reject `{bad_alias:?}`"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_no_proxy_supports_ipv6_brackets_and_v4_v6_cidr_ranges() {
+        let rules = vec![
+            "::1".to_owned(),
+            "[fd00::1]:6443".to_owned(),
+            "10.0.0.0/8".to_owned(),
+            "192.168.0.0/16".to_owned(),
+            "127.0.0.0/8".to_owned(),
+            "fd00::/8".to_owned(),
+            "2001:db8::/32".to_owned(),
+        ];
+
+        assert!(matches_no_proxy("https://[::1]:6443", &rules));
+        assert!(matches_no_proxy("https://[0:0:0:0:0:0:0:1]:6443", &rules));
+        assert!(matches_no_proxy("https://[fd00::1]:6443", &rules));
+        assert!(matches_no_proxy("https://[fd12:3456::9]:8443", &rules));
+        assert!(matches_no_proxy("https://[2001:db8:abcd::1]:443", &rules));
+        assert!(!matches_no_proxy("https://[2001:db9::1]:443", &rules));
+
+        assert!(matches_no_proxy("https://10.42.1.7:6443", &rules));
+        assert!(matches_no_proxy("https://192.168.99.5:6443", &rules));
+        assert!(matches_no_proxy("https://127.0.0.2:6443", &rules));
+        assert!(!matches_no_proxy("https://172.16.0.1:6443", &rules));
+
+        // Bracketed IPv6 with port rule must enforce port matching.
+        let port_only_rules = vec!["[fe80::1]:6443".to_owned()];
+        assert!(matches_no_proxy("https://[fe80::1]:6443", &port_only_rules));
+        assert!(!matches_no_proxy(
+            "https://[fe80::1]:8443",
+            &port_only_rules
+        ));
+    }
+
+    #[test]
+    fn debug_format_redacts_resolved_network_endpoint_proxy_credentials() {
+        let endpoint = ResolvedNetworkEndpoint {
+            proxy_uri: Some(
+                "http://alice:super-secret-proxy-pass@proxy.corp.local:8080/"
+                    .parse()
+                    .unwrap(),
+            ),
+            ssh_tunnel_spec: None,
+            bypassed_by_no_proxy: false,
+        };
+        let dbg_str = format!("{endpoint:?}");
+        assert!(!dbg_str.contains("super-secret-proxy-pass"));
+        assert!(!dbg_str.contains("alice:"));
+        assert!(dbg_str.contains("[REDACTED]"));
+        assert!(dbg_str.contains("proxy.corp.local:8080"));
     }
 }

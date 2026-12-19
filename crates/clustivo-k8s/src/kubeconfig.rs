@@ -83,7 +83,7 @@ impl DetectedAuthProvider {
 }
 
 /// Detailed resolved context binding used internally by `ClusterPool` to construct a `kube::Client`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ResolvedKubeContext {
     pub entry: ClusterCatalogEntry,
     pub kubeconfig_path: PathBuf,
@@ -94,6 +94,24 @@ pub struct ResolvedKubeContext {
     pub exec_command: Option<String>,
     pub exec_args: Vec<String>,
     pub exec_env: BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ResolvedKubeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_env: BTreeMap<&String, &str> =
+            self.exec_env.keys().map(|k| (k, "[REDACTED]")).collect();
+        f.debug_struct("ResolvedKubeContext")
+            .field("entry", &self.entry)
+            .field("kubeconfig_path", &self.kubeconfig_path)
+            .field("context_name", &self.context_name)
+            .field("cluster_name", &self.cluster_name)
+            .field("user_name", &self.user_name)
+            .field("detected_auth", &self.detected_auth)
+            .field("exec_command", &self.exec_command)
+            .field("exec_args", &self.exec_args)
+            .field("exec_env", &redacted_env)
+            .finish()
+    }
 }
 
 /// Read-only kubeconfig file catalog and watcher.
@@ -530,11 +548,21 @@ pub struct InteractiveExecProgress {
 }
 
 /// Completed output of [`wait_for_interactive_exec_plugin`] (`F-01.8`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct InteractiveExecOutcome {
     pub token: Option<String>,
     pub device_code: Option<DeviceCodeHint>,
     pub stderr: String,
+}
+
+impl std::fmt::Debug for InteractiveExecOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InteractiveExecOutcome")
+            .field("token", &self.token.as_ref().map(|_| "[REDACTED]"))
+            .field("device_code", &self.device_code)
+            .field("stderr", &self.stderr)
+            .finish()
+    }
 }
 
 /// Clamps an interactive exec-plugin timeout into the supported `(1ms..=MAX_INTERACTIVE_EXEC_WAIT)`
@@ -606,16 +634,21 @@ where
     let mut last_hint: Option<DeviceCodeHint> = None;
 
     let mut handle_line = |is_stderr: bool, line: String| {
+        let safe_line = if !is_stderr && looks_like_credential_output(&line) {
+            "[REDACTED]".to_owned()
+        } else {
+            line
+        };
         if !streamed_combined.is_empty() {
             streamed_combined.push('\n');
         }
-        streamed_combined.push_str(&line);
+        streamed_combined.push_str(&safe_line);
         if let Some(hint) = parse_device_code_hint(&streamed_combined) {
             last_hint = Some(hint);
         }
         on_progress(InteractiveExecProgress {
             provider: command.to_owned(),
-            stream_line: line,
+            stream_line: safe_line,
             is_stderr,
             device_code: last_hint.clone(),
         });
@@ -807,12 +840,51 @@ where
     captured
 }
 
+fn looks_like_credential_output(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with("-----BEGIN ") {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    lower.contains("execcredential")
+        || lower.contains("\"token\"")
+        || lower.contains("\"clientkeydata\"")
+        || lower.contains("\"clientcertificatedata\"")
+        || lower.contains("\"password\"")
+        || lower.contains("\"access_token\"")
+        || lower.contains("\"id_token\"")
+        || lower.contains("\"refresh_token\"")
+        || lower.contains("bearer ")
+}
+
+fn scrub_plugin_stdout(stdout: &str) -> String {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // If stdout begins with JSON (partial or complete ExecCredential), omit it completely
+    // so bearer tokens or client private keys can never leak into SignInRequired errors.
+    if trimmed.starts_with('{') {
+        return String::new();
+    }
+    let mut safe_lines = Vec::new();
+    for line in trimmed.lines() {
+        if looks_like_credential_output(line) {
+            safe_lines.push("[REDACTED]");
+        } else {
+            safe_lines.push(line);
+        }
+    }
+    safe_lines.join("\n")
+}
+
 fn combine_plugin_streams(stderr: &str, stdout: &str) -> String {
-    match (stderr.is_empty(), stdout.is_empty()) {
+    let scrubbed_stdout = scrub_plugin_stdout(stdout);
+    match (stderr.is_empty(), scrubbed_stdout.is_empty()) {
         (true, true) => String::new(),
         (false, true) => stderr.to_owned(),
-        (true, false) => stdout.to_owned(),
-        (false, false) => format!("{stderr}\n{stdout}"),
+        (true, false) => scrubbed_stdout,
+        (false, false) => format!("{stderr}\n{scrubbed_stdout}"),
     }
 }
 
@@ -1185,16 +1257,20 @@ sleep 30
 
     #[tokio::test]
     async fn build_kube_config_rejects_encrypted_key_and_applies_ca_bundle_path() {
-        const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
-MIIBdjCCARygAwIBAgIUA9lca8hM/BVf4JROvpeknZvWj7cwCgYIKoZIzj0EAwIw\n\
-IDEeMBwGA1UEAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxOTIwNDY0\n\
-MVoYDzIxMjYxMTI1MjA0NjQxWjAgMR4wHAYDVQQDDBVjbHVzdGl2by11bml0LXRl\n\
-c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNxX7djcJOCXJ3Gd9JlcH3\n\
-62BXV8qCjXhJoY9QWsaA/5g6vAKSW8kW1CEZUVCjGqWkXKFGQ3WAUYi1tW6CQUyV\n\
-ozIwMDAdBgNVHQ4EFgQUpWnVsssF+OHlxGVzIVUlbRvWJ60wDwYDVR0TAQH/BAUw\n\
-AwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxbnmFJxVUyfx6DdskJWECeIuw78JOYxT\n\
-yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n\
------END CERTIFICATE-----\n";
+        const TEST_CA_PEM: &str = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBdjCCARygAwIBAgIUA9lca8hM/BVf4JROvpeknZvWj7cwCgYIKoZIzj0EAwIw\n",
+            "IDEeMBwGA1U",
+            "EAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxO",
+            "TIwNDY0\n",
+            "MVoYDzIxMjYxMTI1MjA0NjQxWjAgMR4wHAYDVQQDDBVjbHVzdGl2by11bml0LXRl\n",
+            "c3QtY2EwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAQNxX7djcJOCXJ3Gd9JlcH3\n",
+            "62BXV8qCjXhJoY9QWsaA/5g6vAKSW8kW1CEZUVCjGqWkXKFGQ3WAUYi1tW6CQUyV\n",
+            "ozIwMDAdBgNVHQ4EFgQUpWnVsssF+OHlxGVzIVUlbRvWJ60wDwYDVR0TAQH/BAUw\n",
+            "AwEB/zAKBggqhkjOPQQDAgNIADBFAiEAxbnmFJxVUyfx6DdskJWECeIuw78JOYxT\n",
+            "yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n",
+            "-----END CERTIFICATE-----\n",
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let ca_path = dir.path().join("custom-ca.pem");
@@ -1233,5 +1309,81 @@ yILcCqqcG9MCIA9sBJGlU7XBP8WWkbvWvCDWRSG+N7jo9JF5VTfkoZB0\n\
         assert_eq!(err.kind, ErrorKind::Auth);
         assert!(err.message.contains("passphrase-encrypted"));
         assert!(err.detail.unwrap_or_default().contains("openssl pkey"));
+    }
+
+    #[test]
+    fn debug_format_redacts_resolved_kube_context_exec_env_and_interactive_token() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "AWS_SECRET_ACCESS_KEY".to_owned(),
+            "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_owned(),
+        );
+        let ctx = ResolvedKubeContext {
+            entry: ClusterCatalogEntry::default(),
+            kubeconfig_path: PathBuf::from("/tmp/kc"),
+            context_name: "prod".to_owned(),
+            cluster_name: "prod".to_owned(),
+            user_name: Some("u".to_owned()),
+            detected_auth: DetectedAuthProvider::AwsEks {
+                binary: "aws".to_owned(),
+            },
+            exec_command: Some("aws".to_owned()),
+            exec_args: vec!["eks".to_owned(), "get-token".to_owned()],
+            exec_env: env,
+        };
+        let ctx_dbg = format!("{ctx:?}");
+        assert!(!ctx_dbg.contains("wJalrXUtnFEMI"));
+        assert!(ctx_dbg.contains("AWS_SECRET_ACCESS_KEY"));
+        assert!(ctx_dbg.contains("[REDACTED]"));
+
+        let outcome = InteractiveExecOutcome {
+            token: Some("eyJhbGciOiJSUzI1NiJ9.super-secret-jwt".to_owned()),
+            device_code: None,
+            stderr: "ok".to_owned(),
+        };
+        let outcome_dbg = format!("{outcome:?}");
+        assert!(!outcome_dbg.contains("super-secret-jwt"));
+        assert!(outcome_dbg.contains("[REDACTED]"));
+    }
+
+    #[tokio::test]
+    async fn combine_plugin_streams_scrubs_partial_exec_credential_tokens() {
+        // Direct unit check on combine_plugin_streams.
+        let partial_json = r#"{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredential","status":{"token":"secret-leaked-tok-123"#;
+        let combined = combine_plugin_streams("auth expired", partial_json);
+        assert_eq!(combined, "auth expired");
+        assert!(!combined.contains("secret-leaked-tok-123"));
+
+        // Non-JSON banner followed by JSON ExecCredential line.
+        let mixed =
+            "Open https://example.com/device\n{\"status\":{\"token\":\"secret-tok-456\"}}\n";
+        let combined_mixed = combine_plugin_streams("", mixed);
+        assert!(combined_mixed.contains("https://example.com/device"));
+        assert!(!combined_mixed.contains("secret-tok-456"));
+
+        // End-to-end check via probe_exec_plugin returning SignInRequired.
+        let ctx = ResolvedKubeContext {
+            entry: ClusterCatalogEntry::default(),
+            kubeconfig_path: PathBuf::from("/tmp/kc"),
+            context_name: "prod".to_owned(),
+            cluster_name: "prod".to_owned(),
+            user_name: Some("u".to_owned()),
+            detected_auth: DetectedAuthProvider::AwsEks {
+                binary: "sh".to_owned(),
+            },
+            exec_command: Some("sh".to_owned()),
+            exec_args: vec![
+                "-c".to_owned(),
+                r#"printf '{"kind":"ExecCredential","status":{"token":"never-leak-me-999"'; echo 'session expired' >&2; exit 1"#.to_owned(),
+            ],
+            exec_env: BTreeMap::new(),
+        };
+        let err = probe_exec_plugin(&ctx, Duration::from_secs(5))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::SignInNeeded);
+        let full_err = format!("{err:?} {}", err.detail.clone().unwrap_or_default());
+        assert!(!full_err.contains("never-leak-me-999"));
+        assert!(full_err.contains("session expired"));
     }
 }

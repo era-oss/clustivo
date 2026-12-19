@@ -5,6 +5,7 @@
 //! restricted to loopback hosts (`127.0.0.1`, `localhost`, `::1`).
 
 use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,16 +35,12 @@ pub async fn run_http_benchmark_for_endpoint(
     cancel: CancellationToken,
 ) -> Result<HttpBenchmarkResult, AppError> {
     let host = local_host.trim();
-    if !is_loopback_host(host) {
-        return Err(AppError::validation(format!(
-            "HTTP benchmark only permits loopback port-forward targets, got `{host}`"
-        )));
-    }
     if local_port == 0 {
         return Err(AppError::validation(
             "HTTP benchmark requires a non-zero bound local port",
         ));
     }
+    let verified_addr = resolve_verified_loopback_addr(host, local_port).await?;
 
     let method = validate_method(&spec.method)?;
     let path = normalize_path(&spec.path)?;
@@ -65,8 +62,7 @@ pub async fn run_http_benchmark_for_endpoint(
         local_port,
         &spec.headers,
     )?);
-    let connect_addr = Arc::new(format_socket_addr(host, local_port));
-    let url = format!("http://{connect_addr}{path}");
+    let url = format!("http://{}{path}", format_socket_addr(host, local_port));
 
     let sem = Arc::new(Semaphore::new(concurrency as usize));
     let started = Instant::now();
@@ -85,7 +81,6 @@ pub async fn run_http_benchmark_for_endpoint(
             },
         };
 
-        let addr = Arc::clone(&connect_addr);
         let req_bytes = Arc::clone(&raw_request);
         let req_cancel = cancel.child_token();
 
@@ -94,7 +89,7 @@ pub async fn run_http_benchmark_for_endpoint(
             let req_start = Instant::now();
             let outcome = tokio::select! {
                 () = req_cancel.cancelled() => Err(()),
-                res = tokio::time::timeout(per_req_timeout, execute_single_http1_request(&addr, &req_bytes)) => {
+                res = tokio::time::timeout(per_req_timeout, execute_single_http1_request(verified_addr, &req_bytes)) => {
                     match res {
                         Ok(Ok(code)) => Ok(code),
                         _ => Err(()),
@@ -152,7 +147,7 @@ pub async fn run_http_benchmark_for_endpoint(
     })
 }
 
-async fn execute_single_http1_request(addr: &str, request_bytes: &[u8]) -> Result<u16, ()> {
+async fn execute_single_http1_request(addr: SocketAddr, request_bytes: &[u8]) -> Result<u16, ()> {
     let mut stream = TcpStream::connect(addr).await.map_err(|_| ())?;
     stream.write_all(request_bytes).await.map_err(|_| ())?;
     stream.flush().await.map_err(|_| ())?;
@@ -218,8 +213,66 @@ async fn execute_single_http1_request(addr: &str, request_bytes: &[u8]) -> Resul
     Ok(code)
 }
 
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]") || host.starts_with("127.")
+async fn resolve_verified_loopback_addr(host: &str, port: u16) -> Result<SocketAddr, AppError> {
+    if host.is_empty() {
+        return Err(AppError::validation(
+            "HTTP benchmark only permits loopback port-forward targets, got empty host",
+        ));
+    }
+
+    if host.starts_with('[') || host.ends_with(']') {
+        let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+            return Err(AppError::validation(format!(
+                "HTTP benchmark only permits loopback port-forward targets, got malformed bracketed host `{host}`"
+            )));
+        };
+        let ip = inner.parse::<Ipv6Addr>().map_err(|_| {
+            AppError::validation(format!(
+                "HTTP benchmark only permits loopback port-forward targets, got `{host}`"
+            ))
+        })?;
+        if !ip.is_loopback() {
+            return Err(AppError::validation(format!(
+                "HTTP benchmark only permits loopback port-forward targets, got `{host}`"
+            )));
+        }
+        return Ok(SocketAddr::new(IpAddr::V6(ip), port));
+    }
+
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !ip.is_loopback() {
+            return Err(AppError::validation(format!(
+                "HTTP benchmark only permits loopback port-forward targets, got `{host}`"
+            )));
+        }
+        return Ok(SocketAddr::new(ip, port));
+    }
+
+    if host.eq_ignore_ascii_case("localhost") {
+        let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|err| {
+                AppError::validation(format!(
+                    "HTTP benchmark failed to resolve loopback host `{host}`: {err}"
+                ))
+            })?
+            .collect();
+        if addrs.is_empty() || addrs.iter().any(|addr| !addr.ip().is_loopback()) {
+            return Err(AppError::validation(format!(
+                "HTTP benchmark only permits loopback port-forward targets, `{host}` resolved to a non-loopback address"
+            )));
+        }
+        let chosen = addrs
+            .iter()
+            .copied()
+            .find(SocketAddr::is_ipv4)
+            .unwrap_or(addrs[0]);
+        return Ok(chosen);
+    }
+
+    Err(AppError::validation(format!(
+        "HTTP benchmark only permits loopback port-forward targets, got `{host}`"
+    )))
 }
 
 fn format_socket_addr(host: &str, port: u16) -> String {
@@ -250,8 +303,13 @@ fn validate_method(raw: &str) -> Result<String, AppError> {
 }
 
 fn normalize_path(raw: &str) -> Result<String, AppError> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(AppError::validation(
+            "HTTP benchmark path contains forbidden ASCII control characters",
+        ));
+    }
     let trimmed = raw.trim();
-    if trimmed.contains('\r') || trimmed.contains('\n') || trimmed.contains(' ') {
+    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(AppError::validation(
             "HTTP benchmark path contains invalid whitespace or control characters",
         ));
@@ -263,6 +321,27 @@ fn normalize_path(raw: &str) -> Result<String, AppError> {
     } else {
         Ok(format!("/{trimmed}"))
     }
+}
+
+fn is_rfc9110_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 fn build_http1_request(
@@ -277,15 +356,22 @@ fn build_http1_request(
         "{method} {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: clustivo-bench/0.1\r\nConnection: close\r\n"
     );
     for (k, v) in headers {
-        if k.contains('\r') || k.contains('\n') || v.contains('\r') || v.contains('\n') {
+        if k.is_empty() || !k.bytes().all(is_rfc9110_tchar) {
             return Err(AppError::validation(format!(
-                "HTTP benchmark header `{k}` contains forbidden CR/LF characters"
+                "HTTP benchmark header name `{k}` is not a valid RFC 9110 token"
+            )));
+        }
+        if v.bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0 || (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            return Err(AppError::validation(format!(
+                "HTTP benchmark header `{k}` contains forbidden control characters"
             )));
         }
         if k.eq_ignore_ascii_case("host") || k.eq_ignore_ascii_case("connection") {
             continue;
         }
-        raw.push_str(k.trim());
+        raw.push_str(k);
         raw.push_str(": ");
         raw.push_str(v.trim());
         raw.push_str("\r\n");
@@ -435,5 +521,109 @@ mod tests {
                 .await
                 .unwrap_err();
         assert!(err.message.contains("loopback"));
+    }
+
+    #[tokio::test]
+    async fn benchmark_rejects_127_prefixed_non_ip_hostnames_and_non_loopback_ips() {
+        let spec = HttpBenchmarkSpec {
+            port_forward_id: PortForwardId::new("pf-ssrf"),
+            path: "/".to_owned(),
+            method: "GET".to_owned(),
+            total_requests: 1,
+            concurrency: 1,
+            timeout_ms: 500,
+            headers: BTreeMap::new(),
+        };
+
+        for bad_host in [
+            "127.example.com",
+            "127.0.0.1.nip.io",
+            "127.0.0.1.evil.test",
+            "169.254.169.254",
+            "0.0.0.0",
+            "::",
+            "[::2]",
+            "[127.0.0.1]",
+            "example.com",
+            "",
+        ] {
+            let err =
+                run_http_benchmark_for_endpoint(bad_host, 8080, &spec, CancellationToken::new())
+                    .await
+                    .unwrap_err();
+            assert!(
+                err.message.contains("loopback"),
+                "expected loopback error for `{bad_host}`, got: {}",
+                err.message
+            );
+        }
+
+        // Valid loopback IP literals parse without DNS.
+        assert_eq!(
+            resolve_verified_loopback_addr("127.0.0.2", 8080)
+                .await
+                .unwrap(),
+            SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::new(127, 0, 0, 2)), 8080)
+        );
+        assert_eq!(
+            resolve_verified_loopback_addr("[::1]", 8080).await.unwrap(),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080)
+        );
+        assert_eq!(
+            resolve_verified_loopback_addr("::1", 8080).await.unwrap(),
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080)
+        );
+    }
+
+    #[test]
+    fn benchmark_rejects_control_chars_in_path_and_colon_in_header_name() {
+        for bad_path in [
+            "/ok\tbad",
+            "/ok\0bad",
+            "/ok\r\nX-Injected: 1",
+            "/ok\x0bbad",
+            "/ok\x7fbad",
+            "/has space",
+            "\t/leading-tab",
+        ] {
+            assert!(
+                normalize_path(bad_path).is_err(),
+                "expected normalize_path to reject `{bad_path:?}`"
+            );
+        }
+        assert_eq!(normalize_path("/healthz?a=1").unwrap(), "/healthz?a=1");
+
+        for bad_name in [
+            "",
+            "X-Bad:Colon",
+            "X Bad",
+            "X-Tab\tName",
+            "X-Ctrl\r\nName",
+            "X-Null\0Name",
+            "X(Paren)",
+        ] {
+            let mut headers = BTreeMap::new();
+            headers.insert(bad_name.to_owned(), "ok".to_owned());
+            assert!(
+                build_http1_request("GET", "/", "127.0.0.1", 8080, &headers).is_err(),
+                "expected header name `{bad_name:?}` to be rejected"
+            );
+        }
+
+        for bad_val in ["val\r\nInjected: 1", "val\nline", "val\0nul", "val\x7fdel"] {
+            let mut headers = BTreeMap::new();
+            headers.insert("X-Custom".to_owned(), bad_val.to_owned());
+            assert!(
+                build_http1_request("GET", "/", "127.0.0.1", 8080, &headers).is_err(),
+                "expected header value `{bad_val:?}` to be rejected"
+            );
+        }
+
+        let mut valid_headers = BTreeMap::new();
+        valid_headers.insert("X-Trace-Id".to_owned(), "abc-123".to_owned());
+        let req =
+            build_http1_request("GET", "/healthz", "127.0.0.1", 8080, &valid_headers).unwrap();
+        let req_str = String::from_utf8(req).unwrap();
+        assert!(req_str.contains("X-Trace-Id: abc-123\r\n"));
     }
 }

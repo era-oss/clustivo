@@ -13,13 +13,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::io::ErrorKind as IoErrorKind;
+use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_types::{LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind};
 use serde_json::{Map, Value};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 use crate::cli::{
     HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, LocalManifestSource,
@@ -590,6 +592,34 @@ async fn render_kustomize_dir(
     }
 }
 
+const KUSTOMIZE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_KUSTOMIZE_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+
+async fn read_pipe_capped<R>(pipe: Option<R>, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(mut reader) = pipe else {
+        return Ok((Vec::new(), false));
+    };
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 8192];
+    let cap_plus_one = max_bytes.saturating_add(1);
+    while out.len() < cap_plus_one {
+        let to_read = buf.len().min(cap_plus_one - out.len());
+        let n = reader.read(&mut buf[..to_read]).await?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    let exceeded = out.len() > max_bytes;
+    if exceeded {
+        out.truncate(max_bytes);
+    }
+    Ok((out, exceeded))
+}
+
 async fn run_external_binary(
     binary: &OsStr,
     args: &[String],
@@ -598,7 +628,8 @@ async fn run_external_binary(
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null());
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
 
     if cfg!(target_os = "macos")
         && let Some(path) = resolve_login_shell_path().await
@@ -606,7 +637,7 @@ async fn run_external_binary(
         cmd.env("PATH", path);
     }
 
-    let output = cmd.output().await.map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == IoErrorKind::NotFound {
             HelmCliError::NotInstalled {
                 binary: Path::new(binary).display().to_string(),
@@ -618,13 +649,69 @@ async fn run_external_binary(
         }
     })?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_task =
+        tokio::spawn(
+            async move { read_pipe_capped(stdout_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await },
+        );
+    let stderr_task =
+        tokio::spawn(
+            async move { read_pipe_capped(stderr_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await },
+        );
 
-    if !output.status.success() {
+    let exec_res = tokio::time::timeout(KUSTOMIZE_TIMEOUT, async {
+        let status = child.wait().await.map_err(|err| HelmCliError::Io {
+            message: err.to_string(),
+        })?;
+        let (stdout_bytes, stdout_exceeded) = stdout_task
+            .await
+            .map_err(|err| HelmCliError::Io {
+                message: format!("stdout reader failed: {err}"),
+            })?
+            .map_err(|err| HelmCliError::Io {
+                message: err.to_string(),
+            })?;
+        let (stderr_bytes, stderr_exceeded) = stderr_task
+            .await
+            .map_err(|err| HelmCliError::Io {
+                message: format!("stderr reader failed: {err}"),
+            })?
+            .map_err(|err| HelmCliError::Io {
+                message: err.to_string(),
+            })?;
+        if stdout_exceeded || stderr_exceeded {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "command output exceeded maximum capture limit of {MAX_KUSTOMIZE_OUTPUT_BYTES} bytes"
+                ),
+            });
+        }
+        Ok((status, stdout_bytes, stderr_bytes))
+    })
+    .await;
+
+    let (status, stdout_bytes, stderr_bytes) = match exec_res {
+        Ok(inner) => inner?,
+        Err(_) => {
+            drop(child.start_kill());
+            drop(child.wait().await);
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "command timed out after {}ms",
+                    KUSTOMIZE_TIMEOUT.as_millis()
+                ),
+            });
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+    if !status.success() {
         return Err(HelmCliError::CommandFailed {
             args: args.to_vec(),
-            exit_code: output.status.code(),
+            exit_code: status.code(),
             stderr,
         });
     }
@@ -646,7 +733,11 @@ fn read_plain_yaml_files(canonical_dir: &Path) -> Result<Vec<(String, String)>, 
             message: err.to_string(),
         })?;
         let path = entry.path();
-        if !path.is_file() {
+        let sym_meta = std::fs::symlink_metadata(&path).map_err(|err| HelmCliError::Io {
+            message: format!("failed inspecting `{}`: {err}", path.display()),
+        })?;
+        let file_type = sym_meta.file_type();
+        if file_type.is_dir() {
             continue;
         }
         let Some(ext) = path.extension().and_then(OsStr::to_str) else {
@@ -655,7 +746,25 @@ fn read_plain_yaml_files(canonical_dir: &Path) -> Result<Vec<(String, String)>, 
         if !ext.eq_ignore_ascii_case("yaml") && !ext.eq_ignore_ascii_case("yml") {
             continue;
         }
-        // Prevent symlink escape outside the validated directory.
+        if file_type.is_symlink() {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "refusing to read symlink manifest `{}` in directory `{}`",
+                    path.display(),
+                    canonical_dir.display()
+                ),
+            });
+        }
+        if !file_type.is_file() {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "refusing to read non-regular manifest `{}` in directory `{}`",
+                    path.display(),
+                    canonical_dir.display()
+                ),
+            });
+        }
+        // Confirm resolved path stays inside the validated directory.
         let canonical_file = std::fs::canonicalize(&path).map_err(|err| HelmCliError::Io {
             message: format!("failed resolving `{}`: {err}", path.display()),
         })?;
@@ -677,10 +786,28 @@ fn read_plain_yaml_files(canonical_dir: &Path) -> Result<Vec<(String, String)>, 
     let mut total_bytes: u64 = 0;
 
     for (display_path, canonical_file) in files {
-        let meta = std::fs::metadata(&canonical_file).map_err(|err| HelmCliError::Io {
+        let file = std::fs::File::open(&canonical_file).map_err(|err| HelmCliError::Io {
+            message: format!("failed opening `{}`: {err}", display_path.display()),
+        })?;
+        let fd_meta = file.metadata().map_err(|err| HelmCliError::Io {
             message: err.to_string(),
         })?;
-        total_bytes = total_bytes.saturating_add(meta.len());
+        if !fd_meta.file_type().is_file() {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "refusing to read non-regular manifest `{}`",
+                    display_path.display()
+                ),
+            });
+        }
+        let remaining = MAX_LOCAL_DRIFT_YAML_BYTES.saturating_sub(total_bytes);
+        let mut raw = Vec::new();
+        file.take(remaining.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|err| HelmCliError::Io {
+                message: format!("failed reading `{}`: {err}", display_path.display()),
+            })?;
+        total_bytes = total_bytes.saturating_add(raw.len() as u64);
         if total_bytes > MAX_LOCAL_DRIFT_YAML_BYTES {
             return Err(HelmCliError::Io {
                 message: format!(
@@ -688,8 +815,11 @@ fn read_plain_yaml_files(canonical_dir: &Path) -> Result<Vec<(String, String)>, 
                 ),
             });
         }
-        let content = std::fs::read_to_string(&canonical_file).map_err(|err| HelmCliError::Io {
-            message: format!("failed reading `{}`: {err}", display_path.display()),
+        let content = String::from_utf8(raw).map_err(|err| HelmCliError::Io {
+            message: format!(
+                "failed decoding UTF-8 in `{}`: {err}",
+                display_path.display()
+            ),
         })?;
         let rel = display_path
             .strip_prefix(canonical_dir)

@@ -41,9 +41,12 @@ pub fn project_dynamic_object(
         .and_then(|ts| parse_rfc3339_to_epoch_ms(&ts.0.to_string()))
         .unwrap_or(0);
 
+    let is_secret = kind.group.is_empty() && kind.kind == "Secret";
     let labels: BTreeMap<String, String> = obj.metadata.labels.clone().unwrap_or_default();
-    let annotations: BTreeMap<String, String> =
-        obj.metadata.annotations.clone().unwrap_or_default();
+    let annotations: BTreeMap<String, String> = sanitize_record_annotations(
+        is_secret,
+        obj.metadata.annotations.clone().unwrap_or_default(),
+    );
     let owner_uids: Vec<ResourceUid> = obj
         .metadata
         .owner_references
@@ -88,7 +91,7 @@ pub fn project_dynamic_object(
     populate_kind_specific_fields(kind, obj, &mut record);
 
     // Evaluate CRD additionalPrinterColumns against the full object JSON.
-    if !printer_columns.is_empty() {
+    if !printer_columns.is_empty() && !is_secret {
         let full_value = serde_json::to_value(obj).unwrap_or(Value::Null);
         for col in printer_columns {
             if let Some(rendered) = eval_simple_jsonpath(&full_value, &col.json_path) {
@@ -264,16 +267,58 @@ fn value_to_column_string(val: &Value) -> Option<String> {
     }
 }
 
+const REDACTED_ANNOTATION_VALUE: &str = "[REDACTED]";
+
+fn is_sensitive_secret_annotation_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower == "kubectl.kubernetes.io/last-applied-configuration"
+        || lower.ends_with("/last-applied-configuration")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("passwd")
+        || lower.contains("token")
+        || lower.contains("credential")
+        || lower.contains("private-key")
+        || lower.contains("private_key")
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || lower.contains("apikey")
+        || lower.contains("authorization")
+}
+
+fn sanitize_record_annotations(
+    is_secret: bool,
+    mut annotations: BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if is_secret {
+        for (k, v) in &mut annotations {
+            if is_sensitive_secret_annotation_key(k) {
+                *v = REDACTED_ANNOTATION_VALUE.to_owned();
+            }
+        }
+    }
+    annotations
+}
+
 fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value {
     let mut data = obj.data.clone();
     if kind.group.is_empty() && kind.kind == "Secret" {
-        // Never keep decoded/raw Secret payload values inside list-table summary cache.
+        // Never keep decoded/raw Secret payload values or sensitive annotations inside cache.
         if let Some(map) = data.as_object_mut() {
             if let Some(Value::Object(secret_data)) = map.remove("data") {
                 let keys: Vec<Value> = secret_data.keys().cloned().map(Value::String).collect();
                 map.insert("dataKeys".to_owned(), Value::Array(keys));
             }
             map.remove("stringData");
+            if let Some(Value::Object(meta)) = map.get_mut("metadata")
+                && let Some(Value::Object(anns)) = meta.get_mut("annotations")
+            {
+                for (k, v) in anns.iter_mut() {
+                    if is_sensitive_secret_annotation_key(k) {
+                        *v = Value::String(REDACTED_ANNOTATION_VALUE.to_owned());
+                    }
+                }
+            }
         }
     }
     data
@@ -949,5 +994,89 @@ mod tests {
         assert_eq!(derived.ready_pods, 1);
         assert_eq!(derived.total_pods, 4);
         assert_eq!(derived.total_restarts, 8);
+    }
+
+    #[test]
+    fn project_secret_redacts_last_applied_configuration_in_annotations_and_summary() {
+        let mut annotations = BTreeMap::new();
+        annotations.insert(
+            "kubectl.kubernetes.io/last-applied-configuration".to_owned(),
+            r#"{"apiVersion":"v1","kind":"Secret","data":{"db_pass":"c3VwZXItc2VjcmV0"}}"#
+                .to_owned(),
+        );
+        annotations.insert(
+            "custom.example.io/api-token".to_owned(),
+            "ghp_superSecretTokenValue".to_owned(),
+        );
+        annotations.insert(
+            "meta.helm.sh/release-name".to_owned(),
+            "payments-api".to_owned(),
+        );
+
+        let secret_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("db-creds".to_owned()),
+                namespace: Some("prod".to_owned()),
+                uid: Some("uid-sec-1".to_owned()),
+                annotations: Some(annotations),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "type": "Opaque",
+                "metadata": {
+                    "annotations": {
+                        "kubectl.kubernetes.io/last-applied-configuration": "{\"data\":{\"db_pass\":\"c3VwZXItc2VjcmV0\"}}",
+                        "auth.example.io/password": "plain-password",
+                        "meta.helm.sh/release-name": "payments-api"
+                    }
+                },
+                "data": { "db_pass": "c3VwZXItc2VjcmV0" },
+                "stringData": { "raw": "super-secret" }
+            }),
+        };
+
+        let secret_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+
+        let rec = project_dynamic_object(&ClusterId::from("prod"), &secret_kind, &secret_obj, &[]);
+
+        assert_eq!(
+            rec.annotations
+                .get("kubectl.kubernetes.io/last-applied-configuration")
+                .map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            rec.annotations
+                .get("custom.example.io/api-token")
+                .map(String::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            rec.annotations
+                .get("meta.helm.sh/release-name")
+                .map(String::as_str),
+            Some("payments-api")
+        );
+
+        let summary_str = rec.summary_json.as_ref().unwrap().to_string();
+        assert!(!summary_str.contains("c3VwZXItc2VjcmV0"));
+        assert!(!summary_str.contains("super-secret"));
+        assert!(!summary_str.contains("plain-password"));
+        assert_eq!(
+            rec.summary_json
+                .as_ref()
+                .unwrap()
+                .pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
     }
 }

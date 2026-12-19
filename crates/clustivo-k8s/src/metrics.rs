@@ -28,6 +28,66 @@ use crate::network::{
     apply_tls_override_to_kube_config,
 };
 
+/// Validates that a single Kubernetes API path segment (namespace, service name, node name)
+/// contains no path traversal, separators, query/fragment delimiters, whitespace, or controls.
+fn validate_k8s_path_segment(label: &str, value: &str) -> Result<(), AppError> {
+    if value.is_empty() || value != value.trim() {
+        return Err(AppError::validation(format!(
+            "invalid {label} `{value}`: must be non-empty without leading/trailing whitespace"
+        )));
+    }
+    if value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.contains('/')
+        || value.contains('\\')
+        || value.contains('?')
+        || value.contains('#')
+        || value.contains('%')
+        || value.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(AppError::validation(format!(
+            "invalid {label} `{value}`: contains forbidden path traversal, separator, or control characters"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_k8s_proxy_scheme(scheme: &str) -> Result<(), AppError> {
+    if matches!(scheme, "http" | "https") {
+        Ok(())
+    } else {
+        Err(AppError::validation(format!(
+            "invalid Prometheus API proxy scheme `{scheme}`: expected `http` or `https`"
+        )))
+    }
+}
+
+fn validate_k8s_proxy_path_prefix(path_prefix: &str) -> Result<(), AppError> {
+    if path_prefix.is_empty() {
+        return Ok(());
+    }
+    if !path_prefix.starts_with('/') {
+        return Err(AppError::validation(format!(
+            "invalid Prometheus API proxy path_prefix `{path_prefix}`: non-empty prefix must start with `/`"
+        )));
+    }
+    if path_prefix.contains("..")
+        || path_prefix.contains('\\')
+        || path_prefix.contains('?')
+        || path_prefix.contains('#')
+        || path_prefix.contains('%')
+        || path_prefix
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(AppError::validation(format!(
+            "invalid Prometheus API proxy path_prefix `{path_prefix}`: contains forbidden traversal, query/fragment, whitespace, or control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Discovered in-cluster Prometheus-compatible HTTP service target.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredPrometheusService {
@@ -40,6 +100,15 @@ pub struct DiscoveredPrometheusService {
 }
 
 impl DiscoveredPrometheusService {
+    /// Validates all Kubernetes API Service Proxy path segments, scheme, and path prefix.
+    pub fn validate(&self) -> Result<(), AppError> {
+        validate_k8s_path_segment("namespace", &self.namespace)?;
+        validate_k8s_path_segment("service_name", &self.service_name)?;
+        validate_k8s_proxy_scheme(&self.scheme)?;
+        validate_k8s_proxy_path_prefix(&self.path_prefix)?;
+        Ok(())
+    }
+
     /// Constructs the Kubernetes API Service Proxy base path:
     /// `/api/v1/namespaces/{ns}/services/{scheme}:{svc}:{port}/proxy{prefix}`.
     #[must_use]
@@ -49,6 +118,12 @@ impl DiscoveredPrometheusService {
             "/api/v1/namespaces/{}/services/{}:{}:{}/proxy{}",
             self.namespace, self.scheme, self.service_name, self.port, prefix
         )
+    }
+
+    /// Validates all proxy path fields and returns the Kubernetes API Service Proxy base path.
+    pub fn validated_api_proxy_base_path(&self) -> Result<String, AppError> {
+        self.validate()?;
+        Ok(self.api_proxy_base_path())
     }
 }
 
@@ -163,14 +238,16 @@ impl MetricsClient {
         if let Some(cfg) = override_cfg
             && let (Some(ns), Some(svc)) = (&cfg.service_namespace, &cfg.service_name)
         {
-            return Ok(Some(DiscoveredPrometheusService {
+            let discovered = DiscoveredPrometheusService {
                 namespace: ns.clone(),
                 service_name: svc.clone(),
                 port: cfg.service_port.unwrap_or(9090),
                 scheme: "http".to_owned(),
                 path_prefix: String::new(),
                 tenant_org_id: cfg.tenant_org_id.clone(),
-            }));
+            };
+            discovered.validate()?;
+            return Ok(Some(discovered));
         }
 
         const CANDIDATE_NAMESPACES: &[&str] = &[
@@ -206,13 +283,11 @@ impl MetricsClient {
         promql: &str,
         unit: MetricUnit,
     ) -> Result<Vec<MetricsSeries>, AppError> {
+        let base_path = service.validated_api_proxy_base_path()?;
         let encoded_query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("query", promql)
             .finish();
-        let uri = format!(
-            "{}/api/v1/query?{encoded_query}",
-            service.api_proxy_base_path()
-        );
+        let uri = format!("{base_path}/api/v1/query?{encoded_query}");
         let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await?;
         parse_prometheus_response(&body, unit, MetricsSourceKind::PrometheusProxy)
     }
@@ -229,6 +304,7 @@ impl MetricsClient {
         step_secs: u64,
         unit: MetricUnit,
     ) -> Result<Vec<MetricsSeries>, AppError> {
+        let base_path = service.validated_api_proxy_base_path()?;
         let step = format!("{}s", step_secs.max(1));
         let encoded = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("query", promql)
@@ -236,10 +312,7 @@ impl MetricsClient {
             .append_pair("end", &end_secs.to_string())
             .append_pair("step", &step)
             .finish();
-        let uri = format!(
-            "{}/api/v1/query_range?{encoded}",
-            service.api_proxy_base_path()
-        );
+        let uri = format!("{base_path}/api/v1/query_range?{encoded}");
         let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await?;
         parse_prometheus_response(&body, unit, MetricsSourceKind::PrometheusProxy)
     }
@@ -250,7 +323,8 @@ impl MetricsClient {
         client: &Client,
         service: &DiscoveredPrometheusService,
     ) -> Result<Vec<PrometheusAlert>, AppError> {
-        let uri = format!("{}/api/v1/alerts", service.api_proxy_base_path());
+        let base_path = service.validated_api_proxy_base_path()?;
+        let uri = format!("{base_path}/api/v1/alerts");
         let body = execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await?;
         parse_prometheus_alerts_response(&body)
     }
@@ -263,9 +337,7 @@ impl MetricsClient {
         cluster_id: &ClusterId,
         node_name: &str,
     ) -> Result<KubeletNodeStats, AppError> {
-        if node_name.trim().is_empty() {
-            return Err(AppError::validation("node_name must not be empty"));
-        }
+        validate_k8s_path_segment("node_name", node_name)?;
         let uri = format!("/api/v1/nodes/{node_name}/proxy/stats/summary");
         let req = Request::builder()
             .method("GET")
@@ -381,10 +453,19 @@ pub struct TrafficEdgePromqlQueries {
 }
 
 /// Optional mTLS client certificate + key PEM material for external Prometheus / Mimir / Thanos.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ExternalPrometheusClientCert {
     pub cert_pem: Vec<u8>,
     pub key_pem: Vec<u8>,
+}
+
+impl std::fmt::Debug for ExternalPrometheusClientCert {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalPrometheusClientCert")
+            .field("cert_pem_len", &self.cert_pem.len())
+            .field("key_pem", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Direct external HTTP/HTTPS client for Prometheus, Grafana Mimir, Cortex, or Thanos endpoints
@@ -519,6 +600,20 @@ impl ExternalPrometheusClient {
                 None
             }
         };
+
+        if parsed.scheme() == "http" && auth_header.is_some() && !config.allow_insecure_http {
+            let is_loopback = match parsed.host() {
+                Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+                None => false,
+            };
+            if !is_loopback {
+                return Err(AppError::config(
+                    "refusing to send Prometheus Authorization credentials over plaintext http:// to a non-loopback host (use https:// or explicitly enable allow_insecure_http)",
+                ));
+            }
+        }
 
         if let Some(profile) = network_profile {
             apply_network_profile_to_kube_config(&mut kube_cfg, profile, proxy_secret, ssh_hook)?;
@@ -829,10 +924,11 @@ async fn execute_prom_instant_query(
     service: &DiscoveredPrometheusService,
     promql: &str,
 ) -> Result<String, AppError> {
+    let base_path = service.validated_api_proxy_base_path()?;
     let encoded = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("query", promql)
         .finish();
-    let uri = format!("{}/api/v1/query?{encoded}", service.api_proxy_base_path());
+    let uri = format!("{base_path}/api/v1/query?{encoded}");
     execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await
 }
 
@@ -1127,7 +1223,10 @@ fn non_empty_label(labels: &BTreeMap<String, String>, keys: &[&str]) -> Option<S
 }
 
 fn escape_promql_label_value(raw: &str) -> String {
-    raw.replace('\\', "\\\\").replace('"', "\\\"")
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
 }
 
 /// Builds a PromQL query computing CPU CFS throttling percentage (`0..100`) per Pod/Namespace.
@@ -1153,7 +1252,10 @@ pub fn promql_oom_kills(namespace: Option<&str>, pod: Option<&str>) -> String {
 pub fn promql_node_psi(node: Option<&str>) -> String {
     match node.filter(|n| !n.trim().is_empty()) {
         Some(n) => {
-            format!(r#"rate(node_pressure_cpu_waiting_seconds_total{{node="{n}"}}[5m]) * 100"#)
+            let escaped = escape_promql_label_value(n);
+            format!(
+                r#"rate(node_pressure_cpu_waiting_seconds_total{{node="{escaped}"}}[5m]) * 100"#
+            )
         }
         None => "rate(node_pressure_cpu_waiting_seconds_total[5m]) * 100".to_owned(),
     }
@@ -1166,10 +1268,12 @@ fn build_selector_filters(
 ) -> String {
     let mut parts = Vec::new();
     if let Some(ns) = namespace.filter(|s| !s.trim().is_empty()) {
-        parts.push(format!(r#"namespace="{ns}""#));
+        let escaped = escape_promql_label_value(ns);
+        parts.push(format!(r#"namespace="{escaped}""#));
     }
     if let Some(p) = pod.filter(|s| !s.trim().is_empty()) {
-        parts.push(format!(r#"pod="{p}""#));
+        let escaped = escape_promql_label_value(p);
+        parts.push(format!(r#"pod="{escaped}""#));
     }
     if let Some(ex) = extra {
         parts.push(ex.to_owned());
@@ -1177,79 +1281,336 @@ fn build_selector_filters(
     parts.join(",")
 }
 
+/// Checks whether a PromQL label matcher block `{...}` contains an UNQUOTED `cluster` label name
+/// (ignoring `"cluster=..."` substrings that appear inside quoted label values).
+fn selector_has_unquoted_cluster_label(inner: &str) -> bool {
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    while i < len {
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let name_start = i;
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let name = &inner[name_start..i];
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let has_op = if i < len && bytes[i] == b'=' {
+                true
+            } else {
+                i + 1 < len && bytes[i] == b'!' && (bytes[i + 1] == b'=' || bytes[i + 1] == b'~')
+            };
+            if has_op && name == "cluster" {
+                return true;
+            }
+        }
+        while i < len {
+            match bytes[i] {
+                b',' => {
+                    i += 1;
+                    break;
+                }
+                b'"' | b'\'' => {
+                    let quote = bytes[i];
+                    i += 1;
+                    while i < len {
+                        if bytes[i] == b'\\' && i + 1 < len {
+                            i += 2;
+                        } else if bytes[i] == quote {
+                            i += 1;
+                            break;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                }
+                b'`' => {
+                    i += 1;
+                    while i < len && bytes[i] != b'`' {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                }
+                _ => i += 1,
+            }
+        }
+    }
+    false
+}
+
+fn is_promql_label_list_keyword(ident: &str) -> bool {
+    ident.eq_ignore_ascii_case("by")
+        || ident.eq_ignore_ascii_case("without")
+        || ident.eq_ignore_ascii_case("on")
+        || ident.eq_ignore_ascii_case("ignoring")
+        || ident.eq_ignore_ascii_case("group_left")
+        || ident.eq_ignore_ascii_case("group_right")
+}
+
+fn is_promql_keyword(ident: &str) -> bool {
+    let lower = ident.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "and"
+            | "or"
+            | "unless"
+            | "by"
+            | "without"
+            | "on"
+            | "ignoring"
+            | "group_left"
+            | "group_right"
+            | "bool"
+            | "offset"
+            | "start"
+            | "end"
+            | "atan2"
+            | "inf"
+            | "nan"
+            | "true"
+            | "false"
+            | "sum"
+            | "min"
+            | "max"
+            | "avg"
+            | "group"
+            | "stddev"
+            | "stdvar"
+            | "count"
+            | "count_values"
+            | "bottomk"
+            | "topk"
+            | "quantile"
+            | "limitk"
+            | "limit_ratio"
+            | "smoothed"
+            | "anchored"
+    )
+}
+
 /// Injects `cluster="<cluster_label>"` into metric selectors in a PromQL query (for multi-cluster
-/// external Mimir/Thanos/Prometheus backends), skipping selectors that already specify `cluster`.
+/// external Mimir/Thanos/Prometheus backends), skipping selectors that already specify an unquoted
+/// `cluster` label matcher and injecting `{cluster="..."}` onto bare metric identifiers inside
+/// function expressions.
 #[must_use]
 pub fn inject_cluster_label_into_promql(promql: &str, cluster_label: &str) -> String {
     let trimmed = promql.trim();
     if trimmed.is_empty() || cluster_label.is_empty() {
         return promql.to_owned();
     }
-    let escaped = cluster_label.replace('\\', "\\\\").replace('"', "\\\"");
+    let escaped = escape_promql_label_value(cluster_label);
     let injection = format!(r#"cluster="{escaped}""#);
 
-    if trimmed.contains('{') {
-        let mut out = String::with_capacity(trimmed.len() + injection.len() + 8);
-        let chars: Vec<char> = trimmed.chars().collect();
-        let mut i = 0;
-        let mut in_quotes = false;
-        while i < chars.len() {
-            let ch = chars[i];
-            if ch == '"' && (i == 0 || chars[i - 1] != '\\') {
-                in_quotes = !in_quotes;
-                out.push(ch);
+    let chars: Vec<char> = trimmed.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(trimmed.len() + injection.len() + 16);
+    let mut i = 0;
+
+    while i < n {
+        let ch = chars[i];
+
+        // Quoted strings ("..." or '...') with backslash escapes.
+        if ch == '"' || ch == '\'' {
+            let quote = ch;
+            out.push(ch);
+            i += 1;
+            while i < n {
+                let c = chars[i];
+                out.push(c);
                 i += 1;
-                continue;
+                if c == '\\' && i < n {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
             }
-            if !in_quotes && ch == '{' {
-                // Find matching '}' respecting quoted strings.
-                let mut j = i + 1;
-                let mut q = false;
-                while j < chars.len() {
-                    if chars[j] == '"' && chars[j - 1] != '\\' {
-                        q = !q;
-                    } else if !q && chars[j] == '}' {
-                        break;
-                    }
-                    j += 1;
+            continue;
+        }
+
+        // Raw backtick string (`...`).
+        if ch == '`' {
+            out.push(ch);
+            i += 1;
+            while i < n {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == '`' {
+                    break;
                 }
-                if j < chars.len() {
-                    let inner: String = chars[i + 1..j].iter().collect();
-                    let inner_trimmed = inner.trim();
-                    let has_cluster = inner_trimmed.contains("cluster=")
-                        || inner_trimmed.contains("cluster!=")
-                        || inner_trimmed.contains("cluster=~")
-                        || inner_trimmed.contains("cluster!~");
-                    out.push('{');
-                    if has_cluster {
-                        out.push_str(&inner);
-                    } else if inner_trimmed.is_empty() {
-                        out.push_str(&injection);
-                    } else {
-                        out.push_str(&injection);
-                        out.push(',');
-                        out.push_str(inner_trimmed);
-                    }
-                    out.push('}');
-                    i = j + 1;
-                    continue;
+            }
+            continue;
+        }
+
+        // PromQL line comment (# ... \n).
+        if ch == '#' {
+            while i < n && chars[i] != '\n' {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+
+        // Range/subquery duration bracket ([5m], [1h:5m]).
+        if ch == '[' {
+            out.push(ch);
+            i += 1;
+            while i < n {
+                let c = chars[i];
+                out.push(c);
+                i += 1;
+                if c == ']' {
+                    break;
                 }
+            }
+            continue;
+        }
+
+        // Numeric or duration literal (e.g., 100, 0.99, 1e-5, 5m, 1h30m, 0x1a).
+        if ch.is_ascii_digit() {
+            out.push(ch);
+            i += 1;
+            while i < n {
+                let c = chars[i];
+                if c.is_ascii_alphanumeric() || c == '_' || c == '.' {
+                    out.push(c);
+                    i += 1;
+                    if (c == 'e' || c == 'E') && i < n && (chars[i] == '+' || chars[i] == '-') {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        // Explicit label selector block `{...}`.
+        if ch == '{' {
+            let mut j = i + 1;
+            while j < n {
+                match chars[j] {
+                    '"' | '\'' => {
+                        let q = chars[j];
+                        j += 1;
+                        while j < n {
+                            if chars[j] == '\\' && j + 1 < n {
+                                j += 2;
+                            } else if chars[j] == q {
+                                j += 1;
+                                break;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                    }
+                    '`' => {
+                        j += 1;
+                        while j < n && chars[j] != '`' {
+                            j += 1;
+                        }
+                        if j < n {
+                            j += 1;
+                        }
+                    }
+                    '}' => break,
+                    _ => j += 1,
+                }
+            }
+            if j < n {
+                let inner: String = chars[i + 1..j].iter().collect();
+                let inner_trimmed = inner.trim();
+                let has_cluster = selector_has_unquoted_cluster_label(inner_trimmed);
+                out.push('{');
+                if has_cluster {
+                    out.push_str(&inner);
+                } else if inner_trimmed.is_empty() {
+                    out.push_str(&injection);
+                } else {
+                    out.push_str(&injection);
+                    out.push(',');
+                    out.push_str(inner_trimmed);
+                }
+                out.push('}');
+                i = j + 1;
+                continue;
             }
             out.push(ch);
             i += 1;
+            continue;
         }
-        return out;
+
+        // PromQL identifier: function name, keyword, or bare metric identifier.
+        if ch.is_ascii_alphabetic() || ch == '_' || ch == ':' {
+            let start = i;
+            i += 1;
+            while i < n && (chars[i].is_ascii_alphanumeric() || chars[i] == '_' || chars[i] == ':')
+            {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            out.push_str(&ident);
+
+            let mut look = i;
+            while look < n && chars[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            let next_non_ws = chars.get(look).copied();
+
+            // Grouping/matching clause label lists (`by (node, pod)`, `on (instance)`, etc.)
+            // contain label names rather than metric names: copy verbatim.
+            if is_promql_label_list_keyword(&ident) && next_non_ws == Some('(') {
+                while i < look {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                let mut depth = 0usize;
+                while i < n {
+                    let c = chars[i];
+                    out.push(c);
+                    i += 1;
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if next_non_ws == Some('{') || next_non_ws == Some('(') || is_promql_keyword(&ident) {
+                continue;
+            }
+
+            // Bare metric identifier: attach `{cluster="..."}`.
+            out.push('{');
+            out.push_str(&injection);
+            out.push('}');
+            continue;
+        }
+
+        out.push(ch);
+        i += 1;
     }
 
-    // Bare metric selector (e.g. `up` or `node_cpu_seconds_total`) with no `{...}` block.
-    if trimmed
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':')
-    {
-        return format!("{trimmed}{{{injection}}}");
-    }
-
-    promql.to_owned()
+    out
 }
 
 /// Parses a Prometheus `/api/v1/alerts` JSON payload into [`PrometheusAlert`] rows.
@@ -1982,5 +2343,270 @@ mod tests {
         assert!((gw_checkout.requests_per_sec - 120.0).abs() < 1e-6);
         assert!((gw_checkout.error_rate_percent - 5.0).abs() < 1e-6);
         assert_eq!(gw_checkout.p95_latency_ms, Some(88.25));
+    }
+
+    #[tokio::test]
+    async fn external_prometheus_refuses_auth_headers_over_non_loopback_http_unless_opted_in() {
+        let base_cfg = ExternalPrometheusConfig {
+            external_url: "http://prom.corp.example:9090".to_owned(),
+            auth_kind: PrometheusAuthKind::BearerToken,
+            allow_insecure_http: false,
+            ..ExternalPrometheusConfig::default()
+        };
+        let err = ExternalPrometheusClient::new(
+            base_cfg.clone(),
+            Some("secret-bearer"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.message.contains("plaintext http://"));
+
+        // BasicAuth over non-loopback http:// is also refused by default.
+        let basic_cfg = ExternalPrometheusConfig {
+            auth_kind: PrometheusAuthKind::BasicAuth,
+            username: Some("ops".to_owned()),
+            ..base_cfg.clone()
+        };
+        assert!(
+            ExternalPrometheusClient::new(basic_cfg, Some("pw"), None, None, None, None).is_err()
+        );
+
+        // Explicitly opting into allow_insecure_http permits non-loopback http://.
+        let opt_in_cfg = ExternalPrometheusConfig {
+            allow_insecure_http: true,
+            ..base_cfg.clone()
+        };
+        assert!(
+            ExternalPrometheusClient::new(
+                opt_in_cfg,
+                Some("secret-bearer"),
+                None,
+                None,
+                None,
+                None
+            )
+            .is_ok()
+        );
+
+        // Loopback http:// targets remain allowed without opt-in.
+        for loopback_url in [
+            "http://127.0.0.1:9090",
+            "http://localhost:9090",
+            "http://[::1]:9090",
+        ] {
+            let local_cfg = ExternalPrometheusConfig {
+                external_url: loopback_url.to_owned(),
+                ..base_cfg.clone()
+            };
+            assert!(
+                ExternalPrometheusClient::new(
+                    local_cfg,
+                    Some("secret-bearer"),
+                    None,
+                    None,
+                    None,
+                    None
+                )
+                .is_ok(),
+                "expected loopback URL `{loopback_url}` to be allowed"
+            );
+        }
+
+        // HTTPS with BearerToken is always allowed.
+        let https_cfg = ExternalPrometheusConfig {
+            external_url: "https://prom.corp.example:9090".to_owned(),
+            ..base_cfg.clone()
+        };
+        assert!(
+            ExternalPrometheusClient::new(https_cfg, Some("secret-bearer"), None, None, None, None)
+                .is_ok()
+        );
+
+        // Unauthenticated non-loopback http:// does not send Authorization header and is allowed.
+        let no_auth_cfg = ExternalPrometheusConfig {
+            auth_kind: PrometheusAuthKind::None,
+            ..base_cfg
+        };
+        assert!(ExternalPrometheusClient::new(no_auth_cfg, None, None, None, None, None).is_ok());
+    }
+
+    #[test]
+    fn debug_format_redacts_external_prometheus_client_cert_key_pem() {
+        let cert = ExternalPrometheusClientCert {
+            cert_pem: b"-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n".to_vec(),
+            key_pem:
+                b"-----BEGIN PRIVATE KEY-----\nSUPER_SECRET_MTLS_KEY\n-----END PRIVATE KEY-----\n"
+                    .to_vec(),
+        };
+        let dbg_str = format!("{cert:?}");
+        assert!(!dbg_str.contains("SUPER_SECRET_MTLS_KEY"));
+        assert!(dbg_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn promql_helpers_escape_quotes_backslashes_and_newlines() {
+        let payload = "evil\"}\nor\n1#\\test\r";
+        let psi = promql_node_psi(Some(payload));
+        assert!(psi.contains(r#"node="evil\"}\nor\n1#\\test\r""#));
+        assert!(!psi.contains('\n'));
+        assert!(!psi.contains('\r'));
+
+        let cfs = promql_cpu_cfs_throttling(Some("ns\"\\\n"), Some("pod\"\r"));
+        assert!(cfs.contains(r#"namespace="ns\"\\\n",pod="pod\"\r""#));
+        assert!(!cfs.contains('\n'));
+        assert!(!cfs.contains('\r'));
+
+        let oom = promql_oom_kills(Some("a\"b"), Some("c\\d"));
+        assert!(oom.contains(r#"namespace="a\"b",pod="c\\d",reason="OOMKilled""#));
+
+        let injected = inject_cluster_label_into_promql("up", "prod\"\\\n\r");
+        assert_eq!(injected, r#"up{cluster="prod\"\\\n\r"}"#);
+    }
+
+    #[test]
+    fn inject_cluster_label_handles_bare_metrics_in_functions_and_ignores_quoted_cluster_eq() {
+        // Bare metric inside nested function expressions.
+        assert_eq!(
+            inject_cluster_label_into_promql("sum(rate(node_cpu_seconds_total[5m]))", "prod-us"),
+            r#"sum(rate(node_cpu_seconds_total{cluster="prod-us"}[5m]))"#
+        );
+
+        // Grouping `by (...)` label list must NOT be treated as bare metrics.
+        assert_eq!(
+            inject_cluster_label_into_promql(
+                "sum by (node, pod) (rate(node_cpu_seconds_total[5m]))",
+                "prod-us"
+            ),
+            r#"sum by (node, pod) (rate(node_cpu_seconds_total{cluster="prod-us"}[5m]))"#
+        );
+
+        // Quoted "cluster=" inside another label value MUST NOT bypass cluster label injection.
+        assert_eq!(
+            inject_cluster_label_into_promql(
+                r#"http_requests_total{note="cluster=other",namespace="app"}"#,
+                "prod-us"
+            ),
+            r#"http_requests_total{cluster="prod-us",note="cluster=other",namespace="app"}"#
+        );
+
+        // Prefix-colliding label name like `my_cluster` MUST NOT bypass injection.
+        assert_eq!(
+            inject_cluster_label_into_promql(
+                r#"http_requests_total{my_cluster="other"}"#,
+                "prod-us"
+            ),
+            r#"http_requests_total{cluster="prod-us",my_cluster="other"}"#
+        );
+
+        // Real unquoted cluster matcher (with spaces around =~) MUST be preserved without duplication.
+        assert_eq!(
+            inject_cluster_label_into_promql(
+                r#"http_requests_total{namespace="app", cluster =~ "prod.*"}"#,
+                "prod-us"
+            ),
+            r#"http_requests_total{namespace="app", cluster =~ "prod.*"}"#
+        );
+
+        // Mixed expression with both braced selector and bare metric.
+        assert_eq!(
+            inject_cluster_label_into_promql(
+                r#"rate(a_total{namespace="x"}[5m]) / clamp_min(rate(b_total[5m]), 1)"#,
+                "prod-us"
+            ),
+            r#"rate(a_total{cluster="prod-us",namespace="x"}[5m]) / clamp_min(rate(b_total{cluster="prod-us"}[5m]), 1)"#
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_api_proxy_and_kubelet_stats_reject_path_traversal_segments() {
+        ensure_rustls_provider();
+        let cfg = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let client = Client::try_from(cfg).unwrap();
+        let mc = MetricsClient::new();
+
+        // Bad namespace / service_name / scheme / path_prefix in DiscoveredPrometheusService.
+        let base = DiscoveredPrometheusService {
+            namespace: "monitoring".to_owned(),
+            service_name: "prometheus".to_owned(),
+            port: 9090,
+            scheme: "http".to_owned(),
+            path_prefix: "/prom".to_owned(),
+            tenant_org_id: None,
+        };
+        assert!(base.validated_api_proxy_base_path().is_ok());
+
+        for bad_seg in [
+            "../kube-system",
+            "a/b",
+            "a\\b",
+            "a?x=1",
+            "a#frag",
+            "a b",
+            "a\nb",
+            "",
+        ] {
+            let mut bad_ns = base.clone();
+            bad_ns.namespace = bad_seg.to_owned();
+            assert!(
+                bad_ns.validated_api_proxy_base_path().is_err(),
+                "expected namespace `{bad_seg:?}` to be rejected"
+            );
+
+            let mut bad_svc = base.clone();
+            bad_svc.service_name = bad_seg.to_owned();
+            assert!(
+                bad_svc.validated_api_proxy_base_path().is_err(),
+                "expected service_name `{bad_seg:?}` to be rejected"
+            );
+
+            let err = mc
+                .fetch_kubelet_node_stats(&client, &ClusterId::from("c1"), bad_seg)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::Validation,
+                "expected node_name `{bad_seg:?}` to be rejected"
+            );
+        }
+
+        for bad_scheme in ["ftp", "javascript", "http://evil", "", "HTTP"] {
+            let mut s = base.clone();
+            s.scheme = bad_scheme.to_owned();
+            assert!(
+                s.validated_api_proxy_base_path().is_err(),
+                "expected scheme `{bad_scheme:?}` to be rejected"
+            );
+        }
+
+        for bad_prefix in [
+            "/../secrets",
+            "no-leading-slash",
+            "/prom?extra=1",
+            "/prom#frag",
+            "/prom\\evil",
+            "/prom\nbar",
+        ] {
+            let mut s = base.clone();
+            s.path_prefix = bad_prefix.to_owned();
+            assert!(
+                s.validated_api_proxy_base_path().is_err(),
+                "expected path_prefix `{bad_prefix:?}` to be rejected"
+            );
+        }
+
+        // Also ensure query_prometheus_instant rejects invalid service before network I/O.
+        let bad_svc = DiscoveredPrometheusService {
+            namespace: "../../secrets".to_owned(),
+            ..base
+        };
+        let err = mc
+            .query_prometheus_instant(&client, &bad_svc, "up", MetricUnit::CountPerSec)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Validation);
     }
 }

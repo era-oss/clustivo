@@ -6,9 +6,10 @@
 //! and hydrates macOS login-shell `PATH` when discovering the default binary.
 
 use std::ffi::OsStr;
-use std::io::ErrorKind as IoErrorKind;
+use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::time::Duration;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_types::{
@@ -16,12 +17,18 @@ use clustivo_types::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::diff::{diff_text, format_unified_diff};
 
 /// Maximum cumulative bytes read when rendering a plain YAML directory locally (`16 MiB`).
 const MAX_LOCAL_YAML_DIR_BYTES: u64 = 16 * 1024 * 1024;
+/// Default timeout for mutating Helm CLI commands (`install`, `upgrade`, `rollback`, `uninstall`).
+const DEFAULT_HELM_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Default timeout for read-only/metadata/template Helm & Kustomize CLI commands.
+const DEFAULT_HELM_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default maximum stdout/stderr capture size (`32 MiB`) per subprocess stream (`SEC-21`).
+const DEFAULT_MAX_HELM_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Cluster/namespace scoping flags explicitly pinned on every cluster-facing `helm` invocation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -186,6 +193,8 @@ impl From<HelmCliError> for AppError {
 #[derive(Clone, Debug)]
 pub struct HelmCli {
     binary: PathBuf,
+    timeout_override: Option<Duration>,
+    max_output_bytes: usize,
 }
 
 impl Default for HelmCli {
@@ -200,6 +209,8 @@ impl HelmCli {
     pub fn new() -> Self {
         Self {
             binary: PathBuf::from("helm"),
+            timeout_override: None,
+            max_output_bytes: DEFAULT_MAX_HELM_OUTPUT_BYTES,
         }
     }
 
@@ -208,7 +219,23 @@ impl HelmCli {
     pub fn with_binary(path: impl Into<PathBuf>) -> Self {
         Self {
             binary: path.into(),
+            timeout_override: None,
+            max_output_bytes: DEFAULT_MAX_HELM_OUTPUT_BYTES,
         }
+    }
+
+    /// Overrides the per-command subprocess execution timeout.
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout_override = Some(timeout.max(Duration::from_millis(1)));
+        self
+    }
+
+    /// Overrides the maximum stdout/stderr bytes captured per stream.
+    #[must_use]
+    pub fn with_max_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_output_bytes = max_bytes.max(1);
+        self
     }
 
     /// Returns the configured binary path.
@@ -248,44 +275,48 @@ impl HelmCli {
         })
     }
 
-    /// Executes `helm repo add <name> <url>`.
+    /// Executes `helm repo add [flags...] -- <name> <url>`.
     pub async fn repo_add(
         &self,
         name: &str,
         url: &str,
         force_update: bool,
     ) -> Result<HelmCommandOutput, HelmCliError> {
+        validate_helm_arg("repo name", name)?;
+        validate_helm_arg("repo url", url)?;
         let args = build_repo_add_args(name, url, force_update);
         self.run(&args, None).await
     }
 
-    /// Executes `helm repo update [name]`.
+    /// Executes `helm repo update [-- <name>]`.
     pub async fn repo_update(&self, name: Option<&str>) -> Result<HelmCommandOutput, HelmCliError> {
         let mut args = vec!["repo".to_owned(), "update".to_owned()];
-        if let Some(n) = name
-            && !n.is_empty()
-        {
+        if let Some(n) = name {
+            validate_helm_arg("repo name", n)?;
+            args.push("--".to_owned());
             args.push(n.to_owned());
         }
         self.run(&args, None).await
     }
 
-    /// Executes `helm search repo <query> -o json`.
+    /// Executes `helm search repo -o json [--versions] -- <query>`.
     pub async fn search_repo(
         &self,
         query: &str,
         versions: bool,
     ) -> Result<Vec<HelmSearchEntry>, HelmCliError> {
+        validate_helm_arg("search query", query)?;
         let mut args = vec![
             "search".to_owned(),
             "repo".to_owned(),
-            query.to_owned(),
             "-o".to_owned(),
             "json".to_owned(),
         ];
         if versions {
             args.push("--versions".to_owned());
         }
+        args.push("--".to_owned());
+        args.push(query.to_owned());
         let out = self.run(&args, None).await?;
         let trimmed = out.stdout.trim();
         if trimmed.is_empty() {
@@ -297,7 +328,7 @@ impl HelmCli {
         })
     }
 
-    /// Executes `helm install <release> <chart> ...`.
+    /// Executes `helm install [flags...] -- <release> <chart>`.
     pub async fn install(
         &self,
         scope: &HelmCliScope,
@@ -305,11 +336,15 @@ impl HelmCli {
         chart: &str,
         opts: &HelmChartOptions,
     ) -> Result<HelmCommandOutput, HelmCliError> {
+        validate_helm_scope(scope)?;
+        validate_helm_arg("release", release)?;
+        validate_helm_arg("chart", chart)?;
+        validate_helm_chart_options(opts)?;
         let args = build_install_args(scope, release, chart, opts);
         self.run(&args, opts.values_yaml.as_deref()).await
     }
 
-    /// Executes `helm upgrade <release> <chart> ...`.
+    /// Executes `helm upgrade [flags...] -- <release> <chart>`.
     pub async fn upgrade(
         &self,
         scope: &HelmCliScope,
@@ -317,11 +352,15 @@ impl HelmCli {
         chart: &str,
         opts: &HelmChartOptions,
     ) -> Result<HelmCommandOutput, HelmCliError> {
+        validate_helm_scope(scope)?;
+        validate_helm_arg("release", release)?;
+        validate_helm_arg("chart", chart)?;
+        validate_helm_chart_options(opts)?;
         let args = build_upgrade_args(scope, release, chart, opts);
         self.run(&args, opts.values_yaml.as_deref()).await
     }
 
-    /// Executes `helm rollback <release> <revision> ...`.
+    /// Executes `helm rollback [flags...] -- <release> <revision>`.
     pub async fn rollback(
         &self,
         scope: &HelmCliScope,
@@ -330,11 +369,13 @@ impl HelmCli {
         dry_run: bool,
         wait: bool,
     ) -> Result<HelmCommandOutput, HelmCliError> {
+        validate_helm_scope(scope)?;
+        validate_helm_arg("release", release)?;
         let args = build_rollback_args(scope, release, revision, dry_run, wait);
         self.run(&args, None).await
     }
 
-    /// Executes `helm uninstall <release> ...`.
+    /// Executes `helm uninstall [flags...] -- <release>`.
     pub async fn uninstall(
         &self,
         scope: &HelmCliScope,
@@ -342,11 +383,13 @@ impl HelmCli {
         keep_history: bool,
         dry_run: bool,
     ) -> Result<HelmCommandOutput, HelmCliError> {
+        validate_helm_scope(scope)?;
+        validate_helm_arg("release", release)?;
         let args = build_uninstall_args(scope, release, keep_history, dry_run);
         self.run(&args, None).await
     }
 
-    /// Executes `helm template <release> <chart> --dry-run ...`.
+    /// Executes `helm template [flags...] -- <release> <chart>`.
     pub async fn template_dry_run(
         &self,
         scope: &HelmCliScope,
@@ -360,7 +403,7 @@ impl HelmCli {
         Ok(out.rendered_yaml)
     }
 
-    /// Executes `helm template <release> <chart> --dry-run ...`, returning rendered YAML and
+    /// Executes `helm template [flags...] -- <release> <chart>`, returning rendered YAML and
     /// any parsed stderr warnings (`F-12.2`).
     pub async fn template_dry_run_result(
         &self,
@@ -369,6 +412,10 @@ impl HelmCli {
         chart: &str,
         opts: &HelmChartOptions,
     ) -> Result<HelmTemplateDryRunResult, HelmCliError> {
+        validate_helm_scope(scope)?;
+        validate_helm_arg("release", release)?;
+        validate_helm_arg("chart", chart)?;
+        validate_helm_chart_options(opts)?;
         let args = build_template_args(scope, release, chart, opts);
         let out = self.run(&args, opts.values_yaml.as_deref()).await?;
         Ok(HelmTemplateDryRunResult {
@@ -408,34 +455,46 @@ impl HelmCli {
         })
     }
 
-    /// Executes `helm show readme <chart> [--version <v>]` (`F-12.2`).
+    /// Executes `helm show readme [--version <v>] -- <chart>` (`F-12.2`).
     pub async fn show_readme(
         &self,
         chart: &str,
         version: Option<&str>,
     ) -> Result<String, HelmCliError> {
+        validate_helm_arg("chart", chart)?;
+        if let Some(ver) = version {
+            validate_helm_arg("version", ver)?;
+        }
         let args = build_show_args("readme", chart, version);
         let out = self.run(&args, None).await?;
         Ok(out.stdout)
     }
 
-    /// Executes `helm show values <chart> [--version <v>]` (`F-12.2`).
+    /// Executes `helm show values [--version <v>] -- <chart>` (`F-12.2`).
     pub async fn show_values(
         &self,
         chart: &str,
         version: Option<&str>,
     ) -> Result<String, HelmCliError> {
+        validate_helm_arg("chart", chart)?;
+        if let Some(ver) = version {
+            validate_helm_arg("version", ver)?;
+        }
         let args = build_show_args("values", chart, version);
         let out = self.run(&args, None).await?;
         Ok(out.stdout)
     }
 
-    /// Executes `helm show chart <chart> [--version <v>]` (`F-12.2`).
+    /// Executes `helm show chart [--version <v>] -- <chart>` (`F-12.2`).
     pub async fn show_chart(
         &self,
         chart: &str,
         version: Option<&str>,
     ) -> Result<String, HelmCliError> {
+        validate_helm_arg("chart", chart)?;
+        if let Some(ver) = version {
+            validate_helm_arg("version", ver)?;
+        }
         let args = build_show_args("chart", chart, version);
         let out = self.run(&args, None).await?;
         Ok(out.stdout)
@@ -448,6 +507,10 @@ impl HelmCli {
         chart: &str,
         version: Option<&str>,
     ) -> Result<Option<Value>, HelmCliError> {
+        validate_helm_arg("chart", chart)?;
+        if let Some(ver) = version {
+            validate_helm_arg("version", ver)?;
+        }
         let local_path = Path::new(chart);
         if local_path.is_dir() {
             let schema_path = local_path.join("values.schema.json");
@@ -477,6 +540,10 @@ impl HelmCli {
         chart: &str,
         version: Option<&str>,
     ) -> Result<HelmChartReadme, HelmCliError> {
+        validate_helm_arg("chart", chart)?;
+        if let Some(ver) = version {
+            validate_helm_arg("version", ver)?;
+        }
         let readme_markdown = self.show_readme(chart, version).await.unwrap_or_default();
         let default_values_yaml = self.show_values(chart, version).await?;
         let values_schema_json = self.show_schema(chart, version).await.unwrap_or(None);
@@ -575,7 +642,8 @@ impl HelmCli {
                 Stdio::piped()
             } else {
                 Stdio::null()
-            });
+            })
+            .kill_on_drop(true);
 
         // Hydrate login-shell PATH on macOS GUI launches so Homebrew `helm`/`kubectl` are discovered.
         if cfg!(target_os = "macos")
@@ -596,30 +664,88 @@ impl HelmCli {
             }
         })?;
 
-        if let Some(payload) = stdin_payload
-            && let Some(mut stdin) = child.stdin.take()
-        {
-            let write_res = stdin.write_all(payload.as_bytes()).await;
-            if let Err(err) = write_res {
-                tracing::debug!(error = %err, "failed writing values YAML to helm stdin");
+        let effective_timeout = self.timeout_override.unwrap_or_else(|| {
+            if args.first().is_some_and(|a| {
+                matches!(a.as_str(), "install" | "upgrade" | "rollback" | "uninstall")
+            }) {
+                DEFAULT_HELM_MUTATION_TIMEOUT
+            } else {
+                DEFAULT_HELM_QUERY_TIMEOUT
             }
-            drop(stdin);
-        }
+        });
+        let max_bytes = self.max_output_bytes;
 
-        let output = child
-            .wait_with_output()
-            .await
-            .map_err(|err| HelmCliError::Io {
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdin_pipe = child.stdin.take();
+
+        let stdout_task =
+            tokio::spawn(async move { read_pipe_capped(stdout_pipe, max_bytes).await });
+        let stderr_task =
+            tokio::spawn(async move { read_pipe_capped(stderr_pipe, max_bytes).await });
+
+        let exec_res = tokio::time::timeout(effective_timeout, async {
+            if let (Some(payload), Some(mut stdin)) = (stdin_payload, stdin_pipe) {
+                let write_res = stdin.write_all(payload.as_bytes()).await;
+                if let Err(err) = write_res {
+                    tracing::debug!(error = %err, "failed writing values YAML to helm stdin");
+                }
+                drop(stdin);
+            }
+
+            let status = child.wait().await.map_err(|err| HelmCliError::Io {
                 message: err.to_string(),
             })?;
+            let (stdout_bytes, stdout_exceeded) = stdout_task
+                .await
+                .map_err(|err| HelmCliError::Io {
+                    message: format!("helm stdout reader failed: {err}"),
+                })?
+                .map_err(|err| HelmCliError::Io {
+                    message: err.to_string(),
+                })?;
+            let (stderr_bytes, stderr_exceeded) = stderr_task
+                .await
+                .map_err(|err| HelmCliError::Io {
+                    message: format!("helm stderr reader failed: {err}"),
+                })?
+                .map_err(|err| HelmCliError::Io {
+                    message: err.to_string(),
+                })?;
 
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+            if stdout_exceeded || stderr_exceeded {
+                return Err(HelmCliError::Io {
+                    message: format!(
+                        "helm command output exceeded maximum capture limit of {max_bytes} bytes"
+                    ),
+                });
+            }
 
-        if !output.status.success() {
+            Ok((status, stdout_bytes, stderr_bytes))
+        })
+        .await;
+
+        let (status, stdout_bytes, stderr_bytes) = match exec_res {
+            Ok(inner) => inner?,
+            Err(_) => {
+                drop(child.start_kill());
+                drop(child.wait().await);
+                return Err(HelmCliError::Io {
+                    message: format!(
+                        "helm command timed out after {}ms",
+                        effective_timeout.as_millis()
+                    ),
+                });
+            }
+        };
+
+        let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+
+        if !status.success() {
             return Err(HelmCliError::CommandFailed {
                 args: args.to_vec(),
-                exit_code: output.status.code(),
+                exit_code: status.code(),
                 stderr,
             });
         }
@@ -628,22 +754,97 @@ impl HelmCli {
     }
 }
 
-/// Builds explicit args for `helm repo add`.
+async fn read_pipe_capped<R>(pipe: Option<R>, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)>
+where
+    R: AsyncRead + Unpin,
+{
+    let Some(mut reader) = pipe else {
+        return Ok((Vec::new(), false));
+    };
+    let mut out = Vec::new();
+    let mut buf = [0_u8; 8192];
+    let cap_plus_one = max_bytes.saturating_add(1);
+    while out.len() < cap_plus_one {
+        let to_read = buf.len().min(cap_plus_one - out.len());
+        let n = reader.read(&mut buf[..to_read]).await?;
+        if n == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..n]);
+    }
+    let exceeded = out.len() > max_bytes;
+    if exceeded {
+        out.truncate(max_bytes);
+    }
+    Ok((out, exceeded))
+}
+
+fn validate_helm_arg(label: &str, value: &str) -> Result<(), HelmCliError> {
+    if value.trim().is_empty() {
+        return Err(HelmCliError::Io {
+            message: format!("invalid helm {label}: must not be empty"),
+        });
+    }
+    if value.starts_with('-') || value.trim_start().starts_with('-') {
+        return Err(HelmCliError::Io {
+            message: format!("invalid helm {label} `{value}`: must not start with `-`"),
+        });
+    }
+    if value.contains('\0') || value.contains('\r') || value.contains('\n') {
+        return Err(HelmCliError::Io {
+            message: format!("invalid helm {label}: contains forbidden NUL/CR/LF characters"),
+        });
+    }
+    Ok(())
+}
+
+fn validate_helm_scope(scope: &HelmCliScope) -> Result<(), HelmCliError> {
+    if let Some(kubeconfig) = &scope.kubeconfig {
+        let raw = kubeconfig.to_string_lossy();
+        if raw.trim().is_empty() || raw.contains('\0') || raw.contains('\r') || raw.contains('\n') {
+            return Err(HelmCliError::Io {
+                message: "invalid helm kubeconfig path".to_owned(),
+            });
+        }
+    }
+    if let Some(ctx) = &scope.kube_context {
+        validate_helm_arg("kube_context", ctx)?;
+    }
+    if let Some(ns) = &scope.namespace {
+        validate_helm_arg("namespace", ns)?;
+    }
+    Ok(())
+}
+
+fn validate_helm_chart_options(opts: &HelmChartOptions) -> Result<(), HelmCliError> {
+    if let Some(ver) = &opts.version {
+        validate_helm_arg("version", ver)?;
+    }
+    for (k, v) in &opts.set_values {
+        validate_helm_arg("set key", k)?;
+        if v.contains('\0') || v.contains('\r') || v.contains('\n') {
+            return Err(HelmCliError::Io {
+                message: format!("invalid helm --set value for `{k}`: contains NUL/CR/LF"),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Builds explicit args for `helm repo add [flags...] -- <name> <url>`.
 #[must_use]
 pub fn build_repo_add_args(name: &str, url: &str, force_update: bool) -> Vec<String> {
-    let mut args = vec![
-        "repo".to_owned(),
-        "add".to_owned(),
-        name.to_owned(),
-        url.to_owned(),
-    ];
+    let mut args = vec!["repo".to_owned(), "add".to_owned()];
     if force_update {
         args.push("--force-update".to_owned());
     }
+    args.push("--".to_owned());
+    args.push(name.to_owned());
+    args.push(url.to_owned());
     args
 }
 
-/// Builds explicit args for `helm install`.
+/// Builds explicit args for `helm install [flags...] -- <release> <chart>`.
 #[must_use]
 pub fn build_install_args(
     scope: &HelmCliScope,
@@ -651,13 +852,16 @@ pub fn build_install_args(
     chart: &str,
     opts: &HelmChartOptions,
 ) -> Vec<String> {
-    let mut args = vec!["install".to_owned(), release.to_owned(), chart.to_owned()];
+    let mut args = vec!["install".to_owned()];
     append_scope_args(&mut args, scope);
     append_chart_options(&mut args, opts, false);
+    args.push("--".to_owned());
+    args.push(release.to_owned());
+    args.push(chart.to_owned());
     args
 }
 
-/// Builds explicit args for `helm upgrade`.
+/// Builds explicit args for `helm upgrade [flags...] -- <release> <chart>`.
 #[must_use]
 pub fn build_upgrade_args(
     scope: &HelmCliScope,
@@ -665,16 +869,19 @@ pub fn build_upgrade_args(
     chart: &str,
     opts: &HelmChartOptions,
 ) -> Vec<String> {
-    let mut args = vec!["upgrade".to_owned(), release.to_owned(), chart.to_owned()];
+    let mut args = vec!["upgrade".to_owned()];
     if opts.install_if_missing {
         args.push("--install".to_owned());
     }
     append_scope_args(&mut args, scope);
     append_chart_options(&mut args, opts, false);
+    args.push("--".to_owned());
+    args.push(release.to_owned());
+    args.push(chart.to_owned());
     args
 }
 
-/// Builds explicit args for `helm rollback`.
+/// Builds explicit args for `helm rollback [flags...] -- <release> <revision>`.
 #[must_use]
 pub fn build_rollback_args(
     scope: &HelmCliScope,
@@ -683,11 +890,7 @@ pub fn build_rollback_args(
     dry_run: bool,
     wait: bool,
 ) -> Vec<String> {
-    let mut args = vec![
-        "rollback".to_owned(),
-        release.to_owned(),
-        revision.to_string(),
-    ];
+    let mut args = vec!["rollback".to_owned()];
     append_scope_args(&mut args, scope);
     if dry_run {
         args.push("--dry-run".to_owned());
@@ -695,10 +898,13 @@ pub fn build_rollback_args(
     if wait {
         args.push("--wait".to_owned());
     }
+    args.push("--".to_owned());
+    args.push(release.to_owned());
+    args.push(revision.to_string());
     args
 }
 
-/// Builds explicit args for `helm uninstall`.
+/// Builds explicit args for `helm uninstall [flags...] -- <release>`.
 #[must_use]
 pub fn build_uninstall_args(
     scope: &HelmCliScope,
@@ -706,7 +912,7 @@ pub fn build_uninstall_args(
     keep_history: bool,
     dry_run: bool,
 ) -> Vec<String> {
-    let mut args = vec!["uninstall".to_owned(), release.to_owned()];
+    let mut args = vec!["uninstall".to_owned()];
     append_scope_args(&mut args, scope);
     if keep_history {
         args.push("--keep-history".to_owned());
@@ -714,10 +920,12 @@ pub fn build_uninstall_args(
     if dry_run {
         args.push("--dry-run".to_owned());
     }
+    args.push("--".to_owned());
+    args.push(release.to_owned());
     args
 }
 
-/// Builds explicit args for `helm template <release> <chart> --dry-run`.
+/// Builds explicit args for `helm template [flags...] -- <release> <chart>`.
 #[must_use]
 pub fn build_template_args(
     scope: &HelmCliScope,
@@ -725,22 +933,27 @@ pub fn build_template_args(
     chart: &str,
     opts: &HelmChartOptions,
 ) -> Vec<String> {
-    let mut args = vec!["template".to_owned(), release.to_owned(), chart.to_owned()];
+    let mut args = vec!["template".to_owned()];
     append_scope_args(&mut args, scope);
     append_chart_options(&mut args, opts, true);
+    args.push("--".to_owned());
+    args.push(release.to_owned());
+    args.push(chart.to_owned());
     args
 }
 
-/// Builds explicit args for `helm show <subcommand> <chart> [--version <v>]`.
+/// Builds explicit args for `helm show <subcommand> [--version <v>] -- <chart>`.
 #[must_use]
 pub fn build_show_args(subcommand: &str, chart: &str, version: Option<&str>) -> Vec<String> {
-    let mut args = vec!["show".to_owned(), subcommand.to_owned(), chart.to_owned()];
+    let mut args = vec!["show".to_owned(), subcommand.to_owned()];
     if let Some(ver) = version
         && !ver.is_empty()
     {
         args.push("--version".to_owned());
         args.push(ver.to_owned());
     }
+    args.push("--".to_owned());
+    args.push(chart.to_owned());
     args
 }
 
@@ -813,21 +1026,64 @@ fn read_plain_yaml_directory(dir: &Path) -> Result<String, HelmCliError> {
             message: err.to_string(),
         })?;
         let path = entry.path();
-        if path.is_file()
-            && let Some(ext) = path.extension().and_then(OsStr::to_str)
-            && (ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"))
-        {
-            files.push(path);
+        let sym_meta = std::fs::symlink_metadata(&path).map_err(|err| HelmCliError::Io {
+            message: format!("failed inspecting `{}`: {err}", path.display()),
+        })?;
+        let file_type = sym_meta.file_type();
+        if file_type.is_dir() {
+            continue;
         }
+        let is_yaml = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("yaml") || ext.eq_ignore_ascii_case("yml"));
+        if !is_yaml {
+            continue;
+        }
+        if file_type.is_symlink() {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "refusing to read symlink `{}` in local YAML directory",
+                    path.display()
+                ),
+            });
+        }
+        if !file_type.is_file() {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "refusing to read non-regular file `{}` in local YAML directory",
+                    path.display()
+                ),
+            });
+        }
+        files.push(path);
     }
     files.sort();
     let mut combined = String::new();
     let mut total_bytes: u64 = 0;
     for path in files {
-        let meta = std::fs::metadata(&path).map_err(|err| HelmCliError::Io {
-            message: err.to_string(),
+        let file = std::fs::File::open(&path).map_err(|err| HelmCliError::Io {
+            message: format!("failed opening `{}`: {err}", path.display()),
         })?;
-        total_bytes = total_bytes.saturating_add(meta.len());
+        let fd_meta = file.metadata().map_err(|err| HelmCliError::Io {
+            message: format!("failed inspecting open file `{}`: {err}", path.display()),
+        })?;
+        if !fd_meta.file_type().is_file() {
+            return Err(HelmCliError::Io {
+                message: format!(
+                    "refusing to read non-regular file `{}` in local YAML directory",
+                    path.display()
+                ),
+            });
+        }
+        let remaining = MAX_LOCAL_YAML_DIR_BYTES.saturating_sub(total_bytes);
+        let mut raw = Vec::new();
+        file.take(remaining.saturating_add(1))
+            .read_to_end(&mut raw)
+            .map_err(|err| HelmCliError::Io {
+                message: format!("failed reading `{}`: {err}", path.display()),
+            })?;
+        total_bytes = total_bytes.saturating_add(raw.len() as u64);
         if total_bytes > MAX_LOCAL_YAML_DIR_BYTES {
             return Err(HelmCliError::Io {
                 message: format!(
@@ -835,8 +1091,8 @@ fn read_plain_yaml_directory(dir: &Path) -> Result<String, HelmCliError> {
                 ),
             });
         }
-        let content = std::fs::read_to_string(&path).map_err(|err| HelmCliError::Io {
-            message: format!("failed reading `{}`: {err}", path.display()),
+        let content = String::from_utf8(raw).map_err(|err| HelmCliError::Io {
+            message: format!("failed decoding UTF-8 in `{}`: {err}", path.display()),
         })?;
         if !combined.is_empty() {
             if !combined.ends_with('\n') {

@@ -1,6 +1,7 @@
 //! Local TCP port-forwarder (`Api::portforward` -> `127.0.0.1:<local_port>`) with Service
 //! `EndpointSlice` resolution, cancellation handles, auto-rebind, and live connection/byte stats.
 
+use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -70,7 +71,16 @@ impl PortForwardManager {
         } else {
             spec.local_host.trim()
         };
-        let bind_addr = format!("{host}:{}", spec.local_port);
+        if !spec.allow_non_loopback && !is_loopback_bind_host(host) {
+            return Err(AppError::validation(format!(
+                "refusing to bind port-forward to non-loopback host `{host}` without explicit allow_non_loopback opt-in"
+            )));
+        }
+        let bind_addr = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{}", spec.local_port)
+        } else {
+            format!("{host}:{}", spec.local_port)
+        };
         let listener = TcpListener::bind(&bind_addr).await.map_err(|err| {
             AppError::new(
                 ErrorKind::Network,
@@ -486,5 +496,73 @@ pub async fn resolve_target_pod(
                 spec.namespace
             )))
         }
+    }
+}
+
+fn is_loopback_bind_host(host: &str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if host.starts_with('[') || host.ends_with(']') {
+        return host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .and_then(|inner| inner.parse::<Ipv6Addr>().ok())
+            .is_some_and(|ip| ip.is_loopback());
+    }
+    host.parse::<IpAddr>()
+        .ok()
+        .is_some_and(|ip| ip.is_loopback())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::ClusterId;
+
+    #[tokio::test]
+    async fn port_forward_rejects_non_loopback_bind_host_by_default() {
+        crate::error::ensure_rustls_provider();
+        let cfg = kube::Config::new("http://127.0.0.1:1".parse().unwrap());
+        let client = Client::try_from(cfg).unwrap();
+        let mgr = PortForwardManager::new();
+        let (tx, _rx) = mpsc::channel(4);
+
+        for bad_host in ["0.0.0.0", "::", "[::]", "192.168.1.10", "127.example.com"] {
+            let spec = PortForwardSpec {
+                id: PortForwardId::new("pf-bad"),
+                cluster_id: ClusterId::from("prod"),
+                namespace: "default".to_owned(),
+                target: PortForwardTarget::Pod {
+                    name: "web-0".to_owned(),
+                    remote_port: 8080,
+                },
+                local_host: bad_host.to_owned(),
+                local_port: 0,
+                friendly_alias: None,
+                auto_reconnect: false,
+                allow_non_loopback: false,
+            };
+            let err = mgr
+                .start(client.clone(), spec, tx.clone(), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::Validation,
+                "expected Validation error for `{bad_host}`"
+            );
+            assert!(err.message.contains("non-loopback"));
+        }
+
+        // Loopback hosts are recognized cleanly.
+        assert!(is_loopback_bind_host("127.0.0.1"));
+        assert!(is_loopback_bind_host("127.0.0.2"));
+        assert!(is_loopback_bind_host("::1"));
+        assert!(is_loopback_bind_host("[::1]"));
+        assert!(is_loopback_bind_host("localhost"));
+        assert!(!is_loopback_bind_host("0.0.0.0"));
+        assert!(!is_loopback_bind_host("::"));
+        assert!(!is_loopback_bind_host("127.example.com"));
     }
 }

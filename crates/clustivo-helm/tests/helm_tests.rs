@@ -302,21 +302,40 @@ fn helm_cli_arg_builders_pin_scope_without_shell() {
     assert!(install.contains(&"-f".to_owned()));
     assert!(install.contains(&"-".to_owned()));
     assert!(install.contains(&"image.tag=v2$(whoami)".to_owned()));
+    assert_eq!(
+        &install[install.len() - 3..],
+        &["--".to_owned(), "api".to_owned(), "repo/api".to_owned()]
+    );
 
     let upgrade = build_upgrade_args(&scope, "api", "repo/api", &opts);
     assert!(upgrade.contains(&"--install".to_owned()));
+    assert_eq!(
+        &upgrade[upgrade.len() - 3..],
+        &["--".to_owned(), "api".to_owned(), "repo/api".to_owned()]
+    );
 
     let rollback = build_rollback_args(&scope, "api", 2, true, true);
     assert_eq!(rollback[0], "rollback");
-    assert_eq!(rollback[2], "2");
     assert!(rollback.contains(&"--dry-run".to_owned()));
+    assert_eq!(
+        &rollback[rollback.len() - 3..],
+        &["--".to_owned(), "api".to_owned(), "2".to_owned()]
+    );
 
     let uninstall = build_uninstall_args(&scope, "api", true, false);
     assert!(uninstall.contains(&"--keep-history".to_owned()));
+    assert_eq!(
+        &uninstall[uninstall.len() - 2..],
+        &["--".to_owned(), "api".to_owned()]
+    );
 
     let template = build_template_args(&scope, "api", "repo/api", &opts);
     assert!(template.contains(&"--dry-run".to_owned()));
     assert!(!template.contains(&"--wait".to_owned()));
+    assert_eq!(
+        &template[template.len() - 3..],
+        &["--".to_owned(), "api".to_owned(), "repo/api".to_owned()]
+    );
 }
 
 #[test]
@@ -847,7 +866,14 @@ fn detects_cli_version_skew_for_kubectl_and_helm() {
 fn show_args_warnings_and_local_manifest_detection() {
     assert_eq!(
         build_show_args("readme", "bitnami/nginx", Some("18.1.0")),
-        vec!["show", "readme", "bitnami/nginx", "--version", "18.1.0"]
+        vec![
+            "show",
+            "readme",
+            "--version",
+            "18.1.0",
+            "--",
+            "bitnami/nginx"
+        ]
     );
     assert_eq!(
         build_kustomize_args(std::path::Path::new("/tmp/overlay")),
@@ -925,4 +951,208 @@ fn show_args_warnings_and_local_manifest_detection() {
     });
 
     std::fs::remove_dir_all(&base).expect("cleanup temp dir");
+}
+
+#[test]
+fn helm_cli_rejects_flag_injection_in_release_chart_repo_and_query() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+
+    rt.block_on(async {
+        let cli = HelmCli::with_binary("/nonexistent/should-never-be-spawned-helm");
+        let scope = HelmCliScope::default();
+        let opts = HelmChartOptions::default();
+
+        // Leading-dash flag injection in release, chart, repo name/url, query, scope, version.
+        assert!(
+            cli.install(&scope, "--post-renderer=/tmp/evil", "bitnami/nginx", &opts)
+                .await
+                .is_err()
+        );
+        assert!(
+            cli.install(&scope, "rel", "--post-renderer=/tmp/evil", &opts)
+                .await
+                .is_err()
+        );
+        assert!(
+            cli.upgrade(&scope, "rel", "-f/etc/passwd", &opts)
+                .await
+                .is_err()
+        );
+        assert!(
+            cli.template_dry_run(&scope, "rel", "--post-renderer=/bin/sh", &opts)
+                .await
+                .is_err()
+        );
+        assert!(cli.rollback(&scope, "-n", 1, true, false).await.is_err());
+        assert!(cli.uninstall(&scope, "--all", false, true).await.is_err());
+        assert!(
+            cli.repo_add("-evil", "https://charts.example.com", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            cli.repo_add("good", "--insecure-skip-tls-verify", false)
+                .await
+                .is_err()
+        );
+        assert!(
+            cli.repo_update(Some("--fail-on-repo-update-fail"))
+                .await
+                .is_err()
+        );
+        assert!(cli.search_repo("--devel", false).await.is_err());
+        assert!(
+            cli.show_readme("--ca-file=/etc/passwd", None)
+                .await
+                .is_err()
+        );
+        assert!(
+            cli.show_values("bitnami/nginx", Some("--devel"))
+                .await
+                .is_err()
+        );
+        assert!(cli.show_chart("", None).await.is_err());
+
+        // NUL/CR/LF and empty args rejected in positional and scope/version args.
+        assert!(cli.search_repo("nginx\n--devel", false).await.is_err());
+        assert!(cli.search_repo("", false).await.is_err());
+        let bad_scope = HelmCliScope {
+            kubeconfig: None,
+            kube_context: Some("--evil-ctx".to_owned()),
+            namespace: None,
+        };
+        assert!(
+            cli.install(&bad_scope, "rel", "bitnami/nginx", &opts)
+                .await
+                .is_err()
+        );
+        let bad_ns_scope = HelmCliScope {
+            kubeconfig: None,
+            kube_context: None,
+            namespace: Some("prod\r\n--evil".to_owned()),
+        };
+        assert!(
+            cli.uninstall(&bad_ns_scope, "rel", false, true)
+                .await
+                .is_err()
+        );
+        let bad_opts = HelmChartOptions {
+            version: Some("-1.0.0".to_owned()),
+            ..HelmChartOptions::default()
+        };
+        assert!(
+            cli.upgrade(&scope, "rel", "bitnami/nginx", &bad_opts)
+                .await
+                .is_err()
+        );
+    });
+
+    // Verify repo_add places flags before `--` and positional args after `--`.
+    let repo_add =
+        clustivo_helm::build_repo_add_args("bitnami", "https://charts.bitnami.com/bitnami", true);
+    assert_eq!(
+        repo_add,
+        vec![
+            "repo",
+            "add",
+            "--force-update",
+            "--",
+            "bitnami",
+            "https://charts.bitnami.com/bitnami"
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn read_plain_yaml_directory_rejects_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let base =
+        std::env::temp_dir().join(format!("clustivo-helm-symlink-test-{}", std::process::id()));
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("clean stale temp dir");
+    }
+    let yaml_dir = base.join("manifests");
+    std::fs::create_dir_all(&yaml_dir).expect("mkdir");
+    let secret_outside = base.join("outside-secret.yaml");
+    std::fs::write(&secret_outside, "kind: Secret\ndata:\n  pw: c2VjcmV0\n").expect("write");
+    std::fs::write(yaml_dir.join("01-cm.yaml"), "kind: ConfigMap\n").expect("write");
+    symlink(&secret_outside, yaml_dir.join("02-escape.yaml")).expect("symlink");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let err = rt.block_on(async {
+        HelmCli::new()
+            .render_local_directory(
+                &yaml_dir,
+                "rel",
+                &HelmCliScope::default(),
+                &HelmChartOptions::default(),
+            )
+            .await
+            .unwrap_err()
+    });
+    let msg = err.to_string();
+    assert!(
+        msg.contains("symlink"),
+        "expected symlink rejection error, got: {msg}"
+    );
+
+    std::fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[cfg(unix)]
+#[test]
+fn helm_cli_enforces_timeout_and_output_limit() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    let base =
+        std::env::temp_dir().join(format!("clustivo-helm-limits-test-{}", std::process::id()));
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("clean stale temp dir");
+    }
+    std::fs::create_dir_all(&base).expect("mkdir");
+
+    let write_script = |name: &str, body: &str| {
+        let path = base.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    };
+
+    let slow_script = write_script("slow-helm", "sleep 10");
+    let loud_script = write_script("loud-helm", "head -c 8192 /dev/zero | tr '\\0' 'A'");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let slow_cli = HelmCli::with_binary(&slow_script).with_timeout(Duration::from_millis(150));
+        let timeout_err = slow_cli.version().await.unwrap_err();
+        assert!(
+            timeout_err.to_string().contains("timed out"),
+            "expected timeout error, got: {timeout_err}"
+        );
+
+        let loud_cli = HelmCli::with_binary(&loud_script).with_max_output_bytes(512);
+        let cap_err = loud_cli.version().await.unwrap_err();
+        assert!(
+            cap_err
+                .to_string()
+                .contains("exceeded maximum capture limit"),
+            "expected output limit error, got: {cap_err}"
+        );
+    });
+
+    std::fs::remove_dir_all(&base).expect("cleanup");
 }
