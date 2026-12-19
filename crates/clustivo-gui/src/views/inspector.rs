@@ -1,14 +1,23 @@
-//! Complete Track E Right Inspector Drawer with Overview/Triage, YAML (`CodeView`/`CodeEditor`),
-//! Diff (`DiffView`), Events, Secrets Decode/Mask, Actions, and Minimize-to-Dock-Tab.
+//! Complete Round 1 Right Inspector Drawer:
+//! - Overview (Triage, Derived Worst-Pod, TLS Cert Expiry card, click-to-copy fields, External Deep Links, Used-By)
+//! - Live YAML (`CodeView`/`CodeEditor`, `FindBar`, `Ctrl+s` Save YAML, Side-by-Side OpenAPI v3 Field Docs, 36 YAML Templates `+` launcher)
+//! - Diff (`DiffView` + Cross-Resource Drift Diff picker)
+//! - Events, Embedded 1/2-Hop Object Ego Map (`F-11.3`), Opt-In Container File Browser (`F-05.7`)
+//! - In-Place Secret Editor (UTF-8/Base64 toggle, per-key trash+undo, Copy w/ 30s auto-clear, `PatchSecretData`)
+//! - RBAC-gated Actions (Node Cordon/Uncordon/Drain w/ PDB preview, PVC Resize, Rollout Pause/Resume/Rollback,
+//!   CronJob Trigger/Suspend, Pod Evict, Set Default IngressClass, SA Kubeconfig Export)
+//! - Minimize-to-Dock-Tab (`F-06.2`)
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
+use clustivo_types::{ExternalLinkKind, ExternalLinkTemplate, TlsCertStatus, YamlTemplateCategory};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::diff::DiffView;
-use rune_kit::{Button, ButtonVariant, CodeEditor, CodeView, ControlSize, ScrollBar};
+use rune_kit::{Button, ButtonVariant, CodeEditor, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
 use crate::state::{
-    ConfirmActionKind, GuiAction, InspectorTab, MinimizedDrawerTab, effective_status_label,
+    ConfirmActionKind, GuiAction, InspectorTab, MinimizedDrawerTab, RbacPerm,
+    effective_status_label, expand_external_link_template,
 };
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, kv_row,
@@ -31,7 +40,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .fill(k.c.bg_deep)
             .child(empty_state(
                 "No Resource Selected",
-                "Click any row in a table or press Enter / `d` to inspect its summary, triage card, YAML, diff, and actions.",
+                "Click any row in a table or press Enter / `d` to inspect its summary, triage card, YAML, diff, Ego Map, and actions.",
                 theme,
             ));
     };
@@ -46,7 +55,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let ro = gui.is_read_only(Some(&key.cluster_id));
     let is_prod = gui.is_production(Some(&key.cluster_id));
 
-    // Drawer Header (Back button, Kind/Name, Status badge, Minimize-to-Dock, Close)
     let mut header_controls = row().gap(4.0).center_y().shrink();
     if !gui.inspector.back_stack.is_empty() {
         header_controls = header_controls.child(
@@ -87,6 +95,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .child(status_pill(&status_label, status_colors, theme))
         .child(chip_pill(&key.kind.api_version(), theme));
@@ -148,12 +157,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
         .child(badge_strip);
 
-    // Inspector Tabs (wrapping full-label pill buttons so zero labels ever truncate)
-    let tab_defs: [(InspectorTab, &str); 6] = [
+    // 8 wrapping Inspector Tabs
+    let tab_defs: [(InspectorTab, &str); 8] = [
         (InspectorTab::Overview, tr(lang, "inspector.overview")),
         (InspectorTab::Yaml, tr(lang, "inspector.yaml")),
         (InspectorTab::Diff, tr(lang, "inspector.diff")),
         (InspectorTab::Events, tr(lang, "inspector.events")),
+        (InspectorTab::EgoMap, tr(lang, "inspector.ego_map")),
+        (InspectorTab::Files, "Files"),
         (InspectorTab::Secrets, "Secrets"),
         (InspectorTab::Actions, "Actions"),
     ];
@@ -165,6 +176,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .py(6.0)
         .gap(4.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.bg_deep);
     for (tab, label) in tab_defs {
@@ -187,10 +199,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let body = match gui.inspector.tab {
         InspectorTab::Overview => render_overview(ctx, &key),
-        InspectorTab::Yaml => render_yaml(ctx, ro),
-        InspectorTab::Diff => render_diff(ctx),
+        InspectorTab::Yaml => render_yaml(ctx, &key, ro),
+        InspectorTab::Diff => render_diff(ctx, &key),
         InspectorTab::Events => render_events(ctx, &key),
-        InspectorTab::Secrets => render_secrets(ctx, &key),
+        InspectorTab::EgoMap => render_ego_map(ctx, &key),
+        InspectorTab::Files => render_file_browser(ctx, &key),
+        InspectorTab::Secrets => render_secrets(ctx, &key, ro),
         InspectorTab::Actions => render_actions(ctx, &key, ro),
     };
 
@@ -258,7 +272,7 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
         );
 
     let snippet = if tab.yaml.is_empty() {
-        "Minimized inspector snapshot (click `Open as Drawer` to expand full inspector).".to_owned()
+        "Minimized inspector snapshot (click Open as Drawer to expand full inspector).".to_owned()
     } else {
         tab.yaml.clone()
     };
@@ -286,6 +300,101 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
         )
 }
 
+fn copyable_kv_row<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    label: &str,
+    value: &str,
+    sensitive: bool,
+) -> El {
+    let k = &ctx.theme.kit;
+    let dispatch = ctx.dispatch;
+    let copy_label = label.to_owned();
+    let copy_val = value.to_owned();
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .child(kv_row(label, value, ctx.theme)),
+        )
+        .child(
+            Button::new("⧉")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CopyText {
+                            label: copy_label.clone(),
+                            text: copy_val.clone(),
+                            sensitive,
+                        },
+                    );
+                })
+                .build(k),
+        )
+}
+
+fn render_tls_cert_card<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &clustivo_types::ObjectKey,
+) -> Option<El> {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let cs = gui.clusters.get(&key.cluster_id)?;
+    let cert = cs
+        .tls_certs
+        .iter()
+        .find(|c| c.key.name == key.name && c.key.namespace == key.namespace)?;
+
+    let (st_label, st_colors) = match cert.status {
+        TlsCertStatus::Valid => ("Valid", theme.k8s.running),
+        TlsCertStatus::ExpiringSoon => ("Expiring Soon", theme.k8s.pending),
+        TlsCertStatus::Expired => ("Expired", theme.k8s.failed),
+        TlsCertStatus::ParseError => ("Parse Error", theme.k8s.failed),
+    };
+    let days_str = cert
+        .days_remaining
+        .map(|d| format!("{d} days remaining"))
+        .unwrap_or_else(|| "Unknown expiry".to_owned());
+
+    let mut card = card_shell(theme)
+        .key("inspector-tls-cert-card")
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(tr(lang, "inspector.tls_cert"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(status_pill(st_label, st_colors, theme))
+                .child(chip_pill(&days_str, theme)),
+        )
+        .child(kv_row("Subject", &cert.subject, theme))
+        .child(kv_row("Issuer", &cert.issuer, theme));
+
+    if !cert.sans.is_empty() {
+        let mut san_bar = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+        for san in cert.sans.iter().take(6) {
+            san_bar = san_bar.child(chip_pill(san, theme));
+        }
+        card = card.child(san_bar);
+    }
+    Some(card)
+}
+
 fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::ObjectKey) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -296,7 +405,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
 
     let mut content = col().w_full().min_w(0.0).padding(12.0).gap(10.0);
 
-    // Deterministic Pod Triage Card (if unhealthy)
+    // Deterministic Pod Triage Card
     if let Some(triage) = &gui.inspector.triage {
         let mut triage_card = col()
             .key("inspector-triage-card")
@@ -345,6 +454,11 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         content = content.child(triage_card);
     }
 
+    // TLS Cert Expiry Card (`F-05.4`)
+    if let Some(tls_card) = render_tls_cert_card(ctx, key) {
+        content = content.child(tls_card);
+    }
+
     // Derived Worst-Pod Health Breakdown Card (for Workloads)
     if let Some(rec) = record
         && let Some(derived) = &rec.derived_pod_health
@@ -367,7 +481,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 theme,
             ));
         if !derived.breakdown.is_empty() {
-            let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap();
+            let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
             for item in &derived.breakdown {
                 let colors = theme.status_colors(&item.state, item.health);
                 pills = pills.child(status_pill(
@@ -381,17 +495,18 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         content = content.child(pod_card);
     }
 
-    // Metadata Card
+    // Metadata Card w/ click-to-copy fields & chips (`F-06.1`)
     let mut meta_card =
         card_shell(theme).child(text("Metadata").font(theme.ty_section).color(k.c.text_base));
     meta_card = meta_card
-        .child(kv_row("Name", &key.name, theme))
-        .child(kv_row(
+        .child(copyable_kv_row(ctx, "Name", &key.name, false))
+        .child(copyable_kv_row(
+            ctx,
             "Namespace",
             key.namespace.as_deref().unwrap_or("cluster-scoped"),
-            theme,
+            false,
         ))
-        .child(kv_row("UID", &key.uid.0, theme));
+        .child(copyable_kv_row(ctx, "UID", &key.uid.0, false));
 
     if let Some(rec) = record {
         meta_card = meta_card
@@ -410,10 +525,10 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 theme,
             ));
         if let Some(node) = &rec.node_name {
-            meta_card = meta_card.child(kv_row("Node", node, theme));
+            meta_card = meta_card.child(copyable_kv_row(ctx, "Node", node, false));
         }
         if let Some(ip) = &rec.pod_ip {
-            meta_card = meta_card.child(kv_row("Pod IP", ip, theme));
+            meta_card = meta_card.child(copyable_kv_row(ctx, "Pod IP", ip, false));
         }
         if let Some(cpu) = rec.cpu_usage_m {
             meta_card = meta_card.child(kv_row("CPU Usage", &format_millicores(lang, cpu), theme));
@@ -422,14 +537,80 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
             meta_card = meta_card.child(kv_row("Memory Usage", &format_bytes(lang, mem), theme));
         }
         if !rec.labels.is_empty() {
-            let mut label_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().pt(4.0);
+            let mut label_bar = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .flex_wrap()
+                .shrink()
+                .pt(4.0);
             for (lk, lv) in &rec.labels {
-                label_bar = label_bar.child(chip_pill(&format!("{lk}={lv}"), theme));
+                let kv = format!("{lk}={lv}");
+                let kv_copy = kv.clone();
+                label_bar = label_bar.child(
+                    Button::new(kv)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "Label".to_owned(),
+                                    text: kv_copy.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
             }
             meta_card = meta_card.child(label_bar);
         }
     }
     content = content.child(meta_card);
+
+    // External Tracing & Log Platform Deep Links (`F-07.4`)
+    let links: Vec<ExternalLinkTemplate> = if !gui.config.external_links.is_empty() {
+        gui.config.external_links.clone()
+    } else {
+        vec![
+            ExternalLinkTemplate {
+                id: "default-grafana".to_owned(),
+                name: "Grafana Logs".to_owned(),
+                kind: ExternalLinkKind::Grafana,
+                url_template: "https://grafana.local/explore?namespace={namespace}&pod={pod}&from={from}&to={to}".to_owned(),
+            },
+            ExternalLinkTemplate {
+                id: "default-jaeger".to_owned(),
+                name: "Jaeger Traces".to_owned(),
+                kind: ExternalLinkKind::Jaeger,
+                url_template: "https://jaeger.local/search?service={workload}".to_owned(),
+            },
+        ]
+    };
+    let mut links_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for tpl in links {
+        let expanded = expand_external_link_template(&tpl, key);
+        links_row = links_row.child(
+            Button::new(format!("↗ {}", tpl.name))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenExternalUrl(expanded.clone()));
+                })
+                .build(k),
+        );
+    }
+    content = content.child(
+        card_shell(theme)
+            .child(
+                text(tr(lang, "settings.external_links"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(links_row),
+    );
 
     // Reverse Used-By Links (with Back navigation!)
     if !gui.inspector.used_by.is_empty() {
@@ -477,21 +658,28 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         .scroll_bar(k)
 }
 
-fn render_yaml<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, read_only: bool) -> El {
+fn render_yaml<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &clustivo_types::ObjectKey,
+    read_only: bool,
+) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let editing = gui.inspector.yaml_editing;
+    let write_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true);
+    let disable_write = read_only || write_gate.is_some();
 
     let mut controls = row()
         .w_full()
         .min_w(0.0)
         .px(10.0)
         .py(6.0)
-        .gap(6.0)
+        .gap(5.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.layer_01)
         .child(
@@ -507,6 +695,66 @@ fn render_yaml<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, read_only: bool) -> El {
             })
             .build(k)
             .key("inspector-managed-fields-btn"),
+        )
+        .child(
+            Button::new(if gui.inspector.yaml_find_open {
+                "Find ●"
+            } else {
+                "Find"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleYamlFindBar);
+            })
+            .build(k)
+            .key("inspector-yaml-find-btn"),
+        )
+        .child(
+            Button::new(if gui.inspector.openapi_open {
+                "OpenAPI ●"
+            } else {
+                "OpenAPI Docs"
+            })
+            .variant(if gui.inspector.openapi_open {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleOpenApiDocs);
+            })
+            .build(k)
+            .key("inspector-openapi-btn"),
+        )
+        .child(
+            Button::new(if gui.inspector.templates_open {
+                "+ Templates ●"
+            } else {
+                "+ Templates"
+            })
+            .variant(if gui.inspector.templates_open {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleYamlTemplates);
+            })
+            .build(k)
+            .key("inspector-templates-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "action.save_yaml"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SaveYamlToFile);
+                })
+                .build(k)
+                .key("inspector-save-yaml-btn"),
         )
         .child(spacer());
 
@@ -526,7 +774,7 @@ fn render_yaml<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, read_only: bool) -> El {
                 Button::new(tr(lang, "action.apply"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
-                    .disabled(read_only)
+                    .disabled(disable_write)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
@@ -553,7 +801,7 @@ fn render_yaml<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, read_only: bool) -> El {
             Button::new(tr(lang, "action.edit_yaml"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(read_only)
+                .disabled(disable_write)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleYamlEditing(true));
                 })
@@ -569,6 +817,53 @@ fn render_yaml<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, read_only: bool) -> El {
         .min_h(0.0)
         .child(controls)
         .child(h_divider(k.c.border_weak));
+
+    // YAML FindBar (`F-06.3`)
+    if gui.inspector.yaml_find_open {
+        let needle = gui.inspector.yaml_find_query.trim().to_ascii_lowercase();
+        let src = if editing {
+            &gui.widgets.yaml_editor_edit.text
+        } else {
+            &gui.inspector.yaml
+        };
+        let match_count = if needle.is_empty() {
+            0
+        } else {
+            src.lines()
+                .filter(|l| l.to_ascii_lowercase().contains(&needle))
+                .count()
+        };
+        let find_input = TextInput::new(&gui.widgets.yaml_find_edit)
+            .placeholder("Find in YAML…")
+            .label("Find in YAML")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.yaml_find_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().widgets.yaml_find_edit.text.clone();
+                dispatch(s, tx, GuiAction::SetYamlFindQuery(q));
+            })
+            .build(k)
+            .grow(1.0)
+            .min_w(120.0);
+
+        body = body.child(
+            row()
+                .key("yaml-find-bar")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(5.0)
+                .gap(6.0)
+                .center_y()
+                .fill(k.c.layer_02)
+                .child(find_input)
+                .child(chip_pill(&format!("{match_count} lines"), theme)),
+        );
+    }
+
+    // 36 Built-In YAML Templates Panel w/ cluster-aware dimming (`F-06.8`)
+    if gui.inspector.templates_open {
+        body = body.child(render_yaml_templates_panel(ctx));
+    }
 
     if let Some(err) = &gui.inspector.dry_run_error {
         body = body.child(
@@ -607,68 +902,707 @@ fn render_yaml<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, read_only: bool) -> El {
             .build(k)
     };
 
-    body.child(
+    let code_scroll = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(8.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(code_pane)
+        .scroll_bar(k);
+
+    // Side-by-Side OpenAPI v3 Field Docs (`F-06.7`)
+    if gui.inspector.openapi_open {
+        body.child(
+            row()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(code_scroll)
+                .child(
+                    rune::el()
+                        .w(1.0)
+                        .h_full()
+                        .fill(k.c.border_weak)
+                        .a11y_hidden(),
+                )
+                .child(render_openapi_docs_panel(ctx)),
+        )
+    } else {
+        body.child(code_scroll)
+    }
+}
+
+fn render_openapi_docs_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let search = TextInput::new(&gui.widgets.openapi_search_edit)
+        .placeholder(tr(lang, "openapi.search_placeholder"))
+        .label("Search OpenAPI fields")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.openapi_search_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.openapi_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetOpenApiSearch(q));
+        })
+        .build(k)
+        .w_full();
+
+    let mut content = col()
+        .key("openapi-docs-panel")
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(6.0)
+        .child(
+            text(tr(lang, "openapi.title"))
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(search);
+
+    if let Some(doc) = &gui.inspector.openapi_doc {
+        let q = gui.inspector.openapi_search.trim().to_ascii_lowercase();
+        content = content.child(chip_pill(
+            &format!("{} ({})", doc.kind, doc.source_spec),
+            theme,
+        ));
+        for field in &doc.fields {
+            if !q.is_empty()
+                && !field.name.to_ascii_lowercase().contains(&q)
+                && !field.description.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let mut hdr = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(field.name.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_accent),
+                )
+                .child(chip_pill(&field.field_type, theme));
+            if field.required {
+                hdr = hdr.child(status_pill(
+                    tr(lang, "openapi.required"),
+                    theme.k8s.pending,
+                    theme,
+                ));
+            }
+            if field.deprecated {
+                hdr = hdr.child(status_pill(
+                    tr(lang, "openapi.deprecated"),
+                    theme.k8s.failed,
+                    theme,
+                ));
+            }
+            content = content.child(
+                card_shell(theme).child(hdr).child(
+                    text(field.description.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
+            );
+        }
+    } else {
+        content = content.child(
+            text("Loading /openapi/v3 schema documentation…")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    col()
+        .w(230.0)
+        .h_full()
+        .min_w(160.0)
+        .min_h(0.0)
+        .fill(k.c.bg_deep)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content)
+        .scroll_bar(k)
+}
+
+fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let cats: &[(Option<YamlTemplateCategory>, &str)] = &[
+        (None, "All (36)"),
+        (Some(YamlTemplateCategory::Workloads), "Workloads"),
+        (Some(YamlTemplateCategory::Networking), "Networking"),
+        (Some(YamlTemplateCategory::ConfigAndSecrets), "Config"),
+        (Some(YamlTemplateCategory::Storage), "Storage"),
+        (Some(YamlTemplateCategory::Rbac), "RBAC"),
+        (Some(YamlTemplateCategory::PoliciesAndQuotas), "Policies"),
+    ];
+
+    let mut cat_bar = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+    for (cat, label) in cats {
+        let active = gui.inspector.templates_category == *cat;
+        let c_val = *cat;
+        cat_bar = cat_bar.child(
+            Button::new(*label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetYamlTemplatesCategory(c_val));
+                })
+                .build(k),
+        );
+    }
+
+    let mut tpl_list = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for tpl in &gui.yaml_templates {
+        if let Some(filter_cat) = gui.inspector.templates_category
+            && tpl.category != filter_cat
+        {
+            continue;
+        }
+        let yaml_insert = tpl.yaml.clone();
+        let supported = tpl.supported_in_cluster;
+        tpl_list = tpl_list.child(
+            col().opacity(if supported { 1.0 } else { 0.45 }).child(
+                Button::new(if supported {
+                    tpl.name.clone()
+                } else {
+                    format!("{} (API N/A)", tpl.name)
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InsertYamlTemplate(yaml_insert.clone()));
+                })
+                .build(k),
+            ),
+        );
+    }
+
+    col()
+        .key("yaml-templates-panel")
+        .w_full()
+        .max_h(190.0)
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(tr(lang, "templates.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(chip_pill(
+                    &format!("{} templates", gui.yaml_templates.len()),
+                    theme,
+                )),
+        )
+        .child(cat_bar)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(tpl_list)
+                .scroll_bar(k),
+        )
+}
+
+fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::ObjectKey) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+
+    // Cross-Resource Drift Diff Picker (`F-06.5`)
+    let canonical = key.kind.canonical_key();
+    let mut peers = Vec::new();
+    for cid in &gui.cluster_order {
+        if let Some(cs) = gui.clusters.get(cid)
+            && let Some(recs) = cs.resources_by_kind.get(&canonical)
+        {
+            for r in recs {
+                if r.key != *key {
+                    peers.push(r.key.clone());
+                }
+            }
+        }
+    }
+
+    let mut picker_bar = row()
+        .key("cross-resource-diff-picker")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.layer_01)
+        .child(
+            text("Compare vs:")
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+
+    for peer in peers.into_iter().take(6) {
+        let left_k = key.clone();
+        let right_k = peer.clone();
+        let active = gui.inspector.diff_compare_target.as_ref() == Some(&peer);
+        picker_bar = picker_bar.child(
+            Button::new(format!("{}/{}", peer.cluster_id.0, peer.name))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CompareResources {
+                            left: left_k.clone(),
+                            right: right_k.clone(),
+                        },
+                    );
+                })
+                .build(k),
+        );
+    }
+
+    let body = if gui.inspector.diff_left.is_empty() && gui.inspector.diff_right.is_empty() {
+        empty_state(
+            "No Active Manifest Diff",
+            "Pick a peer resource above for Cross-Resource Drift Diff, or edit YAML and click Dry-Run Diff.",
+            theme,
+        )
+    } else {
+        let diff_el = DiffView::new(
+            |s: &S| &s.gui().widgets.yaml_diff,
+            |s: &mut S| &mut s.gui_mut().widgets.yaml_diff,
+        )
+        .key("inspector-diff-view")
+        .build(ctx.host, k);
+
         col()
             .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .padding(8.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(code_pane)
-            .scroll_bar(k),
-    )
-}
-
-fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
-    let gui = ctx.gui;
-    let theme = ctx.theme;
-    let k = &theme.kit;
-
-    if gui.inspector.diff_left.is_empty() && gui.inspector.diff_right.is_empty() {
-        return empty_state(
-            "No Active Manifest Diff",
-            "Edit YAML and click Dry-Run Diff, or compare two cluster resources to inspect unified/split changes here.",
-            theme,
-        );
-    }
-
-    let diff_el = DiffView::new(
-        |s: &S| &s.gui().widgets.yaml_diff,
-        |s: &mut S| &mut s.gui_mut().widgets.yaml_diff,
-    )
-    .key("inspector-diff-view")
-    .build(ctx.host, k);
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .fill(k.c.bg_deep)
+                    .child(
+                        text(format!(
+                            "{} ({} -> {})",
+                            gui.inspector.diff_title,
+                            gui.inspector.diff_left_label,
+                            gui.inspector.diff_right_label
+                        ))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                    ),
+            )
+            .child(h_divider(k.c.border_weak))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(diff_el),
+            )
+    };
 
     col()
         .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
+        .child(picker_bar)
+        .child(h_divider(k.c.border_weak))
+        .child(body)
+}
+
+/// Embedded 1/2-Hop Object Ego Map tab inside Inspector (`F-11.3`).
+fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::ObjectKey) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let hop_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .fill(k.c.layer_01)
         .child(
+            text(tr(lang, "inspector.ego_map"))
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            Button::new(tr(lang, "topology.ego_1hop"))
+                .variant(if gui.inspector.ego_hops == 1 {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetInspectorEgoHops(1));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "topology.ego_2hop"))
+                .variant(if gui.inspector.ego_hops == 2 {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetInspectorEgoHops(2));
+                })
+                .build(k),
+        );
+
+    let graph = gui.inspector.ego_graph.as_ref().or_else(|| {
+        gui.clusters
+            .get(&key.cluster_id)
+            .and_then(|c| c.topology.as_ref())
+    });
+
+    let content = if let Some(g) = graph {
+        let mut list = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
+        list = list.child(
             row()
                 .w_full()
-                .min_w(0.0)
-                .px(10.0)
-                .py(6.0)
-                .gap(8.0)
-                .fill(k.c.layer_01)
-                .child(
-                    text(format!(
-                        "{} ({} -> {})",
-                        gui.inspector.diff_title,
-                        gui.inspector.diff_left_label,
-                        gui.inspector.diff_right_label
-                    ))
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_base)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0),
+                .gap(6.0)
+                .flex_wrap()
+                .child(chip_pill(&format!("{} nodes", g.nodes.len()), theme))
+                .child(chip_pill(&format!("{} edges", g.edges.len()), theme)),
+        );
+        for node in g.nodes.iter().take(24) {
+            let nav_k = node.key.clone();
+            let is_center = node.key.uid == key.uid || node.key.name == key.name;
+            let badge_txt = node
+                .badges
+                .first()
+                .map(String::as_str)
+                .unwrap_or(&node.key.kind.kind);
+            list = list.child(
+                card_shell(theme).child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(status_pill(
+                            &node.key.kind.kind,
+                            theme.status_colors(badge_txt, node.health),
+                            theme,
+                        ))
+                        .child(
+                            text(if is_center {
+                                format!("★ {}", node.key.name)
+                            } else {
+                                node.key.name.clone()
+                            })
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                        )
+                        .child(
+                            Button::new("Inspect")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::OpenInspector {
+                                            key: nav_k.clone(),
+                                            tab: InspectorTab::Overview,
+                                        },
+                                    );
+                                })
+                                .build(k),
+                        ),
                 ),
+            );
+        }
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(list)
+            .scroll_bar(k)
+    } else {
+        empty_state(
+            "Building Object Ego Map…",
+            "Click 1-Hop or 2-Hop above to map owners, services, configmaps, secrets, and pods.",
+            theme,
         )
+    };
+
+    col()
+        .key("inspector-ego-map-tab")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(hop_bar)
+        .child(h_divider(k.c.border_weak))
+        .child(content)
+}
+
+/// Opt-in Container & Mounted PVC File Browser tab (`F-05.7`).
+fn render_file_browser<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &clustivo_types::ObjectKey,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let fb = &gui.inspector.file_browser;
+    let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, false);
+
+    let path_input = TextInput::new(&gui.widgets.file_browser_path_edit)
+        .placeholder("/etc/config")
+        .label("Container path")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.file_browser_path_edit)
+        .on_submit(move |s: &mut S, tx: &mut Tx| {
+            let p = s.gui().widgets.file_browser_path_edit.text.clone();
+            dispatch(s, tx, GuiAction::ListContainerFiles { path: p });
+        })
+        .build(k)
+        .grow(1.0)
+        .min_w(120.0);
+
+    let parent_path = {
+        let p = fb.path.trim_end_matches('/');
+        match p.rfind('/') {
+            Some(0) | None => "/".to_owned(),
+            Some(idx) => p[..idx].to_owned(),
+        }
+    };
+
+    let bar = row()
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(6.0)
+        .flex_wrap()
+        .center_y()
+        .fill(k.c.layer_01)
+        .child(
+            Button::new("↑ ..")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ListContainerFiles {
+                            path: parent_path.clone(),
+                        },
+                    );
+                })
+                .build(k),
+        )
+        .child(path_input)
+        .child(
+            Button::new("List")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(s, tx, GuiAction::ListContainerFiles { path: p });
+                })
+                .build(k),
+        );
+
+    let mut content = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
+    if let Some(reason) = exec_gate {
+        content = content.child(status_pill(reason, theme.k8s.failed, theme));
+    } else {
+        content = content.child(
+            text(tr(lang, "files.exec_notice"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    if fb.entries.is_empty() {
+        content = content.child(empty_state(
+            tr(lang, "files.title"),
+            "Click List to browse container filesystem paths via opt-in Pod exec.",
+            theme,
+        ));
+    } else {
+        for entry in &fb.entries {
+            let next_path = entry.path.clone();
+            let is_dir = entry.is_dir;
+            content = content.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(5.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(
+                        text(if is_dir {
+                            format!("📁 {}", entry.name)
+                        } else {
+                            format!("📄 {}", entry.name)
+                        })
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(chip_pill(&format_bytes(lang, entry.size_bytes), theme))
+                    .child(
+                        Button::new(if is_dir { "Open" } else { "Preview" })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                if is_dir {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::ListContainerFiles {
+                                            path: next_path.clone(),
+                                        },
+                                    );
+                                } else {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::ReadContainerFile {
+                                            path: next_path.clone(),
+                                        },
+                                    );
+                                }
+                            })
+                            .build(k),
+                    ),
+            );
+        }
+    }
+
+    if let Some(prev) = &fb.preview {
+        let preview_text = prev
+            .utf8_preview
+            .as_deref()
+            .unwrap_or("<binary content — click Download File>");
+        content = content.child(
+            card_shell(theme)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text(prev.path.clone())
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_accent)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(tr(lang, "files.download"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::DownloadContainerFile);
+                                })
+                                .build(k),
+                        ),
+                )
+                .child(CodeView::new(preview_text).line_numbers(true).build(k)),
+        );
+    }
+
+    col()
+        .key("inspector-files-tab")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(bar)
         .child(h_divider(k.c.border_weak))
         .child(
             col()
@@ -676,7 +1610,11 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
-                .child(diff_el),
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content)
+                .scroll_bar(k),
         )
 }
 
@@ -760,7 +1698,12 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
         .scroll_bar(k)
 }
 
-fn render_secrets<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::ObjectKey) -> El {
+/// In-Place Secret Reveal, Auto-Clear Copy, TLS Cert Card, and Raw/Base64 Edit (`F-05.3`, `F-05.4`).
+fn render_secrets<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &clustivo_types::ObjectKey,
+    read_only: bool,
+) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -770,10 +1713,14 @@ fn render_secrets<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
     if key.kind.kind != "Secret" {
         return empty_state(
             "Not a Secret Resource",
-            "Select a Kubernetes Secret (`:sec`) to decode and inspect masked keys safely.",
+            "Select a Kubernetes Secret (`:sec`) to decode, copy with auto-clear, or edit keys in place.",
             theme,
         );
     }
+
+    let read_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ReadSecrets, false);
+    let write_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true);
+    let can_edit = !read_only && read_gate.is_none() && write_gate.is_none();
 
     let toggle_label = if gui.inspector.secrets_revealed {
         tr(lang, "action.hide_secret")
@@ -781,33 +1728,170 @@ fn render_secrets<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
         tr(lang, "action.reveal_secret")
     };
 
-    let mut content = col().w_full().min_w(0.0).padding(12.0).gap(10.0).child(
+    let mut content = col().w_full().min_w(0.0).padding(12.0).gap(10.0);
+
+    if let Some(tls_card) = render_tls_cert_card(ctx, key) {
+        content = content.child(tls_card);
+    }
+
+    if let Some(reason) = read_gate {
+        content = content.child(status_pill(reason, theme.k8s.failed, theme));
+    }
+
+    content = content.child(
         row()
             .w_full()
             .min_w(0.0)
-            .gap(8.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
             .center_y()
-            .child(
-                text("Secret Data (masked by default; shortcut `x`)")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
             .child(
                 Button::new(toggle_label)
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
+                    .disabled(read_gate.is_some())
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleSecretReveal);
                     })
                     .build(k)
                     .key("inspector-secret-reveal-btn"),
+            )
+            .child(
+                Button::new(if gui.inspector.secret_edit_mode {
+                    "Cancel Edit"
+                } else {
+                    tr(lang, "secret.edit")
+                })
+                .variant(if gui.inspector.secret_edit_mode {
+                    ButtonVariant::Ghost
+                } else {
+                    ButtonVariant::Submit
+                })
+                .control_size(ControlSize::Small)
+                .disabled(!can_edit)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleSecretEditMode);
+                })
+                .build(k)
+                .key("inspector-secret-edit-btn"),
+            )
+            .child(
+                Button::new(if gui.inspector.secret_base64_mode {
+                    tr(lang, "secret.base64")
+                } else {
+                    tr(lang, "secret.raw_utf8")
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleSecretBase64Mode);
+                })
+                .build(k)
+                .key("inspector-secret-encoding-btn"),
             ),
     );
 
-    if gui.inspector.secrets_revealed {
+    if gui.inspector.secret_edit_mode {
+        let key_in = TextInput::new(&gui.widgets.secret_new_key_edit)
+            .placeholder("KEY_NAME")
+            .label("Secret Key")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.secret_new_key_edit)
+            .build(k)
+            .w(120.0);
+        let val_in = TextInput::new(&gui.widgets.secret_new_val_edit)
+            .placeholder(if gui.inspector.secret_base64_mode {
+                "base64 payload"
+            } else {
+                "raw UTF-8 value"
+            })
+            .label("Secret Value")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.secret_new_val_edit)
+            .build(k)
+            .grow(1.0)
+            .min_w(120.0);
+
+        let mut edit_card = card_shell(theme).key("inspector-secret-editor-card").child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .center_y()
+                .child(key_in)
+                .child(val_in)
+                .child(
+                    Button::new(tr(lang, "secret.add_key"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::AddSecretDraftKey);
+                        })
+                        .build(k),
+                ),
+        );
+
+        for (idx, row_item) in gui.inspector.secret_rows.iter().enumerate() {
+            edit_card = edit_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .opacity(if row_item.deleted { 0.45 } else { 1.0 })
+                    .child(
+                        text(row_item.key.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent)
+                            .w(110.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(if row_item.deleted {
+                            "[marked for deletion]".to_owned()
+                        } else {
+                            row_item.value.clone()
+                        })
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                    )
+                    .child(
+                        Button::new(if row_item.deleted {
+                            tr(lang, "secret.undo_delete")
+                        } else {
+                            "🗑"
+                        })
+                        .variant(if row_item.deleted {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Danger
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleSecretRowDeleted(idx));
+                        })
+                        .build(k),
+                    ),
+            );
+        }
+
+        edit_card = edit_card.child(
+            row().w_full().child(spacer()).child(
+                Button::new("Save Secret (PatchSecretData)")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SaveSecretEdits);
+                    })
+                    .build(k)
+                    .key("inspector-secret-save-btn"),
+            ),
+        );
+        content = content.child(edit_card);
+    } else if gui.inspector.secrets_revealed {
         if gui.inspector.decoded_secrets.is_empty() {
             content = content.child(
                 text("No decoded keys returned (check RBAC permissions).")
@@ -816,7 +1900,8 @@ fn render_secrets<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
             );
         } else {
             for (sk, sv) in &gui.inspector.decoded_secrets {
-                content = content.child(card_shell(theme).child(kv_row(sk, sv, theme)));
+                content =
+                    content.child(card_shell(theme).child(copyable_kv_row(ctx, sk, sv, true)));
             }
         }
     } else {
@@ -856,12 +1941,28 @@ fn render_actions<S: GuiHost>(
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
+    let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, false);
+    let pf_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::PortForward, false);
+    let mutate_gate =
+        gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true);
+    let write_disabled = read_only || mutate_gate.is_some();
+
     let k_logs = key.clone();
     let k_prev_logs = key.clone();
     let k_exec = key.clone();
+    let k_attach = key.clone();
+    let k_debug = key.clone();
     let k_pf = key.clone();
     let k_scale = key.clone();
     let k_restart = key.clone();
+    let k_pause = key.clone();
+    let k_resume = key.clone();
+    let k_rollback = key.clone();
+    let k_trigger = key.clone();
+    let k_suspend = key.clone();
+    let k_unsuspend = key.clone();
+    let k_evict = key.clone();
+    let k_ing_def = key.clone();
     let k_delete = key.clone();
     let k_force_delete = key.clone();
     let k_finalize = key.clone();
@@ -869,7 +1970,7 @@ fn render_actions<S: GuiHost>(
 
     let mut content = col().w_full().min_w(0.0).padding(12.0).gap(12.0);
 
-    if read_only {
+    if let Some(reason) = mutate_gate {
         content = content.child(
             row()
                 .w_full()
@@ -879,7 +1980,7 @@ fn render_actions<S: GuiHost>(
                 .fill(theme.k8s.read_only.bg)
                 .border(1.0, theme.k8s.read_only.border)
                 .child(
-                    text(tr(lang, "safety.read_only_blocked"))
+                    text(reason)
                         .font(k.ty.small_medium)
                         .color(theme.k8s.read_only.fg)
                         .wrap()
@@ -889,7 +1990,7 @@ fn render_actions<S: GuiHost>(
         );
     }
 
-    // Read-only operational shortcuts (always permitted)
+    // Read-only operational & debugging shortcuts (RBAC gated)
     let ops_card = card_shell(theme)
         .child(
             text("Inspection & Debugging")
@@ -902,6 +2003,7 @@ fn render_actions<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .child(
                     Button::new(tr(lang, "action.logs"))
                         .variant(ButtonVariant::Outline)
@@ -938,6 +2040,7 @@ fn render_actions<S: GuiHost>(
                     Button::new(tr(lang, "action.exec"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(exec_gate.is_some())
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -950,9 +2053,42 @@ fn render_actions<S: GuiHost>(
                         .build(k),
                 )
                 .child(
+                    Button::new(tr(lang, "action.attach_pod"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(exec_gate.is_some())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AttachPodTerminal {
+                                    key: k_attach.clone(),
+                                },
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.debug_ephemeral"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(exec_gate.is_some() || write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::AttachDebugContainer {
+                                    key: k_debug.clone(),
+                                },
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
                     Button::new(tr(lang, "action.port_forward"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(pf_gate.is_some())
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
                         })
@@ -960,7 +2096,294 @@ fn render_actions<S: GuiHost>(
                 ),
         );
 
-    // Workload Scale & Restart (SafetyGuard protected)
+    content = content.child(ops_card);
+
+    // Kind-specific Action Dialogs: Node Cordon/Uncordon/Drain (`F-04.6`, `F-14.3`)
+    if key.kind.kind == "Node" {
+        let cid_c = key.cluster_id.clone();
+        let node_c = key.name.clone();
+        let cid_u = key.cluster_id.clone();
+        let node_u = key.name.clone();
+        let dd = &gui.inspector.drain_dialog;
+
+        let mut node_card = card_shell(theme)
+            .key("inspector-node-ops-card")
+            .child(
+                text("Node Maintenance (Cordon & PDB-Aware Drain)")
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        Button::new(tr(lang, "node.cordon"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestMutation(ConfirmActionKind::CordonNode {
+                                        cluster_id: cid_c.clone(),
+                                        node_name: node_c.clone(),
+                                        cordon: true,
+                                    }),
+                                );
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "node.uncordon"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestMutation(ConfirmActionKind::CordonNode {
+                                        cluster_id: cid_u.clone(),
+                                        node_name: node_u.clone(),
+                                        cordon: false,
+                                    }),
+                                );
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "node.drain"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleDrainDialog);
+                            })
+                            .build(k),
+                    ),
+            );
+
+        if dd.open {
+            let grace_in = TextInput::new(&gui.widgets.drain_grace_edit)
+                .placeholder("30")
+                .label("Grace period (s)")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.drain_grace_edit)
+                .build(k)
+                .w(68.0);
+            node_card = node_card
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            Button::new(if dd.ignore_daemonsets {
+                                "✓ Ignore DaemonSets"
+                            } else {
+                                "Ignore DaemonSets"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleDrainIgnoreDaemonSets);
+                            })
+                            .build(k),
+                        )
+                        .child(
+                            Button::new(if dd.delete_emptydir_data {
+                                "✓ Delete emptyDir"
+                            } else {
+                                "Delete emptyDir"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleDrainDeleteEmptyDir);
+                            })
+                            .build(k),
+                        )
+                        .child(text("Grace(s):").font(k.ty.small).color(k.c.text_muted))
+                        .child(grace_in),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(
+                            Button::new(tr(lang, "node.drain_preview"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::PreviewNodeDrain);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Execute Drain")
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .disabled(write_disabled)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ExecuteNodeDrain);
+                                })
+                                .build(k),
+                        ),
+                );
+            if let Some(rep) = &dd.preview_report {
+                node_card = node_card.child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .child(chip_pill(
+                            &format!("Evictable: {}", rep.evicted_pods.len()),
+                            theme,
+                        ))
+                        .child(status_pill(
+                            &format!("PDB/Replica Risks: {}", rep.risks.len()),
+                            if rep.risks.is_empty() {
+                                theme.k8s.running
+                            } else {
+                                theme.k8s.failed
+                            },
+                            theme,
+                        )),
+                );
+                for risk in rep.risks.iter().take(5) {
+                    node_card = node_card.child(
+                        text(format!(
+                            "⚠ {}/{}: {}",
+                            risk.namespace, risk.pod_name, risk.reason
+                        ))
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                    );
+                }
+            }
+        }
+        content = content.child(node_card);
+    }
+
+    // PVC Safe Resize Dialog (`F-05.2`)
+    if key.kind.kind == "PersistentVolumeClaim" {
+        let size_in = TextInput::new(&gui.widgets.pvc_resize_edit)
+            .placeholder("50Gi")
+            .label("New PVC size")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pvc_resize_edit)
+            .build(k)
+            .w(110.0);
+        content = content.child(
+            card_shell(theme)
+                .key("inspector-pvc-resize-card")
+                .child(
+                    text(tr(lang, "pvc.resize"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(size_in)
+                        .child(
+                            Button::new(tr(lang, "pvc.resize"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .disabled(write_disabled)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::SubmitPvcResize);
+                                })
+                                .build(k),
+                        ),
+                ),
+        );
+    }
+
+    // ServiceAccount Kubeconfig Export (`F-13.5`)
+    if key.kind.kind == "ServiceAccount" {
+        let mut sa_card = card_shell(theme)
+            .key("inspector-sa-export-card")
+            .child(
+                text(tr(lang, "security.export_sa_kubeconfig"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(
+                Button::new("Mint & Export Scoped Kubeconfig")
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ExportSaKubeconfig);
+                    })
+                    .build(k),
+            );
+        if let Some(kc) = &gui.inspector.sa_kubeconfig_yaml {
+            let kc_copy = kc.clone();
+            sa_card = sa_card
+                .child(
+                    CodeView::new(kc)
+                        .language("yaml")
+                        .line_numbers(false)
+                        .build(k),
+                )
+                .child(
+                    Button::new("Copy Kubeconfig (30s auto-clear)")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "SA Kubeconfig".to_owned(),
+                                    text: kc_copy.clone(),
+                                    sensitive: true,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+        }
+        content = content.child(sa_card);
+    }
+
+    // IngressClass Set Default (`F-05.1`)
+    if key.kind.kind == "IngressClass" {
+        content = content.child(
+            card_shell(theme).child(
+                Button::new(tr(lang, "action.set_default_ingress_class"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestMutation(ConfirmActionKind::SetDefaultIngressClass {
+                                key: k_ing_def.clone(),
+                            }),
+                        );
+                    })
+                    .build(k),
+            ),
+        );
+    }
+
+    // Workload Scale, Rollout Pause/Resume/Rollback, CronJob Trigger/Suspend, Pod Evict (`F-04.3`)
     let workload_card = card_shell(theme)
         .child(
             text("Lifecycle Mutations")
@@ -973,12 +2396,13 @@ fn render_actions<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     Button::new("−")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::AdjustScaleDraft(-1));
                         })
@@ -993,7 +2417,7 @@ fn render_actions<S: GuiHost>(
                     Button::new("+")
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::AdjustScaleDraft(1));
                         })
@@ -1003,7 +2427,7 @@ fn render_actions<S: GuiHost>(
                     Button::new(tr(lang, "action.scale"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -1020,13 +2444,140 @@ fn render_actions<S: GuiHost>(
                     Button::new(tr(lang, "action.restart"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
                                 GuiAction::RequestMutation(ConfirmActionKind::RolloutRestart {
                                     key: k_restart.clone(),
+                                }),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.rollout_pause"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::RolloutPause {
+                                    key: k_pause.clone(),
+                                }),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.rollout_resume"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::RolloutResume {
+                                    key: k_resume.clone(),
+                                }),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.rollout_rollback"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::RolloutRollback {
+                                    key: k_rollback.clone(),
+                                    to_revision: None,
+                                }),
+                            );
+                        })
+                        .build(k),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .child(
+                    Button::new(tr(lang, "action.trigger_cronjob"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::TriggerCronJob {
+                                    key: k_trigger.clone(),
+                                }),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.suspend"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(
+                                    ConfirmActionKind::SuspendJobOrCronJob {
+                                        key: k_suspend.clone(),
+                                        suspend: true,
+                                    },
+                                ),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.resume"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(
+                                    ConfirmActionKind::SuspendJobOrCronJob {
+                                        key: k_unsuspend.clone(),
+                                        suspend: false,
+                                    },
+                                ),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.evict_pod"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::EvictPod {
+                                    key: k_evict.clone(),
                                 }),
                             );
                         })
@@ -1047,11 +2598,12 @@ fn render_actions<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .child(
                     Button::new(tr(lang, "action.delete"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -1068,7 +2620,7 @@ fn render_actions<S: GuiHost>(
                     Button::new("Force Delete")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -1085,7 +2637,7 @@ fn render_actions<S: GuiHost>(
                     Button::new(tr(lang, "action.force_finalize"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
-                        .disabled(read_only)
+                        .disabled(write_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
@@ -1099,10 +2651,7 @@ fn render_actions<S: GuiHost>(
                 ),
         );
 
-    content = content
-        .child(ops_card)
-        .child(workload_card)
-        .child(danger_card);
+    content = content.child(workload_card).child(danger_card);
 
     col()
         .w_full()

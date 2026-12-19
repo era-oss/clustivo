@@ -4,21 +4,28 @@
 //! `port_forward`, `helm`, `sanitizer`, `capacity`, `rbac`, `reachability`, and `timeline`
 //! independently against [`ViewRenderCtx`] without modifying `shell.rs` or `state.rs`.
 
+pub mod ai_panel;
 pub mod capacity;
+pub mod catalog;
+pub mod fleet;
+pub mod heatmap;
 pub mod helm;
 pub mod inspector;
 pub mod logs;
 pub mod palette;
 pub mod port_forward;
+pub mod promql;
 pub mod pulse;
 pub mod rbac;
 pub mod reachability;
 pub mod sanitizer;
+pub mod security;
 pub mod settings;
 pub mod table;
 pub mod terminal;
 pub mod timeline;
 pub mod topology;
+pub mod upgrade;
 pub mod xray;
 
 use clustivo_i18n::format_age;
@@ -62,22 +69,38 @@ impl<'a, S: GuiHost> ViewRenderCtx<'a, S> {
     }
 }
 
-/// Routes the active main-pane view cleanly to its owning module.
-pub fn render_active_view<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El {
-    match ctx.gui.active_view {
+/// Routes any [`ActiveView`] cleanly to its owning module (shared by primary & split panes).
+pub fn render_view_by_kind<S: GuiHost>(
+    view: ActiveView,
+    ctx: &ViewRenderCtx<'_, S>,
+    layer: &mut Vec<El>,
+) -> El {
+    match view {
+        ActiveView::Catalog => catalog::render(ctx, layer),
+        ActiveView::Fleet => fleet::render(ctx, layer),
         ActiveView::Pulse => pulse::render(ctx, layer),
         ActiveView::Workloads => table::render(ctx, layer),
         ActiveView::Topology => topology::render(ctx, layer),
         ActiveView::NodeTopology => topology::render_node_topology(ctx, layer),
+        ActiveView::Heatmap => heatmap::render(ctx, layer),
         ActiveView::XRay => xray::render(ctx, layer),
         ActiveView::Helm => helm::render(ctx, layer),
+        ActiveView::PromQl => promql::render(ctx, layer),
         ActiveView::Sanitizer => sanitizer::render(ctx, layer),
+        ActiveView::Upgrade => upgrade::render(ctx, layer),
+        ActiveView::Security => security::render(ctx, layer),
         ActiveView::Capacity => capacity::render(ctx, layer),
         ActiveView::Rbac => rbac::render(ctx, layer),
         ActiveView::Reachability => reachability::render(ctx, layer),
         ActiveView::Timeline => timeline::render(ctx, layer),
+        ActiveView::AiPanel => ai_panel::render(ctx, layer),
         ActiveView::Settings => settings::render(ctx, layer),
     }
+}
+
+/// Routes the active main-pane view cleanly to its owning module.
+pub fn render_active_view<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El {
+    render_view_by_kind(ctx.gui.active_view, ctx, layer)
 }
 
 /// Compact semantic pill badge honoring narrow-pane truncation rules.

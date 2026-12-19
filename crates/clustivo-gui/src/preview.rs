@@ -148,6 +148,30 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         dark: true,
     },
     PreviewSceneMeta {
+        id: "catalog",
+        title: "Cluster Catalog + Local Dev Badges + App Projects (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "fleet",
+        title: "Multi-Cluster Fleet Overview Health Cards (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "catalog_fleet",
+        title: "Cluster Catalog & Fleet Split Overview (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "updater_inspector",
+        title: "F-17 Auto-Update Banner/Modal + Inspector Drawer (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
         id: "narrow-960",
         title: "Narrow Viewport Check (960x620)",
         viewport: (960.0, 620.0),
@@ -235,6 +259,28 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             CoreCommand::ListHelmReleases {
                 cluster_id: prod.clone(),
                 namespace: None,
+            },
+            CoreCommand::ListLocalDevClusters,
+            CoreCommand::ListAppProjects,
+            CoreCommand::ListYamlTemplates {
+                cluster_id: Some(prod.clone()),
+            },
+            CoreCommand::InspectTlsCerts {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
+            CoreCommand::LoadAuditHistory {
+                cluster_id: None,
+                limit: 50,
+            },
+            CoreCommand::LoadSavedPortForwards,
+            CoreCommand::BuildNodeTopology {
+                cluster_id: prod.clone(),
+            },
+            CoreCommand::BuildChangeTimeline {
+                cluster_id: prod.clone(),
+                namespace: None,
+                since_epoch_ms: None,
             },
             CoreCommand::PollMetrics {
                 cluster_id: prod.clone(),
@@ -549,10 +595,48 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
     state.config.language = Language::En;
     state.error_zoom = false;
     state.bottom_dock_open = false;
+    state.split_pane_open = false;
+    state.update_modal_open = false;
     state.inspector.open = false;
     state.widgets.inspector_pane.set_open(false);
 
     match scene_id {
+        "catalog" => {
+            state.active_view = ActiveView::Catalog;
+        }
+        "fleet" => {
+            state.active_view = ActiveView::Fleet;
+        }
+        "catalog_fleet" => {
+            state.active_view = ActiveView::Catalog;
+            state.split_pane_open = true;
+            state.split_secondary_view = ActiveView::Fleet;
+        }
+        "updater_inspector" => {
+            state.active_view = ActiveView::Workloads;
+            state.active_kind = ResourceKindRef::deployment();
+            state.inspector.open = true;
+            state.inspector.tab = InspectorTab::Overview;
+            state.widgets.inspector_pane.set_open(true);
+            state.update_state = clustivo_types::UpdateState::Available(Box::new(
+                clustivo_types::UpdateReleaseInfo {
+                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    latest_version: "0.2.0".to_owned(),
+                    update_available: true,
+                    channel: clustivo_types::UpdateChannel::Stable,
+                    release_url: "https://github.com/era-oss/clustivo/releases/tag/v0.2.0"
+                        .to_owned(),
+                    asset_name: Some("clustivo-v0.2.0-x86_64-unknown-linux-gnu.tar.xz".to_owned()),
+                    asset_size: Some(18_432_000),
+                    notes_excerpt: Some(
+                        "## Highlights in v0.2.0\n\n- **F-17 Fail-Closed Auto-Updater**: Ed25519 Minisign + SHA-256 verification and pure-Rust crash-rollback trampoline\n- **Cluster Catalog & Fleet Overview**: Local dev cluster badges (`k3d`, `kind`, `OrbStack`), Application Projects, and multi-cluster health cards\n- **Inspector & Terminal Upgrades**: Embedded Ego Map, In-Place Secret Edit, OpenAPI v3 side-by-side docs, 36 YAML templates, and raw VT100 TTY forwarding"
+                            .to_owned(),
+                    ),
+                    ..Default::default()
+                },
+            ));
+            state.update_modal_open = true;
+        }
         "pulse" | "pulse-dark" => {
             state.active_view = ActiveView::Pulse;
         }
@@ -654,6 +738,7 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
             state.active_view = ActiveView::Workloads;
         }
     }
+    state.sync_active_tab();
     state.bump_revision();
 }
 

@@ -1,13 +1,17 @@
-//! Embedded Terminal Cell-Grid Dock view with ANSI fg/bg colors, bold/underline,
-//! visible block cursor, session tabs (Local `kubectl` Shell / Remote Pod `exec` / Node Debug Shell),
-//! status header, command input bar, and Ctrl+C / Clear / Resize triggers.
+//! Embedded Terminal Cell-Grid Dock view (`F-08.1` – `F-08.4`):
+//! - Raw VT100/xterm `on_key_capture` TTY forwarding (arrows, Tab, Ctrl+C/Ctrl+D, bracketed paste)
+//! - Dynamic terminal resize (`ResizeTerminal`)
+//! - Real Pod Container Picker (zero hardcoded `"app"`), `bash`/`sh`/`ash` shell selector
+//! - `AttachPod` & `AttachEphemeralContainer` (`kubectl debug`) triggers
+//! - Session tabs (Local `kubectl` Shell / Remote Pod `exec` / Node Debug Shell)
 
+use clustivo_i18n::tr;
 use clustivo_types::{VtCell, VtColor, VtGridSnapshot};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{GuiAction, extract_pod_containers};
 use crate::theme::ClustivoTheme;
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
 
@@ -67,6 +71,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let term = &gui.terminal;
 
@@ -78,6 +83,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let ns_name = gui
         .selected_single_namespace()
         .unwrap_or_else(|| "all".to_owned());
+
+    // Resolve active Pod key (for Container Picker, Shell selector, Attach, and Ephemeral Debug)
+    let target_pod_key = term
+        .active_pod_key
+        .clone()
+        .or_else(|| gui.selected_key.clone().filter(|k| k.kind.kind == "Pod"))
+        .or_else(|| gui.inspector.key.clone().filter(|k| k.kind.kind == "Pod"));
+
+    let containers: Vec<String> = if !term.pod_containers.is_empty() {
+        term.pod_containers.clone()
+    } else if let Some(ref pk) = target_pod_key {
+        extract_pod_containers(gui.find_record(pk), gui.inspector.raw_json.as_ref())
+    } else {
+        Vec::new()
+    };
 
     // Session tab strip (Local kubectl Shell / Remote Pod exec / Node Debug Shell)
     let mut tab_strip = row()
@@ -140,19 +160,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         );
 
-    // Status header + quick Ctrl+C / Clear / Resize triggers
+    // Container Picker + bash/sh/ash Shell Selector + Attach + Ephemeral Debug + Resize + Raw TTY
     let size_badge = term
         .snapshot
         .as_ref()
         .map(|s| format!("{}x{}", s.size.cols, s.size.rows))
-        .unwrap_or_else(|| "120x32".to_owned());
+        .unwrap_or_else(|| format!("{}x{}", term.cols, term.rows));
 
-    let status_bar = row()
+    let mut status_bar = row()
         .w_full()
         .min_w(0.0)
         .px(10.0)
         .py(4.0)
-        .gap(6.0)
+        .gap(5.0)
         .flex_wrap()
         .shrink()
         .center_y()
@@ -174,14 +194,162 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         ))
         .child(chip_pill(&format!("ctx: {ctx_name}"), theme))
         .child(chip_pill(&format!("ns: {ns_name}"), theme))
-        .child(chip_pill(&size_badge, theme))
+        .child(
+            Button::new(if term.raw_tty_mode {
+                "Raw TTY ●"
+            } else {
+                "Raw TTY"
+            })
+            .variant(if term.raw_tty_mode {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleTerminalRawTty);
+            })
+            .build(k)
+            .key("terminal-raw-tty-btn"),
+        );
+
+    // Real Pod Container Picker (from Pod spec — zero hardcoded `"app"`)
+    if !containers.is_empty() {
+        status_bar = status_bar.child(
+            text("Container:")
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+        for c_name in &containers {
+            let active = term.selected_container.as_deref() == Some(c_name.as_str());
+            let c_click = c_name.clone();
+            status_bar = status_bar.child(
+                Button::new(c_name.clone())
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectTerminalContainer(c_click.clone()));
+                    })
+                    .build(k),
+            );
+        }
+    }
+
+    // Shell selector: bash / sh / ash
+    for sh in ["bash", "sh", "ash"] {
+        let active = term.selected_shell == sh;
+        let sh_str = sh.to_owned();
+        status_bar = status_bar.child(
+            Button::new(sh)
+                .variant(if active {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectTerminalShell(sh_str.clone()));
+                })
+                .build(k),
+        );
+    }
+
+    if let Some(pk) = target_pod_key {
+        let pk_exec = pk.clone();
+        let pk_attach = pk.clone();
+        let pk_debug = pk;
+        status_bar = status_bar
+            .child(
+                Button::new("Exec")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenTerminalForPod {
+                                key: pk_exec.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new(tr(lang, "action.attach_pod"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AttachPodTerminal {
+                                key: pk_attach.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            )
+            .child(
+                Button::new(tr(lang, "action.debug_ephemeral"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AttachDebugContainer {
+                                key: pk_debug.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+    }
+
+    // Dynamic Resize presets + Ctrl+C / Ctrl+D / Clear
+    let next_size = match term.cols {
+        0..=99 => (120u16, 32u16),
+        100..=139 => (160u16, 42u16),
+        _ => (80u16, 24u16),
+    };
+    status_bar = status_bar
         .child(spacer())
+        .child(
+            Button::new(format!("⊞ {size_badge}"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ResizeTerminal {
+                            cols: next_size.0,
+                            rows: next_size.1,
+                        },
+                    );
+                })
+                .build(k)
+                .key("terminal-resize-btn"),
+        )
         .child(
             Button::new("Ctrl+C")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SendTerminalControl(0x03));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("Ctrl+D")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SendTerminalControl(0x04));
                 })
                 .build(k),
         )
@@ -200,13 +368,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     } else {
         empty_state(
             "No Active Terminal Session",
-            "Click `+ Local Shell`, `+ Node Debug`, or press `s` on a Pod to launch an interactive exec session.",
+            "Click `+ Local Shell`, `+ Node Debug`, or select a Pod and press `s`. When Raw TTY is ON, arrows, Tab, Ctrl+C/D, and paste forward directly.",
             theme,
         )
     };
 
     let cmd_input = TextInput::new(&gui.widgets.terminal_input_edit)
-        .placeholder("Type shell command and press Enter…")
+        .placeholder(if term.raw_tty_mode {
+            "Raw TTY active (type directly on grid or send line here)…"
+        } else {
+            "Type shell command and press Enter…"
+        })
         .label("Terminal Command")
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.terminal_input_edit)
         .on_submit(move |s: &mut S, tx: &mut Tx| {
@@ -272,7 +444,6 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
         .min(grid_row.len());
 
         let mut line_row = row().w_full().min_w(0.0).center_y();
-        // Batch contiguous identically-styled cells into runs for crisp 60 fps rendering
         let mut col_idx = 0usize;
         while col_idx < draw_end {
             let cell = &grid_row[col_idx];

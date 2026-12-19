@@ -2,11 +2,15 @@
 //! Production Typed-Name Confirmation Modal (`SafetyGuard`), Keyboard Shortcuts Cheat Sheet (`?`),
 //! Toast Notifications Stack, and Linux in-window menu fallbacks.
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{format_bytes, tr, tr_fmt};
+use clustivo_types::{UpdateChannel, UpdateStage, UpdateState};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, Keybind, Menu, MenuItem, ScrollBar, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Keybind, Markdown, Menu, MenuItem, Progress, ScrollBar,
+    TextInput,
+};
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, GuiToastLevel, PaletteMode};
@@ -28,6 +32,7 @@ pub fn mount_overlays<S: GuiHost>(
 ) {
     mount_command_palette(ctx, layer);
     mount_confirm_modal(ctx, layer);
+    mount_update_modal(ctx, layer);
     mount_shortcuts_modal(ctx, layer);
     mount_toasts(ctx, layer);
 
@@ -589,4 +594,528 @@ fn mount_toasts<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
     }
 
     layer.push(stack.pin(None, None, Some(16.0), Some(38.0)));
+}
+
+/// F-17 Cross-Platform Fail-Closed Auto-Updater Modal (Changelog, Channel, Progress,
+/// External Package Manager Copyable Command, K8s Active-Session Warning & Install/Restart).
+fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+    if !ctx.gui.update_modal_open {
+        return;
+    }
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let channel = gui.config.update_settings.channel;
+    let auto_check = gui.config.update_settings.auto_check;
+
+    let mut card = col()
+        .key("auto-update-modal")
+        .role("dialog")
+        .label(tr(lang, "update.title"))
+        .w(580.0)
+        .max_w(640.0)
+        .max_h(600.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.5, k.c.border_strong)
+        .modal(true, |s: &mut S| {
+            s.gui_mut().update_modal_open = false;
+        })
+        .modal_click_outside(true)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(tr(lang, "update.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
+                .child(
+                    Button::new(tr(lang, "update.channel.stable"))
+                        .variant(if channel == UpdateChannel::Stable {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "update.channel.beta"))
+                        .variant(if channel == UpdateChannel::Beta {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CloseUpdateModal);
+                        })
+                        .build(k)
+                        .key("update-modal-close-btn"),
+                ),
+        )
+        .child(h_divider(k.c.border_weak));
+
+    // Active Kubernetes Session Warning (F-17 Clustivo Guardrail)
+    if let Some(session_warn) = gui.active_k8s_sessions_warning() {
+        card = card.child(
+            row()
+                .key("update-active-sessions-warning")
+                .w_full()
+                .min_w(0.0)
+                .padding(10.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .radius(6.0)
+                .fill(theme.k8s.pending.bg)
+                .border(1.0, theme.k8s.pending.border)
+                .child(status_pill(
+                    tr(lang, "update.active_sessions_title"),
+                    theme.k8s.pending,
+                    theme,
+                ))
+                .child(
+                    text(tr_fmt(
+                        lang,
+                        "update.active_sessions_body",
+                        &[("warning", &session_warn)],
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(160.0),
+                ),
+        );
+    }
+
+    // Body based on UpdateState
+    match &gui.update_state {
+        UpdateState::Idle => {
+            card = card.child(
+                text("Click Check for Updates to query GitHub Releases (12h ETag cache, zero telemetry).")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        UpdateState::Checking => {
+            card = card
+                .child(status_pill(tr(lang, "update.checking"), k.c.info, theme))
+                .child(Progress::new(None).build(k));
+        }
+        UpdateState::UpToDate {
+            current_version,
+            from_cache,
+            ..
+        } => {
+            card = card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .center_y()
+                    .child(status_pill(
+                        tr(lang, "update.up_to_date"),
+                        theme.k8s.running,
+                        theme,
+                    ))
+                    .child(chip_pill(&format!("v{current_version}"), theme))
+                    .child(chip_pill(
+                        if *from_cache {
+                            "12h ETag Cache"
+                        } else {
+                            "Fresh"
+                        },
+                        theme,
+                    )),
+            );
+        }
+        UpdateState::Available(info) => {
+            let size_str = info
+                .asset_size
+                .map(|b| format_bytes(lang, b))
+                .unwrap_or_else(|| "Verified archive".to_owned());
+            let notes = info
+                .notes_excerpt
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(tr(lang, "update.no_release_notes"));
+            let skip_ver = info.latest_version.clone();
+            let release_url = info.release_url.clone();
+
+            card = card
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(status_pill(
+                            &tr_fmt(lang, "update.available", &[("ver", &info.latest_version)]),
+                            k.c.info,
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &format!("v{} → v{}", info.current_version, info.latest_version),
+                            theme,
+                        ))
+                        .child(chip_pill(&size_str, theme))
+                        .child(chip_pill("Ed25519 Minisign + SHA-256", theme)),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .max_h(220.0)
+                        .min_w(0.0)
+                        .padding(10.0)
+                        .radius(6.0)
+                        .fill(k.c.bg_deep)
+                        .border(1.0, k.c.border_weak)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(Markdown::new(notes).build(k))
+                        .scroll_bar(k),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            Button::new(tr(lang, "update.download_btn"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::DownloadAndStageUpdate);
+                                })
+                                .build(k)
+                                .key("update-modal-download-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "update.open_release_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::OpenExternalUrl(release_url.clone()),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "update.skip_version_btn"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::SkipUpdateVersion(skip_ver.clone()));
+                                })
+                                .build(k),
+                        ),
+                );
+        }
+        UpdateState::Downloading(prog) => {
+            let p = gui.update_progress.as_ref().unwrap_or(prog);
+            let stage_label = match p.stage {
+                UpdateStage::Checking => tr(lang, "update.stage.checking"),
+                UpdateStage::Downloading => tr(lang, "update.stage.downloading"),
+                UpdateStage::Verifying => tr(lang, "update.stage.verifying"),
+                UpdateStage::Installing => tr(lang, "update.stage.installing"),
+                UpdateStage::Finalizing => tr(lang, "update.stage.finalizing"),
+                UpdateStage::Completed => tr(lang, "update.stage.completed"),
+            };
+            let bytes_info = match p.total_bytes {
+                Some(total) => format!(
+                    "{} / {}",
+                    format_bytes(lang, p.downloaded_bytes),
+                    format_bytes(lang, total)
+                ),
+                None => format_bytes(lang, p.downloaded_bytes),
+            };
+            card = card
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(status_pill(stage_label, k.c.info, theme))
+                        .child(chip_pill(&bytes_info, theme)),
+                )
+                .child(
+                    Progress::new(Some(p.overall_fraction()))
+                        .show_value()
+                        .build(k),
+                )
+                .child(
+                    text(p.detail.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+        }
+        UpdateState::Verifying { detail } => {
+            card = card
+                .child(status_pill(
+                    tr(lang, "update.stage.verifying"),
+                    k.c.info,
+                    theme,
+                ))
+                .child(Progress::new(Some(0.88)).show_value().build(k))
+                .child(
+                    text(detail.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+        }
+        UpdateState::StagedReady {
+            target_version,
+            sha256_verified,
+            ..
+        } => {
+            card = card
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(status_pill(
+                            tr(lang, "update.stage.completed"),
+                            theme.k8s.running,
+                            theme,
+                        ))
+                        .child(chip_pill(&format!("v{target_version}"), theme))
+                        .child(chip_pill("Smoke probe passed", theme)),
+                )
+                .child(
+                    text(format!("Verified SHA-256: {sha256_verified}"))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .child(
+                            Button::new(tr(lang, "update.restart_now_btn"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ApplyStagedUpdate);
+                                })
+                                .build(k)
+                                .key("update-modal-restart-btn"),
+                        )
+                        .child(
+                            Button::new(tr(lang, "update.remind_later_btn"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CloseUpdateModal);
+                                })
+                                .build(k),
+                        ),
+                );
+        }
+        UpdateState::ExternallyManaged { origin, release } => {
+            let mgr = origin.manager_name().unwrap_or("External Package Manager");
+            let cmd_text = origin
+                .guided_upgrade_command()
+                .unwrap_or_else(|| "Upgrade via your package manager".to_owned());
+            let copy_cmd = cmd_text.clone();
+            let release_url = release
+                .as_ref()
+                .map(|r| r.release_url.clone())
+                .unwrap_or_else(|| "https://github.com/era-oss/clustivo/releases".to_owned());
+
+            card = card
+                .child(status_pill(
+                    &tr_fmt(lang, "update.external_title", &[("manager", mgr)]),
+                    theme.k8s.pending,
+                    theme,
+                ))
+                .child(
+                    text(tr(lang, "update.external_hint"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(10.0)
+                        .gap(8.0)
+                        .center_y()
+                        .radius(6.0)
+                        .fill(k.c.bg_deep)
+                        .border(1.0, k.c.border_weak)
+                        .child(
+                            text(cmd_text)
+                                .font(theme.ty_mono_code)
+                                .color(k.c.text_accent)
+                                .selectable(true)
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(tr(lang, "update.copy_command_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CopyText {
+                                            label: "Upgrade Command".to_owned(),
+                                            text: copy_cmd.clone(),
+                                            sensitive: false,
+                                        },
+                                    );
+                                })
+                                .build(k),
+                        ),
+                )
+                .child(
+                    Button::new(tr(lang, "update.open_release_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                        })
+                        .build(k),
+                );
+        }
+        UpdateState::Unavailable { reason } => {
+            card = card
+                .child(status_pill(
+                    tr(lang, "update.unavailable"),
+                    theme.k8s.pending,
+                    theme,
+                ))
+                .child(
+                    text(reason.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+        }
+        UpdateState::Error { message } => {
+            card = card
+                .child(status_pill("Update Error", theme.k8s.failed, theme))
+                .child(
+                    text(message.clone())
+                        .font(k.ty.small)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+        }
+    }
+
+    // Footer: Auto-check preference + Check Now button
+    card = card.child(h_divider(k.c.border_weak)).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .center_y()
+            .child(
+                Button::new(if auto_check {
+                    format!("✓ {}", tr(lang, "update.auto_check"))
+                } else {
+                    tr(lang, "update.auto_check").to_owned()
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+                })
+                .build(k),
+            )
+            .child(spacer())
+            .child(
+                Button::new(tr(lang, "update.check_btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+                    })
+                    .build(k)
+                    .key("update-modal-check-btn"),
+            ),
+    );
+
+    let card = k.elevate(card, &k.elevation.overlay);
+    layer.push(
+        el().key("update-modal-scrim")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(k.c.scrim)
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .key("update-modal-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .center()
+            .child(card),
+    );
 }

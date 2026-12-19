@@ -8,15 +8,26 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
 use clustivo_types::{
-    AppConfig, AppError, CapacityRow, CapacityRowLevel, ChangeTimelineEntry, ChangeTimelineKind,
-    ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId, ColumnFilterExpr,
-    ControlPlaneHealth, CoreCommand, CoreEvent, HealthLevel, HelmDiffLine, HelmDiffLineKind,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRevisionDiff, Language, LogChunk, LogLine,
-    LogSeverity, LogStreamId, MetricsSeries, NamespaceScope, ObjectKey, PlatformProfile,
-    PodTriageCard, PortForwardId, PortForwardStatus, RbacEffectiveSummary, RbacSubjectTree,
-    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord, SanitizerReport,
-    SanitizerSeverity, TerminalSessionId, ThemeKind, TopologyGraph, TopologyLayoutKind,
-    VtGridSnapshot, XRayTreeNode,
+    AiAgentInfo, AiEvent, AppConfig, AppError, AppProject, CapacityRow, CapacityRowLevel,
+    ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport, ClusterCatalogEntry,
+    ClusterConnectionState, ClusterEnvironment, ClusterId, ColumnFilterExpr, ControlPlaneHealth,
+    CoreCommand, CoreEvent, DrainOptions, HealthLevel, HelmDiffLine, HelmDiffLineKind,
+    HelmReleaseDetail, HelmReleaseSummary, HelmRevisionDiff, HttpBenchmarkResult, Language,
+    LocalDevClusterInfo, LogChunk, LogLine, LogSeverity, LogStreamId, McpServerState,
+    MetricsSeries, NamespaceScope, NodeTopology, ObjectKey, OpenApiSchemaDoc, PlatformProfile,
+    PodTriageCard, PortForwardId, PortForwardSpec, PortForwardStatus, PromQlQueryResult,
+    PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix, ResourceCategory,
+    ResourceKindRef, ResourceRecord, RightsizingRecommendation, SanitizerReport, SanitizerSeverity,
+    SecretPatchEntry, SecurityReportSummary, SidebarPersona, TerminalSessionId, ThemeKind,
+    TlsCertInfo, TopologyGraph, TopologyLayoutKind, UpdateChannel, UpgradeReadinessReport,
+    VtGridSnapshot, XRayTreeNode, YamlTemplateCategory, YamlTemplateEntry,
+};
+
+pub use crate::state_models::{
+    ContainerFileBrowserState, DrainDialogState, JsonPathBarState, RbacPerm, SecretEditRow,
+    SignInHint, SweepAllState, WorkspaceTab, collect_dynamic_extra_columns, crd_domain_for_group,
+    expand_external_link_template, extract_pod_containers, parse_sign_in_hint, remove_filter_chip,
+    strip_distro_version, tokenize_filter_chips,
 };
 
 pub const FONT_SCALE_DEFAULT: f32 = 1.0;
@@ -45,51 +56,72 @@ pub fn now_epoch_ms() -> i64 {
 /// Top-level workspace view routed in the main content area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActiveView {
+    Catalog,
+    Fleet,
     Pulse,
     #[default]
     Workloads,
     Topology,
     NodeTopology,
+    Heatmap,
     XRay,
     Helm,
+    PromQl,
     Sanitizer,
+    Upgrade,
+    Security,
     Capacity,
     Rbac,
     Reachability,
     Timeline,
+    AiPanel,
     Settings,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 19] = [
+        Self::Catalog,
+        Self::Fleet,
         Self::Pulse,
         Self::Workloads,
         Self::Topology,
         Self::NodeTopology,
+        Self::Heatmap,
         Self::XRay,
         Self::Helm,
+        Self::PromQl,
         Self::Sanitizer,
+        Self::Upgrade,
+        Self::Security,
         Self::Capacity,
         Self::Rbac,
         Self::Reachability,
         Self::Timeline,
+        Self::AiPanel,
         Self::Settings,
     ];
 
     #[must_use]
     pub const fn i18n_key(self) -> &'static str {
         match self {
+            Self::Catalog => "nav.catalog",
+            Self::Fleet => "nav.fleet",
             Self::Pulse => "nav.pulse",
             Self::Workloads => "nav.workloads",
             Self::Topology => "nav.topology",
-            Self::NodeTopology => "nav.cluster",
+            Self::NodeTopology => "nav.node_topology",
+            Self::Heatmap => "nav.heatmap",
             Self::XRay => "nav.xray",
             Self::Helm => "nav.helm",
+            Self::PromQl => "nav.promql",
             Self::Sanitizer => "nav.sanitizer",
+            Self::Upgrade => "nav.upgrade",
+            Self::Security => "nav.security",
             Self::Capacity => "nav.capacity",
             Self::Rbac => "nav.rbac",
             Self::Reachability => "nav.reachability",
-            Self::Timeline => "inspector.events",
+            Self::Timeline => "nav.timeline",
+            Self::AiPanel => "nav.ai_agent",
             Self::Settings => "nav.settings",
         }
     }
@@ -102,17 +134,24 @@ impl ActiveView {
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::Catalog => "Cluster Catalog",
+            Self::Fleet => "Fleet Overview",
             Self::Pulse => "Cluster Pulse",
             Self::Workloads => "Resources",
             Self::Topology => "Topology Map",
             Self::NodeTopology => "Node Topology",
+            Self::Heatmap => "Pod Heatmap",
             Self::XRay => "XRay Tree",
             Self::Helm => "Helm & GitOps",
+            Self::PromQl => "PromQL Explorer",
             Self::Sanitizer => "Cluster Sanitizer",
+            Self::Upgrade => "Upgrade Readiness",
+            Self::Security => "Security Center",
             Self::Capacity => "Capacity Matrix",
             Self::Rbac => "RBAC Explorer",
             Self::Reachability => "Reachability Matrix",
             Self::Timeline => "Change Timeline",
+            Self::AiPanel => "AI Agent",
             Self::Settings => "Settings",
         }
     }
@@ -126,16 +165,20 @@ pub enum InspectorTab {
     Yaml,
     Diff,
     Events,
+    EgoMap,
+    Files,
     Secrets,
     Actions,
 }
 
 impl InspectorTab {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Overview,
         Self::Yaml,
         Self::Diff,
         Self::Events,
+        Self::EgoMap,
+        Self::Files,
         Self::Secrets,
         Self::Actions,
     ];
@@ -147,6 +190,8 @@ impl InspectorTab {
             Self::Yaml => "YAML",
             Self::Diff => "Diff",
             Self::Events => "Events",
+            Self::EgoMap => "Object Map",
+            Self::Files => "Files",
             Self::Secrets => "Secrets",
             Self::Actions => "Actions",
         }
@@ -228,6 +273,47 @@ pub enum ConfirmActionKind {
     RolloutRestart {
         key: ObjectKey,
     },
+    RolloutPause {
+        key: ObjectKey,
+    },
+    RolloutResume {
+        key: ObjectKey,
+    },
+    RolloutRollback {
+        key: ObjectKey,
+        to_revision: Option<u32>,
+    },
+    TriggerCronJob {
+        key: ObjectKey,
+    },
+    SuspendJobOrCronJob {
+        key: ObjectKey,
+        suspend: bool,
+    },
+    EvictPod {
+        key: ObjectKey,
+    },
+    ResizePvc {
+        key: ObjectKey,
+        new_size: String,
+    },
+    SetDefaultIngressClass {
+        key: ObjectKey,
+    },
+    PatchSecretData {
+        key: ObjectKey,
+        entries: Vec<SecretPatchEntry>,
+    },
+    CordonNode {
+        cluster_id: ClusterId,
+        node_name: String,
+        cordon: bool,
+    },
+    DrainNode {
+        cluster_id: ClusterId,
+        node_name: String,
+        options: DrainOptions,
+    },
 }
 
 impl ConfirmActionKind {
@@ -257,6 +343,59 @@ impl ConfirmActionKind {
                 replicas: *replicas,
             },
             Self::RolloutRestart { key } => CoreCommand::RolloutRestart { key: key.clone() },
+            Self::RolloutPause { key } => CoreCommand::RolloutPause { key: key.clone() },
+            Self::RolloutResume { key } => CoreCommand::RolloutResume { key: key.clone() },
+            Self::RolloutRollback { key, to_revision } => CoreCommand::RolloutRollback {
+                key: key.clone(),
+                to_revision: *to_revision,
+            },
+            Self::TriggerCronJob { key } => CoreCommand::TriggerCronJob { key: key.clone() },
+            Self::SuspendJobOrCronJob { key, suspend } => CoreCommand::SuspendJobOrCronJob {
+                key: key.clone(),
+                suspend: *suspend,
+            },
+            Self::EvictPod { key } => CoreCommand::EvictPod {
+                key: key.clone(),
+                grace_period_seconds: None,
+            },
+            Self::ResizePvc { key, new_size } => CoreCommand::ResizePvc {
+                key: key.clone(),
+                new_size: new_size.clone(),
+            },
+            Self::SetDefaultIngressClass { key } => {
+                CoreCommand::SetDefaultIngressClass { key: key.clone() }
+            }
+            Self::PatchSecretData { key, entries } => CoreCommand::PatchSecretData {
+                key: key.clone(),
+                entries: entries.clone(),
+            },
+            Self::CordonNode {
+                cluster_id,
+                node_name,
+                cordon,
+            } => {
+                if *cordon {
+                    CoreCommand::CordonNode {
+                        cluster_id: cluster_id.clone(),
+                        node_name: node_name.clone(),
+                    }
+                } else {
+                    CoreCommand::UncordonNode {
+                        cluster_id: cluster_id.clone(),
+                        node_name: node_name.clone(),
+                    }
+                }
+            }
+            Self::DrainNode {
+                cluster_id,
+                node_name,
+                options,
+            } => CoreCommand::DrainNode {
+                cluster_id: cluster_id.clone(),
+                node_name: node_name.clone(),
+                options: options.clone(),
+                confirmation_name,
+            },
         }
     }
 
@@ -266,8 +405,20 @@ impl ConfirmActionKind {
             Self::DeleteResource { key, .. }
             | Self::ForceFinalize { key }
             | Self::ScaleWorkload { key, .. }
-            | Self::RolloutRestart { key } => key.name.clone(),
+            | Self::RolloutRestart { key }
+            | Self::RolloutPause { key }
+            | Self::RolloutResume { key }
+            | Self::RolloutRollback { key, .. }
+            | Self::TriggerCronJob { key }
+            | Self::SuspendJobOrCronJob { key, .. }
+            | Self::EvictPod { key }
+            | Self::ResizePvc { key, .. }
+            | Self::SetDefaultIngressClass { key }
+            | Self::PatchSecretData { key, .. } => key.name.clone(),
             Self::ApplyYaml { cluster_id, .. } => cluster_id.0.clone(),
+            Self::CordonNode { node_name, .. } | Self::DrainNode { node_name, .. } => {
+                node_name.clone()
+            }
         }
     }
 
@@ -277,8 +428,19 @@ impl ConfirmActionKind {
             Self::DeleteResource { key, .. }
             | Self::ForceFinalize { key }
             | Self::ScaleWorkload { key, .. }
-            | Self::RolloutRestart { key } => &key.cluster_id,
-            Self::ApplyYaml { cluster_id, .. } => cluster_id,
+            | Self::RolloutRestart { key }
+            | Self::RolloutPause { key }
+            | Self::RolloutResume { key }
+            | Self::RolloutRollback { key, .. }
+            | Self::TriggerCronJob { key }
+            | Self::SuspendJobOrCronJob { key, .. }
+            | Self::EvictPod { key }
+            | Self::ResizePvc { key, .. }
+            | Self::SetDefaultIngressClass { key }
+            | Self::PatchSecretData { key, .. } => &key.cluster_id,
+            Self::ApplyYaml { cluster_id, .. }
+            | Self::CordonNode { cluster_id, .. }
+            | Self::DrainNode { cluster_id, .. } => cluster_id,
         }
     }
 }
@@ -337,11 +499,27 @@ pub enum TaskSlot {
     HelmInspect,
     SanitizerScan,
     TopologyBuild,
+    NodeTopologyBuild,
+    TimelineBuild,
     XRayBuild,
     CapacityBuild,
     ReachabilityBuild,
     RbacBuild,
     MetricsPoll,
+    AuditLoad,
+    SweepAll,
+    JsonPathQuery,
+    TlsInspect,
+    OpenApiFetch,
+    TemplatesLoad,
+    ContainerFiles,
+    Benchmark,
+    Updater,
+    CatalogMeta,
+    PromQl,
+    UpgradeScan,
+    SecurityScan,
+    AiSession,
     Mutation,
 }
 
@@ -375,11 +553,21 @@ pub struct ClusterRuntimeState {
     pub helm_diff: Option<HelmRevisionDiff>,
     pub sanitizer_report: Option<SanitizerReport>,
     pub topology: Option<TopologyGraph>,
+    pub node_topology: Option<NodeTopology>,
     pub xray_roots: Vec<XRayTreeNode>,
     pub reachability: Option<ReachabilityMatrix>,
     pub rbac_tree: Option<RbacSubjectTree>,
     pub metrics: Vec<MetricsSeries>,
     pub timeline_entries: Vec<ChangeTimelineEntry>,
+    pub tls_certs: Vec<TlsCertInfo>,
+    pub promql_result: Option<PromQlQueryResult>,
+    pub prometheus_alerts: Vec<PrometheusAlert>,
+    pub upgrade_report: Option<UpgradeReadinessReport>,
+    pub security_reports: Vec<SecurityReportSummary>,
+    pub cloud_iam: Option<CloudIamReport>,
+    pub rightsizing: Vec<RightsizingRecommendation>,
+    pub last_sarif_json: Option<String>,
+    pub last_sa_kubeconfig: Option<(String, String)>,
 }
 
 /// Right Inspector Drawer state.
@@ -392,11 +580,28 @@ pub struct InspectorState {
     pub yaml_draft: String,
     pub yaml_editing: bool,
     pub strip_managed_fields: bool,
+    pub yaml_find_open: bool,
+    pub yaml_find_query: String,
+    pub openapi_open: bool,
+    pub openapi_doc: Option<OpenApiSchemaDoc>,
+    pub openapi_search: String,
+    pub templates_open: bool,
+    pub templates_category: Option<YamlTemplateCategory>,
+    pub ego_hops: u8,
+    pub ego_graph: Option<TopologyGraph>,
     pub triage: Option<PodTriageCard>,
     pub used_by: Vec<ObjectKey>,
     pub raw_json: Option<serde_json::Value>,
     pub decoded_secrets: BTreeMap<String, String>,
     pub secrets_revealed: bool,
+    pub secret_edit_mode: bool,
+    pub secret_base64_mode: bool,
+    pub secret_rows: Vec<SecretEditRow>,
+    pub file_browser: ContainerFileBrowserState,
+    pub drain_dialog: DrainDialogState,
+    pub pvc_resize_draft: String,
+    pub diff_compare_target: Option<ObjectKey>,
+    pub sa_kubeconfig_yaml: Option<String>,
     pub diff_title: String,
     pub diff_left_label: String,
     pub diff_right_label: String,
@@ -419,11 +624,31 @@ impl Default for InspectorState {
             yaml_draft: String::new(),
             yaml_editing: false,
             strip_managed_fields: true,
+            yaml_find_open: false,
+            yaml_find_query: String::new(),
+            openapi_open: false,
+            openapi_doc: None,
+            openapi_search: String::new(),
+            templates_open: false,
+            templates_category: None,
+            ego_hops: 1,
+            ego_graph: None,
             triage: None,
             used_by: Vec::new(),
             raw_json: None,
             decoded_secrets: BTreeMap::new(),
             secrets_revealed: false,
+            secret_edit_mode: false,
+            secret_base64_mode: false,
+            secret_rows: Vec::new(),
+            file_browser: ContainerFileBrowserState {
+                path: "/".to_owned(),
+                ..Default::default()
+            },
+            drain_dialog: DrainDialogState::default(),
+            pvc_resize_draft: "20Gi".to_owned(),
+            diff_compare_target: None,
+            sa_kubeconfig_yaml: None,
             diff_title: String::new(),
             diff_left_label: "Live".to_owned(),
             diff_right_label: "Edited".to_owned(),
@@ -525,6 +750,7 @@ pub fn helm_diff_lines_to_texts(lines: &[HelmDiffLine]) -> (String, String) {
 pub struct LogDockState {
     pub active_stream_id: Option<LogStreamId>,
     pub target_label: String,
+    pub last_stream_key: Option<ObjectKey>,
     pub lines: VecDeque<LogLine>,
     pub active_pod_count: usize,
     pub total_matching_pods: usize,
@@ -533,10 +759,14 @@ pub struct LogDockState {
     pub previous: bool,
     pub timestamps: bool,
     pub wrap: bool,
+    pub watch_rollout: bool,
+    pub since_seconds: Option<i64>,
     pub search_query: String,
+    pub exclude_query: String,
     pub search_mode: LogSearchMode,
     pub severity_filter: Option<LogSeverity>,
     pub selected_json_line: Option<String>,
+    pub json_drawer_open: bool,
     pub exported_hint: Option<String>,
 }
 
@@ -545,6 +775,7 @@ impl Default for LogDockState {
         Self {
             active_stream_id: None,
             target_label: String::new(),
+            last_stream_key: None,
             lines: VecDeque::new(),
             active_pod_count: 0,
             total_matching_pods: 0,
@@ -553,17 +784,21 @@ impl Default for LogDockState {
             previous: false,
             timestamps: true,
             wrap: false,
+            watch_rollout: true,
+            since_seconds: None,
             search_query: String::new(),
+            exclude_query: String::new(),
             search_mode: LogSearchMode::Substring,
             severity_filter: None,
             selected_json_line: None,
+            json_drawer_open: false,
             exported_hint: None,
         }
     }
 }
 
 /// Embedded terminal UI state in Bottom Dock.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TerminalDockState {
     pub active_session_id: Option<TerminalSessionId>,
     pub sessions: Vec<TerminalTabMeta>,
@@ -571,6 +806,33 @@ pub struct TerminalDockState {
     pub snapshot: Option<VtGridSnapshot>,
     pub closed_reason: Option<String>,
     pub input_draft: String,
+    pub raw_tty_mode: bool,
+    pub selected_container: Option<String>,
+    pub selected_shell: String,
+    pub pod_containers: Vec<String>,
+    pub active_pod_key: Option<ObjectKey>,
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Default for TerminalDockState {
+    fn default() -> Self {
+        Self {
+            active_session_id: None,
+            sessions: Vec::new(),
+            target_label: String::new(),
+            snapshot: None,
+            closed_reason: None,
+            input_draft: String::new(),
+            raw_tty_mode: true,
+            selected_container: None,
+            selected_shell: "sh".to_owned(),
+            pod_containers: Vec::new(),
+            active_pod_key: None,
+            cols: 120,
+            rows: 32,
+        }
+    }
 }
 
 /// Unified UI action enum dispatched by views, shortcuts, and overlays.
@@ -711,6 +973,20 @@ pub enum GuiAction {
 
     // Shell & Settings
     ToggleSidebar,
+    ToggleSidebarIconRail,
+    SetSidebarFlyout(Option<String>),
+    ToggleCrdDomain(String),
+    SetSidebarPersona(SidebarPersona),
+    ToggleNamespacePicker,
+    SetNamespacePickerFilter(String),
+    NewWorkspaceTab,
+    SelectWorkspaceTab(String),
+    CloseWorkspaceTab(String),
+    ToggleSplitPane,
+    SetSplitSecondaryView(ActiveView),
+    ToggleHotbarMenu(Option<ClusterId>),
+    TogglePinHotbar(ClusterId),
+    ToggleTrayEnabled,
     SetTheme(ThemeKind),
     SetLanguage(Language),
     SetFontScale(f32),
@@ -718,6 +994,124 @@ pub enum GuiAction {
     ToggleClusterReadOnly(ClusterId),
     ToggleReducedMotion,
     SaveSettings,
+
+    // Real OS Clipboard, Browser & Atomic File Export
+    CopyText {
+        label: String,
+        text: String,
+        sensitive: bool,
+    },
+    OpenExternalUrl(String),
+    SaveYamlToFile,
+    CopyRawLogs,
+    ExportCapacity {
+        json: bool,
+    },
+    ExportSanitizer {
+        sarif: bool,
+    },
+    ExportJsonPath {
+        csv: bool,
+    },
+
+    // Table Enhancements (Filter Chips, Autocomplete, Custom Label Cols, :all, JSONPath)
+    ToggleFilterSuggest,
+    AppendFilterToken(String),
+    RemoveFilterChip(usize),
+    SetHoverWorkloadUid(Option<String>),
+    SetHoverNodeUid(Option<String>),
+    AddCustomLabelColumn(String),
+    RemoveCustomLabelColumn(String),
+    ToggleSweepAllMode,
+    SetSweepAllSince(Option<i64>),
+    ToggleSweepExcludeKind(String),
+    ToggleJsonPathBar,
+    RunJsonPathQuery(String),
+
+    // Inspector Enhancements (Ego Map, Secret Edit, TLS, File Browser, OpenAPI, Templates, Diff, Lifecycle)
+    SetInspectorEgoHops(u8),
+    ToggleYamlFindBar,
+    SetYamlFindQuery(String),
+    ToggleOpenApiDocs,
+    SetOpenApiSearch(String),
+    ToggleYamlTemplates,
+    SetYamlTemplatesCategory(Option<YamlTemplateCategory>),
+    InsertYamlTemplate(String),
+    ToggleSecretEditMode,
+    ToggleSecretBase64Mode,
+    AddSecretDraftKey,
+    ToggleSecretRowDeleted(usize),
+    SaveSecretEdits,
+    InspectTlsCerts,
+    ListContainerFiles {
+        path: String,
+    },
+    ReadContainerFile {
+        path: String,
+    },
+    DownloadContainerFile,
+    CompareResources {
+        left: ObjectKey,
+        right: ObjectKey,
+    },
+    ToggleDrainDialog,
+    ToggleDrainIgnoreDaemonSets,
+    ToggleDrainDeleteEmptyDir,
+    PreviewNodeDrain,
+    ExecuteNodeDrain,
+    SetPvcResizeDraft(String),
+    SubmitPvcResize,
+    ExportSaKubeconfig,
+
+    // Logs, Terminal & Port-Forward Enhancements
+    SetLogExclude(String),
+    SetLogSinceSeconds(Option<i64>),
+    ToggleLogWatchRollout,
+    SelectLogJsonLine(Option<String>),
+    ToggleTerminalRawTty,
+    SelectTerminalContainer(String),
+    SelectTerminalShell(String),
+    AttachPodTerminal {
+        key: ObjectKey,
+    },
+    AttachDebugContainer {
+        key: ObjectKey,
+    },
+    ResizeTerminal {
+        cols: u16,
+        rows: u16,
+    },
+    SendTerminalRawBytes(Vec<u8>),
+    OpenPortForwardBrowser(String),
+    SavePortForwardPreset(PortForwardSpec),
+    LaunchSavedPortForward(PortForwardSpec),
+    RunPortForwardBenchmark(PortForwardId),
+    LoadAuditHistory,
+
+    // Catalog, Projects, Fleet & M2/M3 View Hooks
+    SetCatalogSearch(String),
+    SetCatalogFolderFilter(Option<String>),
+    CreateAppProject,
+    DeleteAppProject(String),
+    RefreshFleet,
+    RunPromQlQuery(String),
+    RunUpgradeScan(String),
+    RunSecurityScan,
+    SendAiPrompt(String),
+
+    // F-17 Auto-Updater UI
+    CheckForUpdates {
+        force: bool,
+    },
+    OpenUpdateModal,
+    CloseUpdateModal,
+    DismissUpdateBanner,
+    DismissRollbackNotice,
+    DownloadAndStageUpdate,
+    ApplyStagedUpdate,
+    SkipUpdateVersion(String),
+    SetUpdateChannel(UpdateChannel),
+    ToggleAutoCheckUpdates,
 }
 
 /// Complete Clustivo UI state machine.
@@ -804,6 +1198,40 @@ pub struct GuiState {
     pub update_state: clustivo_types::UpdateState,
     pub update_progress: Option<clustivo_types::UpdateProgress>,
     pub pending_update_relaunch: Option<(String, Option<String>)>,
+    pub update_modal_open: bool,
+    pub update_banner_dismissed_version: Option<String>,
+    pub update_rollback_notice: Option<(String, String)>,
+    pub quitting_for_update: bool,
+
+    // Round 1 Shell, Tabs, Split Pane, Table, Catalog/Fleet & M2/M3 States
+    pub sidebar_icon_rail: bool,
+    pub sidebar_flyout_group: Option<String>,
+    pub collapsed_crd_domains: BTreeSet<String>,
+    pub ns_picker_open: bool,
+    pub ns_picker_filter: String,
+    pub workspace_tabs: Vec<WorkspaceTab>,
+    pub active_tab_id: String,
+    pub split_pane_open: bool,
+    pub split_secondary_view: ActiveView,
+    pub hotbar_menu_cluster: Option<ClusterId>,
+    pub filter_suggest_open: bool,
+    pub hover_workload_uid: Option<String>,
+    pub hover_node_uid: Option<String>,
+    pub sweep_all: SweepAllState,
+    pub jsonpath_bar: JsonPathBarState,
+    pub saved_port_forwards: Vec<PortForwardSpec>,
+    pub last_benchmark: Option<HttpBenchmarkResult>,
+    pub local_dev_clusters: Vec<LocalDevClusterInfo>,
+    pub app_projects: Vec<AppProject>,
+    pub catalog_search: String,
+    pub catalog_folder_filter: Option<String>,
+    pub yaml_templates: Vec<YamlTemplateEntry>,
+    pub ai_agents: Vec<AiAgentInfo>,
+    pub ai_messages: Vec<(String, String)>,
+    pub mcp_status: Option<McpServerState>,
+    pub last_clipboard_text: Option<String>,
+    pub last_opened_url: Option<String>,
+    pub last_export_path: Option<String>,
 
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
@@ -813,6 +1241,14 @@ pub struct GuiState {
 impl GuiState {
     #[must_use]
     pub fn new(profile: PlatformProfile, config: AppConfig) -> Self {
+        let initial_tab = WorkspaceTab {
+            id: "tab-1".to_owned(),
+            title: "Pods".to_owned(),
+            view: ActiveView::Workloads,
+            kind: ResourceKindRef::pod(),
+            cluster_id: None,
+        };
+        let app_projects = config.app_projects.clone();
         Self {
             profile,
             config,
@@ -881,8 +1317,241 @@ impl GuiState {
             update_state: clustivo_types::UpdateState::Idle,
             update_progress: None,
             pending_update_relaunch: None,
+            update_modal_open: false,
+            update_banner_dismissed_version: None,
+            update_rollback_notice: None,
+            quitting_for_update: false,
+            sidebar_icon_rail: false,
+            sidebar_flyout_group: None,
+            collapsed_crd_domains: BTreeSet::new(),
+            ns_picker_open: false,
+            ns_picker_filter: String::new(),
+            workspace_tabs: vec![initial_tab],
+            active_tab_id: "tab-1".to_owned(),
+            split_pane_open: false,
+            split_secondary_view: ActiveView::Pulse,
+            hotbar_menu_cluster: None,
+            filter_suggest_open: false,
+            hover_workload_uid: None,
+            hover_node_uid: None,
+            sweep_all: SweepAllState::default(),
+            jsonpath_bar: JsonPathBarState {
+                expression: "$.metadata.name".to_owned(),
+                ..Default::default()
+            },
+            saved_port_forwards: Vec::new(),
+            last_benchmark: None,
+            local_dev_clusters: Vec::new(),
+            app_projects,
+            catalog_search: String::new(),
+            catalog_folder_filter: None,
+            yaml_templates: Vec::new(),
+            ai_agents: Vec::new(),
+            ai_messages: Vec::new(),
+            mcp_status: None,
+            last_clipboard_text: None,
+            last_opened_url: None,
+            last_export_path: None,
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
+        }
+    }
+
+    /// Returns `true` when RBAC permits `perm` for `cluster_id` (defaults to `true` before
+    /// `RbacEffectiveSummary` arrives so initial load doesn't flash false denials).
+    #[must_use]
+    pub fn rbac_allows(&self, cluster_id: Option<&ClusterId>, perm: RbacPerm) -> bool {
+        let Some(cid) = cluster_id.or(self.active_cluster.as_ref()) else {
+            return true;
+        };
+        let Some(summary) = self
+            .clusters
+            .get(cid)
+            .and_then(|cs| cs.rbac_summary.as_ref())
+        else {
+            return true;
+        };
+        if summary.is_cluster_admin {
+            return true;
+        }
+        match perm {
+            RbacPerm::ExecPods => summary.can_exec_pods,
+            RbacPerm::PortForward => summary.can_port_forward,
+            RbacPerm::ReadSecrets => summary.can_read_secrets,
+            RbacPerm::MutateWorkloads => summary.can_mutate_workloads,
+        }
+    }
+
+    /// Returns a human-readable tooltip reason when an action is disabled by Read-Only or RBAC.
+    #[must_use]
+    pub fn action_gate_reason(
+        &self,
+        cluster_id: Option<&ClusterId>,
+        perm: RbacPerm,
+        requires_write: bool,
+    ) -> Option<&'static str> {
+        if requires_write && self.is_read_only(cluster_id) {
+            return Some("Blocked: Read-Only lock is enabled");
+        }
+        if !self.rbac_allows(cluster_id, perm) {
+            return Some(match perm {
+                RbacPerm::ExecPods => "RBAC denied: missing pods/exec permission",
+                RbacPerm::PortForward => "RBAC denied: missing pods/portforward permission",
+                RbacPerm::ReadSecrets => "RBAC denied: missing secrets read permission",
+                RbacPerm::MutateWorkloads => "RBAC denied: missing workload write permission",
+            });
+        }
+        None
+    }
+
+    /// Summarizes any active Kubernetes sessions (terminals, port-forwards, unsaved YAML) that
+    /// will be interrupted on an F-17 auto-update restart.
+    #[must_use]
+    pub fn active_k8s_sessions_warning(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        let active_pfs = self.port_forwards.len();
+        if active_pfs > 0 {
+            parts.push(format!(
+                "{active_pfs} active port-forward{}",
+                if active_pfs == 1 { "" } else { "s" }
+            ));
+        }
+        let active_terms = self.terminal.sessions.len();
+        if active_terms > 0 {
+            parts.push(format!(
+                "{active_terms} open terminal session{}",
+                if active_terms == 1 { "" } else { "s" }
+            ));
+        }
+        if self.inspector.yaml_editing && self.inspector.yaml_draft != self.inspector.yaml {
+            parts.push("unsaved YAML edits".to_owned());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(format!("{} will disconnect on restart.", parts.join(", ")))
+        }
+    }
+
+    /// Synchronizes the active workspace tab metadata with `active_view` / `active_kind`.
+    pub fn sync_active_tab(&mut self) {
+        let title = if self.active_view == ActiveView::Workloads {
+            if self.sweep_all.active {
+                ":all Resources".to_owned()
+            } else {
+                self.active_kind.kind.clone()
+            }
+        } else {
+            self.active_view.label().to_owned()
+        };
+        if let Some(tab) = self
+            .workspace_tabs
+            .iter_mut()
+            .find(|t| t.id == self.active_tab_id)
+        {
+            tab.title = title;
+            tab.view = self.active_view;
+            tab.kind = self.active_kind.clone();
+            tab.cluster_id = self.active_cluster.clone();
+        }
+    }
+
+    /// Opens a new workspace tab duplicating the current view/kind and focuses it.
+    pub fn open_new_workspace_tab(&mut self) {
+        let next_num = self.workspace_tabs.len() + 1;
+        let id = format!("tab-{}-{}", next_num, self.state_revision);
+        let tab = WorkspaceTab {
+            id: id.clone(),
+            title: if self.active_view == ActiveView::Workloads {
+                self.active_kind.kind.clone()
+            } else {
+                self.active_view.label().to_owned()
+            },
+            view: self.active_view,
+            kind: self.active_kind.clone(),
+            cluster_id: self.active_cluster.clone(),
+        };
+        self.workspace_tabs.push(tab);
+        self.active_tab_id = id;
+        self.bump_revision();
+    }
+
+    /// Selects an existing workspace tab by ID.
+    pub fn select_workspace_tab(&mut self, id: &str) {
+        if let Some(tab) = self.workspace_tabs.iter().find(|t| t.id == id).cloned() {
+            self.active_tab_id = tab.id;
+            self.active_view = tab.view;
+            self.active_kind = tab.kind;
+            if let Some(cid) = tab.cluster_id {
+                self.active_cluster = Some(cid);
+            }
+            self.bump_revision();
+        }
+    }
+
+    /// Closes a workspace tab (keeping at least 1 tab open).
+    pub fn close_workspace_tab(&mut self, id: &str) {
+        if self.workspace_tabs.len() <= 1 {
+            return;
+        }
+        self.workspace_tabs.retain(|t| t.id != id);
+        if self.active_tab_id == id
+            && let Some(first) = self.workspace_tabs.first().cloned()
+        {
+            self.active_tab_id = first.id;
+            self.active_view = first.view;
+            self.active_kind = first.kind;
+        }
+        self.bump_revision();
+    }
+
+    /// Returns custom promoted label column keys for the currently viewed resource GVK (`F-03.5`).
+    #[must_use]
+    pub fn custom_label_columns_for_active_kind(&self) -> Vec<String> {
+        self.config
+            .custom_label_columns
+            .get(&self.active_kind.canonical_key())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Returns the local dev cluster badge for `cid`, if detected (`F-01.14`).
+    #[must_use]
+    pub fn local_dev_badge(&self, cid: &ClusterId) -> Option<&LocalDevClusterInfo> {
+        self.local_dev_clusters
+            .iter()
+            .find(|d| &d.cluster_id == cid)
+    }
+
+    /// Returns `true` when the F-17 top update banner should be visible.
+    #[must_use]
+    pub fn should_show_update_banner(&self) -> bool {
+        if self.update_rollback_notice.is_some() {
+            return true;
+        }
+        match &self.update_state {
+            clustivo_types::UpdateState::Available(info) => {
+                !self
+                    .config
+                    .update_settings
+                    .is_version_skipped(&info.latest_version)
+                    && self.update_banner_dismissed_version.as_deref()
+                        != Some(info.latest_version.as_str())
+            }
+            clustivo_types::UpdateState::StagedReady { .. } => true,
+            clustivo_types::UpdateState::ExternallyManaged {
+                release: Some(info),
+                ..
+            } => {
+                info.update_available
+                    && !self
+                        .config
+                        .update_settings
+                        .is_version_skipped(&info.latest_version)
+                    && self.update_banner_dismissed_version.as_deref()
+                        != Some(info.latest_version.as_str())
+            }
+            _ => false,
         }
     }
 
@@ -1075,37 +1744,71 @@ impl GuiState {
     }
 
     /// Evaluates active cluster(s), namespace scope, Error Zoom, Property Filter DSL, and sorting.
+    /// When `:all` sweep mode is active, filters across `sweep_all.result` records instead.
     #[must_use]
     pub fn filtered_resources(&self, now_ms: i64) -> Vec<FilteredResourceRow> {
-        let canonical = self.active_kind.canonical_key();
         let visible_cols = self.visible_table_columns();
         let mut out = Vec::new();
 
-        for cid in self.active_table_clusters() {
-            let Some(cs) = self.clusters.get(&cid) else {
-                continue;
-            };
-            let Some(records) = cs.resources_by_kind.get(&canonical) else {
-                continue;
-            };
-            for record in records {
-                if self.active_kind.namespaced
-                    && !self
-                        .namespace_scope
-                        .matches(record.key.namespace.as_deref())
-                {
-                    continue;
+        if self.sweep_all.active {
+            if let Some(res) = &self.sweep_all.result {
+                for record in &res.records {
+                    if self
+                        .sweep_all
+                        .exclude_kinds
+                        .iter()
+                        .any(|ex| ex.eq_ignore_ascii_case(&record.key.kind.kind))
+                    {
+                        continue;
+                    }
+                    if record.key.kind.namespaced
+                        && !self
+                            .namespace_scope
+                            .matches(record.key.namespace.as_deref())
+                    {
+                        continue;
+                    }
+                    if self.error_zoom && is_healthy_record(record) {
+                        continue;
+                    }
+                    if let Some(hidden_matches) =
+                        self.parsed_filter.evaluate(record, &visible_cols, now_ms)
+                    {
+                        out.push(FilteredResourceRow {
+                            record: record.clone(),
+                            hidden_matches,
+                        });
+                    }
                 }
-                if self.error_zoom && is_healthy_record(record) {
+            }
+        } else {
+            let canonical = self.active_kind.canonical_key();
+            for cid in self.active_table_clusters() {
+                let Some(cs) = self.clusters.get(&cid) else {
                     continue;
-                }
-                if let Some(hidden_matches) =
-                    self.parsed_filter.evaluate(record, &visible_cols, now_ms)
-                {
-                    out.push(FilteredResourceRow {
-                        record: record.clone(),
-                        hidden_matches,
-                    });
+                };
+                let Some(records) = cs.resources_by_kind.get(&canonical) else {
+                    continue;
+                };
+                for record in records {
+                    if self.active_kind.namespaced
+                        && !self
+                            .namespace_scope
+                            .matches(record.key.namespace.as_deref())
+                    {
+                        continue;
+                    }
+                    if self.error_zoom && is_healthy_record(record) {
+                        continue;
+                    }
+                    if let Some(hidden_matches) =
+                        self.parsed_filter.evaluate(record, &visible_cols, now_ms)
+                    {
+                        out.push(FilteredResourceRow {
+                            record: record.clone(),
+                            hidden_matches,
+                        });
+                    }
                 }
             }
         }
@@ -1184,6 +1887,15 @@ impl GuiState {
         self.inspector.dry_run_warnings.clear();
         self.inspector.dry_run_error = None;
         self.inspector.scale_replicas_draft = scale_default;
+        self.inspector.secret_edit_mode = false;
+        self.inspector.secret_rows.clear();
+        self.inspector.drain_dialog.open = false;
+        self.inspector.drain_dialog.preview_report = None;
+        self.inspector.file_browser.entries.clear();
+        self.inspector.file_browser.preview = None;
+        self.inspector.file_browser.path = "/".to_owned();
+        self.inspector.ego_graph = None;
+        self.inspector.sa_kubeconfig_yaml = None;
 
         #[cfg(feature = "rune-ui")]
         self.widgets.inspector_pane.set_open(true);
@@ -1624,6 +2336,70 @@ impl GuiState {
             }
             "timeline" => {
                 self.active_view = ActiveView::Timeline;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::BuildChangeTimeline {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                        since_epoch_ms: None,
+                    });
+                }
+            }
+            "catalog" | "clusters" => {
+                self.active_view = ActiveView::Catalog;
+                cmds.push(CoreCommand::ListLocalDevClusters);
+                cmds.push(CoreCommand::ListAppProjects);
+            }
+            "fleet" => {
+                self.active_view = ActiveView::Fleet;
+                cmds.push(CoreCommand::ListLocalDevClusters);
+            }
+            "promql" | "metrics" => {
+                self.active_view = ActiveView::PromQl;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::ListPrometheusAlerts { cluster_id: cid });
+                }
+            }
+            "heatmap" => {
+                self.active_view = ActiveView::Heatmap;
+            }
+            "upgrade" => {
+                self.active_view = ActiveView::Upgrade;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::RunUpgradeReadinessScan {
+                        cluster_id: cid,
+                        target_version: "1.34".to_owned(),
+                    });
+                }
+            }
+            "security" | "trivy" => {
+                self.active_view = ActiveView::Security;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::ListSecurityReports {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "ai" | "agent" => {
+                self.active_view = ActiveView::AiPanel;
+                cmds.push(CoreCommand::ListAiAgents);
+            }
+            "all" | "ketall" => {
+                self.active_view = ActiveView::Workloads;
+                self.sweep_all.active = true;
+                cmds.push(CoreCommand::SweepAllResources {
+                    filter: clustivo_types::SweepAllFilter {
+                        cluster_ids: self.active_table_clusters(),
+                        namespace: self.selected_single_namespace(),
+                        exclude_kinds: self.sweep_all.exclude_kinds.clone(),
+                        label_selector: None,
+                        since_seconds: self.sweep_all.since_seconds,
+                    },
+                });
+            }
+            "updates" | "update" => {
+                self.update_modal_open = true;
+                cmds.push(CoreCommand::CheckForUpdates { force: true });
             }
             "settings" => {
                 self.active_view = ActiveView::Settings;
@@ -1950,6 +2726,38 @@ impl GuiState {
 
         // Quick UI actions
         items.push(CommandPaletteItem {
+            id: "act:catalog".to_owned(),
+            title: ":catalog  Cluster Catalog & App Projects".to_owned(),
+            subtitle: "Folders, Exec/TLS/Local-Dev badges, Application Projects".to_owned(),
+            badge: "view".to_owned(),
+            shortcut: None,
+            action: GuiAction::SetActiveView(ActiveView::Catalog),
+        });
+        items.push(CommandPaletteItem {
+            id: "act:fleet".to_owned(),
+            title: ":fleet  Multi-Cluster Fleet Overview".to_owned(),
+            subtitle: "Health cards across all configured clusters".to_owned(),
+            badge: "view".to_owned(),
+            shortcut: None,
+            action: GuiAction::SetActiveView(ActiveView::Fleet),
+        });
+        items.push(CommandPaletteItem {
+            id: "act:all".to_owned(),
+            title: ":all  Sweep All Resources (ketall)".to_owned(),
+            subtitle: "Exhaustive cross-kind discovery sweep with time filter".to_owned(),
+            badge: "k9s".to_owned(),
+            shortcut: None,
+            action: GuiAction::ExecuteK9sCommand(":all".into()),
+        });
+        items.push(CommandPaletteItem {
+            id: "act:updates".to_owned(),
+            title: "Check for Software Updates".to_owned(),
+            subtitle: "F-17 Fail-Closed Auto-Updater (Minisign + SHA-256)".to_owned(),
+            badge: "update".to_owned(),
+            shortcut: None,
+            action: GuiAction::OpenUpdateModal,
+        });
+        items.push(CommandPaletteItem {
             id: "act:error-zoom".to_owned(),
             title: "Toggle Error Zoom".to_owned(),
             subtitle: "Hide Healthy resources and focus degraded items".to_owned(),
@@ -2201,6 +3009,16 @@ impl GuiState {
             }
             CoreEvent::SecretRevealed { key, decoded_keys } => {
                 if self.inspector.key.as_ref() == Some(&key) {
+                    self.inspector.secret_rows = decoded_keys
+                        .iter()
+                        .map(|(k, v)| SecretEditRow {
+                            key: k.clone(),
+                            value: v.clone(),
+                            base64_mode: false,
+                            deleted: false,
+                            original_value: v.clone(),
+                        })
+                        .collect();
                     self.inspector.decoded_secrets = decoded_keys;
                     self.inspector.secrets_revealed = true;
                 }
@@ -2380,6 +3198,9 @@ impl GuiState {
                 cs.sanitizer_report = Some(report);
             }
             CoreEvent::TopologyReady(graph) => {
+                if self.inspector.open && self.inspector.tab == InspectorTab::EgoMap {
+                    self.inspector.ego_graph = Some(graph.clone());
+                }
                 let cid = graph.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.topology = Some(graph);
@@ -2405,6 +3226,199 @@ impl GuiState {
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.metrics = series;
             }
+            CoreEvent::SweepAllResourcesReady(result) => {
+                self.sweep_all.result = Some(result);
+            }
+            CoreEvent::JsonPathQueryReady(result) => {
+                self.jsonpath_bar.result = Some(result);
+                self.jsonpath_bar.error = None;
+            }
+            CoreEvent::TimelineReady {
+                cluster_id,
+                entries,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.timeline_entries = entries;
+            }
+            CoreEvent::NodeTopologyReady(topo) => {
+                let cid = topo.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.node_topology = Some(topo);
+            }
+            CoreEvent::AuditHistoryReady { entries } => {
+                for item in entries.into_iter().rev() {
+                    let already = self.audit_log.iter().any(|e| {
+                        e.timestamp_epoch_ms == item.created_at_epoch_ms
+                            && e.action == item.action
+                            && e.target == item.object_ref
+                    });
+                    if !already {
+                        self.audit_log.push_front(AuditEntry {
+                            timestamp_epoch_ms: item.created_at_epoch_ms,
+                            cluster_id: item.cluster_id,
+                            action: item.action,
+                            target: item.object_ref,
+                            summary: item.diff_summary,
+                            ok: true,
+                        });
+                    }
+                }
+                while self.audit_log.len() > 250 {
+                    self.audit_log.pop_back();
+                }
+            }
+            CoreEvent::SavedPortForwardsLoaded(specs) => {
+                self.saved_port_forwards = specs;
+            }
+            CoreEvent::HttpBenchmarkCompleted(result) => {
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "HTTP Benchmark",
+                    format!(
+                        "{:.1} req/s | p50 {:.1}ms | p95 {:.1}ms | p99 {:.1}ms",
+                        result.requests_per_sec, result.p50_ms, result.p95_ms, result.p99_ms
+                    ),
+                );
+                self.last_benchmark = Some(result);
+            }
+            CoreEvent::DrainCompleted(report) => {
+                let dry = report.dry_run;
+                let node = report.node_name.clone();
+                let evicted = report.evicted_pods.len();
+                let risks = report.risks.len();
+                self.inspector.drain_dialog.preview_report = Some(report);
+                self.push_toast(
+                    if risks > 0 {
+                        GuiToastLevel::Warn
+                    } else {
+                        GuiToastLevel::Success
+                    },
+                    if dry { "Drain Preview" } else { "Node Drain" },
+                    if dry {
+                        format!("Node `{node}` preview: {evicted} evictable pods, {risks} PDB/replica risk(s)")
+                    } else {
+                        format!("Drained `{node}`: evicted {evicted} pod(s)")
+                    },
+                );
+            }
+            CoreEvent::ContainerFilesListed {
+                key,
+                container,
+                path,
+                entries,
+            } => {
+                if self.inspector.key.as_ref() == Some(&key) {
+                    self.inspector.file_browser.container = container;
+                    self.inspector.file_browser.path = path;
+                    self.inspector.file_browser.entries = entries;
+                    self.inspector.file_browser.loading = false;
+                }
+            }
+            CoreEvent::ContainerFileLoaded {
+                key,
+                container,
+                content,
+            } => {
+                if self.inspector.key.as_ref() == Some(&key) {
+                    self.inspector.file_browser.container = container;
+                    self.inspector.file_browser.preview = Some(content);
+                    self.inspector.file_browser.loading = false;
+                }
+            }
+            CoreEvent::TlsCertsReady { cluster_id, certs } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.tls_certs = certs;
+            }
+            CoreEvent::OpenApiSchemaReady(doc) => {
+                self.inspector.openapi_doc = Some(doc);
+            }
+            CoreEvent::YamlTemplatesListed(templates) => {
+                self.yaml_templates = templates;
+            }
+            CoreEvent::LocalDevClustersListed(list) => {
+                self.local_dev_clusters = list;
+            }
+            CoreEvent::AppProjectsUpdated(projects) => {
+                self.app_projects = projects.clone();
+                self.config.app_projects = projects;
+            }
+            CoreEvent::ServiceAccountKubeconfigExported {
+                cluster_id,
+                service_account,
+                kubeconfig_yaml,
+                ..
+            } => {
+                self.inspector.sa_kubeconfig_yaml = Some(kubeconfig_yaml.clone());
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.last_sa_kubeconfig = Some((service_account.clone(), kubeconfig_yaml));
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "SA Kubeconfig",
+                    format!("Generated kubeconfig for ServiceAccount `{service_account}`"),
+                );
+            }
+            CoreEvent::SarifExportReady {
+                cluster_id,
+                sarif_json,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.last_sarif_json = Some(sarif_json);
+            }
+            CoreEvent::PromQlQueryReady(res) => {
+                if let Some(cid) = self.active_cluster.clone() {
+                    let cs = self.clusters.entry(cid).or_default();
+                    cs.promql_result = Some(res);
+                }
+            }
+            CoreEvent::PrometheusAlertsReady { cluster_id, alerts } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.prometheus_alerts = alerts;
+            }
+            CoreEvent::UpgradeReadinessReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.upgrade_report = Some(report);
+            }
+            CoreEvent::SecurityReportsReady {
+                cluster_id,
+                reports,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.security_reports = reports;
+            }
+            CoreEvent::CloudIamReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.cloud_iam = Some(report);
+            }
+            CoreEvent::RightsizingReady {
+                cluster_id,
+                recommendations,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.rightsizing = recommendations;
+            }
+            CoreEvent::AiAgentsListed(agents) => {
+                self.ai_agents = agents;
+            }
+            CoreEvent::AiEvent(ev) => match ev {
+                AiEvent::TextDelta { text, .. } => {
+                    self.ai_messages.push(("assistant".to_owned(), text));
+                }
+                AiEvent::ApprovalRequired(prop) => {
+                    self.ai_messages.push((
+                        "proposal".to_owned(),
+                        format!("[Ask First] {}: {}", prop.title, prop.description),
+                    ));
+                }
+                AiEvent::Error { message, .. } => {
+                    self.ai_messages.push(("error".to_owned(), message));
+                }
+                _ => {}
+            },
+            CoreEvent::McpServerStatus(st) => {
+                self.mcp_status = Some(st);
+            }
             CoreEvent::UpdateStateChanged(state) => {
                 self.update_state = *state;
             }
@@ -2425,7 +3439,7 @@ impl GuiState {
                 self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
             }
             _ => {
-                // Round 1 events wired in Waves 4A/4B.
+                // Additional Round 1 events handled in Track R1-E2 views.
             }
         }
         self.bump_revision();
@@ -2791,5 +3805,248 @@ mod tests {
         assert_eq!(state.cluster_order.len(), 3);
         state.select_cluster_local(ClusterId::from(PROD_CLUSTER_ID));
         assert!(!state.filtered_resources(now_epoch_ms()).is_empty());
+    }
+
+    #[test]
+    fn rbac_effective_summary_gates_exec_pf_secrets_and_mutations() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("restricted-cluster");
+        state.select_cluster_local(cid.clone());
+        state.apply_core_event(CoreEvent::RbacPermissionsUpdated {
+            cluster_id: cid.clone(),
+            summary: RbacEffectiveSummary {
+                is_cluster_admin: false,
+                can_list_namespaces: true,
+                can_read_secrets: false,
+                can_exec_pods: false,
+                can_port_forward: false,
+                can_mutate_workloads: false,
+                checked_namespace: Some("payments".to_owned()),
+                denied_resources: vec!["secrets".to_owned(), "pods/exec".to_owned()],
+            },
+        });
+
+        assert!(!state.rbac_allows(Some(&cid), RbacPerm::ExecPods));
+        assert!(!state.rbac_allows(Some(&cid), RbacPerm::PortForward));
+        assert!(!state.rbac_allows(Some(&cid), RbacPerm::ReadSecrets));
+        assert!(!state.rbac_allows(Some(&cid), RbacPerm::MutateWorkloads));
+        assert!(
+            state
+                .action_gate_reason(Some(&cid), RbacPerm::ExecPods, false)
+                .is_some_and(|r| r.contains("RBAC denied"))
+        );
+
+        // Cluster-admin overrides individual denials
+        state.apply_core_event(CoreEvent::RbacPermissionsUpdated {
+            cluster_id: cid.clone(),
+            summary: RbacEffectiveSummary {
+                is_cluster_admin: true,
+                ..Default::default()
+            },
+        });
+        assert!(state.rbac_allows(Some(&cid), RbacPerm::ExecPods));
+        assert!(state.rbac_allows(Some(&cid), RbacPerm::ReadSecrets));
+        assert!(
+            state
+                .action_gate_reason(Some(&cid), RbacPerm::MutateWorkloads, true)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn crd_printer_columns_and_domain_tree_helpers_work() {
+        assert_eq!(
+            crd_domain_for_group("apps.cert-manager.io"),
+            "cert-manager.io"
+        );
+        assert_eq!(crd_domain_for_group("argoproj.io"), "argoproj.io");
+        assert_eq!(crd_domain_for_group(""), "core");
+
+        let mut rec = ResourceRecord::default();
+        rec.extra_columns
+            .insert("SYNC STATUS".to_owned(), "Synced".to_owned());
+        rec.extra_columns
+            .insert("HEALTH".to_owned(), "Healthy".to_owned());
+        rec.extra_columns
+            .insert("message".to_owned(), "ignored".to_owned());
+
+        let cols = collect_dynamic_extra_columns(&[&rec], 4);
+        assert_eq!(cols, vec!["HEALTH".to_owned(), "SYNC STATUS".to_owned()]);
+    }
+
+    #[test]
+    fn secret_in_place_edit_and_patch_command_generation() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("dev-1");
+        let key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                short_names: vec!["sec".to_owned()],
+                category: ResourceCategory::Config,
+            },
+            namespace: Some("payments".to_owned()),
+            name: "stripe-keys".to_owned(),
+            uid: ResourceUid::from("uid-sec-1"),
+        };
+        state.open_inspector_local(key.clone(), InspectorTab::Secrets);
+        let mut decoded = BTreeMap::new();
+        decoded.insert("API_KEY".to_owned(), "sk_test_123".to_owned());
+        decoded.insert("LEGACY".to_owned(), "old".to_owned());
+        state.apply_core_event(CoreEvent::SecretRevealed {
+            key: key.clone(),
+            decoded_keys: decoded,
+        });
+
+        assert!(state.inspector.secrets_revealed);
+        assert_eq!(state.inspector.secret_rows.len(), 2);
+        // Mark LEGACY for deletion & verify undo toggle
+        state.inspector.secret_rows[1].deleted = true;
+        assert!(state.inspector.secret_rows[1].deleted);
+        state.inspector.secret_rows[1].deleted = false;
+        assert!(!state.inspector.secret_rows[1].deleted);
+
+        let cmd = ConfirmActionKind::PatchSecretData {
+            key,
+            entries: vec![SecretPatchEntry {
+                key: "API_KEY".to_owned(),
+                value_utf8: Some("sk_live_456".to_owned()),
+                value_base64: None,
+                delete: false,
+            }],
+        }
+        .to_core_command(None);
+        assert!(matches!(cmd, CoreCommand::PatchSecretData { .. }));
+    }
+
+    #[test]
+    fn sweep_all_and_jsonpath_and_new_k9s_routes_work() {
+        let mut state = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        state.select_cluster_local(cid.clone());
+
+        let all_cmds = state.execute_k9s_command(":all").expect(":all");
+        assert!(state.sweep_all.active);
+        assert!(matches!(
+            all_cmds.first(),
+            Some(CoreCommand::SweepAllResources { .. })
+        ));
+
+        let pod = sample_pod(
+            STAGING_CLUSTER_ID,
+            "payments",
+            "web-1",
+            "Running",
+            HealthLevel::Healthy,
+            0,
+        );
+        state.apply_core_event(CoreEvent::SweepAllResourcesReady(
+            clustivo_types::SweepAllResult {
+                records: vec![pod],
+                scanned_kinds: 14,
+                truncated: false,
+            },
+        ));
+        assert_eq!(state.filtered_resources(1_735_000_060_000).len(), 1);
+        state.sweep_all.exclude_kinds.push("Pod".to_owned());
+        assert_eq!(state.filtered_resources(1_735_000_060_000).len(), 0);
+
+        state.apply_core_event(CoreEvent::JsonPathQueryReady(
+            clustivo_types::JsonPathQueryResult {
+                expression: "$.metadata.name".to_owned(),
+                rows: Vec::new(),
+                matched_count: 3,
+            },
+        ));
+        assert_eq!(
+            state.jsonpath_bar.result.as_ref().map(|r| r.matched_count),
+            Some(3)
+        );
+
+        let _ = state.execute_k9s_command(":catalog").expect(":catalog");
+        assert_eq!(state.active_view, ActiveView::Catalog);
+        let _ = state.execute_k9s_command(":fleet").expect(":fleet");
+        assert_eq!(state.active_view, ActiveView::Fleet);
+        let _ = state.execute_k9s_command(":promql").expect(":promql");
+        assert_eq!(state.active_view, ActiveView::PromQl);
+        let _ = state.execute_k9s_command(":heatmap").expect(":heatmap");
+        assert_eq!(state.active_view, ActiveView::Heatmap);
+        let _ = state.execute_k9s_command(":upgrade").expect(":upgrade");
+        assert_eq!(state.active_view, ActiveView::Upgrade);
+        let _ = state.execute_k9s_command(":security").expect(":security");
+        assert_eq!(state.active_view, ActiveView::Security);
+        let _ = state.execute_k9s_command(":ai").expect(":ai");
+        assert_eq!(state.active_view, ActiveView::AiPanel);
+    }
+
+    #[test]
+    fn auto_update_banner_skip_and_active_k8s_sessions_warning_work() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        assert!(!state.should_show_update_banner());
+
+        state.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Available(Box::new(clustivo_types::UpdateReleaseInfo {
+                current_version: "0.1.0".to_owned(),
+                latest_version: "0.2.0".to_owned(),
+                update_available: true,
+                ..Default::default()
+            })),
+        )));
+        assert!(state.should_show_update_banner());
+
+        // Skipping v0.2.0 hides banner
+        state.config.update_settings.skipped_version = Some("v0.2.0".to_owned());
+        assert!(!state.should_show_update_banner());
+
+        // Active K8s session warning detects open terminal sessions & port-forwards
+        assert!(state.active_k8s_sessions_warning().is_none());
+        state.terminal.sessions.push(TerminalTabMeta {
+            session_id: TerminalSessionId::new("exec:1"),
+            title: "pod-shell".to_owned(),
+            kind_badge: "exec".to_owned(),
+            context_label: "prod".to_owned(),
+        });
+        let warn = state
+            .active_k8s_sessions_warning()
+            .expect("should warn about open terminal");
+        assert!(warn.contains("1 open terminal session"));
+    }
+
+    #[test]
+    fn sign_in_hint_and_pod_container_extractor_and_filter_chips_work() {
+        let hint = parse_sign_in_hint(
+            "SSO expired: visit https://device.sso.us-east-1.amazonaws.com/ and enter code ABCD-1234",
+        );
+        assert_eq!(
+            hint.url.as_deref(),
+            Some("https://device.sso.us-east-1.amazonaws.com/")
+        );
+        assert_eq!(hint.device_code.as_deref(), Some("ABCD-1234"));
+
+        let raw = serde_json::json!({
+            "spec": {
+                "initContainers": [{"name": "init-migrations"}],
+                "containers": [{"name": "api-server"}, {"name": "envoy-sidecar"}]
+            }
+        });
+        let containers = extract_pod_containers(None, Some(&raw));
+        assert_eq!(
+            containers,
+            vec!["api-server", "envoy-sidecar", "init-migrations"]
+        );
+
+        let chips = tokenize_filter_chips("status = Running restarts > 0 ip : 10.244");
+        assert_eq!(
+            chips,
+            vec!["status = Running", "restarts > 0", "ip : 10.244"]
+        );
+        assert_eq!(
+            remove_filter_chip("status = Running restarts > 0 ip : 10.244", 1),
+            "status = Running ip : 10.244"
+        );
     }
 }

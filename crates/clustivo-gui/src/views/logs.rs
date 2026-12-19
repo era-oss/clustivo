@@ -1,10 +1,13 @@
-//! Stern-Style Multi-Pod Streaming Logs Dock view with color-coded pod/container badges,
-//! ANSI SGR spans, severity filters, substring/regex/fuzzy search mode, and export action.
+//! Stern-Style Multi-Pod Streaming Logs Dock view (`F-07.1` – `F-07.3`):
+//! - Color-coded pod/container badges, ANSI SGR spans, severity filters, rollout-watching toggle
+//! - Include & Exclude regex filter inputs + relative `since` picker (`5m`, `15m`, `1h`, `24h`)
+//! - Click-to-inspect Pretty-Printed JSON Log Side Drawer (`F-07.2`)
+//! - Real Copy Raw Lines Only button & atomic File Save export (`F-07.3`)
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{LogLine, LogSeverity};
-use rune::{Color, El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, LogSearchMode};
@@ -29,18 +32,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let search = TextInput::new(&gui.widgets.log_search_edit)
         .placeholder(match logs.search_mode {
-            LogSearchMode::Substring => "Filter logs (substr)…",
-            LogSearchMode::Regex => "Filter logs (/regex/)…",
-            LogSearchMode::Fuzzy => "Filter logs (fuzzy)…",
+            LogSearchMode::Substring => "Include (substr)…",
+            LogSearchMode::Regex => "Include (/regex/)…",
+            LogSearchMode::Fuzzy => "Include (fuzzy)…",
         })
-        .label("Log Search")
+        .label("Log Include Filter")
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.log_search_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.log_search_edit.text.clone();
             dispatch(s, tx, GuiAction::SetLogSearch(val));
         })
         .build(k)
-        .w(168.0);
+        .w(140.0);
+
+    let exclude = TextInput::new(&gui.widgets.log_exclude_edit)
+        .placeholder(tr(lang, "logs.exclude_regex"))
+        .label("Log Exclude Filter")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.log_exclude_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.log_exclude_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetLogExclude(val));
+        })
+        .build(k)
+        .key("logs-exclude-input")
+        .w(130.0);
 
     let mut toolbar = row()
         .w_full()
@@ -105,9 +120,36 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
 
+    // Relative `since` picker (`All`, `5m`, `15m`, `1h`, `24h`)
+    let since_opts: &[(Option<i64>, &str)] = &[
+        (None, "Since:All"),
+        (Some(300), "5m"),
+        (Some(900), "15m"),
+        (Some(3600), "1h"),
+        (Some(86400), "24h"),
+    ];
+    for (secs, label) in since_opts {
+        let active = logs.since_seconds == *secs;
+        let val = *secs;
+        toolbar = toolbar.child(
+            Button::new(*label)
+                .variant(if active {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetLogSinceSeconds(val));
+                })
+                .build(k),
+        );
+    }
+
     toolbar = toolbar
         .child(spacer())
         .child(search)
+        .child(exclude)
         .child(
             Button::new(logs.search_mode.label())
                 .variant(ButtonVariant::Outline)
@@ -116,6 +158,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::CycleLogSearchMode);
                 })
                 .build(k),
+        )
+        .child(
+            Button::new(if logs.watch_rollout {
+                "Rollout ●"
+            } else {
+                "Rollout"
+            })
+            .variant(if logs.watch_rollout {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleLogWatchRollout);
+            })
+            .build(k)
+            .key("logs-watch-rollout-btn"),
         )
         .child(
             Button::new(if logs.follow { "Follow ●" } else { "Paused" })
@@ -170,16 +230,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         )
         .child(
-            Button::new("Export")
+            Button::new(tr(lang, "logs.copy_raw"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CopyRawLogs);
+                })
+                .build(k)
+                .key("logs-copy-raw-btn"),
+        )
+        .child(
+            Button::new("Save File")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ExportLogs);
                 })
-                .build(k),
+                .build(k)
+                .key("logs-export-file-btn"),
         );
 
     let query = logs.search_query.trim().to_ascii_lowercase();
+    let exclude_q = logs.exclude_query.trim().to_ascii_lowercase();
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
     let mut shown = 0usize;
     let total_lines = logs.lines.len();
@@ -202,6 +274,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             }
         }
         if !query.is_empty() && !matches_query(line, &query, logs.search_mode) {
+            continue;
+        }
+        if !exclude_q.is_empty() && matches_query(line, &exclude_q, LogSearchMode::Regex) {
             continue;
         }
         shown += 1;
@@ -240,6 +315,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         };
         r = r.child(status_pill(&pod_badge_text, badge_colors, theme));
 
+        let looks_json = line.is_json
+            || (line.plain_text.trim_start().starts_with('{')
+                && line.plain_text.trim_end().ends_with('}'));
+        if looks_json {
+            let raw_json_text = line.plain_text.clone();
+            r = r.child(
+                Button::new("JSON")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let pretty = serde_json::from_str::<serde_json::Value>(&raw_json_text)
+                            .and_then(|v| serde_json::to_string_pretty(&v))
+                            .unwrap_or_else(|_| raw_json_text.clone());
+                        dispatch(s, tx, GuiAction::SelectLogJsonLine(Some(pretty)));
+                    })
+                    .build(k),
+            );
+        }
+
         let msg_el = render_ansi_line(line, logs.wrap, theme);
         r = r.child(msg_el);
 
@@ -269,10 +363,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
     };
 
-    let body = if shown == 0 {
+    let log_stream_pane = if shown == 0 {
         empty_state(
             "No Matching Log Lines",
-            "Press `l` on any Pod or Deployment (or relax severity/search filters) to tail Stern multi-pod logs.",
+            "Press `l` on any Pod or Deployment (or relax severity/include/exclude filters) to tail Stern multi-pod logs.",
             theme,
         )
     } else {
@@ -286,6 +380,91 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             })
             .child(lines_col)
             .scroll_bar(k)
+    };
+
+    // Click-to-inspect Pretty-Printed JSON Log Side Drawer (`F-07.2`)
+    let body = if logs.json_drawer_open
+        && let Some(pretty_json) = &logs.selected_json_line
+    {
+        let copy_json = pretty_json.clone();
+        let json_drawer = col()
+            .key("logs-json-drawer")
+            .w(320.0)
+            .h_full()
+            .min_w(220.0)
+            .min_h(0.0)
+            .fill(k.c.layer_01)
+            .child(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text("JSON Log Inspector")
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("Copy")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: "JSON Log".to_owned(),
+                                        text: copy_json.clone(),
+                                        sensitive: false,
+                                    },
+                                );
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SelectLogJsonLine(None));
+                            })
+                            .build(k),
+                    ),
+            )
+            .child(h_divider(k.c.border_weak))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .padding(8.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        CodeView::new(pretty_json)
+                            .language("json")
+                            .line_numbers(true)
+                            .build(k),
+                    )
+                    .scroll_bar(k),
+            );
+
+        row()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(log_stream_pane)
+            .child(el().w(1.0).h_full().fill(k.c.border_weak).a11y_hidden())
+            .child(json_drawer)
+    } else {
+        log_stream_pane
     };
 
     let footer = row()
@@ -386,7 +565,6 @@ fn matches_query(line: &LogLine, query_lower: &str, mode: LogSearchMode) -> bool
     .to_ascii_lowercase();
     match mode {
         LogSearchMode::Substring | LogSearchMode::Regex => {
-            // Simple token/alternation matcher supporting `foo|bar` regex-style patterns without panics
             if query_lower.contains('|') {
                 query_lower
                     .split('|')

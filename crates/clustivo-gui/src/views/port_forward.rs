@@ -1,5 +1,8 @@
-//! Resilient Port-Forward Manager Dock view (`:pf`) with active tunnels table,
-//! Rx/Tx byte counters, Open URL / Copy / Stop controls, and inline Quick Create bar.
+//! Resilient Port-Forward Manager Dock view (`:pf`, `F-09.1` – `F-09.3`):
+//! - Real OS browser `Open` (`open_external_url`) + real OS clipboard `Copy` (`copy_to_clipboard`)
+//! - Save Preset (`SavePortForwardPreset`) & SQLite Saved Presets quick-launch strip
+//! - Built-in `hey`-style HTTP Burst Benchmark (`Ctrl+b`, `RunHttpBenchmark`) displaying RPS,
+//!   status code distribution, and p50/p95/p99 latency results!
 
 use clustivo_i18n::{format_bytes, tr};
 use clustivo_types::{HealthLevel, PortForwardState, PortForwardTarget};
@@ -23,19 +26,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .label("Target resource")
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pf_target_edit)
         .build(k)
-        .w(180.0);
+        .w(165.0);
     let remote_input = TextInput::new(&gui.widgets.pf_remote_port_edit)
         .placeholder("8080")
         .label("Remote port")
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pf_remote_port_edit)
         .build(k)
-        .w(72.0);
+        .w(68.0);
     let local_input = TextInput::new(&gui.widgets.pf_local_port_edit)
         .placeholder("0=auto")
         .label("Local port")
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pf_local_port_edit)
         .build(k)
-        .w(72.0);
+        .w(68.0);
 
     let quick_bar = row()
         .w_full()
@@ -86,14 +89,143 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             theme,
         ));
 
-    let body = if gui.port_forwards.is_empty() {
-        empty_state(
+    // Saved SQLite Port-Forward Presets strip
+    let presets_bar = if gui.saved_port_forwards.is_empty() {
+        None
+    } else {
+        let mut bar = row()
+            .key("pf-saved-presets-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(4.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.bg_deep)
+            .child(
+                text("Saved Presets:")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            );
+        for spec in &gui.saved_port_forwards {
+            let label = spec
+                .friendly_alias
+                .clone()
+                .unwrap_or_else(|| format!("{}:{}", spec.namespace, spec.local_port));
+            let spec_click = spec.clone();
+            bar = bar.child(
+                Button::new(format!("▶ {label}"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::LaunchSavedPortForward(spec_click.clone()));
+                    })
+                    .build(k),
+            );
+        }
+        Some(bar)
+    };
+
+    let mut list = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
+
+    // HTTP Burst Benchmark Results Card (`F-09.3`)
+    if let Some(bench) = &gui.last_benchmark {
+        let mut status_summary = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        for (code, count) in &bench.status_counts {
+            status_summary =
+                status_summary.child(chip_pill(&format!("HTTP {code}: {count}"), theme));
+        }
+        list = list.child(
+            card_shell(theme)
+                .key("pf-benchmark-result-card")
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .center_y()
+                        .child(
+                            text(format!("{} — {}", tr(lang, "benchmark.title"), bench.url))
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(status_pill(
+                            &format!("{:.1} req/s", bench.requests_per_sec),
+                            theme.k8s.running,
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &format!(
+                                "p50 {:.1}ms • p95 {:.1}ms • p99 {:.1}ms",
+                                bench.p50_ms, bench.p95_ms, bench.p99_ms
+                            ),
+                            theme,
+                        ))
+                        .child(chip_pill(
+                            &format!(
+                                "{}/{} ok ({}ms)",
+                                bench.succeeded, bench.total_requests, bench.duration_ms
+                            ),
+                            theme,
+                        )),
+                )
+                .child(status_summary),
+        );
+    }
+
+    if gui.port_forwards.is_empty() {
+        list = list.child(empty_state(
             "No Active Port-Forwards",
             "Use the Quick Create bar above or press `f` on any Pod/Service to launch an auto-reconnecting tunnel.",
             theme,
-        )
+        ));
     } else {
-        let mut list = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
+        // Inline Benchmark target parameters bar
+        let bench_path = TextInput::new(&gui.widgets.bench_path_edit)
+            .placeholder("/healthz")
+            .label("Benchmark path")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bench_path_edit)
+            .build(k)
+            .w(110.0);
+        let bench_reqs = TextInput::new(&gui.widgets.bench_requests_edit)
+            .placeholder("100")
+            .label("Requests")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bench_requests_edit)
+            .build(k)
+            .w(58.0);
+        let bench_conc = TextInput::new(&gui.widgets.bench_concurrency_edit)
+            .placeholder("10")
+            .label("Concurrency")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bench_concurrency_edit)
+            .build(k)
+            .w(50.0);
+
+        list = list.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text("Benchmark (Ctrl+B): path")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_muted),
+                )
+                .child(bench_path)
+                .child(text("N:").font(k.ty.small).color(k.c.text_muted))
+                .child(bench_reqs)
+                .child(text("C:").font(k.ty.small).color(k.c.text_muted))
+                .child(bench_conc),
+        );
+
         for status in gui.port_forwards.values() {
             let target_str = match &status.spec.target {
                 PortForwardTarget::Pod { name, remote_port } => {
@@ -117,6 +249,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             );
             let open_url = url.clone();
             let copy_url = url.clone();
+            let save_spec = status.spec.clone();
+            let bench_id = status.spec.id.clone();
             let stop_id = status.spec.id.clone();
 
             list = list.child(
@@ -124,8 +258,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     row()
                         .w_full()
                         .min_w(0.0)
-                        .gap(8.0)
+                        .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(
                             text(url)
@@ -162,7 +297,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                     dispatch(
                                         s,
                                         tx,
-                                        GuiAction::CopyPortForwardUrl(open_url.clone()),
+                                        GuiAction::OpenPortForwardBrowser(open_url.clone()),
                                     );
                                 })
                                 .build(k),
@@ -181,6 +316,32 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .build(k),
                         )
                         .child(
+                            Button::new("Save Preset")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SavePortForwardPreset(save_spec.clone()),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Bench")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RunPortForwardBenchmark(bench_id.clone()),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
                             Button::new("Stop")
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
@@ -192,26 +353,29 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
             );
         }
+    }
 
-        col()
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .child(list)
-            .scroll_bar(k)
-    };
+    let body = col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list)
+        .scroll_bar(k);
 
-    col()
+    let mut root = col()
         .key("port-forward-dock-view")
         .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .child(quick_bar)
-        .child(h_divider(k.c.border_weak))
-        .child(body)
+        .child(h_divider(k.c.border_weak));
+    if let Some(pb) = presets_bar {
+        root = root.child(pb).child(h_divider(k.c.border_muted));
+    }
+    root.child(body)
 }

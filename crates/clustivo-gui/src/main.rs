@@ -2,87 +2,56 @@
 //!
 //! Sole binary crate enabling `k8s-openapi/v1_34` and installing the process-wide
 //! `rustls::crypto::aws_lc_rs::default_provider()` before any TLS or `kube::Client` runs.
+//!
+//! Supports:
+//! - F-17 Pure-Rust Staged-Update Trampoline (`--apply-staged-update --manifest <path>`)
+//!   and Post-Update Handoff (`--post-update-handoff`) with 5s lock retry & startup rollback check
+//! - F-16.5 Headless CLI Automation Companion (`--snapshot`, `--sanitize`, `--diff`)
+//! - Pure-CPU screenshot export (`--screenshot <scene> <out.png>`) & demo/live GUI launch
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
+use clustivo_gui::cli::{CliArgs, execute_headless_cli, run_trampoline_from_manifest};
+#[cfg(feature = "rune-ui")]
+use clustivo_gui::cli::{has_available_kubeconfig, process_post_update_startup};
 
-use clustivo_types::{Language, ThemeKind};
+fn handle_early_cli_modes(cli: &CliArgs) {
+    if cli.show_version {
+        println!("clustivo {}", env!("CARGO_PKG_VERSION"));
+        std::process::exit(0);
+    }
 
-#[derive(Debug, Default)]
-struct CliArgs {
-    demo: bool,
-    kubeconfig: Option<PathBuf>,
-    context: Option<String>,
-    theme: Option<ThemeKind>,
-    lang: Option<Language>,
-    read_only: bool,
-    screenshot: Option<(String, PathBuf)>,
-}
-
-fn parse_cli_args() -> CliArgs {
-    let mut parsed = CliArgs::default();
-    let mut args = std::env::args().skip(1);
-
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--demo" => parsed.demo = true,
-            "--read-only" | "--readonly" => parsed.read_only = true,
-            "--kubeconfig" => {
-                if let Some(p) = args.next() {
-                    parsed.kubeconfig = Some(PathBuf::from(p));
-                }
+    if cli.apply_staged_update {
+        let Some(manifest_path) = cli.manifest.as_deref() else {
+            eprintln!("clustivo --apply-staged-update requires --manifest <path>");
+            std::process::exit(1);
+        };
+        match run_trampoline_from_manifest(manifest_path) {
+            Ok(msg) => {
+                println!("{msg}");
+                std::process::exit(0);
             }
-            "--context" => {
-                parsed.context = args.next();
+            Err(err) => {
+                eprintln!("clustivo staged-update trampoline failed: {err}");
+                std::process::exit(1);
             }
-            "--theme" => {
-                if let Some(t) = args.next() {
-                    parsed.theme = match t.to_ascii_lowercase().as_str() {
-                        "dark" | "adaptive" => Some(ThemeKind::Adaptive),
-                        "light" | "studio-light" => Some(ThemeKind::StudioLight),
-                        "high-contrast" | "aaa" => Some(ThemeKind::HighContrast),
-                        "k9s-dense" | "k9s" => Some(ThemeKind::K9sDense),
-                        _ => None,
-                    };
-                }
-            }
-            "--lang" => {
-                if let Some(l) = args.next() {
-                    parsed.lang = match l.to_ascii_lowercase().as_str() {
-                        "en" => Some(Language::En),
-                        "vi" => Some(Language::Vi),
-                        _ => None,
-                    };
-                }
-            }
-            "--screenshot" => {
-                if let (Some(scene), Some(out)) = (args.next(), args.next()) {
-                    parsed.screenshot = Some((scene, PathBuf::from(out)));
-                }
-            }
-            _ => {}
         }
     }
 
-    parsed
-}
-
-fn has_available_kubeconfig(cli_path: Option<&PathBuf>) -> bool {
-    if let Some(p) = cli_path {
-        return p.exists();
+    if cli.has_headless_cli_command() {
+        match execute_headless_cli(cli) {
+            Ok(output) => {
+                if !output.is_empty() {
+                    println!("{output}");
+                }
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("clustivo CLI command failed: {err}");
+                std::process::exit(1);
+            }
+        }
     }
-    if let Ok(env_kc) = std::env::var("KUBECONFIG")
-        && !env_kc.trim().is_empty()
-    {
-        return clustivo_platform::process::split_kubeconfig_env(&env_kc)
-            .into_iter()
-            .any(|p| p.exists());
-    }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join(".kube").join("config"))
-        .is_some_and(|p| p.exists())
 }
 
 #[cfg(feature = "rune-ui")]
@@ -90,8 +59,16 @@ fn main() {
     use std::sync::Arc;
 
     use clustivo_core::{CoreBackend, MockCoreBackend, RealCoreBackend};
-    use clustivo_gui::{GuiState, preview, run_gui_headless_preview, run_gui_with_handle};
-    use clustivo_types::ClusterId;
+    use clustivo_gui::{
+        GuiState, GuiToastLevel, preview, run_gui_headless_preview, run_gui_with_handle,
+    };
+    use clustivo_i18n::tr_fmt;
+    use clustivo_platform::StandardPaths;
+    use clustivo_platform::updater::trampoline::{
+        NORMAL_LAUNCH_LOCK_RETRY_MAX, POST_UPDATE_LOCK_RETRY_MAX,
+        acquire_single_instance_with_retry,
+    };
+    use clustivo_types::{ClusterId, ThemeKind};
 
     // Install process-wide rustls CryptoProvider before any TLS handshake or kube::Client starts.
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
@@ -105,7 +82,8 @@ fn main() {
             .try_init(),
     );
 
-    let cli = parse_cli_args();
+    let cli = CliArgs::parse_env();
+    handle_early_cli_modes(&cli);
 
     // Pure-CPU headless screenshot export (`--screenshot <scene> <out.png>`)
     if let Some((scene, out_path)) = &cli.screenshot {
@@ -150,9 +128,29 @@ fn main() {
         run_gui_headless_preview();
     }
 
-    if !rune::single_instance("dev.clustivo.app") {
+    // Single-instance handoff: 5s retry window on `--post-update-handoff`, 3s normal launch.
+    let retry_budget = if cli.post_update_handoff {
+        POST_UPDATE_LOCK_RETRY_MAX
+    } else {
+        NORMAL_LAUNCH_LOCK_RETRY_MAX
+    };
+    if !acquire_single_instance_with_retry(
+        retry_budget,
+        || rune::single_instance("dev.clustivo.app"),
+        |d| {
+            let (_tx, rx) = std::sync::mpsc::channel::<()>();
+            let _timed_out = rx.recv_timeout(d).is_err();
+        },
+    ) {
         return;
     }
+
+    // F-17 Startup boot confirmation (`AppliedUnverified -> Confirmed`), rollback check & cleanup.
+    let current_exe = std::env::current_exe().ok();
+    let startup_update = StandardPaths::resolve()
+        .ok()
+        .map(|paths| process_post_update_startup(&paths, current_exe.as_deref()))
+        .unwrap_or_default();
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -207,6 +205,24 @@ fn main() {
         initial_gui.config.global_read_only = true;
     }
 
+    if let Some(ver) = startup_update.confirmed_version {
+        let msg = tr_fmt(
+            initial_gui.config.language,
+            "update.confirmed_toast",
+            &[("ver", &ver)],
+        );
+        initial_gui.push_toast(GuiToastLevel::Success, "Clustivo Updater", msg);
+    }
+    if let Some((ver, reason)) = startup_update.rollback_notice {
+        initial_gui.update_rollback_notice = Some((ver.clone(), reason.clone()));
+        let msg = tr_fmt(
+            initial_gui.config.language,
+            "update.rollback_body",
+            &[("ver", &ver), ("reason", &reason)],
+        );
+        initial_gui.push_toast(GuiToastLevel::Warn, "Clustivo Updater", msg);
+    }
+
     let handle = rt.handle().clone();
     let _rt = rt;
     run_gui_with_handle(backend, handle, initial_gui);
@@ -223,8 +239,10 @@ fn main() {
             )
             .try_init(),
     );
-    let _ = parse_cli_args();
-    let _ = has_available_kubeconfig(None);
-    eprintln!("clustivo requires the `rune-ui` feature to launch the desktop UI.");
+    let cli = CliArgs::parse_env();
+    handle_early_cli_modes(&cli);
+    eprintln!(
+        "clustivo requires the `rune-ui` feature to launch the desktop UI (or pass --snapshot / --sanitize / --diff / --apply-staged-update)."
+    );
     std::process::exit(1);
 }

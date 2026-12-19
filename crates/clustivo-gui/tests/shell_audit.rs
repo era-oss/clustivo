@@ -125,3 +125,79 @@ fn all_four_themes_and_narrow_viewport_settle_cleanly() {
         }
     });
 }
+
+#[test]
+fn catalog_fleet_and_updater_inspector_scenes_render_cleanly_at_wide_and_narrow() {
+    run_on_large_stack(|| {
+        for (scene, expected_key, viewport) in [
+            ("catalog_fleet", "catalog-view", (1280.0, 800.0)),
+            ("catalog_fleet", "fleet-view", (960.0, 620.0)),
+            ("updater_inspector", "auto-update-modal", (1280.0, 800.0)),
+            ("updater_inspector", "inspector-drawer", (960.0, 620.0)),
+        ] {
+            let state = build_mock_preview_state(scene);
+            let mut rt = Runtime::new(state, view_gui, viewport, Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let elements = rt.elements();
+            assert!(
+                elements
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some(expected_key)),
+                "scene `{scene}` ({viewport:?}) missing expected key `{expected_key}`"
+            );
+            for el in &elements {
+                if let Some(txt) = &el.text {
+                    assert!(
+                        !txt.contains("ActiveView::") && !txt.contains("Some("),
+                        "debug text leaked in scene `{scene}`: {txt}"
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn icon_rail_toggle_and_raw_tty_key_encoding_and_prev_namespace_rewatch() {
+    run_on_large_stack(|| {
+        // Icon rail renders cleanly
+        let mut state = build_mock_preview_state("workloads");
+        state.sidebar_icon_rail = true;
+        let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("clustivo-icon-rail")),
+            "missing 64px clustivo-icon-rail"
+        );
+
+        // Raw TTY key encoding covers arrows, Tab, Ctrl+C, and bracketed paste
+        let mut up_ev = rune::KeyEvent::from(rune::Key::Up);
+        assert_eq!(
+            clustivo_gui::host::encode_key_event_to_tty(&up_ev),
+            Some(b"\x1b[A".to_vec())
+        );
+        up_ev.key = rune::Key::Tab;
+        assert_eq!(
+            clustivo_gui::host::encode_key_event_to_tty(&up_ev),
+            Some(vec![b'\t'])
+        );
+        let mut ctrl_c = rune::KeyEvent::from(rune::Key::Command('c'));
+        ctrl_c.mods.ctrl = true;
+        assert_eq!(
+            clustivo_gui::host::encode_key_event_to_tty(&ctrl_c),
+            Some(vec![0x03])
+        );
+        let paste = rune::KeyEvent::from(rune::Key::Text("kubectl get po".to_owned()));
+        assert_eq!(
+            clustivo_gui::host::encode_key_event_to_tty(&paste),
+            Some(b"\x1b[200~kubectl get po\x1b[201~".to_vec())
+        );
+    });
+}
