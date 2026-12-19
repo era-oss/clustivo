@@ -7,7 +7,8 @@ use std::time::Duration;
 use clustivo_terminal::{
     EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, KeyModifiers, LocalPtyConfig,
     LocalPtyTransport, LogEngine, LogExportFormat, LogFilter, LogFilterMode, LogViewOptions,
-    TerminalKey, TerminalManager, TerminalSession, TerminalTransport, build_raw_lines_clipboard,
+    RemoteStreamTransport, RemoteTerminalOptions, TerminalKey, TerminalManager,
+    TerminalOutputSignal, TerminalSession, TerminalTransport, build_raw_lines_clipboard,
     color_index_for_pod, color_rgb, detect_severity, encode_bracketed_paste, encode_key,
     hydrate_login_path, looks_like_json, merge_env_for_pty, parse_ansi_spans,
     parse_relative_since_seconds, pretty_format_json_line, render_single_context_kubeconfig,
@@ -713,4 +714,360 @@ fn log_engine_include_exclude_since_json_inspector_and_raw_lines_export() {
         LogExportFormat::RawLinesOnly,
     );
     assert_eq!(filtered_raw, "INFO request ok id=1");
+}
+
+#[test]
+fn pty_close_does_not_deadlock_when_pty_stdin_buffer_is_full() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let mgr = Arc::new(TerminalManager::new());
+        let sid = TerminalSessionId::new("pty-full-stdin");
+
+        #[cfg(not(windows))]
+        let config = LocalPtyConfig {
+            shell: Some("/bin/sh".to_owned()),
+            args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+            size: TerminalSize { cols: 80, rows: 24 },
+            ..LocalPtyConfig::default()
+        };
+        #[cfg(windows)]
+        let config = LocalPtyConfig {
+            shell: Some("cmd.exe".to_owned()),
+            args: vec!["/C".to_owned(), "ping -n 30 127.0.0.1 >NUL".to_owned()],
+            size: TerminalSize { cols: 80, rows: 24 },
+            ..LocalPtyConfig::default()
+        };
+
+        mgr.open_local_async(sid.clone(), config, None)
+            .await
+            .expect("open local PTY");
+
+        // Flood well past kernel PTY input buffer (~4 KiB) and the bounded writer channel
+        // while concurrently invoking `TerminalManager::close`.
+        let payload = vec![b'A'; 4096];
+        let mgr_w = Arc::clone(&mgr);
+        let sid_w = sid.clone();
+        let write_handle = tokio::spawn(async move {
+            for _ in 0..320 {
+                drop(mgr_w.write_input(&sid_w, &payload).await);
+            }
+        });
+
+        let mgr_c = Arc::clone(&mgr);
+        let sid_c = sid.clone();
+        let close_handle = tokio::spawn(async move { mgr_c.close(&sid_c).await });
+
+        let (write_join, close_join) = tokio::time::timeout(Duration::from_secs(5), async {
+            let w = write_handle.await;
+            let c = close_handle.await;
+            (w, c)
+        })
+        .await
+        .expect("concurrent write_input flood + close must not deadlock");
+
+        write_join.expect("write task join");
+        close_join
+            .expect("close task join")
+            .expect("close must succeed cleanly");
+        assert!(mgr.snapshot(&sid).is_none());
+
+        // Also verify `close_all` succeeds cleanly.
+        mgr.close_all().await.expect("close_all");
+    });
+}
+
+#[test]
+fn remote_transport_cancel_unblocks_stalled_writer_and_aborts_resize_task() {
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::{Context, Poll};
+
+    struct StallingWriter {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        dropped: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl tokio::io::AsyncWrite for StallingWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            if let Some(tx) = self.started.take() {
+                let _sent = tx.send(());
+            }
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for StallingWriter {
+        fn drop(&mut self) {
+            if let Some(tx) = self.dropped.take() {
+                let _sent = tx.send(());
+            }
+        }
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let (_server_io, client_reader) = tokio::io::duplex(64);
+        let (write_started_tx, write_started_rx) = tokio::sync::oneshot::channel();
+        let (writer_dropped_tx, writer_dropped_rx) = tokio::sync::oneshot::channel();
+        let stalling_writer = StallingWriter {
+            started: Some(write_started_tx),
+            dropped: Some(writer_dropped_tx),
+        };
+
+        let (resize_tx, mut resize_rx) = mpsc::channel::<TerminalSize>(4);
+        let resize_task = tokio::spawn(async move { while resize_rx.recv().await.is_some() {} });
+
+        let cleanup_ran = Arc::new(AtomicBool::new(false));
+        let cleanup_flag = Arc::clone(&cleanup_ran);
+        let cancel = CancellationToken::new();
+        let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+
+        let transport = RemoteStreamTransport::spawn_with_cleanup(
+            client_reader,
+            stalling_writer,
+            resize_tx,
+            session,
+            None,
+            cancel,
+            Some(Box::new(move || {
+                cleanup_flag.store(true, Ordering::Release);
+            })),
+        );
+
+        // Push input so the writer task enters `writer.write_all(&data)` and stalls.
+        transport.write_bytes(b"hello-stalled").expect("enqueue");
+        tokio::time::timeout(Duration::from_secs(2), write_started_rx)
+            .await
+            .expect("writer task must reach poll_write")
+            .expect("started oneshot");
+
+        // Closing the transport must unblock the stalled writer, drop resize_tx so
+        // `resize_task` exits, and invoke the `on_close` cleanup callback.
+        transport.close().expect("close transport");
+
+        tokio::time::timeout(Duration::from_secs(2), writer_dropped_rx)
+            .await
+            .expect("stalled writer task must terminate promptly on close")
+            .expect("writer dropped oneshot");
+
+        tokio::time::timeout(Duration::from_secs(2), resize_task)
+            .await
+            .expect("resize_task must exit once close() drops resize_tx")
+            .expect("resize_task join");
+
+        assert!(
+            cleanup_ran.load(Ordering::Acquire),
+            "on_close cleanup callback must execute on close()"
+        );
+    });
+}
+
+#[test]
+fn log_engine_merged_lines_does_not_panic_on_mixed_timestamps_and_none() {
+    use clustivo_types::LogSpan;
+
+    let engine = LogEngine::new();
+    let sid = LogStreamId::new("mixed-ts-stream");
+
+    // Exact 3-element cycle that panicked under the old non-transitive comparator:
+    // (Some(t2), 1), (None, 2), (Some(t1), 3).
+    engine.ingest_raw(
+        &sid,
+        "pod-a",
+        "app",
+        "line-1-later-ts",
+        Some("2026-01-01T00:00:02Z".to_owned()),
+        false,
+    );
+    engine.ingest_raw(&sid, "pod-b", "app", "line-2-no-ts", None, false);
+    engine.ingest_raw(
+        &sid,
+        "pod-a",
+        "app",
+        "line-3-earlier-ts",
+        Some("2026-01-01T00:00:01Z".to_owned()),
+        false,
+    );
+
+    // Interleave 100 mixed timestamped/untimestamped lines in descending/scrambled order.
+    for i in 0..100u32 {
+        let ts = if i % 3 == 0 {
+            None
+        } else {
+            let sec = (99 - i) % 60;
+            let min = (99 - i) / 60;
+            Some(format!("2026-01-01T00:{min:02}:{sec:02}Z"))
+        };
+        engine.ingest_raw(&sid, "pod-mix", "app", &format!("msg-{i}"), ts, false);
+    }
+
+    let merged = engine.merged_lines(&sid);
+    assert_eq!(merged.len(), 103);
+    for pair in merged.windows(2) {
+        let lhs = (pair[0].timestamp_rfc3339.as_deref(), pair[0].seq);
+        let rhs = (pair[1].timestamp_rfc3339.as_deref(), pair[1].seq);
+        assert!(
+            lhs <= rhs,
+            "expected strict total order: {lhs:?} <= {rhs:?}"
+        );
+    }
+
+    // Verify `line_byte_size` accounts for ANSI `LogSpan` memory.
+    let styled_sid = LogStreamId::new("ansi-bytes");
+    let plain_sid = LogStreamId::new("plain-bytes");
+    let styled_raw = "\x1b[31mA\x1b[32mB\x1b[33mC\x1b[34mD\x1b[0m";
+    let styled_line = engine.ingest_raw(&styled_sid, "p", "c", styled_raw, None, false);
+    assert!(styled_line.spans.len() >= 4);
+    let plain_same_len = "x".repeat(styled_raw.len());
+    let plain_line = engine.ingest_raw(&plain_sid, "p", "c", &plain_same_len, None, false);
+    let expected_diff =
+        styled_line.spans.len() * std::mem::size_of::<LogSpan>() + styled_line.plain_text.len();
+    let plain_extra = plain_line.plain_text.len();
+    assert_eq!(
+        engine.byte_count(&styled_sid) + plain_extra,
+        engine.byte_count(&plain_sid) + expected_diff,
+        "byte_count must account for spans.len() * size_of::<LogSpan>()"
+    );
+}
+
+#[test]
+fn pty_and_remote_burst_output_always_notifies_final_frame_after_backpressure() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let mgr = TerminalManager::new();
+
+        // 1. Remote stream heavy burst with consumer paused until the entire burst + EOF finish.
+        let remote_sid = TerminalSessionId::new("remote-burst");
+        let (client_io, mut server_io) = tokio::io::duplex(16 * 1024);
+        let (reader, writer) = tokio::io::split(client_io);
+        let (resize_tx, _resize_rx) = mpsc::channel(4);
+        let remote_signal = TerminalOutputSignal::new();
+        let cancel = CancellationToken::new();
+
+        mgr.open_remote_with_options(
+            remote_sid.clone(),
+            TerminalSize { cols: 80, rows: 24 },
+            reader,
+            writer,
+            RemoteTerminalOptions {
+                resize_tx,
+                output_tx: None,
+                output_signal: Some(Arc::clone(&remote_signal)),
+                cancel,
+                on_close: None,
+            },
+        );
+
+        let writer_task = tokio::spawn(async move {
+            for i in 0..300u32 {
+                server_io
+                    .write_all(format!("burst-line-{i:04}\r\n").as_bytes())
+                    .await
+                    .expect("write burst");
+            }
+            server_io
+                .write_all(b"FINAL_REMOTE_SENTINEL\r\n")
+                .await
+                .expect("write sentinel");
+            server_io.shutdown().await.expect("shutdown");
+        });
+        writer_task.await.expect("writer join");
+
+        let mut saw_remote_sentinel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            let dirty = tokio::time::timeout(Duration::from_secs(1), remote_signal.wait_dirty())
+                .await
+                .expect("wait_dirty timeout");
+            if let Some(snap) = mgr.rich_snapshot(&remote_sid) {
+                for r in 0..snap.rows.len() {
+                    if snap.row_text(r).contains("FINAL_REMOTE_SENTINEL") {
+                        saw_remote_sentinel = true;
+                        break;
+                    }
+                }
+            }
+            if saw_remote_sentinel || !dirty {
+                break;
+            }
+        }
+        assert!(
+            saw_remote_sentinel,
+            "coalescing signal must deliver final remote burst frame"
+        );
+        mgr.close(&remote_sid).await.expect("close remote");
+
+        // 2. Local PTY heavy burst with coalescing signal.
+        let pty_sid = TerminalSessionId::new("pty-burst");
+        let pty_signal = TerminalOutputSignal::new();
+        #[cfg(not(windows))]
+        let pty_cfg = LocalPtyConfig {
+            shell: Some("/bin/sh".to_owned()),
+            args: vec![
+                "-c".to_owned(),
+                "i=0; while [ $i -lt 300 ]; do printf 'pty-line-%04d\\r\\n' $i; i=$((i+1)); done; printf 'FINAL_PTY_SENTINEL\\r\\n'".to_owned(),
+            ],
+            size: TerminalSize { cols: 80, rows: 24 },
+            ..LocalPtyConfig::default()
+        };
+        #[cfg(windows)]
+        let pty_cfg = LocalPtyConfig {
+            shell: Some("cmd.exe".to_owned()),
+            args: vec![
+                "/C".to_owned(),
+                "for /L %i in (1,1,300) do @echo pty-line-%i & echo FINAL_PTY_SENTINEL".to_owned(),
+            ],
+            size: TerminalSize { cols: 80, rows: 24 },
+            ..LocalPtyConfig::default()
+        };
+
+        mgr.open_local_with_notify(pty_sid.clone(), pty_cfg, Arc::clone(&pty_signal))
+            .await
+            .expect("open local PTY with notify");
+
+        let mut saw_pty_sentinel = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            let dirty = tokio::time::timeout(Duration::from_secs(2), pty_signal.wait_dirty())
+                .await
+                .expect("pty wait_dirty timeout");
+            if let Some(snap) = mgr.rich_snapshot(&pty_sid) {
+                for r in 0..snap.rows.len() {
+                    if snap.row_text(r).contains("FINAL_PTY_SENTINEL") {
+                        saw_pty_sentinel = true;
+                        break;
+                    }
+                }
+            }
+            if saw_pty_sentinel || !dirty {
+                break;
+            }
+        }
+        assert!(
+            saw_pty_sentinel,
+            "coalescing signal must deliver final local PTY burst frame"
+        );
+        mgr.close(&pty_sid).await.expect("close pty");
+    });
 }

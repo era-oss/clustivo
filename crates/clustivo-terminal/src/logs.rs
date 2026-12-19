@@ -160,6 +160,7 @@ fn line_byte_size(line: &LogLine) -> usize {
         + line.pod_name.len()
         + line.container_name.len()
         + line.timestamp_rfc3339.as_ref().map_or(0, String::len)
+        + line.spans.len() * std::mem::size_of::<LogSpan>()
         + 64
 }
 
@@ -256,15 +257,20 @@ impl LogEngine {
     }
 
     /// Returns all buffered lines merged chronologically by timestamp (falling back to `seq`).
+    ///
+    /// Drops the `DashMap` shard read lock immediately after cloning before sorting, and uses
+    /// a strict total-order comparator so mixed timestamped/untimestamped logs never violate
+    /// transitivity (`CONC-13`).
     #[must_use]
     pub fn merged_lines(&self, stream_id: &LogStreamId) -> Vec<LogLine> {
-        let Some(buf) = self.streams.get(stream_id) else {
-            return Vec::new();
+        let mut lines: Vec<LogLine> = {
+            let Some(buf) = self.streams.get(stream_id) else {
+                return Vec::new();
+            };
+            buf.lines.iter().cloned().collect()
         };
-        let mut lines: Vec<LogLine> = buf.lines.iter().cloned().collect();
-        lines.sort_by(|a, b| match (&a.timestamp_rfc3339, &b.timestamp_rfc3339) {
-            (Some(ta), Some(tb)) => ta.cmp(tb).then_with(|| a.seq.cmp(&b.seq)),
-            _ => a.seq.cmp(&b.seq),
+        lines.sort_by(|a, b| {
+            (a.timestamp_rfc3339.as_deref(), a.seq).cmp(&(b.timestamp_rfc3339.as_deref(), b.seq))
         });
         lines
     }

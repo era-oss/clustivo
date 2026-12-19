@@ -10,17 +10,47 @@ use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind as IoErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, mpsc as std_mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clustivo_types::{AppError, ErrorKind, TerminalSize};
-use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use tokio::sync::mpsc;
 
 use crate::emulator::TerminalSession;
-use crate::transport::TerminalTransport;
+use crate::transport::{TerminalOutputSignal, TerminalTransport};
 
 static EPHEMERAL_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Bounded queue depth for non-blocking PTY stdin writes (`CONC-01`).
+const PTY_WRITE_CHANNEL_CAPACITY: usize = 256;
+
+/// Bounded wait window before escalating to SIGKILL / detaching during PTY teardown (`CONC-01`).
+const PTY_CLOSE_WAIT_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+const SIGHUP: i32 = 1;
+#[cfg(unix)]
+const SIGKILL: i32 = 9;
+
+#[cfg(unix)]
+unsafe extern "C" {
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(unix)]
+fn signal_process_group(pgid: Option<i32>, sig: i32) {
+    if let Some(pgid) = pgid
+        && pgid > 0
+        && let Some(neg_pgid) = pgid.checked_neg()
+    {
+        // SAFETY: `neg_pgid` is strictly negative (`-pgid` for the spawned PTY session leader),
+        // so POSIX `kill(-pgid, sig)` only signals the PTY process group.
+        unsafe {
+            let _ = kill(neg_pgid, sig);
+        }
+    }
+}
 
 /// Standard Unix/macOS binary directories appended during login-shell `PATH` hydration
 /// when a GUI app launches outside an interactive shell.
@@ -444,24 +474,37 @@ pub fn default_shell() -> String {
 }
 
 /// Local PTY transport backed by `portable-pty`.
+///
+/// Input writes go through a bounded channel + dedicated OS writer thread so `write_bytes`
+/// never blocks Tokio async workers or deadlocks `close()` (`CONC-01`).
 pub struct LocalPtyTransport {
-    writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
+    writer_tx: Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>,
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    child_pid: Option<u32>,
+    kill_requested: AtomicBool,
     closed: Arc<AtomicBool>,
+    output_signal: Option<Arc<TerminalOutputSignal>>,
     /// Optional legacy temp kubeconfig path deleted automatically on close/drop.
     ephemeral_kubeconfig: Option<PathBuf>,
     /// Optional RAII ephemeral kubeconfig guard kept alive for the lifetime of this transport.
-    ephemeral_guard: Option<Arc<EphemeralKubeconfigGuard>>,
+    ephemeral_guard: Mutex<Option<Arc<EphemeralKubeconfigGuard>>>,
 }
 
 impl std::fmt::Debug for LocalPtyTransport {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has_guard = self
+            .ephemeral_guard
+            .lock()
+            .map(|g| g.is_some())
+            .unwrap_or(false);
         f.debug_struct("LocalPtyTransport")
             .field("closed", &self.closed.load(Ordering::Relaxed))
+            .field("child_pid", &self.child_pid)
             .field(
                 "has_ephemeral_kubeconfig",
-                &(self.ephemeral_kubeconfig.is_some() || self.ephemeral_guard.is_some()),
+                &(self.ephemeral_kubeconfig.is_some() || has_guard),
             )
             .finish()
     }
@@ -474,6 +517,25 @@ impl LocalPtyTransport {
         config: &LocalPtyConfig,
         session: TerminalSession,
         output_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> Result<Self, AppError> {
+        Self::spawn_internal(config, session, output_tx, None)
+    }
+
+    /// Spawns a local PTY process notifying a coalescing [`TerminalOutputSignal`] (`CONC-19`)
+    /// so heavy output bursts never lose the final grid frame.
+    pub fn spawn_with_signal(
+        config: &LocalPtyConfig,
+        session: TerminalSession,
+        output_signal: Arc<TerminalOutputSignal>,
+    ) -> Result<Self, AppError> {
+        Self::spawn_internal(config, session, None, Some(output_signal))
+    }
+
+    fn spawn_internal(
+        config: &LocalPtyConfig,
+        session: TerminalSession,
+        output_tx: Option<mpsc::Sender<Vec<u8>>>,
+        output_signal: Option<Arc<TerminalOutputSignal>>,
     ) -> Result<Self, AppError> {
         let pty_system = native_pty_system();
         let pty_size = to_pty_size(config.size);
@@ -506,7 +568,7 @@ impl LocalPtyTransport {
             "spawning local PTY session"
         );
 
-        let child = pair.slave.spawn_command(cmd).map_err(|err| {
+        let mut child = pair.slave.spawn_command(cmd).map_err(|err| {
             AppError::new(
                 ErrorKind::Terminal,
                 format!("failed to spawn shell `{shell_bin}` in PTY: {err}"),
@@ -515,38 +577,93 @@ impl LocalPtyTransport {
         // Drop slave end in parent so EOF propagates cleanly on child exit.
         drop(pair.slave);
 
-        let mut reader = pair.master.try_clone_reader().map_err(|err| {
-            AppError::new(
-                ErrorKind::Terminal,
-                format!("failed to clone PTY reader: {err}"),
-            )
-        })?;
-        let writer = pair.master.take_writer().map_err(|err| {
-            AppError::new(
-                ErrorKind::Terminal,
-                format!("failed to acquire PTY writer: {err}"),
-            )
-        })?;
+        let child_pid = child.process_id();
+        let killer = child.clone_killer();
 
+        let mut reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(err) => {
+                drop(child.kill());
+                let _ = wait_pty_child_bounded(&mut *child, PTY_CLOSE_WAIT_TIMEOUT);
+                return Err(AppError::new(
+                    ErrorKind::Terminal,
+                    format!("failed to clone PTY reader: {err}"),
+                ));
+            }
+        };
+        let mut writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(err) => {
+                drop(child.kill());
+                let _ = wait_pty_child_bounded(&mut *child, PTY_CLOSE_WAIT_TIMEOUT);
+                return Err(AppError::new(
+                    ErrorKind::Terminal,
+                    format!("failed to acquire PTY writer: {err}"),
+                ));
+            }
+        };
+
+        let (writer_tx, writer_rx) = std_mpsc::sync_channel::<Vec<u8>>(PTY_WRITE_CHANNEL_CAPACITY);
         let closed = Arc::new(AtomicBool::new(false));
+        let closed_writer = Arc::clone(&closed);
+
+        if let Err(err) = std::thread::Builder::new()
+            .name("clustivo-pty-writer".to_owned())
+            .spawn(move || {
+                while let Ok(chunk) = writer_rx.recv() {
+                    if let Err(err) = writer.write_all(&chunk) {
+                        tracing::debug!(error = %err, "PTY writer write_all ended");
+                        break;
+                    }
+                    if let Err(err) = writer.flush() {
+                        tracing::debug!(error = %err, "PTY writer flush ended");
+                        break;
+                    }
+                }
+                closed_writer.store(true, Ordering::Release);
+                drop(writer);
+            })
+        {
+            drop(child.kill());
+            let _ = wait_pty_child_bounded(&mut *child, PTY_CLOSE_WAIT_TIMEOUT);
+            return Err(AppError::new(
+                ErrorKind::Terminal,
+                format!("failed to spawn PTY writer thread: {err}"),
+            ));
+        }
+
         let closed_reader = Arc::clone(&closed);
         let child_arc = Arc::new(Mutex::new(Some(child)));
         let child_reader = Arc::clone(&child_arc);
+        let signal_reader = output_signal.clone();
 
-        std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("clustivo-pty-reader".to_owned())
             .spawn(move || {
                 let mut buf = [0u8; 8192];
+                let mut missed_tx_notify = false;
                 loop {
                     match reader.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             let chunk = &buf[..n];
                             session.process_bytes(chunk);
-                            if let Some(tx) = &output_tx
-                                && let Err(err) = tx.try_send(chunk.to_vec())
-                            {
-                                tracing::trace!(error = %err, "PTY output notification dropped");
+                            if let Some(sig) = &signal_reader {
+                                sig.mark_dirty();
+                            }
+                            if let Some(tx) = &output_tx {
+                                match tx.try_send(chunk.to_vec()) {
+                                    Ok(()) => missed_tx_notify = false,
+                                    Err(mpsc::error::TrySendError::Full(_)) => {
+                                        missed_tx_notify = true;
+                                        tracing::trace!(
+                                            "PTY output channel full; coalescing notification"
+                                        );
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        missed_tx_notify = false;
+                                    }
+                                }
                             }
                         }
                         Err(err) => {
@@ -558,28 +675,44 @@ impl LocalPtyTransport {
                         }
                     }
                 }
+                if missed_tx_notify && let Some(tx) = &output_tx {
+                    drop(tx.try_send(Vec::new()));
+                }
+                if let Some(sig) = &signal_reader {
+                    sig.mark_closed();
+                }
                 closed_reader.store(true, Ordering::Release);
-                if let Ok(mut guard) = child_reader.lock()
-                    && let Some(mut c) = guard.take()
+                drop(reader);
+                let child_opt = child_reader.lock().ok().and_then(|mut guard| guard.take());
+                if let Some(mut c) = child_opt
                     && let Err(err) = c.wait()
                 {
                     tracing::debug!(error = %err, "PTY child wait failed");
                 }
             })
-            .map_err(|err| {
-                AppError::new(
-                    ErrorKind::Terminal,
-                    format!("failed to spawn PTY reader thread: {err}"),
-                )
-            })?;
+        {
+            let child_opt = child_arc.lock().ok().and_then(|mut guard| guard.take());
+            if let Some(mut c) = child_opt {
+                drop(c.kill());
+                let _ = wait_pty_child_bounded(&mut *c, PTY_CLOSE_WAIT_TIMEOUT);
+            }
+            return Err(AppError::new(
+                ErrorKind::Terminal,
+                format!("failed to spawn PTY reader thread: {err}"),
+            ));
+        }
 
         Ok(Self {
-            writer: Arc::new(Mutex::new(writer)),
-            master: Arc::new(Mutex::new(pair.master)),
+            writer_tx: Mutex::new(Some(writer_tx)),
+            master: Mutex::new(Some(pair.master)),
             child: child_arc,
+            killer: Mutex::new(killer),
+            child_pid,
+            kill_requested: AtomicBool::new(false),
             closed,
+            output_signal,
             ephemeral_kubeconfig: None,
-            ephemeral_guard: config.ephemeral_kubeconfig.clone(),
+            ephemeral_guard: Mutex::new(config.ephemeral_kubeconfig.clone()),
         })
     }
 
@@ -589,9 +722,17 @@ impl LocalPtyTransport {
     }
 
     /// Attaches an RAII [`EphemeralKubeconfigGuard`] so the temp kubeconfig stays alive for the
-    /// exact lifetime of this transport and is removed automatically on drop.
+    /// exact lifetime of this transport and is removed automatically on close/drop.
     pub fn attach_kubeconfig_guard(&mut self, guard: Arc<EphemeralKubeconfigGuard>) {
-        self.ephemeral_guard = Some(guard);
+        if let Ok(mut slot) = self.ephemeral_guard.lock() {
+            *slot = Some(guard);
+        }
+    }
+
+    /// Returns the spawned child OS process ID, if known.
+    #[must_use]
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
     }
 
     /// Attempts to wait cleanly for the child process to exit (returns exit code if exited).
@@ -613,27 +754,37 @@ impl TerminalTransport for LocalPtyTransport {
         if self.closed.load(Ordering::Acquire) {
             return Err(AppError::new(ErrorKind::Terminal, "PTY session is closed"));
         }
-        let mut writer = self
-            .writer
-            .lock()
-            .map_err(|_| AppError::new(ErrorKind::Terminal, "PTY writer mutex poisoned"))?;
-        writer.write_all(data).map_err(|err| {
-            AppError::new(ErrorKind::Terminal, format!("PTY write failed: {err}"))
-        })?;
-        writer.flush().map_err(|err| {
-            AppError::new(ErrorKind::Terminal, format!("PTY flush failed: {err}"))
-        })?;
-        Ok(())
+        let sender = {
+            let guard = self
+                .writer_tx
+                .lock()
+                .map_err(|_| AppError::new(ErrorKind::Terminal, "PTY writer mutex poisoned"))?;
+            guard
+                .clone()
+                .ok_or_else(|| AppError::new(ErrorKind::Terminal, "PTY session is closed"))?
+        };
+        sender.try_send(data.to_vec()).map_err(|err| match err {
+            std_mpsc::TrySendError::Full(_) => AppError::new(
+                ErrorKind::Terminal,
+                "PTY input queue is full (shell not reading stdin)",
+            ),
+            std_mpsc::TrySendError::Disconnected(_) => {
+                AppError::new(ErrorKind::Terminal, "PTY writer thread disconnected")
+            }
+        })
     }
 
     fn resize(&self, size: TerminalSize) -> Result<(), AppError> {
         if self.closed.load(Ordering::Acquire) {
             return Ok(());
         }
-        let master = self
+        let guard = self
             .master
             .lock()
             .map_err(|_| AppError::new(ErrorKind::Terminal, "PTY master mutex poisoned"))?;
+        let Some(master) = guard.as_ref() else {
+            return Ok(());
+        };
         master.resize(to_pty_size(size)).map_err(|err| {
             AppError::new(ErrorKind::Terminal, format!("PTY resize failed: {err}"))
         })?;
@@ -641,17 +792,73 @@ impl TerminalTransport for LocalPtyTransport {
     }
 
     fn close(&self) -> Result<(), AppError> {
-        let already_closed = self.closed.swap(true, Ordering::AcqRel);
-        if !already_closed
-            && let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            if let Err(err) = child.kill() {
-                tracing::debug!(error = %err, "PTY child kill failed during close");
+        self.closed.store(true, Ordering::Release);
+        if let Some(sig) = &self.output_signal {
+            sig.mark_closed();
+        }
+        if let Ok(mut tx_guard) = self.writer_tx.lock() {
+            drop(tx_guard.take());
+        }
+
+        // Guard kill/reap behind `kill_requested` (never mutated by the reader thread) so
+        // `close()` ALWAYS kills the child via `clone_killer()` even if the reader thread
+        // already exited and set `closed = true` or is currently blocked inside `c.wait()` (`CONC-01`).
+        let already_killed = self.kill_requested.swap(true, Ordering::AcqRel);
+        if !already_killed {
+            #[cfg(unix)]
+            {
+                let pgid = self
+                    .child_pid
+                    .and_then(|p| i32::try_from(p).ok())
+                    .filter(|&p| p > 0);
+                // On Unix, send SIGHUP to the PTY process group and drop the master FD first so
+                // any writer/reader blocked on the PTY unblocks immediately.
+                signal_process_group(pgid, SIGHUP);
+                if let Ok(mut master_guard) = self.master.lock() {
+                    drop(master_guard.take());
+                }
+                if let Ok(mut killer) = self.killer.lock()
+                    && let Err(err) = killer.kill()
+                {
+                    tracing::debug!(error = %err, "PTY child kill failed during close");
+                }
+                let child_opt = self.child.lock().ok().and_then(|mut guard| guard.take());
+                if let Some(mut child) = child_opt {
+                    if !wait_pty_child_bounded(&mut *child, PTY_CLOSE_WAIT_TIMEOUT) {
+                        signal_process_group(pgid, SIGKILL);
+                        if let Ok(mut killer) = self.killer.lock() {
+                            drop(killer.kill());
+                        }
+                        let _ = wait_pty_child_bounded(&mut *child, PTY_CLOSE_WAIT_TIMEOUT);
+                    }
+                } else {
+                    // Reader thread already took `child` and may be waiting in `c.wait()`;
+                    // escalate to SIGKILL on the process group so it exits promptly.
+                    signal_process_group(pgid, SIGKILL);
+                }
             }
-            if let Err(err) = child.wait() {
-                tracing::debug!(error = %err, "PTY child wait failed during close");
+
+            #[cfg(windows)]
+            {
+                // On Windows ConPTY, terminate the child BEFORE closing the pseudo-console
+                // master handle so `ClosePseudoConsole` never deadlocks on undrained pipes.
+                if let Ok(mut killer) = self.killer.lock()
+                    && let Err(err) = killer.kill()
+                {
+                    tracing::debug!(error = %err, "PTY child kill failed during close");
+                }
+                let child_opt = self.child.lock().ok().and_then(|mut guard| guard.take());
+                if let Some(mut child) = child_opt {
+                    let _ = wait_pty_child_bounded(&mut *child, PTY_CLOSE_WAIT_TIMEOUT);
+                }
+                if let Ok(mut master_guard) = self.master.lock() {
+                    drop(master_guard.take());
+                }
             }
+        }
+
+        if let Ok(mut guard) = self.ephemeral_guard.lock() {
+            drop(guard.take());
         }
         if let Some(path) = &self.ephemeral_kubeconfig
             && let Err(err) = fs::remove_file(path)
@@ -675,11 +882,92 @@ impl Drop for LocalPtyTransport {
     }
 }
 
+fn wait_pty_child_bounded(child: &mut (dyn Child + Send + Sync), timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    let mut step = Duration::from_millis(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return false;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::park_timeout(step.min(remaining));
+                step = (step * 2).min(Duration::from_millis(20));
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
 fn to_pty_size(size: TerminalSize) -> PtySize {
     PtySize {
         rows: size.rows.max(1),
         cols: size.cols.max(1),
         pixel_width: 0,
         pixel_height: 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pty_close_kills_child_even_when_reader_exits_before_child_terminates() {
+        let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+        #[cfg(not(windows))]
+        let config = LocalPtyConfig {
+            shell: Some("/bin/sh".to_owned()),
+            args: vec!["-c".to_owned(), "sleep 30".to_owned()],
+            size: TerminalSize { cols: 80, rows: 24 },
+            ..LocalPtyConfig::default()
+        };
+        #[cfg(windows)]
+        let config = LocalPtyConfig {
+            shell: Some("cmd.exe".to_owned()),
+            args: vec!["/C".to_owned(), "ping -n 30 127.0.0.1 >NUL".to_owned()],
+            size: TerminalSize { cols: 80, rows: 24 },
+            ..LocalPtyConfig::default()
+        };
+
+        let transport = LocalPtyTransport::spawn(&config, session, None).expect("spawn PTY");
+        let pid = transport.child_pid();
+
+        // Simulate the CONC-01 race where the reader thread exited on a transient error
+        // and marked `closed = true` BEFORE `close()` was invoked while the child is still alive.
+        transport.closed.store(true, Ordering::Release);
+
+        let started = Instant::now();
+        transport.close().expect("close must succeed");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "PTY close took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Verify the child process is actually gone (not left running as an orphan).
+        #[cfg(unix)]
+        if let Some(pid_u32) = pid
+            && let Ok(pid_i32) = i32::try_from(pid_u32)
+            && pid_i32 > 0
+        {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                // SAFETY: POSIX `kill(pid, 0)` only checks process existence without sending a signal.
+                let rc = unsafe { kill(pid_i32, 0) };
+                if rc != 0 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "PTY child pid {pid_i32} remained alive after close() with closed=true"
+                );
+                std::thread::park_timeout(Duration::from_millis(10));
+            }
+        }
+        let _ = pid;
     }
 }

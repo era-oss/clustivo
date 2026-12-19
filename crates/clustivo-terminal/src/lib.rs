@@ -18,10 +18,10 @@ pub use logs::{
     build_raw_lines_clipboard, color_index_for_pod, color_rgb, detect_severity, looks_like_json,
     parse_ansi_spans, parse_relative_since_seconds, pretty_format_json_line,
 };
-pub use manager::TerminalManager;
+pub use manager::{RemoteTerminalOptions, TerminalManager};
 pub use pty::{
     EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, LocalPtyConfig, LocalPtyTransport,
     default_shell, hydrate_login_path, merge_env_for_pty, render_single_context_kubeconfig,
 };
 pub use remote::RemoteStreamTransport;
-pub use transport::TerminalTransport;
+pub use transport::{TerminalOutputSignal, TerminalTransport};

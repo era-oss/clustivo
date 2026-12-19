@@ -679,10 +679,12 @@ impl HelmCli {
         let stderr_pipe = child.stderr.take();
         let stdin_pipe = child.stdin.take();
 
-        let stdout_task =
-            tokio::spawn(async move { read_pipe_capped(stdout_pipe, max_bytes).await });
-        let stderr_task =
-            tokio::spawn(async move { read_pipe_capped(stderr_pipe, max_bytes).await });
+        let mut stdout_task = AbortOnDrop::new(tokio::spawn(async move {
+            read_pipe_capped(stdout_pipe, max_bytes).await
+        }));
+        let mut stderr_task = AbortOnDrop::new(tokio::spawn(async move {
+            read_pipe_capped(stderr_pipe, max_bytes).await
+        }));
 
         let exec_res = tokio::time::timeout(effective_timeout, async {
             if let (Some(payload), Some(mut stdin)) = (stdin_payload, stdin_pipe) {
@@ -697,18 +699,14 @@ impl HelmCli {
                 message: err.to_string(),
             })?;
             let (stdout_bytes, stdout_exceeded) = stdout_task
-                .await
-                .map_err(|err| HelmCliError::Io {
-                    message: format!("helm stdout reader failed: {err}"),
-                })?
+                .join("helm stdout reader")
+                .await?
                 .map_err(|err| HelmCliError::Io {
                     message: err.to_string(),
                 })?;
             let (stderr_bytes, stderr_exceeded) = stderr_task
-                .await
-                .map_err(|err| HelmCliError::Io {
-                    message: format!("helm stderr reader failed: {err}"),
-                })?
+                .join("helm stderr reader")
+                .await?
                 .map_err(|err| HelmCliError::Io {
                     message: err.to_string(),
                 })?;
@@ -728,6 +726,8 @@ impl HelmCli {
         let (status, stdout_bytes, stderr_bytes) = match exec_res {
             Ok(inner) => inner?,
             Err(_) => {
+                stdout_task.abort();
+                stderr_task.abort();
                 drop(child.start_kill());
                 drop(child.wait().await);
                 return Err(HelmCliError::Io {
@@ -751,6 +751,40 @@ impl HelmCli {
         }
 
         Ok(HelmCommandOutput { stdout, stderr })
+    }
+}
+
+/// RAII guard that aborts a spawned pipe-reader task on timeout or future cancellation (`CONC-16`).
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+
+    async fn join(&mut self, label: &str) -> Result<T, HelmCliError> {
+        let Some(handle) = self.0.as_mut() else {
+            return Err(HelmCliError::Io {
+                message: format!("{label} already awaited or aborted"),
+            });
+        };
+        let res = handle.await;
+        self.0 = None;
+        res.map_err(|err| HelmCliError::Io {
+            message: format!("{label} failed: {err}"),
+        })
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 

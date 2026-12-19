@@ -595,6 +595,40 @@ async fn render_kustomize_dir(
 const KUSTOMIZE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_KUSTOMIZE_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
 
+/// RAII guard that aborts a spawned pipe-reader task on timeout or future cancellation (`CONC-16`).
+struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self(Some(handle))
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+
+    async fn join(&mut self, label: &str) -> Result<T, HelmCliError> {
+        let Some(handle) = self.0.as_mut() else {
+            return Err(HelmCliError::Io {
+                message: format!("{label} already awaited or aborted"),
+            });
+        };
+        let res = handle.await;
+        self.0 = None;
+        res.map_err(|err| HelmCliError::Io {
+            message: format!("{label} failed: {err}"),
+        })
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
+
 async fn read_pipe_capped<R>(pipe: Option<R>, max_bytes: usize) -> std::io::Result<(Vec<u8>, bool)>
 where
     R: AsyncRead + Unpin,
@@ -651,32 +685,26 @@ async fn run_external_binary(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
-    let stdout_task =
-        tokio::spawn(
-            async move { read_pipe_capped(stdout_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await },
-        );
-    let stderr_task =
-        tokio::spawn(
-            async move { read_pipe_capped(stderr_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await },
-        );
+    let mut stdout_task = AbortOnDrop::new(tokio::spawn(async move {
+        read_pipe_capped(stdout_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await
+    }));
+    let mut stderr_task = AbortOnDrop::new(tokio::spawn(async move {
+        read_pipe_capped(stderr_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await
+    }));
 
     let exec_res = tokio::time::timeout(KUSTOMIZE_TIMEOUT, async {
         let status = child.wait().await.map_err(|err| HelmCliError::Io {
             message: err.to_string(),
         })?;
         let (stdout_bytes, stdout_exceeded) = stdout_task
-            .await
-            .map_err(|err| HelmCliError::Io {
-                message: format!("stdout reader failed: {err}"),
-            })?
+            .join("stdout reader")
+            .await?
             .map_err(|err| HelmCliError::Io {
                 message: err.to_string(),
             })?;
         let (stderr_bytes, stderr_exceeded) = stderr_task
-            .await
-            .map_err(|err| HelmCliError::Io {
-                message: format!("stderr reader failed: {err}"),
-            })?
+            .join("stderr reader")
+            .await?
             .map_err(|err| HelmCliError::Io {
                 message: err.to_string(),
             })?;
@@ -694,6 +722,8 @@ async fn run_external_binary(
     let (status, stdout_bytes, stderr_bytes) = match exec_res {
         Ok(inner) => inner?,
         Err(_) => {
+            stdout_task.abort();
+            stderr_task.abort();
             drop(child.start_kill());
             drop(child.wait().await);
             return Err(HelmCliError::Io {

@@ -59,10 +59,13 @@ pub fn std_command_no_window<S: AsRef<OsStr>>(program: S) -> std::process::Comma
 pub async fn resolve_login_shell_path() -> Option<String> {
     #[cfg(target_os = "macos")]
     {
+        use std::process::Stdio;
         use std::time::Duration;
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
         let mut cmd = command_no_window(&shell);
-        cmd.args(["-lc", "printf '%s' \"$PATH\""]);
+        cmd.args(["-lc", "printf '%s' \"$PATH\""])
+            .stdin(Stdio::null())
+            .kill_on_drop(true);
         let output = tokio::time::timeout(Duration::from_secs(2), cmd.output())
             .await
             .ok()?

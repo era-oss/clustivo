@@ -14,9 +14,10 @@ pub use keychain::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, MockKeychainBackend, OsKeychainBackend,
 };
 pub use os_utils::{
-    ClipboardBackend, InMemoryClipboard, OsClipboardBackend, copy_to_clipboard,
-    copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using, open_external_url,
-    validate_external_url, write_export_file_atomic,
+    ClipboardBackend, InMemoryClipboard, OsClipboardBackend, bump_clipboard_generation,
+    copy_to_clipboard, copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using,
+    current_clipboard_generation, open_external_url, validate_external_url,
+    write_export_file_atomic,
 };
 pub use paths::{
     CLUSTIVO_HOME_ENV, StandardPaths, enforce_private_file_permissions, ensure_private_dir,

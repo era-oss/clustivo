@@ -3,14 +3,14 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use clustivo_types::{
     AppConfig, AppError, AppProject, AppProjectSelector, ChangeTimelineEntry, ChangeTimelineKind,
     ClusterId, ConfigSnapshotMeta, HealthLevel, KeymapEntry, PluginActionDef, PolicyPack,
     PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +18,80 @@ use crate::paths::{StandardPaths, enforce_private_file_permissions, ensure_priva
 
 /// Monotonic SQLite schema version stored in `PRAGMA user_version`.
 pub const LATEST_SCHEMA_VERSION: u32 = 2;
+
+/// Number of bounded read-only WAL connections kept for concurrent reads (`CONC-23`).
+const WAL_READER_POOL_SIZE: usize = 4;
+
+struct ReaderPool {
+    conns: Mutex<Vec<Connection>>,
+    available: Condvar,
+    capacity: usize,
+}
+
+impl ReaderPool {
+    fn open(db_path: &Path, size: usize) -> Result<Self, AppError> {
+        let mut conns = Vec::with_capacity(size);
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        for _ in 0..size {
+            let conn = Connection::open_with_flags(db_path, flags).map_err(|e| {
+                AppError::storage(format!("failed opening sqlite WAL reader connection: {e}"))
+            })?;
+            conn.execute_batch(
+                "
+                PRAGMA query_only = ON;
+                PRAGMA busy_timeout = 5000;
+                ",
+            )
+            .map_err(|e| AppError::storage(format!("sqlite reader pragma setup failed: {e}")))?;
+            conns.push(conn);
+        }
+        Ok(Self {
+            conns: Mutex::new(conns),
+            available: Condvar::new(),
+            capacity: size,
+        })
+    }
+
+    fn checkout(&self) -> Result<ReaderLease<'_>, AppError> {
+        let mut guard = self
+            .conns
+            .lock()
+            .map_err(|_| AppError::storage("sqlite reader pool mutex poisoned"))?;
+        while guard.is_empty() {
+            guard = self
+                .available
+                .wait(guard)
+                .map_err(|_| AppError::storage("sqlite reader pool condvar poisoned"))?;
+        }
+        let conn = guard.pop();
+        drop(guard);
+        Ok(ReaderLease { pool: self, conn })
+    }
+}
+
+struct ReaderLease<'a> {
+    pool: &'a ReaderPool,
+    conn: Option<Connection>,
+}
+
+impl ReaderLease<'_> {
+    fn conn(&self) -> Result<&Connection, AppError> {
+        self.conn
+            .as_ref()
+            .ok_or_else(|| AppError::storage("sqlite reader lease missing connection"))
+    }
+}
+
+impl Drop for ReaderLease<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take()
+            && let Ok(mut guard) = self.pool.conns.lock()
+        {
+            guard.push(conn);
+            self.pool.available.notify_one();
+        }
+    }
+}
 
 /// Recorded mutation audit entry stored in SQLite (`audit_log` table).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -42,8 +116,13 @@ pub struct SanitizerSuppression {
 
 /// Thread-safe bundled SQLite WAL persistence layer for Clustivo metadata, port-forwards,
 /// sanitizer suppressions, bookmarks, and write-audit history.
+///
+/// File-backed stores use a single writer [`Mutex<Connection>`] alongside a bounded pool of
+/// read-only WAL connections (`SQLITE_OPEN_READ_ONLY`) so concurrent reads never block behind
+/// writers (`CONC-23`). In-memory databases transparently use the primary connection.
 pub struct LocalStore {
     conn: Mutex<Connection>,
+    readers: Option<ReaderPool>,
 }
 
 impl LocalStore {
@@ -80,11 +159,13 @@ impl LocalStore {
         }
         let conn = Connection::open(db_path)
             .map_err(|e| AppError::storage(format!("failed opening sqlite db: {e}")))?;
-        let store = Self {
+        let mut store = Self {
             conn: Mutex::new(conn),
+            readers: None,
         };
         store.configure_and_migrate()?;
         enforce_sqlite_private_permissions(db_path)?;
+        store.readers = Some(ReaderPool::open(db_path, WAL_READER_POOL_SIZE)?);
         Ok(store)
     }
 
@@ -94,9 +175,55 @@ impl LocalStore {
             .map_err(|e| AppError::storage(format!("failed opening in-memory sqlite db: {e}")))?;
         let store = Self {
             conn: Mutex::new(conn),
+            readers: None,
         };
         store.configure_and_migrate()?;
         Ok(store)
+    }
+
+    /// Returns the number of pooled read-only WAL connections (`0` for in-memory stores).
+    #[must_use]
+    pub fn reader_pool_size(&self) -> usize {
+        self.readers.as_ref().map_or(0, |p| p.capacity)
+    }
+
+    /// Flushes and truncates the SQLite WAL file (`PRAGMA wal_checkpoint(TRUNCATE)`) for
+    /// graceful application shutdown (`CONC-06`, `CONC-23`).
+    pub fn checkpoint_wal(&self) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let (busy, log_frames, checkpointed): (i64, i64, i64) = conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
+            .map_err(|e| AppError::storage(format!("sqlite wal_checkpoint failed: {e}")))?;
+        if busy != 0 {
+            tracing::debug!(
+                busy,
+                log_frames,
+                checkpointed,
+                "sqlite wal_checkpoint(TRUNCATE) finished with busy readers"
+            );
+        }
+        Ok(())
+    }
+
+    fn with_read_conn<T, F>(&self, f: F) -> Result<T, AppError>
+    where
+        F: FnOnce(&Connection) -> Result<T, AppError>,
+    {
+        if let Some(pool) = &self.readers {
+            let lease = pool.checkout()?;
+            f(lease.conn()?)
+        } else {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+            f(&conn)
+        }
     }
 
     fn configure_and_migrate(&self) -> Result<(), AppError> {
@@ -224,12 +351,10 @@ impl LocalStore {
 
     /// Returns the current SQLite `PRAGMA user_version`.
     pub fn schema_version(&self) -> Result<u32, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        conn.query_row("PRAGMA user_version", [], |row| row.get(0))
-            .map_err(|e| AppError::storage(format!("failed reading schema_version: {e}")))
+        self.with_read_conn(|conn| {
+            conn.query_row("PRAGMA user_version", [], |row| row.get(0))
+                .map_err(|e| AppError::storage(format!("failed reading schema_version: {e}")))
+        })
     }
 
     /// Appends a mutation audit entry and returns its row ID.
@@ -266,45 +391,43 @@ impl LocalStore {
         cluster_id: Option<&ClusterId>,
         limit: usize,
     ) -> Result<Vec<AuditLogEntry>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
-        let mut out = Vec::new();
-        if let Some(cid) = cluster_id {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
-                     FROM audit_log WHERE cluster_id = ?1
-                     ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
-                )
-                .map_err(|e| AppError::storage(format!("audit query prepare failed: {e}")))?;
-            let rows = stmt
-                .query_map(params![cid.as_str(), limit_i64], map_audit_row)
-                .map_err(|e| AppError::storage(format!("audit query failed: {e}")))?;
-            for row in rows {
-                out.push(
-                    row.map_err(|e| AppError::storage(format!("audit row decode failed: {e}")))?,
-                );
+        self.with_read_conn(|conn| {
+            let limit_i64 = i64::try_from(limit).unwrap_or(100);
+            let mut out = Vec::new();
+            if let Some(cid) = cluster_id {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
+                         FROM audit_log WHERE cluster_id = ?1
+                         ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
+                    )
+                    .map_err(|e| AppError::storage(format!("audit query prepare failed: {e}")))?;
+                let rows = stmt
+                    .query_map(params![cid.as_str(), limit_i64], map_audit_row)
+                    .map_err(|e| AppError::storage(format!("audit query failed: {e}")))?;
+                for row in rows {
+                    out.push(row.map_err(|e| {
+                        AppError::storage(format!("audit row decode failed: {e}"))
+                    })?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
+                         FROM audit_log ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?1",
+                    )
+                    .map_err(|e| AppError::storage(format!("audit query prepare failed: {e}")))?;
+                let rows = stmt
+                    .query_map(params![limit_i64], map_audit_row)
+                    .map_err(|e| AppError::storage(format!("audit query failed: {e}")))?;
+                for row in rows {
+                    out.push(row.map_err(|e| {
+                        AppError::storage(format!("audit row decode failed: {e}"))
+                    })?);
+                }
             }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, cluster_id, action, object_ref, diff_summary, created_at_epoch_ms
-                     FROM audit_log ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?1",
-                )
-                .map_err(|e| AppError::storage(format!("audit query prepare failed: {e}")))?;
-            let rows = stmt
-                .query_map(params![limit_i64], map_audit_row)
-                .map_err(|e| AppError::storage(format!("audit query failed: {e}")))?;
-            for row in rows {
-                out.push(
-                    row.map_err(|e| AppError::storage(format!("audit row decode failed: {e}")))?,
-                );
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Upserts a saved port-forward profile.
@@ -343,52 +466,50 @@ impl LocalStore {
 
     /// Lists all saved port-forward specs.
     pub fn list_port_forwards(&self) -> Result<Vec<PortForwardSpec>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, cluster_id, namespace, target_json, local_host, local_port, friendly_alias, auto_reconnect
-                 FROM saved_port_forwards ORDER BY id ASC",
-            )
-            .map_err(|e| AppError::storage(format!("list_port_forwards prepare failed: {e}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                let target_raw: String = row.get(3)?;
-                let port_i64: i64 = row.get(5)?;
-                let auto_i64: i64 = row.get(7)?;
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    target_raw,
-                    row.get::<_, String>(4)?,
-                    port_i64,
-                    row.get::<_, Option<String>>(6)?,
-                    auto_i64,
-                ))
-            })
-            .map_err(|e| AppError::storage(format!("list_port_forwards query failed: {e}")))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, cluster_id, namespace, target_json, local_host, local_port, friendly_alias, auto_reconnect
+                     FROM saved_port_forwards ORDER BY id ASC",
+                )
+                .map_err(|e| AppError::storage(format!("list_port_forwards prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    let target_raw: String = row.get(3)?;
+                    let port_i64: i64 = row.get(5)?;
+                    let auto_i64: i64 = row.get(7)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        target_raw,
+                        row.get::<_, String>(4)?,
+                        port_i64,
+                        row.get::<_, Option<String>>(6)?,
+                        auto_i64,
+                    ))
+                })
+                .map_err(|e| AppError::storage(format!("list_port_forwards query failed: {e}")))?;
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, cid, ns, target_raw, host, port_i64, alias, auto_i64) =
-                row.map_err(|e| AppError::storage(format!("port_forward row error: {e}")))?;
-            let target: PortForwardTarget = serde_json::from_str(&target_raw)?;
-            out.push(PortForwardSpec {
-                id: PortForwardId(id),
-                cluster_id: ClusterId(cid),
-                namespace: ns,
-                target,
-                local_host: host,
-                local_port: u16::try_from(port_i64).unwrap_or(0),
-                friendly_alias: alias,
-                auto_reconnect: auto_i64 != 0,
-                allow_non_loopback: false,
-            });
-        }
-        Ok(out)
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, cid, ns, target_raw, host, port_i64, alias, auto_i64) =
+                    row.map_err(|e| AppError::storage(format!("port_forward row error: {e}")))?;
+                let target: PortForwardTarget = serde_json::from_str(&target_raw)?;
+                out.push(PortForwardSpec {
+                    id: PortForwardId(id),
+                    cluster_id: ClusterId(cid),
+                    namespace: ns,
+                    target,
+                    local_host: host,
+                    local_port: u16::try_from(port_i64).unwrap_or(0),
+                    friendly_alias: alias,
+                    auto_reconnect: auto_i64 != 0,
+                    allow_non_loopback: false,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// Deletes a saved port-forward profile by ID.
@@ -434,32 +555,32 @@ impl LocalStore {
         &self,
         cluster_id: &ClusterId,
     ) -> Result<Vec<SanitizerSuppression>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT cluster_id, rule_id, object_uid, reason, created_at_epoch_ms
-                 FROM sanitizer_suppressions WHERE cluster_id = ?1 ORDER BY rule_id, object_uid",
-            )
-            .map_err(|e| AppError::storage(format!("list_suppressions prepare failed: {e}")))?;
-        let rows = stmt
-            .query_map(params![cluster_id.as_str()], |row| {
-                Ok(SanitizerSuppression {
-                    cluster_id: ClusterId(row.get(0)?),
-                    rule_id: row.get(1)?,
-                    object_uid: row.get(2)?,
-                    reason: row.get(3)?,
-                    created_at_epoch_ms: row.get(4)?,
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT cluster_id, rule_id, object_uid, reason, created_at_epoch_ms
+                     FROM sanitizer_suppressions WHERE cluster_id = ?1 ORDER BY rule_id, object_uid",
+                )
+                .map_err(|e| AppError::storage(format!("list_suppressions prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map(params![cluster_id.as_str()], |row| {
+                    Ok(SanitizerSuppression {
+                        cluster_id: ClusterId(row.get(0)?),
+                        rule_id: row.get(1)?,
+                        object_uid: row.get(2)?,
+                        reason: row.get(3)?,
+                        created_at_epoch_ms: row.get(4)?,
+                    })
                 })
-            })
-            .map_err(|e| AppError::storage(format!("list_suppressions query failed: {e}")))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| AppError::storage(format!("suppression row error: {e}")))?);
-        }
-        Ok(out)
+                .map_err(|e| AppError::storage(format!("list_suppressions query failed: {e}")))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(
+                    row.map_err(|e| AppError::storage(format!("suppression row error: {e}")))?,
+                );
+            }
+            Ok(out)
+        })
     }
 
     /// Stores a JSON blob in `kv_state` (e.g. serialized `DockLayout` or workspace tabs).
@@ -486,17 +607,15 @@ impl LocalStore {
 
     /// Reads a JSON blob from `kv_state`.
     pub fn get_kv_json(&self, key: &str) -> Result<Option<String>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        conn.query_row(
-            "SELECT value_json FROM kv_state WHERE key = ?1",
-            params![key],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|e| AppError::storage(format!("get_kv_json failed: {e}")))
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT value_json FROM kv_state WHERE key = ?1",
+                params![key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| AppError::storage(format!("get_kv_json failed: {e}")))
+        })
     }
 
     /// Deletes a key from `kv_state`.
@@ -597,55 +716,53 @@ impl LocalStore {
         since_epoch_ms: Option<i64>,
         limit: usize,
     ) -> Result<Vec<ChangeTimelineEntry>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(500);
-        let since = since_epoch_ms.unwrap_or(i64::MIN);
-        let mut out = Vec::new();
-        if let Some(ns) = namespace {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
-                     FROM timeline_events
-                     WHERE cluster_id = ?1 AND namespace = ?2 AND timestamp_epoch_ms >= ?3
-                     ORDER BY timestamp_epoch_ms DESC, id DESC LIMIT ?4",
-                )
-                .map_err(|e| AppError::storage(format!("timeline query prepare failed: {e}")))?;
-            let rows = stmt
-                .query_map(
-                    params![cluster_id.as_str(), ns, since, limit_i64],
-                    map_timeline_row,
-                )
-                .map_err(|e| AppError::storage(format!("timeline query failed: {e}")))?;
-            for row in rows {
-                out.push(
-                    row.map_err(|e| AppError::storage(format!("timeline row decode failed: {e}")))?,
-                );
+        self.with_read_conn(|conn| {
+            let limit_i64 = i64::try_from(limit).unwrap_or(500);
+            let since = since_epoch_ms.unwrap_or(i64::MIN);
+            let mut out = Vec::new();
+            if let Some(ns) = namespace {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
+                         FROM timeline_events
+                         WHERE cluster_id = ?1 AND namespace = ?2 AND timestamp_epoch_ms >= ?3
+                         ORDER BY timestamp_epoch_ms DESC, id DESC LIMIT ?4",
+                    )
+                    .map_err(|e| AppError::storage(format!("timeline query prepare failed: {e}")))?;
+                let rows = stmt
+                    .query_map(
+                        params![cluster_id.as_str(), ns, since, limit_i64],
+                        map_timeline_row,
+                    )
+                    .map_err(|e| AppError::storage(format!("timeline query failed: {e}")))?;
+                for row in rows {
+                    out.push(row.map_err(|e| {
+                        AppError::storage(format!("timeline row decode failed: {e}"))
+                    })?);
+                }
+            } else {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
+                         FROM timeline_events
+                         WHERE cluster_id = ?1 AND timestamp_epoch_ms >= ?2
+                         ORDER BY timestamp_epoch_ms DESC, id DESC LIMIT ?3",
+                    )
+                    .map_err(|e| AppError::storage(format!("timeline query prepare failed: {e}")))?;
+                let rows = stmt
+                    .query_map(
+                        params![cluster_id.as_str(), since, limit_i64],
+                        map_timeline_row,
+                    )
+                    .map_err(|e| AppError::storage(format!("timeline query failed: {e}")))?;
+                for row in rows {
+                    out.push(row.map_err(|e| {
+                        AppError::storage(format!("timeline row decode failed: {e}"))
+                    })?);
+                }
             }
-        } else {
-            let mut stmt = conn
-                .prepare(
-                    "SELECT id, cluster_id, namespace, target_uid, target_name, kind, timestamp_epoch_ms, summary, detail, health
-                     FROM timeline_events
-                     WHERE cluster_id = ?1 AND timestamp_epoch_ms >= ?2
-                     ORDER BY timestamp_epoch_ms DESC, id DESC LIMIT ?3",
-                )
-                .map_err(|e| AppError::storage(format!("timeline query prepare failed: {e}")))?;
-            let rows = stmt
-                .query_map(
-                    params![cluster_id.as_str(), since, limit_i64],
-                    map_timeline_row,
-                )
-                .map_err(|e| AppError::storage(format!("timeline query failed: {e}")))?;
-            for row in rows {
-                out.push(
-                    row.map_err(|e| AppError::storage(format!("timeline row decode failed: {e}")))?,
-                );
-            }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Prunes persisted timeline events older than `cutoff_epoch_ms` and returns rows deleted.
@@ -701,37 +818,39 @@ impl LocalStore {
         cluster_id: &ClusterId,
         limit: usize,
     ) -> Result<Vec<ConfigSnapshotMeta>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        let limit_i64 = i64::try_from(limit).unwrap_or(100);
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, cluster_id, label, resource_count, created_at_epoch_ms
-                 FROM config_snapshots WHERE cluster_id = ?1
-                 ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
-            )
-            .map_err(|e| AppError::storage(format!("list_config_snapshots prepare failed: {e}")))?;
-        let rows = stmt
-            .query_map(params![cluster_id.as_str(), limit_i64], |row| {
-                let count_i64: i64 = row.get(3)?;
-                Ok(ConfigSnapshotMeta {
-                    id: row.get(0)?,
-                    cluster_id: ClusterId(row.get(1)?),
-                    label: row.get(2)?,
-                    resource_count: usize::try_from(count_i64).unwrap_or(0),
-                    created_at_epoch_ms: row.get(4)?,
+        self.with_read_conn(|conn| {
+            let limit_i64 = i64::try_from(limit).unwrap_or(100);
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, cluster_id, label, resource_count, created_at_epoch_ms
+                     FROM config_snapshots WHERE cluster_id = ?1
+                     ORDER BY created_at_epoch_ms DESC, id DESC LIMIT ?2",
+                )
+                .map_err(|e| {
+                    AppError::storage(format!("list_config_snapshots prepare failed: {e}"))
+                })?;
+            let rows = stmt
+                .query_map(params![cluster_id.as_str(), limit_i64], |row| {
+                    let count_i64: i64 = row.get(3)?;
+                    Ok(ConfigSnapshotMeta {
+                        id: row.get(0)?,
+                        cluster_id: ClusterId(row.get(1)?),
+                        label: row.get(2)?,
+                        resource_count: usize::try_from(count_i64).unwrap_or(0),
+                        created_at_epoch_ms: row.get(4)?,
+                    })
                 })
-            })
-            .map_err(|e| AppError::storage(format!("list_config_snapshots query failed: {e}")))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(
-                row.map_err(|e| AppError::storage(format!("config_snapshot row error: {e}")))?,
-            );
-        }
-        Ok(out)
+                .map_err(|e| {
+                    AppError::storage(format!("list_config_snapshots query failed: {e}"))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(
+                    row.map_err(|e| AppError::storage(format!("config_snapshot row error: {e}")))?,
+                );
+            }
+            Ok(out)
+        })
     }
 
     /// Fetches a snapshot's metadata and serialized JSON payload by `id`.
@@ -739,29 +858,27 @@ impl LocalStore {
         &self,
         id: &str,
     ) -> Result<Option<(ConfigSnapshotMeta, String)>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        conn.query_row(
-            "SELECT id, cluster_id, label, resource_count, snapshot_json, created_at_epoch_ms
-             FROM config_snapshots WHERE id = ?1",
-            params![id],
-            |row| {
-                let count_i64: i64 = row.get(3)?;
-                let meta = ConfigSnapshotMeta {
-                    id: row.get(0)?,
-                    cluster_id: ClusterId(row.get(1)?),
-                    label: row.get(2)?,
-                    resource_count: usize::try_from(count_i64).unwrap_or(0),
-                    created_at_epoch_ms: row.get(5)?,
-                };
-                let payload: String = row.get(4)?;
-                Ok((meta, payload))
-            },
-        )
-        .optional()
-        .map_err(|e| AppError::storage(format!("get_config_snapshot failed: {e}")))
+        self.with_read_conn(|conn| {
+            conn.query_row(
+                "SELECT id, cluster_id, label, resource_count, snapshot_json, created_at_epoch_ms
+                 FROM config_snapshots WHERE id = ?1",
+                params![id],
+                |row| {
+                    let count_i64: i64 = row.get(3)?;
+                    let meta = ConfigSnapshotMeta {
+                        id: row.get(0)?,
+                        cluster_id: ClusterId(row.get(1)?),
+                        label: row.get(2)?,
+                        resource_count: usize::try_from(count_i64).unwrap_or(0),
+                        created_at_epoch_ms: row.get(5)?,
+                    };
+                    let payload: String = row.get(4)?;
+                    Ok((meta, payload))
+                },
+            )
+            .optional()
+            .map_err(|e| AppError::storage(format!("get_config_snapshot failed: {e}")))
+        })
     }
 
     /// Deletes a stored config snapshot by `id`.
@@ -809,46 +926,44 @@ impl LocalStore {
 
     /// Lists all saved [`AppProject`]s ordered by name.
     pub fn list_app_projects(&self) -> Result<Vec<AppProject>, AppError> {
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, name, description, color_hex, selectors_json, created_at_epoch_ms, updated_at_epoch_ms
-                 FROM app_projects ORDER BY name ASC, id ASC",
-            )
-            .map_err(|e| AppError::storage(format!("list_app_projects prepare failed: {e}")))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                ))
-            })
-            .map_err(|e| AppError::storage(format!("list_app_projects query failed: {e}")))?;
+        self.with_read_conn(|conn| {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, description, color_hex, selectors_json, created_at_epoch_ms, updated_at_epoch_ms
+                     FROM app_projects ORDER BY name ASC, id ASC",
+                )
+                .map_err(|e| AppError::storage(format!("list_app_projects prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, i64>(6)?,
+                    ))
+                })
+                .map_err(|e| AppError::storage(format!("list_app_projects query failed: {e}")))?;
 
-        let mut out = Vec::new();
-        for row in rows {
-            let (id, name, description, color_hex, selectors_raw, created, updated) =
-                row.map_err(|e| AppError::storage(format!("app_project row error: {e}")))?;
-            let selectors: Vec<AppProjectSelector> = serde_json::from_str(&selectors_raw)?;
-            out.push(AppProject {
-                id,
-                name,
-                description,
-                color_hex,
-                selectors,
-                created_at_epoch_ms: created,
-                updated_at_epoch_ms: updated,
-            });
-        }
-        Ok(out)
+            let mut out = Vec::new();
+            for row in rows {
+                let (id, name, description, color_hex, selectors_raw, created, updated) =
+                    row.map_err(|e| AppError::storage(format!("app_project row error: {e}")))?;
+                let selectors: Vec<AppProjectSelector> = serde_json::from_str(&selectors_raw)?;
+                out.push(AppProject {
+                    id,
+                    name,
+                    description,
+                    color_hex,
+                    selectors,
+                    created_at_epoch_ms: created,
+                    updated_at_epoch_ms: updated,
+                });
+            }
+            Ok(out)
+        })
     }
 
     /// Deletes an [`AppProject`] by `project_id`.
@@ -1525,5 +1640,66 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(cfg_mode, 0o600, "config.toml must be 0o600");
+    }
+
+    #[test]
+    fn wal_reader_pool_allows_concurrent_reads_while_writer_locked_and_checkpoints_wal() {
+        use std::sync::{Arc, Barrier};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("concurrent_wal.db");
+        let store = Arc::new(LocalStore::open_path(&db_path).unwrap());
+        assert_eq!(store.reader_pool_size(), WAL_READER_POOL_SIZE);
+
+        let cid = ClusterId::from("prod-wal");
+        store
+            .record_audit(&cid, "apply", "default/cm", "updated", 1_750_000_000)
+            .unwrap();
+        store
+            .set_kv_json("concurrent_key", r#"{"ok":true}"#, 1_750_000_001)
+            .unwrap();
+
+        // Hold the writer mutex while 4 reader threads execute queries concurrently;
+        // if reads went through the writer mutex, all threads would deadlock on the barrier.
+        let writer_guard = store.conn.lock().unwrap();
+        let barrier = Arc::new(Barrier::new(WAL_READER_POOL_SIZE));
+        let mut handles = Vec::new();
+        for _ in 0..WAL_READER_POOL_SIZE {
+            let store_clone = Arc::clone(&store);
+            let barrier_clone = Arc::clone(&barrier);
+            let cid_clone = cid.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier_clone.wait();
+                let audits = store_clone
+                    .list_audit_entries(Some(&cid_clone), 10)
+                    .unwrap();
+                assert_eq!(audits.len(), 1);
+                assert_eq!(
+                    store_clone
+                        .get_kv_json("concurrent_key")
+                        .unwrap()
+                        .as_deref(),
+                    Some(r#"{"ok":true}"#)
+                );
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        drop(writer_guard);
+
+        // Verify WAL checkpoint succeeds on both file-backed and in-memory stores.
+        store.checkpoint_wal().unwrap();
+
+        let mem_store = LocalStore::open_in_memory().unwrap();
+        assert_eq!(mem_store.reader_pool_size(), 0);
+        mem_store
+            .set_kv_json("mem_key", "123", 1_750_000_002)
+            .unwrap();
+        assert_eq!(
+            mem_store.get_kv_json("mem_key").unwrap().as_deref(),
+            Some("123")
+        );
+        mem_store.checkpoint_wal().unwrap();
     }
 }

@@ -5,15 +5,57 @@
 //! - Atomic export file writer (`NamedTempFile` + `sync_all` + `persist`)
 
 use std::fs;
+use std::future::{Future, poll_fn};
 use std::io::Write;
 use std::path::Path;
-use std::process::Stdio;
+use std::pin::pin;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::task::Poll;
+use std::time::{Duration, Instant};
 
 use clustivo_types::{AppError, ErrorKind};
+use tokio_util::sync::CancellationToken;
 
 use crate::process::std_command_no_window;
+
+/// Upper bound for a clipboard CLI command (`pbcopy`, `wl-copy`, `xclip`, `xsel`, `clip.exe`)
+/// to exit after stdin closes before being terminated.
+const CLIPBOARD_CMD_TIMEOUT: Duration = Duration::from_secs(2);
+
+static OS_CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+static OS_CLIPBOARD_CANCEL: Mutex<Option<CancellationToken>> = Mutex::new(None);
+
+/// Races a future against a [`CancellationToken`] without requiring `tokio/macros`.
+async fn race_cancel<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F::Output> {
+    let mut cancelled = pin!(cancel.cancelled());
+    let mut fut = pin!(fut);
+    poll_fn(|cx| {
+        if cancelled.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        fut.as_mut().poll(cx).map(Some)
+    })
+    .await
+}
+
+/// Returns the current monotonic OS clipboard copy generation.
+#[must_use]
+pub fn current_clipboard_generation() -> u64 {
+    OS_CLIPBOARD_GEN.load(Ordering::Acquire)
+}
+
+/// Advances the OS clipboard copy generation and cancels any pending auto-clear timer.
+pub fn bump_clipboard_generation() -> u64 {
+    let next = OS_CLIPBOARD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    if let Ok(mut guard) = OS_CLIPBOARD_CANCEL.lock()
+        && let Some(prev) = guard.take()
+    {
+        prev.cancel();
+    }
+    next
+}
 
 /// Abstraction over the system clipboard so headless tests never touch OS display servers.
 pub trait ClipboardBackend: Send + Sync {
@@ -21,12 +63,33 @@ pub trait ClipboardBackend: Send + Sync {
     fn clear(&self) -> Result<(), AppError> {
         self.copy_text("")
     }
+
+    /// Returns the monotonic copy generation for this backend so stale auto-clear timers
+    /// never overwrite newer clipboard contents.
+    fn current_generation(&self) -> u64 {
+        current_clipboard_generation()
+    }
+
+    /// Registers a fresh auto-clear timer generation and cancellation token, cancelling any
+    /// previously scheduled timer on this backend.
+    fn register_auto_clear_timer(&self) -> (u64, CancellationToken) {
+        let next = OS_CLIPBOARD_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = CancellationToken::new();
+        if let Ok(mut guard) = OS_CLIPBOARD_CANCEL.lock()
+            && let Some(prev) = guard.replace(token.clone())
+        {
+            prev.cancel();
+        }
+        (next, token)
+    }
 }
 
 /// Thread-safe in-memory clipboard backend for deterministic unit and GUI smoke tests.
 #[derive(Debug, Default)]
 pub struct InMemoryClipboard {
     content: Mutex<String>,
+    generation: AtomicU64,
+    auto_clear_cancel: Mutex<Option<CancellationToken>>,
 }
 
 impl InMemoryClipboard {
@@ -46,7 +109,38 @@ impl ClipboardBackend for InMemoryClipboard {
             .lock()
             .map_err(|_| AppError::internal("in-memory clipboard mutex poisoned"))?;
         *guard = text.to_owned();
+        drop(guard);
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut cancel_guard) = self.auto_clear_cancel.lock()
+            && let Some(prev) = cancel_guard.take()
+        {
+            prev.cancel();
+        }
         Ok(())
+    }
+
+    fn clear(&self) -> Result<(), AppError> {
+        let mut guard = self
+            .content
+            .lock()
+            .map_err(|_| AppError::internal("in-memory clipboard mutex poisoned"))?;
+        guard.clear();
+        Ok(())
+    }
+
+    fn current_generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    fn register_auto_clear_timer(&self) -> (u64, CancellationToken) {
+        let next = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        let token = CancellationToken::new();
+        if let Ok(mut cancel_guard) = self.auto_clear_cancel.lock()
+            && let Some(prev) = cancel_guard.replace(token.clone())
+        {
+            prev.cancel();
+        }
+        (next, token)
     }
 }
 
@@ -58,11 +152,23 @@ impl ClipboardBackend for OsClipboardBackend {
     fn copy_text(&self, text: &str) -> Result<(), AppError> {
         copy_to_clipboard(text)
     }
+
+    fn clear(&self) -> Result<(), AppError> {
+        copy_to_clipboard_raw("")
+    }
 }
 
 /// Writes `text` to the host OS clipboard using lightweight standard OS tools without heavy
 /// C/X11 native dependencies (`pbcopy`, `wl-copy`/`xclip`/`xsel`, or `clip.exe`).
+///
+/// Advances the monotonic OS clipboard generation so any prior secret auto-clear timer is
+/// superseded and cannot overwrite `text`.
 pub fn copy_to_clipboard(text: &str) -> Result<(), AppError> {
+    let _ = bump_clipboard_generation();
+    copy_to_clipboard_raw(text)
+}
+
+fn copy_to_clipboard_raw(text: &str) -> Result<(), AppError> {
     #[cfg(target_os = "macos")]
     {
         run_clipboard_cmd("pbcopy", &[], text)
@@ -98,47 +204,117 @@ pub fn copy_to_clipboard(text: &str) -> Result<(), AppError> {
 }
 
 fn run_clipboard_cmd(program: &str, args: &[&str], text: &str) -> Result<(), AppError> {
+    run_clipboard_cmd_with_timeout(program, args, text, CLIPBOARD_CMD_TIMEOUT)
+}
+
+fn run_clipboard_cmd_with_timeout(
+    program: &str,
+    args: &[&str],
+    text: &str,
+    timeout: Duration,
+) -> Result<(), AppError> {
+    // Never pipe stderr for clipboard tools: on Linux X11/Wayland, `xclip` and `wl-copy` fork
+    // a background daemon to serve the selection that inherits open FDs; a piped stderr would
+    // never reach EOF and would hang `wait_with_output()` indefinitely (`CONC-07`).
     let mut child = std_command_no_window(program)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(|e| {
             AppError::internal(format!("failed spawning clipboard tool {program}: {e}"))
         })?;
 
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(text.as_bytes())
-            .map_err(|e| AppError::internal(format!("failed writing to {program} stdin: {e}")))?;
+        let write_res = stdin.write_all(text.as_bytes());
+        drop(stdin);
+        if let Err(e) = write_res {
+            drop(child.kill());
+            drop(child.wait());
+            return Err(AppError::internal(format!(
+                "failed writing to {program} stdin: {e}"
+            )));
+        }
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::internal(format!("failed waiting on {program}: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let status = wait_child_bounded(&mut child, program, timeout)?;
+    if !status.success() {
         return Err(AppError::internal(format!(
-            "clipboard tool {program} exited with {}: {stderr}",
-            output.status
+            "clipboard tool {program} exited with {status}"
         )));
     }
     Ok(())
 }
 
+fn wait_child_bounded(
+    child: &mut Child,
+    program: &str,
+    timeout: Duration,
+) -> Result<std::process::ExitStatus, AppError> {
+    let deadline = Instant::now() + timeout;
+    let mut poll_step = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    drop(child.kill());
+                    drop(child.wait());
+                    return Err(AppError::internal(format!(
+                        "clipboard tool {program} timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::park_timeout(poll_step.min(remaining));
+                poll_step = (poll_step * 2).min(Duration::from_millis(10));
+            }
+            Err(e) => {
+                drop(child.kill());
+                drop(child.wait());
+                return Err(AppError::internal(format!(
+                    "failed waiting on {program}: {e}"
+                )));
+            }
+        }
+    }
+}
+
 /// Copies a sensitive value (e.g. Kubernetes Secret) via `backend` and schedules an asynchronous
 /// clipboard clear after `clear_after` on the active Tokio runtime.
+///
+/// Any subsequent copy on the same backend supersedes and cancels this timer so newer clipboard
+/// contents are never wiped (`CONC-07`), and `backend.clear()` executes inside `spawn_blocking`.
 pub fn copy_with_auto_clear_using(
     backend: Arc<dyn ClipboardBackend>,
     text: &str,
     clear_after: Duration,
 ) -> Result<tokio::task::JoinHandle<()>, AppError> {
     backend.copy_text(text)?;
+    let (expected_gen, cancel) = backend.register_auto_clear_timer();
     let handle = tokio::spawn(async move {
-        tokio::time::sleep(clear_after).await;
-        if let Err(err) = backend.clear() {
-            tracing::debug!("clipboard auto-clear failed: {err}");
+        if race_cancel(&cancel, tokio::time::sleep(clear_after))
+            .await
+            .is_none()
+        {
+            return;
+        }
+        if cancel.is_cancelled() || backend.current_generation() != expected_gen {
+            return;
+        }
+        let clear_res = tokio::task::spawn_blocking(move || {
+            if cancel.is_cancelled() || backend.current_generation() != expected_gen {
+                return Ok(());
+            }
+            backend.clear()
+        })
+        .await;
+        match clear_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::debug!("clipboard auto-clear failed: {err}"),
+            Err(err) => tracing::debug!("clipboard auto-clear task failed: {err}"),
         }
     });
     Ok(handle)
@@ -199,7 +375,7 @@ pub fn open_external_url(raw_url: &str) -> Result<(), AppError> {
     let safe_url = validate_external_url(raw_url)?;
 
     #[cfg(target_os = "macos")]
-    let status = std_command_no_window("open")
+    let child = std_command_no_window("open")
         .args(["--", &safe_url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -208,7 +384,7 @@ pub fn open_external_url(raw_url: &str) -> Result<(), AppError> {
         .map_err(|e| AppError::internal(format!("failed launching browser via open: {e}")))?;
 
     #[cfg(target_os = "windows")]
-    let status = std_command_no_window("rundll32.exe")
+    let child = std_command_no_window("rundll32.exe")
         .args(["url.dll,FileProtocolHandler", &safe_url])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -217,7 +393,7 @@ pub fn open_external_url(raw_url: &str) -> Result<(), AppError> {
         .map_err(|e| AppError::internal(format!("failed launching browser via rundll32: {e}")))?;
 
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std_command_no_window("xdg-open")
+    let child = std_command_no_window("xdg-open")
         .arg(&safe_url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -225,8 +401,24 @@ pub fn open_external_url(raw_url: &str) -> Result<(), AppError> {
         .spawn()
         .map_err(|e| AppError::internal(format!("failed launching browser via xdg-open: {e}")))?;
 
-    let _ = status;
+    reap_child_async(child);
     Ok(())
+}
+
+fn reap_child_async(mut child: Child) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        drop(handle.spawn_blocking(move || {
+            drop(child.wait());
+        }));
+    } else {
+        drop(
+            std::thread::Builder::new()
+                .name("clustivo-url-reaper".to_owned())
+                .spawn(move || {
+                    drop(child.wait());
+                }),
+        );
+    }
 }
 
 /// Atomically writes exported bytes (YAML, CSV, JSON, SARIF, PNG, PDF, logs) via a sibling
@@ -308,6 +500,85 @@ mod tests {
             handle.await.unwrap();
             assert_eq!(clipboard.current_text(), "");
         });
+    }
+
+    #[test]
+    fn clipboard_auto_clear_cancels_stale_timer_on_newer_copy() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let clipboard = Arc::new(InMemoryClipboard::default());
+            let first_handle =
+                copy_with_auto_clear_using(clipboard.clone(), "secret-a", Duration::from_secs(30))
+                    .unwrap();
+            assert_eq!(clipboard.current_text(), "secret-a");
+
+            // A newer plain copy supersedes and cancels the first timer immediately.
+            clipboard.copy_text("newer-plain-text").unwrap();
+            tokio::time::timeout(Duration::from_secs(1), first_handle)
+                .await
+                .expect("stale timer should exit promptly on cancellation")
+                .unwrap();
+            assert_eq!(clipboard.current_text(), "newer-plain-text");
+
+            // A newer auto-clear copy supersedes an earlier auto-clear timer and clears only at its own expiry.
+            let second_handle =
+                copy_with_auto_clear_using(clipboard.clone(), "secret-b", Duration::from_secs(30))
+                    .unwrap();
+            let third_handle = copy_with_auto_clear_using(
+                clipboard.clone(),
+                "secret-c",
+                Duration::from_millis(20),
+            )
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), second_handle)
+                .await
+                .expect("superseded auto-clear timer must exit promptly")
+                .unwrap();
+            assert_eq!(clipboard.current_text(), "secret-c");
+
+            tokio::time::timeout(Duration::from_secs(1), third_handle)
+                .await
+                .expect("latest auto-clear timer must complete")
+                .unwrap();
+            assert_eq!(clipboard.current_text(), "");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_cmd_does_not_hang_when_grandchild_keeps_fds_open() {
+        let started = Instant::now();
+        // Simulate xclip / wl-copy forking a long-lived background daemon that inherits
+        // open stdout/stderr FDs while the parent exits 0 immediately.
+        run_clipboard_cmd(
+            "/bin/sh",
+            &["-c", "cat >/dev/null; (sleep 10) & exit 0"],
+            "copied-payload",
+        )
+        .expect("clipboard cmd must succeed promptly even with background grandchild");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "clipboard command hung for {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clipboard_cmd_kills_hung_process_on_timeout() {
+        let started = Instant::now();
+        let err = run_clipboard_cmd_with_timeout(
+            "/bin/sh",
+            &["-c", "sleep 10"],
+            "payload",
+            Duration::from_millis(60),
+        )
+        .expect_err("hung clipboard tool should time out");
+        assert!(err.message.contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]

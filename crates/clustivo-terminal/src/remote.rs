@@ -3,8 +3,8 @@
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use clustivo_types::{AppError, ErrorKind, TerminalSize};
@@ -13,9 +13,18 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::emulator::TerminalSession;
-use crate::transport::TerminalTransport;
+use crate::transport::{TerminalOutputSignal, TerminalTransport};
 
 const REMOTE_CHANNEL_CAPACITY: usize = 256;
+
+type CleanupCallback = Arc<Mutex<Option<Box<dyn FnOnce() + Send>>>>;
+
+fn run_cleanup_once(slot: &CleanupCallback) {
+    let cb = slot.lock().ok().and_then(|mut guard| guard.take());
+    if let Some(callback) = cb {
+        callback();
+    }
+}
 
 /// Races a future against a [`CancellationToken`] without requiring `tokio/macros`.
 async fn race_cancel<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F::Output> {
@@ -33,10 +42,12 @@ async fn race_cancel<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F:
 /// Adapter bridging arbitrary async byte streams (`AsyncRead` + `AsyncWrite`) and a resize
 /// channel into a thread-safe [`TerminalSession`].
 pub struct RemoteStreamTransport {
-    input_tx: mpsc::Sender<Vec<u8>>,
-    resize_tx: mpsc::Sender<TerminalSize>,
+    input_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    resize_tx: Mutex<Option<mpsc::Sender<TerminalSize>>>,
     cancel: CancellationToken,
     closed: Arc<AtomicBool>,
+    output_signal: Option<Arc<TerminalOutputSignal>>,
+    on_close: CleanupCallback,
 }
 
 impl std::fmt::Debug for RemoteStreamTransport {
@@ -54,8 +65,8 @@ impl RemoteStreamTransport {
     /// forwarded to `output_tx` so UI layers can schedule coalesced repaints.
     #[must_use]
     pub fn spawn<R, W>(
-        mut reader: R,
-        mut writer: W,
+        reader: R,
+        writer: W,
         resize_tx: mpsc::Sender<TerminalSize>,
         session: TerminalSession,
         output_tx: Option<mpsc::Sender<Vec<u8>>>,
@@ -65,23 +76,108 @@ impl RemoteStreamTransport {
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::spawn_internal(
+            reader, writer, resize_tx, session, output_tx, None, cancel, None,
+        )
+    }
+
+    /// Spawns background pump tasks with an optional `on_close` cleanup callback (e.g., to
+    /// abort an underlying `AttachedProcess` and resize task on close/EOF) (`CONC-05`).
+    #[must_use]
+    pub fn spawn_with_cleanup<R, W>(
+        reader: R,
+        writer: W,
+        resize_tx: mpsc::Sender<TerminalSize>,
+        session: TerminalSession,
+        output_tx: Option<mpsc::Sender<Vec<u8>>>,
+        cancel: CancellationToken,
+        on_close: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::spawn_internal(
+            reader, writer, resize_tx, session, output_tx, None, cancel, on_close,
+        )
+    }
+
+    /// Spawns background pump tasks notifying a coalescing [`TerminalOutputSignal`] (`CONC-19`)
+    /// and running an optional `on_close` cleanup callback on close/EOF (`CONC-05`).
+    #[must_use]
+    pub fn spawn_with_notify<R, W>(
+        reader: R,
+        writer: W,
+        resize_tx: mpsc::Sender<TerminalSize>,
+        session: TerminalSession,
+        output_signal: Arc<TerminalOutputSignal>,
+        cancel: CancellationToken,
+        on_close: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self::spawn_internal(
+            reader,
+            writer,
+            resize_tx,
+            session,
+            None,
+            Some(output_signal),
+            cancel,
+            on_close,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_internal<R, W>(
+        mut reader: R,
+        mut writer: W,
+        resize_tx: mpsc::Sender<TerminalSize>,
+        session: TerminalSession,
+        output_tx: Option<mpsc::Sender<Vec<u8>>>,
+        output_signal: Option<Arc<TerminalOutputSignal>>,
+        cancel: CancellationToken,
+        on_close: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(REMOTE_CHANNEL_CAPACITY);
         let closed = Arc::new(AtomicBool::new(false));
+        let on_close_arc: CleanupCallback = Arc::new(Mutex::new(on_close));
 
         let read_closed = Arc::clone(&closed);
         let read_cancel = cancel.clone();
+        let read_signal = output_signal.clone();
+        let read_cleanup = Arc::clone(&on_close_arc);
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
+            let mut missed_tx_notify = false;
             while let Some(res) = race_cancel(&read_cancel, reader.read(&mut buf)).await {
                 match res {
                     Ok(0) => break,
                     Ok(n) => {
                         let chunk = &buf[..n];
                         session.process_bytes(chunk);
-                        if let Some(tx) = &output_tx
-                            && let Err(err) = tx.try_send(chunk.to_vec())
-                        {
-                            tracing::trace!(error = %err, "remote output notification dropped");
+                        if let Some(sig) = &read_signal {
+                            sig.mark_dirty();
+                        }
+                        if let Some(tx) = &output_tx {
+                            match tx.try_send(chunk.to_vec()) {
+                                Ok(()) => missed_tx_notify = false,
+                                Err(mpsc::error::TrySendError::Full(_)) => {
+                                    missed_tx_notify = true;
+                                    tracing::trace!(
+                                        "remote output channel full; coalescing notification"
+                                    );
+                                }
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    missed_tx_notify = false;
+                                }
+                            }
                         }
                     }
                     Err(err) => {
@@ -90,34 +186,65 @@ impl RemoteStreamTransport {
                     }
                 }
             }
+            if missed_tx_notify
+                && !read_cancel.is_cancelled()
+                && let Some(tx) = &output_tx
+            {
+                drop(race_cancel(&read_cancel, tx.send(Vec::new())).await);
+            }
             read_closed.store(true, Ordering::Release);
             read_cancel.cancel();
+            if let Some(sig) = &read_signal {
+                sig.mark_closed();
+            }
+            run_cleanup_once(&read_cleanup);
         });
 
         let write_closed = Arc::clone(&closed);
         let write_cancel = cancel.clone();
+        let write_signal = output_signal.clone();
+        let write_cleanup = Arc::clone(&on_close_arc);
         tokio::spawn(async move {
             while let Some(Some(data)) = race_cancel(&write_cancel, input_rx.recv()).await {
-                if let Err(err) = writer.write_all(&data).await {
-                    tracing::debug!(error = %err, "remote terminal writer error");
-                    break;
+                match race_cancel(&write_cancel, writer.write_all(&data)).await {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        tracing::debug!(error = %err, "remote terminal writer error");
+                        write_cancel.cancel();
+                        break;
+                    }
+                    None => break,
                 }
-                if let Err(err) = writer.flush().await {
-                    tracing::debug!(error = %err, "remote terminal flush error");
-                    break;
+                match race_cancel(&write_cancel, writer.flush()).await {
+                    Some(Ok(())) => {}
+                    Some(Err(err)) => {
+                        tracing::debug!(error = %err, "remote terminal flush error");
+                        write_cancel.cancel();
+                        break;
+                    }
+                    None => break,
                 }
             }
-            if let Err(err) = writer.shutdown().await {
+            if !write_cancel.is_cancelled()
+                && let Some(Err(err)) = race_cancel(&write_cancel, writer.shutdown()).await
+            {
                 tracing::debug!(error = %err, "remote terminal writer shutdown failed");
             }
             write_closed.store(true, Ordering::Release);
+            write_cancel.cancel();
+            if let Some(sig) = &write_signal {
+                sig.mark_closed();
+            }
+            run_cleanup_once(&write_cleanup);
         });
 
         Self {
-            input_tx,
-            resize_tx,
+            input_tx: Mutex::new(Some(input_tx)),
+            resize_tx: Mutex::new(Some(resize_tx)),
             cancel,
             closed,
+            output_signal,
+            on_close: on_close_arc,
         }
     }
 }
@@ -130,7 +257,15 @@ impl TerminalTransport for RemoteStreamTransport {
                 "remote terminal stream is closed",
             ));
         }
-        self.input_tx.try_send(data.to_vec()).map_err(|err| {
+        let sender = {
+            let guard = self.input_tx.lock().map_err(|_| {
+                AppError::new(ErrorKind::Terminal, "remote terminal input mutex poisoned")
+            })?;
+            guard.clone().ok_or_else(|| {
+                AppError::new(ErrorKind::Terminal, "remote terminal stream is closed")
+            })?
+        };
+        sender.try_send(data.to_vec()).map_err(|err| {
             AppError::new(
                 ErrorKind::Terminal,
                 format!("remote terminal input channel failed: {err}"),
@@ -142,7 +277,10 @@ impl TerminalTransport for RemoteStreamTransport {
         if self.is_closed() {
             return Ok(());
         }
-        if let Err(err) = self.resize_tx.try_send(size) {
+        let sender = self.resize_tx.lock().ok().and_then(|guard| guard.clone());
+        if let Some(tx) = sender
+            && let Err(err) = tx.try_send(size)
+        {
             tracing::trace!(error = %err, "remote terminal resize notification dropped");
         }
         Ok(())
@@ -151,6 +289,16 @@ impl TerminalTransport for RemoteStreamTransport {
     fn close(&self) -> Result<(), AppError> {
         self.closed.store(true, Ordering::Release);
         self.cancel.cancel();
+        if let Ok(mut guard) = self.input_tx.lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = self.resize_tx.lock() {
+            drop(guard.take());
+        }
+        if let Some(sig) = &self.output_signal {
+            sig.mark_closed();
+        }
+        run_cleanup_once(&self.on_close);
         Ok(())
     }
 

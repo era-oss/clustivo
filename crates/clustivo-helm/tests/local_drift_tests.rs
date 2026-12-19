@@ -448,3 +448,38 @@ fn kustomize_and_helm_render_via_mock_binaries_with_spaces() {
         assert_eq!(helm_report.cluster_only_count, 1);
     });
 }
+
+#[cfg(unix)]
+#[test]
+fn helm_cli_timeout_aborts_pipe_readers_even_when_grandchild_holds_fds() {
+    use std::time::{Duration, Instant};
+
+    let root = TempDir::new("helm-timeout-grandchild");
+    let mock_helm = write_mock_script(
+        root.path(),
+        "mock-helm-grandchild",
+        // Spawn a background grandchild inheriting stdout/stderr, then exit immediately so
+        // `child.wait()` succeeds while `stdout_task` / `stderr_task` stay blocked until timeout.
+        "(sleep 10) &\nexit 0",
+    );
+
+    let cli =
+        clustivo_helm::HelmCli::with_binary(&mock_helm).with_timeout(Duration::from_millis(80));
+
+    let started = Instant::now();
+    block_on(async {
+        let err = cli
+            .version()
+            .await
+            .expect_err("command whose grandchild keeps pipes open must time out cleanly");
+        assert!(
+            err.to_string().contains("timed out"),
+            "unexpected error: {err}"
+        );
+    });
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "helm timeout hung for {:?}",
+        started.elapsed()
+    );
+}
