@@ -1,0 +1,485 @@
+//! Pure-Rust Base64, YAML (`serde-saphyr`), Secret encoding, metadata stripping, and RFC3339
+//! timestamp helpers for `clustivo-k8s`.
+
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use clustivo_types::{AppError, ErrorKind};
+use serde_json::{Map, Value};
+
+const B64_ENCODE_TABLE: &[u8; 64] =
+    b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Encodes raw bytes using standard RFC 4648 Base64 with `=` padding.
+#[must_use]
+pub fn base64_encode(input: &[u8]) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = if chunk.len() > 1 {
+            u32::from(chunk[1])
+        } else {
+            0
+        };
+        let b2 = if chunk.len() > 2 {
+            u32::from(chunk[2])
+        } else {
+            0
+        };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(B64_ENCODE_TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(B64_ENCODE_TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(B64_ENCODE_TABLE[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(B64_ENCODE_TABLE[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Decodes standard RFC 4648 Base64 (ignoring ASCII whitespace).
+pub fn base64_decode(input: &str) -> Result<Vec<u8>, AppError> {
+    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if filtered.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !filtered.len().is_multiple_of(4) {
+        return Err(AppError::validation(
+            "invalid base64 length (must be a multiple of 4)",
+        ));
+    }
+
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    for (idx, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
+        let is_last = (idx + 1) * 4 == filtered.len();
+        let v0 = decode_b64_char(chunk[0])?;
+        let v1 = decode_b64_char(chunk[1])?;
+        let p2 = chunk[2] == b'=';
+        let p3 = chunk[3] == b'=';
+
+        if (p2 || p3) && !is_last {
+            return Err(AppError::validation("unexpected base64 padding before end"));
+        }
+        if p2 && !p3 {
+            return Err(AppError::validation("invalid base64 padding sequence"));
+        }
+
+        let v2 = if p2 { 0 } else { decode_b64_char(chunk[2])? };
+        let v3 = if p3 { 0 } else { decode_b64_char(chunk[3])? };
+
+        let triple =
+            (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6) | u32::from(v3);
+
+        out.push(((triple >> 16) & 0xFF) as u8);
+        if !p2 {
+            out.push(((triple >> 8) & 0xFF) as u8);
+        }
+        if !p3 {
+            out.push((triple & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn decode_b64_char(byte: u8) -> Result<u8, AppError> {
+    match byte {
+        b'A'..=b'Z' => Ok(byte - b'A'),
+        b'a'..=b'z' => Ok(byte - b'a' + 26),
+        b'0'..=b'9' => Ok(byte - b'0' + 52),
+        b'+' | b'-' => Ok(62),
+        b'/' | b'_' => Ok(63),
+        other => Err(AppError::validation(format!(
+            "invalid base64 character `{}`",
+            other as char
+        ))),
+    }
+}
+
+/// Serializes any JSON value into clean Kubernetes YAML using `serde-saphyr`.
+pub fn json_to_yaml(value: &Value) -> Result<String, AppError> {
+    serde_saphyr::to_string(value).map_err(|err| {
+        AppError::new(
+            ErrorKind::Validation,
+            format!("YAML serialization failed: {err}"),
+        )
+    })
+}
+
+/// Parses one or more YAML documents (separated by `---`) into JSON values using `serde-saphyr`.
+pub fn parse_yaml_documents(yaml: &str) -> Result<Vec<Value>, AppError> {
+    let trimmed = yaml.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::validation("YAML input is empty"));
+    }
+    let docs: Vec<Value> = serde_saphyr::from_str_multiple(trimmed).map_err(|err| {
+        AppError::new(
+            ErrorKind::Validation,
+            format!("invalid YAML document: {err}"),
+        )
+    })?;
+    let non_null: Vec<Value> = docs.into_iter().filter(|v| !v.is_null()).collect();
+    if non_null.is_empty() {
+        return Err(AppError::validation("YAML contained no Kubernetes objects"));
+    }
+    Ok(non_null)
+}
+
+/// Removes `metadata.managedFields` from a Kubernetes JSON object in place.
+pub fn strip_managed_fields_in_place(value: &mut Value) {
+    if let Some(meta) = value.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("managedFields");
+    }
+}
+
+/// Strips volatile cluster-assigned fields (`managedFields`, `resourceVersion`, `uid`,
+/// `creationTimestamp`, `generation`, `selfLink`, and `status`) for clean semantic diffing.
+pub fn strip_volatile_metadata_in_place(value: &mut Value) {
+    if let Some(obj) = value.as_object_mut() {
+        obj.remove("status");
+        if let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.remove("managedFields");
+            meta.remove("resourceVersion");
+            meta.remove("uid");
+            meta.remove("creationTimestamp");
+            meta.remove("generation");
+            meta.remove("selfLink");
+            if let Some(ann) = meta.get_mut("annotations").and_then(Value::as_object_mut) {
+                ann.remove("kubectl.kubernetes.io/last-applied-configuration");
+            }
+        }
+    }
+}
+
+/// Decodes a Kubernetes `Secret` `.data` map from Base64 into UTF-8 strings (non-UTF-8 binary
+/// values are preserved as `<binary: N bytes>` with hex/base64 indicator so nothing panics).
+pub fn decode_secret_data_map(secret_json: &Value) -> Result<BTreeMap<String, String>, AppError> {
+    let mut decoded = BTreeMap::new();
+    if let Some(data_obj) = secret_json.get("data").and_then(Value::as_object) {
+        for (key, val) in data_obj {
+            if let Some(b64) = val.as_str() {
+                let raw = base64_decode(b64)?;
+                let text = match String::from_utf8(raw) {
+                    Ok(utf8) => utf8,
+                    Err(err) => {
+                        let len = err.into_bytes().len();
+                        format!("<binary:{len} bytes>")
+                    }
+                };
+                decoded.insert(key.clone(), text);
+            }
+        }
+    }
+    if let Some(string_data) = secret_json.get("stringData").and_then(Value::as_object) {
+        for (key, val) in string_data {
+            if let Some(s) = val.as_str() {
+                decoded.insert(key.clone(), s.to_owned());
+            }
+        }
+    }
+    Ok(decoded)
+}
+
+/// Builds a JSON Merge Patch updating Secret `.data` keys (encoding plain UTF-8 values to Base64)
+/// and setting any keys in `remove_keys` to `null` so Kubernetes deletes them in place.
+#[must_use]
+pub fn build_secret_data_patch(
+    updates: &BTreeMap<String, String>,
+    remove_keys: &[String],
+) -> Value {
+    let mut data_patch = Map::new();
+    for (k, v) in updates {
+        data_patch.insert(k.clone(), Value::String(base64_encode(v.as_bytes())));
+    }
+    for k in remove_keys {
+        data_patch.insert(k.clone(), Value::Null);
+    }
+    serde_json::json!({ "data": Value::Object(data_patch) })
+}
+
+/// Returns the current UNIX epoch time in milliseconds.
+#[must_use]
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
+}
+
+/// Formats a UNIX epoch millisecond timestamp as an RFC3339 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
+#[must_use]
+pub fn format_rfc3339_utc(epoch_ms: i64) -> String {
+    let total_secs = epoch_ms.div_euclid(1000);
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Parses an RFC3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff]Z` or `±HH:MM`) into epoch millis.
+#[must_use]
+pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
+    let s = input.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' || (bytes[10] != b'T' && bytes[10] != b't') {
+        return None;
+    }
+    if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+
+    let year: i64 = s[0..4].parse().ok()?;
+    let month: u32 = s[5..7].parse().ok()?;
+    let day: u32 = s[8..10].parse().ok()?;
+    let hour: i64 = s[11..13].parse().ok()?;
+    let minute: i64 = s[14..16].parse().ok()?;
+    let second: i64 = s[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = &s[19..];
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let frac = &after_dot[..frac_len];
+        if !frac.is_empty() {
+            let mut ms_str = frac.chars().take(3).collect::<String>();
+            while ms_str.len() < 3 {
+                ms_str.push('0');
+            }
+            millis = ms_str.parse().ok()?;
+        }
+        rest = &after_dot[frac_len..];
+    }
+
+    let tz_offset_secs: i64 = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else if rest.len() == 6
+        && (rest.starts_with('+') || rest.starts_with('-'))
+        && rest.as_bytes()[3] == b':'
+    {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let tz_h: i64 = rest[1..3].parse().ok()?;
+        let tz_m: i64 = rest[4..6].parse().ok()?;
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
+    Some(secs * 1000 + millis)
+}
+
+// Howard Hinnant's civil-from-days / days-from-civil algorithms (public domain).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Pure-Rust SHA-1 (RFC 3174) used solely by `fakekube` for the RFC 6455 WebSocket
+/// `Sec-WebSocket-Accept` handshake header.
+#[cfg(any(test, feature = "test-support"))]
+#[must_use]
+pub(crate) fn sha1_digest(data: &[u8]) -> [u8; 20] {
+    let mut h0: u32 = 0x6745_2301;
+    let mut h1: u32 = 0xEFCD_AB89;
+    let mut h2: u32 = 0x98BA_DCFE;
+    let mut h3: u32 = 0x1032_5476;
+    let mut h4: u32 = 0xC3D2_E1F0;
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity(data.len() + 72);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for block in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 80];
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+
+        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h0 = h0.wrapping_add(a);
+        h1 = h1.wrapping_add(b);
+        h2 = h2.wrapping_add(c);
+        h3 = h3.wrapping_add(d);
+        h4 = h4.wrapping_add(e);
+    }
+
+    let mut out = [0u8; 20];
+    out[0..4].copy_from_slice(&h0.to_be_bytes());
+    out[4..8].copy_from_slice(&h1.to_be_bytes());
+    out[8..12].copy_from_slice(&h2.to_be_bytes());
+    out[12..16].copy_from_slice(&h3.to_be_bytes());
+    out[16..20].copy_from_slice(&h4.to_be_bytes());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_round_trip() {
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"hello world!",
+            b"\x00\xFF\x80\x7F\x10\x20",
+        ] {
+            let enc = base64_encode(sample);
+            let dec = base64_decode(&enc).unwrap();
+            assert_eq!(dec, sample);
+        }
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_decode("Zm9v\nYmFy").unwrap(), b"foobar");
+    }
+
+    #[test]
+    fn secret_decode_and_patch_round_trip() {
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "db-creds", "namespace": "default" },
+            "data": {
+                "username": base64_encode(b"admin"),
+                "password": base64_encode(b"s3cr3t!"),
+                "binary": base64_encode(&[0xFF, 0xFE, 0x00])
+            }
+        });
+
+        let decoded = decode_secret_data_map(&secret).unwrap();
+        assert_eq!(decoded.get("username").map(String::as_str), Some("admin"));
+        assert_eq!(decoded.get("password").map(String::as_str), Some("s3cr3t!"));
+        assert_eq!(
+            decoded.get("binary").map(String::as_str),
+            Some("<binary:3 bytes>")
+        );
+
+        let mut updates = BTreeMap::new();
+        updates.insert("password".to_owned(), "new-pass".to_owned());
+        let patch = build_secret_data_patch(&updates, &["old_key".to_owned()]);
+        assert_eq!(
+            patch["data"]["password"].as_str(),
+            Some(base64_encode(b"new-pass").as_str())
+        );
+        assert!(patch["data"]["old_key"].is_null());
+    }
+
+    #[test]
+    fn rfc3339_round_trip() {
+        let ts = "2025-02-28T14:35:22Z";
+        let ms = parse_rfc3339_to_epoch_ms(ts).unwrap();
+        assert_eq!(format_rfc3339_utc(ms), ts);
+
+        let ms_frac = parse_rfc3339_to_epoch_ms("2025-02-28T14:35:22.450Z").unwrap();
+        assert_eq!(ms_frac - ms, 450);
+
+        let ms_tz = parse_rfc3339_to_epoch_ms("2025-02-28T16:35:22+02:00").unwrap();
+        assert_eq!(ms_tz, ms);
+    }
+
+    #[test]
+    fn sha1_matches_rfc6455_websocket_vector() {
+        let input = b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+        let accept = base64_encode(&sha1_digest(input));
+        assert_eq!(accept, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
+    }
+
+    #[test]
+    fn yaml_multi_doc_and_strip_managed_fields() {
+        let yaml = r"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cm-a
+  managedFields:
+    - manager: kubectl
+data:
+  k: v
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cm-b
+";
+        let mut docs = parse_yaml_documents(yaml).unwrap();
+        assert_eq!(docs.len(), 2);
+        strip_managed_fields_in_place(&mut docs[0]);
+        assert!(docs[0]["metadata"].get("managedFields").is_none());
+        let rendered = json_to_yaml(&docs[0]).unwrap();
+        assert!(rendered.contains("cm-a"));
+        assert!(!rendered.contains("managedFields"));
+    }
+}

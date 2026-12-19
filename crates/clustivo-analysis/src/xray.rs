@@ -1,0 +1,217 @@
+//! `kubectl-tree` / k9s XRay hierarchical tree builder from `ownerReferences` + selectors.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use clustivo_types::{ClusterSnapshot, HealthLevel, ObjectKey, ResourceRecord, XRayTreeNode};
+
+use crate::helpers::{all_resources, extract_workload_selector, object_node_id, owner_ref_tuples};
+
+/// Builds a cycle-safe `ownerReferences` + selector hierarchy tree with health rollups.
+#[must_use]
+pub fn build_xray_tree(
+    snapshot: &ClusterSnapshot,
+    namespace: Option<&str>,
+    root: Option<&ObjectKey>,
+) -> Vec<XRayTreeNode> {
+    let records: Vec<&ResourceRecord> = all_resources(snapshot)
+        .into_iter()
+        .filter(|r| match namespace {
+            Some(ns) => r.key.namespace.as_deref() == Some(ns) || r.key.namespace.is_none(),
+            None => true,
+        })
+        .collect();
+
+    if records.is_empty() {
+        return Vec::new();
+    }
+
+    let mut by_id: HashMap<String, &ResourceRecord> = HashMap::new();
+    let mut uid_to_id: HashMap<String, String> = HashMap::new();
+    let mut by_ns_kind_name: HashMap<(Option<String>, String, String), String> = HashMap::new();
+    let mut pods_by_ns: HashMap<Option<String>, Vec<(&ResourceRecord, String)>> = HashMap::new();
+
+    for rec in &records {
+        let id = object_node_id(&rec.key);
+        by_id.insert(id.clone(), *rec);
+        if !rec.key.uid.as_str().is_empty() {
+            uid_to_id.insert(rec.key.uid.as_str().to_owned(), id.clone());
+        }
+        by_ns_kind_name.insert(
+            (
+                rec.key.namespace.clone(),
+                rec.key.kind.kind.to_ascii_lowercase(),
+                rec.key.name.clone(),
+            ),
+            id.clone(),
+        );
+        if rec.key.kind.kind.eq_ignore_ascii_case("Pod") {
+            pods_by_ns
+                .entry(rec.key.namespace.clone())
+                .or_default()
+                .push((*rec, id));
+        }
+    }
+
+    // Build parent -> children adjacency list (preserving determinism with BTreeMap + Vec)
+    let mut children_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut has_parent: HashSet<String> = HashSet::new();
+
+    let mut link = |parent_id: &str, child_id: &str, mark_owned: bool| {
+        if parent_id == child_id {
+            return;
+        }
+        let list = children_map.entry(parent_id.to_owned()).or_default();
+        if !list.iter().any(|existing| existing == child_id) {
+            list.push(child_id.to_owned());
+        }
+        if mark_owned {
+            has_parent.insert(child_id.to_owned());
+        }
+    };
+
+    for rec in &records {
+        let child_id = object_node_id(&rec.key);
+
+        // 1. Explicit owner_uids
+        for owner_uid in &rec.owner_uids {
+            if let Some(pid) = uid_to_id.get(owner_uid.as_str()) {
+                link(pid, &child_id, true);
+            }
+        }
+        // 2. metadata.ownerReferences
+        for (uid, okind, oname) in owner_ref_tuples(rec) {
+            if let Some(pid) = uid_to_id.get(&uid) {
+                link(pid, &child_id, true);
+            } else if let Some(pid) =
+                by_ns_kind_name.get(&(rec.key.namespace.clone(), okind.to_ascii_lowercase(), oname))
+            {
+                link(pid, &child_id, true);
+            }
+        }
+
+        // 3. Service selector -> Pod (visual child without removing Pod from its owner if it has one)
+        if rec.key.kind.kind.eq_ignore_ascii_case("Service")
+            && let Some(sel) = extract_workload_selector(rec)
+            && !sel.is_empty()
+            && let Some(ns_pods) = pods_by_ns.get(&rec.key.namespace)
+        {
+            for (pod, pod_id) in ns_pods {
+                if sel.matches(&pod.labels) {
+                    link(&child_id, pod_id, false);
+                }
+            }
+        }
+    }
+
+    // Sort children deterministically by (kind, name, id)
+    for list in children_map.values_mut() {
+        list.sort_by(|a, b| {
+            let ra = by_id.get(a);
+            let rb = by_id.get(b);
+            match (ra, rb) {
+                (Some(a_rec), Some(b_rec)) => a_rec
+                    .key
+                    .kind
+                    .kind
+                    .cmp(&b_rec.key.kind.kind)
+                    .then_with(|| a_rec.key.name.cmp(&b_rec.key.name))
+                    .then_with(|| a.cmp(b)),
+                _ => a.cmp(b),
+            }
+        });
+    }
+
+    let root_ids: Vec<String> = if let Some(root_key) = root {
+        let rid = object_node_id(root_key);
+        if by_id.contains_key(&rid) {
+            vec![rid]
+        } else {
+            return Vec::new();
+        }
+    } else {
+        let mut roots: Vec<String> = by_id
+            .keys()
+            .filter(|id| !has_parent.contains(*id))
+            .cloned()
+            .collect();
+        roots.sort_by(|a, b| {
+            let ra = by_id.get(a);
+            let rb = by_id.get(b);
+            match (ra, rb) {
+                (Some(a_rec), Some(b_rec)) => a_rec
+                    .key
+                    .namespace
+                    .cmp(&b_rec.key.namespace)
+                    .then_with(|| a_rec.key.kind.kind.cmp(&b_rec.key.kind.kind))
+                    .then_with(|| a_rec.key.name.cmp(&b_rec.key.name))
+                    .then_with(|| a.cmp(b)),
+                _ => a.cmp(b),
+            }
+        });
+        roots
+    };
+
+    root_ids
+        .into_iter()
+        .filter_map(|rid| {
+            let mut active_path = HashSet::new();
+            build_node(&rid, &by_id, &children_map, &mut active_path, 0)
+        })
+        .collect()
+}
+
+fn build_node(
+    id: &str,
+    by_id: &HashMap<String, &ResourceRecord>,
+    children_map: &BTreeMap<String, Vec<String>>,
+    active_path: &mut HashSet<String>,
+    depth: usize,
+) -> Option<XRayTreeNode> {
+    if depth > 32 || !active_path.insert(id.to_owned()) {
+        return None;
+    }
+    let rec = by_id.get(id)?;
+
+    let mut children = Vec::new();
+    let mut rolled_health = rec.health;
+    if let Some(child_ids) = children_map.get(id) {
+        for cid in child_ids {
+            if let Some(child_node) = build_node(cid, by_id, children_map, active_path, depth + 1) {
+                rolled_health = worst_health(rolled_health, child_node.health);
+                children.push(child_node);
+            }
+        }
+    }
+
+    active_path.remove(id);
+
+    let status = if let Some(d) = &rec.derived_pod_health {
+        d.compact_label()
+    } else if !rec.status_phase.is_empty() {
+        rec.status_phase.clone()
+    } else {
+        "Unknown".to_owned()
+    };
+
+    Some(XRayTreeNode {
+        id: id.to_owned(),
+        key: rec.key.clone(),
+        label: format!("{}/{}", rec.key.kind.kind, rec.key.name),
+        status,
+        health: rolled_health,
+        children,
+    })
+}
+
+fn worst_health(a: HealthLevel, b: HealthLevel) -> HealthLevel {
+    fn rank(h: HealthLevel) -> u8 {
+        match h {
+            HealthLevel::Error => 4,
+            HealthLevel::Pending => 3,
+            HealthLevel::Warning => 2,
+            HealthLevel::Unknown => 1,
+            HealthLevel::Healthy => 0,
+        }
+    }
+    if rank(b) > rank(a) { b } else { a }
+}

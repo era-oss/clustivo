@@ -1,0 +1,620 @@
+//! Thread-safe `alacritty_terminal 0.26.0` VT100/xterm emulator wrapper, snapshot
+//! exporter, and keyboard-to-VT sequence encoder.
+
+use std::sync::{Arc, Mutex};
+
+use alacritty_terminal::event::{Event as AlacEvent, EventListener};
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::cell::Flags as CellFlags;
+use alacritty_terminal::term::{Config as TermConfig, Term, TermMode};
+use alacritty_terminal::vte::ansi::{Color as AlacColor, CursorShape, Processor};
+use clustivo_types::{TerminalSize, VtCell, VtCellFlags, VtColor, VtCursor, VtGridSnapshot};
+
+/// Default scrollback history lines retained per terminal session.
+pub const DEFAULT_SCROLLBACK_LINES: usize = 5_000;
+
+/// Cursor glyph shape reported in [`TerminalGridSnapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TerminalCursorShape {
+    #[default]
+    Block,
+    Underline,
+    Beam,
+    HollowBlock,
+    Hidden,
+}
+
+/// Active selection coordinates in viewport-relative `(col, row)` positions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub start_col: u16,
+    pub start_row: u16,
+    pub end_col: u16,
+    pub end_row: u16,
+}
+
+/// Rich render-ready grid snapshot extending [`VtGridSnapshot`] with cursor shape,
+/// selection bounds, scrollback metrics, and bracketed-paste mode.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TerminalGridSnapshot {
+    pub size: TerminalSize,
+    pub cursor_col: u16,
+    pub cursor_row: u16,
+    pub cursor_visible: bool,
+    pub cursor_shape: TerminalCursorShape,
+    pub title: String,
+    pub alt_screen: bool,
+    pub app_cursor: bool,
+    pub bracketed_paste: bool,
+    pub scrollback_len: usize,
+    pub display_offset: usize,
+    pub selection: Option<TerminalSelection>,
+    pub rows: Vec<Vec<VtCell>>,
+}
+
+impl TerminalGridSnapshot {
+    /// Converts into the compact wire-serializable [`VtGridSnapshot`] DTO.
+    #[must_use]
+    pub fn into_vt_snapshot(self) -> VtGridSnapshot {
+        VtGridSnapshot {
+            size: self.size,
+            cursor: VtCursor {
+                col: self.cursor_col,
+                row: self.cursor_row,
+                visible: self.cursor_visible,
+            },
+            title: self.title,
+            alt_screen: self.alt_screen,
+            rows: self.rows,
+        }
+    }
+
+    /// Returns a plain-text rendering of a single grid row (trailing spaces trimmed).
+    #[must_use]
+    pub fn row_text(&self, row: usize) -> String {
+        self.rows
+            .get(row)
+            .map(|cells| {
+                let s: String = cells.iter().map(|c| c.ch).collect();
+                s.trim_end().to_owned()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Keyboard modifier bitflags for [`encode_key`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub ctrl: bool,
+}
+
+/// Logical key pressed by the user for VT sequence encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalKey {
+    Char(char),
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    F(u8),
+}
+
+/// Encodes a [`TerminalKey`] + [`KeyModifiers`] chord into VT/xterm input bytes.
+#[must_use]
+pub fn encode_key(key: TerminalKey, mods: KeyModifiers, app_cursor: bool) -> Vec<u8> {
+    let mod_param = modifier_param(mods);
+
+    match key {
+        TerminalKey::Char(ch) => {
+            let mut out = Vec::new();
+            if mods.alt {
+                out.push(0x1b);
+            }
+            if mods.ctrl {
+                if let Some(ctrl_byte) = encode_ctrl_char(ch) {
+                    out.push(ctrl_byte);
+                } else {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                }
+            } else {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+            out
+        }
+        TerminalKey::Enter => {
+            if mods.alt {
+                b"\x1b\r".to_vec()
+            } else {
+                b"\r".to_vec()
+            }
+        }
+        TerminalKey::Backspace => {
+            if mods.alt {
+                b"\x1b\x7f".to_vec()
+            } else if mods.ctrl {
+                b"\x08".to_vec()
+            } else {
+                b"\x7f".to_vec()
+            }
+        }
+        TerminalKey::Tab => {
+            if mods.shift {
+                b"\x1b[Z".to_vec()
+            } else {
+                b"\t".to_vec()
+            }
+        }
+        TerminalKey::Escape => b"\x1b".to_vec(),
+        TerminalKey::Up => encode_cursor_key('A', mod_param, app_cursor),
+        TerminalKey::Down => encode_cursor_key('B', mod_param, app_cursor),
+        TerminalKey::Right => encode_cursor_key('C', mod_param, app_cursor),
+        TerminalKey::Left => encode_cursor_key('D', mod_param, app_cursor),
+        TerminalKey::Home => encode_cursor_key('H', mod_param, app_cursor),
+        TerminalKey::End => encode_cursor_key('F', mod_param, app_cursor),
+        TerminalKey::Insert => encode_tilde_key(2, mod_param),
+        TerminalKey::Delete => encode_tilde_key(3, mod_param),
+        TerminalKey::PageUp => encode_tilde_key(5, mod_param),
+        TerminalKey::PageDown => encode_tilde_key(6, mod_param),
+        TerminalKey::F(n) => encode_fn_key(n, mod_param),
+    }
+}
+
+/// Encodes pasted text, wrapping with DEC bracketed-paste markers (`ESC[200~` / `ESC[201~`)
+/// when `bracketed_paste_mode` is active.
+#[must_use]
+pub fn encode_bracketed_paste(text: &str, bracketed_paste_mode: bool) -> Vec<u8> {
+    if !bracketed_paste_mode {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len() + 12);
+    out.extend_from_slice(b"\x1b[200~");
+    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(b"\x1b[201~");
+    out
+}
+
+fn modifier_param(mods: KeyModifiers) -> u8 {
+    let mut val = 1u8;
+    if mods.shift {
+        val += 1;
+    }
+    if mods.alt {
+        val += 2;
+    }
+    if mods.ctrl {
+        val += 4;
+    }
+    val
+}
+
+fn encode_ctrl_char(ch: char) -> Option<u8> {
+    match ch {
+        'a'..='z' => Some((ch as u8) - b'a' + 1),
+        'A'..='Z' => Some((ch as u8) - b'A' + 1),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '/' | '7' => Some(0x1f),
+        '?' | '8' => Some(0x7f),
+        _ => None,
+    }
+}
+
+fn encode_cursor_key(final_ch: char, mod_param: u8, app_cursor: bool) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[1;{mod_param}{final_ch}").into_bytes()
+    } else if app_cursor {
+        format!("\x1bO{final_ch}").into_bytes()
+    } else {
+        format!("\x1b[{final_ch}").into_bytes()
+    }
+}
+
+fn encode_tilde_key(code: u8, mod_param: u8) -> Vec<u8> {
+    if mod_param > 1 {
+        format!("\x1b[{code};{mod_param}~").into_bytes()
+    } else {
+        format!("\x1b[{code}~").into_bytes()
+    }
+}
+
+fn encode_fn_key(n: u8, mod_param: u8) -> Vec<u8> {
+    match n {
+        1..=4 => {
+            let final_ch = match n {
+                1 => 'P',
+                2 => 'Q',
+                3 => 'R',
+                _ => 'S',
+            };
+            if mod_param > 1 {
+                format!("\x1b[1;{mod_param}{final_ch}").into_bytes()
+            } else {
+                format!("\x1bO{final_ch}").into_bytes()
+            }
+        }
+        5 => encode_tilde_key(15, mod_param),
+        6 => encode_tilde_key(17, mod_param),
+        7 => encode_tilde_key(18, mod_param),
+        8 => encode_tilde_key(19, mod_param),
+        9 => encode_tilde_key(20, mod_param),
+        10 => encode_tilde_key(21, mod_param),
+        11 => encode_tilde_key(23, mod_param),
+        12 => encode_tilde_key(24, mod_param),
+        _ => Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TermSizeDims {
+    cols: usize,
+    rows: usize,
+}
+
+impl TermSizeDims {
+    fn from_terminal_size(size: TerminalSize) -> Self {
+        Self {
+            cols: usize::from(size.cols.max(1)),
+            rows: usize::from(size.rows.max(1)),
+        }
+    }
+}
+
+impl Dimensions for TermSizeDims {
+    fn total_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn screen_lines(&self) -> usize {
+        self.rows
+    }
+
+    fn columns(&self) -> usize {
+        self.cols
+    }
+}
+
+#[derive(Clone, Default)]
+struct EventState {
+    title: String,
+    pty_writes: Vec<Vec<u8>>,
+    bell_count: u64,
+    exited: bool,
+}
+
+#[derive(Clone, Default)]
+struct CapturingEventProxy {
+    state: Arc<Mutex<EventState>>,
+}
+
+impl EventListener for CapturingEventProxy {
+    fn send_event(&self, event: AlacEvent) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        match event {
+            AlacEvent::Title(title) => state.title = title,
+            AlacEvent::ResetTitle => state.title.clear(),
+            AlacEvent::PtyWrite(text) => state.pty_writes.push(text.into_bytes()),
+            AlacEvent::Bell => state.bell_count += 1,
+            AlacEvent::Exit => state.exited = true,
+            _ => {}
+        }
+    }
+}
+
+struct EmulatorInner {
+    term: Term<CapturingEventProxy>,
+    processor: Processor,
+    size: TerminalSize,
+    events: Arc<Mutex<EventState>>,
+}
+
+/// Thread-safe terminal emulator backed by `alacritty_terminal 0.26.0`.
+#[derive(Clone)]
+pub struct TerminalSession {
+    inner: Arc<Mutex<EmulatorInner>>,
+}
+
+impl std::fmt::Debug for TerminalSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let snap = self.snapshot();
+        f.debug_struct("TerminalSession")
+            .field("size", &snap.size)
+            .field("title", &snap.title)
+            .field("alt_screen", &snap.alt_screen)
+            .finish()
+    }
+}
+
+impl TerminalSession {
+    /// Creates a new terminal emulator session with the given viewport dimensions.
+    #[must_use]
+    pub fn new(size: TerminalSize) -> Self {
+        Self::with_scrollback(size, DEFAULT_SCROLLBACK_LINES)
+    }
+
+    /// Creates a new terminal emulator session with an explicit scrollback line cap.
+    #[must_use]
+    pub fn with_scrollback(size: TerminalSize, scrolling_history: usize) -> Self {
+        let normalized = TerminalSize {
+            cols: size.cols.max(1),
+            rows: size.rows.max(1),
+        };
+        let events = Arc::new(Mutex::new(EventState::default()));
+        let proxy = CapturingEventProxy {
+            state: Arc::clone(&events),
+        };
+        let config = TermConfig {
+            scrolling_history,
+            ..TermConfig::default()
+        };
+        let dims = TermSizeDims::from_terminal_size(normalized);
+        let term = Term::new(config, &dims, proxy);
+        Self {
+            inner: Arc::new(Mutex::new(EmulatorInner {
+                term,
+                processor: Processor::new(),
+                size: normalized,
+                events,
+            })),
+        }
+    }
+
+    /// Feeds raw VT/ANSI output bytes into the emulator state machine.
+    pub fn process_bytes(&self, bytes: &[u8]) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let EmulatorInner {
+                term, processor, ..
+            } = &mut *inner;
+            processor.advance(term, bytes);
+        }
+    }
+
+    /// Resizes the emulator grid cleanly.
+    pub fn resize(&self, size: TerminalSize) {
+        let normalized = TerminalSize {
+            cols: size.cols.max(1),
+            rows: size.rows.max(1),
+        };
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.size = normalized;
+            inner
+                .term
+                .resize(TermSizeDims::from_terminal_size(normalized));
+        }
+    }
+
+    /// Scrolls the viewport relative to scrollback (`> 0` scrolls up into history).
+    pub fn scroll_display(&self, delta_lines: i32) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.term.scroll_display(Scroll::Delta(delta_lines));
+        }
+    }
+
+    /// Resets viewport scrollback offset to the live bottom row.
+    pub fn scroll_to_bottom(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.term.scroll_display(Scroll::Bottom);
+        }
+    }
+
+    /// Starts or updates a simple character selection using viewport `(col, row)` coordinates.
+    pub fn set_selection(&self, start_col: u16, start_row: u16, end_col: u16, end_row: u16) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let offset = i32::try_from(inner.term.grid().display_offset()).unwrap_or(0);
+            let start = Point::new(
+                Line(i32::from(start_row) - offset),
+                Column(usize::from(start_col)),
+            );
+            let end = Point::new(
+                Line(i32::from(end_row) - offset),
+                Column(usize::from(end_col)),
+            );
+            let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+            sel.update(end, Side::Right);
+            inner.term.selection = Some(sel);
+        }
+    }
+
+    /// Clears any active selection.
+    pub fn clear_selection(&self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.term.selection = None;
+        }
+    }
+
+    /// Extracts the currently selected text, if any.
+    #[must_use]
+    pub fn selection_text(&self) -> Option<String> {
+        self.inner.lock().ok()?.term.selection_to_string()
+    }
+
+    /// Returns whether bracketed paste mode (`CSI ?2004h`) is currently enabled.
+    #[must_use]
+    pub fn bracketed_paste_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.term.mode().contains(TermMode::BRACKETED_PASTE))
+    }
+
+    /// Returns whether application cursor key mode (`DECCKM`) is currently enabled.
+    #[must_use]
+    pub fn app_cursor_enabled(&self) -> bool {
+        self.inner
+            .lock()
+            .ok()
+            .is_some_and(|inner| inner.term.mode().contains(TermMode::APP_CURSOR))
+    }
+
+    /// Encodes a key press respecting the terminal's current `DECCKM` mode.
+    #[must_use]
+    pub fn encode_key(&self, key: TerminalKey, mods: KeyModifiers) -> Vec<u8> {
+        encode_key(key, mods, self.app_cursor_enabled())
+    }
+
+    /// Encodes pasted text respecting the terminal's current bracketed-paste mode.
+    #[must_use]
+    pub fn encode_paste(&self, text: &str) -> Vec<u8> {
+        encode_bracketed_paste(text, self.bracketed_paste_enabled())
+    }
+
+    /// Drains any response bytes emitted by the emulator (e.g., DSR cursor-position replies).
+    #[must_use]
+    pub fn drain_pty_writes(&self) -> Vec<Vec<u8>> {
+        let Ok(inner) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let Ok(mut events) = inner.events.lock() else {
+            return Vec::new();
+        };
+        std::mem::take(&mut events.pty_writes)
+    }
+
+    /// Exports a rich render-ready [`TerminalGridSnapshot`].
+    #[must_use]
+    pub fn snapshot(&self) -> TerminalGridSnapshot {
+        let Ok(inner) = self.inner.lock() else {
+            return TerminalGridSnapshot::default();
+        };
+        let grid = inner.term.grid();
+        let cols = usize::from(inner.size.cols);
+        let rows_count = usize::from(inner.size.rows);
+        let display_offset = grid.display_offset();
+        let scrollback_len = grid.history_size();
+        let mode = inner.term.mode();
+
+        let mut rows = Vec::with_capacity(rows_count);
+        for row_idx in 0..rows_count {
+            let line_idx = Line(
+                i32::try_from(row_idx).unwrap_or(0) - i32::try_from(display_offset).unwrap_or(0),
+            );
+            let mut row = Vec::with_capacity(cols);
+            for col_idx in 0..cols {
+                let point = Point::new(line_idx, Column(col_idx));
+                let cell = &grid[point];
+                row.push(VtCell {
+                    ch: cell.c,
+                    fg: map_color(cell.fg, true),
+                    bg: map_color(cell.bg, false),
+                    flags: map_flags(cell.flags),
+                });
+            }
+            rows.push(row);
+        }
+
+        let cursor_point = inner.term.renderable_content().cursor.point;
+        let cursor_shape = map_cursor_shape(inner.term.renderable_content().cursor.shape);
+        let cursor_col = u16::try_from(cursor_point.column.0).unwrap_or(0);
+        let cursor_row = u16::try_from(
+            (cursor_point.line.0 + i32::try_from(display_offset).unwrap_or(0)).max(0),
+        )
+        .unwrap_or(0);
+
+        let selection = inner
+            .term
+            .selection
+            .as_ref()
+            .and_then(|sel| sel.to_range(&inner.term))
+            .map(|range| {
+                let off = i32::try_from(display_offset).unwrap_or(0);
+                TerminalSelection {
+                    start_col: u16::try_from(range.start.column.0).unwrap_or(0),
+                    start_row: u16::try_from((range.start.line.0 + off).max(0)).unwrap_or(0),
+                    end_col: u16::try_from(range.end.column.0).unwrap_or(0),
+                    end_row: u16::try_from((range.end.line.0 + off).max(0)).unwrap_or(0),
+                }
+            });
+
+        let title = inner
+            .events
+            .lock()
+            .map(|ev| ev.title.clone())
+            .unwrap_or_default();
+
+        TerminalGridSnapshot {
+            size: inner.size,
+            cursor_col,
+            cursor_row,
+            cursor_visible: mode.contains(TermMode::SHOW_CURSOR)
+                && cursor_shape != TerminalCursorShape::Hidden,
+            cursor_shape,
+            title,
+            alt_screen: mode.contains(TermMode::ALT_SCREEN),
+            app_cursor: mode.contains(TermMode::APP_CURSOR),
+            bracketed_paste: mode.contains(TermMode::BRACKETED_PASTE),
+            scrollback_len,
+            display_offset,
+            selection,
+            rows,
+        }
+    }
+
+    /// Exports the compact [`VtGridSnapshot`] DTO suitable for `CoreEvent::TerminalFrameUpdated`.
+    #[must_use]
+    pub fn vt_snapshot(&self) -> VtGridSnapshot {
+        self.snapshot().into_vt_snapshot()
+    }
+}
+
+fn map_color(color: AlacColor, is_fg: bool) -> VtColor {
+    match color {
+        AlacColor::Named(named) => {
+            let idx = named as u8;
+            if idx < 16 {
+                VtColor::Indexed(idx)
+            } else if is_fg {
+                VtColor::DefaultFg
+            } else {
+                VtColor::DefaultBg
+            }
+        }
+        AlacColor::Indexed(idx) => VtColor::Indexed(idx),
+        AlacColor::Spec(rgb) => VtColor::Rgb([rgb.r, rgb.g, rgb.b]),
+    }
+}
+
+fn map_flags(flags: CellFlags) -> VtCellFlags {
+    VtCellFlags {
+        bold: flags.contains(CellFlags::BOLD),
+        dim: flags.contains(CellFlags::DIM),
+        italic: flags.contains(CellFlags::ITALIC),
+        underline: flags.intersects(
+            CellFlags::UNDERLINE
+                | CellFlags::DOUBLE_UNDERLINE
+                | CellFlags::UNDERCURL
+                | CellFlags::DOTTED_UNDERLINE
+                | CellFlags::DASHED_UNDERLINE,
+        ),
+        inverse: flags.contains(CellFlags::INVERSE),
+    }
+}
+
+fn map_cursor_shape(shape: CursorShape) -> TerminalCursorShape {
+    match shape {
+        CursorShape::Block => TerminalCursorShape::Block,
+        CursorShape::Underline => TerminalCursorShape::Underline,
+        CursorShape::Beam => TerminalCursorShape::Beam,
+        CursorShape::HollowBlock => TerminalCursorShape::HollowBlock,
+        CursorShape::Hidden => TerminalCursorShape::Hidden,
+    }
+}

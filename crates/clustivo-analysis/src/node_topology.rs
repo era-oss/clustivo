@@ -1,0 +1,377 @@
+//! Node Topology grouping engine: `Region -> Zone -> Node -> Pods` with
+//! allocatable vs requested vs actual CPU/Mem/Pod/GPU/DRA ratios.
+
+use std::collections::BTreeMap;
+
+use clustivo_types::{
+    ClusterId, ClusterSnapshot, CpuMillicores, HealthLevel, MemoryBytes, ObjectKey, ResourceRecord,
+};
+use serde_json::Value;
+
+use crate::helpers::{json_at, json_str, json_u64, resources_of_kind};
+
+/// Allocatable vs requested vs actual utilization ratio for a scalar resource.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ResourceRatio {
+    pub allocatable: u64,
+    pub requested: u64,
+    pub actual: Option<u64>,
+    /// `requested / allocatable` clamped to `0.0..=1.0` (or `> 1.0` if overcommitted).
+    pub requested_ratio: f32,
+    /// `actual / allocatable` when actual metrics are present.
+    pub actual_ratio: Option<f32>,
+}
+
+impl ResourceRatio {
+    fn compute(allocatable: u64, requested: u64, actual: Option<u64>) -> Self {
+        let requested_ratio = if allocatable > 0 {
+            requested as f32 / allocatable as f32
+        } else {
+            0.0
+        };
+        let actual_ratio = actual.map(|a| {
+            if allocatable > 0 {
+                a as f32 / allocatable as f32
+            } else {
+                0.0
+            }
+        });
+        Self {
+            allocatable,
+            requested,
+            actual,
+            requested_ratio,
+            actual_ratio,
+        }
+    }
+}
+
+/// Compact Pod representation inside a [`NodeTopologyCard`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodePodSummary {
+    pub key: ObjectKey,
+    pub status: String,
+    pub health: HealthLevel,
+    pub cpu_request_m: u64,
+    pub mem_request_bytes: u64,
+    pub gpu_request: u32,
+}
+
+/// Aggregated Node card inside a availability Zone group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeTopologyCard {
+    pub key: ObjectKey,
+    pub node_name: String,
+    pub node_pool: String,
+    pub health: HealthLevel,
+    pub status: String,
+    pub schedulable: bool,
+    pub roles: Vec<String>,
+    pub taints: Vec<String>,
+    pub cpu: ResourceRatio,
+    pub memory: ResourceRatio,
+    pub pods_ratio: ResourceRatio,
+    pub gpu_allocatable: u32,
+    pub gpu_requested: u32,
+    pub dra_slices: u32,
+    pub dra_devices: u32,
+    pub pods: Vec<NodePodSummary>,
+}
+
+/// Availability zone containing Node cards.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ZoneTopologyGroup {
+    pub zone: String,
+    pub nodes: Vec<NodeTopologyCard>,
+}
+
+/// Cloud region containing availability Zone groups.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RegionTopologyGroup {
+    pub region: String,
+    pub zones: Vec<ZoneTopologyGroup>,
+}
+
+/// Full `Region -> Zone -> Node -> Pods` hierarchy for a cluster.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct NodeTopology {
+    pub cluster_id: ClusterId,
+    pub regions: Vec<RegionTopologyGroup>,
+    pub total_nodes: usize,
+    pub total_pods: usize,
+    pub total_gpus: u32,
+    pub total_dra_devices: u32,
+}
+
+/// Builds a hierarchical `Region -> Zone -> Node -> Pods` topology view from `snapshot`.
+#[must_use]
+pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
+    let nodes = resources_of_kind(snapshot, "Node");
+    let pods = resources_of_kind(snapshot, "Pod");
+    let dra_slices = resources_of_kind(snapshot, "ResourceSlice");
+
+    // Index pods by node_name
+    let mut pods_by_node: BTreeMap<String, Vec<&ResourceRecord>> = BTreeMap::new();
+    for pod in pods {
+        let nn = pod
+            .node_name
+            .clone()
+            .or_else(|| {
+                pod.summary_json
+                    .as_ref()
+                    .and_then(|j| json_str(j, &["spec", "nodeName"]).map(str::to_owned))
+            })
+            .unwrap_or_default();
+        if !nn.is_empty() {
+            pods_by_node.entry(nn).or_default().push(pod);
+        }
+    }
+
+    // Index DRA ResourceSlices by nodeName
+    let mut dra_by_node: BTreeMap<String, (u32, u32)> = BTreeMap::new(); // (slice_count, device_count)
+    for slice in dra_slices {
+        if let Some(j) = slice.summary_json.as_ref()
+            && let Some(nn) = json_str(j, &["spec", "nodeName"])
+        {
+            let dev_count = json_at(j, &["spec", "devices"])
+                .and_then(Value::as_array)
+                .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX));
+            let entry = dra_by_node.entry(nn.to_owned()).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.saturating_add(dev_count);
+        }
+    }
+
+    // Region -> Zone -> Vec<NodeTopologyCard>
+    let mut tree: BTreeMap<String, BTreeMap<String, Vec<NodeTopologyCard>>> = BTreeMap::new();
+    let mut total_pods = 0usize;
+    let mut total_gpus = 0u32;
+    let mut total_dra_devices = 0u32;
+
+    for node in &nodes {
+        let region = node
+            .labels
+            .get("topology.kubernetes.io/region")
+            .or_else(|| node.labels.get("failure-domain.beta.kubernetes.io/region"))
+            .cloned()
+            .unwrap_or_else(|| "unknown-region".to_owned());
+        let zone = node
+            .labels
+            .get("topology.kubernetes.io/zone")
+            .or_else(|| node.labels.get("failure-domain.beta.kubernetes.io/zone"))
+            .cloned()
+            .unwrap_or_else(|| "unknown-zone".to_owned());
+
+        let node_pool = detect_node_pool(node);
+        let roles = extract_node_roles(node);
+        let taints = extract_node_taints(node);
+        let schedulable = !node
+            .summary_json
+            .as_ref()
+            .and_then(|j| json_at(j, &["spec", "unschedulable"]).and_then(Value::as_bool))
+            .unwrap_or(false)
+            && !node.status_phase.contains("SchedulingDisabled");
+
+        let (cpu_alloc, mem_alloc, pod_alloc, gpu_alloc) = extract_node_allocatable(node);
+        let node_pods = pods_by_node
+            .get(&node.key.name)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let mut cpu_req_sum = 0u64;
+        let mut mem_req_sum = 0u64;
+        let mut gpu_req_sum = 0u32;
+        let mut pod_summaries = Vec::with_capacity(node_pods.len());
+
+        for p in node_pods {
+            let cpu_req = p.cpu_request_m.unwrap_or(0);
+            let mem_req = p.mem_request_bytes.unwrap_or(0);
+            let gpu_req = extract_pod_gpu_request(p);
+            cpu_req_sum = cpu_req_sum.saturating_add(cpu_req);
+            mem_req_sum = mem_req_sum.saturating_add(mem_req);
+            gpu_req_sum = gpu_req_sum.saturating_add(gpu_req);
+
+            pod_summaries.push(NodePodSummary {
+                key: p.key.clone(),
+                status: p.status_phase.clone(),
+                health: p.health,
+                cpu_request_m: cpu_req,
+                mem_request_bytes: mem_req,
+                gpu_request: gpu_req,
+            });
+        }
+        pod_summaries.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+
+        let (dra_slice_cnt, dra_dev_cnt) =
+            dra_by_node.get(&node.key.name).copied().unwrap_or((0, 0));
+
+        total_pods += pod_summaries.len();
+        total_gpus = total_gpus.saturating_add(gpu_alloc);
+        total_dra_devices = total_dra_devices.saturating_add(dra_dev_cnt);
+
+        let card = NodeTopologyCard {
+            key: node.key.clone(),
+            node_name: node.key.name.clone(),
+            node_pool,
+            health: node.health,
+            status: node.status_phase.clone(),
+            schedulable,
+            roles,
+            taints,
+            cpu: ResourceRatio::compute(cpu_alloc, cpu_req_sum, node.cpu_usage_m),
+            memory: ResourceRatio::compute(mem_alloc, mem_req_sum, node.mem_usage_bytes),
+            pods_ratio: ResourceRatio::compute(
+                u64::from(pod_alloc),
+                node_pods.len() as u64,
+                Some(node_pods.len() as u64),
+            ),
+            gpu_allocatable: gpu_alloc,
+            gpu_requested: gpu_req_sum,
+            dra_slices: dra_slice_cnt,
+            dra_devices: dra_dev_cnt,
+            pods: pod_summaries,
+        };
+
+        tree.entry(region)
+            .or_default()
+            .entry(zone)
+            .or_default()
+            .push(card);
+    }
+
+    let regions = tree
+        .into_iter()
+        .map(|(region, zones_map)| {
+            let zones = zones_map
+                .into_iter()
+                .map(|(zone, mut zone_nodes)| {
+                    zone_nodes.sort_by(|a, b| a.node_name.cmp(&b.node_name));
+                    ZoneTopologyGroup {
+                        zone,
+                        nodes: zone_nodes,
+                    }
+                })
+                .collect();
+            RegionTopologyGroup { region, zones }
+        })
+        .collect();
+
+    NodeTopology {
+        cluster_id: snapshot.cluster_id.clone(),
+        regions,
+        total_nodes: nodes.len(),
+        total_pods,
+        total_gpus,
+        total_dra_devices,
+    }
+}
+
+pub(crate) fn detect_node_pool(node: &ResourceRecord) -> String {
+    for key in [
+        "eks.amazonaws.com/nodegroup",
+        "karpenter.sh/nodepool",
+        "cloud.google.com/gke-nodepool",
+        "kubernetes.azure.com/agentpool",
+        "node.clustivo.io/pool",
+    ] {
+        if let Some(val) = node.labels.get(key)
+            && !val.is_empty()
+        {
+            return val.clone();
+        }
+    }
+    "default-pool".to_owned()
+}
+
+fn extract_node_roles(node: &ResourceRecord) -> Vec<String> {
+    let mut roles = Vec::new();
+    for k in node.labels.keys() {
+        if let Some(role) = k.strip_prefix("node-role.kubernetes.io/")
+            && !role.is_empty()
+        {
+            roles.push(role.to_owned());
+        }
+    }
+    roles.sort();
+    roles
+}
+
+fn extract_node_taints(node: &ResourceRecord) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(taints) = node
+        .summary_json
+        .as_ref()
+        .and_then(|j| json_at(j, &["spec", "taints"]))
+        .and_then(Value::as_array)
+    {
+        for t in taints {
+            let key = t.get("key").and_then(Value::as_str).unwrap_or("");
+            let effect = t.get("effect").and_then(Value::as_str).unwrap_or("");
+            if !key.is_empty() {
+                out.push(format!("{key}:{effect}"));
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn extract_node_allocatable(node: &ResourceRecord) -> (u64, u64, u32, u32) {
+    let mut cpu = node.cpu_limit_m.unwrap_or(0);
+    let mut mem = node.mem_limit_bytes.unwrap_or(0);
+    let mut pods = 110u32;
+    let mut gpus = 0u32;
+
+    if let Some(alloc) = node
+        .summary_json
+        .as_ref()
+        .and_then(|j| json_at(j, &["status", "allocatable"]))
+    {
+        if cpu == 0
+            && let Some(s) = alloc.get("cpu").and_then(Value::as_str)
+            && let Ok(parsed) = CpuMillicores::parse_k8s(s)
+        {
+            cpu = parsed.as_millicores();
+        }
+        if mem == 0
+            && let Some(s) = alloc.get("memory").and_then(Value::as_str)
+            && let Ok(parsed) = MemoryBytes::parse_k8s(s)
+        {
+            mem = parsed.as_bytes();
+        }
+        if let Some(p) = json_u64(alloc, &["pods"]) {
+            pods = u32::try_from(p).unwrap_or(u32::MAX);
+        }
+        for gpu_key in ["nvidia.com/gpu", "amd.com/gpu", "google.com/tpu"] {
+            if let Some(g) = json_u64(alloc, &[gpu_key]) {
+                gpus = gpus.saturating_add(u32::try_from(g).unwrap_or(u32::MAX));
+            }
+        }
+    }
+
+    (cpu, mem, pods, gpus)
+}
+
+pub(crate) fn extract_pod_gpu_request(pod: &ResourceRecord) -> u32 {
+    let mut total = 0u32;
+    if let Some(containers) = pod
+        .summary_json
+        .as_ref()
+        .and_then(|j| json_at(j, &["spec", "containers"]))
+        .and_then(Value::as_array)
+    {
+        for c in containers {
+            for gpu_key in ["nvidia.com/gpu", "amd.com/gpu", "google.com/tpu"] {
+                if let Some(g) = json_at(c, &["resources", "requests", gpu_key])
+                    .or_else(|| json_at(c, &["resources", "limits", gpu_key]))
+                {
+                    let val = g
+                        .as_u64()
+                        .or_else(|| g.as_str().and_then(|s| s.parse::<u64>().ok()))
+                        .unwrap_or(0);
+                    total = total.saturating_add(u32::try_from(val).unwrap_or(u32::MAX));
+                }
+            }
+        }
+    }
+    total
+}

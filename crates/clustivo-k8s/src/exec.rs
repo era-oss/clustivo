@@ -1,0 +1,444 @@
+//! Pod `exec` / `attach` WebSocket stream wrapper (bidirectional stdin/stdout/stderr +
+//! terminal resize channel) and ephemeral/node debug pod helpers.
+
+use clustivo_types::{AppError, TerminalSize};
+use futures_util::SinkExt;
+use k8s_openapi::api::core::v1::Pod;
+use kube::Client;
+use kube::api::{
+    Api, AttachParams, AttachedProcess, DeleteParams, Patch, PatchParams, PostParams,
+    TerminalSize as KubeTerminalSize,
+};
+use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, SimplexStream, WriteHalf};
+use tokio::sync::mpsc;
+
+use crate::error::map_kube_error;
+
+/// Label applied to all Clustivo-spawned ephemeral node debug pods so they are easily identified
+/// and cleaned up on session close.
+pub const DEBUG_POD_MANAGED_LABEL_KEY: &str = "app.kubernetes.io/managed-by";
+pub const DEBUG_POD_MANAGED_LABEL_VALUE: &str = "clustivo";
+
+/// Active bidirectional Pod `exec` or `attach` WebSocket session backed by [`AttachedProcess`].
+pub struct PodExecSession {
+    attached: AttachedProcess,
+    resize_tx: Option<mpsc::Sender<TerminalSize>>,
+    resize_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for PodExecSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PodExecSession")
+            .field("has_resize", &self.resize_tx.is_some())
+            .finish()
+    }
+}
+
+impl PodExecSession {
+    fn from_attached(mut attached: AttachedProcess) -> Self {
+        let (resize_tx, resize_task) = if let Some(mut kube_tx) = attached.terminal_size() {
+            let (tx, mut rx) = mpsc::channel::<TerminalSize>(16);
+            let task = tokio::spawn(async move {
+                while let Some(size) = rx.recv().await {
+                    let kube_size = KubeTerminalSize {
+                        width: size.cols,
+                        height: size.rows,
+                    };
+                    if kube_tx.send(kube_size).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            (Some(tx), Some(task))
+        } else {
+            (None, None)
+        };
+
+        Self {
+            attached,
+            resize_tx,
+            resize_task,
+        }
+    }
+
+    /// Takes the async `stdin` writer for sending bytes into the remote container.
+    pub fn take_stdin(&mut self) -> Option<WriteHalf<SimplexStream>> {
+        self.attached.stdin()
+    }
+
+    /// Takes the async `stdout` reader for streaming container stdout bytes.
+    pub fn take_stdout(&mut self) -> Option<ReadHalf<SimplexStream>> {
+        self.attached.stdout()
+    }
+
+    /// Takes the async `stderr` reader (available when `tty = false`).
+    pub fn take_stderr(&mut self) -> Option<ReadHalf<SimplexStream>> {
+        self.attached.stderr()
+    }
+
+    /// Returns a cloneable Tokio [`mpsc::Sender<TerminalSize>`] for forwarding TTY resize events.
+    #[must_use]
+    pub fn resize_sender(&self) -> Option<mpsc::Sender<TerminalSize>> {
+        self.resize_tx.clone()
+    }
+
+    /// Convenience helper sending a single TTY resize event over the WebSocket resize channel.
+    pub async fn resize(&self, size: TerminalSize) -> Result<(), AppError> {
+        let Some(tx) = &self.resize_tx else {
+            return Err(AppError::validation(
+                "terminal resize is only available for TTY exec/attach sessions",
+            ));
+        };
+        tx.send(size)
+            .await
+            .map_err(|_| AppError::internal("terminal resize channel closed"))
+    }
+
+    /// Aborts the underlying WebSocket pump immediately.
+    pub fn abort(&self) {
+        self.attached.abort();
+        if let Some(task) = &self.resize_task {
+            task.abort();
+        }
+    }
+
+    /// Waits cleanly for the remote process to terminate and returns its status message (if any).
+    pub async fn join(mut self) -> Result<Option<String>, AppError> {
+        let status_fut = self.attached.take_status();
+        drop(self.resize_tx.take());
+        if let Some(task) = self.resize_task.take() {
+            task.abort();
+        }
+        self.attached
+            .join()
+            .await
+            .map_err(|err| AppError::internal(format!("remote exec session error: {err}")))?;
+        let status_msg = match status_fut {
+            Some(fut) => fut.await.map(|s| {
+                s.message
+                    .or(s.status)
+                    .unwrap_or_else(|| "Success".to_owned())
+            }),
+            None => None,
+        };
+        Ok(status_msg)
+    }
+
+    /// Splits into concrete `AsyncWrite` stdin, `AsyncRead` stdout, optional `AsyncRead` stderr,
+    /// and optional resize sender so Layer 2 (`clustivo-core`) can bridge into `clustivo-terminal`.
+    pub fn into_io_parts(mut self) -> PodExecIoParts {
+        let stdin = self
+            .attached
+            .stdin()
+            .map(|w| Box::new(w) as Box<dyn AsyncWrite + Unpin + Send>);
+        let stdout = self
+            .attached
+            .stdout()
+            .map(|r| Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
+        let stderr = self
+            .attached
+            .stderr()
+            .map(|r| Box::new(r) as Box<dyn AsyncRead + Unpin + Send>);
+        let resize = self.resize_tx.take();
+        PodExecIoParts {
+            stdin,
+            stdout,
+            stderr,
+            resize,
+            attached: self.attached,
+        }
+    }
+}
+
+/// Concrete IO halves split out of a [`PodExecSession`] for bridging into `clustivo-terminal`.
+pub struct PodExecIoParts {
+    pub stdin: Option<Box<dyn AsyncWrite + Unpin + Send>>,
+    pub stdout: Option<Box<dyn AsyncRead + Unpin + Send>>,
+    pub stderr: Option<Box<dyn AsyncRead + Unpin + Send>>,
+    pub resize: Option<mpsc::Sender<TerminalSize>>,
+    pub attached: AttachedProcess,
+}
+
+/// Parameters for opening an interactive or non-interactive Pod `exec` session.
+#[derive(Clone, Debug)]
+pub struct PodExecOptions {
+    pub namespace: String,
+    pub pod: String,
+    pub container: Option<String>,
+    pub command: Vec<String>,
+    pub tty: bool,
+    pub stdin: bool,
+    pub stdout: bool,
+    pub stderr: bool,
+}
+
+impl PodExecOptions {
+    #[must_use]
+    pub fn interactive_shell(
+        namespace: impl Into<String>,
+        pod: impl Into<String>,
+        container: Option<String>,
+        command: Vec<String>,
+    ) -> Self {
+        let cmd = if command.is_empty() {
+            vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                "command -v bash >/dev/null 2>&1 && exec bash || exec sh".to_owned(),
+            ]
+        } else {
+            command
+        };
+        Self {
+            namespace: namespace.into(),
+            pod: pod.into(),
+            container,
+            command: cmd,
+            tty: true,
+            stdin: true,
+            stdout: true,
+            // Kubernetes forbids stderr=true when tty=true.
+            stderr: false,
+        }
+    }
+}
+
+/// Opens a Kubernetes WebSocket `exec` session against a container inside a Pod.
+pub async fn exec_pod(
+    client: &Client,
+    options: &PodExecOptions,
+) -> Result<PodExecSession, AppError> {
+    if options.command.is_empty() {
+        return Err(AppError::validation(
+            "exec command must contain at least one argument",
+        ));
+    }
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &options.namespace);
+    let ap = AttachParams {
+        container: options.container.clone().filter(|c| !c.is_empty()),
+        stdin: options.stdin,
+        stdout: options.stdout,
+        stderr: if options.tty { false } else { options.stderr },
+        tty: options.tty,
+        ..AttachParams::default()
+    };
+
+    let attached = pods
+        .exec(&options.pod, options.command.clone(), &ap)
+        .await
+        .map_err(|err| {
+            map_kube_error(&format!("exec {}/{}", options.namespace, options.pod), &err)
+        })?;
+    Ok(PodExecSession::from_attached(attached))
+}
+
+/// Attaches to an already-running container inside a Pod via WebSocket `/attach`.
+pub async fn attach_pod(
+    client: &Client,
+    namespace: &str,
+    pod: &str,
+    container: Option<&str>,
+    tty: bool,
+) -> Result<PodExecSession, AppError> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let ap = AttachParams {
+        container: container.filter(|c| !c.is_empty()).map(str::to_owned),
+        stdin: true,
+        stdout: true,
+        stderr: !tty,
+        tty,
+        ..AttachParams::default()
+    };
+    let attached = pods
+        .attach(pod, &ap)
+        .await
+        .map_err(|err| map_kube_error(&format!("attach {namespace}/{pod}"), &err))?;
+    Ok(PodExecSession::from_attached(attached))
+}
+
+/// Specification for creating a Clustivo privileged Node Debug Pod (`hostPID`, `hostNetwork`,
+/// host root filesystem mounted at `/host`).
+#[derive(Clone, Debug)]
+pub struct NodeDebugPodSpec {
+    pub namespace: String,
+    pub node_name: String,
+    pub pod_name: String,
+    pub image: String,
+}
+
+impl NodeDebugPodSpec {
+    #[must_use]
+    pub fn for_node(node_name: impl Into<String>, image: impl Into<String>) -> Self {
+        let node = node_name.into();
+        let slug: String = node
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .take(32)
+            .collect();
+        let suffix = crate::codec::now_epoch_ms().unsigned_abs() % 100_000;
+        Self {
+            namespace: "kube-system".to_owned(),
+            node_name: node,
+            pod_name: format!("clustivo-node-debug-{slug}-{suffix}"),
+            image: image.into(),
+        }
+    }
+
+    /// Builds the Kubernetes `Pod` JSON manifest for this node debug pod.
+    #[must_use]
+    pub fn to_pod_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": self.pod_name,
+                "namespace": self.namespace,
+                "labels": {
+                    DEBUG_POD_MANAGED_LABEL_KEY: DEBUG_POD_MANAGED_LABEL_VALUE,
+                    "clustivo.io/debug-node": self.node_name,
+                }
+            },
+            "spec": {
+                "nodeName": self.node_name,
+                "hostPID": true,
+                "hostNetwork": true,
+                "hostIPC": true,
+                "restartPolicy": "Never",
+                "tolerations": [{ "operator": "Exists" }],
+                "containers": [{
+                    "name": "debugger",
+                    "image": self.image,
+                    "command": ["sh", "-c", "sleep 3600"],
+                    "stdin": true,
+                    "tty": true,
+                    "securityContext": { "privileged": true },
+                    "volumeMounts": [{
+                        "name": "host-root",
+                        "mountPath": "/host"
+                    }]
+                }],
+                "volumes": [{
+                    "name": "host-root",
+                    "hostPath": { "path": "/" }
+                }]
+            }
+        })
+    }
+}
+
+/// Creates an ephemeral Node Debug Pod on `spec.node_name` and returns its `(namespace, pod_name)`.
+pub async fn create_node_debug_pod(
+    client: &Client,
+    spec: &NodeDebugPodSpec,
+) -> Result<(String, String), AppError> {
+    let pod: Pod = serde_json::from_value(spec.to_pod_json())?;
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &spec.namespace);
+    let created = pods
+        .create(&PostParams::default(), &pod)
+        .await
+        .map_err(|err| {
+            map_kube_error(
+                &format!("create node debug pod for node/{}", spec.node_name),
+                &err,
+            )
+        })?;
+    let name = created
+        .metadata
+        .name
+        .unwrap_or_else(|| spec.pod_name.clone());
+    Ok((spec.namespace.clone(), name))
+}
+
+/// Deletes a previously created Node Debug Pod cleanly on tab/session close.
+pub async fn delete_node_debug_pod(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+) -> Result<(), AppError> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    match pods
+        .delete(pod_name, &DeleteParams::foreground().grace_period(0))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(kube::Error::Api(status)) if status.code == 404 => Ok(()),
+        Err(err) => Err(map_kube_error(
+            &format!("delete node debug pod {namespace}/{pod_name}"),
+            &err,
+        )),
+    }
+}
+
+/// Attaches an ephemeral debug container (`kubectl debug`) to a running Pod via the
+/// `ephemeralcontainers` subresource (ideal for distroless containers).
+pub async fn attach_ephemeral_container(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    debug_container_name: &str,
+    image: &str,
+    target_container: Option<&str>,
+    command: &[String],
+) -> Result<String, AppError> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let cmd_vec: Vec<String> = if command.is_empty() {
+        vec!["sh".to_owned()]
+    } else {
+        command.to_vec()
+    };
+    let mut container_obj = serde_json::json!({
+        "name": debug_container_name,
+        "image": image,
+        "command": cmd_vec,
+        "stdin": true,
+        "tty": true
+    });
+    if let Some(target) = target_container
+        && !target.is_empty()
+        && let Some(map) = container_obj.as_object_mut()
+    {
+        map.insert(
+            "targetContainerName".to_owned(),
+            serde_json::Value::String(target.to_owned()),
+        );
+    }
+
+    let patch = serde_json::json!({
+        "spec": {
+            "ephemeralContainers": [container_obj]
+        }
+    });
+    pods.patch_ephemeral_containers(pod_name, &PatchParams::default(), &Patch::Strategic(&patch))
+        .await
+        .map_err(|err| {
+            map_kube_error(
+                &format!("attach ephemeral container to {namespace}/{pod_name}"),
+                &err,
+            )
+        })?;
+    Ok(debug_container_name.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_debug_pod_manifest_sets_host_mounts_and_managed_label() {
+        let spec = NodeDebugPodSpec::for_node("worker-node-1", "busybox:1.36");
+        let json = spec.to_pod_json();
+        assert_eq!(json["spec"]["nodeName"], "worker-node-1");
+        assert_eq!(json["spec"]["hostPID"], true);
+        assert_eq!(json["spec"]["hostNetwork"], true);
+        assert_eq!(
+            json["metadata"]["labels"][DEBUG_POD_MANAGED_LABEL_KEY],
+            DEBUG_POD_MANAGED_LABEL_VALUE
+        );
+    }
+}

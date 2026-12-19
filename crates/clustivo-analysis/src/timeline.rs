@@ -1,0 +1,303 @@
+//! Change Timeline Correlator merging Kubernetes Events, workload rollout revisions,
+//! Helm release revisions, and config updates into a collision-compacted chronological feed.
+
+use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind, ClusterSnapshot, HealthLevel};
+
+use crate::helpers::{json_str, parse_rfc3339_epoch_ms, resources_of_kind};
+
+/// Compaction + correlation output item wrapping a [`ChangeTimelineEntry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorrelatedTimelineItem {
+    pub entry: ChangeTimelineEntry,
+    /// Number of merged occurrences inside the compaction window (`>= 1`).
+    pub repeat_count: u32,
+    /// ID of a preceding change (`Rollout`/`HelmRevision`/`ConfigChange`) correlated with this failure.
+    pub correlated_change_id: Option<String>,
+    pub correlation_note: Option<String>,
+}
+
+/// Builds a chronological, collision-compacted change timeline from a cluster snapshot.
+#[must_use]
+pub fn build_change_timeline(
+    snapshot: &ClusterSnapshot,
+    namespace: Option<&str>,
+    compact_window_ms: i64,
+) -> Vec<ChangeTimelineEntry> {
+    let mut entries = Vec::new();
+
+    // 1. Kubernetes Events
+    for ev in resources_of_kind(snapshot, "Event") {
+        if let Some(ns) = namespace
+            && ev.key.namespace.as_deref() != Some(ns)
+        {
+            continue;
+        }
+        let j = ev.summary_json.as_ref();
+        let ev_type = j.and_then(|v| json_str(v, &["type"])).unwrap_or("Normal");
+        let reason = j.and_then(|v| json_str(v, &["reason"])).unwrap_or("Event");
+        let message = j
+            .and_then(|v| json_str(v, &["note"]).or_else(|| json_str(v, &["message"])))
+            .unwrap_or(&ev.status_phase);
+        let target_name = j
+            .and_then(|v| {
+                json_str(v, &["regarding", "name"])
+                    .or_else(|| json_str(v, &["involvedObject", "name"]))
+            })
+            .unwrap_or(&ev.key.name)
+            .to_owned();
+        let ts = j
+            .and_then(|v| {
+                json_str(v, &["eventTime"])
+                    .or_else(|| json_str(v, &["lastTimestamp"]))
+                    .or_else(|| json_str(v, &["firstTimestamp"]))
+            })
+            .and_then(parse_rfc3339_epoch_ms)
+            .unwrap_or(ev.created_at_epoch_ms);
+
+        let health = if ev_type.eq_ignore_ascii_case("Warning") {
+            HealthLevel::Warning
+        } else {
+            HealthLevel::Healthy
+        };
+
+        entries.push(ChangeTimelineEntry {
+            id: format!("ev:{}", ev.key.uid),
+            cluster_id: snapshot.cluster_id.clone(),
+            namespace: ev.key.namespace.clone(),
+            target_uid: Some(ev.key.uid.clone()),
+            target_name,
+            kind: ChangeTimelineKind::KubernetesEvent,
+            timestamp_epoch_ms: ts,
+            summary: format!("{reason}: {message}"),
+            detail: Some(format!("Event type: {ev_type}")),
+            health,
+        });
+    }
+
+    // 2. Rollout revisions (ReplicaSets / ControllerRevisions / Deployments)
+    for kind in ["ReplicaSet", "ControllerRevision", "Deployment"] {
+        for rec in resources_of_kind(snapshot, kind) {
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref() != Some(ns)
+            {
+                continue;
+            }
+            let rev = rec
+                .annotations
+                .get("deployment.kubernetes.io/revision")
+                .cloned();
+            let image_hint = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| {
+                    j.pointer("/spec/template/spec/containers/0/image")
+                        .and_then(|v| v.as_str())
+                })
+                .map(str::to_owned);
+
+            let summary = match (&rev, &image_hint) {
+                (Some(r), Some(img)) => format!("{kind} {} rollout rev {r} ({img})", rec.key.name),
+                (Some(r), None) => format!("{kind} {} rollout rev {r}", rec.key.name),
+                (None, Some(img)) => format!("{kind} {} updated ({img})", rec.key.name),
+                (None, None) => format!("{kind} {} created/updated", rec.key.name),
+            };
+
+            entries.push(ChangeTimelineEntry {
+                id: format!("roll:{}:{}", kind, rec.key.uid),
+                cluster_id: snapshot.cluster_id.clone(),
+                namespace: rec.key.namespace.clone(),
+                target_uid: Some(rec.key.uid.clone()),
+                target_name: rec.key.name.clone(),
+                kind: ChangeTimelineKind::Rollout,
+                timestamp_epoch_ms: rec.created_at_epoch_ms,
+                summary,
+                detail: image_hint,
+                health: rec.health,
+            });
+        }
+    }
+
+    // 3. Helm release revisions (`sh.helm.release.v1.*` Secrets)
+    for sec in resources_of_kind(snapshot, "Secret") {
+        if let Some(ns) = namespace
+            && sec.key.namespace.as_deref() != Some(ns)
+        {
+            continue;
+        }
+        if !sec.key.name.starts_with("sh.helm.release.v1.") {
+            continue;
+        }
+        entries.push(ChangeTimelineEntry {
+            id: format!("helm:{}", sec.key.uid),
+            cluster_id: snapshot.cluster_id.clone(),
+            namespace: sec.key.namespace.clone(),
+            target_uid: Some(sec.key.uid.clone()),
+            target_name: sec.key.name.clone(),
+            kind: ChangeTimelineKind::HelmRevision,
+            timestamp_epoch_ms: sec.created_at_epoch_ms,
+            summary: format!("Helm release update: {}", sec.key.name),
+            detail: None,
+            health: sec.health,
+        });
+    }
+
+    // 4. ConfigMap changes
+    for cm in resources_of_kind(snapshot, "ConfigMap") {
+        if let Some(ns) = namespace
+            && cm.key.namespace.as_deref() != Some(ns)
+        {
+            continue;
+        }
+        if cm.key.name == "kube-root-ca.crt" {
+            continue;
+        }
+        entries.push(ChangeTimelineEntry {
+            id: format!("cfg:{}", cm.key.uid),
+            cluster_id: snapshot.cluster_id.clone(),
+            namespace: cm.key.namespace.clone(),
+            target_uid: Some(cm.key.uid.clone()),
+            target_name: cm.key.name.clone(),
+            kind: ChangeTimelineKind::ConfigChange,
+            timestamp_epoch_ms: cm.created_at_epoch_ms,
+            summary: format!("ConfigMap '{}' updated", cm.key.name),
+            detail: None,
+            health: HealthLevel::Healthy,
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        a.timestamp_epoch_ms
+            .cmp(&b.timestamp_epoch_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    if compact_window_ms > 0 {
+        compact_timeline_entries(entries, compact_window_ms)
+    } else {
+        entries
+    }
+}
+
+/// Collapses duplicate consecutive entries targeting the same `(namespace, target_name, summary)`
+/// within `window_ms` into a single entry with repeat count appended.
+#[must_use]
+pub fn compact_timeline_entries(
+    mut entries: Vec<ChangeTimelineEntry>,
+    window_ms: i64,
+) -> Vec<ChangeTimelineEntry> {
+    if entries.is_empty() {
+        return entries;
+    }
+    entries.sort_by(|a, b| {
+        a.timestamp_epoch_ms
+            .cmp(&b.timestamp_epoch_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut compacted: Vec<(ChangeTimelineEntry, u32)> = Vec::new();
+    for entry in entries {
+        let should_merge = compacted.last().is_some_and(|(prev, _)| {
+            prev.namespace == entry.namespace
+                && prev.target_name == entry.target_name
+                && prev.kind == entry.kind
+                && prev.summary == entry.summary
+                && (entry.timestamp_epoch_ms - prev.timestamp_epoch_ms).abs() <= window_ms
+        });
+        if should_merge {
+            if let Some((prev, count)) = compacted.last_mut() {
+                *count += 1;
+                prev.timestamp_epoch_ms = entry.timestamp_epoch_ms;
+            }
+        } else {
+            compacted.push((entry, 1));
+        }
+    }
+
+    compacted
+        .into_iter()
+        .map(|(mut entry, count)| {
+            if count > 1 {
+                entry.summary = format!("{} (x{count})", entry.summary);
+                entry.detail = Some(match entry.detail {
+                    Some(d) => format!("{d} · compacted {count} occurrences"),
+                    None => format!("compacted {count} occurrences"),
+                });
+            }
+            entry
+        })
+        .collect()
+}
+
+/// Correlates failure events (`Warning`/`Error`) with recent `Rollout`, `HelmRevision`, or
+/// `ConfigChange` entries in the same namespace within `correlation_window_ms`.
+#[must_use]
+pub fn correlate_timeline(
+    entries: &[ChangeTimelineEntry],
+    compact_window_ms: i64,
+    correlation_window_ms: i64,
+) -> Vec<CorrelatedTimelineItem> {
+    let mut sorted = entries.to_vec();
+    sorted.sort_by(|a, b| {
+        a.timestamp_epoch_ms
+            .cmp(&b.timestamp_epoch_ms)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+
+    let mut items: Vec<CorrelatedTimelineItem> = Vec::new();
+    for entry in sorted {
+        let merged = items.last().is_some_and(|prev| {
+            prev.entry.namespace == entry.namespace
+                && prev.entry.target_name == entry.target_name
+                && prev.entry.kind == entry.kind
+                && prev.entry.summary == entry.summary
+                && (entry.timestamp_epoch_ms - prev.entry.timestamp_epoch_ms).abs()
+                    <= compact_window_ms
+        });
+        if merged {
+            if let Some(prev) = items.last_mut() {
+                prev.repeat_count += 1;
+                prev.entry.timestamp_epoch_ms = entry.timestamp_epoch_ms;
+            }
+            continue;
+        }
+
+        let mut correlated_change_id = None;
+        let mut correlation_note = None;
+
+        if matches!(entry.health, HealthLevel::Warning | HealthLevel::Error) {
+            // Find the most recent change in the same namespace preceding this failure inside window.
+            for prev in items.iter().rev() {
+                let delta = entry.timestamp_epoch_ms - prev.entry.timestamp_epoch_ms;
+                if delta > correlation_window_ms {
+                    break;
+                }
+                if delta < 0 {
+                    continue;
+                }
+                if prev.entry.namespace == entry.namespace
+                    && matches!(
+                        prev.entry.kind,
+                        ChangeTimelineKind::Rollout
+                            | ChangeTimelineKind::HelmRevision
+                            | ChangeTimelineKind::ConfigChange
+                    )
+                {
+                    correlated_change_id = Some(prev.entry.id.clone());
+                    let secs = delta / 1_000;
+                    correlation_note =
+                        Some(format!("Occurred {secs}s after {}", prev.entry.summary));
+                    break;
+                }
+            }
+        }
+
+        items.push(CorrelatedTimelineItem {
+            entry,
+            repeat_count: 1,
+            correlated_change_id,
+            correlation_note,
+        });
+    }
+
+    items
+}

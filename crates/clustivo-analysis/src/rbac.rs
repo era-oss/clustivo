@@ -1,0 +1,317 @@
+//! Effective RBAC permissions graph builder (`User` / `Group` / `ServiceAccount`
+//! -> `RoleBinding` / `ClusterRoleBinding` -> `Role` / `ClusterRole` -> Rules),
+//! plus reverse "Who can?" lookup and privilege-escalation risk detection.
+
+use std::collections::{BTreeMap, HashMap};
+
+use clustivo_types::{
+    ClusterSnapshot, RbacBindingEntry, RbacRuleEntry, RbacSubjectKind, RbacSubjectNode,
+    RbacSubjectTree, ResourceRecord,
+};
+use serde_json::Value;
+
+use crate::helpers::{json_str, resources_of_kind};
+
+/// Reverse RBAC lookup match answering "Who can `<verb>` `<resource>`?".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RbacPermissionMatch {
+    pub subject_kind: RbacSubjectKind,
+    pub subject_name: String,
+    pub subject_namespace: Option<String>,
+    pub via_binding: String,
+    pub via_role: String,
+    pub scope_namespace: Option<String>,
+}
+
+/// Escalation / over-privilege risk identified inside an [`RbacSubjectTree`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RbacRiskFinding {
+    pub subject_kind: RbacSubjectKind,
+    pub subject_name: String,
+    pub subject_namespace: Option<String>,
+    pub risk_code: &'static str,
+    pub summary: String,
+}
+
+/// Builds the effective RBAC subject tree from Roles, ClusterRoles, RoleBindings, and ClusterRoleBindings.
+#[must_use]
+pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
+    let roles = resources_of_kind(snapshot, "Role");
+    let cluster_roles = resources_of_kind(snapshot, "ClusterRole");
+    let role_bindings = resources_of_kind(snapshot, "RoleBinding");
+    let cluster_role_bindings = resources_of_kind(snapshot, "ClusterRoleBinding");
+
+    // Index roles by (Option<ns>, kind, name) -> Vec<RbacRuleEntry>
+    let mut role_rules: HashMap<(Option<String>, String, String), Vec<RbacRuleEntry>> =
+        HashMap::new();
+    for r in roles.into_iter().chain(cluster_roles) {
+        let ns_key = if r.key.kind.kind == "Role" {
+            r.key.namespace.clone()
+        } else {
+            None
+        };
+        let rules = extract_rules(r);
+        role_rules.insert((ns_key, r.key.kind.kind.clone(), r.key.name.clone()), rules);
+    }
+
+    let mut subjects_map: BTreeMap<(u8, Option<String>, String), RbacSubjectNode> = BTreeMap::new();
+
+    for binding in role_bindings.into_iter().chain(cluster_role_bindings) {
+        let Some(j) = binding.summary_json.as_ref() else {
+            continue;
+        };
+        let Some(role_kind) = json_str(j, &["roleRef", "kind"]) else {
+            continue;
+        };
+        let Some(role_name) = json_str(j, &["roleRef", "name"]) else {
+            continue;
+        };
+        let Some(subjects) = j.get("subjects").and_then(Value::as_array) else {
+            continue;
+        };
+
+        let role_ns = if role_kind == "Role" {
+            binding.key.namespace.clone()
+        } else {
+            None
+        };
+        let rules = role_rules
+            .get(&(role_ns, role_kind.to_owned(), role_name.to_owned()))
+            .cloned()
+            .unwrap_or_default();
+        let grants_cluster_admin =
+            role_name == "cluster-admin" && binding.key.kind.kind == "ClusterRoleBinding";
+
+        for s in subjects {
+            let kind = match s.get("kind").and_then(Value::as_str) {
+                Some("User") => RbacSubjectKind::User,
+                Some("Group") => RbacSubjectKind::Group,
+                Some("ServiceAccount") => RbacSubjectKind::ServiceAccount,
+                _ => continue,
+            };
+            let Some(name) = s.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let ns = s
+                .get("namespace")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    if kind == RbacSubjectKind::ServiceAccount {
+                        binding.key.namespace.clone()
+                    } else {
+                        None
+                    }
+                });
+
+            let kind_rank = match kind {
+                RbacSubjectKind::User => 0u8,
+                RbacSubjectKind::Group => 1u8,
+                RbacSubjectKind::ServiceAccount => 2u8,
+            };
+            let entry = subjects_map
+                .entry((kind_rank, ns.clone(), name.to_owned()))
+                .or_insert_with(|| RbacSubjectNode {
+                    kind,
+                    name: name.to_owned(),
+                    namespace: ns,
+                    has_cluster_admin: false,
+                    bindings: Vec::new(),
+                });
+
+            if grants_cluster_admin {
+                entry.has_cluster_admin = true;
+            }
+            entry.bindings.push(RbacBindingEntry {
+                binding_name: binding.key.name.clone(),
+                binding_namespace: binding.key.namespace.clone(),
+                role_kind: role_kind.to_owned(),
+                role_name: role_name.to_owned(),
+                rules: rules.clone(),
+            });
+        }
+    }
+
+    let mut subjects: Vec<RbacSubjectNode> = subjects_map.into_values().collect();
+    for s in &mut subjects {
+        s.bindings.sort_by(|a, b| {
+            a.binding_namespace
+                .cmp(&b.binding_namespace)
+                .then_with(|| a.binding_name.cmp(&b.binding_name))
+        });
+    }
+
+    RbacSubjectTree {
+        cluster_id: snapshot.cluster_id.clone(),
+        subjects,
+    }
+}
+
+/// Answers "Who can `<verb>` `<resource>` (in optional `namespace`)?".
+#[must_use]
+pub fn who_can(
+    snapshot: &ClusterSnapshot,
+    verb: &str,
+    resource: &str,
+    namespace: Option<&str>,
+) -> Vec<RbacPermissionMatch> {
+    let tree = build_rbac_subject_tree(snapshot);
+    let mut matches = Vec::new();
+
+    for subj in &tree.subjects {
+        for b in &subj.bindings {
+            // ClusterRoleBinding applies everywhere; RoleBinding applies only inside its namespace.
+            let scope_ok = match (namespace, b.binding_namespace.as_deref()) {
+                (Some(req_ns), Some(b_ns)) => req_ns == b_ns,
+                (None, _) | (_, None) => true,
+            };
+            if !scope_ok {
+                continue;
+            }
+
+            let rule_matches = subj.has_cluster_admin
+                || b.rules.iter().any(|r| {
+                    let verb_ok = r
+                        .verbs
+                        .iter()
+                        .any(|v| v == "*" || v.eq_ignore_ascii_case(verb));
+                    let res_ok = r
+                        .resources
+                        .iter()
+                        .any(|res| res == "*" || res.eq_ignore_ascii_case(resource));
+                    verb_ok && res_ok
+                });
+
+            if rule_matches {
+                matches.push(RbacPermissionMatch {
+                    subject_kind: subj.kind,
+                    subject_name: subj.name.clone(),
+                    subject_namespace: subj.namespace.clone(),
+                    via_binding: b.binding_name.clone(),
+                    via_role: format!("{}/{}", b.role_kind, b.role_name),
+                    scope_namespace: b.binding_namespace.clone(),
+                });
+            }
+        }
+    }
+
+    matches
+}
+
+/// Detects high-risk privilege escalation paths inside an [`RbacSubjectTree`].
+#[must_use]
+pub fn detect_rbac_escalation_risks(tree: &RbacSubjectTree) -> Vec<RbacRiskFinding> {
+    let mut risks = Vec::new();
+
+    for subj in &tree.subjects {
+        if subj.has_cluster_admin {
+            risks.push(RbacRiskFinding {
+                subject_kind: subj.kind,
+                subject_name: subj.name.clone(),
+                subject_namespace: subj.namespace.clone(),
+                risk_code: "RBAC-ADMIN",
+                summary: "Bound to cluster-admin (full unrestricted cluster control)".to_owned(),
+            });
+            continue;
+        }
+
+        let mut reported_wildcard = false;
+        let mut reported_escalation = false;
+        let mut reported_exec = false;
+
+        for b in &subj.bindings {
+            for r in &b.rules {
+                if !reported_wildcard && r.is_wildcard {
+                    reported_wildcard = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-WILDCARD",
+                        summary: format!(
+                            "Wildcard rule via {}/{} grants broad permissions",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+                if !reported_escalation
+                    && r.verbs
+                        .iter()
+                        .any(|v| matches!(v.as_str(), "impersonate" | "bind" | "escalate"))
+                {
+                    reported_escalation = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-ESCALATE",
+                        summary: format!(
+                            "Rule via {}/{} allows impersonate/bind/escalate verbs",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+                if !reported_exec
+                    && r.resources.iter().any(|res| res == "pods/exec")
+                    && r.verbs.iter().any(|v| v == "create" || v == "*")
+                {
+                    reported_exec = true;
+                    risks.push(RbacRiskFinding {
+                        subject_kind: subj.kind,
+                        subject_name: subj.name.clone(),
+                        subject_namespace: subj.namespace.clone(),
+                        risk_code: "RBAC-EXEC",
+                        summary: format!(
+                            "Rule via {}/{} permits remote shell exec into Pods",
+                            b.role_kind, b.role_name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    risks
+}
+
+fn extract_rules(role: &ResourceRecord) -> Vec<RbacRuleEntry> {
+    let Some(arr) = role
+        .summary_json
+        .as_ref()
+        .and_then(|j| j.get("rules"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    arr.iter()
+        .map(|r| {
+            let str_vec = |k: &str| -> Vec<String> {
+                r.get(k)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let api_groups = str_vec("apiGroups");
+            let resources = str_vec("resources");
+            let verbs = str_vec("verbs");
+            let resource_names = str_vec("resourceNames");
+            let is_wildcard = api_groups.iter().any(|s| s == "*")
+                || resources.iter().any(|s| s == "*")
+                || verbs.iter().any(|s| s == "*");
+
+            RbacRuleEntry {
+                api_groups,
+                resources,
+                verbs,
+                resource_names,
+                is_wildcard,
+            }
+        })
+        .collect()
+}

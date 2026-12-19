@@ -1,0 +1,438 @@
+//! Pure-Rust Helm v3 Secret/ConfigMap release decoder with zip-bomb protection.
+
+use std::io::Read;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use clustivo_types::{
+    AppError, ClusterId, ErrorKind, HelmHookSummary, HelmReleaseDetail, HelmReleaseSummary,
+    HelmStorageDriver,
+};
+use flate2::read::GzDecoder;
+use serde::Deserialize;
+use serde_json::Value;
+
+/// Maximum decompressed Helm v3 release payload size (`64 MiB`) guarding against zip bombs.
+pub const MAX_HELM_RELEASE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Prefix used by Helm v3 for Secret and ConfigMap release object names.
+pub const HELM_RELEASE_NAME_PREFIX: &str = "sh.helm.release.v1.";
+
+/// Parses a Helm v3 storage object name (`sh.helm.release.v1.<release>.v<revision>`).
+#[must_use]
+pub fn parse_helm_storage_name(object_name: &str) -> Option<(String, u32)> {
+    let rest = object_name.strip_prefix(HELM_RELEASE_NAME_PREFIX)?;
+    let (release_name, rev_str) = rest.rsplit_once(".v")?;
+    if release_name.is_empty() || rev_str.is_empty() {
+        return None;
+    }
+    let revision = rev_str.parse::<u32>().ok()?;
+    Some((release_name.to_owned(), revision))
+}
+
+/// Decodes a Helm v3 release stored in a Kubernetes Secret (`double-base64 + gzip + JSON`).
+pub fn decode_helm_secret_data(
+    cluster_id: &ClusterId,
+    b64_bytes: &[u8],
+) -> Result<HelmReleaseDetail, AppError> {
+    decode_helm_secret_data_with_limit(cluster_id, b64_bytes, MAX_HELM_RELEASE_BYTES)
+}
+
+/// Decodes a Helm v3 Secret release payload with an explicit decompressed byte limit.
+pub fn decode_helm_secret_data_with_limit(
+    cluster_id: &ClusterId,
+    b64_bytes: &[u8],
+    max_bytes: u64,
+) -> Result<HelmReleaseDetail, AppError> {
+    let outer_decoded = decode_base64_trimmed(b64_bytes, "outer secret base64")?;
+    decode_single_b64_gzip_json(
+        cluster_id,
+        &outer_decoded,
+        HelmStorageDriver::Secret,
+        max_bytes,
+    )
+}
+
+/// Decodes a Helm v3 release stored in a Kubernetes ConfigMap (`single-base64 + gzip + JSON`).
+pub fn decode_helm_configmap_data(
+    cluster_id: &ClusterId,
+    b64_bytes: &[u8],
+    driver: HelmStorageDriver,
+) -> Result<HelmReleaseDetail, AppError> {
+    decode_helm_configmap_data_with_limit(cluster_id, b64_bytes, driver, MAX_HELM_RELEASE_BYTES)
+}
+
+/// Decodes a Helm v3 ConfigMap release payload with an explicit decompressed byte limit.
+pub fn decode_helm_configmap_data_with_limit(
+    cluster_id: &ClusterId,
+    b64_bytes: &[u8],
+    driver: HelmStorageDriver,
+    max_bytes: u64,
+) -> Result<HelmReleaseDetail, AppError> {
+    decode_single_b64_gzip_json(cluster_id, b64_bytes, driver, max_bytes)
+}
+
+/// Decodes a Helm v3 release directly from a Kubernetes Secret or ConfigMap JSON object.
+///
+/// Expects `data.release` to hold the encoded payload:
+/// - `Secret`: Kubernetes API returns base64-encoded `data.release`, whose decoded bytes are
+///   Helm's own base64-encoded gzip JSON payload (double base64 total).
+/// - `ConfigMap`: `data.release` holds Helm's single base64-encoded gzip JSON payload.
+pub fn decode_helm_storage_object(
+    cluster_id: &ClusterId,
+    object: &Value,
+) -> Result<HelmReleaseDetail, AppError> {
+    let kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("Secret");
+    let driver = if kind.eq_ignore_ascii_case("ConfigMap") {
+        HelmStorageDriver::ConfigMap
+    } else {
+        HelmStorageDriver::Secret
+    };
+
+    let release_b64 = object
+        .pointer("/data/release")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            AppError::new(
+                ErrorKind::Helm,
+                format!("Helm {kind} object is missing string field data.release"),
+            )
+        })?;
+
+    let mut detail = match driver {
+        HelmStorageDriver::Secret => decode_helm_secret_data(cluster_id, release_b64.as_bytes())?,
+        HelmStorageDriver::ConfigMap => {
+            decode_helm_configmap_data(cluster_id, release_b64.as_bytes(), driver)?
+        }
+    };
+
+    if detail.summary.namespace.is_empty()
+        && let Some(ns) = object
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+    {
+        detail.summary.namespace = ns.to_owned();
+    }
+
+    if let Some(obj_name) = object.pointer("/metadata/name").and_then(Value::as_str)
+        && let Some((name, rev)) = parse_helm_storage_name(obj_name)
+    {
+        if detail.summary.name.is_empty() {
+            detail.summary.name = name;
+        }
+        if detail.summary.revision == 0 {
+            detail.summary.revision = rev;
+        }
+    }
+
+    Ok(detail)
+}
+
+fn decode_single_b64_gzip_json(
+    cluster_id: &ClusterId,
+    b64_bytes: &[u8],
+    driver: HelmStorageDriver,
+    max_bytes: u64,
+) -> Result<HelmReleaseDetail, AppError> {
+    let gz_bytes = decode_base64_trimmed(b64_bytes, "release base64")?;
+    let json_bytes = inflate_gzip_bounded(&gz_bytes, max_bytes)?;
+    parse_helm_release_json(cluster_id, &json_bytes, driver)
+}
+
+fn decode_base64_trimmed(input: &[u8], label: &str) -> Result<Vec<u8>, AppError> {
+    let cleaned: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err(AppError::new(
+            ErrorKind::Helm,
+            format!("empty Helm {label} payload"),
+        ));
+    }
+    BASE64_STANDARD
+        .decode(&cleaned)
+        .map_err(|err| AppError::new(ErrorKind::Helm, format!("invalid Helm {label}: {err}")))
+}
+
+fn inflate_gzip_bounded(gz_bytes: &[u8], max_bytes: u64) -> Result<Vec<u8>, AppError> {
+    let decoder = GzDecoder::new(gz_bytes);
+    let mut limited = decoder.take(max_bytes.saturating_add(1));
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out).map_err(|err| {
+        AppError::new(
+            ErrorKind::Helm,
+            format!("failed to decompress Helm gzip payload: {err}"),
+        )
+    })?;
+    if out.len() as u64 > max_bytes {
+        return Err(AppError::new(
+            ErrorKind::Helm,
+            format!(
+                "Helm release payload exceeds maximum decompressed size limit of {max_bytes} bytes"
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+fn parse_helm_release_json(
+    cluster_id: &ClusterId,
+    json_bytes: &[u8],
+    driver: HelmStorageDriver,
+) -> Result<HelmReleaseDetail, AppError> {
+    let raw: RawHelmRelease = serde_json::from_slice(json_bytes).map_err(|err| {
+        AppError::new(ErrorKind::Helm, format!("invalid Helm release JSON: {err}"))
+    })?;
+
+    let info = raw.info.unwrap_or_default();
+    let chart_meta = raw
+        .chart
+        .as_ref()
+        .and_then(|c| c.metadata.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    let default_values = raw
+        .chart
+        .as_ref()
+        .and_then(|c| c.values.clone())
+        .unwrap_or(Value::Null);
+    let user_values = raw.config.clone().unwrap_or(Value::Null);
+    let computed_values = merge_values(&default_values, &user_values);
+
+    let updated_epoch_ms = parse_rfc3339_epoch_ms(&info.last_deployed)
+        .or_else(|| parse_rfc3339_epoch_ms(&info.first_deployed))
+        .unwrap_or(0);
+
+    let hooks = raw
+        .hooks
+        .unwrap_or_default()
+        .into_iter()
+        .map(|h| HelmHookSummary {
+            name: h.name,
+            kind: h.kind,
+            path: h.path,
+            events: h.events,
+            weight: h.weight,
+        })
+        .collect();
+
+    Ok(HelmReleaseDetail {
+        summary: HelmReleaseSummary {
+            cluster_id: cluster_id.clone(),
+            namespace: raw.namespace,
+            name: raw.name,
+            revision: raw.version,
+            status: info.status,
+            chart_name: chart_meta.name,
+            chart_version: chart_meta.version,
+            app_version: chart_meta.app_version,
+            updated_epoch_ms,
+            storage_driver: driver,
+        },
+        description: info.description,
+        notes: info.notes,
+        first_deployed: info.first_deployed,
+        last_deployed: info.last_deployed,
+        user_values_yaml: json_value_to_yaml(&user_values),
+        default_values_yaml: json_value_to_yaml(&default_values),
+        computed_values_yaml: json_value_to_yaml(&computed_values),
+        manifest_yaml: raw.manifest,
+        hooks,
+        available_revisions: vec![raw.version],
+    })
+}
+
+fn json_value_to_yaml(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::Object(map) if map.is_empty() => String::new(),
+        _ => serde_saphyr::to_string(value)
+            .unwrap_or_else(|_| serde_json::to_string_pretty(value).unwrap_or_default()),
+    }
+}
+
+/// Deep-merges Helm user values (`overrides`) on top of chart default values (`base`).
+///
+/// Mirrors Helm's coalescing semantics: nested JSON objects merge recursively, while
+/// `null` in `overrides` removes the key from the merged result.
+#[must_use]
+fn merge_values(base: &Value, overrides: &Value) -> Value {
+    match (base, overrides) {
+        (Value::Null, other) => other.clone(),
+        (other, Value::Null) => other.clone(),
+        (Value::Object(base_map), Value::Object(over_map)) => {
+            let mut merged = base_map.clone();
+            for (k, v) in over_map {
+                if v.is_null() {
+                    merged.remove(k);
+                } else if let Some(existing) = merged.get(k) {
+                    merged.insert(k.clone(), merge_values(existing, v));
+                } else {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+            Value::Object(merged)
+        }
+        (_, other) => other.clone(),
+    }
+}
+
+/// Parses an RFC 3339 timestamp string (e.g. `2025-03-14T09:26:53.123Z` or with `±HH:MM` offset)
+/// into Unix epoch milliseconds without pulling in `chrono`/`time`.
+#[must_use]
+pub fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
+    let s = input.trim();
+    if s.len() < 20 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes.get(4) != Some(&b'-')
+        || bytes.get(7) != Some(&b'-')
+        || !matches!(bytes.get(10), Some(b'T' | b't' | b' '))
+        || bytes.get(13) != Some(&b':')
+        || bytes.get(16) != Some(&b':')
+    {
+        return None;
+    }
+
+    let year = s.get(0..4)?.parse::<i64>().ok()?;
+    let month = s.get(5..7)?.parse::<u32>().ok()?;
+    let day = s.get(8..10)?.parse::<u32>().ok()?;
+    let hour = s.get(11..13)?.parse::<i64>().ok()?;
+    let minute = s.get(14..16)?.parse::<i64>().ok()?;
+    let second = s.get(17..19)?.parse::<i64>().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut rest = s.get(19..)?;
+    let mut millis: i64 = 0;
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let frac = after_dot.get(..digits_len)?;
+        let mut scale = 100i64;
+        for b in frac.bytes().take(3) {
+            millis += i64::from(b - b'0') * scale;
+            scale /= 10;
+        }
+        rest = after_dot.get(digits_len..)?;
+    }
+
+    let offset_secs: i64 = if rest.eq_ignore_ascii_case("Z") {
+        0
+    } else if let Some(off) = rest.strip_prefix('+') {
+        parse_tz_offset_secs(off)?
+    } else {
+        let off = rest.strip_prefix('-')?;
+        -parse_tz_offset_secs(off)?
+    };
+
+    let days = days_from_civil(year, month, day);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second)?
+        .checked_sub(offset_secs)?;
+    total_secs.checked_mul(1_000)?.checked_add(millis)
+}
+
+fn parse_tz_offset_secs(off: &str) -> Option<i64> {
+    if off.len() != 5 || off.as_bytes().get(2) != Some(&b':') {
+        return None;
+    }
+    let h = off.get(0..2)?.parse::<i64>().ok()?;
+    let m = off.get(3..5)?.parse::<i64>().ok()?;
+    if !(0..=23).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(h * 3_600 + m * 60)
+}
+
+/// Howard Hinnant's Gregorian civil-to-days-since-Unix-epoch algorithm.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let m = i64::from(m);
+    let d = i64::from(d);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHelmRelease {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    namespace: String,
+    #[serde(default)]
+    version: u32,
+    #[serde(default)]
+    info: Option<RawHelmInfo>,
+    #[serde(default)]
+    chart: Option<RawHelmChart>,
+    #[serde(default)]
+    config: Option<Value>,
+    #[serde(default)]
+    manifest: String,
+    #[serde(default)]
+    hooks: Option<Vec<RawHelmHook>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHelmInfo {
+    #[serde(default)]
+    first_deployed: String,
+    #[serde(default)]
+    last_deployed: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    notes: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHelmChart {
+    #[serde(default)]
+    metadata: Option<RawHelmChartMetadata>,
+    #[serde(default)]
+    values: Option<Value>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+struct RawHelmChartMetadata {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default, rename = "appVersion")]
+    app_version: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawHelmHook {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    weight: i32,
+}

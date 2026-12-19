@@ -1,0 +1,467 @@
+//! Lazy subscription-driven Kubernetes `watcher` / `reflector` / `Store` manager per
+//! `(cluster, GVK, namespace)` with exponential backoff, chunked initial load, delta updates,
+//! cancellation, and 16-concurrency namespace-scoped fallback on `403`.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clustivo_types::{
+    AppError, ClusterId, ErrorKind, ResourceKindRef, ResourceRecord, ResourceUid,
+};
+use dashmap::DashMap;
+use futures_util::StreamExt;
+use kube::Client;
+use kube::api::{Api, DynamicObject, ListParams};
+use kube::discovery::ApiResource;
+use kube::runtime::reflector::{self, Store};
+use kube::runtime::watcher::{self, Event as WatcherEvent};
+use tokio::sync::{Semaphore, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
+
+use crate::discovery::{DiscoveryCache, PrinterColumnSpec};
+use crate::error::{is_sign_in_error, map_kube_error};
+use crate::projection::project_dynamic_object;
+
+/// Maximum rows emitted per initial-load chunk so UI tables remain responsive at 100k+ rows.
+pub const INITIAL_CHUNK_SIZE: usize = 2_000;
+/// Maximum concurrent namespace-scoped `list` requests when cluster-wide list returns `403`.
+pub const MAX_CONCURRENT_NAMESPACE_LISTS: usize = 16;
+
+/// Delta or reset batch emitted by a [`WatchManager`] subscription.
+#[derive(Clone, Debug)]
+pub struct WatchBatch {
+    pub cluster_id: ClusterId,
+    pub kind: ResourceKindRef,
+    pub is_reset: bool,
+    pub upserts: Vec<ResourceRecord>,
+    pub deletes: Vec<ResourceUid>,
+}
+
+/// Unique key for a watched resource subscription.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WatchKey {
+    pub kind_canonical: String,
+    pub namespace: Option<String>,
+}
+
+struct ActiveWatch {
+    cancel: CancellationToken,
+    store: Store<DynamicObject>,
+    kind: ResourceKindRef,
+    printer_columns: Vec<PrinterColumnSpec>,
+}
+
+/// Manages lazy `watcher` + `reflector` + `Store<DynamicObject>` streams for a single cluster.
+pub struct WatchManager {
+    cluster_id: ClusterId,
+    watches: DashMap<WatchKey, ActiveWatch>,
+}
+
+impl std::fmt::Debug for WatchManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WatchManager")
+            .field("cluster_id", &self.cluster_id)
+            .field("active_watch_count", &self.watches.len())
+            .finish()
+    }
+}
+
+impl WatchManager {
+    #[must_use]
+    pub fn new(cluster_id: ClusterId) -> Self {
+        Self {
+            cluster_id,
+            watches: DashMap::new(),
+        }
+    }
+
+    /// Starts (or replaces) a reflector-backed watch for `(kind, namespace)`.
+    /// Emits chunked initial snapshots and incremental deltas onto `tx` until cancelled,
+    /// unwatched, or halted by an auth/sign-in failure.
+    pub fn start_watch(
+        &self,
+        client: Client,
+        discovery: &DiscoveryCache,
+        kind: ResourceKindRef,
+        namespace: Option<String>,
+        tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+        parent_cancel: CancellationToken,
+    ) -> WatchKey {
+        let key = WatchKey {
+            kind_canonical: kind.canonical_key(),
+            namespace: namespace.clone(),
+        };
+        if let Some((_, prev)) = self.watches.remove(&key) {
+            prev.cancel.cancel();
+        }
+
+        let (ar, printer_columns) = discovery.api_resource_for(&kind);
+        let writer = reflector::store::Writer::<DynamicObject>::new(ar.clone());
+        let store = writer.as_reader();
+        let cancel = parent_cancel.child_token();
+
+        self.watches.insert(
+            key.clone(),
+            ActiveWatch {
+                cancel: cancel.clone(),
+                store: store.clone(),
+                kind: kind.clone(),
+                printer_columns: printer_columns.clone(),
+            },
+        );
+
+        let cluster_id = self.cluster_id.clone();
+        tokio::spawn(async move {
+            run_reflector_loop(
+                cluster_id,
+                client,
+                ar,
+                kind,
+                namespace,
+                printer_columns,
+                writer,
+                tx,
+                cancel,
+            )
+            .await;
+        });
+
+        key
+    }
+
+    /// Convenience helper returning a [`ReceiverStream`] of [`WatchBatch`] deltas for `(kind, namespace)`.
+    pub fn watch_stream(
+        &self,
+        client: Client,
+        discovery: &DiscoveryCache,
+        kind: ResourceKindRef,
+        namespace: Option<String>,
+        parent_cancel: CancellationToken,
+    ) -> (WatchKey, ReceiverStream<Result<WatchBatch, AppError>>) {
+        let (tx, rx) = mpsc::channel(64);
+        let key = self.start_watch(client, discovery, kind, namespace, tx, parent_cancel);
+        (key, ReceiverStream::new(rx))
+    }
+
+    /// Cancels and removes any active watch matching `kind` (across all namespaces if `namespace`
+    /// is `None`, or for that specific namespace).
+    pub fn stop_watch(&self, kind: &ResourceKindRef, namespace: Option<&str>) {
+        let canonical = kind.canonical_key();
+        let keys_to_remove: Vec<WatchKey> = self
+            .watches
+            .iter()
+            .filter(|entry| {
+                entry.key().kind_canonical == canonical
+                    && namespace.is_none_or(|ns| entry.key().namespace.as_deref() == Some(ns))
+            })
+            .map(|entry| entry.key().clone())
+            .collect();
+
+        for key in keys_to_remove {
+            if let Some((_, active)) = self.watches.remove(&key) {
+                active.cancel.cancel();
+            }
+        }
+    }
+
+    /// Cancels and clears all active watches for this cluster.
+    pub fn stop_all(&self) {
+        let keys: Vec<WatchKey> = self.watches.iter().map(|e| e.key().clone()).collect();
+        for key in keys {
+            if let Some((_, active)) = self.watches.remove(&key) {
+                active.cancel.cancel();
+            }
+        }
+    }
+
+    /// Returns a point-in-time snapshot of all cached [`ResourceRecord`]s currently held in the
+    /// reflector `Store` for `(kind, namespace)`.
+    #[must_use]
+    pub fn cached_records(
+        &self,
+        kind: &ResourceKindRef,
+        namespace: Option<&str>,
+    ) -> Vec<ResourceRecord> {
+        let key = WatchKey {
+            kind_canonical: kind.canonical_key(),
+            namespace: namespace.map(str::to_owned),
+        };
+        let Some(entry) = self.watches.get(&key) else {
+            return Vec::new();
+        };
+        entry
+            .store
+            .state()
+            .into_iter()
+            .map(|obj| {
+                project_dynamic_object(&self.cluster_id, &entry.kind, &obj, &entry.printer_columns)
+            })
+            .collect()
+    }
+
+    /// Lists resources across a list of explicit namespaces capped at
+    /// [`MAX_CONCURRENT_NAMESPACE_LISTS`] (16) concurrent requests—used as a safe fallback when
+    /// cluster-wide listing returns `403 Forbidden`.
+    pub async fn list_namespaces_fallback(
+        &self,
+        client: &Client,
+        discovery: &DiscoveryCache,
+        kind: &ResourceKindRef,
+        namespaces: &[String],
+    ) -> Result<Vec<ResourceRecord>, AppError> {
+        let (ar, printer_columns) = discovery.api_resource_for(kind);
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACE_LISTS));
+        let mut handles = Vec::with_capacity(namespaces.len());
+
+        for ns in namespaces {
+            let permit_sem = Arc::clone(&semaphore);
+            let client = client.clone();
+            let ar = ar.clone();
+            let ns = ns.clone();
+            let cluster_id = self.cluster_id.clone();
+            let kind_cloned = kind.clone();
+            let cols = printer_columns.clone();
+
+            handles.push(tokio::spawn(async move {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| AppError::cancelled())?;
+                let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
+                match api.list(&ListParams::default()).await {
+                    Ok(list) => Ok(list
+                        .items
+                        .iter()
+                        .map(|obj| project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols))
+                        .collect::<Vec<_>>()),
+                    Err(kube::Error::Api(status)) if status.code == 403 => {
+                        // Skip individually forbidden namespaces gracefully.
+                        Ok(Vec::new())
+                    }
+                    Err(err) => Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err)),
+                }
+            }));
+        }
+
+        let mut all = Vec::new();
+        for handle in handles {
+            let chunk = handle.await.map_err(|err| {
+                AppError::internal(format!("namespace list task failed: {err}"))
+            })??;
+            all.extend(chunk);
+        }
+        Ok(all)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_reflector_loop(
+    cluster_id: ClusterId,
+    client: Client,
+    ar: ApiResource,
+    kind: ResourceKindRef,
+    namespace: Option<String>,
+    printer_columns: Vec<PrinterColumnSpec>,
+    writer: reflector::store::Writer<DynamicObject>,
+    tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+    cancel: CancellationToken,
+) {
+    let api: Api<DynamicObject> = match (&namespace, kind.namespaced) {
+        (Some(ns), true) if !ns.is_empty() => Api::namespaced_with(client, ns, &ar),
+        _ => Api::all_with(client, &ar),
+    };
+
+    let raw_stream = watcher::watcher(api, watcher::Config::default());
+    let mut reflected = std::pin::pin!(reflector::reflector(writer, raw_stream));
+
+    let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
+    let mut init_buffer: Vec<ResourceRecord> = Vec::new();
+    let mut has_completed_initial_load = false;
+    let mut backoff_ms: u64 = 500;
+
+    loop {
+        let next_event = tokio::select! {
+            () = cancel.cancelled() => break,
+            ev = reflected.next() => ev,
+        };
+
+        let Some(event_result) = next_event else {
+            break;
+        };
+
+        match event_result {
+            Ok(WatcherEvent::Init) => {
+                init_buffer.clear();
+                backoff_ms = 500;
+            }
+            Ok(WatcherEvent::InitApply(obj)) => {
+                let mut rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                if let Some(meta) = rec
+                    .summary_json
+                    .as_mut()
+                    .and_then(serde_json::Value::as_object_mut)
+                {
+                    meta.remove("managedFields");
+                }
+                init_buffer.push(rec);
+            }
+            Ok(WatcherEvent::InitDone) => {
+                backoff_ms = 500;
+                if !has_completed_initial_load {
+                    has_completed_initial_load = true;
+                    known_rvs.clear();
+                    for rec in &init_buffer {
+                        known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                    }
+
+                    if init_buffer.is_empty() {
+                        if tx
+                            .send(Ok(WatchBatch {
+                                cluster_id: cluster_id.clone(),
+                                kind: kind.clone(),
+                                is_reset: true,
+                                upserts: Vec::new(),
+                                deletes: Vec::new(),
+                            }))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else {
+                        for (idx, chunk) in init_buffer.chunks(INITIAL_CHUNK_SIZE).enumerate() {
+                            if tx
+                                .send(Ok(WatchBatch {
+                                    cluster_id: cluster_id.clone(),
+                                    kind: kind.clone(),
+                                    is_reset: idx == 0,
+                                    upserts: chunk.to_vec(),
+                                    deletes: Vec::new(),
+                                }))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }
+                } else {
+                    // Reconnect delta diff against previous store state!
+                    let mut next_rvs = HashMap::with_capacity(init_buffer.len());
+                    let mut upserts = Vec::new();
+                    for rec in init_buffer.drain(..) {
+                        next_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                        let unchanged = known_rvs
+                            .get(&rec.key.uid)
+                            .is_some_and(|rv| !rv.is_empty() && rv == &rec.resource_version);
+                        if !unchanged {
+                            upserts.push(rec);
+                        }
+                    }
+                    let deletes: Vec<ResourceUid> = known_rvs
+                        .keys()
+                        .filter(|uid| !next_rvs.contains_key(*uid))
+                        .cloned()
+                        .collect();
+                    known_rvs = next_rvs;
+
+                    if (!upserts.is_empty() || !deletes.is_empty())
+                        && tx
+                            .send(Ok(WatchBatch {
+                                cluster_id: cluster_id.clone(),
+                                kind: kind.clone(),
+                                is_reset: false,
+                                upserts,
+                                deletes,
+                            }))
+                            .await
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+                init_buffer.clear();
+            }
+            Ok(WatcherEvent::Apply(obj)) => {
+                backoff_ms = 500;
+                let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                if tx
+                    .send(Ok(WatchBatch {
+                        cluster_id: cluster_id.clone(),
+                        kind: kind.clone(),
+                        is_reset: false,
+                        upserts: vec![rec],
+                        deletes: Vec::new(),
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(WatcherEvent::Delete(obj)) => {
+                backoff_ms = 500;
+                let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                let uid = rec.key.uid;
+                known_rvs.remove(&uid);
+                if tx
+                    .send(Ok(WatchBatch {
+                        cluster_id: cluster_id.clone(),
+                        kind: kind.clone(),
+                        is_reset: false,
+                        upserts: Vec::new(),
+                        deletes: vec![uid],
+                    }))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Err(watch_err) => {
+                let app_err = classify_watcher_error(&ar.plural, &watch_err);
+                let halt = is_sign_in_error(&app_err) || app_err.kind == ErrorKind::Forbidden;
+                drop(tx.send(Err(app_err)).await);
+                if halt {
+                    break;
+                }
+                // Bounded exponential backoff (500ms -> 1s -> 2s -> ... -> 30s) honoring cancellation.
+                let delay = Duration::from_millis(backoff_ms);
+                backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                tokio::select! {
+                    () = cancel.cancelled() => break,
+                    () = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+fn classify_watcher_error(resource: &str, err: &watcher::Error) -> AppError {
+    match err {
+        watcher::Error::InitialListFailed(kube_err)
+        | watcher::Error::WatchStartFailed(kube_err)
+        | watcher::Error::WatchFailed(kube_err) => {
+            map_kube_error(&format!("watch {resource}"), kube_err)
+        }
+        watcher::Error::WatchError(status) => {
+            let kind = match status.code {
+                401 => ErrorKind::SignInNeeded,
+                403 => ErrorKind::Forbidden,
+                404 => ErrorKind::NotFound,
+                _ => ErrorKind::Network,
+            };
+            AppError::new(
+                kind,
+                format!("watch {resource}: {} ({})", status.message, status.code),
+            )
+        }
+        watcher::Error::NoResourceVersion => AppError::new(
+            ErrorKind::Validation,
+            format!("watch {resource}: server omitted metadata.resourceVersion"),
+        ),
+    }
+}

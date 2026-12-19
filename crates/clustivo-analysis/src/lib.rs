@@ -1,83 +1,53 @@
 //! Layer 1 pure-Rust, zero-I/O, zero-`tokio` computational analysis engine.
 //!
-//! Track B fills in the full sanitizer rules, pod triage, 4-layout `petgraph` topology,
-//! XRay tree, static NetworkPolicy/Cilium reachability, RBAC subject tree, and capacity matrix.
+//! Provides:
+//! - [`sanitizer`]: Popeye-style cluster sanitizer rule engine (`CLV-101..CLV-555`, 0..=100 score)
+//! - [`triage`]: Derived worst-pod workload status, exit-code diagnostics, and restart anomaly scoring
+//! - [`topology`]: 4-layout `petgraph` resource map (`Architecture`, `Lanes`, `Grouped`, `Force`),
+//!   kind bridging, 1/2-hop ego maps, blast radius, and 1,500-node safety guard
+//! - [`xray`]: Cycle-safe `ownerReferences` + selector hierarchy tree with health rollups
+//! - [`node_topology`]: `Region -> Zone -> Node -> Pods` grouping with CPU/Mem/Pod/GPU/DRA ratios
+//! - [`reachability`]: Static zero-agent `NetworkPolicy` + `CiliumNetworkPolicy` L3/L4/L7 matrix
+//! - [`rbac`]: Effective RBAC subject tree, reverse `who_can`, and escalation risk detection
+//! - [`capacity`]: Unified `kube-capacity` matrix, namespace rollup, and rightsizing estimates
+//! - [`timeline`]: Change timeline correlator with collision compaction and failure correlation
 
-use clustivo_types::{
-    CapacityRow, ClusterSnapshot, ObjectKey, PodTriageCard, RbacSubjectTree, ReachabilityMatrix,
-    ResourceRecord, SanitizerReport, TopologyGraph, TopologyLayoutKind, XRayTreeNode,
+pub mod capacity;
+mod helpers;
+pub mod node_topology;
+pub mod rbac;
+pub mod reachability;
+pub mod sanitizer;
+pub mod timeline;
+pub mod topology;
+pub mod triage;
+pub mod xray;
+
+pub use capacity::{
+    LocalPricingConfig, RightsizingKind, RightsizingRecommendation, compute_capacity_matrix,
+    compute_namespace_capacity, compute_rightsizing_recommendations,
 };
-
-/// Options controlling topology graph construction.
-#[derive(Clone, Debug, Default)]
-pub struct TopologyOptions {
-    pub namespace: Option<String>,
-    pub layout: TopologyLayoutKind,
-    pub hidden_kinds: Vec<String>,
-    pub ego_center: Option<ObjectKey>,
-    pub ego_hops: u8,
-}
-
-/// Evaluates all built-in Popeye-style sanitizer rules against an in-memory cluster snapshot.
-#[must_use]
-pub fn run_sanitizer(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> SanitizerReport {
-    SanitizerReport {
-        cluster_id: snapshot.cluster_id.clone(),
-        score: 100,
-        grade: 'A',
-        scanned_at_epoch_ms: now_epoch_ms,
-        ..SanitizerReport::default()
-    }
-}
-
-/// Generates a deterministic zero-LLM triage card for a Pod record.
-#[must_use]
-pub fn triage_pod(_record: &ResourceRecord) -> Option<PodTriageCard> {
-    None
-}
-
-/// Builds a positioned 4-layout topology graph from `snapshot`.
-#[must_use]
-pub fn build_topology(snapshot: &ClusterSnapshot, opts: &TopologyOptions) -> TopologyGraph {
-    TopologyGraph {
-        cluster_id: snapshot.cluster_id.clone(),
-        layout: opts.layout,
-        effective_layout: opts.layout,
-        ..TopologyGraph::default()
-    }
-}
-
-/// Builds an `ownerReferences` + reference hierarchy XRay tree.
-#[must_use]
-pub fn build_xray_tree(
-    _snapshot: &ClusterSnapshot,
-    _namespace: Option<&str>,
-    _root: Option<&ObjectKey>,
-) -> Vec<XRayTreeNode> {
-    Vec::new()
-}
-
-/// Evaluates static NetworkPolicy/Cilium workload-to-workload reachability.
-#[must_use]
-pub fn compute_reachability(snapshot: &ClusterSnapshot, namespace: &str) -> ReachabilityMatrix {
-    ReachabilityMatrix {
-        cluster_id: snapshot.cluster_id.clone(),
-        namespace: namespace.to_owned(),
-        ..ReachabilityMatrix::default()
-    }
-}
-
-/// Builds the effective RBAC subject tree (`Users` / `Groups` / `ServiceAccounts`).
-#[must_use]
-pub fn build_rbac_subject_tree(snapshot: &ClusterSnapshot) -> RbacSubjectTree {
-    RbacSubjectTree {
-        cluster_id: snapshot.cluster_id.clone(),
-        ..RbacSubjectTree::default()
-    }
-}
-
-/// Aggregates unified `kube-capacity` rows across one or more cluster snapshots.
-#[must_use]
-pub fn compute_capacity_matrix(_snapshots: &[&ClusterSnapshot]) -> Vec<CapacityRow> {
-    Vec::new()
-}
+pub use node_topology::{
+    NodePodSummary, NodeTopology, NodeTopologyCard, RegionTopologyGroup, ResourceRatio,
+    ZoneTopologyGroup, build_node_topology,
+};
+pub use rbac::{
+    RbacPermissionMatch, RbacRiskFinding, build_rbac_subject_tree, detect_rbac_escalation_risks,
+    who_can,
+};
+pub use reachability::compute_reachability;
+pub use sanitizer::{
+    SanitizerContext, SanitizerOptions, SanitizerRule, run_sanitizer, run_sanitizer_with_options,
+};
+pub use timeline::{
+    CorrelatedTimelineItem, build_change_timeline, compact_timeline_entries, correlate_timeline,
+};
+pub use topology::{
+    FORCE_LAYOUT_MAX_NODES, MAX_TOPOLOGY_NODES, TopologyOptions, build_topology,
+    compute_blast_radius, graph_namespaces,
+};
+pub use triage::{
+    RestartAnomaly, classify_pod_state, derive_workload_status, restart_anomaly_score, triage_pod,
+    triage_pod_with_events,
+};
+pub use xray::build_xray_tree;
