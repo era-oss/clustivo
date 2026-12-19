@@ -7,16 +7,18 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use clustivo_k8s::codec::strip_neat_gitops_yaml;
 use clustivo_platform::{LocalStore, StandardPaths};
 use clustivo_types::{
-    AppConfig, AppError, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, HealthLevel,
-    HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
-    HelmRevisionDiff, LogChunk, LogLine, LogSeverity, LogSpan, LogStreamId, LogStreamSpec,
-    LogTarget, ObjectKey, OsKind, PlatformProfile, PortForwardId, PortForwardState,
-    PortForwardStatus, PortForwardTarget, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge, TopologyGraph,
-    TopologyGroupBox, TopologyLayoutKind, TopologyNode, TopologyRelationKind, VtCell, VtCellFlags,
-    VtColor, VtCursor, VtGridSnapshot, XRayTreeNode,
+    AppConfig, AppError, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, ExportFormat,
+    HealthLevel, HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary,
+    HelmRepoEntry, HelmRevisionDiff, InstallOrigin, LogChunk, LogLine, LogSeverity, LogSpan,
+    LogStreamId, LogStreamSpec, LogTarget, ObjectKey, OsKind, PlatformProfile, PortForwardId,
+    PortForwardState, PortForwardStatus, PortForwardTarget, ResourceCategory, ResourceKindRef,
+    ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge,
+    TopologyGraph, TopologyGroupBox, TopologyLayoutKind, TopologyNode, TopologyRelationKind,
+    UpdateReleaseInfo, UpdateState, UpdateStatusSnapshot, VtCell, VtCellFlags, VtColor, VtCursor,
+    VtGridSnapshot, XRayTreeNode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -252,6 +254,12 @@ pub struct MockCoreBackend {
     snapshot_seq: AtomicU64,
     /// Interval between follow-mode mock log ticks (short in tests if desired).
     log_follow_interval: Duration,
+    update_cancel: RwLock<Option<CancellationToken>>,
+    last_update_release: RwLock<Option<UpdateReleaseInfo>>,
+    last_update_checked_ms: RwLock<Option<i64>>,
+    next_update_check_ms: RwLock<Option<i64>>,
+    update_origin: RwLock<InstallOrigin>,
+    update_signing_warning: RwLock<Option<String>>,
 }
 
 impl Drop for MockCoreBackend {
@@ -327,7 +335,99 @@ impl MockCoreBackend {
             mcp_server: LocalMcpServer::new(),
             snapshot_seq: AtomicU64::new(1),
             log_follow_interval: Duration::from_millis(600),
+            update_cancel: RwLock::new(None),
+            last_update_release: RwLock::new(None),
+            last_update_checked_ms: RwLock::new(None),
+            next_update_check_ms: RwLock::new(None),
+            update_origin: RwLock::new(InstallOrigin::StandaloneBinary {
+                exe_path: "/usr/local/bin/clustivo".to_owned(),
+            }),
+            update_signing_warning: RwLock::new(None),
         }
+    }
+
+    /// Overrides the hermetic [`StandardPaths`] used by this mock backend (ideal for tests).
+    #[must_use]
+    pub fn with_paths(mut self, paths: StandardPaths) -> Self {
+        self.paths = paths;
+        self
+    }
+
+    /// Overrides the simulated [`InstallOrigin`] and optional macOS `F-17.5` `signing_warning`.
+    #[must_use]
+    pub fn with_update_origin_and_warning(
+        self,
+        origin: InstallOrigin,
+        signing_warning: Option<String>,
+    ) -> Self {
+        if let Ok(mut guard) = self.update_origin.write() {
+            *guard = origin;
+        }
+        if let Ok(mut guard) = self.update_signing_warning.write() {
+            *guard = signing_warning;
+        }
+        self
+    }
+
+    pub(crate) fn mock_update_status_snapshot(&self, state: UpdateState) -> UpdateStatusSnapshot {
+        let origin = self
+            .update_origin
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let signing_warning = self
+            .update_signing_warning
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let mut snap = UpdateStatusSnapshot::from_state_and_origin(state, origin, signing_warning);
+        if snap.last_checked_epoch_ms.is_none() {
+            snap.last_checked_epoch_ms = self.last_update_checked_ms.read().ok().and_then(|g| *g);
+        }
+        if snap.next_check_epoch_ms.is_none() {
+            snap.next_check_epoch_ms = self.next_update_check_ms.read().ok().and_then(|g| *g);
+        }
+        snap
+    }
+
+    fn mock_restored_update_state_after_cancel(&self) -> UpdateState {
+        let cfg = self.config();
+        let origin = self
+            .update_origin
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let last_rel = self.last_update_release.read().ok().and_then(|g| g.clone());
+        match last_rel {
+            Some(info) => {
+                if !origin.is_self_updatable() {
+                    UpdateState::ExternallyManaged {
+                        origin,
+                        release: Some(Box::new(info)),
+                    }
+                } else if info.update_available
+                    && !cfg.update_settings.is_version_skipped(&info.latest_version)
+                {
+                    UpdateState::Available(Box::new(info))
+                } else {
+                    UpdateState::Idle
+                }
+            }
+            None => UpdateState::Idle,
+        }
+    }
+
+    /// Exports a mock cluster resource in [`ExportFormat::RawYaml`], [`ExportFormat::CleanYaml`],
+    /// [`ExportFormat::NeatYaml`] (GitOps-ready via `strip_neat_gitops_yaml`), or
+    /// [`ExportFormat::Json`], always redacting `Secret` payloads (`F-06.10`).
+    pub fn export_resource(
+        &self,
+        key: &ObjectKey,
+        format: ExportFormat,
+    ) -> Result<String, AppError> {
+        let (yaml, _, _, raw_json) =
+            self.build_resource_full_payload(key, format.strips_managed_fields())?;
+        crate::real_helpers::format_resource_export(&yaml, Some(&raw_json), format)
     }
 
     pub(crate) fn ai_approvals(&self) -> &AiApprovalStore {
@@ -385,7 +485,7 @@ impl MockCoreBackend {
             .values()
             .map(|c| {
                 let mut entry = c.catalog.clone();
-                entry.read_only = cfg.is_cluster_read_only(&entry.cluster_id);
+                entry.read_only = SafetyGuard::is_effective_read_only(&entry.cluster_id, &cfg);
                 entry
             })
             .collect()
@@ -1375,15 +1475,17 @@ impl CoreBackend for MockCoreBackend {
                     self.build_resource_full_payload(&right, strip_volatile)?;
                 let strip = |y: String| {
                     if strip_volatile {
-                        y.lines()
-                            .filter(|l| {
-                                let t = l.trim();
-                                !t.starts_with("uid:")
-                                    && !t.starts_with("resourceVersion:")
-                                    && !t.starts_with("creationTimestamp:")
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        strip_neat_gitops_yaml(&y).unwrap_or_else(|_| {
+                            y.lines()
+                                .filter(|l| {
+                                    let t = l.trim();
+                                    !t.starts_with("uid:")
+                                        && !t.starts_with("resourceVersion:")
+                                        && !t.starts_with("creationTimestamp:")
+                                })
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
                     } else {
                         y
                     }
@@ -2757,64 +2859,100 @@ impl CoreBackend for MockCoreBackend {
                 );
                 let cfg = self.config();
                 let now_ms = current_epoch_ms();
+                let next_ms =
+                    now_ms + i64::from(cfg.update_settings.check_interval_hours) * 3_600_000;
                 let latest = "0.2.0".to_owned();
+                let release_info = clustivo_types::UpdateReleaseInfo {
+                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    latest_version: latest.clone(),
+                    update_available: true,
+                    channel: cfg.update_settings.channel,
+                    release_url: format!(
+                        "https://github.com/{}/releases/tag/v0.2.0",
+                        clustivo_types::DEFAULT_UPDATE_REPO
+                    ),
+                    asset_name: Some("clustivo-gui-x86_64-unknown-linux-gnu.tar.xz".to_owned()),
+                    asset_url: Some(format!(
+                        "https://github.com/{}/releases/download/v0.2.0/clustivo-gui-x86_64-unknown-linux-gnu.tar.xz",
+                        clustivo_types::DEFAULT_UPDATE_REPO
+                    )),
+                    sha256_url: Some(format!(
+                        "https://github.com/{}/releases/download/v0.2.0/SHA256SUMS",
+                        clustivo_types::DEFAULT_UPDATE_REPO
+                    )),
+                    minisig_url: Some(format!(
+                        "https://github.com/{}/releases/download/v0.2.0/SHA256SUMS.minisig",
+                        clustivo_types::DEFAULT_UPDATE_REPO
+                    )),
+                    asset_size: Some(18_432_000),
+                    notes_excerpt: Some(
+                        "## Highlights\n- Fail-closed Ed25519 Minisign auto-updater\n- Pure-Rust trampoline with 3s crash rollback"
+                            .to_owned(),
+                    ),
+                    checked_at_epoch_ms: Some(now_ms),
+                    next_check_at_epoch_ms: Some(next_ms),
+                    from_cache: !force,
+                    etag: Some("\"mock-etag-v020\"".to_owned()),
+                    assets: Vec::new(),
+                };
+                if let Ok(mut g) = self.last_update_checked_ms.write() {
+                    *g = Some(now_ms);
+                }
+                if let Ok(mut g) = self.next_update_check_ms.write() {
+                    *g = Some(next_ms);
+                }
+                let origin = self
+                    .update_origin
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
                 let state = if !force && !cfg.update_settings.auto_check {
                     clustivo_types::UpdateState::Idle
+                } else if !origin.is_self_updatable() {
+                    if let Ok(mut g) = self.last_update_release.write() {
+                        *g = Some(release_info.clone());
+                    }
+                    clustivo_types::UpdateState::ExternallyManaged {
+                        origin,
+                        release: Some(Box::new(release_info)),
+                    }
                 } else if cfg.update_settings.is_version_skipped(&latest) {
+                    if let Ok(mut g) = self.last_update_release.write() {
+                        *g = Some(release_info);
+                    }
                     clustivo_types::UpdateState::UpToDate {
                         current_version: env!("CARGO_PKG_VERSION").to_owned(),
                         checked_at_epoch_ms: Some(now_ms),
                         from_cache: !force,
                     }
                 } else {
-                    clustivo_types::UpdateState::Available(Box::new(
-                        clustivo_types::UpdateReleaseInfo {
-                            current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                            latest_version: latest,
-                            update_available: true,
-                            channel: cfg.update_settings.channel,
-                            release_url: format!(
-                                "https://github.com/{}/releases/tag/v0.2.0",
-                                clustivo_types::DEFAULT_UPDATE_REPO
-                            ),
-                            asset_name: Some(
-                                "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz".to_owned(),
-                            ),
-                            asset_url: Some(format!(
-                                "https://github.com/{}/releases/download/v0.2.0/clustivo-gui-x86_64-unknown-linux-gnu.tar.xz",
-                                clustivo_types::DEFAULT_UPDATE_REPO
-                            )),
-                            sha256_url: Some(format!(
-                                "https://github.com/{}/releases/download/v0.2.0/SHA256SUMS",
-                                clustivo_types::DEFAULT_UPDATE_REPO
-                            )),
-                            minisig_url: Some(format!(
-                                "https://github.com/{}/releases/download/v0.2.0/SHA256SUMS.minisig",
-                                clustivo_types::DEFAULT_UPDATE_REPO
-                            )),
-                            asset_size: Some(18_432_000),
-                            notes_excerpt: Some(
-                                "## Highlights\n- Fail-closed Ed25519 Minisign auto-updater\n- Pure-Rust trampoline with 3s crash rollback"
-                                    .to_owned(),
-                            ),
-                            checked_at_epoch_ms: Some(now_ms),
-                            next_check_at_epoch_ms: Some(
-                                now_ms + i64::from(cfg.update_settings.check_interval_hours) * 3_600_000,
-                            ),
-                            from_cache: !force,
-                            etag: Some("\"mock-etag-v020\"".to_owned()),
-                            assets: Vec::new(),
-                        },
-                    ))
+                    if let Ok(mut g) = self.last_update_release.write() {
+                        *g = Some(release_info.clone());
+                    }
+                    clustivo_types::UpdateState::Available(Box::new(release_info))
                 };
+                let snapshot = self.mock_update_status_snapshot(state.clone());
                 drop(
                     events
                         .send(CoreEvent::UpdateStateChanged(Box::new(state)))
                         .await,
                 );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                        .await,
+                );
                 Ok(())
             }
             CoreCommand::DownloadAndStageUpdate => {
+                let dl_cancel = cancel.child_token();
+                if let Ok(mut guard) = self.update_cancel.write()
+                    && let Some(prev) = guard.replace(dl_cancel.clone())
+                {
+                    prev.cancel();
+                }
+
+                let mut was_cancelled = false;
                 for (downloaded, stage, detail) in [
                     (
                         0_u64,
@@ -2832,6 +2970,10 @@ impl CoreBackend for MockCoreBackend {
                         "v0.1.0 -> v0.2.0",
                     ),
                 ] {
+                    if dl_cancel.is_cancelled() {
+                        was_cancelled = true;
+                        break;
+                    }
                     drop(
                         events
                             .send(CoreEvent::UpdateDownloadProgress(
@@ -2845,17 +2987,30 @@ impl CoreBackend for MockCoreBackend {
                             .await,
                     );
                 }
-                let handoff = self.paths.state_dir.join("update_handoff.json");
+                if let Ok(mut guard) = self.update_cancel.write() {
+                    *guard = None;
+                }
+
+                let state = if was_cancelled || dl_cancel.is_cancelled() {
+                    self.mock_restored_update_state_after_cancel()
+                } else {
+                    let handoff = self.paths.state_dir.join("update_handoff.json");
+                    clustivo_types::UpdateState::StagedReady {
+                        target_version: "0.2.0".to_owned(),
+                        handoff_path: handoff.to_string_lossy().into_owned(),
+                        sha256_verified: "a".repeat(64),
+                        restart_required: true,
+                    }
+                };
+                let snapshot = self.mock_update_status_snapshot(state.clone());
                 drop(
                     events
-                        .send(CoreEvent::UpdateStateChanged(Box::new(
-                            clustivo_types::UpdateState::StagedReady {
-                                target_version: "0.2.0".to_owned(),
-                                handoff_path: handoff.to_string_lossy().into_owned(),
-                                sha256_verified: "a".repeat(64),
-                                restart_required: true,
-                            },
-                        )))
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
                         .await,
                 );
                 Ok(())
@@ -2877,20 +3032,45 @@ impl CoreBackend for MockCoreBackend {
                 );
                 Ok(())
             }
+            CoreCommand::CancelUpdate => {
+                if let Ok(mut guard) = self.update_cancel.write()
+                    && let Some(tok) = guard.take()
+                {
+                    tok.cancel();
+                }
+                let state = self.mock_restored_update_state_after_cancel();
+                let snapshot = self.mock_update_status_snapshot(state.clone());
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                        .await,
+                );
+                Ok(())
+            }
             CoreCommand::SkipUpdateVersion { version } => {
                 let norm = crate::updater::strip_v_prefix(&version).to_owned();
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.update_settings.skipped_version = (!norm.is_empty()).then_some(norm);
                 }
+                let state = clustivo_types::UpdateState::UpToDate {
+                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    checked_at_epoch_ms: Some(current_epoch_ms()),
+                    from_cache: true,
+                };
+                let snapshot = self.mock_update_status_snapshot(state.clone());
                 drop(
                     events
-                        .send(CoreEvent::UpdateStateChanged(Box::new(
-                            clustivo_types::UpdateState::UpToDate {
-                                current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                                checked_at_epoch_ms: Some(current_epoch_ms()),
-                                from_cache: true,
-                            },
-                        )))
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
                         .await,
                 );
                 Ok(())
@@ -2899,93 +3079,51 @@ impl CoreBackend for MockCoreBackend {
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.update_settings = settings;
                 }
+                let snapshot = self.mock_update_status_snapshot(clustivo_types::UpdateState::Idle);
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                        .await,
+                );
                 Ok(())
             }
 
-            // Round 2 placeholder arms (full mock wiring lands in Wave 3 / R2-C)
-            CoreCommand::CancelUpdate => Ok(()),
-            CoreCommand::ListWasmExtensions => {
-                drop(
-                    events
-                        .send(CoreEvent::WasmExtensionsListed {
-                            extensions: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
-            }
+            // --- Round 2 Commands ---
+            CoreCommand::ListWasmExtensions => self.mock_list_wasm_extensions(&events).await,
             CoreCommand::SaveKeymaps { bindings } => {
-                drop(events.send(CoreEvent::KeymapsLoaded { bindings }).await);
-                Ok(())
+                self.mock_save_keymaps(bindings, &events).await
             }
-            CoreCommand::LoadKeymaps => {
-                drop(
-                    events
-                        .send(CoreEvent::KeymapsLoaded {
-                            bindings: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+            CoreCommand::LoadKeymaps => self.mock_load_keymaps(&events).await,
+            CoreCommand::FetchTrafficOverlay {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_fetch_traffic_overlay(cluster_id, namespace, &events)
+                    .await
             }
-            CoreCommand::FetchTrafficOverlay { cluster_id, .. } => {
-                drop(
-                    events
-                        .send(CoreEvent::TrafficOverlayReady {
-                            cluster_id,
-                            edges: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
-            }
-            CoreCommand::DiffLocalManifests { cluster_id, .. } => {
-                drop(
-                    events
-                        .send(CoreEvent::LocalDriftDiffReady {
-                            cluster_id,
-                            entries: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+            CoreCommand::DiffLocalManifests {
+                cluster_id,
+                local_path,
+                namespace,
+            } => {
+                self.mock_diff_local_manifests(cluster_id, local_path, namespace, &events)
+                    .await
             }
             CoreCommand::InspectWebhooks { cluster_id } => {
-                drop(
-                    events
-                        .send(CoreEvent::WebhooksReady {
-                            cluster_id: cluster_id.clone(),
-                            report: clustivo_types::WebhookAuditReport {
-                                cluster_id,
-                                ..Default::default()
-                            },
-                        })
-                        .await,
-                );
-                Ok(())
+                self.mock_inspect_webhooks(cluster_id, &events).await
             }
             CoreCommand::InspectOperators { cluster_id } => {
-                drop(
-                    events
-                        .send(CoreEvent::OperatorsReady {
-                            cluster_id,
-                            summaries: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+                self.mock_inspect_operators(cluster_id, &events).await
             }
-            CoreCommand::SaveUiWorkspaceState { .. } => Ok(()),
+            CoreCommand::SaveUiWorkspaceState {
+                cluster_id,
+                state_json,
+            } => {
+                self.mock_save_ui_workspace_state(cluster_id, state_json)
+                    .await
+            }
             CoreCommand::LoadUiWorkspaceState { cluster_id } => {
-                drop(
-                    events
-                        .send(CoreEvent::UiWorkspaceStateLoaded {
-                            cluster_id,
-                            state_json: None,
-                        })
-                        .await,
-                );
-                Ok(())
+                self.mock_load_ui_workspace_state(cluster_id, &events).await
             }
         }
     }

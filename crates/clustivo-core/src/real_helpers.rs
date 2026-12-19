@@ -10,14 +10,16 @@ use clustivo_helm::{
     HelmCliScope, decode_helm_storage_object, parse_argocd_app_project,
     parse_argocd_application_set, parse_gitops_object, parse_helm_storage_name,
 };
-use clustivo_k8s::codec::base64_decode;
+use clustivo_k8s::codec::{
+    base64_decode, json_to_yaml, parse_yaml_documents, strip_neat_gitops_yaml,
+};
 use clustivo_k8s::{ClusterPool, KubeconfigCatalog, WatchBatch};
-use clustivo_platform::LocalStore;
+use clustivo_platform::{LocalStore, upsert_keymap_binding};
 use clustivo_terminal::LogEngine;
 use clustivo_types::{
-    AppConfig, AppError, ClusterId, ClusterSnapshot, GitOpsAppSummary, GitOpsTool,
-    HelmReleaseDetail, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord,
-    SecretPatchEntry,
+    AppConfig, AppError, ClusterId, ClusterSnapshot, ExportFormat, GitOpsAppSummary, GitOpsTool,
+    HelmReleaseDetail, KeymapBinding, MetricsSeries, ObjectKey, ResourceCategory, ResourceKindRef,
+    ResourceRecord, SecretPatchEntry,
 };
 use serde_json::Value;
 
@@ -506,6 +508,268 @@ pub fn resolve_user_home_dir() -> PathBuf {
 /// Shared map from `(cluster_id, namespace, pod_name)` to active `LogStreamId`.
 pub type LogStreamIndex =
     Arc<RwLock<BTreeMap<(ClusterId, String, String), clustivo_types::LogStreamId>>>;
+
+/// Normalizes and deduplicates keymap bindings by action using `clustivo_platform::upsert_keymap_binding`.
+#[must_use]
+pub fn normalize_keymap_bindings(bindings: Vec<KeymapBinding>) -> Vec<KeymapBinding> {
+    let mut normalized = Vec::with_capacity(bindings.len());
+    for binding in bindings {
+        upsert_keymap_binding(&mut normalized, binding);
+    }
+    normalized
+}
+
+fn strip_managed_fields_in_place(value: &mut Value) {
+    if let Some(meta) = value
+        .as_object_mut()
+        .and_then(|o| o.get_mut("metadata"))
+        .and_then(Value::as_object_mut)
+    {
+        meta.remove("managedFields");
+    }
+}
+
+/// Formats a Kubernetes manifest in [`ExportFormat::RawYaml`], [`ExportFormat::CleanYaml`],
+/// [`ExportFormat::NeatYaml`] (via `clustivo_k8s::codec::strip_neat_gitops_yaml`), or
+/// [`ExportFormat::Json`], always redacting `Secret` data (`F-06.10`).
+pub fn format_resource_export(
+    yaml: &str,
+    raw_json: Option<&Value>,
+    format: ExportFormat,
+) -> Result<String, AppError> {
+    if let Some(json_val) = raw_json {
+        let is_secret = json_val.get("kind").and_then(Value::as_str) == Some("Secret");
+        let mut safe_val = if is_secret {
+            SafetyGuard::redact_json_secrets(json_val)
+        } else {
+            json_val.clone()
+        };
+        return match format {
+            ExportFormat::RawYaml => {
+                if !yaml.trim().is_empty() && !is_secret {
+                    Ok(yaml.to_owned())
+                } else {
+                    json_to_yaml(&safe_val)
+                }
+            }
+            ExportFormat::CleanYaml => {
+                strip_managed_fields_in_place(&mut safe_val);
+                json_to_yaml(&safe_val)
+            }
+            ExportFormat::NeatYaml => {
+                let source_yaml = if !yaml.trim().is_empty() && !is_secret {
+                    yaml.to_owned()
+                } else {
+                    json_to_yaml(&safe_val)?
+                };
+                strip_neat_gitops_yaml(&source_yaml)
+            }
+            ExportFormat::Json => Ok(serde_json::to_string_pretty(&safe_val)?),
+        };
+    }
+
+    let safe_yaml = if yaml.lines().any(|l| l.trim() == "kind: Secret") {
+        SafetyGuard::redact_yaml_secrets(yaml)
+    } else {
+        yaml.to_owned()
+    };
+
+    match format {
+        ExportFormat::RawYaml => Ok(safe_yaml),
+        ExportFormat::CleanYaml => {
+            let mut docs = parse_yaml_documents(&safe_yaml)?;
+            let mut out = Vec::with_capacity(docs.len());
+            for doc in &mut docs {
+                strip_managed_fields_in_place(doc);
+                out.push(json_to_yaml(doc)?.trim_end().to_owned());
+            }
+            Ok(out.join("\n---\n"))
+        }
+        ExportFormat::NeatYaml => strip_neat_gitops_yaml(&safe_yaml),
+        ExportFormat::Json => {
+            let docs = parse_yaml_documents(&safe_yaml)?;
+            if docs.len() == 1 {
+                Ok(serde_json::to_string_pretty(&docs[0])?)
+            } else {
+                Ok(serde_json::to_string_pretty(&docs)?)
+            }
+        }
+    }
+}
+
+/// Ensures `apiVersion`, `kind`, `metadata.name`, and `metadata.namespace` are populated on a
+/// [`ResourceRecord`]'s JSON representation for analyzers and drift engines.
+pub(crate) fn ensure_record_json(rec: &ResourceRecord) -> Option<Value> {
+    let mut val = rec.summary_json.clone()?;
+    let map = val.as_object_mut()?;
+    map.entry("apiVersion".to_owned())
+        .or_insert_with(|| Value::String(rec.key.kind.api_version()));
+    map.entry("kind".to_owned())
+        .or_insert_with(|| Value::String(rec.key.kind.kind.clone()));
+    let meta = map
+        .entry("metadata".to_owned())
+        .or_insert_with(|| Value::Object(Default::default()));
+    if let Some(meta_map) = meta.as_object_mut() {
+        meta_map
+            .entry("name".to_owned())
+            .or_insert_with(|| Value::String(rec.key.name.clone()));
+        if let Some(ref ns) = rec.key.namespace {
+            meta_map
+                .entry("namespace".to_owned())
+                .or_insert_with(|| Value::String(ns.clone()));
+        }
+    }
+    Some(val)
+}
+
+/// Extracts all JSON objects matching `kind` from a [`ClusterSnapshot`].
+pub(crate) fn extract_snapshot_objects_of_kind(
+    snapshot: &ClusterSnapshot,
+    kind: &str,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            if rec.key.kind.kind == kind
+                && let Some(val) = ensure_record_json(rec)
+            {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+/// Extracts all manifest JSON objects from a [`ClusterSnapshot`], optionally filtered by namespace.
+pub(crate) fn extract_all_snapshot_manifests(
+    snapshot: &ClusterSnapshot,
+    namespace: Option<&str>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref().is_some_and(|rns| rns != ns)
+            {
+                continue;
+            }
+            if let Some(val) = ensure_record_json(rec) {
+                out.push(val);
+            }
+        }
+    }
+    out
+}
+
+/// Computes the aggregate CPU CFS throttling percentage (`0..=100`) for `node_name` from Prometheus
+/// CFS throttling series, scoping to pods scheduled on `node_name` when known (`F-10.5`).
+#[must_use]
+pub(crate) fn compute_node_cfs_throttled_percent(
+    snapshot: &ClusterSnapshot,
+    node_name: &str,
+    series: &[MetricsSeries],
+) -> Option<f32> {
+    if series.is_empty() {
+        return None;
+    }
+
+    let mut pods_on_node: HashSet<(Option<String>, String)> = HashSet::new();
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            if rec.key.kind.kind != "Pod" {
+                continue;
+            }
+            let scheduled = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| j.pointer("/spec/nodeName"))
+                .and_then(Value::as_str);
+            if scheduled == Some(node_name) {
+                pods_on_node.insert((rec.key.namespace.clone(), rec.key.name.clone()));
+            }
+        }
+    }
+
+    let mut matched_values = Vec::new();
+    let mut fallback_values = Vec::new();
+    for s in series {
+        let Some(val) = s
+            .points
+            .last()
+            .map(|p| p.value)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        else {
+            continue;
+        };
+        fallback_values.push(val);
+
+        let label_matches_node =
+            s.label == node_name || s.label.starts_with(&format!("{node_name}:"));
+        let label_matches_pod = pods_on_node.iter().any(|(ns, pod)| {
+            if let Some(ns) = ns {
+                s.label == format!("{ns}/{pod}") || s.label == *pod
+            } else {
+                s.label == *pod
+            }
+        });
+        if label_matches_node || label_matches_pod {
+            matched_values.push(val);
+        }
+    }
+
+    let values = if !matched_values.is_empty() {
+        matched_values
+    } else if pods_on_node.is_empty() {
+        fallback_values
+    } else {
+        return None;
+    };
+
+    if values.is_empty() {
+        return None;
+    }
+    let avg = values.iter().sum::<f64>() / (values.len() as f64);
+    Some((avg as f32).clamp(0.0, 100.0))
+}
+
+/// Tags PromQL series with a descriptive metric prefix in `id` and `label`.
+pub(crate) fn label_prom_series(
+    mut series: Vec<MetricsSeries>,
+    metric_prefix: &str,
+) -> Vec<MetricsSeries> {
+    let prefix_colon = format!("{metric_prefix}:");
+    for s in &mut series {
+        if !s.id.starts_with(&prefix_colon) {
+            s.id = format!("{metric_prefix}:{}", s.id);
+        }
+        if !s.label.starts_with(&prefix_colon) {
+            s.label = if s.label.trim().is_empty() {
+                metric_prefix.to_owned()
+            } else {
+                format!("{metric_prefix}: {}", s.label)
+            };
+        }
+    }
+    series
+}
+
+/// Merges `incoming` [`MetricsSeries`] into `existing`, replacing series with identical
+/// `id` while preserving unrelated series (e.g. CPU/memory + GPU/OOM).
+#[must_use]
+pub(crate) fn merge_metrics_series(
+    existing: &[MetricsSeries],
+    incoming: Vec<MetricsSeries>,
+) -> Vec<MetricsSeries> {
+    let mut out = existing.to_vec();
+    for s in incoming {
+        if let Some(pos) = out.iter().position(|e| e.id == s.id) {
+            out[pos] = s;
+        } else {
+            out.push(s);
+        }
+    }
+    out
+}
 
 /// Live [`McpDataSource`] backed by [`crate::real::RealCoreBackend`]'s snapshots & `LogEngine`.
 pub struct RealMcpDataSource {

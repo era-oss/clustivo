@@ -18,8 +18,9 @@ use clustivo_helm::{
 };
 use clustivo_k8s::{
     ClusterPool, DrainOptions, DrainReport, KubeconfigCatalog, KubeconfigWatcher, NodeDebugPodSpec,
-    PodExecOptions, WatchBatch, codec::json_to_yaml, is_sign_in_error,
-    stream_logs_watching_rollout,
+    PodExecOptions, WatchBatch,
+    codec::{json_to_yaml, strip_neat_gitops_yaml},
+    is_sign_in_error, stream_logs_watching_rollout,
 };
 use clustivo_platform::process::resolve_login_shell_path;
 use clustivo_platform::{
@@ -31,10 +32,10 @@ use clustivo_terminal::{
 };
 use clustivo_types::{
     AppConfig, AppError, ChangeTimelineEntry, ClusterCatalogEntry, ClusterConnectionState,
-    ClusterId, ClusterSnapshot, CoreCommand, CoreEvent, GitOpsAppSummary, HelmReleaseDetail,
-    HelmReleaseSummary, LogChunk, LogStreamId, LogTarget, MetricUnit, MetricsSeries, ObjectKey,
-    PlatformProfile, PortForwardId, PortForwardStatus, ResourceKindRef, ResourceRecord,
-    SecurityReportSummary, TerminalSessionId, TerminalSize, TerminalTarget,
+    ClusterId, ClusterSnapshot, CoreCommand, CoreEvent, ExportFormat, GitOpsAppSummary,
+    HelmReleaseDetail, HelmReleaseSummary, LogChunk, LogStreamId, LogTarget, MetricUnit,
+    MetricsSeries, ObjectKey, PlatformProfile, PortForwardId, PortForwardStatus, ResourceKindRef,
+    ResourceRecord, SecurityReportSummary, TerminalSessionId, TerminalSize, TerminalTarget,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -45,8 +46,8 @@ use crate::ai_acp::AiApprovalStore;
 use crate::mcp::LocalMcpServer;
 use crate::real_helpers::{
     LogStreamIndex, apply_watch_batch_to_snapshot, cached_events_for_pod, catalog_for_config,
-    compute_used_by_refs, current_epoch_ms, load_helm_releases_for_cluster,
-    load_sanitizer_suppressions, strip_volatile_yaml_fields,
+    compute_used_by_refs, current_epoch_ms, format_resource_export, load_helm_releases_for_cluster,
+    load_sanitizer_suppressions, merge_metrics_series, strip_volatile_yaml_fields,
 };
 use crate::safety::{MutationAction, SafetyGuard};
 use crate::updater::UpdateEngine;
@@ -76,6 +77,7 @@ pub struct RealCoreBackend {
     kubeconfig_watcher: RwLock<Option<(KubeconfigWatcher, CancellationToken)>>,
     helm_cache: RwLock<BTreeMap<ClusterId, BTreeMap<HelmCacheKey, HelmReleaseDetail>>>,
     security_cache: RwLock<BTreeMap<ClusterId, Vec<SecurityReportSummary>>>,
+    metrics_cache: RwLock<BTreeMap<ClusterId, Vec<MetricsSeries>>>,
     ai_approvals: AiApprovalStore,
     mcp_server: LocalMcpServer,
     watch_cancels: RwLock<BTreeMap<(ClusterId, String), CancellationToken>>,
@@ -129,6 +131,7 @@ impl RealCoreBackend {
             kubeconfig_watcher: RwLock::new(None),
             helm_cache: RwLock::new(BTreeMap::new()),
             security_cache: RwLock::new(BTreeMap::new()),
+            metrics_cache: RwLock::new(BTreeMap::new()),
             ai_approvals: AiApprovalStore::new(),
             mcp_server: LocalMcpServer::new(),
             watch_cancels: RwLock::new(BTreeMap::new()),
@@ -182,6 +185,42 @@ impl RealCoreBackend {
 
     pub(crate) fn mcp_server(&self) -> &LocalMcpServer {
         &self.mcp_server
+    }
+
+    /// Exposes the composed [`UpdateEngine`] (for diagnostics and deterministic tests).
+    #[must_use]
+    pub fn updater(&self) -> &Arc<UpdateEngine> {
+        &self.updater
+    }
+
+    pub(crate) fn merge_and_store_metrics(
+        &self,
+        cluster_id: &ClusterId,
+        incoming: Vec<MetricsSeries>,
+    ) -> Vec<MetricsSeries> {
+        if let Ok(mut guard) = self.metrics_cache.write() {
+            let merged =
+                merge_metrics_series(guard.get(cluster_id).map_or(&[], Vec::as_slice), incoming);
+            guard.insert(cluster_id.clone(), merged.clone());
+            merged
+        } else {
+            incoming
+        }
+    }
+
+    /// Exports a live cluster resource in [`ExportFormat::RawYaml`], [`ExportFormat::CleanYaml`],
+    /// [`ExportFormat::NeatYaml`] (GitOps-ready via `strip_neat_gitops_yaml`), or
+    /// [`ExportFormat::Json`], always redacting Kubernetes `Secret` payloads (`F-06.10`).
+    pub async fn export_resource(
+        &self,
+        key: &ObjectKey,
+        format: ExportFormat,
+    ) -> Result<String, AppError> {
+        let (yaml, raw_json) = self
+            .pool
+            .fetch_resource_yaml(key, format.strips_managed_fields())
+            .await?;
+        format_resource_export(&yaml, Some(&raw_json), format)
     }
 
     pub(crate) fn record_security_report(
@@ -635,6 +674,7 @@ impl RealCoreBackend {
     }
 
     fn update_snapshot_batch(&self, batch: &WatchBatch) {
+        let effective_ro = SafetyGuard::is_effective_read_only(&batch.cluster_id, &self.config());
         if let Ok(mut guard) = self.snapshots.write() {
             let entry = guard
                 .entry(batch.cluster_id.clone())
@@ -642,9 +682,10 @@ impl RealCoreBackend {
                     cluster_id: batch.cluster_id.clone(),
                     cluster_name: batch.cluster_id.0.clone(),
                     connection_state: ClusterConnectionState::Connected,
-                    read_only: self.config().is_cluster_read_only(&batch.cluster_id),
+                    read_only: effective_ro,
                     ..ClusterSnapshot::default()
                 });
+            entry.read_only = effective_ro;
             apply_watch_batch_to_snapshot(entry, batch);
             Self::refresh_derived_pod_health(entry);
         }
@@ -839,7 +880,7 @@ impl RealCoreBackend {
                     ..ClusterSnapshot::default()
                 });
             snap.connection_state = ClusterConnectionState::Connected;
-            snap.read_only = self.config().is_cluster_read_only(cluster_id);
+            snap.read_only = SafetyGuard::is_effective_read_only(cluster_id, &self.config());
             snap.server_version = version.clone();
             snap.namespaces = namespaces.clone();
             snap.discovered_kinds = kinds.clone();
@@ -1233,6 +1274,7 @@ impl RealCoreBackend {
             }
         }
 
+        let series = self.merge_and_store_metrics(&cluster_id, series);
         drop(
             events
                 .send(CoreEvent::MetricsUpdated { cluster_id, series })
@@ -1422,8 +1464,10 @@ impl CoreBackend for RealCoreBackend {
                         .unwrap_or_else(|_| SafetyGuard::redact_yaml_secrets(&right_yaml));
                 }
                 if strip_volatile {
-                    left_yaml = strip_volatile_yaml_fields(&left_yaml);
-                    right_yaml = strip_volatile_yaml_fields(&right_yaml);
+                    left_yaml = strip_neat_gitops_yaml(&left_yaml)
+                        .unwrap_or_else(|_| strip_volatile_yaml_fields(&left_yaml));
+                    right_yaml = strip_neat_gitops_yaml(&right_yaml)
+                        .unwrap_or_else(|_| strip_volatile_yaml_fields(&right_yaml));
                 }
                 drop(
                     events
@@ -2406,9 +2450,15 @@ impl CoreBackend for RealCoreBackend {
                 })
                 .await
                 .map_err(|e| AppError::internal(format!("update check task join error: {e}")))??;
+                let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
                         .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
                         .await,
                 );
                 Ok(())
@@ -2417,19 +2467,45 @@ impl CoreBackend for RealCoreBackend {
                 let updater = Arc::clone(&self.updater);
                 let paths = self.paths.clone();
                 let profile = self.profile.clone();
-                let cancel_bg = cancel.clone();
+                let dl_cancel = self.updater.begin_download_cancel_token(&cancel);
+                let dl_cancel_bg = dl_cancel.clone();
                 let events_bg = events.clone();
-                let state = tokio::task::spawn_blocking(move || {
+                let res = tokio::task::spawn_blocking(move || {
                     let mut on_progress = |progress: clustivo_types::UpdateProgress| {
                         drop(events_bg.blocking_send(CoreEvent::UpdateDownloadProgress(progress)));
                     };
-                    updater.download_and_stage(&paths, &profile, &cancel_bg, &mut on_progress)
+                    let outcome = updater.download_and_stage(
+                        &paths,
+                        &profile,
+                        &dl_cancel_bg,
+                        &mut on_progress,
+                    );
+                    updater.clear_download_cancel_token();
+                    outcome
                 })
                 .await
-                .map_err(|e| AppError::internal(format!("update stage task join error: {e}")))??;
+                .map_err(|e| AppError::internal(format!("update stage task join error: {e}")))?;
+
+                let state = match res {
+                    Ok(state) => state,
+                    Err(err)
+                        if err.kind == clustivo_types::ErrorKind::Cancelled
+                            || dl_cancel.is_cancelled() =>
+                    {
+                        self.updater
+                            .cancel_active_update(&self.config().update_settings)
+                    }
+                    Err(err) => return Err(err),
+                };
+                let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
                         .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
                         .await,
                 );
                 Ok(())
@@ -2450,21 +2526,43 @@ impl CoreBackend for RealCoreBackend {
                 );
                 Ok(())
             }
+            CoreCommand::CancelUpdate => {
+                let state = self
+                    .updater
+                    .cancel_active_update(&self.config().update_settings);
+                let snapshot = self.updater.status_snapshot(state.clone());
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                        .await,
+                );
+                Ok(())
+            }
             CoreCommand::SkipUpdateVersion { version } => {
                 let mut next_cfg = self.config();
                 let norm = crate::updater::strip_v_prefix(&version).to_owned();
                 next_cfg.update_settings.skipped_version = (!norm.is_empty()).then_some(norm);
                 save_config_atomic(&self.paths, &next_cfg)?;
                 self.replace_in_memory_config(next_cfg);
+                let state = clustivo_types::UpdateState::UpToDate {
+                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    checked_at_epoch_ms: Some(current_epoch_ms()),
+                    from_cache: true,
+                };
+                let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
-                        .send(CoreEvent::UpdateStateChanged(Box::new(
-                            clustivo_types::UpdateState::UpToDate {
-                                current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                                checked_at_epoch_ms: Some(current_epoch_ms()),
-                                from_cache: true,
-                            },
-                        )))
+                        .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
                         .await,
                 );
                 Ok(())
@@ -2473,90 +2571,55 @@ impl CoreBackend for RealCoreBackend {
                 let mut next_cfg = self.config();
                 next_cfg.update_settings = settings;
                 save_config_atomic(&self.paths, &next_cfg)?;
+                let snapshot = self
+                    .updater
+                    .status_snapshot(clustivo_types::UpdateState::Idle);
                 self.replace_in_memory_config(next_cfg);
+                drop(
+                    events
+                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                        .await,
+                );
                 Ok(())
             }
 
-            // Round 2 placeholder arms (full backend wiring lands in Wave 3 / R2-C)
-            CoreCommand::CancelUpdate => Ok(()),
-            CoreCommand::ListWasmExtensions => {
-                drop(
-                    events
-                        .send(CoreEvent::WasmExtensionsListed {
-                            extensions: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+            // --- Round 2 Commands ---
+            CoreCommand::ListWasmExtensions => self.handle_list_wasm_extensions(&events).await,
+            CoreCommand::SaveKeymaps { bindings } => {
+                self.handle_save_keymaps(bindings, &events).await
             }
-            CoreCommand::SaveKeymaps { .. } | CoreCommand::LoadKeymaps => {
-                drop(
-                    events
-                        .send(CoreEvent::KeymapsLoaded {
-                            bindings: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+            CoreCommand::LoadKeymaps => self.handle_load_keymaps(&events).await,
+            CoreCommand::FetchTrafficOverlay {
+                cluster_id,
+                namespace,
+            } => {
+                self.handle_fetch_traffic_overlay(cluster_id, namespace, &events)
+                    .await
             }
-            CoreCommand::FetchTrafficOverlay { cluster_id, .. } => {
-                drop(
-                    events
-                        .send(CoreEvent::TrafficOverlayReady {
-                            cluster_id,
-                            edges: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
-            }
-            CoreCommand::DiffLocalManifests { cluster_id, .. } => {
-                drop(
-                    events
-                        .send(CoreEvent::LocalDriftDiffReady {
-                            cluster_id,
-                            entries: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+            CoreCommand::DiffLocalManifests {
+                cluster_id,
+                local_path,
+                namespace,
+            } => {
+                self.handle_diff_local_manifests(cluster_id, local_path, namespace, &events)
+                    .await
             }
             CoreCommand::InspectWebhooks { cluster_id } => {
-                drop(
-                    events
-                        .send(CoreEvent::WebhooksReady {
-                            cluster_id: cluster_id.clone(),
-                            report: clustivo_types::WebhookAuditReport {
-                                cluster_id,
-                                ..Default::default()
-                            },
-                        })
-                        .await,
-                );
-                Ok(())
+                self.handle_inspect_webhooks(cluster_id, &events).await
             }
             CoreCommand::InspectOperators { cluster_id } => {
-                drop(
-                    events
-                        .send(CoreEvent::OperatorsReady {
-                            cluster_id,
-                            summaries: Vec::new(),
-                        })
-                        .await,
-                );
-                Ok(())
+                self.handle_inspect_operators(cluster_id, &events).await
             }
-            CoreCommand::SaveUiWorkspaceState { .. } => Ok(()),
+            CoreCommand::SaveUiWorkspaceState {
+                cluster_id,
+                state_json,
+            } => {
+                self.handle_save_ui_workspace_state(cluster_id, state_json)
+                    .await
+            }
             CoreCommand::LoadUiWorkspaceState { cluster_id } => {
-                drop(
-                    events
-                        .send(CoreEvent::UiWorkspaceStateLoaded {
-                            cluster_id,
-                            state_json: None,
-                        })
-                        .await,
-                );
-                Ok(())
+                self.handle_load_ui_workspace_state(cluster_id, &events)
+                    .await
             }
         }
     }

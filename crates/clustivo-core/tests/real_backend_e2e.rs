@@ -1205,3 +1205,637 @@ async fn real_backend_e2e_round1_auto_prod_watcher_mutations_sqlite_v2_and_mcp()
         Some(CoreEvent::McpServerStatus(ref s)) if !s.running
     ));
 }
+
+#[tokio::test]
+async fn round2_real_backend_safety_auto_prod_kubelet_cfs_gpu_and_all_ten_commands() {
+    use clustivo_core::wasm_abi::{WASM_BINARY_VERSION_1, WASM_MAGIC};
+    use clustivo_platform::load_keymaps_or_default;
+    use clustivo_types::{
+        ExportFormat, KeymapBinding, LocalDriftStatus, OperatorKind, TrafficOverlaySource,
+        UpdateReleaseInfo, UpdateState, WebhookRiskLevel,
+    };
+
+    // 1. Verify SafetyGuard auto-prod consistency on RealCoreBackend (real.rs:645, 842)!
+    let prod_server = FakeKubeServer::start().await.unwrap();
+    let prod_tmp = tempfile::tempdir().unwrap();
+    let prod_paths = StandardPaths::for_home(prod_tmp.path().join("home"));
+    let prod_kc = prod_tmp.path().join("prod-kubeconfig.yaml");
+    prod_server
+        .write_kubeconfig(&prod_kc, "prod-live-e2e")
+        .unwrap();
+
+    let mut prod_cfg = AppConfig::default();
+    prod_cfg
+        .kubeconfig_paths
+        .push(prod_kc.to_string_lossy().into_owned());
+    // Intentionally leave `cluster_overrides` EMPTY so auto-prod detection is exercised!
+    assert!(prod_cfg.cluster_overrides.is_empty());
+    save_config_atomic(&prod_paths, &prod_cfg).unwrap();
+
+    let prod_backend = Arc::new(
+        RealCoreBackend::new_with_paths(prod_paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap(),
+    );
+    let (tx, mut rx) = mpsc::channel(32);
+    prod_backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = rx.recv().await else {
+        panic!("expected CatalogUpdated");
+    };
+    let prod_cid = entries[0].cluster_id.clone();
+    assert!(
+        entries[0].read_only,
+        "prod-live-e2e must be auto-locked read-only in catalog"
+    );
+
+    // Clear overrides again to specifically verify `emit_post_connect_events` & `update_snapshot_batch`
+    // both honor `SafetyGuard::is_effective_read_only` even without an explicit override!
+    let mut no_ov_cfg = prod_backend.config();
+    no_ov_cfg.cluster_overrides.clear();
+    let (tx, _rx) = mpsc::channel(8);
+    prod_backend
+        .execute(
+            CoreCommand::SaveConfig(no_ov_cfg),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let (tx, _rx) = mpsc::channel(32);
+    prod_backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: prod_cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // Watch Pod kind so `update_snapshot_batch` runs too!
+    let (w_tx, mut w_rx) = mpsc::channel(32);
+    let w_cancel = CancellationToken::new();
+    let pb = Arc::clone(&prod_backend);
+    let pc = prod_cid.clone();
+    let wc = w_cancel.clone();
+    let w_task = tokio::spawn(async move {
+        drop(
+            pb.execute(
+                CoreCommand::WatchResourceKind {
+                    cluster_ids: vec![pc],
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("default".to_owned()),
+                },
+                w_tx,
+                wc,
+            )
+            .await,
+        );
+    });
+    drop(tokio::time::timeout(Duration::from_secs(5), w_rx.recv()).await);
+    w_cancel.cancel();
+    drop(w_task.await);
+
+    // Mutations must remain blocked on unconfigured auto-prod cluster!
+    let (tx, _rx) = mpsc::channel(8);
+    let err = prod_backend
+        .execute(
+            CoreCommand::CordonNode {
+                cluster_id: prod_cid.clone(),
+                node_name: "worker-1".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::ReadOnlyBlocked);
+
+    // 2. Full Round 2 live E2E against a writable dev FakeKubeServer!
+    let server = FakeKubeServer::start().await.unwrap();
+
+    // Seed a Service with 0 ready Endpoints + a Critical failurePolicy: Fail ValidatingWebhookConfiguration,
+    // a Healthy webhook, and a ValidatingAdmissionPolicy!
+    server.upsert_object(
+        "/api/v1/services",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "broken-webhook-svc", "namespace": "default" },
+            "spec": { "clusterIP": "10.96.44.10", "ports": [{ "port": 443 }] }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/endpoints",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "broken-webhook-svc", "namespace": "default" },
+            "subsets": []
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/services",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "healthy-webhook-svc", "namespace": "default" },
+            "spec": { "clusterIP": "10.96.44.11", "ports": [{ "port": 443 }] }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/endpoints",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Endpoints",
+            "metadata": { "name": "healthy-webhook-svc", "namespace": "default" },
+            "subsets": [{ "addresses": [{ "ip": "10.244.0.12" }, { "ip": "10.244.0.13" }] }]
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/services",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": { "name": "headless-db", "namespace": "default" },
+            "spec": { "clusterIP": "None", "ports": [{ "port": 5432 }] }
+        }),
+    );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "broken-fail-webhook" },
+            "webhooks": [{
+                "name": "block-all.broken.io",
+                "failurePolicy": "Fail",
+                "timeoutSeconds": 10,
+                "clientConfig": {
+                    "service": { "namespace": "default", "name": "broken-webhook-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": [""],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["pods"]
+                }]
+            }]
+        }),
+    );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingwebhookconfigurations",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": { "name": "healthy-cert-webhook" },
+            "webhooks": [{
+                "name": "validate.certs.io",
+                "failurePolicy": "Fail",
+                "timeoutSeconds": 5,
+                "namespaceSelector": {
+                    "matchExpressions": [{
+                        "key": "kubernetes.io/metadata.name",
+                        "operator": "NotIn",
+                        "values": ["kube-system"]
+                    }]
+                },
+                "clientConfig": {
+                    "service": { "namespace": "default", "name": "healthy-webhook-svc", "port": 443 }
+                },
+                "rules": [{
+                    "apiGroups": ["cert-manager.io"],
+                    "apiVersions": ["v1"],
+                    "operations": ["CREATE"],
+                    "resources": ["certificates"]
+                }]
+            }]
+        }),
+    );
+    server.upsert_object(
+        "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies",
+        json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingAdmissionPolicy",
+            "metadata": { "name": "deny-privileged-pods" },
+            "spec": {
+                "failurePolicy": "Fail",
+                "matchConstraints": {
+                    "resourceRules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["pods"]
+                    }]
+                },
+                "validations": [{
+                    "expression": "true",
+                    "message": "ok"
+                }]
+            }
+        }),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let kc = tmp.path().join("dev-kubeconfig.yaml");
+    server.write_kubeconfig(&kc, "dev-r2-e2e").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.kubeconfig_paths.push(kc.to_string_lossy().into_owned());
+    save_config_atomic(&paths, &cfg).unwrap();
+
+    // Seed WASM extensions (1 valid + 1 invalid) into hermetic extensions dir.
+    let valid_ext = paths.config_dir.join("extensions").join("gpu-badge");
+    std::fs::create_dir_all(&valid_ext).unwrap();
+    std::fs::write(
+        valid_ext.join("clustivo-extension.toml"),
+        "id = \"gpu-badge\"\nname = \"GPU Badge\"\nversion = \"1.0.0\"\nabi_version = 1\nentrypoint_wasm = \"badge.wasm\"\ncapabilities = [\"read_resources\", \"read_metrics\"]\n",
+    )
+    .unwrap();
+    let mut wasm_buf = Vec::new();
+    wasm_buf.extend_from_slice(&WASM_MAGIC);
+    wasm_buf.extend_from_slice(&WASM_BINARY_VERSION_1);
+    std::fs::write(valid_ext.join("badge.wasm"), &wasm_buf).unwrap();
+
+    let bad_ext = paths.config_dir.join("extensions").join("bad-magic");
+    std::fs::create_dir_all(&bad_ext).unwrap();
+    std::fs::write(
+        bad_ext.join("clustivo-extension.toml"),
+        "id = \"bad-magic\"\nname = \"Bad\"\nversion = \"0.1.0\"\nabi_version = 1\nentrypoint_wasm = \"bad.wasm\"\ncapabilities = [\"read_resources\"]\n",
+    )
+    .unwrap();
+    std::fs::write(bad_ext.join("bad.wasm"), b"NOT_WASM").unwrap();
+
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap(),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = rx.recv().await else {
+        panic!("expected CatalogUpdated");
+    };
+    let cid = entries[0].cluster_id.clone();
+
+    let (tx, _rx) = mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // 2a. FetchKubeletNodeStats WITH Prometheus + DCGM populates cpu_cfs_throttled_percent + MetricsUpdated!
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::FetchKubeletNodeStats {
+                cluster_id: cid.clone(),
+                node_name: "gpu-node-1".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::KubeletNodeStatsReady(node_stats)) = rx.recv().await else {
+        panic!("expected KubeletNodeStatsReady first");
+    };
+    assert!(
+        node_stats.cpu_cfs_throttled_percent.is_some(),
+        "CFS throttling % must be populated when Prometheus is available"
+    );
+    let Some(CoreEvent::MetricsUpdated { series, .. }) = rx.recv().await else {
+        panic!("expected MetricsUpdated with CFS/OOM/DCGM telemetry series");
+    };
+    assert!(
+        series
+            .iter()
+            .any(|s| s.id.starts_with("dcgm_gpu_utilization_percent:"))
+    );
+    assert!(series.iter().any(|s| s.id.starts_with("oom_kills:")));
+    let prom_queries = server.recorded_prom_queries();
+    assert!(
+        prom_queries
+            .iter()
+            .any(|q| q.contains("container_cpu_cfs_throttled_periods_total"))
+    );
+    assert!(
+        prom_queries
+            .iter()
+            .any(|q| q.contains("DCGM_FI_DEV_GPU_UTIL"))
+    );
+
+    // 2b. FetchTrafficOverlay queries live Hubble + Istio PromQL edges!
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::FetchTrafficOverlay {
+                cluster_id: cid.clone(),
+                namespace: Some("default".to_owned()),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::TrafficOverlayReady { edges, .. }) = rx.recv().await else {
+        panic!("expected TrafficOverlayReady");
+    };
+    assert_eq!(edges.len(), 2);
+    assert!(edges.iter().any(|e| e.source_workload == "frontend"
+        && e.target_workload == "api"
+        && e.source == TrafficOverlaySource::Combined));
+    assert!(edges.iter().any(|e| e.source_workload == "api"
+        && e.target_workload == "payments"
+        && e.source == TrafficOverlaySource::Istio));
+
+    // 2c. Delete Prometheus service -> FetchKubeletNodeStats gracefully keeps cpu_cfs_throttled_percent == None!
+    server.delete_object(
+        "/api/v1/services",
+        "monitoring",
+        "kube-prometheus-stack-prometheus",
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::FetchKubeletNodeStats {
+                cluster_id: cid.clone(),
+                node_name: "gpu-node-1".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::KubeletNodeStatsReady(no_prom_stats)) = rx.recv().await else {
+        panic!("expected KubeletNodeStatsReady without Prometheus");
+    };
+    assert_eq!(no_prom_stats.cpu_cfs_throttled_percent, None);
+
+    // 2d. ListWasmExtensions discovers both valid & invalid extensions on disk!
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::ListWasmExtensions,
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::WasmExtensionsListed { extensions }) = rx.recv().await else {
+        panic!("expected WasmExtensionsListed");
+    };
+    assert_eq!(extensions.len(), 2);
+    assert!(extensions.iter().any(|e| e.id == "gpu-badge" && e.valid));
+    assert!(extensions.iter().any(|e| e.id == "bad-magic" && !e.valid));
+
+    // 2e. SaveKeymaps & LoadKeymaps persist atomically to keymaps.toml!
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::SaveKeymaps {
+                bindings: vec![KeymapBinding {
+                    action: "open_palette".to_owned(),
+                    chord: "ctrl+shift+p".to_owned(),
+                }],
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::KeymapsLoaded { bindings }) = rx.recv().await else {
+        panic!("expected KeymapsLoaded");
+    };
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(load_keymaps_or_default(&paths).unwrap().keymaps, bindings);
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::LoadKeymaps, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::KeymapsLoaded { bindings: loaded }) = rx.recv().await else {
+        panic!("expected KeymapsLoaded");
+    };
+    assert_eq!(loaded, bindings);
+
+    // 2f. InspectWebhooks audits live FakeKubeServer webhooks + 0-endpoint Services!
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::InspectWebhooks {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::WebhooksReady { report, .. }) = rx.recv().await else {
+        panic!("expected WebhooksReady");
+    };
+    assert_eq!(report.critical_count, 1);
+    assert!(report.entries.iter().any(|e| {
+        e.config_name == "broken-fail-webhook"
+            && e.risk == WebhookRiskLevel::Critical
+            && e.ready_endpoints == 0
+    }));
+    assert!(report.entries.iter().any(|e| {
+        e.config_name == "healthy-cert-webhook"
+            && e.risk == WebhookRiskLevel::Healthy
+            && e.ready_endpoints == 2
+    }));
+    assert!(
+        report
+            .entries
+            .iter()
+            .any(|e| e.config_name == "deny-privileged-pods")
+    );
+
+    // 2g. InspectOperators runs live against RealCoreBackend snapshot & discovered kinds!
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::InspectOperators {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::OperatorsReady { summaries, .. }) = rx.recv().await else {
+        panic!("expected OperatorsReady");
+    };
+    assert!(
+        summaries
+            .iter()
+            .all(|s| OperatorKind::ALL.contains(&s.operator))
+    );
+
+    // 2h. DiffLocalManifests diffs a real local YAML directory against live FakeKubeServer resources!
+    let drift_dir = tmp.path().join("drift-manifests");
+    std::fs::create_dir_all(&drift_dir).unwrap();
+    std::fs::write(
+        drift_dir.join("manifests.yaml"),
+        r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: web
+  namespace: default
+spec:
+  replicas: 7
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: only-in-git
+  namespace: default
+data:
+  ENV: prod
+"#,
+    )
+    .unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::DiffLocalManifests {
+                cluster_id: cid.clone(),
+                local_path: drift_dir.to_string_lossy().into_owned(),
+                namespace: Some("default".to_owned()),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::LocalDriftDiffReady { entries, .. }) = rx.recv().await else {
+        panic!("expected LocalDriftDiffReady");
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "web" && e.status == LocalDriftStatus::Drifted)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "only-in-git" && e.status == LocalDriftStatus::LocalOnly)
+    );
+
+    // 2i. SaveUiWorkspaceState & LoadUiWorkspaceState round-trip in SQLite kv_state!
+    let ws_payload = r#"{"open_tabs":["pods","webhooks"],"widths":{"name":300}}"#;
+    let (tx, _rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::SaveUiWorkspaceState {
+                cluster_id: cid.clone(),
+                state_json: ws_payload.to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::LoadUiWorkspaceState {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::UiWorkspaceStateLoaded {
+            state_json: Some(ref s),
+            ..
+        }) if s == ws_payload
+    ));
+
+    // 2j. CancelUpdate cancels active token, reverts to Available, and emits UpdateStatusSnapshot!
+    backend
+        .updater()
+        .set_signing_warning(Some("local cert missing".to_owned()));
+    backend.updater().seed_cached_release(UpdateReleaseInfo {
+        current_version: "0.1.0".to_owned(),
+        latest_version: "0.2.0".to_owned(),
+        update_available: true,
+        checked_at_epoch_ms: Some(1_760_000_000_000),
+        next_check_at_epoch_ms: Some(1_760_043_200_000),
+        ..UpdateReleaseInfo::default()
+    });
+    let parent_tok = CancellationToken::new();
+    let dl_tok = backend.updater().begin_download_cancel_token(&parent_tok);
+    assert!(!dl_tok.is_cancelled());
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::CancelUpdate, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(dl_tok.is_cancelled());
+    let Some(CoreEvent::UpdateStateChanged(state)) = rx.recv().await else {
+        panic!("expected UpdateStateChanged");
+    };
+    assert!(matches!(state.as_ref(), UpdateState::Available(_)));
+    let Some(CoreEvent::UpdateStatusSnapshot(upd_snap)) = rx.recv().await else {
+        panic!("expected UpdateStatusSnapshot");
+    };
+    assert_eq!(upd_snap.last_checked_epoch_ms, Some(1_760_000_000_000));
+    assert_eq!(upd_snap.next_check_epoch_ms, Some(1_760_043_200_000));
+    assert_eq!(
+        upd_snap.signing_warning.as_deref(),
+        Some("local cert missing")
+    );
+
+    // 2k. RealCoreBackend::export_resource with ExportFormat::NeatYaml strips volatile & clusterIP
+    //     on regular Services while preserving `clusterIP: None` on headless Services!
+    let regular_svc_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: ResourceKindRef::service(),
+        namespace: Some("default".to_owned()),
+        name: "broken-webhook-svc".to_owned(),
+        uid: ResourceUid::default(),
+    };
+    let neat_regular = backend
+        .export_resource(&regular_svc_key, ExportFormat::NeatYaml)
+        .await
+        .unwrap();
+    assert!(!neat_regular.contains("clusterIP:"));
+    assert!(!neat_regular.contains("resourceVersion:"));
+    assert!(!neat_regular.contains("uid:"));
+
+    let headless_svc_key = ObjectKey {
+        cluster_id: cid,
+        kind: ResourceKindRef::service(),
+        namespace: Some("default".to_owned()),
+        name: "headless-db".to_owned(),
+        uid: ResourceUid::default(),
+    };
+    let neat_headless = backend
+        .export_resource(&headless_svc_key, ExportFormat::NeatYaml)
+        .await
+        .unwrap();
+    assert!(neat_headless.contains("clusterIP: None"));
+    assert!(!neat_headless.contains("resourceVersion:"));
+}

@@ -6,27 +6,32 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clustivo_analysis::{
-    DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, analyze_cloud_iam, assess_drain_pdb_risks,
-    build_change_timeline, build_node_topology, compute_rightsizing_recommendations,
-    default_pod_security_policy_pack, detect_local_dev_clusters, diff_cluster_snapshots,
-    evaluate_policy_pack, export_sarif_2_1_0_string, inspect_tls_certs, list_yaml_templates,
-    run_jsonpath_query, run_sanitizer_with_options, scan_upgrade_readiness,
+    DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, analyze_cloud_iam, analyze_webhook_objects,
+    assess_drain_pdb_risks, build_change_timeline, build_node_topology,
+    compute_rightsizing_recommendations, default_pod_security_policy_pack,
+    detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
+    export_sarif_2_1_0_string, inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
+    run_sanitizer_with_options, scan_upgrade_readiness,
 };
 use clustivo_helm::{
-    HelmChartOptions, HelmCli, argocd_refresh_patch, argocd_sync_patch, build_gitops_fleet_matrix,
-    flux_reconcile_patch, flux_suspend_patch,
+    HelmChartOptions, HelmCli, LocalDriftOptions, argocd_refresh_patch, argocd_sync_patch,
+    build_gitops_fleet_matrix, compute_local_drift, flux_reconcile_patch, flux_suspend_patch,
+    parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
 };
 use clustivo_k8s::codec::json_to_yaml;
+use clustivo_k8s::metrics::{promql_cpu_cfs_throttling, promql_oom_kills};
 use clustivo_platform::{
-    CLUSTIVO_KEYCHAIN_SERVICE, load_policies_or_default, parse_ssh_config_hosts, save_config_atomic,
+    CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, load_keymaps_or_default, load_policies_or_default,
+    parse_ssh_config_hosts, save_config_atomic, save_keymaps_atomic,
 };
 use clustivo_types::{
     AiEvent, AiSessionId, AppError, AppProject, ArgoSyncOptions, AuditHistoryItem,
     CloudProviderKind, ClusterId, ClusterSnapshot, ConfigSnapshotMeta, CoreCommand, CoreEvent,
     DiscoveredCloudCluster, DrainOptions, DrainReport, EphemeralContainerSpec,
     ExternalPrometheusConfig, GitOpsTool, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry,
-    HelmUpgradeSpec, HttpBenchmarkSpec, MetricUnit, NodeTaintLabelPatch, ObjectKey,
-    PortForwardSpec, PromQlQuerySpec, ResourceKindRef, SecretPatchEntry, SweepAllFilter,
+    HelmUpgradeSpec, HttpBenchmarkSpec, KeymapBinding, MetricUnit, NodeTaintLabelPatch, ObjectKey,
+    PortForwardSpec, PromQlQuerySpec, ResourceCategory, ResourceKindRef, ResourceUid,
+    SecretPatchEntry, SweepAllFilter,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -43,11 +48,14 @@ use crate::presets::{export_workspace_preset, import_workspace_preset};
 use crate::real::RealCoreBackend;
 use crate::real_helpers::{
     RealMcpDataSource, build_helm_cli_scope, collect_gitops_apps_from_snapshot,
-    convert_node_topology, current_epoch_ms, load_sanitizer_suppressions,
-    redact_snapshot_for_storage, resolve_user_home_dir, secret_entries_to_updates_and_removals,
+    compute_node_cfs_throttled_percent, convert_node_topology, current_epoch_ms,
+    extract_all_snapshot_manifests, extract_snapshot_objects_of_kind, label_prom_series,
+    load_sanitizer_suppressions, normalize_keymap_bindings, redact_snapshot_for_storage,
+    resolve_user_home_dir, secret_entries_to_updates_and_removals,
 };
 use crate::safety::{MutationAction, SafetyGuard};
 use crate::security::{extract_trivy_operator_reports, run_trivy_cli_scan};
+use crate::wasm_abi::discover_wasm_extension_summaries;
 
 impl RealCoreBackend {
     pub(crate) async fn handle_sweep_all_resources(
@@ -1221,11 +1229,86 @@ impl RealCoreBackend {
         node_name: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let stats = self
+        let mut stats = self
             .pool
             .fetch_kubelet_node_stats(&cluster_id, &node_name)
             .await?;
+
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let mut extra_series = Vec::new();
+
+        // Gracefully enrich with live CFS throttling %, OOMKill wall, and DCGM GPU telemetry
+        // when Prometheus / DCGM is present, keeping `None` silently when unavailable (`F-10.5`, `F-04.4`).
+        if let Ok(session) = self.pool.session(&cluster_id) {
+            if let Some(ext) = session.external_prometheus() {
+                let cfs_query = promql_cpu_cfs_throttling(None, None);
+                let oom_query = promql_oom_kills(None, None);
+                if let Ok(cfs_series) = ext.query_instant(&cfs_query, MetricUnit::Percent).await {
+                    stats.cpu_cfs_throttled_percent =
+                        compute_node_cfs_throttled_percent(&snap, &node_name, &cfs_series);
+                    extra_series.extend(label_prom_series(cfs_series, "cpu_cfs_throttled_percent"));
+                }
+                if let Ok(oom_series) = ext.query_instant(&oom_query, MetricUnit::CountPerSec).await
+                {
+                    extra_series.extend(label_prom_series(oom_series, "oom_kills"));
+                }
+            } else {
+                let prom_cfg = session.prometheus_config();
+                if let Ok(Some(svc)) = session
+                    .metrics
+                    .discover_prometheus_service(&session.client, prom_cfg.as_ref())
+                    .await
+                    && let Ok(cfs_oom) = session
+                        .metrics
+                        .query_cfs_throttling_and_oom(&session.client, &svc, None, None)
+                        .await
+                {
+                    stats.cpu_cfs_throttled_percent = compute_node_cfs_throttled_percent(
+                        &snap,
+                        &node_name,
+                        &cfs_oom.cfs_throttling,
+                    );
+                    extra_series.extend(label_prom_series(
+                        cfs_oom.cfs_throttling,
+                        "cpu_cfs_throttled_percent",
+                    ));
+                    extra_series.extend(label_prom_series(cfs_oom.oom_kills, "oom_kills"));
+                }
+            }
+
+            if let Ok(dcgm) = self
+                .pool
+                .query_dcgm_gpu_utilization(&cluster_id, Some(&node_name), None, None)
+                .await
+            {
+                extra_series.extend(label_prom_series(
+                    dcgm.gpu_utilization,
+                    "dcgm_gpu_utilization_percent",
+                ));
+                extra_series.extend(label_prom_series(
+                    dcgm.fb_used_bytes,
+                    "dcgm_gpu_fb_used_bytes",
+                ));
+                extra_series.extend(label_prom_series(
+                    dcgm.fb_free_bytes,
+                    "dcgm_gpu_fb_free_bytes",
+                ));
+            }
+        }
+
         drop(events.send(CoreEvent::KubeletNodeStatsReady(stats)).await);
+
+        if !extra_series.is_empty() {
+            let merged = self.merge_and_store_metrics(&cluster_id, extra_series);
+            drop(
+                events
+                    .send(CoreEvent::MetricsUpdated {
+                        cluster_id,
+                        series: merged,
+                    })
+                    .await,
+            );
+        }
         Ok(())
     }
 
@@ -1878,6 +1961,414 @@ impl RealCoreBackend {
         Ok(())
     }
 
+    // --- Round 2 Handlers: WASM Extensions, Keymaps, Traffic Overlay, Local Drift,
+    //     Admission Webhooks, Ecosystem Operators & Persisted UI Workspace State ---
+
+    pub(crate) async fn handle_list_wasm_extensions(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let extensions = discover_wasm_extension_summaries(&self.paths());
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_save_keymaps(
+        &self,
+        bindings: Vec<KeymapBinding>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let normalized = normalize_keymap_bindings(bindings);
+        save_keymaps_atomic(
+            &self.paths(),
+            &KeymapsFile {
+                keymaps: normalized.clone(),
+            },
+        )?;
+        let json_payload = serde_json::to_string(&normalized)?;
+        self.store()
+            .set_kv_json("keymaps", &json_payload, current_epoch_ms())?;
+        drop(
+            events
+                .send(CoreEvent::KeymapsLoaded {
+                    bindings: normalized,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_load_keymaps(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let file = load_keymaps_or_default(&self.paths())?;
+        let bindings = if !file.keymaps.is_empty() {
+            file.keymaps
+        } else if let Some(raw) = self.store().get_kv_json("keymaps")? {
+            serde_json::from_str::<Vec<KeymapBinding>>(&raw).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        drop(events.send(CoreEvent::KeymapsLoaded { bindings }).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_fetch_traffic_overlay(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _session = self.pool.session(&cluster_id)?;
+        let edges = match self
+            .pool
+            .query_hubble_istio_edges(&cluster_id, namespace.as_deref())
+            .await
+        {
+            Ok(edges) => edges,
+            Err(err)
+                if matches!(
+                    err.kind,
+                    clustivo_types::ErrorKind::NotFound | clustivo_types::ErrorKind::Unsupported
+                ) =>
+            {
+                tracing::debug!(%err, "Hubble/Istio traffic overlay metrics unavailable on cluster");
+                Vec::new()
+            }
+            Err(err) => return Err(err),
+        };
+        drop(
+            events
+                .send(CoreEvent::TrafficOverlayReady { cluster_id, edges })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_diff_local_manifests(
+        &self,
+        cluster_id: ClusterId,
+        local_path: String,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let trimmed_path = local_path.trim();
+        if trimmed_path.is_empty() {
+            return Err(AppError::validation("local_path must not be empty"));
+        }
+        let cfg = self.config();
+        let catalog_entries = self.cached_catalog_entries();
+        let mut opts = LocalDriftOptions {
+            scope: build_helm_cli_scope(
+                &cfg,
+                &catalog_entries,
+                &cluster_id,
+                namespace.as_deref().unwrap_or(""),
+            ),
+            include_cluster_only: false,
+            ..LocalDriftOptions::default()
+        };
+        if let Some(ov) = cfg.kube_binary_overrides.get(&cluster_id) {
+            if let Some(ref helm) = ov.helm_path
+                && !helm.trim().is_empty()
+            {
+                opts.helm_binary = PathBuf::from(helm.trim());
+            }
+            if let Some(ref kubectl) = ov.kubectl_path
+                && !kubectl.trim().is_empty()
+            {
+                opts.kubectl_binary = PathBuf::from(kubectl.trim());
+            }
+        }
+
+        let rendered = render_local_manifests(std::path::Path::new(trimmed_path), &opts)
+            .await
+            .map_err(|err| {
+                AppError::internal(format!("failed rendering local manifests: {err}"))
+            })?;
+
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let mut live_manifests = extract_all_snapshot_manifests(&snap, namespace.as_deref());
+
+        // If connected, fetch any rendered local manifest targets that aren't already cached in snapshot.
+        if self.pool.session(&cluster_id).is_ok() {
+            let mut present_keys: HashSet<(String, Option<String>, String)> = live_manifests
+                .iter()
+                .filter_map(|v| {
+                    let kind = v.get("kind").and_then(Value::as_str)?.to_owned();
+                    let name = v
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    let ns = v
+                        .pointer("/metadata/namespace")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    Some((kind, ns, name))
+                })
+                .collect();
+
+            for (_, raw_yaml) in &rendered.documents {
+                let Ok(docs) = parse_drift_yaml_documents(raw_yaml) else {
+                    continue;
+                };
+                for doc in docs {
+                    let Some(api_version) = doc.get("apiVersion").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(kind_name) = doc.get("kind").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(obj_name) = doc.pointer("/metadata/name").and_then(Value::as_str)
+                    else {
+                        continue;
+                    };
+                    let obj_ns = doc
+                        .pointer("/metadata/namespace")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| namespace.clone());
+                    let lookup_key = (kind_name.to_owned(), obj_ns.clone(), obj_name.to_owned());
+                    if present_keys.contains(&lookup_key) {
+                        continue;
+                    }
+                    let Some(kind_ref) = resolve_kind_ref_for_manifest(
+                        &snap.discovered_kinds,
+                        api_version,
+                        kind_name,
+                    ) else {
+                        continue;
+                    };
+                    let key = ObjectKey {
+                        cluster_id: cluster_id.clone(),
+                        kind: kind_ref.clone(),
+                        namespace: if kind_ref.namespaced {
+                            obj_ns.clone().or_else(|| Some("default".to_owned()))
+                        } else {
+                            None
+                        },
+                        name: obj_name.to_owned(),
+                        uid: ResourceUid::default(),
+                    };
+                    if let Ok((_, mut live_json)) = self.pool.fetch_resource_yaml(&key, false).await
+                    {
+                        if kind_name == "Secret" {
+                            live_json = SafetyGuard::redact_json_secrets(&live_json);
+                        }
+                        present_keys.insert(lookup_key);
+                        live_manifests.push(live_json);
+                    }
+                }
+            }
+        }
+
+        let entries = compute_local_drift(
+            rendered.source_kind,
+            &rendered.documents,
+            &live_manifests,
+            namespace.as_deref(),
+            false,
+        );
+        drop(
+            events
+                .send(CoreEvent::LocalDriftDiffReady {
+                    cluster_id,
+                    entries,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_webhooks(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let webhook_snap = self.pool.fetch_admission_webhooks(&cluster_id).await?;
+        let mut webhook_objs = Vec::with_capacity(
+            webhook_snap.mutating_webhooks.len()
+                + webhook_snap.validating_webhooks.len()
+                + webhook_snap.validating_admission_policies.len(),
+        );
+        webhook_objs.extend(webhook_snap.mutating_webhooks);
+        webhook_objs.extend(webhook_snap.validating_webhooks);
+        webhook_objs.extend(webhook_snap.validating_admission_policies);
+
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let mut services = extract_snapshot_objects_of_kind(&snap, "Service");
+        let endpoint_slices = extract_snapshot_objects_of_kind(&snap, "EndpointSlice");
+        let mut endpoints = extract_snapshot_objects_of_kind(&snap, "Endpoints");
+
+        // Ensure every webhook-referenced Service and its backing Endpoints are probed live
+        // even if the user hasn't watched Services/Endpoints yet (`F-05.8`).
+        let mut known_services: HashSet<(String, String)> = services
+            .iter()
+            .filter_map(|v| {
+                let name = v.pointer("/metadata/name").and_then(Value::as_str)?;
+                let ns = v
+                    .pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                Some((ns.to_owned(), name.to_owned()))
+            })
+            .collect();
+        let mut known_ep_targets: HashSet<(String, String)> = endpoints
+            .iter()
+            .filter_map(|v| {
+                let name = v.pointer("/metadata/name").and_then(Value::as_str)?;
+                let ns = v
+                    .pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                Some((ns.to_owned(), name.to_owned()))
+            })
+            .collect();
+        for slice in &endpoint_slices {
+            if let Some(svc_name) = slice
+                .pointer("/metadata/labels/kubernetes.io~1service-name")
+                .and_then(Value::as_str)
+            {
+                let ns = slice
+                    .pointer("/metadata/namespace")
+                    .and_then(Value::as_str)
+                    .unwrap_or("default");
+                known_ep_targets.insert((ns.to_owned(), svc_name.to_owned()));
+            }
+        }
+
+        let svc_kind = ResourceKindRef::service();
+        let ep_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Endpoints".to_owned(),
+            plural: "endpoints".to_owned(),
+            namespaced: true,
+            short_names: vec!["ep".to_owned()],
+            category: ResourceCategory::Networking,
+        };
+
+        let mut referenced_svcs: HashSet<(String, String)> = HashSet::new();
+        for obj in &webhook_objs {
+            if let Some(hooks) = obj.get("webhooks").and_then(Value::as_array) {
+                for hook in hooks {
+                    if let Some(svc) = hook.pointer("/clientConfig/service")
+                        && let Some(name) = svc.get("name").and_then(Value::as_str)
+                        && !name.is_empty()
+                    {
+                        let ns = svc
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .unwrap_or("default");
+                        referenced_svcs.insert((ns.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+        }
+
+        for (ns, name) in referenced_svcs {
+            if !known_services.contains(&(ns.clone(), name.clone())) {
+                let svc_key = ObjectKey {
+                    cluster_id: cluster_id.clone(),
+                    kind: svc_kind.clone(),
+                    namespace: Some(ns.clone()),
+                    name: name.clone(),
+                    uid: ResourceUid::default(),
+                };
+                if let Ok((_, svc_json)) = self.pool.fetch_resource_yaml(&svc_key, false).await {
+                    known_services.insert((ns.clone(), name.clone()));
+                    services.push(svc_json);
+                }
+            }
+            if !known_ep_targets.contains(&(ns.clone(), name.clone())) {
+                let ep_key = ObjectKey {
+                    cluster_id: cluster_id.clone(),
+                    kind: ep_kind.clone(),
+                    namespace: Some(ns.clone()),
+                    name: name.clone(),
+                    uid: ResourceUid::default(),
+                };
+                if let Ok((_, ep_json)) = self.pool.fetch_resource_yaml(&ep_key, false).await {
+                    known_ep_targets.insert((ns, name));
+                    endpoints.push(ep_json);
+                }
+            }
+        }
+
+        let report = analyze_webhook_objects(
+            &cluster_id,
+            &webhook_objs,
+            &services,
+            &endpoint_slices,
+            &endpoints,
+            current_epoch_ms(),
+        );
+        drop(
+            events
+                .send(CoreEvent::WebhooksReady { cluster_id, report })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_operators(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut snap = self.snapshot_or_empty(&cluster_id);
+        if snap.discovered_kinds.is_empty()
+            && let Ok(kinds) = self.pool.list_discovered_kinds(&cluster_id).await
+        {
+            snap.discovered_kinds = kinds;
+        }
+        let summaries = detect_operators(&snap, current_epoch_ms());
+        drop(
+            events
+                .send(CoreEvent::OperatorsReady {
+                    cluster_id,
+                    summaries,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_save_ui_workspace_state(
+        &self,
+        cluster_id: ClusterId,
+        state_json: String,
+    ) -> Result<(), AppError> {
+        let _: Value = serde_json::from_str(&state_json).map_err(|err| {
+            AppError::validation(format!("invalid UI workspace state JSON: {err}"))
+        })?;
+        self.store()
+            .save_ui_workspace_state(&cluster_id, &state_json, current_epoch_ms())?;
+        Ok(())
+    }
+
+    pub(crate) async fn handle_load_ui_workspace_state(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state_json = self.store().load_ui_workspace_state(&cluster_id)?;
+        drop(
+            events
+                .send(CoreEvent::UiWorkspaceStateLoaded {
+                    cluster_id,
+                    state_json,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
     fn all_security_reports(
         &self,
         cluster_id: &ClusterId,
@@ -1904,4 +2395,55 @@ impl RealCoreBackend {
                 .collect()
         }
     }
+}
+
+fn resolve_kind_ref_for_manifest(
+    discovered: &[ResourceKindRef],
+    api_version: &str,
+    kind: &str,
+) -> Option<ResourceKindRef> {
+    let (group, version) = match api_version.split_once('/') {
+        Some((g, v)) => (g, v),
+        None => ("", api_version),
+    };
+    if let Some(hit) = discovered
+        .iter()
+        .find(|k| k.kind == kind && k.group == group && k.version == version)
+    {
+        return Some(hit.clone());
+    }
+    if let Some(hit) = discovered.iter().find(|k| k.kind == kind) {
+        return Some(hit.clone());
+    }
+    let (plural, namespaced, category) = match kind {
+        "Pod" => ("pods", true, ResourceCategory::Workloads),
+        "Deployment" => ("deployments", true, ResourceCategory::Workloads),
+        "StatefulSet" => ("statefulsets", true, ResourceCategory::Workloads),
+        "DaemonSet" => ("daemonsets", true, ResourceCategory::Workloads),
+        "ReplicaSet" => ("replicasets", true, ResourceCategory::Workloads),
+        "Job" => ("jobs", true, ResourceCategory::Workloads),
+        "CronJob" => ("cronjobs", true, ResourceCategory::Workloads),
+        "Service" => ("services", true, ResourceCategory::Networking),
+        "Ingress" => ("ingresses", true, ResourceCategory::Networking),
+        "NetworkPolicy" => ("networkpolicies", true, ResourceCategory::Networking),
+        "ConfigMap" => ("configmaps", true, ResourceCategory::Config),
+        "Secret" => ("secrets", true, ResourceCategory::Config),
+        "PersistentVolumeClaim" => ("persistentvolumeclaims", true, ResourceCategory::Storage),
+        "ServiceAccount" => ("serviceaccounts", true, ResourceCategory::Rbac),
+        "Namespace" => ("namespaces", false, ResourceCategory::Cluster),
+        "Node" => ("nodes", false, ResourceCategory::Cluster),
+        "ClusterRole" => ("clusterroles", false, ResourceCategory::Rbac),
+        "ClusterRoleBinding" => ("clusterrolebindings", false, ResourceCategory::Rbac),
+        "HorizontalPodAutoscaler" => ("horizontalpodautoscalers", true, ResourceCategory::Config),
+        _ => return None,
+    };
+    Some(ResourceKindRef {
+        group: group.to_owned(),
+        version: version.to_owned(),
+        kind: kind.to_owned(),
+        plural: plural.to_owned(),
+        namespaced,
+        short_names: Vec::new(),
+        category,
+    })
 }

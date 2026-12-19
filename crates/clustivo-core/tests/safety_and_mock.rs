@@ -2721,3 +2721,420 @@ capabilities = ["read_resources"]
 "#;
     assert!(parse_extension_manifest_toml(bad_path).is_err());
 }
+
+#[tokio::test]
+async fn round2_mock_all_ten_commands_auto_prod_neat_yaml_and_updater_cancel() {
+    use clustivo_core::wasm_abi::{WASM_BINARY_VERSION_1, WASM_MAGIC};
+    use clustivo_core::{MockCoreBackend, format_resource_export};
+    use clustivo_platform::StandardPaths;
+    use clustivo_types::{
+        ExportFormat, InstallOrigin, KeymapBinding, LocalDriftStatus, OperatorKind,
+        TrafficOverlaySource, UpdateState, WebhookRiskLevel,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+    // Seed one valid + one invalid WASM extension in hermetic extensions dir.
+    let valid_ext_dir = paths.config_dir.join("extensions").join("custom-audit");
+    std::fs::create_dir_all(&valid_ext_dir).unwrap();
+    std::fs::write(
+        valid_ext_dir.join("clustivo-extension.toml"),
+        r#"
+id = "custom-audit"
+name = "Custom Audit Column"
+version = "1.0.0"
+abi_version = 1
+entrypoint_wasm = "audit.wasm"
+description = "Local test WASM extension"
+capabilities = ["read_resources", "custom_column"]
+"#,
+    )
+    .unwrap();
+    let mut valid_wasm = Vec::new();
+    valid_wasm.extend_from_slice(&WASM_MAGIC);
+    valid_wasm.extend_from_slice(&WASM_BINARY_VERSION_1);
+    std::fs::write(valid_ext_dir.join("audit.wasm"), &valid_wasm).unwrap();
+
+    let invalid_ext_dir = paths.config_dir.join("extensions").join("broken-ext");
+    std::fs::create_dir_all(&invalid_ext_dir).unwrap();
+    std::fs::write(
+        invalid_ext_dir.join("clustivo-extension.toml"),
+        "id = \"broken-ext\"\nname = \"Broken\"\nversion = \"0.1.0\"\nentrypoint_wasm = \"x.wasm\"\ncapabilities = [\"mutate_cluster\"]\n",
+    )
+    .unwrap();
+
+    // Verify SafetyGuard auto-prod Read-Only consistency even when cluster_overrides is empty!
+    let mut bare_cfg = AppConfig::default();
+    bare_cfg.cluster_overrides.clear();
+    let store = std::sync::Arc::new(clustivo_platform::LocalStore::open_in_memory().unwrap());
+    let backend = MockCoreBackend::with_config_and_store(1_766_100_000_000, bare_cfg, store)
+        .with_paths(paths.clone())
+        .with_update_origin_and_warning(
+            InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            Some("ad-hoc signing warning".to_owned()),
+        );
+
+    let catalog = backend.catalog_entries();
+    let prod_entry = catalog
+        .iter()
+        .find(|e| e.cluster_id.0 == PROD_CLUSTER_ID)
+        .expect("prod cluster entry");
+    let dev_entry = catalog
+        .iter()
+        .find(|e| e.cluster_id.0 == DEV_CLUSTER_ID)
+        .expect("dev cluster entry");
+    assert!(
+        prod_entry.read_only,
+        "unconfigured prod cluster must be auto-locked read-only in catalog"
+    );
+    assert!(
+        !dev_entry.read_only,
+        "unconfigured dev cluster must stay writable by default"
+    );
+
+    // 1. ListWasmExtensions discovers local valid + invalid extensions plus realistic mock entries.
+    let (res, ev) = run_cmd(&backend, CoreCommand::ListWasmExtensions).await;
+    assert!(res.is_ok());
+    let CoreEvent::WasmExtensionsListed { extensions } = &ev[0] else {
+        panic!("expected WasmExtensionsListed");
+    };
+    assert!(extensions.iter().any(|e| e.id == "custom-audit" && e.valid));
+    assert!(
+        extensions
+            .iter()
+            .any(|e| e.id == "broken-ext" && !e.valid && e.error.is_some())
+    );
+    assert!(
+        extensions
+            .iter()
+            .any(|e| e.id == "pod-slo-columns" && e.valid)
+    );
+
+    // 2. SaveKeymaps & LoadKeymaps round-trip with deduplication.
+    let bindings = vec![
+        KeymapBinding {
+            action: "open_palette".to_owned(),
+            chord: "ctrl+k".to_owned(),
+        },
+        KeymapBinding {
+            action: "open_palette".to_owned(),
+            chord: "mod+p".to_owned(),
+        },
+        KeymapBinding {
+            action: "toggle_logs".to_owned(),
+            chord: "alt+l".to_owned(),
+        },
+    ];
+    let (res, ev) = run_cmd(&backend, CoreCommand::SaveKeymaps { bindings }).await;
+    assert!(res.is_ok());
+    let CoreEvent::KeymapsLoaded { bindings: saved } = &ev[0] else {
+        panic!("expected KeymapsLoaded");
+    };
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].chord, "mod+p");
+
+    let (res, ev) = run_cmd(&backend, CoreCommand::LoadKeymaps).await;
+    assert!(res.is_ok());
+    let CoreEvent::KeymapsLoaded { bindings: reloaded } = &ev[0] else {
+        panic!("expected KeymapsLoaded");
+    };
+    assert_eq!(reloaded, saved);
+
+    // 3. FetchTrafficOverlay returns realistic Hubble/Istio/Combined edges + namespace filtering.
+    let prod_cid = ClusterId::from(PROD_CLUSTER_ID);
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::FetchTrafficOverlay {
+            cluster_id: prod_cid.clone(),
+            namespace: None,
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    let CoreEvent::TrafficOverlayReady { edges, .. } = &ev[0] else {
+        panic!("expected TrafficOverlayReady");
+    };
+    assert!(edges.len() >= 3);
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.source == TrafficOverlaySource::Istio)
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.source == TrafficOverlaySource::Hubble)
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.source == TrafficOverlaySource::Combined && e.error_rate_percent > 0.0)
+    );
+
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::FetchTrafficOverlay {
+            cluster_id: prod_cid.clone(),
+            namespace: Some("payments".to_owned()),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    let CoreEvent::TrafficOverlayReady {
+        edges: pay_edges, ..
+    } = &ev[0]
+    else {
+        panic!("expected TrafficOverlayReady");
+    };
+    assert!(!pay_edges.is_empty());
+    assert!(pay_edges.iter().all(|e| {
+        e.source_namespace.as_deref() == Some("payments")
+            || e.target_namespace.as_deref() == Some("payments")
+    }));
+
+    // 4. DiffLocalManifests works against BOTH a real local YAML directory and fallback demo path.
+    let manifest_dir = tmp.path().join("local-manifests");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    std::fs::write(
+        manifest_dir.join("checkout.yaml"),
+        r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: checkout-api
+  namespace: payments
+spec:
+  replicas: 9
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: brand-new-local-cm
+  namespace: payments
+data:
+  MODE: canary
+"#,
+    )
+    .unwrap();
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::DiffLocalManifests {
+            cluster_id: prod_cid.clone(),
+            local_path: manifest_dir.to_string_lossy().into_owned(),
+            namespace: Some("payments".to_owned()),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    let CoreEvent::LocalDriftDiffReady { entries, .. } = &ev[0] else {
+        panic!("expected LocalDriftDiffReady");
+    };
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "checkout-api" && e.status == LocalDriftStatus::Drifted)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.name == "brand-new-local-cm" && e.status == LocalDriftStatus::LocalOnly)
+    );
+
+    // Nonexistent demo path returns deterministic preview drift entries on MockCoreBackend.
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::DiffLocalManifests {
+            cluster_id: prod_cid.clone(),
+            local_path: "demo/overlays/prod".to_owned(),
+            namespace: Some("payments".to_owned()),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    let CoreEvent::LocalDriftDiffReady {
+        entries: demo_entries,
+        ..
+    } = &ev[0]
+    else {
+        panic!("expected LocalDriftDiffReady");
+    };
+    assert!(demo_entries.len() >= 3);
+
+    // 5. InspectWebhooks flags Critical failurePolicy: Fail with 0 ready endpoints!
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::InspectWebhooks {
+            cluster_id: prod_cid.clone(),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    let CoreEvent::WebhooksReady { report, .. } = &ev[0] else {
+        panic!("expected WebhooksReady");
+    };
+    assert!(report.critical_count >= 1);
+    assert!(report.entries.iter().any(|e| {
+        e.risk == WebhookRiskLevel::Critical
+            && e.failure_policy.eq_ignore_ascii_case("Fail")
+            && e.ready_endpoints == 0
+    }));
+
+    // 6. InspectOperators returns all 8 ecosystem operators with tailored summaries/quick actions!
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::InspectOperators {
+            cluster_id: prod_cid.clone(),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    let CoreEvent::OperatorsReady { summaries, .. } = &ev[0] else {
+        panic!("expected OperatorsReady");
+    };
+    assert_eq!(summaries.len(), OperatorKind::ALL.len());
+    for op in OperatorKind::ALL {
+        assert!(
+            summaries
+                .iter()
+                .any(|s| s.operator == op && s.total_resources >= 1),
+            "missing operator summary for {op:?}"
+        );
+    }
+    let kv = summaries
+        .iter()
+        .find(|s| s.operator == OperatorKind::KubeVirt)
+        .expect("kubevirt summary");
+    assert!(
+        kv.rows
+            .iter()
+            .any(|r| r.quick_actions.iter().any(|a| a == "restart"))
+    );
+
+    // 7. SaveUiWorkspaceState & LoadUiWorkspaceState persist per-cluster state in SQLite kv_state.
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::LoadUiWorkspaceState {
+            cluster_id: prod_cid.clone(),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    assert!(matches!(
+        &ev[0],
+        CoreEvent::UiWorkspaceStateLoaded {
+            state_json: None,
+            ..
+        }
+    ));
+
+    let ws_json = r#"{"tabs":["pods","deployments"],"col_widths":{"name":280,"status":120}}"#;
+    let (res, _) = run_cmd(
+        &backend,
+        CoreCommand::SaveUiWorkspaceState {
+            cluster_id: prod_cid.clone(),
+            state_json: ws_json.to_owned(),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::LoadUiWorkspaceState {
+            cluster_id: prod_cid.clone(),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+    assert!(matches!(
+        &ev[0],
+        CoreEvent::UiWorkspaceStateLoaded {
+            state_json: Some(s),
+            ..
+        } if s == ws_json
+    ));
+
+    // Invalid JSON rejected cleanly.
+    let (bad_res, _) = run_cmd(
+        &backend,
+        CoreCommand::SaveUiWorkspaceState {
+            cluster_id: prod_cid.clone(),
+            state_json: "{not-json".to_owned(),
+        },
+    )
+    .await;
+    assert!(bad_res.is_err());
+
+    // 8. CheckForUpdates + CancelUpdate emit UpdateStatusSnapshot with InstallOrigin, timestamps & signing_warning.
+    let (res, ev) = run_cmd(&backend, CoreCommand::CheckForUpdates { force: true }).await;
+    assert!(res.is_ok());
+    let snap_ev = ev
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::UpdateStatusSnapshot(s) => Some(s.as_ref()),
+            _ => None,
+        })
+        .expect("expected UpdateStatusSnapshot from CheckForUpdates");
+    assert!(matches!(
+        snap_ev.install_origin,
+        InstallOrigin::MacAppBundle { .. }
+    ));
+    assert!(snap_ev.last_checked_epoch_ms.is_some());
+    assert!(snap_ev.next_check_epoch_ms.is_some());
+    assert_eq!(
+        snap_ev.signing_warning.as_deref(),
+        Some("ad-hoc signing warning")
+    );
+
+    let (res, ev) = run_cmd(&backend, CoreCommand::CancelUpdate).await;
+    assert!(res.is_ok());
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        CoreEvent::UpdateStateChanged(st) if matches!(st.as_ref(), UpdateState::Available(_))
+    )));
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        CoreEvent::UpdateStatusSnapshot(snap)
+            if snap.signing_warning.as_deref() == Some("ad-hoc signing warning")
+    )));
+
+    // 9. ExportFormat::NeatYaml strips volatile & clusterIP while preserving headless clusterIP: None & redacting Secrets.
+    let neat_dep = backend
+        .export_resource(
+            &deploy_key(
+                PROD_CLUSTER_ID,
+                "payments",
+                "checkout-api",
+                "prod-dep-checkout",
+            ),
+            ExportFormat::NeatYaml,
+        )
+        .unwrap();
+    assert!(!neat_dep.contains("uid:"));
+    assert!(!neat_dep.contains("resourceVersion:"));
+    assert!(!neat_dep.contains("managedFields:"));
+    assert!(!neat_dep.contains("\nstatus:"));
+
+    let headless_yaml = r#"apiVersion: v1
+kind: Service
+metadata:
+  name: pg-headless
+  namespace: payments
+  uid: "1111"
+  resourceVersion: "99"
+spec:
+  clusterIP: None
+  ports:
+    - port: 5432
+status:
+  loadBalancer: {}
+"#;
+    let neat_headless =
+        format_resource_export(headless_yaml, None, ExportFormat::NeatYaml).unwrap();
+    assert!(neat_headless.contains("clusterIP: None"));
+    assert!(!neat_headless.contains("uid:"));
+    assert!(!neat_headless.contains("status:"));
+}

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 use clustivo_platform::StandardPaths;
-use clustivo_types::{AppError, ErrorKind};
+use clustivo_types::{AppError, ErrorKind, WasmExtensionSummary};
 
 /// Standard WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
@@ -278,11 +278,30 @@ pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppErr
     })
 }
 
-/// Discovers all WASM extensions installed under `<config_dir>/extensions/`.
+/// Converts a validated [`LoadedWasmExtension`] into a UI-ready [`WasmExtensionSummary`].
 #[must_use]
-pub fn discover_wasm_extensions(
-    paths: &StandardPaths,
-) -> Vec<Result<LoadedWasmExtension, AppError>> {
+pub fn loaded_extension_to_summary(loaded: &LoadedWasmExtension) -> WasmExtensionSummary {
+    WasmExtensionSummary {
+        id: loaded.manifest.id.clone(),
+        name: loaded.manifest.name.clone(),
+        version: loaded.manifest.version.clone(),
+        abi_version: loaded.manifest.abi_version,
+        description: loaded.manifest.description.clone(),
+        author: loaded.manifest.author.clone(),
+        capabilities: loaded
+            .manifest
+            .capabilities
+            .iter()
+            .map(|c| c.as_str().to_owned())
+            .collect(),
+        entrypoint_wasm: loaded.manifest.entrypoint_wasm.clone(),
+        wasm_bytes: loaded.binary_info.byte_len,
+        valid: true,
+        error: None,
+    }
+}
+
+fn sorted_extension_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
     let ext_root = paths.config_dir.join("extensions");
     let Ok(entries) = std::fs::read_dir(&ext_root) else {
         return Vec::new();
@@ -293,8 +312,48 @@ pub fn discover_wasm_extensions(
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
-    dirs.into_iter()
+    dirs
+}
+
+/// Discovers all WASM extensions installed under `<config_dir>/extensions/`.
+#[must_use]
+pub fn discover_wasm_extensions(
+    paths: &StandardPaths,
+) -> Vec<Result<LoadedWasmExtension, AppError>> {
+    sorted_extension_dirs(paths)
+        .into_iter()
         .map(|dir| load_wasm_extension_dir(&dir))
+        .collect()
+}
+
+/// Discovers all WASM extensions under `<config_dir>/extensions/` and projects both valid and
+/// invalid extension directories into [`WasmExtensionSummary`] rows for Settings/UI display (`F-15.4`).
+#[must_use]
+pub fn discover_wasm_extension_summaries(paths: &StandardPaths) -> Vec<WasmExtensionSummary> {
+    sorted_extension_dirs(paths)
+        .into_iter()
+        .map(|dir| {
+            let folder_id = dir
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "unknown".to_owned());
+            match load_wasm_extension_dir(&dir) {
+                Ok(loaded) => loaded_extension_to_summary(&loaded),
+                Err(err) => WasmExtensionSummary {
+                    id: folder_id.clone(),
+                    name: folder_id,
+                    version: String::new(),
+                    abi_version: CLUSTIVO_WASM_ABI_VERSION,
+                    description: String::new(),
+                    author: None,
+                    capabilities: Vec::new(),
+                    entrypoint_wasm: String::new(),
+                    wasm_bytes: 0,
+                    valid: false,
+                    error: Some(err.message),
+                },
+            }
+        })
         .collect()
 }
 

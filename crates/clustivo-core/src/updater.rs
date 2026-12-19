@@ -21,6 +21,10 @@ use clustivo_platform::updater::http::{
     HttpClientError, HttpRequestOptions, execute as http_execute,
     stream_to_writer as http_stream_to_writer, validate_https_update_url,
 };
+use clustivo_platform::updater::macos_signing::{
+    MacosCodeSignature, MacosSigningKind, MacosSigningOps, SystemMacosSigningOps,
+    inspect_app_bundle_signature,
+};
 use clustivo_platform::updater::origin::detect_install_origin;
 use clustivo_platform::updater::trampoline::{
     StageUpdateRequest, handoff_manifest_path, read_handoff_manifest,
@@ -30,7 +34,7 @@ use clustivo_platform::{StandardPaths, write_export_file_atomic};
 use clustivo_types::{
     AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin, OsKind,
     PlatformProfile, ReleaseAsset, UpdateChannel, UpdateProgress, UpdateReleaseInfo,
-    UpdateSettings, UpdateStage, UpdateState,
+    UpdateSettings, UpdateStage, UpdateState, UpdateStatusSnapshot,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -940,11 +944,82 @@ impl<W: Write> Write for HashingProgressWriter<'_, W> {
     }
 }
 
+/// Evaluates a parsed macOS `.app` bundle signature against available local keychain signing
+/// identities and returns any user-facing `F-17.5` TCC/Gatekeeper signing warning.
+#[must_use]
+pub fn evaluate_macos_signing_warning(
+    sig: &MacosCodeSignature,
+    available_local_identities: &[(String, String)],
+) -> Option<String> {
+    match &sig.kind {
+        MacosSigningKind::AppleDeveloperId { .. } | MacosSigningKind::OtherSigned { .. } => None,
+        MacosSigningKind::Unsigned => Some(
+            "Current macOS app bundle is unsigned; Gatekeeper or TCC permissions may prompt after updates."
+                .to_owned(),
+        ),
+        MacosSigningKind::AdHoc => Some(
+            "Current macOS app bundle is ad-hoc signed; macOS Keychain and TCC permissions may re-prompt after updates unless signed with a persistent certificate."
+                .to_owned(),
+        ),
+        MacosSigningKind::LocalPersistentCert {
+            common_name,
+            sha1_fingerprint,
+        } => {
+            let has_identity = available_local_identities.iter().any(|(sha1, cn)| {
+                sha1_fingerprint
+                    .as_deref()
+                    .is_some_and(|fp| sha1.eq_ignore_ascii_case(fp))
+                    || cn == common_name
+            });
+            if has_identity {
+                None
+            } else {
+                Some(format!(
+                    "Local code-signing certificate `{common_name}` was not found in the login keychain; macOS Keychain or TCC permissions may prompt again after update."
+                ))
+            }
+        }
+    }
+}
+
+/// Inspects `bundle_path` using `ops` and produces any `F-17.5` signing warning string.
+#[must_use]
+pub fn inspect_macos_signing_warning_with(
+    bundle_path: &Path,
+    ops: &dyn MacosSigningOps,
+) -> Option<String> {
+    let sig = inspect_app_bundle_signature(bundle_path, ops).ok()?;
+    let identities = if matches!(sig.kind, MacosSigningKind::LocalPersistentCert { .. }) {
+        ops.find_local_signing_identities().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    evaluate_macos_signing_warning(&sig, &identities)
+}
+
+fn detect_initial_signing_warning(origin: &InstallOrigin) -> Option<String> {
+    let InstallOrigin::MacAppBundle { bundle_path, .. } = origin else {
+        return None;
+    };
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let path = Path::new(bundle_path);
+    if !path.exists() {
+        return None;
+    }
+    inspect_macos_signing_warning_with(path, &SystemMacosSigningOps)
+}
+
 #[derive(Default)]
 struct UpdaterRuntimeState {
     last_release: Option<UpdateReleaseInfo>,
     staged_handoff_path: Option<PathBuf>,
     last_auto_attempt: Option<Instant>,
+    last_checked_epoch_ms: Option<i64>,
+    next_check_epoch_ms: Option<i64>,
+    signing_warning: Option<String>,
+    active_download_cancel: Option<CancellationToken>,
 }
 
 /// Thread-safe auto-updater engine composed inside [`crate::RealCoreBackend`].
@@ -960,16 +1035,139 @@ impl UpdateEngine {
     pub fn new(profile: &PlatformProfile) -> Self {
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("clustivo"));
         let origin = detect_install_origin(&exe, profile);
+        let signing_warning = detect_initial_signing_warning(&origin);
+        Self::with_origin_and_signing_warning(origin, signing_warning)
+    }
+
+    /// Creates an updater engine with an explicit [`InstallOrigin`] and optional macOS `F-17.5`
+    /// signing warning (useful for cross-OS diagnostics and deterministic tests).
+    #[must_use]
+    pub fn with_origin_and_signing_warning(
+        origin: InstallOrigin,
+        signing_warning: Option<String>,
+    ) -> Self {
         Self {
             repo: DEFAULT_UPDATE_REPO.to_owned(),
             origin,
-            inner: RwLock::new(UpdaterRuntimeState::default()),
+            inner: RwLock::new(UpdaterRuntimeState {
+                signing_warning,
+                ..UpdaterRuntimeState::default()
+            }),
         }
     }
 
     #[must_use]
     pub fn origin(&self) -> InstallOrigin {
         self.origin.clone()
+    }
+
+    /// Returns any currently recorded macOS `F-17.5` code-signing warning.
+    #[must_use]
+    pub fn signing_warning(&self) -> Option<String> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.signing_warning.clone())
+    }
+
+    /// Updates the cached macOS `F-17.5` signing warning.
+    pub fn set_signing_warning(&self, warning: Option<String>) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.signing_warning = warning;
+        }
+    }
+
+    /// Builds a complete [`UpdateStatusSnapshot`] combining `state`, detected [`InstallOrigin`],
+    /// 12-hour check schedule timestamps, and any macOS `F-17.5` `signing_warning`.
+    #[must_use]
+    pub fn status_snapshot(&self, state: UpdateState) -> UpdateStatusSnapshot {
+        let (cached_last, cached_next, signing_warning) = self
+            .inner
+            .read()
+            .map(|g| {
+                (
+                    g.last_checked_epoch_ms,
+                    g.next_check_epoch_ms,
+                    g.signing_warning.clone(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let mut snap = UpdateStatusSnapshot::from_state_and_origin(
+            state,
+            self.origin.clone(),
+            signing_warning,
+        );
+        if snap.last_checked_epoch_ms.is_none() {
+            snap.last_checked_epoch_ms = cached_last;
+        }
+        if snap.next_check_epoch_ms.is_none() {
+            snap.next_check_epoch_ms = cached_next;
+        }
+        snap
+    }
+
+    /// Registers and returns a child [`CancellationToken`] for an active download so
+    /// [`CoreCommand::CancelUpdate`] can abort it cleanly without cancelling unrelated work.
+    #[must_use]
+    pub fn begin_download_cancel_token(&self, parent: &CancellationToken) -> CancellationToken {
+        let child = parent.child_token();
+        if let Ok(mut guard) = self.inner.write()
+            && let Some(prev) = guard.active_download_cancel.replace(child.clone())
+        {
+            prev.cancel();
+        }
+        child
+    }
+
+    /// Clears the active download [`CancellationToken`] once staging finishes or aborts.
+    pub fn clear_download_cancel_token(&self) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.active_download_cancel = None;
+        }
+    }
+
+    /// Cancels any active updater download and transitions back to `Available` (if a non-skipped
+    /// release is cached) or `Idle` (`F-17.6`).
+    #[must_use]
+    pub fn cancel_active_update(&self, settings: &UpdateSettings) -> UpdateState {
+        let last_release = if let Ok(mut guard) = self.inner.write() {
+            if let Some(tok) = guard.active_download_cancel.take() {
+                tok.cancel();
+            }
+            guard.last_release.clone()
+        } else {
+            None
+        };
+        match last_release {
+            Some(info) => self.restored_state_after_cancel(info, settings),
+            None => UpdateState::Idle,
+        }
+    }
+
+    /// Seeds a cached release info (used by unit/integration tests verifying cancellation & snapshot state).
+    pub fn seed_cached_release(&self, info: UpdateReleaseInfo) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.last_checked_epoch_ms = info.checked_at_epoch_ms;
+            guard.next_check_epoch_ms = info.next_check_at_epoch_ms;
+            guard.last_release = Some(info);
+        }
+    }
+
+    fn restored_state_after_cancel(
+        &self,
+        info: UpdateReleaseInfo,
+        settings: &UpdateSettings,
+    ) -> UpdateState {
+        if !self.origin.is_self_updatable() {
+            UpdateState::ExternallyManaged {
+                origin: self.origin.clone(),
+                release: Some(Box::new(info)),
+            }
+        } else if info.update_available && !settings.is_version_skipped(&info.latest_version) {
+            UpdateState::Available(Box::new(info))
+        } else {
+            UpdateState::Idle
+        }
     }
 
     /// Runs a rate-limited, ETag-cached GitHub Releases check (or forced refresh).
@@ -1023,7 +1221,16 @@ impl UpdateEngine {
 
         match res {
             Ok(info) => {
+                let interval_ms =
+                    i64::try_from(settings.check_interval_secs().saturating_mul(1000))
+                        .unwrap_or(i64::MAX);
+                let next_ms = info.next_check_at_epoch_ms.or_else(|| {
+                    info.checked_at_epoch_ms
+                        .map(|ts| ts.saturating_add(interval_ms))
+                });
                 if let Ok(mut guard) = self.inner.write() {
+                    guard.last_checked_epoch_ms = info.checked_at_epoch_ms;
+                    guard.next_check_epoch_ms = next_ms;
                     guard.last_release = Some(info.clone());
                 }
                 Ok(self.state_from_release(info, settings))
@@ -1607,6 +1814,104 @@ mod tests {
             build_active_sessions_warning(1, 2)
                 .unwrap()
                 .contains("1 active terminal")
+        );
+    }
+
+    #[test]
+    fn macos_signing_warning_and_status_snapshot_and_cancel_work_cleanly() {
+        // 1. Apple Developer ID produces no signing warning.
+        let dev_id = MacosCodeSignature {
+            kind: MacosSigningKind::AppleDeveloperId {
+                team_id: "TEAM123456".to_owned(),
+                authority: "Developer ID Application: Clustivo Inc".to_owned(),
+            },
+            ..MacosCodeSignature::default()
+        };
+        assert!(evaluate_macos_signing_warning(&dev_id, &[]).is_none());
+
+        // 2. Ad-hoc & unsigned bundles emit a clear F-17.5 TCC warning.
+        let adhoc = MacosCodeSignature {
+            kind: MacosSigningKind::AdHoc,
+            ..MacosCodeSignature::default()
+        };
+        assert!(
+            evaluate_macos_signing_warning(&adhoc, &[])
+                .unwrap()
+                .contains("ad-hoc")
+        );
+        let unsigned = MacosCodeSignature::default();
+        assert!(
+            evaluate_macos_signing_warning(&unsigned, &[])
+                .unwrap()
+                .contains("unsigned")
+        );
+
+        // 3. Local persistent cert warns only when missing from login keychain.
+        let local_cert = MacosCodeSignature {
+            kind: MacosSigningKind::LocalPersistentCert {
+                common_name: "Clustivo Local Sign".to_owned(),
+                sha1_fingerprint: None,
+            },
+            ..MacosCodeSignature::default()
+        };
+        assert!(
+            evaluate_macos_signing_warning(&local_cert, &[])
+                .unwrap()
+                .contains("Clustivo Local Sign")
+        );
+        assert!(
+            evaluate_macos_signing_warning(
+                &local_cert,
+                &[(
+                    "0123456789ABCDEF0123456789ABCDEF01234567".to_owned(),
+                    "Clustivo Local Sign".to_owned()
+                )]
+            )
+            .is_none()
+        );
+
+        // 4. UpdateEngine status_snapshot + CancelUpdate token transition cleanly back to Available/Idle.
+        let engine = UpdateEngine::with_origin_and_signing_warning(
+            InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            Some("ad-hoc bundle warning".to_owned()),
+        );
+        let settings = UpdateSettings::default();
+        assert_eq!(engine.cancel_active_update(&settings), UpdateState::Idle);
+
+        let release = UpdateReleaseInfo {
+            current_version: "0.1.0".to_owned(),
+            latest_version: "0.2.0".to_owned(),
+            update_available: true,
+            checked_at_epoch_ms: Some(1_760_000_000_000),
+            next_check_at_epoch_ms: Some(1_760_043_200_000),
+            ..UpdateReleaseInfo::default()
+        };
+        engine.seed_cached_release(release);
+
+        let parent = CancellationToken::new();
+        let child = engine.begin_download_cancel_token(&parent);
+        assert!(!child.is_cancelled());
+
+        let restored = engine.cancel_active_update(&settings);
+        assert!(child.is_cancelled());
+        assert!(!parent.is_cancelled());
+        assert!(
+            matches!(restored, UpdateState::Available(ref info) if info.latest_version == "0.2.0")
+        );
+
+        let snap = engine.status_snapshot(restored);
+        assert!(matches!(
+            snap.install_origin,
+            InstallOrigin::MacAppBundle { .. }
+        ));
+        assert_eq!(snap.last_checked_epoch_ms, Some(1_760_000_000_000));
+        assert_eq!(snap.next_check_epoch_ms, Some(1_760_043_200_000));
+        assert_eq!(
+            snap.signing_warning.as_deref(),
+            Some("ad-hoc bundle warning")
         );
     }
 }

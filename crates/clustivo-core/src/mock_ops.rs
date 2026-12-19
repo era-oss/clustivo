@@ -8,13 +8,16 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use clustivo_analysis::{
-    DEFAULT_TLS_EXPIRY_WARN_DAYS, analyze_cloud_iam, assess_drain_pdb_risks, build_change_timeline,
-    build_node_topology, compute_rightsizing_recommendations, default_pod_security_policy_pack,
-    detect_local_dev_clusters, diff_cluster_snapshots, evaluate_policy_pack,
+    DEFAULT_TLS_EXPIRY_WARN_DAYS, analyze_cloud_iam, analyze_webhook_objects,
+    assess_drain_pdb_risks, build_change_timeline, build_node_topology,
+    compute_rightsizing_recommendations, default_pod_security_policy_pack,
+    detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
     export_sarif_2_1_0_string, inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
     scan_upgrade_readiness, sweep_all_resources,
 };
-use clustivo_helm::build_gitops_fleet_matrix;
+use clustivo_helm::{
+    LocalDriftOptions, build_gitops_fleet_matrix, diff_local_directory_against_cluster,
+};
 use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AiSessionId, AppError, AppProject,
     AuditHistoryItem, CloudProviderKind, ClusterId, ClusterSnapshot, ConfigSnapshotMeta,
@@ -22,12 +25,13 @@ use clustivo_types::{
     DrainOptions, DrainReport, EphemeralContainerSpec, ExternalPrometheusConfig, HealthLevel,
     HelmChartReadme, HelmChartSearchHit, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary,
     HelmRepoEntry, HelmStorageDriver, HelmTemplateDryRunResult, HelmUpgradeSpec,
-    HttpBenchmarkResult, HttpBenchmarkSpec, KubeletNodeStats, KubeletVolumeStat,
-    NodeTaintLabelPatch, ObjectKey, OpenApiFieldDoc, OpenApiSchemaDoc, PluginExecutionResult,
-    PortForwardSpec, PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState,
-    ResourceKindRef, ResourceRecord, ResourceUid, SecretPatchEntry, SecurityReportKind,
-    SecurityReportSummary, SecuritySeverity, SshConfigHost, SshConfigHostSource, SweepAllFilter,
-    VulnerabilityItem,
+    HttpBenchmarkResult, HttpBenchmarkSpec, KeymapBinding, KubeletNodeStats, KubeletVolumeStat,
+    LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, NodeTaintLabelPatch, ObjectKey,
+    OpenApiFieldDoc, OpenApiSchemaDoc, PluginExecutionResult, PortForwardSpec, PromQlQueryResult,
+    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, ResourceCategory, ResourceKindRef,
+    ResourceRecord, ResourceUid, SecretPatchEntry, SecurityReportKind, SecurityReportSummary,
+    SecuritySeverity, SshConfigHost, SshConfigHostSource, SweepAllFilter, TrafficEdgeMetric,
+    TrafficOverlaySource, VulnerabilityItem, WasmExtensionSummary,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -41,16 +45,18 @@ use crate::mock_seed::{MockClusterState, b64_decode, b64_encode};
 use crate::opencost::estimate_local_allocations;
 use crate::presets::{export_workspace_preset, import_workspace_preset};
 use crate::real_helpers::{
-    collect_gitops_apps_from_snapshot, convert_node_topology, redact_snapshot_for_storage,
-    secret_entries_to_updates_and_removals,
+    collect_gitops_apps_from_snapshot, convert_node_topology, extract_all_snapshot_manifests,
+    normalize_keymap_bindings, redact_snapshot_for_storage, secret_entries_to_updates_and_removals,
 };
 use crate::safety::SafetyGuard;
+use crate::wasm_abi::{CLUSTIVO_WASM_ABI_VERSION, discover_wasm_extension_summaries};
 
 impl MockCoreBackend {
     pub(crate) fn mock_cluster_snapshot(
         &self,
         cluster_id: &ClusterId,
     ) -> Result<ClusterSnapshot, AppError> {
+        let cfg = self.config();
         let world = self
             .world
             .read()
@@ -59,10 +65,13 @@ impl MockCoreBackend {
             .clusters
             .get(cluster_id)
             .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
-        Ok(cluster_state_to_snapshot(cluster, world.now_epoch_ms))
+        let mut snap = cluster_state_to_snapshot(cluster, world.now_epoch_ms);
+        snap.read_only = SafetyGuard::is_effective_read_only(cluster_id, &cfg);
+        Ok(snap)
     }
 
     pub(crate) fn mock_all_snapshots(&self) -> BTreeMap<ClusterId, ClusterSnapshot> {
+        let cfg = self.config();
         let Ok(world) = self.world.read() else {
             return BTreeMap::new();
         };
@@ -70,10 +79,9 @@ impl MockCoreBackend {
             .clusters
             .iter()
             .map(|(cid, c)| {
-                (
-                    cid.clone(),
-                    cluster_state_to_snapshot(c, world.now_epoch_ms),
-                )
+                let mut snap = cluster_state_to_snapshot(c, world.now_epoch_ms);
+                snap.read_only = SafetyGuard::is_effective_read_only(cid, &cfg);
+                (cid.clone(), snap)
             })
             .collect()
     }
@@ -1919,6 +1927,731 @@ impl MockCoreBackend {
         drop(events.send(CoreEvent::McpServerStatus(status)).await);
         Ok(())
     }
+
+    // --- Round 2 Mock Handlers ---
+
+    pub(crate) async fn mock_list_wasm_extensions(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut extensions = discover_wasm_extension_summaries(&self.paths());
+        let built_ins = vec![
+            WasmExtensionSummary {
+                id: "pod-slo-columns".to_owned(),
+                name: "Pod SLO Burn-Rate Columns".to_owned(),
+                version: "1.2.0".to_owned(),
+                abi_version: CLUSTIVO_WASM_ABI_VERSION,
+                description: "Adds read-only SLO error-budget burn-rate columns to Pod tables."
+                    .to_owned(),
+                author: Some("Clustivo Community".to_owned()),
+                capabilities: vec!["read_resources".to_owned(), "custom_column".to_owned()],
+                entrypoint_wasm: "pod_slo_columns.wasm".to_owned(),
+                wasm_bytes: 48_128,
+                valid: true,
+                error: None,
+            },
+            WasmExtensionSummary {
+                id: "cost-efficiency-rules".to_owned(),
+                name: "FinOps Efficiency Sanitizer".to_owned(),
+                version: "0.9.4".to_owned(),
+                abi_version: CLUSTIVO_WASM_ABI_VERSION,
+                description:
+                    "Flags overprovisioned GPU/memory requests inside the local Cluster Sanitizer."
+                        .to_owned(),
+                author: Some("Clustivo Community".to_owned()),
+                capabilities: vec![
+                    "read_resources".to_owned(),
+                    "read_metrics".to_owned(),
+                    "sanitizer_rule".to_owned(),
+                ],
+                entrypoint_wasm: "cost_rules.wasm".to_owned(),
+                wasm_bytes: 61_440,
+                valid: true,
+                error: None,
+            },
+        ];
+        for ext in built_ins {
+            if !extensions.iter().any(|existing| existing.id == ext.id) {
+                extensions.push(ext);
+            }
+        }
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_save_keymaps(
+        &self,
+        bindings: Vec<KeymapBinding>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let normalized = normalize_keymap_bindings(bindings);
+        let payload = serde_json::to_string(&normalized)?;
+        self.store()
+            .set_kv_json("keymaps", &payload, self.mock_now_ms())?;
+        drop(
+            events
+                .send(CoreEvent::KeymapsLoaded {
+                    bindings: normalized,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_load_keymaps(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let bindings = self
+            .store()
+            .get_kv_json("keymaps")?
+            .and_then(|raw| serde_json::from_str::<Vec<KeymapBinding>>(&raw).ok())
+            .unwrap_or_default();
+        drop(events.send(CoreEvent::KeymapsLoaded { bindings }).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_fetch_traffic_overlay(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let all_edges = vec![
+            TrafficEdgeMetric {
+                source_workload: "api-gateway".to_owned(),
+                target_workload: "checkout-api".to_owned(),
+                source_namespace: Some("payments".to_owned()),
+                target_namespace: Some("payments".to_owned()),
+                requests_per_sec: 142.5,
+                error_rate_percent: 0.35,
+                p95_latency_ms: Some(18.4),
+                protocol: "http".to_owned(),
+                source: TrafficOverlaySource::Istio,
+            },
+            TrafficEdgeMetric {
+                source_workload: "checkout-api".to_owned(),
+                target_workload: "postgres".to_owned(),
+                source_namespace: Some("payments".to_owned()),
+                target_namespace: Some("payments".to_owned()),
+                requests_per_sec: 88.2,
+                error_rate_percent: 0.0,
+                p95_latency_ms: Some(4.2),
+                protocol: "tcp".to_owned(),
+                source: TrafficOverlaySource::Hubble,
+            },
+            TrafficEdgeMetric {
+                source_workload: "checkout-api".to_owned(),
+                target_workload: "fraud-worker".to_owned(),
+                source_namespace: Some("payments".to_owned()),
+                target_namespace: Some("payments".to_owned()),
+                requests_per_sec: 34.7,
+                error_rate_percent: 2.85,
+                p95_latency_ms: Some(64.0),
+                protocol: "grpc".to_owned(),
+                source: TrafficOverlaySource::Combined,
+            },
+            TrafficEdgeMetric {
+                source_workload: "ingress-nginx".to_owned(),
+                target_workload: "web-frontend".to_owned(),
+                source_namespace: Some("ingress-nginx".to_owned()),
+                target_namespace: Some("default".to_owned()),
+                requests_per_sec: 310.0,
+                error_rate_percent: 0.12,
+                p95_latency_ms: Some(11.6),
+                protocol: "http".to_owned(),
+                source: TrafficOverlaySource::Istio,
+            },
+        ];
+
+        let edges = match namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ns) => all_edges
+                .into_iter()
+                .filter(|e| {
+                    e.source_namespace.as_deref() == Some(ns)
+                        || e.target_namespace.as_deref() == Some(ns)
+                })
+                .collect(),
+            None => all_edges,
+        };
+
+        drop(
+            events
+                .send(CoreEvent::TrafficOverlayReady { cluster_id, edges })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_diff_local_manifests(
+        &self,
+        cluster_id: ClusterId,
+        local_path: String,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.mock_cluster_snapshot(&cluster_id)?;
+        let trimmed = local_path.trim();
+        let path = std::path::Path::new(trimmed);
+
+        let entries = if !trimmed.is_empty() && path.is_dir() {
+            let live_manifests = extract_all_snapshot_manifests(&snap, namespace.as_deref());
+            let mut opts = LocalDriftOptions {
+                include_cluster_only: false,
+                ..LocalDriftOptions::default()
+            };
+            opts.scope.namespace = namespace.clone();
+            let report = diff_local_directory_against_cluster(path, &live_manifests, &opts)
+                .await
+                .map_err(|err| {
+                    AppError::internal(format!("failed diffing local manifests: {err}"))
+                })?;
+            report.entries
+        } else {
+            let ns = namespace.unwrap_or_else(|| "payments".to_owned());
+            vec![
+                LocalDriftEntry {
+                    api_version: "apps/v1".to_owned(),
+                    kind: "Deployment".to_owned(),
+                    namespace: Some(ns.clone()),
+                    name: "checkout-api".to_owned(),
+                    status: LocalDriftStatus::Drifted,
+                    source_kind: LocalManifestSourceKind::Kustomize,
+                    source_file: "kustomization.yaml".to_owned(),
+                    local_yaml: format!(
+                        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout-api\n  namespace: {ns}\nspec:\n  replicas: 5\n"
+                    ),
+                    live_yaml: Some(format!(
+                        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: checkout-api\n  namespace: {ns}\nspec:\n  replicas: 3\n"
+                    )),
+                    summary: "--- live\n+++ local\n-  replicas: 3\n+  replicas: 5".to_owned(),
+                },
+                LocalDriftEntry {
+                    api_version: "v1".to_owned(),
+                    kind: "Service".to_owned(),
+                    namespace: Some(ns.clone()),
+                    name: "checkout-api".to_owned(),
+                    status: LocalDriftStatus::InSync,
+                    source_kind: LocalManifestSourceKind::Kustomize,
+                    source_file: "kustomization.yaml".to_owned(),
+                    local_yaml: format!(
+                        "apiVersion: v1\nkind: Service\nmetadata:\n  name: checkout-api\n  namespace: {ns}\nspec:\n  ports:\n    - port: 8080\n"
+                    ),
+                    live_yaml: Some(format!(
+                        "apiVersion: v1\nkind: Service\nmetadata:\n  name: checkout-api\n  namespace: {ns}\nspec:\n  ports:\n    - port: 8080\n"
+                    )),
+                    summary: "In sync with live cluster".to_owned(),
+                },
+                LocalDriftEntry {
+                    api_version: "v1".to_owned(),
+                    kind: "ConfigMap".to_owned(),
+                    namespace: Some(ns),
+                    name: "checkout-feature-flags".to_owned(),
+                    status: LocalDriftStatus::LocalOnly,
+                    source_kind: LocalManifestSourceKind::Kustomize,
+                    source_file: "kustomization.yaml".to_owned(),
+                    local_yaml: "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: checkout-feature-flags\ndata:\n  ENABLE_NEW_LEDGER: \"true\"\n".to_owned(),
+                    live_yaml: None,
+                    summary: "Present locally only (not found in live cluster)".to_owned(),
+                },
+            ]
+        };
+
+        drop(
+            events
+                .send(CoreEvent::LocalDriftDiffReady {
+                    cluster_id,
+                    entries,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_webhooks(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let webhook_objs = vec![
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": { "name": "kyverno-resource-validating-webhook-cfg" },
+                "webhooks": [{
+                    "name": "validate.kyverno.svc-fail",
+                    "failurePolicy": "Fail",
+                    "timeoutSeconds": 10,
+                    "clientConfig": {
+                        "service": {
+                            "namespace": "kyverno",
+                            "name": "kyverno-svc",
+                            "port": 443
+                        }
+                    },
+                    "rules": [{
+                        "apiGroups": ["*"],
+                        "apiVersions": ["*"],
+                        "operations": ["CREATE", "UPDATE"],
+                        "resources": ["pods", "deployments"]
+                    }]
+                }]
+            }),
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "MutatingWebhookConfiguration",
+                "metadata": { "name": "istio-sidecar-injector" },
+                "webhooks": [{
+                    "name": "rev.namespace.sidecar-injector.istio.io",
+                    "failurePolicy": "Ignore",
+                    "timeoutSeconds": 15,
+                    "clientConfig": {
+                        "service": {
+                            "namespace": "istio-system",
+                            "name": "istiod",
+                            "port": 443
+                        }
+                    },
+                    "rules": [{
+                        "apiGroups": [""],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE"],
+                        "resources": ["pods"]
+                    }]
+                }]
+            }),
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingWebhookConfiguration",
+                "metadata": { "name": "cert-manager-webhook" },
+                "webhooks": [{
+                    "name": "webhook.cert-manager.io",
+                    "failurePolicy": "Fail",
+                    "timeoutSeconds": 10,
+                    "namespaceSelector": {
+                        "matchExpressions": [{
+                            "key": "kubernetes.io/metadata.name",
+                            "operator": "NotIn",
+                            "values": ["kube-system"]
+                        }]
+                    },
+                    "clientConfig": {
+                        "service": {
+                            "namespace": "cert-manager",
+                            "name": "cert-manager-webhook",
+                            "port": 443
+                        }
+                    },
+                    "rules": [{
+                        "apiGroups": ["cert-manager.io"],
+                        "apiVersions": ["v1"],
+                        "operations": ["CREATE", "UPDATE"],
+                        "resources": ["certificates", "issuers"]
+                    }]
+                }]
+            }),
+            json!({
+                "apiVersion": "admissionregistration.k8s.io/v1",
+                "kind": "ValidatingAdmissionPolicy",
+                "metadata": { "name": "restrict-hostpath-volumes.clustivo.io" },
+                "spec": {
+                    "failurePolicy": "Fail",
+                    "matchConstraints": {
+                        "resourceRules": [{
+                            "apiGroups": [""],
+                            "apiVersions": ["v1"],
+                            "operations": ["CREATE", "UPDATE"],
+                            "resources": ["pods"]
+                        }]
+                    },
+                    "validations": [{
+                        "expression": "!has(object.spec.volumes) || object.spec.volumes.all(v, !has(v.hostPath))",
+                        "message": "hostPath volumes are forbidden"
+                    }]
+                }
+            }),
+        ];
+
+        let services = vec![
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "kyverno-svc", "namespace": "kyverno" },
+                "spec": { "type": "ClusterIP", "ports": [{ "port": 443 }] }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "istiod", "namespace": "istio-system" },
+                "spec": { "type": "ClusterIP", "ports": [{ "port": 443 }] }
+            }),
+            json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "cert-manager-webhook", "namespace": "cert-manager" },
+                "spec": { "type": "ClusterIP", "ports": [{ "port": 443 }] }
+            }),
+        ];
+
+        let endpoint_slices = vec![
+            // kyverno-svc has 0 ready endpoints -> Critical failurePolicy: Fail cluster-bricking risk!
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "kyverno-svc-0001",
+                    "namespace": "kyverno",
+                    "labels": { "kubernetes.io/service-name": "kyverno-svc" }
+                },
+                "endpoints": [{
+                    "addresses": ["10.244.1.19"],
+                    "conditions": { "ready": false }
+                }]
+            }),
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "istiod-0001",
+                    "namespace": "istio-system",
+                    "labels": { "kubernetes.io/service-name": "istiod" }
+                },
+                "endpoints": [{
+                    "addresses": ["10.244.2.10", "10.244.2.11"],
+                    "conditions": { "ready": true }
+                }]
+            }),
+            json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "cert-manager-webhook-0001",
+                    "namespace": "cert-manager",
+                    "labels": { "kubernetes.io/service-name": "cert-manager-webhook" }
+                },
+                "endpoints": [{
+                    "addresses": ["10.244.3.5", "10.244.3.6"],
+                    "conditions": { "ready": true }
+                }]
+            }),
+        ];
+
+        let report = analyze_webhook_objects(
+            &cluster_id,
+            &webhook_objs,
+            &services,
+            &endpoint_slices,
+            &[],
+            self.mock_now_ms(),
+        );
+        drop(
+            events
+                .send(CoreEvent::WebhooksReady { cluster_id, report })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_operators(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut snap = self.mock_cluster_snapshot(&cluster_id)?;
+        let now_ms = self.mock_now_ms();
+        seed_mock_ecosystem_operators(&mut snap, &cluster_id, now_ms);
+        let summaries = detect_operators(&snap, now_ms);
+        drop(
+            events
+                .send(CoreEvent::OperatorsReady {
+                    cluster_id,
+                    summaries,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_save_ui_workspace_state(
+        &self,
+        cluster_id: ClusterId,
+        state_json: String,
+    ) -> Result<(), AppError> {
+        let _: Value = serde_json::from_str(&state_json).map_err(|err| {
+            AppError::validation(format!("invalid UI workspace state JSON: {err}"))
+        })?;
+        self.store()
+            .save_ui_workspace_state(&cluster_id, &state_json, self.mock_now_ms())?;
+        Ok(())
+    }
+
+    pub(crate) async fn mock_load_ui_workspace_state(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state_json = self.store().load_ui_workspace_state(&cluster_id)?;
+        drop(
+            events
+                .send(CoreEvent::UiWorkspaceStateLoaded {
+                    cluster_id,
+                    state_json,
+                })
+                .await,
+        );
+        Ok(())
+    }
+}
+
+fn seed_mock_ecosystem_operators(snap: &mut ClusterSnapshot, cluster_id: &ClusterId, now_ms: i64) {
+    let mut add_op_record = |group: &str,
+                             version: &str,
+                             kind: &str,
+                             plural: &str,
+                             namespaced: bool,
+                             ns: Option<&str>,
+                             name: &str,
+                             uid: &str,
+                             summary_json: Value| {
+        let kind_ref = ResourceKindRef {
+            group: group.to_owned(),
+            version: version.to_owned(),
+            kind: kind.to_owned(),
+            plural: plural.to_owned(),
+            namespaced,
+            short_names: Vec::new(),
+            category: ResourceCategory::Custom,
+        };
+        if !snap.discovered_kinds.contains(&kind_ref) {
+            snap.discovered_kinds.push(kind_ref.clone());
+        }
+        snap.resources_by_kind
+            .entry(kind_ref.canonical_key())
+            .or_default()
+            .push(ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cluster_id.clone(),
+                    kind: kind_ref,
+                    namespace: ns.map(str::to_owned),
+                    name: name.to_owned(),
+                    uid: ResourceUid::from(uid),
+                },
+                created_at_epoch_ms: now_ms - 86_400_000,
+                status_phase: "Ready".to_owned(),
+                health: HealthLevel::Healthy,
+                summary_json: Some(summary_json),
+                ..ResourceRecord::default()
+            });
+    };
+
+    // 1. cert-manager
+    add_op_record(
+        "cert-manager.io",
+        "v1",
+        "Certificate",
+        "certificates",
+        true,
+        Some("payments"),
+        "checkout-tls",
+        "mock-op-cert-1",
+        json!({
+            "apiVersion": "cert-manager.io/v1",
+            "kind": "Certificate",
+            "metadata": { "name": "checkout-tls", "namespace": "payments" },
+            "spec": {
+                "secretName": "checkout-tls-secret",
+                "issuerRef": { "name": "letsencrypt-prod", "kind": "ClusterIssuer" },
+                "dnsNames": ["checkout.clustivo.io"]
+            },
+            "status": {
+                "notAfter": "2027-06-01T00:00:00Z",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Ready" }]
+            }
+        }),
+    );
+
+    // 2. KEDA
+    add_op_record(
+        "keda.sh",
+        "v1alpha1",
+        "ScaledObject",
+        "scaledobjects",
+        true,
+        Some("payments"),
+        "checkout-worker-scaler",
+        "mock-op-keda-1",
+        json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": { "name": "checkout-worker-scaler", "namespace": "payments" },
+            "spec": {
+                "scaleTargetRef": { "name": "fraud-worker" },
+                "minReplicaCount": 2,
+                "maxReplicaCount": 20,
+                "triggers": [{ "type": "kafka" }]
+            },
+            "status": {
+                "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "ScaledObjectReady" },
+                    { "type": "Active", "status": "True", "reason": "ScalerActive" }
+                ]
+            }
+        }),
+    );
+
+    // 3. Karpenter
+    add_op_record(
+        "karpenter.sh",
+        "v1",
+        "NodePool",
+        "nodepools",
+        false,
+        None,
+        "general-purpose",
+        "mock-op-karpenter-1",
+        json!({
+            "apiVersion": "karpenter.sh/v1",
+            "kind": "NodePool",
+            "metadata": { "name": "general-purpose" },
+            "spec": {
+                "limits": { "cpu": "64", "memory": "256Gi" },
+                "disruption": { "consolidationPolicy": "WhenEmptyOrUnderutilized" }
+            },
+            "status": {
+                "resources": { "cpu": "18", "memory": "72Gi" },
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Ready" }]
+            }
+        }),
+    );
+
+    // 4. CloudNativePG (CNPG)
+    add_op_record(
+        "postgresql.cnpg.io",
+        "v1",
+        "Cluster",
+        "clusters",
+        true,
+        Some("payments"),
+        "pg-payments",
+        "mock-op-cnpg-1",
+        json!({
+            "apiVersion": "postgresql.cnpg.io/v1",
+            "kind": "Cluster",
+            "metadata": { "name": "pg-payments", "namespace": "payments" },
+            "spec": { "instances": 3 },
+            "status": {
+                "phase": "Cluster in healthy state",
+                "readyInstances": 3,
+                "instances": 3,
+                "currentPrimary": "pg-payments-1",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "ClusterIsReady" }]
+            }
+        }),
+    );
+
+    // 5. External Secrets Operator (ESO)
+    add_op_record(
+        "external-secrets.io",
+        "v1beta1",
+        "ExternalSecret",
+        "externalsecrets",
+        true,
+        Some("payments"),
+        "stripe-api-keys",
+        "mock-op-eso-1",
+        json!({
+            "apiVersion": "external-secrets.io/v1beta1",
+            "kind": "ExternalSecret",
+            "metadata": { "name": "stripe-api-keys", "namespace": "payments" },
+            "spec": {
+                "refreshInterval": "1h",
+                "secretStoreRef": { "name": "aws-secrets-manager", "kind": "ClusterSecretStore" },
+                "target": { "name": "stripe-secret" }
+            },
+            "status": {
+                "refreshTime": "2026-12-19T20:00:00Z",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "SecretSynced" }]
+            }
+        }),
+    );
+
+    // 6. KubeVirt
+    add_op_record(
+        "kubevirt.io",
+        "v1",
+        "VirtualMachine",
+        "virtualmachines",
+        true,
+        Some("default"),
+        "ubuntu-runner-vm",
+        "mock-op-kv-1",
+        json!({
+            "apiVersion": "kubevirt.io/v1",
+            "kind": "VirtualMachine",
+            "metadata": { "name": "ubuntu-runner-vm", "namespace": "default" },
+            "spec": {
+                "running": true,
+                "runStrategy": "Always"
+            },
+            "status": {
+                "printableStatus": "Running",
+                "ready": true,
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        }),
+    );
+
+    // 7. OLM
+    add_op_record(
+        "operators.coreos.com",
+        "v1alpha1",
+        "ClusterServiceVersion",
+        "clusterserviceversions",
+        true,
+        Some("operators"),
+        "strimzi-cluster-operator.v0.45.0",
+        "mock-op-olm-1",
+        json!({
+            "apiVersion": "operators.coreos.com/v1alpha1",
+            "kind": "ClusterServiceVersion",
+            "metadata": { "name": "strimzi-cluster-operator.v0.45.0", "namespace": "operators" },
+            "spec": { "displayName": "Strimzi Kafka Operator", "version": "0.45.0" },
+            "status": { "phase": "Succeeded", "reason": "InstallSucceeded" }
+        }),
+    );
+
+    // 8. Prometheus Operator
+    add_op_record(
+        "monitoring.coreos.com",
+        "v1",
+        "Prometheus",
+        "prometheuses",
+        true,
+        Some("monitoring"),
+        "k8s-prom",
+        "mock-op-prom-1",
+        json!({
+            "apiVersion": "monitoring.coreos.com/v1",
+            "kind": "Prometheus",
+            "metadata": { "name": "k8s-prom", "namespace": "monitoring" },
+            "spec": { "replicas": 2, "retention": "15d" },
+            "status": {
+                "availableReplicas": 2,
+                "replicas": 2,
+                "conditions": [{ "type": "Available", "status": "True" }]
+            }
+        }),
+    );
 }
 
 fn cluster_state_to_snapshot(cluster: &MockClusterState, now_ms: i64) -> ClusterSnapshot {

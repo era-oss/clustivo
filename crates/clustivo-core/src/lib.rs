@@ -50,6 +50,7 @@ pub use presets::{
     sanitize_url_template,
 };
 pub use real::RealCoreBackend;
+pub use real_helpers::format_resource_export;
 pub use safety::{ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard};
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,
@@ -57,15 +58,16 @@ pub use security::{
 };
 pub use updater::{
     ConditionalReleaseFetch, UpdateEngine, UpdateInstallPlan, build_active_sessions_warning,
-    check_github_release_cached_with, host_dist_target_triple, interpret_github_http_response,
-    is_newer_version, parse_github_releases_json_for_channel, plan_update_install,
-    select_bundle_asset, select_checksum_url, select_minisig_url,
-    strip_release_install_boilerplate, strip_v_prefix,
+    check_github_release_cached_with, evaluate_macos_signing_warning, host_dist_target_triple,
+    inspect_macos_signing_warning_with, interpret_github_http_response, is_newer_version,
+    parse_github_releases_json_for_channel, plan_update_install, select_bundle_asset,
+    select_checksum_url, select_minisig_url, strip_release_install_boilerplate, strip_v_prefix,
 };
 pub use wasm_abi::{
     CLUSTIVO_WASM_ABI_VERSION, LoadedWasmExtension, MAX_WASM_MODULE_BYTES, WASM_BINARY_VERSION_1,
-    WASM_MAGIC, WasmBinaryInfo, WasmCapability, WasmExtensionManifest, discover_wasm_extensions,
-    load_wasm_extension_dir, parse_extension_manifest_toml, verify_wasm_binary_header,
+    WASM_MAGIC, WasmBinaryInfo, WasmCapability, WasmExtensionManifest,
+    discover_wasm_extension_summaries, discover_wasm_extensions, load_wasm_extension_dir,
+    loaded_extension_to_summary, parse_extension_manifest_toml, verify_wasm_binary_header,
 };
 
 /// UI-agnostic async execution contract implemented by [`RealCoreBackend`] and [`MockCoreBackend`].
