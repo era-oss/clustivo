@@ -2029,98 +2029,196 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     }
 
     // Collapsible CRD Tree: domain › api-group › Kind (`F-05.5`)
+    // Collapsed by default at both section and domain levels; expands only on explicit toggle
+    // or live CRD search match.
     let crd_kinds: Vec<&ResourceKindRef> = kinds
         .iter()
         .filter(|rk| rk.category == ResourceCategory::Custom)
         .collect();
     if !crd_kinds.is_empty() {
-        nav = nav.child(sidebar_group_header(
-            &tr(lang, "nav.crds").to_uppercase(),
-            theme,
-        ));
+        let crd_query = gui.crd_search_query.trim().to_ascii_lowercase();
+        let has_crd_query = !crd_query.is_empty();
+        let section_expanded = gui.crds_section_expanded || has_crd_query;
+
         let mut by_domain: BTreeMap<String, BTreeMap<String, Vec<&ResourceKindRef>>> =
             BTreeMap::new();
-        for rk in crd_kinds {
+        let mut matched_crd_count = 0usize;
+        for rk in &crd_kinds {
             let domain = crd_domain_for_group(&rk.group);
+            if has_crd_query && !crd_matches_search(rk, &domain, &crd_query) {
+                continue;
+            }
+            matched_crd_count += 1;
             by_domain
                 .entry(domain)
                 .or_default()
                 .entry(rk.api_version())
                 .or_default()
-                .push(rk);
+                .push(*rk);
         }
 
-        let mut crd_tree = col().w_full().min_w(0.0).gap(4.0);
-        for (domain, groups) in by_domain {
-            let collapsed = gui.collapsed_crd_domains.contains(&domain);
-            let dom_click = domain.clone();
-            let total_in_dom: usize = groups.values().map(Vec::len).sum();
-            crd_tree = crd_tree.child(
+        let count_badge = if has_crd_query {
+            format!("{matched_crd_count}/{}", crd_kinds.len())
+        } else {
+            crd_kinds.len().to_string()
+        };
+
+        nav = nav.child(
+            row()
+                .key("sidebar-crds-header")
+                .role("button")
+                .label(tr(lang, "nav.crds"))
+                .w_full()
+                .min_w(0.0)
+                .px(6.0)
+                .py(4.0)
+                .gap(5.0)
+                .center_y()
+                .radius(5.0)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleCrdsSection);
+                })
+                .child(
+                    text(if section_expanded { "▾" } else { "▸" })
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_faint),
+                )
+                .child(
+                    text(tr(lang, "nav.crds").to_uppercase())
+                        .font(theme.ty_overline)
+                        .color(k.c.text_faint)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&count_badge, theme)),
+        );
+
+        let crd_search_input = TextInput::new(&gui.widgets.crd_search_edit)
+            .placeholder(tr(lang, "nav.crds_filter_placeholder"))
+            .label(tr(lang, "nav.crds_filter_placeholder"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.crd_search_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().widgets.crd_search_edit.text.clone();
+                dispatch(s, tx, GuiAction::SetCrdSearchQuery(q));
+            })
+            .build(k)
+            .key("sidebar-crd-search")
+            .grow(1.0)
+            .min_w(0.0);
+        let mut crd_search_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(crd_search_input);
+        if has_crd_query {
+            crd_search_row = crd_search_row.child(
                 row()
-                    .key(format!("crd-domain-{domain}"))
+                    .key("sidebar-crd-search-clear")
                     .role("button")
-                    .label(format!("CRD domain {domain}"))
-                    .w_full()
-                    .min_w(0.0)
+                    .label("Clear CRD filter")
                     .px(6.0)
-                    .py(4.0)
-                    .gap(5.0)
-                    .center_y()
-                    .radius(5.0)
+                    .py(3.0)
+                    .radius(4.0)
                     .fill(k.c.layer_01)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleCrdDomain(dom_click.clone()));
+                        dispatch(s, tx, GuiAction::SetCrdSearchQuery(String::new()));
                     })
-                    .child(
-                        text(if collapsed { "▸" } else { "▾" })
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_faint),
-                    )
-                    .child(
-                        text(domain.clone())
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(chip_pill(&total_in_dom.to_string(), theme)),
+                    .child(text("×").font(k.ty.small_medium).color(k.c.text_muted)),
             );
+        }
+        nav = nav.child(crd_search_row);
 
-            if !collapsed {
-                for (api_ver, list) in groups {
-                    crd_tree = crd_tree.child(
-                        text(api_ver)
-                            .font(theme.ty_overline)
-                            .color(k.c.text_faint)
-                            .pl(14.0)
-                            .truncate()
-                            .w_full()
-                            .min_w(0.0),
-                    );
-                    for rk in list {
-                        let count = gui.count_for_kind(rk);
-                        let active = gui.active_view == ActiveView::Workloads
-                            && !gui.sweep_all.active
-                            && gui.active_kind.canonical_key() == rk.canonical_key();
-                        let rk_cloned = (*rk).clone();
-                        let badge = (count > 0).then(|| count.to_string());
-                        crd_tree = crd_tree.child(col().w_full().pl(10.0).child(sidebar_nav_item(
-                            &format!("nav-crd-{}-{}", rk.group, rk.plural),
-                            &rk.kind,
-                            badge,
-                            active,
-                            false,
-                            theme,
-                            move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::SelectResourceKind(rk_cloned.clone()));
-                            },
-                        )));
+        if section_expanded {
+            let mut crd_tree = col().w_full().min_w(0.0).gap(4.0);
+            if by_domain.is_empty() {
+                crd_tree = crd_tree.child(
+                    text(tr(lang, "nav.crds_no_matches"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .px(6.0)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            for (domain, groups) in by_domain {
+                let domain_expanded = has_crd_query || gui.expanded_crd_domains.contains(&domain);
+                let dom_click = domain.clone();
+                let total_in_dom: usize = groups.values().map(Vec::len).sum();
+                crd_tree = crd_tree.child(
+                    row()
+                        .key(format!("crd-domain-{domain}"))
+                        .role("button")
+                        .label(format!("CRD domain {domain}"))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(6.0)
+                        .py(4.0)
+                        .gap(5.0)
+                        .center_y()
+                        .radius(5.0)
+                        .fill(k.c.layer_01)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleCrdDomain(dom_click.clone()));
+                        })
+                        .child(
+                            text(if domain_expanded { "▾" } else { "▸" })
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_faint),
+                        )
+                        .child(
+                            text(domain.clone())
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(chip_pill(&total_in_dom.to_string(), theme)),
+                );
+
+                if domain_expanded {
+                    for (api_ver, list) in groups {
+                        crd_tree = crd_tree.child(
+                            text(api_ver)
+                                .font(theme.ty_overline)
+                                .color(k.c.text_faint)
+                                .pl(14.0)
+                                .truncate()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+                        for rk in list {
+                            let count = gui.count_for_kind(rk);
+                            let active = gui.active_view == ActiveView::Workloads
+                                && !gui.sweep_all.active
+                                && gui.active_kind.canonical_key() == rk.canonical_key();
+                            let rk_cloned = (*rk).clone();
+                            let badge = (count > 0).then(|| count.to_string());
+                            crd_tree =
+                                crd_tree.child(col().w_full().pl(10.0).child(sidebar_nav_item(
+                                    &format!("nav-crd-{}-{}", rk.group, rk.plural),
+                                    &rk.kind,
+                                    badge,
+                                    active,
+                                    false,
+                                    theme,
+                                    move |s: &mut S, tx: &mut Tx| {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::SelectResourceKind(rk_cloned.clone()),
+                                        );
+                                    },
+                                )));
+                        }
                     }
                 }
             }
+            nav = nav.child(crd_tree);
         }
-        nav = nav.child(crd_tree);
     }
 
     // DR-39: Pin Error Logs & Diagnostics in a compact fixed footer at the bottom of the sidebar
@@ -2168,6 +2266,18 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .scroll_bar(k),
         )
         .child(error_logs_footer)
+}
+
+fn crd_matches_search(rk: &ResourceKindRef, domain: &str, query_lower: &str) -> bool {
+    rk.kind.to_ascii_lowercase().contains(query_lower)
+        || rk.plural.to_ascii_lowercase().contains(query_lower)
+        || rk.group.to_ascii_lowercase().contains(query_lower)
+        || rk.api_version().to_ascii_lowercase().contains(query_lower)
+        || domain.to_ascii_lowercase().contains(query_lower)
+        || rk
+            .short_names
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains(query_lower))
 }
 
 fn sidebar_group_header(label: &str, theme: &ClustivoTheme) -> El {

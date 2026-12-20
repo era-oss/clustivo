@@ -126,6 +126,7 @@ pub struct GuiWidgets {
     pub gitops_pr_branch_edit: TextEdit,
     pub local_cluster_name_edit: TextEdit,
     pub wasm_install_path_edit: TextEdit,
+    pub crd_search_edit: TextEdit,
     /// Secret scratch buffer zeroized on drop.
     pub secret_edit_scratch: String,
     pub toast_stack: ToastStack<u64>,
@@ -251,6 +252,7 @@ impl Default for GuiWidgets {
             gitops_pr_branch_edit: TextEdit::new("clustivo/optimize"),
             local_cluster_name_edit: TextEdit::new("dev-local"),
             wasm_install_path_edit: TextEdit::new(""),
+            crd_search_edit: TextEdit::new(""),
             secret_edit_scratch: String::new(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),

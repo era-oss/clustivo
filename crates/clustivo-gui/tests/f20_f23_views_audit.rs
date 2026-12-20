@@ -798,3 +798,102 @@ fn shard_6_local_clusters_and_capi() {
         },
     );
 }
+
+#[test]
+fn shard_7_sidebar_crds_collapsed_by_default_and_expand_on_toggle_or_search() {
+    use clustivo_types::ResourceCategory;
+
+    run_on_large_stack(|| {
+        let mut state = build_mock_preview_state("workloads");
+        let cid = state.active_cluster.clone().expect("active cluster");
+        let cert_crd = ResourceKindRef {
+            group: "cert-manager.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Certificate".to_owned(),
+            plural: "certificates".to_owned(),
+            namespaced: true,
+            category: ResourceCategory::Custom,
+            short_names: vec!["cert".to_owned()],
+        };
+        let argo_crd = ResourceKindRef {
+            group: "argoproj.io".to_owned(),
+            version: "v1alpha1".to_owned(),
+            kind: "Application".to_owned(),
+            plural: "applications".to_owned(),
+            namespaced: true,
+            category: ResourceCategory::Custom,
+            short_names: vec!["app".to_owned()],
+        };
+        let cs = state.clusters.entry(cid).or_default();
+        cs.discovered_kinds.push(cert_crd);
+        cs.discovered_kinds.push(argo_crd);
+
+        // 1. Default state: CRDs section AND all CRD domains are collapsed.
+        assert!(!state.crds_section_expanded);
+        assert!(state.expanded_crd_domains.is_empty());
+        let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+        assert!(keys.iter().any(|k| k == "sidebar-crds-header"));
+        assert!(keys.iter().any(|k| k == "sidebar-crd-search"));
+        assert!(
+            !keys.iter().any(|k| k.starts_with("crd-domain-")),
+            "CRD domains must stay collapsed by default"
+        );
+        assert!(
+            !keys.iter().any(|k| k.starts_with("nav-crd-")),
+            "individual CRDs must stay collapsed by default"
+        );
+
+        // 2. Expanding the CRDs section shows collapsed domain headers only (no CRDs yet).
+        rt.update(|s, _tx| {
+            s.crds_section_expanded = true;
+        });
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+        assert!(keys.iter().any(|k| k == "crd-domain-cert-manager.io"));
+        assert!(keys.iter().any(|k| k == "crd-domain-argoproj.io"));
+        assert!(
+            !keys.iter().any(|k| k.starts_with("nav-crd-")),
+            "domains must still be collapsed until explicitly expanded"
+        );
+
+        // 3. Expanding a single CRD domain reveals ONLY that domain's CRDs.
+        rt.update(|s, _tx| {
+            s.expanded_crd_domains.insert("cert-manager.io".to_owned());
+        });
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+        assert!(
+            keys.iter()
+                .any(|k| k == "nav-crd-cert-manager.io-certificates")
+        );
+        assert!(
+            !keys.iter().any(|k| k == "nav-crd-argoproj.io-applications"),
+            "unexpanded sibling CRD domain must remain collapsed"
+        );
+
+        // 4. Searching while section & domains are collapsed auto-expands ONLY matching CRDs.
+        rt.update(|s, _tx| {
+            s.crds_section_expanded = false;
+            s.expanded_crd_domains.clear();
+            s.crd_search_query = "application".to_owned();
+        });
+        rt.frame(0.0);
+        let keys: Vec<String> = rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+        assert!(keys.iter().any(|k| k == "crd-domain-argoproj.io"));
+        assert!(keys.iter().any(|k| k == "nav-crd-argoproj.io-applications"));
+        assert!(
+            !keys.iter().any(|k| k == "crd-domain-cert-manager.io"),
+            "non-matching CRD domain must be hidden during search"
+        );
+        assert!(
+            !keys
+                .iter()
+                .any(|k| k == "nav-crd-cert-manager.io-certificates"),
+            "non-matching CRD must be hidden during search"
+        );
+    });
+}

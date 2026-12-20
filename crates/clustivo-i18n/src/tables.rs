@@ -108,6 +108,8 @@ define_i18n_catalog! {
     NavRbac => ("nav.rbac", "Access Control (RBAC)", "Phân Quyền (RBAC)"),
     NavCluster => ("nav.cluster", "Cluster & Nodes", "Cụm & Nodes"),
     NavCrds => ("nav.crds", "Custom Resources (CRDs)", "Tài Nguyên Tùy Biến (CRDs)"),
+    NavCrdsFilterPlaceholder => ("nav.crds_filter_placeholder", "Filter CRDs...", "Lọc CRD..."),
+    NavCrdsNoMatches => ("nav.crds_no_matches", "No matching CRDs", "Không có CRD phù hợp"),
     NavHelm => ("nav.helm", "Helm Releases", "Bản Phát Hành Helm"),
     NavGitOps => ("nav.gitops", "GitOps (Argo / Flux)", "GitOps (Argo / Flux)"),
     NavTopology => ("nav.topology", "Resource Map", "Bản Đồ Tài Nguyên"),

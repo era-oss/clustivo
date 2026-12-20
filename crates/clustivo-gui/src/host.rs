@@ -1197,6 +1197,11 @@ fn apply_action_local_inner(
             gui.active_view = ActiveView::Workloads;
             gui.sweep_all.active = false;
             gui.active_kind = kind.clone();
+            if kind.category == clustivo_types::ResourceCategory::Custom {
+                gui.crds_section_expanded = true;
+                gui.expanded_crd_domains
+                    .insert(crate::state_models::crd_domain_for_group(&kind.group));
+            }
             gui.selected_key = None;
             gui.sync_active_tab();
             gui.bump_revision();
@@ -2620,9 +2625,21 @@ fn apply_action_local_inner(
             }
             gui.bump_revision();
         }
+        GuiAction::ToggleCrdsSection => {
+            gui.crds_section_expanded = !gui.crds_section_expanded;
+            gui.bump_revision();
+        }
         GuiAction::ToggleCrdDomain(domain) => {
-            if !gui.collapsed_crd_domains.remove(&domain) {
-                gui.collapsed_crd_domains.insert(domain);
+            if !gui.expanded_crd_domains.remove(&domain) {
+                gui.crds_section_expanded = true;
+                gui.expanded_crd_domains.insert(domain);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetCrdSearchQuery(query) => {
+            gui.crd_search_query = query.clone();
+            if gui.widgets.crd_search_edit.text != query {
+                gui.widgets.crd_search_edit = rune::TextEdit::new(query);
             }
             gui.bump_revision();
         }

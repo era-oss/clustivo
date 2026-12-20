@@ -1618,7 +1618,9 @@ pub enum GuiAction {
     ToggleSidebar,
     ToggleSidebarIconRail,
     SetSidebarFlyout(Option<String>),
+    ToggleCrdsSection,
     ToggleCrdDomain(String),
+    SetCrdSearchQuery(String),
     SetSidebarPersona(SidebarPersona),
     ToggleNamespacePicker,
     SetNamespacePickerFilter(String),
@@ -2183,7 +2185,12 @@ pub struct GuiState {
     // Round 1 Shell, Tabs, Split Pane, Table, Catalog/Fleet & M2/M3 States
     pub sidebar_icon_rail: bool,
     pub sidebar_flyout_group: Option<String>,
-    pub collapsed_crd_domains: BTreeSet<String>,
+    /// Whether the sidebar Custom Resources (CRDs) section is expanded (default: `false`).
+    pub crds_section_expanded: bool,
+    /// Explicitly expanded CRD domains in the sidebar (default: empty — all domains collapsed).
+    pub expanded_crd_domains: BTreeSet<String>,
+    /// Live search filter query for sidebar CRDs; non-empty queries auto-expand matching domains.
+    pub crd_search_query: String,
     pub ns_picker_open: bool,
     pub ns_picker_filter: String,
     pub workspace_tabs: Vec<WorkspaceTab>,
@@ -2435,7 +2442,9 @@ impl GuiState {
             selected_operator_kind: None,
             sidebar_icon_rail: false,
             sidebar_flyout_group: None,
-            collapsed_crd_domains: BTreeSet::new(),
+            crds_section_expanded: false,
+            expanded_crd_domains: BTreeSet::new(),
+            crd_search_query: String::new(),
             ns_picker_open: false,
             ns_picker_filter: String::new(),
             workspace_tabs: vec![initial_tab],
