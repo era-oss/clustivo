@@ -105,33 +105,9 @@ impl DiscoveryCache {
         let printer_columns_by_gvk = fetch_crd_printer_columns(client, &discovery).await;
         let mut preferred_map = BTreeMap::new();
         let mut all_versions_map = BTreeMap::new();
+        let mut seen_preferred_group_kind: HashSet<(String, String)> = HashSet::new();
 
         for group in discovery.groups() {
-            // Index ALL served versions so `resolve_api_version_kind` honors exact served apiVersion.
-            for ver in group.versions() {
-                for (ar, caps) in group.versioned_resources(ver) {
-                    if !caps.supports_operation(verbs::LIST) && !caps.supports_operation(verbs::GET)
-                    {
-                        continue;
-                    }
-                    let kind_ref = api_resource_to_kind_ref(&ar, &caps);
-                    let key = kind_ref.canonical_key();
-                    let printer_columns = printer_columns_by_gvk
-                        .get(&key)
-                        .cloned()
-                        .unwrap_or_default();
-                    all_versions_map.insert(
-                        key,
-                        DiscoveredResource {
-                            kind_ref,
-                            api_resource: ar,
-                            capabilities: caps,
-                            printer_columns,
-                        },
-                    );
-                }
-            }
-
             for (ar, caps) in group.recommended_resources() {
                 if !caps.supports_operation(verbs::LIST) && !caps.supports_operation(verbs::GET) {
                     continue;
@@ -148,10 +124,43 @@ impl DiscoveryCache {
                     capabilities: caps,
                     printer_columns,
                 };
+                seen_preferred_group_kind
+                    .insert((entry.kind_ref.group.clone(), entry.kind_ref.kind.clone()));
                 all_versions_map
                     .entry(key.clone())
                     .or_insert_with(|| entry.clone());
                 preferred_map.insert(key, entry);
+            }
+
+            // Index ALL served versions so `resolve_api_version_kind` honors exact served
+            // apiVersion, and also surface beta/alpha-only kinds (e.g. MutatingAdmissionPolicy in
+            // admissionregistration.k8s.io/v1beta1 or VolumeAttributesClass in storage.k8s.io/v1beta1)
+            // that do not yet exist in the group's recommended `v1` version.
+            for ver in group.versions() {
+                for (ar, caps) in group.versioned_resources(ver) {
+                    if !caps.supports_operation(verbs::LIST) && !caps.supports_operation(verbs::GET)
+                    {
+                        continue;
+                    }
+                    let kind_ref = api_resource_to_kind_ref(&ar, &caps);
+                    let key = kind_ref.canonical_key();
+                    let printer_columns = printer_columns_by_gvk
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default();
+                    let entry = DiscoveredResource {
+                        kind_ref,
+                        api_resource: ar,
+                        capabilities: caps,
+                        printer_columns,
+                    };
+                    if seen_preferred_group_kind
+                        .insert((entry.kind_ref.group.clone(), entry.kind_ref.kind.clone()))
+                    {
+                        preferred_map.insert(key.clone(), entry.clone());
+                    }
+                    all_versions_map.insert(key, entry);
+                }
             }
         }
 
@@ -483,6 +492,7 @@ pub fn classify_resource_category(group: &str, kind: &str) -> ResourceCategory {
         | "node.k8s.io"
         | "events.k8s.io"
         | "admissionregistration.k8s.io"
+        | "wgpolicyk8s.io"
         | "apiextensions.k8s.io"
         | "apiregistration.k8s.io" => ResourceCategory::Cluster,
         _ => ResourceCategory::Custom,
@@ -513,10 +523,98 @@ fn well_known_short_names(group: &str, kind: &str) -> Vec<String> {
         ("networking.k8s.io", "NetworkPolicy") => &["netpol"],
         ("gateway.networking.k8s.io", "Gateway") => &["gtw", "gw"],
         ("storage.k8s.io", "StorageClass") => &["sc"],
+        ("storage.k8s.io", "VolumeAttributesClass") => &["vac"],
+        ("admissionregistration.k8s.io", "ValidatingAdmissionPolicy") => &["vap"],
+        ("admissionregistration.k8s.io", "ValidatingAdmissionPolicyBinding") => &["vapb"],
+        ("admissionregistration.k8s.io", "MutatingAdmissionPolicy") => &["map"],
+        ("admissionregistration.k8s.io", "MutatingAdmissionPolicyBinding") => &["mapb"],
+        ("wgpolicyk8s.io", "PolicyReport") => &["polr"],
+        ("wgpolicyk8s.io", "ClusterPolicyReport") => &["cpolr"],
         ("apiextensions.k8s.io", "CustomResourceDefinition") => &["crd", "crds"],
         _ => &[],
     };
     names.iter().map(|s| (*s).to_owned()).collect()
+}
+
+/// Lists cluster-scoped `VolumeAttributesClass` objects (`storage.k8s.io/v1`, falling back to
+/// `v1beta1` on `404`), returning an empty list gracefully on `403`/`404` (`F-20.5`).
+pub async fn list_volume_attributes_classes(
+    client: &Client,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    list_cluster_resource_with_version_fallback(
+        client,
+        "storage.k8s.io",
+        &["v1", "v1beta1"],
+        "VolumeAttributesClass",
+        "volumeattributesclasses",
+    )
+    .await
+}
+
+/// Lists cluster-scoped `ServiceCIDR` objects (`networking.k8s.io/v1`, falling back to `v1beta1`
+/// on `404`), returning an empty list gracefully on `403`/`404` (`F-20.5`).
+pub async fn list_service_cidrs(client: &Client) -> Result<Vec<serde_json::Value>, AppError> {
+    list_cluster_resource_with_version_fallback(
+        client,
+        "networking.k8s.io",
+        &["v1", "v1beta1"],
+        "ServiceCIDR",
+        "servicecidrs",
+    )
+    .await
+}
+
+/// Lists cluster-scoped `IPAddress` objects (`networking.k8s.io/v1`, falling back to `v1beta1`
+/// on `404`), returning an empty list gracefully on `403`/`404` (`F-20.5`).
+pub async fn list_ip_addresses(client: &Client) -> Result<Vec<serde_json::Value>, AppError> {
+    list_cluster_resource_with_version_fallback(
+        client,
+        "networking.k8s.io",
+        &["v1", "v1beta1"],
+        "IPAddress",
+        "ipaddresses",
+    )
+    .await
+}
+
+async fn list_cluster_resource_with_version_fallback(
+    client: &Client,
+    group: &str,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    for version in versions {
+        let gvk = GroupVersionKind::gvk(group, version, kind);
+        let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
+        let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+        match api.list(&ListParams::default()).await {
+            Ok(list) => {
+                let api_version = format!("{group}/{version}");
+                let mut out = Vec::with_capacity(list.items.len());
+                for obj in list.items {
+                    let mut val = serde_json::to_value(&obj)?;
+                    if let Some(map) = val.as_object_mut() {
+                        map.entry("apiVersion")
+                            .or_insert_with(|| serde_json::Value::String(api_version.clone()));
+                        map.entry("kind")
+                            .or_insert_with(|| serde_json::Value::String(kind.to_owned()));
+                    }
+                    out.push(val);
+                }
+                return Ok(out);
+            }
+            Err(kube::Error::Api(status)) if status.code == 404 => continue,
+            Err(kube::Error::Api(status)) if status.code == 403 => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(map_kube_error(
+                    &format!("list {kind} ({group}/{version})"),
+                    &err,
+                ));
+            }
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// Best-effort fetches `CustomResourceDefinition` objects using paginated `limit=50` requests

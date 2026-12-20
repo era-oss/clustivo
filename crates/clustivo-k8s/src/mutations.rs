@@ -5,13 +5,14 @@
 //! in-place Secret Base64 decode/encode patching, ServiceAccount `TokenRequest` kubeconfig export,
 //! and opt-in path-sanitized container file listing/reading.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clustivo_types::{
-    AppError, ContainerFileContent, ContainerFileEntry, DrainPdbRisk, ErrorKind, MemoryBytes,
-    NodeTaintLabelPatch, ObjectKey, ResourceKindRef,
+    AppError, ContainerFileContent, ContainerFileEntry, ContainerResizePolicy, CpuMillicores,
+    DrainPdbRisk, ErrorKind, MemoryBytes, NodeTaintLabelPatch, ObjectKey, PodContainerResizeSpec,
+    PodResizePreview, PodResizeStatus, ResourceKindRef,
 };
 pub use clustivo_types::{DrainOptions, DrainReport};
 use http::Request;
@@ -83,8 +84,17 @@ pub async fn fetch_resource_yaml(
 pub fn manifest_dependency_tier(kind: &str) -> u8 {
     match kind {
         "Namespace" | "CustomResourceDefinition" => 0,
-        "ServiceAccount" | "ClusterRole" | "Role" | "ClusterRoleBinding" | "RoleBinding"
-        | "StorageClass" | "PriorityClass" | "IngressClass" | "GatewayClass" | "DeviceClass" => 1,
+        "ServiceAccount"
+        | "ClusterRole"
+        | "Role"
+        | "ClusterRoleBinding"
+        | "RoleBinding"
+        | "StorageClass"
+        | "VolumeAttributesClass"
+        | "PriorityClass"
+        | "IngressClass"
+        | "GatewayClass"
+        | "DeviceClass" => 1,
         "ConfigMap"
         | "Secret"
         | "ResourceQuota"
@@ -105,7 +115,11 @@ pub fn manifest_dependency_tier(kind: &str) -> u8 {
         | "VerticalPodAutoscaler"
         | "PodDisruptionBudget"
         | "ValidatingWebhookConfiguration"
-        | "MutatingWebhookConfiguration" => 5,
+        | "MutatingWebhookConfiguration"
+        | "ValidatingAdmissionPolicy"
+        | "ValidatingAdmissionPolicyBinding"
+        | "MutatingAdmissionPolicy"
+        | "MutatingAdmissionPolicyBinding" => 5,
         _ => 6,
     }
 }
@@ -771,6 +785,579 @@ pub async fn resize_pvc(
         .await
         .map_err(|err| map_kube_error(&format!("resize {}", key.display_qualified()), &err))?;
     Ok(trimmed_size.to_owned())
+}
+
+/// Previews an in-place vertical Pod resize via `PATCH /api/v1/namespaces/{ns}/pods/{name}/resize?dryRun=All`
+/// (`F-20.5`, Kubernetes 1.33–1.35 `InPlacePodVerticalScaling`).
+///
+/// Validates all requested quantities, inspects each container's `spec.containers[*].resizePolicy`
+/// (`NotRequired` vs `RestartContainer`) to determine restart impact, and returns clean `before_yaml`
+/// / `after_yaml` (with `metadata.managedFields` stripped). On clusters where the `/resize`
+/// subresource is absent or disabled (`404`/`405` or feature-disabled `422`), returns
+/// `Ok(PodResizePreview { supported: false, unsupported_reason: Some(...), .. })`.
+pub async fn preview_pod_resize(
+    client: &Client,
+    key: &ObjectKey,
+    container_resizes: &[PodContainerResizeSpec],
+) -> Result<PodResizePreview, AppError> {
+    let (ns, pod_name) = validate_pod_resize_target(key)?;
+    validate_pod_container_resizes(container_resizes)?;
+
+    let pod_json = fetch_pod_raw_json(client, ns, pod_name).await?;
+    let mut before_clean = pod_json.clone();
+    strip_managed_fields_in_place(&mut before_clean);
+    let before_yaml = json_to_yaml(&before_clean)?;
+
+    let (will_restart_containers, no_restart_containers) =
+        classify_pod_resize_restart_impact(&pod_json, container_resizes);
+
+    let patch_body = build_pod_resize_patch_body(Some(&pod_json), container_resizes)?;
+    let uri = format!("/api/v1/namespaces/{ns}/pods/{pod_name}/resize?dryRun=All");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(
+            http::header::CONTENT_TYPE,
+            "application/strategic-merge-patch+json",
+        )
+        .body(patch_body)
+        .map_err(|err| {
+            AppError::internal(format!("failed to build pod resize preview request: {err}"))
+        })?;
+
+    match client.request_text(req).await {
+        Ok(resp_text) => {
+            let mut after_json: Value = serde_json::from_str(&resp_text)?;
+            let server_status_resize = extract_pod_status_resize(&after_json);
+            strip_managed_fields_in_place(&mut after_json);
+            let after_yaml = json_to_yaml(&after_json)?;
+            Ok(PodResizePreview {
+                key: key.clone(),
+                supported: true,
+                unsupported_reason: None,
+                before_yaml,
+                after_yaml,
+                will_restart_containers,
+                no_restart_containers,
+                server_status_resize,
+            })
+        }
+        Err(kube::Error::Api(status))
+            if status.code == 404
+                || status.code == 405
+                || (status.code == 422 && is_pod_resize_unsupported_message(&status.message)) =>
+        {
+            Ok(PodResizePreview {
+                key: key.clone(),
+                supported: false,
+                unsupported_reason: Some(format!(
+                    "In-place Pod vertical resize is not supported by this cluster (HTTP {}: {}). Requires Kubernetes >= 1.33 with InPlacePodVerticalScaling enabled.",
+                    status.code, status.message
+                )),
+                before_yaml: before_yaml.clone(),
+                after_yaml: before_yaml,
+                will_restart_containers,
+                no_restart_containers,
+                server_status_resize: None,
+            })
+        }
+        Err(err) => Err(map_kube_error(
+            &format!("preview pod resize {}", key.display_qualified()),
+            &err,
+        )),
+    }
+}
+
+/// Applies an in-place vertical Pod resize via live `PATCH /api/v1/namespaces/{ns}/pods/{name}/resize`
+/// (`application/strategic-merge-patch+json`) and extracts `status.resize`, `allocatedResources`,
+/// and `PodResize*` conditions from the returned Pod JSON (`F-20.5`).
+pub async fn apply_pod_resize(
+    client: &Client,
+    key: &ObjectKey,
+    container_resizes: &[PodContainerResizeSpec],
+) -> Result<PodResizeStatus, AppError> {
+    let (ns, pod_name) = validate_pod_resize_target(key)?;
+    validate_pod_container_resizes(container_resizes)?;
+
+    let existing_pod = fetch_pod_raw_json(client, ns, pod_name).await?;
+    let patch_body = build_pod_resize_patch_body(Some(&existing_pod), container_resizes)?;
+    let uri = format!("/api/v1/namespaces/{ns}/pods/{pod_name}/resize");
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(
+            http::header::CONTENT_TYPE,
+            "application/strategic-merge-patch+json",
+        )
+        .body(patch_body)
+        .map_err(|err| AppError::internal(format!("failed to build pod resize request: {err}")))?;
+
+    let resp_text = client.request_text(req).await.map_err(|err| {
+        if let kube::Error::Api(status) = &err
+            && (status.code == 404
+                || status.code == 405
+                || (status.code == 422 && is_pod_resize_unsupported_message(&status.message)))
+        {
+            return AppError::validation(format!(
+                "cluster does not support in-place Pod vertical resize (HTTP {}: {}): requires Kubernetes >= 1.33 with InPlacePodVerticalScaling enabled",
+                status.code, status.message
+            ));
+        }
+        map_kube_error(&format!("apply pod resize {}", key.display_qualified()), &err)
+    })?;
+
+    let updated_json: Value = serde_json::from_str(&resp_text)?;
+    Ok(extract_pod_resize_status(key, &updated_json))
+}
+
+/// Updates `spec.volumeAttributesClassName` on a `PersistentVolumeClaim` via JSON Merge Patch
+/// (`F-20.5`, Kubernetes 1.34 GA `VolumeAttributesClass`).
+///
+/// Validates that `class_name` is a non-empty RFC 1123 DNS label and returns clear guidance if
+/// the cluster or CSI driver does not support `VolumeAttributesClass`.
+pub async fn update_pvc_volume_attributes_class(
+    client: &Client,
+    key: &ObjectKey,
+    class_name: &str,
+) -> Result<(), AppError> {
+    if key.kind.kind != "PersistentVolumeClaim" {
+        return Err(AppError::validation(format!(
+            "update_pvc_volume_attributes_class only supports PersistentVolumeClaim, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::validation("update_pvc_volume_attributes_class requires a namespace")
+        })?;
+    validate_rfc1123_dns_label("namespace", ns)?;
+    validate_rfc1123_dns_subdomain("pvc", &key.name)?;
+
+    let trimmed_class = class_name.trim();
+    validate_rfc1123_dns_label("volumeAttributesClassName", trimmed_class)?;
+
+    let uri = format!(
+        "/api/v1/namespaces/{ns}/persistentvolumeclaims/{}",
+        key.name
+    );
+    let patch_body = serde_json::to_vec(&json!({
+        "spec": {
+            "volumeAttributesClassName": trimmed_class
+        }
+    }))?;
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&uri)
+        .header(http::header::CONTENT_TYPE, "application/merge-patch+json")
+        .body(patch_body)
+        .map_err(|err| {
+            AppError::internal(format!(
+                "failed to build PVC VolumeAttributesClass patch request: {err}"
+            ))
+        })?;
+
+    client.request_text(req).await.map_err(|err| {
+        if let kube::Error::Api(status) = &err
+            && matches!(status.code, 400 | 404 | 422)
+            && is_volume_attributes_class_unsupported_message(&status.message)
+        {
+            return AppError::validation(format!(
+                "cluster does not support VolumeAttributesClass updates (HTTP {}: {}): requires Kubernetes >= 1.31 with VolumeAttributesClass enabled and a compatible CSI driver",
+                status.code, status.message
+            ));
+        }
+        map_kube_error(
+            &format!(
+                "update VolumeAttributesClass on {}",
+                key.display_qualified()
+            ),
+            &err,
+        )
+    })?;
+    Ok(())
+}
+
+fn validate_pod_resize_target(key: &ObjectKey) -> Result<(&str, &str), AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "in-place pod resize only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("in-place pod resize requires a namespace"))?;
+    validate_rfc1123_dns_label("namespace", ns)?;
+    validate_rfc1123_dns_subdomain("pod", &key.name)?;
+    Ok((ns, key.name.as_str()))
+}
+
+fn validate_pod_container_resizes(
+    container_resizes: &[PodContainerResizeSpec],
+) -> Result<(), AppError> {
+    if container_resizes.is_empty() {
+        return Err(AppError::validation(
+            "in-place pod resize requires at least one container resize specification",
+        ));
+    }
+    let mut seen = HashSet::with_capacity(container_resizes.len());
+    for spec in container_resizes {
+        let name = spec.container_name.trim();
+        if name.is_empty() {
+            return Err(AppError::validation(
+                "container_name in PodContainerResizeSpec must not be empty",
+            ));
+        }
+        if !seen.insert(name.to_owned()) {
+            return Err(AppError::validation(format!(
+                "duplicate container `{name}` in PodContainerResizeSpec list"
+            )));
+        }
+        let mut any_field = false;
+        if let Some(ref cpu_req) = spec.cpu_request {
+            let trimmed = cpu_req.trim();
+            CpuMillicores::parse_k8s(trimmed).map_err(|err| {
+                AppError::validation(format!(
+                    "invalid cpu_request `{trimmed}` for container `{name}`: {err}"
+                ))
+            })?;
+            any_field = true;
+        }
+        if let Some(ref cpu_lim) = spec.cpu_limit {
+            let trimmed = cpu_lim.trim();
+            CpuMillicores::parse_k8s(trimmed).map_err(|err| {
+                AppError::validation(format!(
+                    "invalid cpu_limit `{trimmed}` for container `{name}`: {err}"
+                ))
+            })?;
+            any_field = true;
+        }
+        if let Some(ref mem_req) = spec.memory_request {
+            let trimmed = mem_req.trim();
+            MemoryBytes::parse_k8s(trimmed).map_err(|err| {
+                AppError::validation(format!(
+                    "invalid memory_request `{trimmed}` for container `{name}`: {err}"
+                ))
+            })?;
+            any_field = true;
+        }
+        if let Some(ref mem_lim) = spec.memory_limit {
+            let trimmed = mem_lim.trim();
+            MemoryBytes::parse_k8s(trimmed).map_err(|err| {
+                AppError::validation(format!(
+                    "invalid memory_limit `{trimmed}` for container `{name}`: {err}"
+                ))
+            })?;
+            any_field = true;
+        }
+        if !any_field {
+            return Err(AppError::validation(format!(
+                "container `{name}` must specify at least one CPU or memory request/limit to resize"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn fetch_pod_raw_json(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+) -> Result<Value, AppError> {
+    let uri = format!("/api/v1/namespaces/{namespace}/pods/{pod_name}");
+    let req = Request::builder()
+        .method("GET")
+        .uri(&uri)
+        .body(Vec::new())
+        .map_err(|err| AppError::internal(format!("failed to build Pod GET request: {err}")))?;
+    let body = client
+        .request_text(req)
+        .await
+        .map_err(|err| map_kube_error(&format!("get pod {namespace}/{pod_name}"), &err))?;
+    Ok(serde_json::from_str(&body)?)
+}
+
+fn find_pod_container<'a>(pod_json: &'a Value, name: &str) -> Option<(&'a Value, bool)> {
+    if let Some(containers) = pod_json
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        && let Some(found) = containers
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some(name))
+    {
+        return Some((found, false));
+    }
+    if let Some(init_containers) = pod_json
+        .pointer("/spec/initContainers")
+        .and_then(Value::as_array)
+        && let Some(found) = init_containers
+            .iter()
+            .find(|c| c.get("name").and_then(Value::as_str) == Some(name))
+    {
+        return Some((found, true));
+    }
+    None
+}
+
+fn extract_container_resize_policy(
+    container_json: &Value,
+    resource_name: &str,
+) -> Option<ContainerResizePolicy> {
+    let policies = container_json
+        .get("resizePolicy")
+        .and_then(Value::as_array)?;
+    for policy in policies {
+        let res = policy.get("resourceName").and_then(Value::as_str)?;
+        if res.eq_ignore_ascii_case(resource_name) {
+            return match policy.get("restartPolicy").and_then(Value::as_str) {
+                Some("RestartContainer") => Some(ContainerResizePolicy::RestartContainer),
+                Some(_) => Some(ContainerResizePolicy::NotRequired),
+                None => None,
+            };
+        }
+    }
+    None
+}
+
+fn classify_pod_resize_restart_impact(
+    pod_json: &Value,
+    container_resizes: &[PodContainerResizeSpec],
+) -> (Vec<String>, Vec<String>) {
+    let mut will_restart = Vec::new();
+    let mut no_restart = Vec::new();
+
+    for spec in container_resizes {
+        let name = spec.container_name.trim();
+        let container_opt = find_pod_container(pod_json, name).map(|(c, _)| c);
+        let cpu_policy = container_opt
+            .and_then(|c| extract_container_resize_policy(c, "cpu"))
+            .unwrap_or(spec.cpu_restart_policy);
+        let mem_policy = container_opt
+            .and_then(|c| extract_container_resize_policy(c, "memory"))
+            .unwrap_or(spec.memory_restart_policy);
+
+        let changes_cpu = spec.cpu_request.is_some() || spec.cpu_limit.is_some();
+        let changes_mem = spec.memory_request.is_some() || spec.memory_limit.is_some();
+        let restarts = (changes_cpu && cpu_policy == ContainerResizePolicy::RestartContainer)
+            || (changes_mem && mem_policy == ContainerResizePolicy::RestartContainer);
+
+        if restarts {
+            will_restart.push(name.to_owned());
+        } else {
+            no_restart.push(name.to_owned());
+        }
+    }
+    (will_restart, no_restart)
+}
+
+fn build_pod_resize_patch_body(
+    pod_json: Option<&Value>,
+    container_resizes: &[PodContainerResizeSpec],
+) -> Result<Vec<u8>, AppError> {
+    let mut main_containers = Vec::new();
+    let mut init_containers = Vec::new();
+
+    for spec in container_resizes {
+        let name = spec.container_name.trim();
+        let mut requests = Map::new();
+        if let Some(ref cpu) = spec.cpu_request {
+            requests.insert("cpu".to_owned(), Value::String(cpu.trim().to_owned()));
+        }
+        if let Some(ref mem) = spec.memory_request {
+            requests.insert("memory".to_owned(), Value::String(mem.trim().to_owned()));
+        }
+
+        let mut limits = Map::new();
+        if let Some(ref cpu) = spec.cpu_limit {
+            limits.insert("cpu".to_owned(), Value::String(cpu.trim().to_owned()));
+        }
+        if let Some(ref mem) = spec.memory_limit {
+            limits.insert("memory".to_owned(), Value::String(mem.trim().to_owned()));
+        }
+
+        let mut resources = Map::new();
+        if !requests.is_empty() {
+            resources.insert("requests".to_owned(), Value::Object(requests));
+        }
+        if !limits.is_empty() {
+            resources.insert("limits".to_owned(), Value::Object(limits));
+        }
+
+        let entry = json!({
+            "name": name,
+            "resources": Value::Object(resources)
+        });
+
+        let is_init = pod_json
+            .and_then(|pod| find_pod_container(pod, name))
+            .is_some_and(|(_, init)| init);
+        if is_init {
+            init_containers.push(entry);
+        } else {
+            main_containers.push(entry);
+        }
+    }
+
+    let mut spec_map = Map::new();
+    if !main_containers.is_empty() {
+        spec_map.insert("containers".to_owned(), Value::Array(main_containers));
+    }
+    if !init_containers.is_empty() {
+        spec_map.insert("initContainers".to_owned(), Value::Array(init_containers));
+    }
+    Ok(serde_json::to_vec(
+        &json!({ "spec": Value::Object(spec_map) }),
+    )?)
+}
+
+fn is_pod_resize_unsupported_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("inplacepodverticalscaling")
+        || lower.contains("feature")
+        || lower.contains("disabled")
+        || lower.contains("not enabled")
+        || lower.contains("unsupported")
+        || lower.contains("subresource")
+        || lower.contains("pod updates may not change")
+        || lower.contains("immutable")
+}
+
+fn is_volume_attributes_class_unsupported_message(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("volumeattributesclass")
+        || lower.contains("unknown field")
+        || lower.contains("strict decoding")
+        || lower.contains("feature")
+        || lower.contains("disabled")
+        || lower.contains("not enabled")
+        || lower.contains("unsupported")
+        || lower.contains("immutable")
+}
+
+fn extract_pod_status_resize(pod_json: &Value) -> Option<String> {
+    if let Some(s) = pod_json
+        .pointer("/status/resize")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        return Some(s.trim().to_owned());
+    }
+    let conditions = pod_json
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)?;
+    for cond in conditions {
+        let cond_type = cond.get("type").and_then(Value::as_str).unwrap_or_default();
+        let cond_status = cond
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !cond_status.eq_ignore_ascii_case("true") {
+            continue;
+        }
+        if cond_type == "PodResizeInProgress" {
+            return Some("InProgress".to_owned());
+        }
+        if cond_type == "PodResizePending" {
+            let reason = cond
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|r| !r.trim().is_empty())
+                .unwrap_or("Proposed");
+            return Some(reason.to_owned());
+        }
+    }
+    None
+}
+
+fn extract_pod_resize_status(key: &ObjectKey, pod_json: &Value) -> PodResizeStatus {
+    let status_resize = extract_pod_status_resize(pod_json);
+    let mut allocated_resources: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+    // Handle direct `status.allocatedResources` map (either container->resources or flat resource->qty).
+    if let Some(alloc_obj) = pod_json
+        .pointer("/status/allocatedResources")
+        .and_then(Value::as_object)
+    {
+        for (k, v) in alloc_obj {
+            if let Some(nested) = v.as_object() {
+                let entry = allocated_resources.entry(k.clone()).or_default();
+                for (rk, rv) in nested {
+                    if let Some(qty) = rv.as_str() {
+                        entry.insert(rk.clone(), qty.to_owned());
+                    }
+                }
+            } else if let Some(qty) = v.as_str() {
+                allocated_resources
+                    .entry("_pod".to_owned())
+                    .or_default()
+                    .insert(k.clone(), qty.to_owned());
+            }
+        }
+    }
+
+    // Extract standard K8s 1.33-1.35 `status.containerStatuses[*].allocatedResources`
+    // and `status.initContainerStatuses[*].allocatedResources`.
+    for ptr in ["/status/containerStatuses", "/status/initContainerStatuses"] {
+        if let Some(statuses) = pod_json.pointer(ptr).and_then(Value::as_array) {
+            for st in statuses {
+                let Some(cname) = st.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(alloc) = st.get("allocatedResources").and_then(Value::as_object) {
+                    let entry = allocated_resources.entry(cname.to_owned()).or_default();
+                    for (rk, rv) in alloc {
+                        if let Some(qty) = rv.as_str() {
+                            entry.insert(rk.clone(), qty.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut conditions = Vec::new();
+    if let Some(cond_list) = pod_json
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+    {
+        for cond in cond_list {
+            let cond_type = cond.get("type").and_then(Value::as_str).unwrap_or_default();
+            if !cond_type.starts_with("PodResize") {
+                continue;
+            }
+            let cond_status = cond
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown");
+            let reason = cond
+                .get("reason")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let message = cond
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let formatted = match (reason, message) {
+                (Some(r), Some(m)) => format!("{cond_type}={cond_status} ({r}): {m}"),
+                (Some(r), None) => format!("{cond_type}={cond_status} ({r})"),
+                (None, Some(m)) => format!("{cond_type}={cond_status}: {m}"),
+                (None, None) => format!("{cond_type}={cond_status}"),
+            };
+            conditions.push(formatted);
+        }
+    }
+
+    PodResizeStatus {
+        key: key.clone(),
+        status_resize,
+        allocated_resources,
+        conditions,
+    }
 }
 
 /// Marks `key` as the cluster's default `IngressClass`, clearing
@@ -1784,6 +2371,10 @@ fn resolve_manifest_api_resource(
             | "MutatingWebhookConfiguration"
             | "ValidatingAdmissionPolicy"
             | "ValidatingAdmissionPolicyBinding"
+            | "MutatingAdmissionPolicy"
+            | "MutatingAdmissionPolicyBinding"
+            | "VolumeAttributesClass"
+            | "ClusterPolicyReport"
             | "RuntimeClass"
             | "VolumeAttachment"
             | "CSIDriver"

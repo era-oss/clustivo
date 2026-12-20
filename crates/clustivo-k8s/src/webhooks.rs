@@ -1,29 +1,68 @@
-//! Admission Webhook & `ValidatingAdmissionPolicy` fetcher (`F-05.8`).
+//! Admission Webhook, `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, and
+//! `wgpolicyk8s.io/v1alpha2` Policy Report / Gatekeeper Constraint fetchers (`F-05.8`, `F-20.3`).
 //!
-//! Fetches `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`, and
-//! `ValidatingAdmissionPolicy` objects from `admissionregistration.k8s.io` while gracefully
-//! tolerating `403`/`404` on older clusters or restricted RBAC roles where
-//! `ValidatingAdmissionPolicy` is unsupported.
+//! Fetches `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`,
+//! `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, `MutatingAdmissionPolicyBinding`,
+//! `PolicyReport`, `ClusterPolicyReport`, and optional discovered Gatekeeper constraints while
+//! gracefully tolerating `403`/`404` on older clusters or restricted RBAC roles.
 
 use clustivo_types::AppError;
 use kube::Client;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams};
-use kube::discovery::ApiResource;
+use kube::discovery::{ApiResource, verbs};
 use serde_json::Value;
 
+use crate::discovery::DiscoveryCache;
 use crate::error::map_kube_error;
 
-/// Snapshot of admission control configurations fetched from a live Kubernetes cluster (`F-05.8`).
+/// Snapshot of admission control configurations fetched from a live Kubernetes cluster
+/// (`F-05.8`, `F-20.3`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AdmissionWebhookSnapshot {
     pub mutating_webhooks: Vec<Value>,
     pub validating_webhooks: Vec<Value>,
     pub validating_admission_policies: Vec<Value>,
+    pub mutating_admission_policies: Vec<Value>,
+    pub mutating_admission_policy_bindings: Vec<Value>,
     /// `true` when `ValidatingAdmissionPolicy` returned `403` or `404` (e.g. Kubernetes < 1.30
     /// or RBAC without policy read permission).
     pub vap_unavailable: bool,
+    /// `true` when `MutatingAdmissionPolicy` returned `403` or `404` (e.g. Kubernetes < 1.32
+    /// or beta/alpha feature gate disabled).
+    pub map_unavailable: bool,
     /// Non-fatal warnings recorded when individual admission APIs returned `403`/`404`.
     pub warnings: Vec<String>,
+}
+
+/// Snapshot of raw policy reports (`wgpolicyk8s.io/v1alpha2` `PolicyReport`,
+/// `ClusterPolicyReport`) and optional Gatekeeper `constraints.gatekeeper.sh/*` objects fetched
+/// from a live Kubernetes cluster (`F-20.3`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolicyReportFetchSnapshot {
+    pub policy_reports: Vec<Value>,
+    pub cluster_policy_reports: Vec<Value>,
+    pub gatekeeper_constraints: Vec<Value>,
+    /// `true` when both `PolicyReport` and `ClusterPolicyReport` returned `403`/`404`.
+    pub policy_reports_unavailable: bool,
+    /// Non-fatal warnings recorded when individual policy report APIs returned `403`/`404`.
+    pub warnings: Vec<String>,
+}
+
+impl PolicyReportFetchSnapshot {
+    /// Returns all fetched policy report and Gatekeeper constraint JSON objects concatenated in
+    /// deterministic order (`policy_reports`, `cluster_policy_reports`, `gatekeeper_constraints`).
+    #[must_use]
+    pub fn all_raw_reports(&self) -> Vec<Value> {
+        let mut out = Vec::with_capacity(
+            self.policy_reports.len()
+                + self.cluster_policy_reports.len()
+                + self.gatekeeper_constraints.len(),
+        );
+        out.extend(self.policy_reports.iter().cloned());
+        out.extend(self.cluster_policy_reports.iter().cloned());
+        out.extend(self.gatekeeper_constraints.iter().cloned());
+        out
+    }
 }
 
 /// Fetches all cluster-scoped `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`,
@@ -105,7 +144,229 @@ pub async fn fetch_admission_webhooks(
         }
     }
 
+    match list_admission_resource_with_fallback(
+        client,
+        &["v1beta1", "v1alpha1"],
+        "MutatingAdmissionPolicy",
+        "mutatingadmissionpolicies",
+    )
+    .await?
+    {
+        ResourceListOutcome::Items(items) => {
+            snapshot.mutating_admission_policies = items;
+        }
+        ResourceListOutcome::Forbidden(msg) => {
+            snapshot.map_unavailable = true;
+            snapshot.warnings.push(msg);
+        }
+        ResourceListOutcome::NotFound => {
+            snapshot.map_unavailable = true;
+            snapshot.warnings.push(
+                "MutatingAdmissionPolicy API (admissionregistration.k8s.io/v1beta1, v1alpha1) is not served by this cluster"
+                    .to_owned(),
+            );
+        }
+    }
+
+    match list_admission_resource_with_fallback(
+        client,
+        &["v1beta1", "v1alpha1"],
+        "MutatingAdmissionPolicyBinding",
+        "mutatingadmissionpolicybindings",
+    )
+    .await?
+    {
+        ResourceListOutcome::Items(items) => {
+            snapshot.mutating_admission_policy_bindings = items;
+        }
+        ResourceListOutcome::Forbidden(msg) => {
+            snapshot.warnings.push(msg);
+        }
+        ResourceListOutcome::NotFound => {
+            snapshot.warnings.push(
+                "MutatingAdmissionPolicyBinding API (admissionregistration.k8s.io/v1beta1, v1alpha1) is not served by this cluster"
+                    .to_owned(),
+            );
+        }
+    }
+
     Ok(snapshot)
+}
+
+/// Lists `wgpolicyk8s.io/v1alpha2` `PolicyReport` (optionally scoped to `namespace`),
+/// `ClusterPolicyReport`, and optional discovered `constraints.gatekeeper.sh/*` objects (`F-20.3`).
+///
+/// Degrades gracefully on `403`/`404` by recording non-fatal warnings without failing the fetch,
+/// while propagating authentication (`401`) and transport errors.
+pub async fn fetch_policy_reports(
+    client: &Client,
+    discovery: Option<&DiscoveryCache>,
+    namespace: Option<&str>,
+) -> Result<PolicyReportFetchSnapshot, AppError> {
+    let mut snapshot = PolicyReportFetchSnapshot::default();
+    let ns_scope = namespace.map(str::trim).filter(|s| !s.is_empty());
+
+    let mut namespaced_unavailable = false;
+    match list_dynamic_resource(
+        client,
+        "wgpolicyk8s.io",
+        "v1alpha2",
+        "PolicyReport",
+        "policyreports",
+        ns_scope,
+    )
+    .await?
+    {
+        ResourceListOutcome::Items(items) => {
+            snapshot.policy_reports = items;
+        }
+        ResourceListOutcome::Forbidden(msg) => {
+            namespaced_unavailable = true;
+            snapshot.warnings.push(msg);
+        }
+        ResourceListOutcome::NotFound => {
+            namespaced_unavailable = true;
+            snapshot.warnings.push(
+                "PolicyReport API (wgpolicyk8s.io/v1alpha2) is not installed on this cluster"
+                    .to_owned(),
+            );
+        }
+    }
+
+    let mut cluster_unavailable = false;
+    match list_dynamic_resource(
+        client,
+        "wgpolicyk8s.io",
+        "v1alpha2",
+        "ClusterPolicyReport",
+        "clusterpolicyreports",
+        None,
+    )
+    .await?
+    {
+        ResourceListOutcome::Items(items) => {
+            snapshot.cluster_policy_reports = items;
+        }
+        ResourceListOutcome::Forbidden(msg) => {
+            cluster_unavailable = true;
+            snapshot.warnings.push(msg);
+        }
+        ResourceListOutcome::NotFound => {
+            cluster_unavailable = true;
+            snapshot.warnings.push(
+                "ClusterPolicyReport API (wgpolicyk8s.io/v1alpha2) is not installed on this cluster"
+                    .to_owned(),
+            );
+        }
+    }
+
+    snapshot.policy_reports_unavailable = namespaced_unavailable && cluster_unavailable;
+
+    if let Some(disc) = discovery {
+        let gatekeeper_kinds: Vec<_> = disc
+            .list_discovered_resources()
+            .into_iter()
+            .filter(|res| {
+                res.kind_ref.group == "constraints.gatekeeper.sh"
+                    && res.capabilities.supports_operation(verbs::LIST)
+            })
+            .collect();
+
+        for res in gatekeeper_kinds {
+            match list_dynamic_resource(
+                client,
+                &res.kind_ref.group,
+                &res.kind_ref.version,
+                &res.kind_ref.kind,
+                &res.kind_ref.plural,
+                None,
+            )
+            .await?
+            {
+                ResourceListOutcome::Items(items) => {
+                    snapshot.gatekeeper_constraints.extend(items);
+                }
+                ResourceListOutcome::Forbidden(msg) => {
+                    snapshot.warnings.push(msg);
+                }
+                ResourceListOutcome::NotFound => {}
+            }
+        }
+    }
+
+    Ok(snapshot)
+}
+
+async fn list_admission_resource_with_fallback(
+    client: &Client,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+) -> Result<ResourceListOutcome, AppError> {
+    let mut last_forbidden: Option<String> = None;
+    for version in versions {
+        match list_admission_resource_strict_404(client, version, kind, plural).await? {
+            ResourceListOutcome::Items(items) => return Ok(ResourceListOutcome::Items(items)),
+            ResourceListOutcome::Forbidden(msg) => {
+                last_forbidden = Some(msg);
+            }
+            ResourceListOutcome::NotFound => continue,
+        }
+    }
+    if let Some(msg) = last_forbidden {
+        Ok(ResourceListOutcome::Forbidden(msg))
+    } else {
+        Ok(ResourceListOutcome::NotFound)
+    }
+}
+
+async fn list_dynamic_resource(
+    client: &Client,
+    group: &str,
+    version: &str,
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+) -> Result<ResourceListOutcome, AppError> {
+    let gvk = GroupVersionKind::gvk(group, version, kind);
+    let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
+    let api: Api<DynamicObject> = match namespace {
+        Some(ns) => Api::namespaced_with(client.clone(), ns, &ar),
+        None => Api::all_with(client.clone(), &ar),
+    };
+
+    match api.list(&ListParams::default()).await {
+        Ok(list) => {
+            let api_version = if group.is_empty() {
+                version.to_owned()
+            } else {
+                format!("{group}/{version}")
+            };
+            let mut items = Vec::with_capacity(list.items.len());
+            for obj in list.items {
+                let mut val = serde_json::to_value(&obj)?;
+                if let Some(map) = val.as_object_mut() {
+                    map.entry("apiVersion")
+                        .or_insert_with(|| Value::String(api_version.clone()));
+                    map.entry("kind")
+                        .or_insert_with(|| Value::String(kind.to_owned()));
+                }
+                items.push(val);
+            }
+            Ok(ResourceListOutcome::Items(items))
+        }
+        Err(kube::Error::Api(status)) if status.code == 404 => Ok(ResourceListOutcome::NotFound),
+        Err(kube::Error::Api(status)) if status.code == 403 => {
+            Ok(ResourceListOutcome::Forbidden(format!(
+                "RBAC denied listing {kind} ({group}/{version}): {}",
+                status.message
+            )))
+        }
+        Err(err) => Err(map_kube_error(
+            &format!("list {kind} ({group}/{version})"),
+            &err,
+        )),
+    }
 }
 
 enum ResourceListOutcome {

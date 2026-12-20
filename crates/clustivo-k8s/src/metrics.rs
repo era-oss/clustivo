@@ -412,6 +412,44 @@ impl MetricsClient {
     ) -> Result<Vec<TrafficEdgeMetric>, AppError> {
         promql_hubble_istio_edges(client, service, namespace).await
     }
+
+    /// Queries PVC disk capacity, used bytes, available bytes, and inode usage % from in-cluster
+    /// Prometheus `kubelet_volume_stats_*` metrics (`F-20.7`).
+    ///
+    /// Returns `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)` rows.
+    pub async fn fetch_prometheus_volume_stats(
+        &self,
+        client: &Client,
+        service: &DiscoveredPrometheusService,
+        namespace: Option<&str>,
+    ) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
+        fetch_prometheus_volume_stats(client, service, namespace).await
+    }
+}
+
+/// Scrapes kubelet `GET /api/v1/nodes/{node_name}/proxy/stats/summary` for node filesystem and
+/// per-PVC volume byte/inode stats (`F-04.4`, `F-10.5`, `F-20.7`).
+pub async fn fetch_kubelet_stats_summary(
+    client: &Client,
+    cluster_id: &ClusterId,
+    node_name: &str,
+) -> Result<KubeletNodeStats, AppError> {
+    MetricsClient::new()
+        .fetch_kubelet_node_stats(client, cluster_id, node_name)
+        .await
+}
+
+/// Prometheus PVC volume usage tuple `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)`
+/// matching `clustivo_analysis::compute_pvc_disk_usage` (`F-20.7`).
+pub type PrometheusVolumeStatTuple = (String, String, u64, u64, Option<f64>);
+
+/// PromQL query bundle for PVC volume byte & inode statistics (`df-pv`, `F-20.7`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PvcVolumePromqlQueries {
+    pub capacity_bytes: String,
+    pub used_bytes: String,
+    pub available_bytes: String,
+    pub inodes_used_percent: String,
 }
 
 /// Combined CPU CFS throttling percentage and OOMKill container event series (`F-10.5`).
@@ -800,6 +838,28 @@ impl ExternalPrometheusClient {
             Some(&istio_lat),
         )
     }
+
+    /// Queries PVC volume capacity, used bytes, available bytes, and inode usage % from an
+    /// external Prometheus / Mimir / Thanos endpoint (`df-pv`, `F-20.7`).
+    ///
+    /// Returns `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)` rows.
+    pub async fn fetch_prometheus_volume_stats(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
+        let q = build_pvc_volume_stats_promql(namespace);
+        let cap_json = self.query_instant_raw(&q.capacity_bytes).await?;
+        let used_json = self.query_instant_raw(&q.used_bytes).await?;
+        let avail_json = self.query_instant_raw(&q.available_bytes).await?;
+        let inodes_json = self.query_instant_raw(&q.inodes_used_percent).await?;
+
+        parse_prometheus_volume_stats(
+            Some(&cap_json),
+            Some(&used_json),
+            Some(&avail_json),
+            Some(&inodes_json),
+        )
+    }
 }
 
 /// Builds PromQL queries for NVIDIA `dcgm-exporter` GPU utilization (`DCGM_FI_DEV_GPU_UTIL`),
@@ -930,6 +990,154 @@ async fn execute_prom_instant_query(
         .finish();
     let uri = format!("{base_path}/api/v1/query?{encoded}");
     execute_prom_proxy_get(client, &uri, service.tenant_org_id.as_deref()).await
+}
+
+/// Builds PromQL queries for PVC capacity, used bytes, available bytes, and inode utilization %
+/// (`kubelet_volume_stats_*`, `F-20.7`).
+#[must_use]
+pub fn build_pvc_volume_stats_promql(namespace: Option<&str>) -> PvcVolumePromqlQueries {
+    let filter = build_selector_filters(namespace, None, None);
+    PvcVolumePromqlQueries {
+        capacity_bytes: format!(
+            "max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_capacity_bytes{{{filter}}})"
+        ),
+        used_bytes: format!(
+            "max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_used_bytes{{{filter}}})"
+        ),
+        available_bytes: format!(
+            "max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_available_bytes{{{filter}}})"
+        ),
+        inodes_used_percent: format!(
+            "100 * max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_inodes_used{{{filter}}}) / max by (namespace, persistentvolumeclaim) (kubelet_volume_stats_inodes{{{filter}}} > 0)"
+        ),
+    }
+}
+
+/// Queries in-cluster Prometheus via Kubernetes API Service Proxy for `kubelet_volume_stats_*`
+/// PVC capacity, used bytes, available bytes, and inode utilization % (`F-20.7`).
+///
+/// Returns `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)` rows matching
+/// `clustivo_analysis::compute_pvc_disk_usage`.
+pub async fn fetch_prometheus_volume_stats(
+    client: &Client,
+    prom_endpoint: &DiscoveredPrometheusService,
+    namespace: Option<&str>,
+) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
+    let q = build_pvc_volume_stats_promql(namespace);
+    let cap_json = execute_prom_instant_query(client, prom_endpoint, &q.capacity_bytes).await?;
+    let used_json = execute_prom_instant_query(client, prom_endpoint, &q.used_bytes).await?;
+    let avail_json = execute_prom_instant_query(client, prom_endpoint, &q.available_bytes).await?;
+    let inodes_json =
+        execute_prom_instant_query(client, prom_endpoint, &q.inodes_used_percent).await?;
+
+    parse_prometheus_volume_stats(
+        Some(&cap_json),
+        Some(&used_json),
+        Some(&avail_json),
+        Some(&inodes_json),
+    )
+}
+
+#[derive(Default)]
+struct RawPvcVolumeAccum {
+    capacity_bytes: Option<u64>,
+    used_bytes: Option<u64>,
+    available_bytes: Option<u64>,
+    inodes_used_percent: Option<f64>,
+}
+
+/// Parses raw Prometheus `/api/v1/query` vector JSON responses for `kubelet_volume_stats_*`
+/// into deterministically sorted `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)`
+/// tuples (`F-20.7`).
+pub fn parse_prometheus_volume_stats(
+    capacity_json: Option<&str>,
+    used_json: Option<&str>,
+    available_json: Option<&str>,
+    inodes_pct_json: Option<&str>,
+) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
+    let mut by_pvc: BTreeMap<(String, String), RawPvcVolumeAccum> = BTreeMap::new();
+
+    let extract_key = |labels: &BTreeMap<String, String>| -> Option<(String, String)> {
+        let pvc = non_empty_label(labels, &["persistentvolumeclaim", "pvc"])?;
+        let ns = non_empty_label(labels, &["namespace", "exported_namespace"])
+            .unwrap_or_else(|| "default".to_owned());
+        Some((ns, pvc))
+    };
+
+    let sample_to_u64 = |val: f64| -> Option<u64> {
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        let rounded = val.round();
+        if rounded >= 18_446_744_073_709_551_616.0 {
+            return Some(u64::MAX);
+        }
+        Some(rounded as u64)
+    };
+
+    if let Some(body) = capacity_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let (Some(key), Some(bytes)) =
+                (extract_key(&sample.labels), sample_to_u64(sample.value))
+            {
+                let entry = by_pvc.entry(key).or_default();
+                entry.capacity_bytes =
+                    Some(entry.capacity_bytes.map_or(bytes, |prev| prev.max(bytes)));
+            }
+        }
+    }
+    if let Some(body) = used_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let (Some(key), Some(bytes)) =
+                (extract_key(&sample.labels), sample_to_u64(sample.value))
+            {
+                let entry = by_pvc.entry(key).or_default();
+                entry.used_bytes = Some(entry.used_bytes.map_or(bytes, |prev| prev.max(bytes)));
+            }
+        }
+    }
+    if let Some(body) = available_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let (Some(key), Some(bytes)) =
+                (extract_key(&sample.labels), sample_to_u64(sample.value))
+            {
+                let entry = by_pvc.entry(key).or_default();
+                entry.available_bytes =
+                    Some(entry.available_bytes.map_or(bytes, |prev| prev.max(bytes)));
+            }
+        }
+    }
+    if let Some(body) = inodes_pct_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some(key) = extract_key(&sample.labels)
+                && sample.value.is_finite()
+                && sample.value >= 0.0
+            {
+                let clamped = sample.value.clamp(0.0, 100.0);
+                let entry = by_pvc.entry(key).or_default();
+                entry.inodes_used_percent = Some(
+                    entry
+                        .inodes_used_percent
+                        .map_or(clamped, |prev| prev.max(clamped)),
+                );
+            }
+        }
+    }
+
+    let mut rows = Vec::with_capacity(by_pvc.len());
+    for ((ns, pvc), acc) in by_pvc {
+        let capacity_bytes = acc.capacity_bytes.unwrap_or_else(|| {
+            acc.used_bytes
+                .unwrap_or(0)
+                .saturating_add(acc.available_bytes.unwrap_or(0))
+        });
+        let used_bytes = acc.used_bytes.unwrap_or_else(|| {
+            acc.available_bytes
+                .map_or(0, |avail| capacity_bytes.saturating_sub(avail))
+        });
+        rows.push((ns, pvc, capacity_bytes, used_bytes, acc.inodes_used_percent));
+    }
+    Ok(rows)
 }
 
 type EdgeKey = (Option<String>, String, Option<String>, String);
@@ -1758,8 +1966,12 @@ pub fn parse_kubelet_stats_summary(
                     .get("availableBytes")
                     .and_then(Value::as_u64)
                     .unwrap_or_else(|| capacity_bytes.saturating_sub(used_bytes));
-                let inodes_used = vol.get("inodesUsed").and_then(Value::as_u64);
                 let inodes_total = vol.get("inodes").and_then(Value::as_u64);
+                let inodes_used = vol.get("inodesUsed").and_then(Value::as_u64).or_else(|| {
+                    let total = inodes_total?;
+                    let free = vol.get("inodesFree").and_then(Value::as_u64)?;
+                    Some(total.saturating_sub(free))
+                });
 
                 volumes.push(KubeletVolumeStat {
                     pvc_name: pvc_name.to_owned(),

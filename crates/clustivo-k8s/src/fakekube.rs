@@ -76,6 +76,12 @@ struct FakeKubeState {
     recorded_exec_resizes: Vec<Value>,
     /// Optional HTTP error code override for `ValidatingAdmissionPolicy` endpoints (e.g. 404/403).
     vap_status_override: Option<u16>,
+    /// Optional HTTP error code override for `MutatingAdmissionPolicy` / `MutatingAdmissionPolicyBinding`.
+    map_status_override: Option<u16>,
+    /// Optional HTTP error code override for `wgpolicyk8s.io/*` policy report endpoints.
+    policy_reports_status_override: Option<u16>,
+    /// Optional HTTP error code + message override for `PATCH .../pods/{name}/resize`.
+    pod_resize_status_override: Option<(u16, Option<String>)>,
     /// Optional per-path HTTP status code overrides (e.g. `"/api/v1/namespaces"` -> `403`).
     path_status_overrides: HashMap<String, u16>,
     /// Monotonic resourceVersion counter.
@@ -402,6 +408,40 @@ impl FakeKubeServer {
     pub fn set_vap_status_code(&self, code: Option<u16>) {
         if let Ok(mut guard) = self.state.write() {
             guard.vap_status_override = code;
+        }
+    }
+
+    /// Configures an optional HTTP status code (e.g. `Some(404)` or `Some(403)`) returned for
+    /// `MutatingAdmissionPolicy` and `MutatingAdmissionPolicyBinding` requests.
+    pub fn set_map_status_code(&self, code: Option<u16>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.map_status_override = code;
+        }
+    }
+
+    /// Configures an optional HTTP status code (e.g. `Some(404)` or `Some(403)`) returned for
+    /// `wgpolicyk8s.io/v1alpha2` `PolicyReport` and `ClusterPolicyReport` requests.
+    pub fn set_policy_reports_status_code(&self, code: Option<u16>) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.policy_reports_status_override = code;
+        }
+    }
+
+    /// Configures an optional HTTP status code (e.g. `Some(404)`, `Some(405)`, or `Some(422)`)
+    /// returned for `PATCH /api/v1/namespaces/{ns}/pods/{name}/resize` to simulate unsupported
+    /// clusters (`F-20.5`).
+    pub fn set_pod_resize_status_code(&self, code: Option<u16>) {
+        self.set_pod_resize_status_code_with_message(code, None);
+    }
+
+    /// Same as [`Self::set_pod_resize_status_code`] with a custom error message payload.
+    pub fn set_pod_resize_status_code_with_message(
+        &self,
+        code: Option<u16>,
+        message: Option<String>,
+    ) {
+        if let Ok(mut guard) = self.state.write() {
+            guard.pod_resize_status_override = code.map(|c| (c, message));
         }
     }
 
@@ -1273,6 +1313,86 @@ fn match_specialized_promql_vector(query: &str, now_secs: i64) -> Option<Value> 
             }
         }));
     }
+    if query.contains("kubelet_volume_stats_inodes_used") {
+        let (ns, pvc) = if query.contains(r#"namespace="payments""#) {
+            ("payments", "pg-data")
+        } else {
+            ("default", "data-expandable")
+        };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "namespace": ns,
+                        "persistentvolumeclaim": pvc
+                    },
+                    "value": [now_secs, "12.5"]
+                }]
+            }
+        }));
+    }
+    if query.contains("kubelet_volume_stats_capacity_bytes") {
+        let (ns, pvc) = if query.contains(r#"namespace="payments""#) {
+            ("payments", "pg-data")
+        } else {
+            ("default", "data-expandable")
+        };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "namespace": ns,
+                        "persistentvolumeclaim": pvc
+                    },
+                    "value": [now_secs, "10737418240"]
+                }]
+            }
+        }));
+    }
+    if query.contains("kubelet_volume_stats_used_bytes") {
+        let (ns, pvc) = if query.contains(r#"namespace="payments""#) {
+            ("payments", "pg-data")
+        } else {
+            ("default", "data-expandable")
+        };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "namespace": ns,
+                        "persistentvolumeclaim": pvc
+                    },
+                    "value": [now_secs, "3221225472"]
+                }]
+            }
+        }));
+    }
+    if query.contains("kubelet_volume_stats_available_bytes") {
+        let (ns, pvc) = if query.contains(r#"namespace="payments""#) {
+            ("payments", "pg-data")
+        } else {
+            ("default", "data-expandable")
+        };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "namespace": ns,
+                        "persistentvolumeclaim": pvc
+                    },
+                    "value": [now_secs, "7516192768"]
+                }]
+            }
+        }));
+    }
     None
 }
 
@@ -1647,7 +1767,7 @@ fn handle_resource_crud(
         .is_some_and(|v| v.eq_ignore_ascii_case("all"));
     let ns_key = route.namespace.clone().unwrap_or_default();
 
-    // Subresources: /scale, /eviction, /ephemeralcontainers
+    // Subresources: /scale, /eviction, /ephemeralcontainers, /resize
     if let (Some(name), Some(sub)) = (&route.name, &route.subresource) {
         if sub == "scale" {
             return handle_scale_subresource(req, ctx, &route, &ns_key, name);
@@ -1672,6 +1792,9 @@ fn handle_resource_crud(
         if sub == "ephemeralcontainers" && req.method == "PATCH" {
             return handle_patch_object(req, ctx, &route, &ns_key, name, dry_run);
         }
+        if sub == "resize" && route.collection_key == "/api/v1/pods" && req.method == "PATCH" {
+            return handle_pod_resize_subresource(req, ctx, &route, &ns_key, name, dry_run);
+        }
     }
 
     match (req.method.as_str(), &route.name) {
@@ -1692,6 +1815,47 @@ fn handle_resource_crud(
                         code,
                         reason,
                         "validatingadmissionpolicies unavailable in fakekube",
+                    ),
+                );
+            }
+            if (route.collection_key.ends_with("/mutatingadmissionpolicies")
+                || route
+                    .collection_key
+                    .ends_with("/mutatingadmissionpolicybindings"))
+                && let Some(code) = ctx.state.read().ok().and_then(|g| g.map_status_override)
+            {
+                let reason = match code {
+                    403 => "Forbidden",
+                    404 => "NotFound",
+                    _ => "Failure",
+                };
+                return json_ok(
+                    code,
+                    &status_json(
+                        code,
+                        reason,
+                        "mutatingadmissionpolicies unavailable in fakekube",
+                    ),
+                );
+            }
+            if route.collection_key.starts_with("/apis/wgpolicyk8s.io/")
+                && let Some(code) = ctx
+                    .state
+                    .read()
+                    .ok()
+                    .and_then(|g| g.policy_reports_status_override)
+            {
+                let reason = match code {
+                    403 => "Forbidden",
+                    404 => "NotFound",
+                    _ => "Failure",
+                };
+                return json_ok(
+                    code,
+                    &status_json(
+                        code,
+                        reason,
+                        "wgpolicyk8s.io policyreports unavailable in fakekube",
                     ),
                 );
             }
@@ -2117,6 +2281,214 @@ fn handle_eviction_subresource(
         drop(ctx.watch_tx.send(notif));
     }
     json_ok(201, &status_json(201, "Success", "evicted"))
+}
+
+fn handle_pod_resize_subresource(
+    req: &ParsedHttpRequest,
+    ctx: &ServerContext,
+    route: &ResourceRoute,
+    ns_key: &str,
+    name: &str,
+    dry_run: bool,
+) -> (u16, &'static str, Vec<u8>) {
+    if let Some((code, custom_msg)) = ctx
+        .state
+        .read()
+        .ok()
+        .and_then(|g| g.pod_resize_status_override.clone())
+    {
+        let reason = match code {
+            403 => "Forbidden",
+            404 => "NotFound",
+            405 => "MethodNotAllowed",
+            422 => "Invalid",
+            _ => "Failure",
+        };
+        let msg = custom_msg.unwrap_or_else(|| {
+            "the server could not find the requested resource (InPlacePodVerticalScaling feature disabled)"
+                .to_owned()
+        });
+        return json_ok(code, &status_json(code, reason, &msg));
+    }
+
+    let patch_val: Value = match serde_json::from_slice(&req.body) {
+        Ok(v) => v,
+        Err(err) => {
+            return json_ok(400, &status_json(400, "BadRequest", &err.to_string()));
+        }
+    };
+
+    let existing = ctx.state.read().ok().and_then(|g| {
+        g.objects
+            .get(&(
+                route.collection_key.clone(),
+                ns_key.to_owned(),
+                name.to_owned(),
+            ))
+            .cloned()
+    });
+    let Some(mut pod) = existing else {
+        return json_ok(
+            404,
+            &status_json(404, "NotFound", &format!("pods \"{name}\" not found")),
+        );
+    };
+
+    let mut allocated_map = Map::new();
+    for (spec_field, status_field) in [
+        ("containers", "containerStatuses"),
+        ("initContainers", "initContainerStatuses"),
+    ] {
+        let Some(patch_containers) = patch_val
+            .pointer(&format!("/spec/{spec_field}"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+
+        let mut updated_allocs: Vec<(String, Value)> = Vec::new();
+        {
+            let Some(pod_containers) = pod
+                .pointer_mut(&format!("/spec/{spec_field}"))
+                .and_then(Value::as_array_mut)
+            else {
+                return json_ok(
+                    422,
+                    &status_json(
+                        422,
+                        "Invalid",
+                        &format!("pod `{name}` has no spec.{spec_field}"),
+                    ),
+                );
+            };
+
+            for patch_c in patch_containers {
+                let Some(cname) = patch_c.get("name").and_then(Value::as_str) else {
+                    return json_ok(
+                        422,
+                        &status_json(422, "Invalid", "resize patch container entry missing name"),
+                    );
+                };
+                let Some(target_c) = pod_containers
+                    .iter_mut()
+                    .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+                else {
+                    return json_ok(
+                        422,
+                        &status_json(
+                            422,
+                            "Invalid",
+                            &format!("container `{cname}` not found in pod `{name}`"),
+                        ),
+                    );
+                };
+
+                if let Some(patch_res) = patch_c.get("resources")
+                    && let Some(obj) = target_c.as_object_mut()
+                {
+                    let res_entry = obj
+                        .entry("resources".to_owned())
+                        .or_insert_with(|| json!({}));
+                    json_merge_patch(res_entry, patch_res);
+                }
+
+                // Record allocated resources from the container's updated requests (or limits fallback).
+                let effective_alloc = target_c
+                    .pointer("/resources/requests")
+                    .or_else(|| target_c.pointer("/resources/limits"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                allocated_map.insert(cname.to_owned(), effective_alloc.clone());
+                updated_allocs.push((cname.to_owned(), effective_alloc));
+            }
+        }
+
+        // Mirror into status.containerStatuses[*].allocatedResources when present.
+        if let Some(statuses) = pod
+            .pointer_mut(&format!("/status/{status_field}"))
+            .and_then(Value::as_array_mut)
+        {
+            for (cname, effective_alloc) in updated_allocs {
+                if let Some(st) = statuses
+                    .iter_mut()
+                    .find(|s| s.get("name").and_then(Value::as_str) == Some(cname.as_str()))
+                    && let Some(st_obj) = st.as_object_mut()
+                {
+                    st_obj.insert("allocatedResources".to_owned(), effective_alloc);
+                }
+            }
+        }
+    }
+
+    let resize_state = if dry_run { "Proposed" } else { "InProgress" };
+    if let Some(pod_obj) = pod.as_object_mut() {
+        let status_val = pod_obj
+            .entry("status".to_owned())
+            .or_insert_with(|| json!({}));
+        if let Some(status_obj) = status_val.as_object_mut() {
+            status_obj.insert("resize".to_owned(), Value::String(resize_state.to_owned()));
+            status_obj.insert(
+                "allocatedResources".to_owned(),
+                Value::Object(allocated_map),
+            );
+
+            let cond = if dry_run {
+                json!({
+                    "type": "PodResizePending",
+                    "status": "True",
+                    "reason": "Proposed",
+                    "message": "Dry-run in-place pod resize accepted"
+                })
+            } else {
+                json!({
+                    "type": "PodResizeInProgress",
+                    "status": "True",
+                    "reason": "ResizeApplied",
+                    "message": "In-place pod resize applied"
+                })
+            };
+            let conds = status_obj
+                .entry("conditions".to_owned())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Some(arr) = conds.as_array_mut() {
+                arr.retain(|c| {
+                    !c.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| t.starts_with("PodResize"))
+                });
+                arr.push(cond);
+            }
+        }
+    }
+
+    if dry_run {
+        return json_ok(200, &pod);
+    }
+
+    if let Ok(mut guard) = ctx.state.write() {
+        let (rv_num, rv_str) = guard.bump_rv();
+        if let Some(meta) = pod.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.insert("resourceVersion".to_owned(), Value::String(rv_str));
+        }
+        guard.objects.insert(
+            (
+                route.collection_key.clone(),
+                ns_key.to_owned(),
+                name.to_owned(),
+            ),
+            pod.clone(),
+        );
+        let notif = WatchNotification {
+            rv: rv_num,
+            collection_key: route.collection_key.clone(),
+            namespace: route.namespace.clone(),
+            event_type: "MODIFIED".to_owned(),
+            object: pod.clone(),
+        };
+        guard.record_watch_event(notif.clone());
+        drop(ctx.watch_tx.send(notif));
+    }
+    json_ok(200, &pod)
 }
 
 async fn handle_watch_stream(stream: &mut TcpStream, req: &ParsedHttpRequest, ctx: &ServerContext) {
@@ -3097,6 +3469,70 @@ fn seed_default_objects(state: &mut FakeKubeState) {
         }),
     );
 
+    insert(
+        "/apis/storage.k8s.io/v1/volumeattributesclasses",
+        "",
+        "fast-iops",
+        json!({
+            "apiVersion": "storage.k8s.io/v1",
+            "kind": "VolumeAttributesClass",
+            "metadata": {
+                "name": "fast-iops",
+                "uid": "uid-vac-fast-iops",
+                "resourceVersion": "31"
+            },
+            "driverName": "ebs.csi.aws.com",
+            "parameters": {
+                "iops": "6000",
+                "throughput": "250"
+            }
+        }),
+    );
+
+    insert(
+        "/apis/networking.k8s.io/v1/servicecidrs",
+        "",
+        "kubernetes",
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "ServiceCIDR",
+            "metadata": {
+                "name": "kubernetes",
+                "uid": "uid-scidr-k8s",
+                "resourceVersion": "32"
+            },
+            "spec": {
+                "cidrs": ["10.96.0.0/16"]
+            },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        }),
+    );
+
+    insert(
+        "/apis/networking.k8s.io/v1/ipaddresses",
+        "",
+        "10.96.0.10",
+        json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "IPAddress",
+            "metadata": {
+                "name": "10.96.0.10",
+                "uid": "uid-ipaddr-10-96-0-10",
+                "resourceVersion": "33"
+            },
+            "spec": {
+                "parentRef": {
+                    "group": "",
+                    "resource": "services",
+                    "namespace": "default",
+                    "name": "web-svc"
+                }
+            }
+        }),
+    );
+
     state.node_metrics = vec![json!({
         "apiVersion": "metrics.k8s.io/v1beta1",
         "kind": "NodeMetrics",
@@ -3195,7 +3631,9 @@ fn aggregated_apis_discovery() -> Value {
                     "resources": [
                         agg_res("ingresses", "Ingress", "Namespaced"),
                         agg_res("ingressclasses", "IngressClass", "Cluster"),
-                        agg_res("networkpolicies", "NetworkPolicy", "Namespaced")
+                        agg_res("networkpolicies", "NetworkPolicy", "Namespaced"),
+                        agg_res("servicecidrs", "ServiceCIDR", "Cluster"),
+                        agg_res("ipaddresses", "IPAddress", "Cluster")
                     ]
                 }]
             },
@@ -3215,7 +3653,42 @@ fn aggregated_apis_discovery() -> Value {
                     "version": "v1",
                     "freshness": "Current",
                     "resources": [
-                        agg_res("storageclasses", "StorageClass", "Cluster")
+                        agg_res("storageclasses", "StorageClass", "Cluster"),
+                        agg_res("volumeattributesclasses", "VolumeAttributesClass", "Cluster")
+                    ]
+                }]
+            },
+            {
+                "metadata": { "name": "admissionregistration.k8s.io" },
+                "versions": [
+                    {
+                        "version": "v1",
+                        "freshness": "Current",
+                        "resources": [
+                            agg_res("mutatingwebhookconfigurations", "MutatingWebhookConfiguration", "Cluster"),
+                            agg_res("validatingwebhookconfigurations", "ValidatingWebhookConfiguration", "Cluster"),
+                            agg_res("validatingadmissionpolicies", "ValidatingAdmissionPolicy", "Cluster"),
+                            agg_res("validatingadmissionpolicybindings", "ValidatingAdmissionPolicyBinding", "Cluster")
+                        ]
+                    },
+                    {
+                        "version": "v1beta1",
+                        "freshness": "Current",
+                        "resources": [
+                            agg_res("mutatingadmissionpolicies", "MutatingAdmissionPolicy", "Cluster"),
+                            agg_res("mutatingadmissionpolicybindings", "MutatingAdmissionPolicyBinding", "Cluster")
+                        ]
+                    }
+                ]
+            },
+            {
+                "metadata": { "name": "wgpolicyk8s.io" },
+                "versions": [{
+                    "version": "v1alpha2",
+                    "freshness": "Current",
+                    "resources": [
+                        agg_res("policyreports", "PolicyReport", "Namespaced"),
+                        agg_res("clusterpolicyreports", "ClusterPolicyReport", "Cluster")
                     ]
                 }]
             },

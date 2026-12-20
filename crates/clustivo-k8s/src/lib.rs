@@ -35,7 +35,8 @@ pub use codec::{
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
 pub use discovery::{
     DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache, PrinterColumnSpec,
-    sweep_all_resources,
+    classify_resource_category, list_ip_addresses, list_service_cidrs,
+    list_volume_attributes_classes, sweep_all_resources,
 };
 pub use error::{
     DeviceCodeHint, SignInRequired, detect_encrypted_client_key, encrypted_client_key_error,
@@ -60,19 +61,23 @@ pub use logs::{
 pub use metrics::{
     CfsAndOomMetrics, DcgmGpuMetrics, DcgmGpuQueries, DiscoveredPrometheusService,
     ExternalPrometheusClient, ExternalPrometheusClientCert, MetricsClient,
-    TrafficEdgePromqlQueries, build_hubble_istio_promql, inject_cluster_label_into_promql,
+    PrometheusVolumeStatTuple, PvcVolumePromqlQueries, TrafficEdgePromqlQueries,
+    build_hubble_istio_promql, build_pvc_volume_stats_promql, fetch_kubelet_stats_summary,
+    fetch_prometheus_volume_stats, inject_cluster_label_into_promql,
     parse_hubble_istio_traffic_edges, parse_kubelet_stats_summary,
-    parse_prometheus_alerts_response, parse_prometheus_response, promql_cpu_cfs_throttling,
-    promql_dcgm_gpu_utilization, promql_hubble_istio_edges, promql_node_psi, promql_oom_kills,
+    parse_prometheus_alerts_response, parse_prometheus_response, parse_prometheus_volume_stats,
+    promql_cpu_cfs_throttling, promql_dcgm_gpu_utilization, promql_hubble_istio_edges,
+    promql_node_psi, promql_oom_kills,
 };
 pub use mutations::{
     ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES, SSA_FIELD_MANAGER,
-    apply_yaml, cordon_node, delete_resource, drain_node, evict_pod,
+    apply_pod_resize, apply_yaml, cordon_node, delete_resource, drain_node, evict_pod,
     export_service_account_kubeconfig, fetch_resource_yaml, force_finalize, list_container_files,
     manifest_dependency_tier, parse_ls_la_output, patch_node_taints_labels, patch_secret_data,
-    read_container_file, resize_pvc, reveal_secret, rollout_pause, rollout_restart, rollout_resume,
-    rollout_rollback, sanitize_container_path, scale_workload, set_default_ingress_class,
-    sort_manifests_by_dependency, suspend_job_or_cronjob, trigger_cronjob, uncordon_node,
+    preview_pod_resize, read_container_file, resize_pvc, reveal_secret, rollout_pause,
+    rollout_restart, rollout_resume, rollout_rollback, sanitize_container_path, scale_workload,
+    set_default_ingress_class, sort_manifests_by_dependency, suspend_job_or_cronjob,
+    trigger_cronjob, uncordon_node, update_pvc_volume_attributes_class,
 };
 pub use network::{
     ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook,
@@ -92,4 +97,7 @@ pub use rbac::{RbacEvaluator, rules_allow};
 pub use watch::{
     INITIAL_CHUNK_SIZE, MAX_CONCURRENT_NAMESPACE_LISTS, WatchBatch, WatchKey, WatchManager,
 };
-pub use webhooks::{AdmissionWebhookSnapshot, fetch_admission_webhooks};
+pub use webhooks::{
+    AdmissionWebhookSnapshot, PolicyReportFetchSnapshot, fetch_admission_webhooks,
+    fetch_policy_reports,
+};
