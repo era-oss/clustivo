@@ -47,7 +47,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(
-            text("Target K8s Minor:")
+            text(format!("{}:", tr(lang, "upgrade.target_version")))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -112,12 +112,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         theme,
                     ))
                     .child(status_pill(
-                        &format!("Removed {removed_count}"),
+                        &format!("{}: {removed_count}", tr(lang, "upgrade.api_removed")),
                         theme.k8s.failed,
                         theme,
                     ))
                     .child(status_pill(
-                        &format!("Deprecated {deprecated_count}"),
+                        &format!("{}: {deprecated_count}", tr(lang, "upgrade.api_deprecated")),
                         theme.k8s.pending,
                         theme,
                     ))
@@ -146,7 +146,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 card_shell(theme)
                     .gap(6.0)
                     .child(
-                        text("Kubelet-to-APIServer Version Skew Warnings")
+                        text(tr(lang, "upgrade.kubelet_skew"))
                             .font(theme.ty_section)
                             .color(k.c.text_base),
                     )
@@ -174,6 +174,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0)
                             .gap(6.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(status_pill(
                                 sev_label,

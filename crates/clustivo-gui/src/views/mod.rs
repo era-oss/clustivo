@@ -45,6 +45,8 @@ pub struct ViewRenderCtx<'a, S: GuiHost> {
     pub lang: Language,
     pub reduced_motion: bool,
     pub now_ms: i64,
+    pub topology_pane_size: [f32; 2],
+    pub inspector_width: f32,
     pub dispatch: fn(&mut S, &mut Tx, GuiAction),
 }
 
@@ -54,6 +56,8 @@ impl<'a, S: GuiHost> ViewRenderCtx<'a, S> {
         host: &'a S,
         theme: &'a ClustivoTheme,
         reduced_motion: bool,
+        topology_pane_size: [f32; 2],
+        inspector_width: f32,
         dispatch: fn(&mut S, &mut Tx, GuiAction),
     ) -> Self {
         let gui = host.gui();
@@ -64,6 +68,8 @@ impl<'a, S: GuiHost> ViewRenderCtx<'a, S> {
             lang: gui.config.language,
             reduced_motion,
             now_ms: gui.reference_now_ms.unwrap_or_else(now_epoch_ms),
+            topology_pane_size,
+            inspector_width,
             dispatch,
         }
     }

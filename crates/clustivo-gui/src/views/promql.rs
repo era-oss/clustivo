@@ -1,7 +1,7 @@
 //! Interactive PromQL Metrics Explorer, Active Alerts & Kubelet Node Stats (`F-10.4`, `F-10.5`, `F-10.7`, `F-10.8`).
 
 use clustivo_i18n::{format_bytes, tr};
-use clustivo_types::{HealthLevel, MetricsSeries};
+use clustivo_types::{HealthLevel, Language, MetricsSeries, PrometheusAlertState};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar, TextInput};
 
@@ -10,6 +10,14 @@ use crate::state::{GuiAction, PromQlSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
+
+fn alert_state_label(state: PrometheusAlertState, lang: Language) -> &'static str {
+    match state {
+        PrometheusAlertState::Firing => tr(lang, "enum.alert.firing"),
+        PrometheusAlertState::Pending => tr(lang, "enum.alert.pending"),
+        PrometheusAlertState::Inactive => tr(lang, "enum.alert.inactive"),
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -26,7 +34,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .child(sub_tab_btn("Explorer", PromQlSubTab::Explorer, ctx))
         .child(sub_tab_btn(
-            &format!("Alerts ({})", cs.map_or(0, |c| c.prometheus_alerts.len())),
+            &format!(
+                "{} ({})",
+                tr(lang, "nav.alerts"),
+                cs.map_or(0, |c| c.prometheus_alerts.len())
+            ),
             PromQlSubTab::Alerts,
             ctx,
         ))
@@ -99,6 +111,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(query_input)
                 .child(
@@ -115,7 +128,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(if gui.promql_chart_table_view {
                         "Chart View"
                     } else {
-                        "Table View"
+                        tr(lang, "promql.accessible_table")
                     })
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
@@ -134,7 +147,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    text("promql.toml:")
+                    text(format!("{}:", tr(lang, "promql.snippets")))
                         .font(theme.ty_overline)
                         .color(k.c.text_muted),
                 );
@@ -160,6 +173,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(
                             text(format!("Result ({} series)", res.series.len()))
@@ -216,6 +230,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .min_w(0.0)
                                 .gap(8.0)
                                 .flex_wrap()
+                                .shrink()
                                 .center_y()
                                 .child(
                                     text(s.label.clone())
@@ -363,13 +378,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                     .min_w(0.0)
                                     .gap(6.0)
                                     .flex_wrap()
+                                    .shrink()
                                     .center_y()
                                     .child(status_pill(
                                         &a.name,
                                         theme.status_colors(&a.severity, health),
                                         theme,
                                     ))
-                                    .child(chip_pill(&format!("{:?}", a.state), theme))
+                                    .child(chip_pill(alert_state_label(a.state, lang), theme))
                                     .child(chip_pill(&a.severity, theme)),
                             )
                             .child(
@@ -429,6 +445,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(
                             text(st.node_name.clone())
@@ -516,6 +533,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .min_w(0.0)
                                 .gap(8.0)
                                 .flex_wrap()
+                                .shrink()
                                 .center_y()
                                 .child(chip_pill(
                                     &format!("{}/{}", vol.namespace, vol.pvc_name),

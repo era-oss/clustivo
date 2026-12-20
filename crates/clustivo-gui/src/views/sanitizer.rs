@@ -118,6 +118,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .min_w(0.0)
             .gap(18.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(
                 row()
@@ -272,6 +273,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0)
                             .gap(8.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(status_pill(
                                 &format!("{} · {sev_label}", finding.rule_id),

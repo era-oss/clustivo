@@ -6,6 +6,7 @@
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{LogLine, LogSeverity};
+use regex::{Regex, RegexBuilder};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
@@ -178,18 +179,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .key("logs-watch-rollout-btn"),
         )
         .child(
-            Button::new(if logs.follow { "Follow ●" } else { "Paused" })
-                .variant(if logs.follow {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Outline
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleLogFollow);
-                })
-                .build(k)
-                .key("logs-follow-btn"),
+            Button::new(if logs.follow {
+                format!("{} ●", tr(lang, "logs.follow"))
+            } else {
+                tr(lang, "logs.follow").to_owned()
+            })
+            .variant(if logs.follow {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleLogFollow);
+            })
+            .build(k)
+            .key("logs-follow-btn"),
         )
         .child(
             Button::new("Stop")
@@ -203,7 +208,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("logs-stop-stream-btn"),
         )
         .child(
-            Button::new("Prev")
+            Button::new(tr(lang, "logs.previous"))
                 .variant(if logs.previous {
                     ButtonVariant::Submit
                 } else {
@@ -216,7 +221,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         )
         .child(
-            Button::new("TS")
+            Button::new(tr(lang, "logs.timestamps"))
                 .variant(if logs.timestamps {
                     ButtonVariant::Outline
                 } else {
@@ -252,7 +257,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("logs-copy-raw-btn"),
         )
         .child(
-            Button::new("Save File")
+            Button::new(tr(lang, "action.export"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -262,8 +267,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("logs-export-file-btn"),
         );
 
-    let query = logs.search_query.trim().to_ascii_lowercase();
-    let exclude_q = logs.exclude_query.trim().to_ascii_lowercase();
+    let include_matcher = CompiledLogFilter::compile(&logs.search_query, logs.search_mode, true);
+    let exclude_matcher =
+        CompiledLogFilter::compile(&logs.exclude_query, LogSearchMode::Regex, true);
+    let mut regex_errors: Vec<String> = Vec::new();
+    if let Err(err) = &include_matcher {
+        regex_errors.push(format!("Include regex: {err}"));
+    }
+    if let Err(err) = &exclude_matcher {
+        regex_errors.push(format!("Exclude regex: {err}"));
+    }
+    if !regex_errors.is_empty() {
+        toolbar = toolbar.child(
+            status_pill("Invalid regex", theme.k8s.failed, theme).key("logs-invalid-regex-badge"),
+        );
+    }
+
     let cursor_ms = gui.synced_time_cursor_ms;
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
     let mut shown = 0usize;
@@ -301,10 +320,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 continue;
             }
         }
-        if !query.is_empty() && !matches_query(line, &query, logs.search_mode) {
+        if let Ok(ref inc) = include_matcher
+            && !inc.is_empty()
+            && !inc.matches_line(line)
+        {
             continue;
         }
-        if !exclude_q.is_empty() && matches_query(line, &exclude_q, LogSearchMode::Regex) {
+        if let Ok(ref exc) = exclude_matcher
+            && !exc.is_empty()
+            && exc.matches_line(line)
+        {
             continue;
         }
         shown += 1;
@@ -394,9 +419,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         lines_col = lines_col.child(r);
     }
 
-    let notices_bar = if logs.notices.is_empty() {
+    let notices_bar = if logs.notices.is_empty() && regex_errors.is_empty() {
         None
     } else {
+        let mut all_notices = regex_errors;
+        all_notices.extend(logs.notices.iter().cloned());
         Some(
             row()
                 .w_full()
@@ -405,9 +432,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .py(4.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .fill(theme.k8s.pending.bg)
                 .child(
-                    text(logs.notices.join("  •  "))
+                    text(all_notices.join("  •  "))
                         .font(k.ty.small)
                         .color(theme.k8s.pending.fg)
                         .wrap()
@@ -463,7 +491,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .min_w(0.0),
                     )
                     .child(
-                        Button::new("Copy")
+                        Button::new(tr(lang, "action.copy"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -486,7 +514,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::SelectLogJsonLine(None));
                             })
-                            .build(k),
+                            .build(k)
+                            .label(tr(lang, "a11y.close_dialog")),
                     ),
             )
             .child(h_divider(k.c.border_weak))
@@ -571,7 +600,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .center_y()
             .fill(k.c.info.bg)
             .border(1.0, k.c.info.border)
-            .child(status_pill("Time-Cursor Sync", k.c.info, theme))
+            .child(status_pill(
+                tr(lang, "timeline.sync_cursor"),
+                k.c.info,
+                theme,
+            ))
             .child(chip_pill(&format!("epoch {secs}s"), theme))
             .child(chip_pill(
                 &format!("{cursor_matched} lines within ±60s"),
@@ -597,7 +630,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("logs-time-cursor-filter-btn"),
             )
             .child(
-                Button::new("Clear Cursor")
+                Button::new(tr(lang, "timeline.clear_cursor"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -638,7 +671,7 @@ fn render_ansi_line(line: &LogLine, wrap: bool, theme: &crate::theme::ClustivoTh
         };
     }
 
-    let mut span_row = row().grow(1.0).min_w(0.0).center_y();
+    let mut span_row = row().grow(1.0).shrink().min_w(0.0).center_y();
     if wrap {
         span_row = span_row.flex_wrap();
     }
@@ -665,27 +698,107 @@ fn render_ansi_line(line: &LogLine, wrap: bool, theme: &crate::theme::ClustivoTh
     span_row
 }
 
-fn matches_query(line: &LogLine, query_lower: &str, mode: LogSearchMode) -> bool {
-    let haystack = format!(
-        "{} {} {}",
-        line.pod_name, line.container_name, line.plain_text
-    )
-    .to_ascii_lowercase();
-    match mode {
-        LogSearchMode::Substring | LogSearchMode::Regex => {
-            if query_lower.contains('|') {
-                query_lower
-                    .split('|')
-                    .map(str::trim)
-                    .filter(|p| !p.is_empty())
-                    .any(|p| haystack.contains(p))
+#[derive(Debug)]
+enum CompiledLogFilter {
+    Empty,
+    Substring(String),
+    Regex(Regex),
+    Fuzzy(String),
+}
+
+impl CompiledLogFilter {
+    fn compile(raw: &str, mode: LogSearchMode, case_insensitive: bool) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::Empty);
+        }
+        match mode {
+            LogSearchMode::Substring => Ok(Self::Substring(if case_insensitive {
+                trimmed.to_ascii_lowercase()
             } else {
-                haystack.contains(query_lower)
+                trimmed.to_owned()
+            })),
+            LogSearchMode::Regex => RegexBuilder::new(trimmed)
+                .case_insensitive(case_insensitive)
+                .size_limit(1 << 20)
+                .build()
+                .map(Self::Regex)
+                .map_err(|e| e.to_string()),
+            LogSearchMode::Fuzzy => Ok(Self::Fuzzy(trimmed.to_ascii_lowercase())),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    fn matches_line(&self, line: &LogLine) -> bool {
+        let haystack = format!(
+            "{} {} {}",
+            line.pod_name, line.container_name, line.plain_text
+        );
+        match self {
+            Self::Empty => true,
+            Self::Substring(needle_lower) => haystack.to_ascii_lowercase().contains(needle_lower),
+            Self::Regex(re) => re.is_match(&haystack),
+            Self::Fuzzy(needle_lower) => {
+                let lower = haystack.to_ascii_lowercase();
+                let mut chars = lower.chars();
+                needle_lower
+                    .chars()
+                    .all(|needle| chars.any(|c| c == needle))
             }
         }
-        LogSearchMode::Fuzzy => {
-            let mut chars = haystack.chars();
-            query_lower.chars().all(|needle| chars.any(|c| c == needle))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_line(pod: &str, text: &str) -> LogLine {
+        LogLine {
+            seq: 1,
+            pod_name: pod.to_owned(),
+            container_name: "app".to_owned(),
+            raw_text: text.to_owned(),
+            plain_text: text.to_owned(),
+            severity: LogSeverity::Info,
+            timestamp_rfc3339: None,
+            spans: Vec::new(),
+            pod_color_index: 0,
+            is_json: false,
+            pod_terminated: false,
         }
+    }
+
+    #[test]
+    fn regex_include_and_exclude_match_real_regular_expressions() {
+        let line_503 = sample_line("api-0", "ERR upstream returned HTTP 503 timeout");
+        let line_200 = sample_line("api-0", "INFO request completed HTTP 200 ok");
+
+        let inc = CompiledLogFilter::compile(r"err.*50[0-9]", LogSearchMode::Regex, true)
+            .expect("valid regex");
+        assert!(inc.matches_line(&line_503));
+        assert!(!inc.matches_line(&line_200));
+
+        let case_sensitive = CompiledLogFilter::compile(r"ERR.*503", LogSearchMode::Regex, false)
+            .expect("valid case-sensitive regex");
+        assert!(case_sensitive.matches_line(&line_503));
+        let lower_case_sensitive =
+            CompiledLogFilter::compile(r"err.*503", LogSearchMode::Regex, false)
+                .expect("valid lowercase regex");
+        assert!(!lower_case_sensitive.matches_line(&line_503));
+
+        let exc = CompiledLogFilter::compile(r"HTTP\s+2\d\d", LogSearchMode::Regex, true)
+            .expect("valid exclude regex");
+        assert!(exc.matches_line(&line_200));
+        assert!(!exc.matches_line(&line_503));
+    }
+
+    #[test]
+    fn invalid_regex_returns_graceful_error_instead_of_panicking() {
+        let res = CompiledLogFilter::compile(r"[unclosed(", LogSearchMode::Regex, true);
+        assert!(res.is_err());
     }
 }

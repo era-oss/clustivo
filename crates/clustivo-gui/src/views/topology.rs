@@ -3,8 +3,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
-use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{ResourceRecord, TopologyGraph, TopologyLayoutKind, TopologyRelationKind};
+use clustivo_i18n::{format_bytes, format_millicores, tr, tr_fmt};
+use clustivo_types::{
+    HealthLevel, ResourceRecord, TopologyGraph, TopologyLayoutKind, TopologyRelationKind,
+};
 use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, spacer, text};
 use rune_kit::zoom_pan::Canvas;
 use rune_kit::{Button, ButtonVariant, ControlSize, ProgressCircle, ScrollBar};
@@ -28,7 +30,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(4.0)
         .shrink_by(0.0)
         .child(
-            Button::new("Resource Map")
+            Button::new(tr(lang, "nav.topology"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -37,7 +39,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         )
         .child(
-            Button::new("Node Topology")
+            Button::new(tr(lang, "nav.node_topology"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -119,7 +121,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .key("topology-kind-bridge-btn"),
         );
 
-    for (hops, label) in [(0u8, "All"), (1, "1-Hop"), (2, "2-Hop")] {
+    for (hops, label) in [
+        (0u8, tr(lang, "timeline.filter_all")),
+        (1, tr(lang, "topology.ego_1hop")),
+        (2, tr(lang, "topology.ego_2hop")),
+    ] {
         let active = gui.topology_ego_hops == hops;
         controls = controls.child(
             Button::new(label)
@@ -139,9 +145,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     controls = controls
         .child(
             Button::new(if gui.topology_blast_radius {
-                "Blast Radius ●"
+                format!("{} ●", tr(lang, "topology.blast_radius"))
             } else {
-                "Blast Radius"
+                tr(lang, "topology.blast_radius").to_owned()
             })
             .variant(if gui.topology_blast_radius {
                 ButtonVariant::Danger
@@ -157,9 +163,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         )
         .child(
             Button::new(if gui.topology_traffic_overlay {
-                "Hubble/Istio ●"
+                format!("{} ●", tr(lang, "topology.traffic_overlay"))
             } else {
-                "Hubble/Istio"
+                tr(lang, "topology.traffic_overlay").to_owned()
             })
             .variant(if gui.topology_traffic_overlay {
                 ButtonVariant::Submit
@@ -183,7 +189,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         )
         .child(
-            Button::new("SVG (Print)")
+            Button::new(tr(lang, "topology.export_pdf"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -193,7 +199,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("topology-export-svg-btn"),
         )
         .child(
-            Button::new("PNG")
+            Button::new(tr(lang, "topology.export_png"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -215,7 +221,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .on_press_tx(|s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.topology_zoom.zoom_by(0.8, tx);
                         })
-                        .build(k),
+                        .build(k)
+                        .label(tr(lang, "a11y.zoom_out")),
                 )
                 .child(chip_pill(
                     &format!(
@@ -231,7 +238,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .on_press_tx(|s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.topology_zoom.fit(tx);
                         })
-                        .build(k),
+                        .build(k)
+                        .label(tr(lang, "a11y.zoom_reset")),
                 )
                 .child(
                     Button::new("+")
@@ -240,7 +248,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .on_press_tx(|s: &mut S, tx: &mut Tx| {
                             s.gui_mut().widgets.topology_zoom.zoom_by(1.25, tx);
                         })
-                        .build(k),
+                        .build(k)
+                        .label(tr(lang, "a11y.zoom_in")),
                 ),
         );
 
@@ -501,9 +510,16 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         {
             let mid_x = (mid1[0] + mid2[0]) * 0.5;
             let mid_y = (mid1[1] + mid2[1]) * 0.5;
+            let rps_str = format!("{:.1}", m.requests_per_sec);
+            let err_str = format!("{:.1}", m.error_rate_percent);
             let label = format!(
-                "{:.1} rps · {:.1}% err",
-                m.requests_per_sec, m.error_rate_percent
+                "{} · {}",
+                tr_fmt(ctx.lang, "topology.traffic_rps", &[("rps", &rps_str)]),
+                tr_fmt(
+                    ctx.lang,
+                    "topology.traffic_error_rate",
+                    &[("rate", &err_str)]
+                )
             );
             edge_badges.push((mid_x, mid_y, label, m.error_rate_percent >= 1.0, active));
         }
@@ -518,7 +534,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                 .absolute(0.0, 0.0),
         );
 
-    // Group box title labels (+ readiness ring & inline quick scale stepper on Grouped layout)
+    // Group box title labels (+ live member health ratio in Grouped layout; zero fabricated 0.88 or inert scale badge)
     for g in &graph.groups {
         let mut grp_hdr = row()
             .absolute(g.x + 10.0, g.y + 6.0)
@@ -531,14 +547,35 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             )
             .child(chip_pill(&g.kind, theme));
         if gui.topology_layout == TopologyLayoutKind::Grouped {
-            grp_hdr = grp_hdr
-                .child(
-                    ProgressCircle::new(0.88)
-                        .size(16.0)
-                        .label("Pod readiness")
-                        .build(k),
-                )
-                .child(chip_pill("scale ±", theme));
+            let mut total_members = 0usize;
+            let mut healthy_members = 0usize;
+            for node in &graph.nodes {
+                let cx = node.x + node.w * 0.5;
+                let cy = node.y + node.h * 0.5;
+                if cx >= g.x && cx <= g.x + g.w && cy >= g.y && cy <= g.y + g.h {
+                    total_members += 1;
+                    if node.health == HealthLevel::Healthy {
+                        healthy_members += 1;
+                    }
+                }
+            }
+            if total_members > 0 {
+                let ratio = (healthy_members as f32 / total_members as f32).clamp(0.0, 1.0);
+                grp_hdr = grp_hdr
+                    .child(
+                        ProgressCircle::new(ratio)
+                            .size(16.0)
+                            .label(format!(
+                                "{healthy_members}/{total_members} healthy in {}",
+                                g.title
+                            ))
+                            .build(k),
+                    )
+                    .child(chip_pill(
+                        &format!("{healthy_members}/{total_members}"),
+                        theme,
+                    ));
+            }
         }
         stage = stage.child(grp_hdr);
     }
@@ -733,14 +770,17 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         );
     }
 
-    let pane = [920.0_f32, 500.0_f32];
+    let pane = [
+        ctx.topology_pane_size[0].max(240.0),
+        ctx.topology_pane_size[1].max(200.0),
+    ];
     Canvas::new(
         |s: &mut S| &mut s.gui_mut().widgets.topology_zoom,
         content_size,
         stage,
     )
     .key("topology-zoom-pan")
-    .label("Cluster Topology Map")
+    .label(tr(ctx.lang, "nav.topology"))
     .padding(20.0)
     .min_scale(0.18)
     .max_scale(2.5)
@@ -830,7 +870,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
         .gap(4.0)
         .shrink_by(0.0)
         .child(
-            Button::new("Resource Map")
+            Button::new(tr(lang, "nav.topology"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -839,7 +879,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                 .build(k),
         )
         .child(
-            Button::new("Node Topology")
+            Button::new(tr(lang, "nav.node_topology"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -863,7 +903,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
         .padding(16.0)
         .gap(12.0)
         .child(view_header(
-            "Node Topology",
+            tr(lang, "nav.node_topology"),
             "Cluster → Region → Availability Zone → Node CPU/Memory donuts & Pod health squares",
             Some(mode_toggle),
             theme,
@@ -979,6 +1019,12 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
 
                 zone_box = zone_box.child(
                     col()
+                        .role("button")
+                        .label(format!(
+                            "{}: {}",
+                            tr(lang, "a11y.topology_node"),
+                            node.key.name
+                        ))
                         .w_full()
                         .min_w(0.0)
                         .padding(10.0)
@@ -1019,6 +1065,7 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                                 .min_w(0.0)
                                 .gap(16.0)
                                 .flex_wrap()
+                                .shrink()
                                 .center_y()
                                 .child(
                                     row()

@@ -92,50 +92,48 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             )),
     );
 
-    // Interactive Source × Destination Matrix Grid
+    // Interactive Source × Destination Matrix Grid wrapped in horizontal + vertical scroll (`GUI-14`)
     let n = matrix.workloads.len();
-    let mut matrix_card = card_shell(theme).gap(6.0);
+    let mut matrix_inner = col().gap(6.0);
 
     // Column Header Row
-    let mut hdr = row().w_full().min_w(0.0).gap(4.0).center_y().child(
+    let mut hdr = row().gap(4.0).center_y().child(
         text("SRC ↓  \\  DST →")
             .w(132.0)
+            .shrink_by(0.0)
             .font(theme.ty_overline)
             .color(k.c.text_faint)
-            .truncate()
-            .shrink()
-            .min_w(0.0),
+            .truncate(),
     );
     for dst_name in &matrix.workloads {
         hdr = hdr.child(
             text(dst_name.clone())
-                .grow(1.0)
-                .min_w(72.0)
+                .w(88.0)
+                .shrink_by(0.0)
                 .font(theme.ty_overline)
                 .color(k.c.text_muted)
                 .truncate(),
         );
     }
-    matrix_card = matrix_card.child(hdr);
+    matrix_inner = matrix_inner.child(hdr);
 
     // Rows
     for src_idx in 0..n {
         let src_name = &matrix.workloads[src_idx];
-        let mut r = row().w_full().min_w(0.0).gap(4.0).center_y().child(
+        let mut r = row().gap(4.0).center_y().child(
             text(src_name.clone())
                 .w(132.0)
+                .shrink_by(0.0)
                 .font(theme.ty_mono_num)
                 .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
+                .truncate(),
         );
         for dst_idx in 0..n {
             if src_idx == dst_idx {
                 r = r.child(
                     col()
-                        .grow(1.0)
-                        .min_w(72.0)
+                        .w(88.0)
+                        .shrink_by(0.0)
                         .h(34.0)
                         .center()
                         .radius(5.0)
@@ -144,6 +142,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 );
                 continue;
             }
+            let dst_name = &matrix.workloads[dst_idx];
             let cell = matrix
                 .cells
                 .iter()
@@ -165,10 +164,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 None => ("?", theme.k8s.neutral, "—".to_owned()),
             };
             let selected = gui.reachability_selected_cell == Some((src_idx, dst_idx));
+            let cell_a11y = format!(
+                "{}: {src_name} → {dst_name} ({label})",
+                tr(lang, "a11y.reachability_cell")
+            );
             r = r.child(
                 col()
-                    .grow(1.0)
-                    .min_w(72.0)
+                    .key(format!("reach-cell-{src_idx}-{dst_idx}"))
+                    .role("button")
+                    .label(cell_a11y)
+                    .w(88.0)
+                    .shrink_by(0.0)
                     .h(34.0)
                     .center()
                     .radius(5.0)
@@ -202,8 +208,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ),
             );
         }
-        matrix_card = matrix_card.child(r);
+        matrix_inner = matrix_inner.child(r);
     }
+
+    let matrix_card = card_shell(theme).child(
+        col()
+            .key("reachability-matrix-scroll")
+            .w_full()
+            .min_w(0.0)
+            .max_h(360.0)
+            .scroll_xy()
+            .child(matrix_inner),
+    );
 
     content = content.child(matrix_card);
 
@@ -234,6 +250,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(
                             text(format!("Policy Explanation: {src}  →  {dst}"))
@@ -247,8 +264,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .child(chip_pill(
                             &format!(
                                 "L4 Ports: {}",

@@ -208,7 +208,12 @@ fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCt
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleXRayNode(toggle_id.clone()));
                 })
-                .build(k),
+                .build(k)
+                .label(format!(
+                    "{}: {}",
+                    tr(ctx.lang, "a11y.xray_node"),
+                    node.label
+                )),
         );
     } else {
         line = line.child(
@@ -222,6 +227,12 @@ fn render_node<S: GuiHost>(node: &XRayTreeNode, depth: usize, ctx: &ViewRenderCt
 
     line = line.child(chip_pill(&node.key.kind.kind, theme)).child(
         text(node.label.clone())
+            .role("button")
+            .label(format!(
+                "{}: {}",
+                tr(ctx.lang, "a11y.xray_node"),
+                node.label
+            ))
             .font(theme.ty_mono_num)
             .color(k.c.text_base)
             .truncate()

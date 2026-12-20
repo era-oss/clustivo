@@ -850,6 +850,7 @@ dependencies = [
  "clustivo-types",
  "image",
  "k8s-openapi",
+ "regex",
  "rune",
  "rune-kit",
  "rustls",

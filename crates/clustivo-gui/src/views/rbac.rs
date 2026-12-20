@@ -203,12 +203,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         };
 
         let click_id = subj_id.clone();
+        let subj_a11y = format!(
+            "{}: {kind_label} {display_name}",
+            tr(lang, "a11y.rbac_subject")
+        );
         let mut card = card_shell(theme).child(
             row()
+                .role("button")
+                .label(subj_a11y)
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     let next =
@@ -254,6 +261,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0)
                             .gap(6.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(
                                 text(format!(

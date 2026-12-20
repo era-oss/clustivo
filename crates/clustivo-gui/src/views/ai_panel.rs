@@ -94,6 +94,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .gap(8.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .child(prompt_input)
         .child(
@@ -122,8 +123,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
-                        .child(status_pill("APPROVAL REQUIRED", theme.k8s.pending, theme))
+                        .child(status_pill(
+                            tr(lang, "ai.redacted_diff_title"),
+                            theme.k8s.pending,
+                            theme,
+                        ))
                         .child(chip_pill(&prop.risk_tier, theme))
                         .child(
                             text(prop.title.clone())
@@ -147,6 +153,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .child(
                             col()
                                 .grow(1.0)
@@ -187,29 +194,32 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     row()
                         .w_full()
+                        .min_w(0.0)
                         .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(chip_pill(&prop.command_preview, theme))
                         .child(spacer())
                         .child(
-                            Button::new("Deny")
+                            Button::new(tr(lang, "ai.deny_action"))
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::DenyAiAction(deny_id.clone()));
                                 })
                                 .build(k)
-                                .key("ai-deny-btn"),
+                                .key(format!("ai-deny-btn-{}", prop.proposal_id)),
                         )
                         .child(
-                            Button::new("Approve & Execute")
+                            Button::new(tr(lang, "ai.approve_action"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ApproveAiAction(approve_id.clone()));
                                 })
                                 .build(k)
-                                .key("ai-approve-btn"),
+                                .key(format!("ai-approve-btn-{}", prop.proposal_id)),
                         ),
                 ),
         );
@@ -228,9 +238,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         )
     } else {
         let mut msgs = col().w_full().min_w(0.0).gap(8.0);
-        for (role, body) in &gui.ai_messages {
+        for (idx, (role, body)) in gui.ai_messages.iter().enumerate() {
             msgs = msgs.child(
                 card_shell(theme)
+                    .key(format!("ai-msg-{idx}"))
                     .child(row().w_full().min_w(0.0).child(chip_pill(role, theme)))
                     .child(
                         text(body.clone())

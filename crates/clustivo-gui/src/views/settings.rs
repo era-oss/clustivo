@@ -1,9 +1,10 @@
 //! Tabbed Settings Workbench (`F-01.9`, `F-01.10`, `F-02.4`, `F-07.4`, `F-10.4`, `F-14.2`,
 //! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
-use clustivo_i18n::tr;
+use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
-    CloudProviderKind, Language, SidebarPersona, ThemeKind, UpdateChannel, UpdateState,
+    CloudProviderKind, Language, SidebarPersona, SshConfigHostSource, ThemeKind, UpdateChannel,
+    UpdateState,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
@@ -11,6 +12,23 @@ use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput}
 use crate::host::GuiHost;
 use crate::state::{GuiAction, SettingsSubTab};
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, status_pill, view_header};
+
+fn cloud_provider_label(provider: CloudProviderKind, lang: Language) -> &'static str {
+    match provider {
+        CloudProviderKind::AwsEks => tr(lang, "enum.cloud.aws_eks"),
+        CloudProviderKind::AzureAks => tr(lang, "enum.cloud.azure_aks"),
+        CloudProviderKind::GcpGke => tr(lang, "enum.cloud.gcp_gke"),
+    }
+}
+
+fn ssh_source_label(source: SshConfigHostSource, lang: Language) -> &'static str {
+    match source {
+        SshConfigHostSource::UserSshConfig => tr(lang, "enum.ssh.user_config"),
+        SshConfigHostSource::IncludedConfig => tr(lang, "enum.ssh.included_config"),
+        SshConfigHostSource::VsCodeRemoteSsh => tr(lang, "enum.ssh.vscode_remote"),
+        SshConfigHostSource::Coder => tr(lang, "enum.ssh.coder"),
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -32,7 +50,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     for tab in SettingsSubTab::ALL {
         let active = gui.settings_sub_tab == tab;
         tab_bar = tab_bar.child(
-            Button::new(tab.label())
+            Button::new(tab.label_for(lang))
                 .variant(if active {
                     ButtonVariant::Submit
                 } else {
@@ -139,6 +157,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .child(
             text(format!("{}: {scale_pct}%", tr(lang, "settings.font_scale")))
@@ -156,15 +175,16 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .child(
-            text("Sidebar Persona")
+            text(tr(lang, "settings.persona"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_base),
         )
         .child(spacer())
         .child(
-            Button::new("Operator")
+            Button::new(tr(lang, "settings.persona.operator"))
                 .variant(if gui.config.persona == SidebarPersona::Operator {
                     ButtonVariant::Submit
                 } else {
@@ -181,7 +201,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         )
         .child(
-            Button::new("Developer")
+            Button::new(tr(lang, "settings.persona.developer"))
                 .variant(if gui.config.persona == SidebarPersona::Developer {
                     ButtonVariant::Submit
                 } else {
@@ -201,6 +221,11 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     card_shell(theme)
         .gap(10.0)
         .child(
+            text(tr(lang, "settings.section.appearance"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        )
+        .child(
             text(tr(lang, "settings.theme"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
@@ -213,6 +238,11 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
         .child(lang_buttons)
         .child(font_row)
+        .child(
+            text(tr(lang, "settings.section.behavior"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        )
         .child(persona_row)
         .child(
             row()
@@ -240,7 +270,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .center_y()
                 .gap(8.0)
                 .child(
-                    text("Minimize to System Tray")
+                    text(tr(lang, "settings.tray_enabled"))
                         .font(k.ty.small_medium)
                         .color(k.c.text_base),
                 )
@@ -251,7 +281,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             dispatch(s, tx, GuiAction::ToggleTrayEnabled);
                         })
                         .build(k)
-                        .label("Minimize to System Tray"),
+                        .label(tr(lang, "settings.tray_enabled")),
                 ),
         )
 }
@@ -277,7 +307,7 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut safety_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("SafetyGuard & Read-Only Posture")
+            text(tr(lang, "settings.section.safety_locks"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
@@ -326,6 +356,7 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .min_w(0.0)
             .gap(8.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .py(4.0)
             .child(
@@ -365,7 +396,8 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .center_y()
             .child(
                 text(format!(
-                    "SQLite Audit Log ({} entries loaded)",
+                    "{} ({})",
+                    tr(lang, "settings.section.audit_trail"),
                     gui.audit_log.len()
                 ))
                 .font(theme.ty_section)
@@ -374,7 +406,7 @@ fn render_safety<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
             )
             .child(
-                Button::new("Reload Audit")
+                Button::new(tr(lang, "shell.refresh"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -395,6 +427,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let mut proxy_list = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
@@ -413,7 +446,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let proxy_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("HTTP / SOCKS5 Proxy Profiles")
+            text(tr(lang, "settings.section.proxies"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
@@ -423,6 +456,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_proxy_url_edit)
@@ -443,7 +477,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .w(180.0),
                 )
                 .child(
-                    Button::new("Add Profile")
+                    Button::new(tr(lang, "network.add_profile"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -521,7 +555,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 pills = pills.child(chip_pill(&format!("CA: {short}"), theme));
             }
             pills = pills.child(spacer()).child(
-                Button::new("Direct")
+                Button::new(tr(lang, "network.direct"))
                     .variant(if assigned.is_none() {
                         ButtonVariant::Submit
                     } else {
@@ -574,7 +608,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .w_full()
             .center_y()
             .child(
-                text("SSH Bastion / VS Code Remote-SSH Hosts")
+                text(tr(lang, "ssh.picker_title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .grow(1.0)
@@ -592,14 +626,20 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     );
     if gui.ssh_config_hosts.is_empty() {
         ssh_card = ssh_card.child(
-            text("Click Scan ~/.ssh/config to discover bastion & Remote-SSH aliases.")
+            text(tr(lang, "ssh.picker_empty"))
                 .font(k.ty.small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     } else {
         let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
         for h in gui.ssh_config_hosts.iter().take(12) {
-            pills = pills.child(chip_pill(&format!("{} ({:?})", h.alias, h.source), theme));
+            pills = pills.child(chip_pill(
+                &format!("{} ({})", h.alias, ssh_source_label(h.source, lang)),
+                theme,
+            ));
         }
         ssh_card = ssh_card.child(pills);
     }
@@ -607,7 +647,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let prom_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("External Prometheus / Mimir (X-Scope-OrgID)")
+            text(tr(lang, "settings.section.prometheus"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
@@ -617,6 +657,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_prom_url_edit)
@@ -636,7 +677,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .w(150.0),
                 )
                 .child(
-                    Button::new("Apply")
+                    Button::new(tr(lang, "action.apply"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -653,7 +694,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .clone()
         .or_else(|| gui.cluster_order.first().cloned());
     let mut ca_card = card_shell(theme).gap(8.0).child(
-        text("Per-Cluster Custom CA Bundle (PEM)")
+        text(tr(lang, "settings.section.ca_bundle"))
             .font(theme.ty_section)
             .color(k.c.text_base),
     );
@@ -664,7 +705,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .get(&target_cid)
             .and_then(|o| o.ca_bundle_path.as_deref())
             .filter(|s| !s.trim().is_empty())
-            .unwrap_or("system / kubeconfig default");
+            .unwrap_or(tr(lang, "settings.empty_list"));
         let apply_cid = target_cid.clone();
         let clear_cid = target_cid.clone();
         ca_card = ca_card
@@ -686,6 +727,7 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         TextInput::new(&gui.widgets.settings_ca_bundle_edit)
@@ -757,6 +799,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let mut providers = row()
@@ -767,9 +810,9 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .shrink()
         .center_y();
     for (prov, label) in [
-        (CloudProviderKind::AwsEks, "AWS EKS"),
-        (CloudProviderKind::AzureAks, "Azure AKS"),
-        (CloudProviderKind::GcpGke, "GCP GKE"),
+        (CloudProviderKind::AwsEks, tr(lang, "cloud.eks")),
+        (CloudProviderKind::AzureAks, tr(lang, "cloud.aks")),
+        (CloudProviderKind::GcpGke, tr(lang, "cloud.gke")),
     ] {
         providers = providers.child(
             Button::new(label)
@@ -787,7 +830,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     }
     let active_prov = gui.selected_cloud_provider;
     providers = providers.child(spacer()).child(
-        Button::new("Discover Clusters")
+        Button::new(tr(lang, "cloud.discover"))
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -800,7 +843,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("Guided Cloud Cluster Import (Zero Credentials Stored)")
+            text(tr(lang, "cloud.wizards_title"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
@@ -824,8 +867,9 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
-                    .child(chip_pill(&format!("{:?}", c.provider), theme))
+                    .child(chip_pill(cloud_provider_label(c.provider, lang), theme))
                     .child(
                         text(format!("{} ({})", c.name, c.region))
                             .font(theme.ty_mono_num)
@@ -834,7 +878,7 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .min_w(120.0),
                     )
                     .child(
-                        Button::new("Import")
+                        Button::new(tr(lang, "cloud.import"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -853,20 +897,23 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let keymaps_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("Keymaps (keymaps.toml)")
+            text(tr(lang, "settings.keymaps"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_keymap_action_edit)
@@ -901,15 +948,17 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let links_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("External Tracing & Log Deep Links (Jaeger / Grafana / Kibana / Datadog)")
+            text(tr(lang, "settings.external_links"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_ext_link_name_edit)
@@ -959,11 +1008,13 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
-                    text("kubectl / helm Binary Overrides & Skew")
+                    text(tr(lang, "settings.section.cli_overrides"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .grow(1.0)
@@ -989,8 +1040,10 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_kubectl_path_edit)
@@ -1043,10 +1096,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let mut plugins_card = card_shell(theme).gap(6.0).child(
-        text("Declarative Action Plugins (plugins.toml)")
+        text(tr(lang, "plugins.title"))
             .font(theme.ty_section)
             .color(k.c.text_base),
     );
@@ -1058,6 +1112,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(p.name.clone())
@@ -1067,7 +1122,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(120.0),
                 )
                 .child(
-                    Button::new("Run")
+                    Button::new(tr(lang, "plugins.run"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1081,15 +1136,17 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let presets_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("Sanitized Workspace Preset Bundles (Zero Secrets)")
+            text(tr(lang, "presets.title"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_preset_name_edit)
@@ -1101,7 +1158,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(140.0),
                 )
                 .child(
-                    Button::new("Export Preset")
+                    Button::new(tr(lang, "presets.export"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1114,8 +1171,10 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_preset_import_edit)
@@ -1127,7 +1186,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(180.0),
                 )
                 .child(
-                    Button::new("Import Preset")
+                    Button::new(tr(lang, "presets.import"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1142,15 +1201,17 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let pricing_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text("Editable Local FinOps Pricing Sheet (USD)")
+            text(tr(lang, "settings.pricing"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.settings_cpu_price_edit)
@@ -1191,23 +1252,33 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
 
     let mcp_running = gui.mcp_status.as_ref().is_some_and(|m| m.running);
+    let mcp_status_text = if let Some(st) = &gui.mcp_status
+        && st.running
+    {
+        tr_fmt(lang, "mcp.running", &[("addr", &st.bind_address)])
+    } else {
+        tr(lang, "mcp.stopped").to_owned()
+    };
     let mcp_card = card_shell(theme)
         .gap(8.0)
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
-                    text("Local Read-Only MCP Server (127.0.0.1)")
+                    text(tr(lang, "mcp.title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .grow(1.0)
                         .min_w(0.0),
                 )
+                .child(chip_pill(tr(lang, "mcp.read_only_badge"), theme))
                 .child(status_pill(
-                    if mcp_running { "Running" } else { "Stopped" },
+                    &mcp_status_text,
                     if mcp_running {
                         theme.k8s.running
                     } else {
@@ -1216,26 +1287,30 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     theme,
                 ))
                 .child(
-                    Button::new(if mcp_running { "Stop MCP" } else { "Start MCP" })
-                        .variant(if mcp_running {
-                            ButtonVariant::Danger
-                        } else {
-                            ButtonVariant::Submit
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                if mcp_running {
-                                    GuiAction::StopMcpServer
-                                } else {
-                                    GuiAction::StartMcpServer
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key("settings-mcp-toggle-btn"),
+                    Button::new(if mcp_running {
+                        tr(lang, "mcp.stop")
+                    } else {
+                        tr(lang, "mcp.start")
+                    })
+                    .variant(if mcp_running {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            if mcp_running {
+                                GuiAction::StopMcpServer
+                            } else {
+                                GuiAction::StartMcpServer
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("settings-mcp-toggle-btn"),
                 ),
         )
         .child(h_divider(k.c.border_muted))
@@ -1245,10 +1320,12 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(format!(
-                        "WASM Extensions ({} discovered)",
+                        "{} ({})",
+                        tr(lang, "wasm.extensions_title"),
                         gui.wasm_extensions.len()
                     ))
                     .font(theme.ty_section)
@@ -1257,7 +1334,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .min_w(0.0),
                 )
                 .child(
-                    Button::new("Refresh Extensions")
+                    Button::new(tr(lang, "wasm.extensions_reload"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1271,7 +1348,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut mcp_card = mcp_card;
     if gui.wasm_extensions.is_empty() {
         mcp_card = mcp_card.child(
-            text("No WASM extensions discovered under <config_dir>/extensions/.")
+            text(tr(lang, "wasm.extensions_empty"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
@@ -1307,6 +1384,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(
                             text(format!("{} v{}", ext.name, ext.version))
@@ -1354,25 +1432,29 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let us = &gui.config.update_settings;
     let snap = &gui.update_status;
-    let is_downloading = matches!(gui.update_state, UpdateState::Downloading { .. });
+    let is_active_transfer = matches!(
+        gui.update_state,
+        UpdateState::Downloading(..) | UpdateState::Verifying { .. }
+    );
+    let transfer_stage_label = match &gui.update_state {
+        UpdateState::Verifying { .. } => tr(lang, "update.stage.verifying"),
+        _ => tr(lang, "update.stage.downloading"),
+    };
 
     let fmt_ts = |ts: Option<i64>| -> String {
-        ts.map(|ms| format!("{}s ago", ((ctx.now_ms - ms).max(0)) / 1_000))
-            .unwrap_or_else(|| "never".to_owned())
+        ts.map(|ms| {
+            let age = format_age(lang, ms, ctx.now_ms.max(ms));
+            tr_fmt(lang, "enum.time.ago", &[("age", &age)])
+        })
+        .unwrap_or_else(|| tr(lang, "settings.never_checked").to_owned())
     };
     let fmt_next = |ts: Option<i64>| -> String {
-        ts.map(|ms| {
-            let rem_mins = ((ms - ctx.now_ms).max(0)) / 60_000;
-            if rem_mins >= 60 {
-                format!("in {}h {}m", rem_mins / 60, rem_mins % 60)
-            } else {
-                format!("in {rem_mins}m")
-            }
-        })
-        .unwrap_or_else(|| "scheduled (12h)".to_owned())
+        ts.map(|ms| format_age(lang, ctx.now_ms, ms.max(ctx.now_ms)))
+            .unwrap_or_else(|| "12h".to_owned())
     };
 
     let mut card = card_shell(theme)
@@ -1381,11 +1463,13 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
-                    text("Auto-Updater (F-17 Fail-Closed)")
+                    text(tr(lang, "settings.section.updates_prefs"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .grow(1.0)
@@ -1398,7 +1482,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     theme,
                 ))
                 .child(
-                    Button::new("Open Update Modal")
+                    Button::new(tr(lang, "update.open_modal_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1408,7 +1492,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("settings-open-update-modal-btn"),
                 )
                 .child(
-                    Button::new("Check Now")
+                    Button::new(tr(lang, "update.check_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1420,15 +1504,25 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(chip_pill(
-                    &format!("Last checked: {}", fmt_ts(snap.last_checked_epoch_ms)),
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "update.last_checked_label"),
+                        fmt_ts(snap.last_checked_epoch_ms)
+                    ),
                     theme,
                 ))
                 .child(chip_pill(
-                    &format!("Next check: {}", fmt_next(snap.next_check_epoch_ms)),
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "update.next_check_label"),
+                        fmt_next(snap.next_check_epoch_ms)
+                    ),
                     theme,
                 )),
         );
@@ -1443,27 +1537,32 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .fill(theme.k8s.pending.bg)
                 .border(1.0, theme.k8s.pending.border)
                 .child(
-                    text(format!("Signing Warning: {warn}"))
-                        .font(k.ty.small)
-                        .color(theme.k8s.pending.fg)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
+                    text(format!(
+                        "{}: {warn}",
+                        tr(lang, "update.signing_warning_title")
+                    ))
+                    .font(k.ty.small)
+                    .color(theme.k8s.pending.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
                 ),
         );
     }
 
-    if is_downloading {
+    if is_active_transfer {
         card = card.child(
             row()
                 .w_full()
+                .min_w(0.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
-                .child(status_pill("Downloading update…", k.c.info, theme))
+                .child(status_pill(transfer_stage_label, k.c.info, theme))
                 .child(spacer())
                 .child(
-                    Button::new("Cancel Download")
+                    Button::new(tr(lang, "update.cancel_download_btn"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1478,16 +1577,18 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     card.child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(6.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(
-                text("Channel:")
+                text(format!("{}:", tr(lang, "update.channel_label")))
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
             )
             .child(
-                Button::new("Stable")
+                Button::new(tr(lang, "update.channel.stable"))
                     .variant(if us.channel == UpdateChannel::Stable {
                         ButtonVariant::Submit
                     } else {
@@ -1500,7 +1601,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .build(k),
             )
             .child(
-                Button::new("Beta")
+                Button::new(tr(lang, "update.channel.beta"))
                     .variant(if us.channel == UpdateChannel::Beta {
                         ButtonVariant::Submit
                     } else {
@@ -1519,7 +1620,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .center_y()
             .gap(8.0)
             .child(
-                text("Auto-Check Interval (12h ETag cache)")
+                text(tr(lang, "update.auto_check"))
                     .font(k.ty.small_medium)
                     .color(k.c.text_base),
             )
@@ -1530,24 +1631,28 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
                     })
                     .build(k)
-                    .label("Auto-check updates"),
+                    .label(tr(lang, "update.auto_check")),
             ),
     )
     .child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(chip_pill(
                 &format!(
                     "Skipped: {}",
-                    us.skipped_version.as_deref().unwrap_or("none")
+                    us.skipped_version
+                        .as_deref()
+                        .unwrap_or(tr(lang, "settings.empty_list"))
                 ),
                 theme,
             ))
             .child(
-                Button::new("Reset Skipped")
+                Button::new(tr(lang, "update.clear_skipped_btn"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .disabled(us.skipped_version.is_none())

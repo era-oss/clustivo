@@ -95,7 +95,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y()
         .child(search_input)
         .child(
-            Button::new("All Folders")
+            Button::new(tr(lang, "catalog.folders"))
                 .variant(if gui.catalog_folder_filter.is_none() {
                     ButtonVariant::Submit
                 } else {
@@ -341,6 +341,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         col()
@@ -468,6 +469,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .padding(8.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .radius(6.0)
                     .fill(k.c.bg_deep)

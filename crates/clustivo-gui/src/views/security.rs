@@ -5,7 +5,7 @@
 //! - **Policy Packs & SARIF 2.1.0**: custom guardrail pack runner + SARIF export.
 
 use clustivo_i18n::tr;
-use clustivo_types::{HealthLevel, SecurityReportKind};
+use clustivo_types::{CloudIamProvider, HealthLevel, Language, SecurityReportKind};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
@@ -14,6 +14,16 @@ use crate::state::{GuiAction, SecuritySubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
+
+fn iam_provider_label(provider: CloudIamProvider, lang: Language) -> &'static str {
+    match provider {
+        CloudIamProvider::AwsIrsa => tr(lang, "enum.iam.aws_irsa"),
+        CloudIamProvider::AwsPodIdentity => tr(lang, "enum.iam.aws_pod_identity"),
+        CloudIamProvider::AwsAuthConfigMap => tr(lang, "enum.iam.aws_auth_configmap"),
+        CloudIamProvider::GcpWorkloadIdentity => tr(lang, "enum.iam.gcp_workload_identity"),
+        CloudIamProvider::AzureWorkloadIdentity => tr(lang, "enum.iam.azure_workload_identity"),
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -29,7 +39,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .min_w(0.0)
         .child(
-            Button::new("Run Local Trivy CLI Scan")
+            Button::new(tr(lang, "security.run_trivy"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -52,7 +62,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .key("security-run-trivy-cli-btn"),
         )
         .child(
-            Button::new("Refresh CRDs")
+            Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -86,12 +96,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .child(sub_tab_btn("Trivy & CRDs", SecuritySubTab::Reports, ctx))
         .child(sub_tab_btn(
-            "Cloud IAM ↔ RBAC",
+            tr(lang, "security.cloud_iam"),
             SecuritySubTab::CloudIam,
             ctx,
         ))
         .child(sub_tab_btn(
-            "Policy & SARIF",
+            tr(lang, "security.policy_packs"),
             SecuritySubTab::PolicySarif,
             ctx,
         ));
@@ -141,6 +151,7 @@ fn render_reports<S: GuiHost>(
             .min_w(0.0)
             .gap(8.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(
                 TextInput::new(&gui.widgets.security_trivy_image_edit)
@@ -245,7 +256,10 @@ fn render_reports<S: GuiHost>(
             );
         }
         if let Some(cnt) = rep.sbom_component_count {
-            card = card.child(chip_pill(&format!("{cnt} SBOM components"), theme));
+            card = card.child(chip_pill(
+                &format!("{cnt} {}", tr(ctx.lang, "security.sbom")),
+                theme,
+            ));
         }
         for item in rep.items.iter().take(4) {
             card = card.child(
@@ -254,6 +268,7 @@ fn render_reports<S: GuiHost>(
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(chip_pill(&item.vuln_id, theme))
                     .child(
@@ -310,8 +325,9 @@ fn render_cloud_iam<S: GuiHost>(
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
-                        .child(chip_pill(&format!("{:?}", b.provider), theme))
+                        .child(chip_pill(iam_provider_label(b.provider, ctx.lang), theme))
                         .child(
                             text(format!(
                                 "{}/{}",
@@ -393,8 +409,10 @@ fn render_policy_sarif<S: GuiHost>(
             card_shell(theme).child(
                 row()
                     .w_full()
+                    .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         text(format!("Pack: {}", pol.pack_id))
@@ -423,8 +441,10 @@ fn render_policy_sarif<S: GuiHost>(
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .gap(6.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(chip_pill(&v.rule_id, theme))
                             .child(

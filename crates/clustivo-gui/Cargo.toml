@@ -17,7 +17,14 @@ path = "src/main.rs"
 
 [features]
 default = ["rune-ui"]
-rune-ui = ["dep:base64", "dep:image", "dep:rune", "dep:rune-kit", "dep:zeroize"]
+rune-ui = [
+  "dep:base64",
+  "dep:image",
+  "dep:regex",
+  "dep:rune",
+  "dep:rune-kit",
+  "dep:zeroize",
+]
 
 [dependencies]
 base64 = { workspace = true, optional = true }
@@ -28,6 +35,7 @@ clustivo-types = { workspace = true }
 image = { workspace = true, optional = true }
 # Sole binary crate activating k8s-openapi's runtime v1_* baseline feature
 k8s-openapi = { workspace = true, features = ["v1_34"] }
+regex = { workspace = true, optional = true }
 rune = { workspace = true, features = [
   "accessibility",
   "embedded-fonts",

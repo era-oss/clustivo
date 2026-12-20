@@ -7,11 +7,11 @@
 
 use clustivo_i18n::tr;
 use clustivo_types::{VtCell, VtColor, VtGridSnapshot};
-use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, extract_pod_containers};
+use crate::state::{GuiAction, RbacPerm, extract_pod_containers};
 use crate::theme::ClustivoTheme;
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
 
@@ -24,8 +24,8 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-fn ansi_256(idx: u8) -> Color {
-    const ANSI16: [[u8; 3]; 16] = [
+fn ansi_256(idx: u8, dark: bool) -> Color {
+    const ANSI16_DARK: [[u8; 3]; 16] = [
         [24, 24, 37],
         [239, 68, 68],
         [34, 197, 94],
@@ -43,8 +43,30 @@ fn ansi_256(idx: u8) -> Color {
         [125, 211, 252],
         [255, 255, 255],
     ];
+    const ANSI16_LIGHT: [[u8; 3]; 16] = [
+        [15, 20, 30],   // 0: black
+        [168, 20, 20],  // 1: red
+        [14, 96, 46],   // 2: green
+        [124, 64, 2],   // 3: yellow/amber
+        [24, 68, 196],  // 4: blue
+        [112, 26, 188], // 5: magenta
+        [10, 96, 122],  // 6: cyan
+        [44, 56, 74],   // 7: white/light-gray -> dark slate on light canvas
+        [58, 70, 88],   // 8: bright black
+        [176, 18, 30],  // 9: bright red
+        [16, 102, 48],  // 10: bright green
+        [130, 68, 4],   // 11: bright yellow
+        [29, 78, 208],  // 12: bright blue
+        [122, 30, 198], // 13: bright magenta
+        [8, 100, 130],  // 14: bright cyan
+        [12, 18, 32],   // 15: bright white -> deep ink on light canvas
+    ];
     if idx < 16 {
-        let [r, g, b] = ANSI16[idx as usize];
+        let [r, g, b] = if dark {
+            ANSI16_DARK[idx as usize]
+        } else {
+            ANSI16_LIGHT[idx as usize]
+        };
         return rgb(r, g, b);
     }
     if idx < 232 {
@@ -53,16 +75,27 @@ fn ansi_256(idx: u8) -> Color {
         let g = (n % 36) / 6;
         let b = n % 6;
         let map = |v: u8| if v == 0 { 0 } else { 55 + v * 40 };
-        return rgb(map(r), map(g), map(b));
+        let (rr, gg, bb) = (map(r), map(g), map(b));
+        return if dark {
+            rgb(rr, gg, bb)
+        } else {
+            // Darken very bright xterm-256 tones slightly so they remain readable on StudioLight
+            rgb(rr.min(185), gg.min(185), bb.min(185))
+        };
     }
     let gray = 8 + (idx - 232) * 10;
-    rgb(gray, gray, gray)
+    let adjusted = if dark {
+        gray
+    } else {
+        255u8.saturating_sub(gray)
+    };
+    rgb(adjusted, adjusted, adjusted)
 }
 
-fn resolve_vt_color(color: VtColor, default: Color) -> Color {
+fn resolve_vt_color(color: VtColor, default: Color, dark: bool) -> Color {
     match color {
         VtColor::DefaultFg | VtColor::DefaultBg => default,
-        VtColor::Indexed(idx) => ansi_256(idx),
+        VtColor::Indexed(idx) => ansi_256(idx, dark),
         VtColor::Rgb([r, g, b]) => rgb(r, g, b),
     }
 }
@@ -155,11 +188,34 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 dispatch(s, tx, GuiAction::CloseTerminalTab(close_sid.clone()));
                             })
                             .build(k)
-                            .key(close_key),
+                            .key(close_key)
+                            .label(tr(lang, "a11y.close_tab")),
                     ),
             );
         }
     }
+
+    let target_node_name: Option<String> = gui
+        .selected_key
+        .as_ref()
+        .filter(|k| k.kind.kind == "Node")
+        .or_else(|| gui.inspector.key.as_ref().filter(|k| k.kind.kind == "Node"))
+        .map(|k| k.name.clone())
+        .or_else(|| {
+            gui.active_cluster_state()
+                .and_then(|c| c.resources_by_kind.get("/v1/Node"))
+                .and_then(|nodes| nodes.first().map(|n| n.key.name.clone()))
+        });
+    let active_cid = gui.active_cluster.as_ref();
+    let node_debug_gate = gui
+        .action_gate_reason(active_cid, RbacPerm::MutateWorkloads, true)
+        .or_else(|| gui.action_gate_reason(active_cid, RbacPerm::ExecPods, true));
+    let node_debug_disabled = target_node_name.is_none() || node_debug_gate.is_some();
+    let node_debug_help = node_debug_gate
+        .map(str::to_owned)
+        .or_else(|| target_node_name.as_ref().map(|n| format!("Node: {n}")))
+        .unwrap_or_else(|| "No nodes available in active cluster".to_owned());
+    let node_debug_target_click = target_node_name.clone();
 
     tab_strip = tab_strip
         .child(spacer())
@@ -176,16 +232,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("+ Node Debug")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .disabled(node_debug_disabled)
+                .help(node_debug_help)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    let node_name = s
-                        .gui()
-                        .active_cluster_state()
-                        .and_then(|c| c.resources_by_kind.get("/v1/Node"))
-                        .and_then(|nodes| nodes.first().map(|n| n.key.name.clone()))
-                        .unwrap_or_else(|| "node-1".to_owned());
-                    dispatch(s, tx, GuiAction::OpenNodeDebugShell { node_name });
+                    if let Some(ref node_name) = node_debug_target_click {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenNodeDebugShell {
+                                node_name: node_name.clone(),
+                            },
+                        );
+                    }
                 })
-                .build(k),
+                .build(k)
+                .key("terminal-node-debug-btn"),
         );
 
     // Container Picker + bash/sh/ash Shell Selector + Attach + Ephemeral Debug + Resize + Raw TTY
@@ -287,14 +348,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     }
 
     if let Some(pk) = target_pod_key {
+        let exec_gate = gui.action_gate_reason(Some(&pk.cluster_id), RbacPerm::ExecPods, true);
+        let debug_gate = exec_gate.or_else(|| {
+            gui.action_gate_reason(Some(&pk.cluster_id), RbacPerm::MutateWorkloads, true)
+        });
         let pk_exec = pk.clone();
         let pk_attach = pk.clone();
         let pk_debug = pk;
         status_bar = status_bar
             .child(
-                Button::new("Exec")
+                Button::new(tr(lang, "action.exec"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some())
+                    .help(exec_gate.unwrap_or(tr(lang, "action.exec")))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
@@ -310,6 +377,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new(tr(lang, "action.attach_pod"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some())
+                    .help(exec_gate.unwrap_or(tr(lang, "action.attach_pod")))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
@@ -325,6 +394,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 Button::new(tr(lang, "action.debug_ephemeral"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
+                    .disabled(debug_gate.is_some())
+                    .help(debug_gate.unwrap_or(tr(lang, "action.debug_ephemeral")))
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
                             s,
@@ -501,15 +572,20 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
                 col_idx += 1;
             }
 
-            let mut fg = resolve_vt_color(cell.fg, default_fg);
-            let mut bg = resolve_vt_color(cell.bg, default_bg);
+            let mut fg = resolve_vt_color(cell.fg, default_fg, theme.dark);
+            let mut bg = resolve_vt_color(cell.bg, default_bg, theme.dark);
             if cell.flags.inverse {
                 std::mem::swap(&mut fg, &mut bg);
             }
-            let mut txt = text(run)
-                .font(theme.ty_mono_code)
-                .color(fg)
-                .selectable(true);
+            let span_font = if cell.flags.bold {
+                TextStyle {
+                    weight: 700.0,
+                    ..theme.ty_mono_code
+                }
+            } else {
+                theme.ty_mono_code
+            };
+            let mut txt = text(run).font(span_font).color(fg).selectable(true);
             if cell.flags.dim {
                 txt = txt.opacity(0.65);
             }
@@ -552,4 +628,25 @@ fn cell_style_key(c: &VtCell) -> (VtColor, VtColor, bool, bool, bool, bool) {
         c.flags.underline,
         c.flags.inverse,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::contrast_ratio;
+    use clustivo_types::ThemeKind;
+
+    #[test]
+    fn studio_light_ansi_palette_is_readable_on_light_terminal_canvas() {
+        let light = ClustivoTheme::resolve(ThemeKind::StudioLight, false);
+        let bg = light.kit.c.bg_deep;
+        for idx in 0..16u8 {
+            let fg = ansi_256(idx, false);
+            let ratio = contrast_ratio(fg, bg);
+            assert!(
+                ratio >= 4.5,
+                "StudioLight ANSI color {idx} contrast {ratio:.2}:1 is too low on light canvas (need >= 4.5:1)"
+            );
+        }
+    }
 }

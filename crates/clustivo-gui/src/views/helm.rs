@@ -9,7 +9,7 @@
 //! - **GitOps Fleet Matrix**: cross-cluster Apps × Clusters sync matrix (`BuildGitOpsFleetMatrix`).
 
 use clustivo_i18n::tr;
-use clustivo_types::{GitOpsTool, HealthLevel, ObjectKey};
+use clustivo_types::{GitOpsTool, HealthLevel};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, Markdown, ScrollBar, TextInput};
@@ -33,10 +33,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .min_w(0.0)
-        .child(sub_tab_btn("Releases", HelmSubTab::Releases, ctx))
-        .child(sub_tab_btn("Argo / Flux", HelmSubTab::GitOps, ctx))
-        .child(sub_tab_btn("Repo Browser", HelmSubTab::Catalog, ctx))
-        .child(sub_tab_btn("Fleet Matrix", HelmSubTab::FleetMatrix, ctx))
+        .child(sub_tab_btn(tr(lang, "nav.helm"), HelmSubTab::Releases, ctx))
+        .child(sub_tab_btn(tr(lang, "nav.gitops"), HelmSubTab::GitOps, ctx))
+        .child(sub_tab_btn(
+            tr(lang, "helm.repos"),
+            HelmSubTab::Catalog,
+            ctx,
+        ))
+        .child(sub_tab_btn(
+            tr(lang, "fleet.gitops_matrix"),
+            HelmSubTab::FleetMatrix,
+            ctx,
+        ))
         .child(
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Ghost)
@@ -84,7 +92,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     };
 
     let right_panel = if gui.helm_sub_tab == HelmSubTab::GitOps && gui.argo_sync_dialog_open {
-        render_argo_sync_dialog(cs, read_only, ctx)
+        render_argo_sync_dialog(read_only, ctx)
     } else {
         render_detail_pane(cs, read_only, ctx)
     };
@@ -96,6 +104,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_h(0.0)
         .gap(12.0)
         .flex_wrap()
+        .shrink()
         .child(
             col()
                 .w(320.0)
@@ -310,15 +319,6 @@ fn render_gitops_list<S: GuiHost>(
                         .min_w(0.0)
                         .child(status_pill("Argo CD: Not installed", theme.k8s.neutral, theme))
                         .child(status_pill("Flux CD: Not installed", theme.k8s.neutral, theme)),
-                )
-                .child(
-                    Button::new("Open Argo Sync Dialog")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::OpenArgoSyncDialog);
-                        })
-                        .build(k),
                 ),
         );
     }
@@ -333,10 +333,12 @@ fn render_gitops_list<S: GuiHost>(
         .chain(flux_hr.iter().map(|r| (r, GitOpsTool::FluxHelmRelease)))
         .collect();
 
+    let lang = ctx.lang;
     for (rec, tool) in items {
         let colors = theme.status_colors(&rec.status_phase, rec.health);
         let key_reconcile = rec.key.clone();
         let key_suspend = rec.key.clone();
+        let key_sync = rec.key.clone();
         let is_suspended = rec.status_phase.eq_ignore_ascii_case("suspended");
         let is_app = rec.key.kind.kind == "Application";
 
@@ -349,6 +351,7 @@ fn render_gitops_list<S: GuiHost>(
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(chip_pill(&rec.key.kind.kind, theme))
                         .child(
@@ -370,7 +373,7 @@ fn render_gitops_list<S: GuiHost>(
                         .shrink()
                         .center_y()
                         .child(
-                            Button::new("Reconcile")
+                            Button::new(tr(lang, "gitops.reconcile"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .disabled(read_only)
@@ -389,32 +392,38 @@ fn render_gitops_list<S: GuiHost>(
                                 .build(k),
                         )
                         .child(
-                            Button::new(if is_suspended { "Resume" } else { "Suspend" })
-                                .variant(ButtonVariant::Ghost)
+                            Button::new(if is_suspended {
+                                tr(lang, "action.resume")
+                            } else {
+                                tr(lang, "gitops.suspend")
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(read_only)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestMutation(ConfirmActionKind::GitOpsSuspend {
+                                        key: key_suspend.clone(),
+                                        tool,
+                                        suspend: !is_suspended,
+                                    }),
+                                );
+                            })
+                            .build(k),
+                        )
+                        .child(if is_app {
+                            Button::new(tr(lang, "gitops.sync"))
+                                .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .disabled(read_only)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(
                                         s,
                                         tx,
-                                        GuiAction::RequestMutation(
-                                            ConfirmActionKind::GitOpsSuspend {
-                                                key: key_suspend.clone(),
-                                                tool,
-                                                suspend: !is_suspended,
-                                            },
-                                        ),
+                                        GuiAction::OpenArgoSyncDialogFor(key_sync.clone()),
                                     );
-                                })
-                                .build(k),
-                        )
-                        .child(if is_app {
-                            Button::new("Sync…")
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .disabled(read_only)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::OpenArgoSyncDialog);
                                 })
                                 .build(k)
                         } else {
@@ -436,37 +445,49 @@ fn render_gitops_list<S: GuiHost>(
         .scroll_bar(k)
 }
 
-fn render_argo_sync_dialog<S: GuiHost>(
-    cs: &crate::state::ClusterRuntimeState,
-    read_only: bool,
-    ctx: &ViewRenderCtx<'_, S>,
-) -> El {
+fn render_argo_sync_dialog<S: GuiHost>(read_only: bool, ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let opts = &gui.argo_sync_options;
 
-    let target_key = cs
-        .resources_by_kind
-        .get("argoproj.io/v1alpha1/Application")
-        .and_then(|apps| apps.first())
-        .map(|r| r.key.clone())
-        .unwrap_or_else(|| ObjectKey {
-            cluster_id: cs.entry.cluster_id.clone(),
-            kind: clustivo_types::ResourceKindRef {
-                group: "argoproj.io".to_owned(),
-                version: "v1alpha1".to_owned(),
-                kind: "Application".to_owned(),
-                plural: "applications".to_owned(),
-                short_names: Vec::new(),
-                namespaced: true,
-                category: clustivo_types::ResourceCategory::Custom,
-            },
-            namespace: Some("argocd".to_owned()),
-            name: "payments-app".to_owned(),
-            uid: clustivo_types::ResourceUid::new("argo:payments-app"),
-        });
+    let Some(target_key) = gui.argo_sync_target.clone() else {
+        return card_shell(theme)
+            .key("argo-sync-dialog")
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .center_y()
+                    .child(
+                        text(tr(lang, "gitops.sync"))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new(tr(lang, "action.close"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CloseArgoSyncDialog);
+                            })
+                            .build(k),
+                    ),
+            )
+            .child(
+                text("Select an Argo CD Application and click Sync to configure sync options.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+    };
 
     let flag_btn = |label: &str, active: bool, field: &'static str| {
         Button::new(if active {
@@ -495,14 +516,14 @@ fn render_argo_sync_dialog<S: GuiHost>(
                 .min_w(0.0)
                 .center_y()
                 .child(
-                    text("Argo CD Sync Options")
+                    text(tr(lang, "gitops.sync"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .grow(1.0)
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new("Close")
+                    Button::new(tr(lang, "action.close"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -514,7 +535,10 @@ fn render_argo_sync_dialog<S: GuiHost>(
         .child(
             text(format!("Target: {}", target_key.display_qualified()))
                 .font(theme.ty_mono_num)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         )
         .child(
             row()
@@ -523,31 +547,39 @@ fn render_argo_sync_dialog<S: GuiHost>(
                 .gap(6.0)
                 .flex_wrap()
                 .shrink()
-                .child(flag_btn("Prune", opts.prune, "prune"))
-                .child(flag_btn("Dry-Run", opts.dry_run, "dry_run"))
-                .child(flag_btn("Apply Only", opts.apply_only, "apply_only"))
-                .child(flag_btn("Force", opts.force, "force")),
+                .child(flag_btn(tr(lang, "gitops.sync_prune"), opts.prune, "prune"))
+                .child(flag_btn(
+                    tr(lang, "gitops.sync_dry_run"),
+                    opts.dry_run,
+                    "dry_run",
+                ))
+                .child(flag_btn(
+                    tr(lang, "gitops.sync_apply_only"),
+                    opts.apply_only,
+                    "apply_only",
+                ))
+                .child(flag_btn(tr(lang, "gitops.sync_force"), opts.force, "force")),
         )
         .child(
             col()
                 .w_full()
                 .gap(4.0)
                 .child(
-                    text("Target Revision")
+                    text(tr(lang, "helm.revision"))
                         .font(k.ty.small_medium)
                         .color(k.c.text_base),
                 )
                 .child(
                     TextInput::new(&gui.widgets.argo_sync_rev_edit)
                         .placeholder("HEAD / main / v1.2.3")
-                        .label("Target Revision")
+                        .label(tr(lang, "helm.revision"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.argo_sync_rev_edit)
                         .build(k),
                 ),
         )
         .child(
             row().w_full().gap(8.0).child(spacer()).child(
-                Button::new("Execute Sync (SafetyGuard)")
+                Button::new(tr(lang, "gitops.sync"))
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .disabled(read_only)
@@ -563,6 +595,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let repo_bar = card_shell(theme)
@@ -573,16 +606,17 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
-                    text("Helm Repositories & Chart Browser")
+                    text(tr(lang, "helm.repos"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .grow(1.0)
                         .min_w(0.0),
                 )
                 .child(
-                    Button::new("Refresh Repos")
+                    Button::new(tr(lang, "shell.refresh"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -591,7 +625,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("Update Repos")
+                    Button::new(tr(lang, "helm.update_repos"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -606,6 +640,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.helm_repo_name_edit)
@@ -625,7 +660,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(180.0),
                 )
                 .child(
-                    Button::new("Add Repo")
+                    Button::new(tr(lang, "helm.add_repo"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -642,6 +677,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.helm_install_release_edit)
@@ -668,6 +704,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     TextInput::new(&gui.widgets.helm_chart_search_edit)
@@ -721,6 +758,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let release_upgrade = hit.chart_name.clone();
             hits_col = hits_col.child(
                 card_shell(theme)
+                    .key(format!("helm-chart-{}-{}", hit.repo_name, hit.chart_name))
                     .gap(4.0)
                     .child(
                         row()
@@ -728,6 +766,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             .min_w(0.0)
                             .gap(6.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(
                                 text(chart_ref)
@@ -738,7 +777,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             )
                             .child(chip_pill(&hit.chart_version, theme))
                             .child(
-                                Button::new("README")
+                                Button::new(tr(lang, "helm.readme"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
                                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -751,7 +790,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                     .build(k),
                             )
                             .child(
-                                Button::new("Dry-Run Diff")
+                                Button::new(tr(lang, "action.dry_run"))
                                     .variant(ButtonVariant::Outline)
                                     .control_size(ControlSize::Small)
                                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -770,7 +809,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                     .build(k),
                             )
                             .child(
-                                Button::new("Install Chart")
+                                Button::new(tr(lang, "helm.install"))
                                     .variant(ButtonVariant::Submit)
                                     .control_size(ControlSize::Small)
                                     .disabled(read_only)
@@ -801,10 +840,13 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                         );
                                     })
                                     .build(k)
-                                    .key(format!("helm-install-btn-{}", hit.chart_name)),
+                                    .key(format!(
+                                        "helm-install-btn-{}-{}",
+                                        hit.repo_name, hit.chart_name
+                                    )),
                             )
                             .child(
-                                Button::new("Upgrade Release")
+                                Button::new(tr(lang, "helm.upgrade"))
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
                                     .disabled(read_only)
@@ -835,7 +877,10 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                         );
                                     })
                                     .build(k)
-                                    .key(format!("helm-upgrade-btn-{}", hit.chart_name)),
+                                    .key(format!(
+                                        "helm-upgrade-btn-{}-{}",
+                                        hit.repo_name, hit.chart_name
+                                    )),
                             ),
                     )
                     .child(
@@ -891,6 +936,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(chip_pill(&format!("{field}: {typ}"), theme))
                         .child(chip_pill(&format!("val={preset_val}"), theme))
@@ -931,6 +977,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     Button::new("Install with Schema Values")
@@ -1033,6 +1080,7 @@ fn render_repo_browser<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(12.0)
                 .flex_wrap()
+                .shrink()
                 .child(col().grow(1.0).min_w(260.0).child(hits_col))
                 .child(col().grow(1.0).min_w(260.0).child(preview_col)),
         );
@@ -1201,6 +1249,7 @@ fn render_detail_pane<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(format!("{}/{}", rel.namespace, rel.name))
@@ -1213,7 +1262,7 @@ fn render_detail_pane<S: GuiHost>(
                 .child(chip_pill(&format!("Rev {rev_from} vs Rev {rev_to}"), theme))
                 .child(spacer())
                 .child(
-                    Button::new("Upgrade Release")
+                    Button::new(tr(ctx.lang, "helm.upgrade"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
@@ -1234,7 +1283,7 @@ fn render_detail_pane<S: GuiHost>(
                         .key("helm-detail-upgrade-btn"),
                 )
                 .child(
-                    Button::new("Diff")
+                    Button::new(tr(ctx.lang, "helm.diff_revisions"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1252,7 +1301,7 @@ fn render_detail_pane<S: GuiHost>(
                         .build(k),
                 )
                 .child(
-                    Button::new(format!("Rollback ({guard_hint})"))
+                    Button::new(format!("{} ({guard_hint})", tr(ctx.lang, "helm.rollback")))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
                         .disabled(read_only || rel.revision <= 1)
@@ -1272,7 +1321,7 @@ fn render_detail_pane<S: GuiHost>(
                         .key("helm-rollback-btn"),
                 )
                 .child(
-                    Button::new("Uninstall")
+                    Button::new(tr(ctx.lang, "helm.uninstall"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .disabled(read_only)
@@ -1300,9 +1349,21 @@ fn render_detail_pane<S: GuiHost>(
                 .flex_wrap()
                 .shrink()
                 .center_y()
-                .child(detail_tab_btn("Diff", HelmDetailTab::Diff, ctx))
-                .child(detail_tab_btn("Values", HelmDetailTab::Values, ctx))
-                .child(detail_tab_btn("Manifest", HelmDetailTab::Manifest, ctx))
+                .child(detail_tab_btn(
+                    tr(ctx.lang, "inspector.diff"),
+                    HelmDetailTab::Diff,
+                    ctx,
+                ))
+                .child(detail_tab_btn(
+                    tr(ctx.lang, "helm.values"),
+                    HelmDetailTab::Values,
+                    ctx,
+                ))
+                .child(detail_tab_btn(
+                    tr(ctx.lang, "helm.manifest"),
+                    HelmDetailTab::Manifest,
+                    ctx,
+                ))
                 .child(detail_tab_btn("Notes", HelmDetailTab::Notes, ctx))
                 .child(spacer())
                 .child(

@@ -5,13 +5,32 @@
 //! - **OpenCost**: optional OpenCost `/allocation` breakdown by Namespace/Workload.
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{CapacityRow, CapacityRowLevel, RightsizingKind};
+use clustivo_types::{CapacityRow, CapacityRowLevel, Language, RightsizingKind};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
 
 use crate::host::GuiHost;
 use crate::state::{CapacitySubTab, GuiAction, build_rightsizing_patch_yaml};
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, status_pill, view_header};
+
+fn capacity_level_label(level: CapacityRowLevel, lang: Language) -> &'static str {
+    match level {
+        CapacityRowLevel::Cluster => tr(lang, "enum.capacity.cluster"),
+        CapacityRowLevel::NodePool => tr(lang, "enum.capacity.node_pool"),
+        CapacityRowLevel::Node => tr(lang, "enum.capacity.node"),
+        CapacityRowLevel::Pod => tr(lang, "enum.capacity.pod"),
+        CapacityRowLevel::Container => tr(lang, "enum.capacity.container"),
+    }
+}
+
+fn rightsizing_kind_label(kind: RightsizingKind, lang: Language) -> &'static str {
+    match kind {
+        RightsizingKind::Idle => tr(lang, "enum.rightsizing.idle"),
+        RightsizingKind::Overprovisioned => tr(lang, "enum.rightsizing.overprovisioned"),
+        RightsizingKind::OomRisk => tr(lang, "enum.rightsizing.oom_risk"),
+        RightsizingKind::MissingRequests => tr(lang, "enum.rightsizing.missing_requests"),
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -25,13 +44,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .min_w(0.0)
-        .child(sub_tab_btn("Matrix", CapacitySubTab::Matrix, ctx))
         .child(sub_tab_btn(
-            "Rightsizing & VPA",
+            tr(lang, "nav.capacity"),
+            CapacitySubTab::Matrix,
+            ctx,
+        ))
+        .child(sub_tab_btn(
+            tr(lang, "nav.rightsizing"),
             CapacitySubTab::Rightsizing,
             ctx,
         ))
-        .child(sub_tab_btn("OpenCost", CapacitySubTab::OpenCost, ctx))
+        .child(sub_tab_btn(
+            tr(lang, "opencost.title"),
+            CapacitySubTab::OpenCost,
+            ctx,
+        ))
         .child(
             Button::new("CSV")
                 .variant(ButtonVariant::Outline)
@@ -186,12 +213,21 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
     );
 
     let levels = [
-        (None, "All Levels"),
-        (Some(CapacityRowLevel::Cluster), "Cluster"),
-        (Some(CapacityRowLevel::NodePool), "Node Pool"),
-        (Some(CapacityRowLevel::Node), "Node"),
-        (Some(CapacityRowLevel::Pod), "Pod"),
-        (Some(CapacityRowLevel::Container), "Container"),
+        (None, tr(lang, "timeline.filter_all")),
+        (
+            Some(CapacityRowLevel::Cluster),
+            tr(lang, "enum.capacity.cluster"),
+        ),
+        (
+            Some(CapacityRowLevel::NodePool),
+            tr(lang, "enum.capacity.node_pool"),
+        ),
+        (Some(CapacityRowLevel::Node), tr(lang, "enum.capacity.node")),
+        (Some(CapacityRowLevel::Pod), tr(lang, "enum.capacity.pod")),
+        (
+            Some(CapacityRowLevel::Container),
+            tr(lang, "enum.capacity.container"),
+        ),
     ];
     let mut filter_bar = row()
         .w_full()
@@ -272,7 +308,13 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
             .max(1);
         let mem_actual = cap.mem_usage_bytes.unwrap_or(0);
 
-        let mut header = row().w_full().min_w(0.0).gap(6.0).flex_wrap().center_y();
+        let mut header = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
         if has_children {
             header = header.child(
                 Button::new(if collapsed { "▸" } else { "▾" })
@@ -281,11 +323,12 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ToggleCapacityCollapsed(toggle_id.clone()));
                     })
-                    .build(k),
+                    .build(k)
+                    .label(cap.name.clone()),
             );
         }
         header = header
-            .child(chip_pill(&format!("{:?}", cap.level), theme))
+            .child(chip_pill(capacity_level_label(cap.level, lang), theme))
             .child(
                 text(cap.name.clone())
                     .font(theme.ty_mono_num)
@@ -319,6 +362,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
             .min_w(0.0)
             .gap(14.0)
             .flex_wrap()
+            .shrink()
             .child(stacked_metric_bar(
                 "CPU",
                 cpu_actual as f32 / cpu_base as f32,
@@ -371,11 +415,13 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
     content = content.child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(
-                text("VPA & FinOps Rightsizing Recommendations")
+                text(tr(ctx.lang, "rightsizing.title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .grow(1.0)
@@ -416,7 +462,11 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
             .flex_wrap()
             .shrink()
             .center_y()
-            .child(status_pill(&format!("{:?}", rec.kind), badge_colors, theme))
+            .child(status_pill(
+                rightsizing_kind_label(rec.kind, ctx.lang),
+                badge_colors,
+                theme,
+            ))
             .child(
                 text(format!("{}/{}", rec.namespace, rec.pod_name))
                     .font(theme.ty_mono_num)
@@ -437,7 +487,7 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
             hdr = hdr.child(chip_pill("No PDB", theme));
         }
         if rec.estimated {
-            hdr = hdr.child(chip_pill("Estimated", theme));
+            hdr = hdr.child(chip_pill(tr(ctx.lang, "finops.estimated_badge"), theme));
         }
 
         content = content.child(
@@ -473,7 +523,7 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
                                 .build(k),
                         )
                         .child(
-                            Button::new("Copy Strategic-Merge Patch")
+                            Button::new(tr(ctx.lang, "rightsizing.copy_patch"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -527,11 +577,13 @@ fn render_opencost<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> E
     content = content.child(
         row()
             .w_full()
+            .min_w(0.0)
             .gap(8.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(
-                text("OpenCost Allocation (7d)")
+                text(tr(ctx.lang, "opencost.title"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .grow(1.0)
@@ -582,7 +634,7 @@ fn render_opencost<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> E
                         theme,
                     ))
                     .child(if a.estimated {
-                        chip_pill("Estimated", theme)
+                        chip_pill(tr(ctx.lang, "finops.estimated_badge"), theme)
                     } else {
                         chip_pill("OpenCost", theme)
                     }),

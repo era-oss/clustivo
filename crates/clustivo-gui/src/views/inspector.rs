@@ -77,9 +77,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     header_controls = header_controls
         .child(
             Button::new(if gui.inspector_click_outside_close {
-                "Pin"
+                tr(lang, "inspector.pin_drawer")
             } else {
-                "Pinned"
+                tr(lang, "inspector.unpin_drawer")
             })
             .variant(if gui.inspector_click_outside_close {
                 ButtonVariant::Ghost
@@ -101,7 +101,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::MinimizeInspectorToDock);
                 })
                 .build(k)
-                .key("inspector-minimize-btn"),
+                .key("inspector-minimize-btn")
+                .label(tr(lang, "a11y.minimize_inspector")),
         )
         .child(
             Button::new("×")
@@ -111,7 +112,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::CloseInspector);
                 })
                 .build(k)
-                .key("inspector-close-btn"),
+                .key("inspector-close-btn")
+                .label(tr(lang, "a11y.close_inspector")),
         );
 
     let mut badge_strip = row()
@@ -189,9 +191,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         (InspectorTab::Diff, tr(lang, "inspector.diff")),
         (InspectorTab::Events, tr(lang, "inspector.events")),
         (InspectorTab::EgoMap, tr(lang, "inspector.ego_map")),
-        (InspectorTab::Files, "Files"),
-        (InspectorTab::Secrets, "Secrets"),
-        (InspectorTab::Actions, "Actions"),
+        (InspectorTab::Files, tr(lang, "inspector.files")),
+        (InspectorTab::Secrets, tr(lang, "inspector.secrets")),
+        (InspectorTab::Actions, tr(lang, "inspector.actions")),
     ];
     let mut tab_bar = row()
         .key("inspector-tabs")
@@ -277,7 +279,7 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
         )
         .child(spacer())
         .child(
-            Button::new("Open as Drawer")
+            Button::new(tr(ctx.lang, "inspector.open_as_drawer"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -287,7 +289,7 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
                 .key("minimized-drawer-restore-btn"),
         )
         .child(
-            Button::new("Close")
+            Button::new(tr(ctx.lang, "action.close"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -336,6 +338,7 @@ fn copyable_kv_row<S: GuiHost>(
     let dispatch = ctx.dispatch;
     let copy_label = label.to_owned();
     let copy_val = value.to_owned();
+    let a11y_copy = format!("{}: {label}", tr(ctx.lang, "action.copy"));
     row()
         .w_full()
         .min_w(0.0)
@@ -362,7 +365,8 @@ fn copyable_kv_row<S: GuiHost>(
                         },
                     );
                 })
-                .build(k),
+                .build(k)
+                .label(a11y_copy),
         )
 }
 
@@ -399,6 +403,7 @@ fn render_tls_cert_card<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(tr(lang, "inspector.tls_cert"))
@@ -496,6 +501,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         text("TLS Certificate Expiry")
@@ -671,11 +677,18 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     ));
 
     // Reverse Used-By Links (with Back navigation!)
-    if !gui.inspector.used_by.is_empty() {
-        let mut used_body = col().w_full().min_w(0.0).gap(4.0);
+    let used_body = if gui.inspector.used_by.is_empty() {
+        text(tr(lang, "inspector.no_used_by"))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0)
+    } else {
+        let mut list = col().w_full().min_w(0.0).gap(4.0);
         for target in &gui.inspector.used_by {
             let nav_key = target.clone();
-            used_body = used_body.child(
+            list = list.child(
                 Button::new(format!(
                     "{}: {}",
                     target.kind.kind,
@@ -696,13 +709,14 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 .build(k),
             );
         }
-        content = content.child(collapsible_inspector_card(
-            ctx,
-            "used_by",
-            tr(lang, "inspector.used_by"),
-            used_body,
-        ));
-    }
+        list
+    };
+    content = content.child(collapsible_inspector_card(
+        ctx,
+        "used_by",
+        tr(lang, "inspector.used_by"),
+        used_body,
+    ));
 
     col()
         .w_full()
@@ -794,6 +808,7 @@ fn render_form<S: GuiHost>(
             Button::new(tr(lang, "action.dry_run"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .disabled(disable_write)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SyncFormToYaml);
                     dispatch(s, tx, GuiAction::TriggerDryRunYaml);
@@ -854,6 +869,8 @@ fn render_form<S: GuiHost>(
                             .w_full()
                             .gap(6.0)
                             .flex_wrap()
+                            .shrink()
+                            .min_w(0.0)
                             .center_y()
                             .child(
                                 text("Deployment Spec")
@@ -868,6 +885,7 @@ fn render_form<S: GuiHost>(
                             .min_w(0.0)
                             .gap(8.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(
                                 text(tr(lang, "form.replicas"))
@@ -884,6 +902,7 @@ fn render_form<S: GuiHost>(
                             .min_w(0.0)
                             .gap(8.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(
                                 text(tr(lang, "form.container_image"))
@@ -935,6 +954,7 @@ fn render_form<S: GuiHost>(
                             .min_w(0.0)
                             .gap(8.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(text("Type").font(k.ty.small).color(k.c.text_muted))
                             .child(type_in)
@@ -965,6 +985,13 @@ fn render_form<S: GuiHost>(
                 .build(k)
                 .grow(1.0)
                 .min_w(150.0);
+            let svc_in = TextInput::new(&gui.widgets.form_service_name_edit)
+                .placeholder("backend-service")
+                .label("Backend Service")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_service_name_edit)
+                .build(k)
+                .grow(1.0)
+                .min_w(140.0);
             let path_in = TextInput::new(&gui.widgets.form_path_edit)
                 .placeholder("/")
                 .label("Path")
@@ -983,8 +1010,10 @@ fn render_form<S: GuiHost>(
                     .child(
                         row()
                             .w_full()
+                            .min_w(0.0)
                             .gap(6.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(
                                 text("Ingress Routing")
@@ -1000,6 +1029,7 @@ fn render_form<S: GuiHost>(
                             .min_w(0.0)
                             .gap(8.0)
                             .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(text("Host").font(k.ty.small).color(k.c.text_muted))
                             .child(host_in),
@@ -1010,6 +1040,18 @@ fn render_form<S: GuiHost>(
                             .min_w(0.0)
                             .gap(8.0)
                             .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(text("Service").font(k.ty.small).color(k.c.text_muted))
+                            .child(svc_in),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(8.0)
+                            .flex_wrap()
+                            .shrink()
                             .center_y()
                             .child(text("Path").font(k.ty.small).color(k.c.text_muted))
                             .child(path_in)
@@ -1094,6 +1136,7 @@ fn render_form_kv_card<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(k_in)
                 .child(v_in)
@@ -1140,7 +1183,8 @@ fn render_form_kv_card<S: GuiHost>(
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RemoveFormKeyValue(idx));
                         })
-                        .build(k),
+                        .build(k)
+                        .label(tr(ctx.lang, "action.delete")),
                 ),
         );
     }
@@ -1268,7 +1312,7 @@ fn render_yaml<S: GuiHost>(
             .key("inspector-save-yaml-btn"),
         )
         .child(
-            Button::new("✨ Ask AI")
+            Button::new(format!("✨ {}", tr(lang, "inspector.ask_ai")))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1383,7 +1427,7 @@ fn render_yaml<S: GuiHost>(
 
     // 36 Built-In YAML Templates Panel w/ cluster-aware dimming (`F-06.8`)
     if gui.inspector.templates_open {
-        body = body.child(render_yaml_templates_panel(ctx));
+        body = body.child(render_yaml_templates_panel(ctx, disable_write));
     }
 
     // Neat GitOps Export indicator (`F-06.10`)
@@ -1397,6 +1441,7 @@ fn render_yaml<S: GuiHost>(
                 .py(4.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .fill(k.c.info.bg)
                 .child(status_pill(tr(lang, "export.neat_toggle"), k.c.info, theme))
@@ -1505,7 +1550,7 @@ fn render_yaml<S: GuiHost>(
             );
         }
         val_bar = val_bar.child(
-            Button::new("Validate")
+            Button::new(tr(lang, "inspector.validate_yaml"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1577,30 +1622,45 @@ fn render_yaml<S: GuiHost>(
         .child(code_pane)
         .scroll_bar(k);
 
-    // Side-by-Side OpenAPI v3 Field Docs (`F-06.7`)
+    // Responsive OpenAPI v3 Field Docs (`F-06.7`, `GUI-14`):
+    // stack vertically when the Inspector drawer is narrower than 520px so the YAML editor stays usable.
     if gui.inspector.openapi_open {
-        body.child(
-            row()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .child(code_scroll)
-                .child(
-                    rune::el()
-                        .w(1.0)
-                        .h_full()
-                        .fill(k.c.border_weak)
-                        .a11y_hidden(),
-                )
-                .child(render_openapi_docs_panel(ctx)),
-        )
+        let stack_vertically = ctx.inspector_width < 520.0;
+        if stack_vertically {
+            body.child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(code_scroll)
+                    .child(h_divider(k.c.border_weak))
+                    .child(render_openapi_docs_panel(ctx, true)),
+            )
+        } else {
+            body.child(
+                row()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .child(code_scroll)
+                    .child(
+                        rune::el()
+                            .w(1.0)
+                            .h_full()
+                            .fill(k.c.border_weak)
+                            .a11y_hidden(),
+                    )
+                    .child(render_openapi_docs_panel(ctx, false)),
+            )
+        }
     } else {
         body.child(code_scroll)
     }
 }
 
-fn render_openapi_docs_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+fn render_openapi_docs_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, stacked: bool) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -1649,6 +1709,7 @@ fn render_openapi_docs_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0)
                 .gap(4.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(field.name.clone())
@@ -1692,20 +1753,35 @@ fn render_openapi_docs_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
 
-    col()
-        .w(230.0)
-        .h_full()
-        .min_w(160.0)
-        .min_h(0.0)
-        .fill(k.c.bg_deep)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
-        .scroll_bar(k)
+    if stacked {
+        col()
+            .w_full()
+            .h(200.0)
+            .max_h(220.0)
+            .min_w(0.0)
+            .min_h(120.0)
+            .fill(k.c.bg_deep)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar(k)
+    } else {
+        col()
+            .w(230.0)
+            .h_full()
+            .min_w(160.0)
+            .min_h(0.0)
+            .fill(k.c.bg_deep)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar(k)
+    }
 }
 
-fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, disable_write: bool) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -1759,6 +1835,8 @@ fn render_yaml_templates_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .disabled(disable_write)
+                .help(tr(lang, "templates.insert"))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InsertYamlTemplate(yaml_insert.clone()));
                 })
@@ -1954,6 +2032,7 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(status_pill(
                         "409 Conflict — 3-Way Merge",
@@ -2084,6 +2163,8 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                 };
                 entries_strip = entries_strip.child(
                     row()
+                        .role("button")
+                        .label(format!("{}/{} ({st_lbl})", entry.kind, entry.name))
                         .gap(4.0)
                         .center_y()
                         .px(6.0)
@@ -2259,6 +2340,7 @@ fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
         .py(6.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.layer_01)
         .child(
@@ -2306,6 +2388,7 @@ fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
                 .w_full()
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .child(chip_pill(&format!("{} nodes", g.nodes.len()), theme))
                 .child(chip_pill(&format!("{} edges", g.edges.len()), theme)),
         );
@@ -2324,6 +2407,7 @@ fn render_ego_map<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::
                         .min_w(0.0)
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(status_pill(
                             &node.key.kind.kind,
@@ -2430,6 +2514,7 @@ fn render_file_browser<S: GuiHost>(
         .py(6.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.layer_01)
         .child(
@@ -2615,7 +2700,7 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
 
     if events.is_empty() {
         return empty_state(
-            "No Recent Object Events",
+            tr(ctx.lang, "inspector.no_events"),
             "Kubernetes events expire after 1 hour. Switch to `:ev` for all cluster events.",
             theme,
         );
@@ -2792,6 +2877,7 @@ fn render_secrets<S: GuiHost>(
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(key_in)
                 .child(val_in)
@@ -2848,7 +2934,12 @@ fn render_secrets<S: GuiHost>(
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::ToggleSecretRowDeleted(idx));
                         })
-                        .build(k),
+                        .build(k)
+                        .label(if row_item.deleted {
+                            tr(lang, "secret.undo_delete")
+                        } else {
+                            tr(lang, "action.delete")
+                        }),
                     ),
             );
         }
@@ -2916,7 +3007,7 @@ fn render_actions<S: GuiHost>(
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, false);
+    let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true);
     let pf_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::PortForward, false);
     let mutate_gate =
         gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true);
@@ -2965,20 +3056,19 @@ fn render_actions<S: GuiHost>(
         );
     }
 
-    // Read-only operational & debugging shortcuts (RBAC gated)
-    let ops_card = card_shell(theme)
-        .child(
-            text("Inspection & Debugging")
-                .font(theme.ty_section)
-                .color(k.c.text_base),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
+    // Read-only operational & debugging shortcuts scoped by resource kind & RBAC (`GUI-10`, `GUI-22`)
+    let kind_str = key.kind.kind.as_str();
+    let supports_logs = matches!(
+        kind_str,
+        "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "CronJob"
+    );
+    let supports_exec = kind_str == "Pod";
+    let supports_pf = matches!(kind_str, "Pod" | "Service" | "Deployment" | "StatefulSet");
+
+    if supports_logs || supports_exec || supports_pf {
+        let mut ops_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        if supports_logs {
+            ops_row = ops_row
                 .child(
                     Button::new(tr(lang, "action.logs"))
                         .variant(ButtonVariant::Outline)
@@ -2996,7 +3086,7 @@ fn render_actions<S: GuiHost>(
                         .build(k),
                 )
                 .child(
-                    Button::new("Previous Logs")
+                    Button::new(tr(lang, "logs.previous"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -3010,7 +3100,10 @@ fn render_actions<S: GuiHost>(
                             );
                         })
                         .build(k),
-                )
+                );
+        }
+        if supports_exec {
+            ops_row = ops_row
                 .child(
                     Button::new(tr(lang, "action.exec"))
                         .variant(ButtonVariant::Outline)
@@ -3058,20 +3151,29 @@ fn render_actions<S: GuiHost>(
                             );
                         })
                         .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.port_forward"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(pf_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
-                        })
-                        .build(k),
-                ),
-        );
-
-    content = content.child(ops_card);
+                );
+        }
+        if supports_pf {
+            ops_row = ops_row.child(
+                Button::new(tr(lang, "action.port_forward"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(pf_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
+                    })
+                    .build(k),
+            );
+        }
+        let ops_card = card_shell(theme)
+            .child(
+                text("Inspection & Debugging")
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(ops_row);
+        content = content.child(ops_card);
+    }
 
     // Kind-specific Action Dialogs: Node Cordon/Uncordon/Drain (`F-04.6`, `F-14.3`)
     if key.kind.kind == "Node" {
@@ -3193,6 +3295,8 @@ fn render_actions<S: GuiHost>(
                         .w_full()
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
                         .child(
                             Button::new(tr(lang, "node.drain_preview"))
                                 .variant(ButtonVariant::Outline)
@@ -3219,6 +3323,8 @@ fn render_actions<S: GuiHost>(
                         .w_full()
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
                         .child(chip_pill(
                             &format!("Evictable: {}", rep.evicted_pods.len()),
                             theme,
@@ -3317,6 +3423,7 @@ fn render_actions<S: GuiHost>(
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(lbl_k_in)
                     .child(lbl_v_in)
@@ -3359,6 +3466,7 @@ fn render_actions<S: GuiHost>(
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(taint_k_in)
                     .child(taint_v_in)
@@ -3422,6 +3530,8 @@ fn render_actions<S: GuiHost>(
                         .w_full()
                         .gap(6.0)
                         .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
                         .center_y()
                         .child(size_in)
                         .child(
@@ -3451,6 +3561,7 @@ fn render_actions<S: GuiHost>(
                 Button::new("Mint & Export Scoped Kubeconfig")
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::ExportSaKubeconfig);
                     })
@@ -3508,64 +3619,82 @@ fn render_actions<S: GuiHost>(
         );
     }
 
-    // Workload Scale, Rollout Pause/Resume/Rollback, CronJob Trigger/Suspend, Pod Evict (`F-04.3`)
-    let workload_card = card_shell(theme)
-        .child(
+    // Kind-scoped Lifecycle Mutations (`GUI-22`): never show Deployment/CronJob/Pod buttons on ConfigMap/Secret/Node/Service!
+    let supports_scale = matches!(
+        kind_str,
+        "Deployment" | "StatefulSet" | "ReplicaSet" | "ReplicationController"
+    );
+    let supports_rollout = matches!(kind_str, "Deployment" | "StatefulSet" | "DaemonSet");
+    let supports_pause = kind_str == "Deployment";
+    let supports_cronjob = kind_str == "CronJob";
+    let supports_suspend = matches!(kind_str, "CronJob" | "Job");
+    let supports_evict = kind_str == "Pod";
+
+    if supports_scale || supports_rollout || supports_cronjob || supports_suspend || supports_evict
+    {
+        let mut workload_card = card_shell(theme).key("inspector-lifecycle-card").child(
             text("Lifecycle Mutations")
                 .font(theme.ty_section)
                 .color(k.c.text_base),
-        )
-        .child(
-            row()
+        );
+
+        if supports_scale || supports_rollout {
+            let mut row1 = row()
                 .w_full()
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
                 .shrink()
-                .center_y()
-                .child(
-                    Button::new("−")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::AdjustScaleDraft(-1));
-                        })
-                        .build(k),
-                )
-                .child(
-                    text(format!("Replicas: {replicas}"))
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_base),
-                )
-                .child(
-                    Button::new("+")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::AdjustScaleDraft(1));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.scale"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::ScaleWorkload {
-                                    key: k_scale.clone(),
-                                    replicas,
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
+                .center_y();
+            if supports_scale {
+                row1 = row1
+                    .child(
+                        Button::new("−")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::AdjustScaleDraft(-1));
+                            })
+                            .build(k)
+                            .label(tr(lang, "a11y.zoom_out")),
+                    )
+                    .child(
+                        text(format!("{}: {replicas}", tr(lang, "form.replicas")))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        Button::new("+")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::AdjustScaleDraft(1));
+                            })
+                            .build(k)
+                            .label(tr(lang, "a11y.zoom_in")),
+                    )
+                    .child(
+                        Button::new(tr(lang, "action.scale"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestMutation(ConfirmActionKind::ScaleWorkload {
+                                        key: k_scale.clone(),
+                                        replicas,
+                                    }),
+                                );
+                            })
+                            .build(k),
+                    );
+            }
+            if supports_rollout {
+                row1 = row1.child(
                     Button::new(tr(lang, "action.restart"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
@@ -3580,40 +3709,47 @@ fn render_actions<S: GuiHost>(
                             );
                         })
                         .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.rollout_pause"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::RolloutPause {
-                                    key: k_pause.clone(),
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.rollout_resume"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::RolloutResume {
-                                    key: k_resume.clone(),
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
+                );
+                if supports_pause {
+                    row1 = row1
+                        .child(
+                            Button::new(tr(lang, "action.rollout_pause"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(write_disabled)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RequestMutation(
+                                            ConfirmActionKind::RolloutPause {
+                                                key: k_pause.clone(),
+                                            },
+                                        ),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "action.rollout_resume"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(write_disabled)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RequestMutation(
+                                            ConfirmActionKind::RolloutResume {
+                                                key: k_resume.clone(),
+                                            },
+                                        ),
+                                    );
+                                })
+                                .build(k),
+                        );
+                }
+                row1 = row1.child(
                     Button::new(tr(lang, "action.rollout_rollback"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
@@ -3629,16 +3765,15 @@ fn render_actions<S: GuiHost>(
                             );
                         })
                         .build(k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .child(
+                );
+            }
+            workload_card = workload_card.child(row1);
+        }
+
+        if supports_cronjob || supports_suspend || supports_evict {
+            let mut row2 = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+            if supports_cronjob {
+                row2 = row2.child(
                     Button::new(tr(lang, "action.trigger_cronjob"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
@@ -3653,46 +3788,51 @@ fn render_actions<S: GuiHost>(
                             );
                         })
                         .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.suspend"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(
-                                    ConfirmActionKind::SuspendJobOrCronJob {
-                                        key: k_suspend.clone(),
-                                        suspend: true,
-                                    },
-                                ),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.resume"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(
-                                    ConfirmActionKind::SuspendJobOrCronJob {
-                                        key: k_unsuspend.clone(),
-                                        suspend: false,
-                                    },
-                                ),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
+                );
+            }
+            if supports_suspend {
+                row2 = row2
+                    .child(
+                        Button::new(tr(lang, "action.suspend"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestMutation(
+                                        ConfirmActionKind::SuspendJobOrCronJob {
+                                            key: k_suspend.clone(),
+                                            suspend: true,
+                                        },
+                                    ),
+                                );
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "action.resume"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(write_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::RequestMutation(
+                                        ConfirmActionKind::SuspendJobOrCronJob {
+                                            key: k_unsuspend.clone(),
+                                            suspend: false,
+                                        },
+                                    ),
+                                );
+                            })
+                            .build(k),
+                    );
+            }
+            if supports_evict {
+                row2 = row2.child(
                     Button::new(tr(lang, "action.evict_pod"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
@@ -3707,8 +3847,13 @@ fn render_actions<S: GuiHost>(
                             );
                         })
                         .build(k),
-                ),
-        );
+                );
+            }
+            workload_card = workload_card.child(row2);
+        }
+
+        content = content.child(workload_card);
+    }
 
     // Destructive actions (require ConfirmModal / typed resource name in Prod)
     let danger_card = card_shell(theme)
@@ -3776,7 +3921,7 @@ fn render_actions<S: GuiHost>(
                 ),
         );
 
-    content = content.child(workload_card).child(danger_card);
+    content = content.child(danger_card);
 
     col()
         .w_full()

@@ -10,9 +10,42 @@
 use std::path::PathBuf;
 
 use clustivo_gui::preview::{apply_scene_preset, build_mock_preview_state, render_runtime_png_cpu};
+use clustivo_gui::state::{
+    ActiveView, BottomDockTab, ConfirmActionKind, ConfirmModalState, HelmSubTab, InspectorTab,
+};
 use clustivo_gui::view_gui;
-use clustivo_types::ThemeKind;
+use clustivo_types::{Language, ThemeKind};
 use rune::{Env, Runtime};
+
+/// Verifies that critical keyed surfaces stay contained inside `[0..=w, 0..=h]` with small
+/// rounding tolerance (`2.0px`), ensuring no clipping/overflow at narrow `960x620` viewports.
+fn assert_keys_within_viewport(
+    rt: &Runtime<clustivo_gui::state::GuiState>,
+    viewport: (f32, f32),
+    keys: &[&str],
+    label: &str,
+) {
+    let elements = rt.elements();
+    let (vw, vh) = viewport;
+    let tol = 2.0_f32;
+    for key in keys {
+        let el = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some(*key))
+            .unwrap_or_else(|| panic!("[{label}] expected key `{key}` to be mounted"));
+        let [x, y, w, h] = el.rect;
+        assert!(
+            w > 0.0 && h > 0.0,
+            "[{label}] key `{key}` has degenerate rect {:?}",
+            el.rect
+        );
+        assert!(
+            x >= -tol && y >= -tol && (x + w) <= vw + tol && (y + h) <= vh + tol,
+            "[{label}] key `{key}` overflows viewport {viewport:?}: rect={:?}",
+            el.rect
+        );
+    }
+}
 
 fn run_on_large_stack<F: FnOnce() + Send + 'static>(f: F) {
     let handle = std::thread::Builder::new()
@@ -495,6 +528,206 @@ fn audit_shard_11_r2_topology_traffic_and_settings_updates() {
             ThemeKind::HighContrast,
             true,
             None,
+        );
+    });
+}
+
+#[test]
+fn audit_shard_12_narrow_960x620_vi_font_scale_and_four_themes_containment() {
+    run_on_large_stack(|| {
+        let viewport = (960.0, 620.0);
+        let themes = [
+            (ThemeKind::Adaptive, true, Language::En, 1.0),
+            (ThemeKind::StudioLight, false, Language::Vi, 1.25),
+            (ThemeKind::HighContrast, true, Language::Vi, 1.25),
+            (ThemeKind::K9sDense, true, Language::En, 1.25),
+        ];
+
+        for (theme, dark, lang, scale) in themes {
+            let mut state = build_mock_preview_state("workloads");
+            state.config.theme = theme;
+            state.config.language = lang;
+            state.config.ui_font_scale = scale;
+            let mut rt = Runtime::new(state, view_gui, viewport, Env::new(dark, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            assert_keys_within_viewport(
+                &rt,
+                viewport,
+                &[
+                    "clustivo-root",
+                    "clustivo-hotbar",
+                    "clustivo-status-bar",
+                    "header-namespace-btn",
+                ],
+                &format!("narrow-{theme:?}-{lang:?}-{scale}"),
+            );
+        }
+    });
+}
+
+#[test]
+fn audit_shard_13_modals_and_popovers_contained_in_960x620_vi_scaled() {
+    run_on_large_stack(|| {
+        let viewport = (960.0, 620.0);
+
+        // 1. Confirm modal
+        let mut st = build_mock_preview_state("workloads");
+        st.config.language = Language::Vi;
+        st.config.ui_font_scale = 1.25;
+        let cid = st.active_cluster.clone().expect("active cluster");
+        let sample_key = st
+            .clusters
+            .get(&cid)
+            .and_then(|c| c.resources_by_kind.get("/v1/Pod"))
+            .and_then(|p| p.first())
+            .map(|r| r.key.clone())
+            .expect("sample pod key");
+        st.confirm_modal = Some(ConfirmModalState {
+            title: "Delete Production Pod".to_owned(),
+            message: "Confirm deleting production pod".to_owned(),
+            requires_typed_name: Some(sample_key.name.clone()),
+            typed_input: String::new(),
+            is_production: true,
+            action: ConfirmActionKind::DeleteResource {
+                key: sample_key.clone(),
+                force: false,
+            },
+        });
+        let mut rt = Runtime::new(st, view_gui, viewport, Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+        assert_keys_within_viewport(&rt, viewport, &["confirm-safety-modal"], "confirm-modal");
+
+        // 2. Shortcuts Help Modal
+        let mut st2 = build_mock_preview_state("workloads");
+        st2.config.language = Language::Vi;
+        st2.config.ui_font_scale = 1.25;
+        st2.shortcuts_help_open = true;
+        let mut rt2 = Runtime::new(st2, view_gui, viewport, Env::new(true, 1.0));
+        rt2.frame(0.0);
+        rt2.settle_all();
+        rt2.frame(0.0);
+        assert_keys_within_viewport(&rt2, viewport, &["shortcuts-help-modal"], "shortcuts-modal");
+        assert!(
+            rt2.elements()
+                .iter()
+                .filter_map(|e| e.text.as_deref())
+                .any(|t| t.contains("Ctrl+Shift+D")),
+            "shortcuts modal should advertise Ctrl+Shift+D for Force Delete"
+        );
+
+        // 3. Auto-Update Modal
+        let mut st3 = build_mock_preview_state("updater_inspector");
+        st3.config.language = Language::Vi;
+        st3.config.ui_font_scale = 1.25;
+        st3.update_modal_open = true;
+        let mut rt3 = Runtime::new(st3, view_gui, viewport, Env::new(true, 1.0));
+        rt3.frame(0.0);
+        rt3.settle_all();
+        rt3.frame(0.0);
+        assert_keys_within_viewport(
+            &rt3,
+            viewport,
+            &["auto-update-modal", "update-modal-check-btn"],
+            "auto-update-modal",
+        );
+
+        // 4. Argo Sync Dialog
+        let mut st4 = build_mock_preview_state("helm_diff");
+        st4.config.language = Language::Vi;
+        st4.helm_sub_tab = HelmSubTab::GitOps;
+        st4.argo_sync_dialog_open = true;
+        st4.argo_sync_target = Some(sample_key);
+        let mut rt4 = Runtime::new(st4, view_gui, viewport, Env::new(true, 1.0));
+        rt4.frame(0.0);
+        rt4.settle_all();
+        rt4.frame(0.0);
+        assert_keys_within_viewport(&rt4, viewport, &["argo-sync-dialog"], "argo-sync-dialog");
+
+        // 5. Floating popovers (ns-picker, hotbar-quick-menu, sidebar-flyout) with backdrops
+        let mut st5 = build_mock_preview_state("workloads");
+        st5.config.language = Language::Vi;
+        st5.ns_picker_open = true;
+        st5.hotbar_menu_cluster = Some(cid);
+        st5.sidebar_icon_rail = true;
+        st5.sidebar_flyout_group = Some("kinds".to_owned());
+        let mut rt5 = Runtime::new(st5, view_gui, viewport, Env::new(true, 1.0));
+        rt5.frame(0.0);
+        rt5.settle_all();
+        rt5.frame(0.0);
+        assert_keys_within_viewport(
+            &rt5,
+            viewport,
+            &[
+                "ns-picker-popover",
+                "ns-picker-backdrop",
+                "hotbar-quick-menu",
+                "hotbar-quick-menu-backdrop",
+                "icon-rail-flyout-card",
+                "sidebar-flyout-backdrop",
+            ],
+            "floating-popovers",
+        );
+    });
+}
+
+#[test]
+fn audit_shard_14_inspector_tabs_and_audit_dock_contained_in_960x620() {
+    run_on_large_stack(|| {
+        let viewport = (960.0, 620.0);
+        let tabs = [
+            InspectorTab::Yaml,
+            InspectorTab::Secrets,
+            InspectorTab::Files,
+            InspectorTab::Actions,
+            InspectorTab::EgoMap,
+        ];
+        for tab in tabs {
+            let mut st = build_mock_preview_state("workloads-inspector");
+            st.config.language = Language::Vi;
+            st.config.ui_font_scale = 1.25;
+            st.inspector.open = true;
+            st.inspector.tab = tab;
+            if tab == InspectorTab::Yaml {
+                st.inspector.openapi_open = true;
+            }
+            let mut rt = Runtime::new(st, view_gui, viewport, Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            assert_keys_within_viewport(
+                &rt,
+                viewport,
+                &["clustivo-root", "inspector-drawer", "clustivo-status-bar"],
+                &format!("inspector-{tab:?}"),
+            );
+        }
+
+        // Audit dock view + Reachability matrix scroll container at 960x620
+        let mut st_dock = build_mock_preview_state("reachability_rbac_timeline");
+        st_dock.config.language = Language::Vi;
+        st_dock.active_view = ActiveView::Reachability;
+        st_dock.bottom_dock_open = true;
+        st_dock.bottom_dock_tab = BottomDockTab::Audit;
+        let mut rt_dock = Runtime::new(st_dock, view_gui, viewport, Env::new(true, 1.0));
+        rt_dock.frame(0.0);
+        rt_dock.settle_all();
+        rt_dock.frame(0.0);
+        assert_keys_within_viewport(
+            &rt_dock,
+            viewport,
+            &[
+                "clustivo-root",
+                "reachability-view",
+                "reachability-matrix-scroll",
+                "audit-dock-view",
+                "clustivo-status-bar",
+            ],
+            "audit-dock-and-reachability",
         );
     });
 }

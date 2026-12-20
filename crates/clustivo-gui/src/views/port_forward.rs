@@ -10,8 +10,19 @@ use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{GuiAction, RbacPerm};
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill};
+
+/// Formats a local port-forward HTTP URL, bracketing IPv6 literal hosts (`[::1]`).
+#[must_use]
+pub fn format_port_forward_url(local_host: &str, local_port: u16) -> String {
+    let host = local_host.trim();
+    if host.contains(':') && !host.starts_with('[') {
+        format!("http://[{host}]:{local_port}")
+    } else {
+        format!("http://{host}:{local_port}")
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
@@ -40,6 +51,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .build(k)
         .w(68.0);
 
+    let pf_gate = gui.action_gate_reason(gui.active_cluster.as_ref(), RbacPerm::PortForward, false);
     let quick_bar = row()
         .w_full()
         .min_w(0.0)
@@ -75,9 +87,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(text("→ 127.0.0.1:").font(k.ty.small).color(k.c.text_muted))
         .child(local_input)
         .child(
-            Button::new("Start Tunnel")
+            Button::new(tr(lang, "action.port_forward"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
+                .disabled(pf_gate.is_some())
+                .help(pf_gate.unwrap_or(tr(lang, "action.port_forward")))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StartQuickPortForward);
                 })
@@ -146,6 +160,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(
                             text(format!("{} — {}", tr(lang, "benchmark.title"), bench.url))
@@ -156,7 +171,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .min_w(0.0),
                         )
                         .child(status_pill(
-                            &format!("{:.1} req/s", bench.requests_per_sec),
+                            &format!(
+                                "{:.1} {}",
+                                bench.requests_per_sec,
+                                tr(lang, "benchmark.rps")
+                            ),
                             theme.k8s.running,
                             theme,
                         ))
@@ -195,13 +214,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .w(110.0);
         let bench_reqs = TextInput::new(&gui.widgets.bench_requests_edit)
             .placeholder("100")
-            .label("Requests")
+            .label(tr(lang, "benchmark.requests"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bench_requests_edit)
             .build(k)
             .w(58.0);
         let bench_conc = TextInput::new(&gui.widgets.bench_concurrency_edit)
             .placeholder("10")
-            .label("Concurrency")
+            .label(tr(lang, "benchmark.concurrency"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bench_concurrency_edit)
             .build(k)
             .w(50.0);
@@ -243,10 +262,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 PortForwardState::Error(e) => (format!("Error: {e}"), HealthLevel::Error),
             };
             let colors = theme.status_colors(&state_label, health);
-            let url = format!(
-                "http://{}:{}",
-                status.spec.local_host, status.bound_local_port
-            );
+            let url = format_port_forward_url(&status.spec.local_host, status.bound_local_port);
             let open_url = url.clone();
             let copy_url = url.clone();
             let save_spec = status.spec.clone();
@@ -290,7 +306,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             theme,
                         ))
                         .child(
-                            Button::new("Open")
+                            Button::new(tr(lang, "action.open_browser"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -303,7 +319,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .build(k),
                         )
                         .child(
-                            Button::new("Copy")
+                            Button::new(tr(lang, "action.copy"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -329,7 +345,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .build(k),
                         )
                         .child(
-                            Button::new("Bench")
+                            Button::new(tr(lang, "benchmark.run"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -378,4 +394,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         root = root.child(pb).child(h_divider(k.c.border_muted));
     }
     root.child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_port_forward_url_brackets_ipv6_hosts() {
+        assert_eq!(
+            format_port_forward_url("127.0.0.1", 8080),
+            "http://127.0.0.1:8080"
+        );
+        assert_eq!(format_port_forward_url("::1", 8080), "http://[::1]:8080");
+        assert_eq!(
+            format_port_forward_url("fe80::1", 9090),
+            "http://[fe80::1]:9090"
+        );
+        assert_eq!(format_port_forward_url("[::1]", 8080), "http://[::1]:8080");
+        assert_eq!(
+            format_port_forward_url("localhost", 3000),
+            "http://localhost:3000"
+        );
+    }
 }

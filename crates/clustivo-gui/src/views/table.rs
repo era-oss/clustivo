@@ -83,23 +83,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .build(k)
         .key("table-filter-suggest-btn");
 
-    let sweep_btn = Button::new(if sweep_mode { ":all ●" } else { ":all" })
-        .variant(if sweep_mode {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSweepAllMode);
-        })
-        .build(k)
-        .key("table-sweep-all-btn");
+    let sweep_btn = Button::new(if sweep_mode {
+        format!("{} ●", tr(lang, "action.sweep_all"))
+    } else {
+        ":all".to_owned()
+    })
+    .help(tr(lang, "action.sweep_all"))
+    .variant(if sweep_mode {
+        ButtonVariant::Submit
+    } else {
+        ButtonVariant::Outline
+    })
+    .control_size(ControlSize::Small)
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::ToggleSweepAllMode);
+    })
+    .build(k)
+    .key("table-sweep-all-btn");
 
     let jsonpath_btn = Button::new(if gui.jsonpath_bar.open {
-        "JSONPath ●"
+        format!("{} ●", tr(lang, "action.jsonpath_query"))
     } else {
-        "JSONPath"
+        tr(lang, "action.jsonpath_query").to_owned()
     })
     .variant(if gui.jsonpath_bar.open {
         ButtonVariant::Submit
@@ -140,9 +145,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .key("table-autofit-cols-btn");
 
     let webhooks_btn = Button::new(if gui.webhooks_panel_expanded {
-        "Webhooks ●"
+        format!("{} ●", tr(lang, "nav.webhooks"))
     } else {
-        "Webhooks"
+        tr(lang, "nav.webhooks").to_owned()
     })
     .variant(if gui.webhooks_panel_expanded {
         ButtonVariant::Submit
@@ -156,7 +161,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     .build(k)
     .key("table-webhooks-btn");
 
-    let operators_btn = Button::new("Operators")
+    let operators_btn = Button::new(tr(lang, "nav.operators"))
         .variant(if gui.selected_operator_kind.is_some() {
             ButtonVariant::Submit
         } else {
@@ -563,8 +568,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     // Selected-row quick action strip gated by BOTH Read-Only AND RBAC (`F-13.3`)!
     if let Some(sel_key) = gui.selected_key.clone() {
-        let exec_gate =
-            gui.action_gate_reason(Some(&sel_key.cluster_id), RbacPerm::ExecPods, false);
+        let exec_gate = gui.action_gate_reason(Some(&sel_key.cluster_id), RbacPerm::ExecPods, true);
         let pf_gate =
             gui.action_gate_reason(Some(&sel_key.cluster_id), RbacPerm::PortForward, false);
         let del_gate =
@@ -1422,6 +1426,12 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                 tr(lang, "webhooks.missing_service").to_owned()
             } else if entry.ready_endpoints == 0 && entry.service_name.is_some() {
                 tr(lang, "webhooks.zero_endpoints").to_owned()
+            } else if entry.risk == WebhookRiskLevel::Healthy {
+                format!(
+                    "{} ({} ep)",
+                    tr(lang, "webhooks.healthy"),
+                    entry.ready_endpoints
+                )
             } else {
                 format!("{} ready ep", entry.ready_endpoints)
             };

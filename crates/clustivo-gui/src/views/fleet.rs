@@ -97,10 +97,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .min_w(0.0)
         .gap(10.0)
         .flex_wrap()
+        .shrink()
         .child(fleet_kpi_tile(
-            "Clusters",
+            tr(lang, "shell.hotbar"),
             &format!("{healthy_clusters}/{total_clusters}"),
-            "connected & healthy",
+            tr(lang, "cluster.connected"),
             theme.k8s.running.fg,
             theme,
         ))
@@ -112,7 +113,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ))
         .child(fleet_kpi_tile(
-            "Pods",
+            tr(lang, "nav.pods"),
             &total_pods.to_string(),
             "watched across fleet",
             k.c.text_base,
@@ -130,7 +131,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ));
 
-    let mut cards_grid = row().w_full().min_w(0.0).gap(12.0).flex_wrap();
+    let mut cards_grid = row().w_full().min_w(0.0).gap(12.0).flex_wrap().shrink();
 
     if gui.cluster_order.is_empty() {
         cards_grid = cards_grid.child(empty_state(
@@ -149,11 +150,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             let local_dev = gui.local_dev_badge(cid);
 
             let (conn_label, conn_health) = match &cs.entry.connection_state {
-                ClusterConnectionState::Connected => ("Connected", HealthLevel::Healthy),
-                ClusterConnectionState::Connecting => ("Connecting", HealthLevel::Pending),
-                ClusterConnectionState::SignInNeeded(_) => ("Sign-in needed", HealthLevel::Error),
+                ClusterConnectionState::Connected => {
+                    (tr(lang, "cluster.connected"), HealthLevel::Healthy)
+                }
+                ClusterConnectionState::Connecting => {
+                    (tr(lang, "cluster.connecting"), HealthLevel::Pending)
+                }
+                ClusterConnectionState::SignInNeeded(_) => {
+                    (tr(lang, "cluster.sign_in_needed"), HealthLevel::Error)
+                }
                 ClusterConnectionState::Error(_) => ("Error", HealthLevel::Error),
-                ClusterConnectionState::Disconnected => ("Disconnected", HealthLevel::Unknown),
+                ClusterConnectionState::Disconnected => {
+                    (tr(lang, "cluster.disconnected"), HealthLevel::Unknown)
+                }
             };
 
             let nodes = cs
@@ -186,18 +195,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 None => ("CP N/A", HealthLevel::Unknown),
             };
 
-            let popeye_score = cs
-                .sanitizer_report
-                .as_ref()
-                .map(|r| r.score)
-                .unwrap_or(if warn_pods == 0 { 92 } else { 74 });
-            let ring_color = if popeye_score >= 85 {
-                theme.k8s.running.fg
-            } else if popeye_score >= 70 {
-                theme.k8s.pending.fg
-            } else {
-                theme.k8s.failed.fg
+            let popeye_score = cs.sanitizer_report.as_ref().map(|r| r.score);
+            let ring_color = match popeye_score {
+                Some(s) if s >= 85 => theme.k8s.running.fg,
+                Some(s) if s >= 70 => theme.k8s.pending.fg,
+                Some(_) => theme.k8s.failed.fg,
+                None => theme.k8s.neutral.fg,
             };
+            let score_value_label = popeye_score
+                .map(|s| format!("{s}%"))
+                .unwrap_or_else(|| "—".to_owned());
 
             let ver_text = cs
                 .entry
@@ -287,14 +294,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .center_y()
                                 .shrink_by(0.0)
                                 .child(score_ring(
-                                    popeye_score as f32 / 100.0,
+                                    popeye_score.map_or(0.0, |s| s as f32 / 100.0),
                                     30.0,
                                     ring_color,
                                     k.c.text_muted,
-                                    "Popeye Health Score",
+                                    tr(lang, "sanitizer.score"),
                                 ))
                                 .child(
-                                    text(format!("{popeye_score}%"))
+                                    text(score_value_label)
                                         .font(theme.ty_mono_num)
                                         .color(ring_color),
                                 ),
@@ -307,6 +314,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(0.0)
                         .gap(10.0)
                         .flex_wrap()
+                        .shrink()
                         .child(chip_pill(
                             &format!("Nodes {ready_nodes}/{}", nodes.len()),
                             theme,
@@ -346,7 +354,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .shrink()
                         .center_y()
                         .child(
-                            Button::new("Pulse")
+                            Button::new(tr(lang, "nav.pulse"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -356,7 +364,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .build(k),
                         )
                         .child(
-                            Button::new("Sanitizer")
+                            Button::new(tr(lang, "nav.sanitizer"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -371,7 +379,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(spacer())
                         .child(
-                            Button::new("Connect")
+                            Button::new(tr(lang, "cluster.connect"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {

@@ -82,6 +82,28 @@ fn build_field_menu<S: 'static>(
     let _ = menu.build(kit, layer);
 }
 
+const PALETTE_VISIBLE_WINDOW: usize = 14;
+
+/// Computes the sliding viewport window centered/scrolled around `selected_idx`
+/// so navigating past item 14 keeps the active row visible & highlighted (`GUI-20`).
+#[must_use]
+pub fn palette_visible_range(
+    total: usize,
+    selected_idx: usize,
+    window: usize,
+) -> std::ops::Range<usize> {
+    if total == 0 || window == 0 {
+        return 0..0;
+    }
+    if total <= window {
+        return 0..total;
+    }
+    let clamped_sel = selected_idx.min(total - 1);
+    let half = window / 2;
+    let start = clamped_sel.saturating_sub(half).min(total - window);
+    start..(start + window)
+}
+
 fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
     let Some(mode) = ctx.gui.palette_mode else {
         return;
@@ -120,8 +142,10 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         .key("command-palette-input")
         .w_full();
 
+    let visible_range = palette_visible_range(items.len(), selected_idx, PALETTE_VISIBLE_WINDOW);
     let mut list = col().w_full().min_w(0.0).gap(2.0).padding(6.0);
-    for (idx, item) in items.iter().take(14).enumerate() {
+    for idx in visible_range {
+        let item = &items[idx];
         let is_sel = idx == selected_idx;
         let action = item.action.clone();
         let mut row_el = row()
@@ -194,6 +218,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         .w(580.0)
         .max_w(620.0)
         .h(440.0)
+        .max_h(500.0)
         .radius(10.0)
         .fill(theme.surface_glass)
         .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_strong)
@@ -427,7 +452,10 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             "k9s Command Mode (:po, :deploy, :helm, :map, :san, :pf, :ro)",
         ),
         ("/ or Ctrl+F", "Focus Property Filter DSL bar"),
-        ("Ctrl+Z", "Toggle Error Zoom (hide Healthy resources)"),
+        (
+            "Ctrl+Shift+Z / Alt+Z",
+            "Toggle Error Zoom (hide Healthy resources)",
+        ),
         ("Ctrl/Cmd+B", "Toggle Sidebar Navigation"),
         (
             "Ctrl/Cmd+J",
@@ -443,7 +471,10 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         ("l / p", "Stream Logs / Previous Terminated Container Logs"),
         ("s / f", "Exec Pod Shell / Start Port-Forward"),
         ("x", "Toggle Secret Decode / Mask"),
-        ("Ctrl+D / Ctrl+K", "Delete / Force Delete (SafetyGuard)"),
+        (
+            "Ctrl+D / Ctrl+Shift+D",
+            "Delete / Force Delete (SafetyGuard)",
+        ),
         ("Esc", "Close overlay / Inspector / clear filter"),
     ];
 
@@ -497,7 +528,8 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
                             })
-                            .build(k),
+                            .build(k)
+                            .label(tr(lang, "action.delete")),
                     ),
             );
         }
@@ -509,6 +541,7 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         .label(tr(lang, "shell.shortcuts_title"))
         .w(540.0)
         .max_w(580.0)
+        .max_h(540.0)
         .padding(16.0)
         .gap(12.0)
         .radius(10.0)
@@ -542,7 +575,18 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 ),
         )
         .child(h_divider(k.c.border_weak))
-        .child(rows);
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(rows)
+                .scroll_bar(k),
+        );
 
     let card = k.elevate(card, &k.elevation.overlay);
     layer.push(
@@ -629,7 +673,8 @@ fn mount_toasts<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::DismissToast(tid));
                     })
-                    .build(k),
+                    .build(k)
+                    .label(tr(ctx.lang, "a11y.dismiss_toast")),
             );
         stack = stack.child(k.elevate(toast_card, &k.elevation.overlay));
     }
@@ -651,77 +696,60 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
     let channel = gui.config.update_settings.channel;
     let auto_check = gui.config.update_settings.auto_check;
 
-    let mut card = col()
-        .key("auto-update-modal")
-        .role("dialog")
-        .label(tr(lang, "update.title"))
-        .w(580.0)
-        .max_w(640.0)
-        .max_h(600.0)
-        .padding(16.0)
-        .gap(12.0)
-        .radius(10.0)
-        .fill(k.c.layer_01)
-        .border(1.5, k.c.border_strong)
-        .modal(true, |s: &mut S| {
-            let gui = s.gui_mut();
-            gui.update_modal_open = false;
-            gui.update_restart_confirm_armed = false;
-        })
-        .modal_click_outside(true)
+    let header_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
         .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(
-                    text(tr(lang, "update.title"))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
-                .child(
-                    Button::new(tr(lang, "update.channel.stable"))
-                        .variant(if channel == UpdateChannel::Stable {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "update.channel.beta"))
-                        .variant(if channel == UpdateChannel::Beta {
-                            ButtonVariant::Submit
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("×")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CloseUpdateModal);
-                        })
-                        .build(k)
-                        .key("update-modal-close-btn"),
-                ),
+            text(tr(lang, "update.title"))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .min_w(0.0),
         )
-        .child(h_divider(k.c.border_weak));
+        .child(chip_pill(&format!("v{}", env!("CARGO_PKG_VERSION")), theme))
+        .child(
+            Button::new(tr(lang, "update.channel.stable"))
+                .variant(if channel == UpdateChannel::Stable {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Stable));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "update.channel.beta"))
+                .variant(if channel == UpdateChannel::Beta {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetUpdateChannel(UpdateChannel::Beta));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new("×")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseUpdateModal);
+                })
+                .build(k)
+                .key("update-modal-close-btn")
+                .label(tr(lang, "a11y.close_dialog")),
+        );
+
+    let mut body_col = col().w_full().min_w(0.0).gap(12.0);
 
     // Install Origin + Check Schedule Snapshot Metadata (F-17.1, F-17.2)
     let snap = &gui.update_status;
@@ -743,8 +771,9 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         ));
     if let Some(last_ms) = snap.last_checked_epoch_ms {
         let age = clustivo_i18n::format_age(lang, last_ms, ctx.now_ms.max(last_ms));
+        let ago = tr_fmt(lang, "enum.time.ago", &[("age", &age)]);
         meta_strip = meta_strip.child(chip_pill(
-            &format!("{}: {age} ago", tr(lang, "update.last_checked_label")),
+            &format!("{}: {ago}", tr(lang, "update.last_checked_label")),
             theme,
         ));
     }
@@ -753,15 +782,15 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
     {
         let wait = clustivo_i18n::format_age(lang, ctx.now_ms, next_ms);
         meta_strip = meta_strip.child(chip_pill(
-            &format!("{}: in {wait}", tr(lang, "update.next_check_label")),
+            &format!("{}: {wait}", tr(lang, "update.next_check_label")),
             theme,
         ));
     }
-    card = card.child(meta_strip);
+    body_col = body_col.child(meta_strip);
 
     // macOS Code-Signing Anti-Downgrade Notice (F-17.5)
     if let Some(sign_warn) = &snap.signing_warning {
-        card = card.child(
+        body_col = body_col.child(
             row()
                 .key("update-signing-warning-banner")
                 .w_full()
@@ -792,7 +821,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
 
     // Active Kubernetes Session Warning (F-17 Clustivo Guardrail)
     if let Some(session_warn) = gui.active_k8s_sessions_warning() {
-        card = card.child(
+        body_col = body_col.child(
             row()
                 .key("update-active-sessions-warning")
                 .w_full()
@@ -800,6 +829,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 .padding(10.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .radius(6.0)
                 .fill(theme.k8s.pending.bg)
@@ -827,8 +857,8 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
     // Body based on UpdateState
     match &gui.update_state {
         UpdateState::Idle => {
-            card = card.child(
-                text("Click Check for Updates to query GitHub Releases (12h ETag cache, zero telemetry).")
+            body_col = body_col.child(
+                text(tr(lang, "update.auto_check_desc"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
@@ -837,7 +867,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             );
         }
         UpdateState::Checking => {
-            card = card
+            body_col = body_col
                 .child(status_pill(tr(lang, "update.checking"), k.c.info, theme))
                 .child(Progress::new(None).build(k));
         }
@@ -846,12 +876,13 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             from_cache,
             ..
         } => {
-            card = card.child(
+            body_col = body_col.child(
                 row()
                     .w_full()
                     .min_w(0.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(status_pill(
                         tr(lang, "update.up_to_date"),
@@ -882,13 +913,14 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             let skip_ver = info.latest_version.clone();
             let release_url = info.release_url.clone();
 
-            card = card
+            body_col = body_col
                 .child(
                     row()
                         .w_full()
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(status_pill(
                             &tr_fmt(lang, "update.available", &[("ver", &info.latest_version)]),
@@ -903,9 +935,14 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .child(chip_pill("Ed25519 Minisign + SHA-256", theme)),
                 )
                 .child(
+                    text(tr(lang, "update.release_notes"))
+                        .font(theme.ty_overline)
+                        .color(k.c.text_muted),
+                )
+                .child(
                     col()
                         .w_full()
-                        .max_h(220.0)
+                        .max_h(200.0)
                         .min_w(0.0)
                         .padding(10.0)
                         .radius(6.0)
@@ -978,7 +1015,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 ),
                 None => format_bytes(lang, p.downloaded_bytes),
             };
-            card = card
+            body_col = body_col
                 .child(
                     row()
                         .w_full()
@@ -1002,20 +1039,26 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .min_w(0.0),
                 )
                 .child(
-                    row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
-                        Button::new(tr(lang, "update.cancel_download_btn"))
-                            .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::CancelUpdate);
-                            })
-                            .build(k)
-                            .key("update-modal-cancel-btn"),
-                    ),
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .child(
+                            Button::new(tr(lang, "update.cancel_download_btn"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CancelUpdate);
+                                })
+                                .build(k)
+                                .key("update-modal-cancel-btn"),
+                        ),
                 );
         }
         UpdateState::Verifying { detail } => {
-            card = card
+            body_col = body_col
                 .child(status_pill(
                     tr(lang, "update.stage.verifying"),
                     k.c.info,
@@ -1031,16 +1074,22 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .min_w(0.0),
                 )
                 .child(
-                    row().w_full().min_w(0.0).gap(8.0).flex_wrap().child(
-                        Button::new(tr(lang, "update.cancel_download_btn"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::CancelUpdate);
-                            })
-                            .build(k)
-                            .key("update-modal-cancel-verify-btn"),
-                    ),
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .child(
+                            Button::new(tr(lang, "update.cancel_download_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CancelUpdate);
+                                })
+                                .build(k)
+                                .key("update-modal-cancel-verify-btn"),
+                        ),
                 );
         }
         UpdateState::StagedReady {
@@ -1093,13 +1142,14 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             .build(k),
                     );
             }
-            card = card
+            body_col = body_col
                 .child(
                     row()
                         .w_full()
                         .min_w(0.0)
                         .gap(8.0)
                         .flex_wrap()
+                        .shrink()
                         .center_y()
                         .child(status_pill(
                             tr(lang, "update.stage.completed"),
@@ -1118,7 +1168,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .min_w(0.0),
                 );
             if gui.update_restart_confirm_armed {
-                card = card.child(
+                body_col = body_col.child(
                     text("Active Kubernetes terminals, port-forwards, or unsaved YAML edits will be interrupted. Click 'Confirm Restart Anyway' to proceed.")
                         .font(k.ty.small_medium)
                         .color(theme.k8s.failed.fg)
@@ -1127,7 +1177,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .min_w(0.0),
                 );
             }
-            card = card.child(staged_actions);
+            body_col = body_col.child(staged_actions);
         }
         UpdateState::ExternallyManaged { origin, release } => {
             let mgr = origin.manager_name().unwrap_or("External Package Manager");
@@ -1140,7 +1190,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 .map(|r| r.release_url.clone())
                 .unwrap_or_else(|| "https://github.com/era-oss/clustivo/releases".to_owned());
 
-            card = card
+            body_col = body_col
                 .child(status_pill(
                     &tr_fmt(lang, "update.external_title", &[("manager", mgr)]),
                     theme.k8s.pending,
@@ -1202,7 +1252,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 );
         }
         UpdateState::Unavailable { reason } => {
-            card = card
+            body_col = body_col
                 .child(status_pill(
                     tr(lang, "update.unavailable"),
                     theme.k8s.pending,
@@ -1218,7 +1268,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 );
         }
         UpdateState::Error { message } => {
-            card = card
+            body_col = body_col
                 .child(status_pill("Update Error", theme.k8s.failed, theme))
                 .child(
                     text(message.clone())
@@ -1231,39 +1281,72 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         }
     }
 
-    // Footer: Auto-check preference + Check Now button
-    card = card.child(h_divider(k.c.border_weak)).child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .center_y()
-            .child(
-                Button::new(if auto_check {
-                    format!("✓ {}", tr(lang, "update.auto_check"))
-                } else {
-                    tr(lang, "update.auto_check").to_owned()
-                })
-                .variant(ButtonVariant::Ghost)
+    let footer_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            Button::new(if auto_check {
+                format!("✓ {}", tr(lang, "update.auto_check"))
+            } else {
+                tr(lang, "update.auto_check").to_owned()
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+            })
+            .build(k),
+        )
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "update.check_btn"))
+                .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleAutoCheckUpdates);
+                    dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
                 })
-                .build(k),
-            )
-            .child(spacer())
-            .child(
-                Button::new(tr(lang, "update.check_btn"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
-                    })
-                    .build(k)
-                    .key("update-modal-check-btn"),
-            ),
-    );
+                .build(k)
+                .key("update-modal-check-btn"),
+        );
+
+    let card = col()
+        .key("auto-update-modal")
+        .role("dialog")
+        .label(tr(lang, "update.title"))
+        .w(580.0)
+        .max_w(640.0)
+        .max_h(540.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(1.5, k.c.border_strong)
+        .modal(true, |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.update_modal_open = false;
+            gui.update_restart_confirm_armed = false;
+        })
+        .modal_click_outside(true)
+        .child(header_bar)
+        .child(h_divider(k.c.border_weak))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(body_col)
+                .scroll_bar(k),
+        )
+        .child(h_divider(k.c.border_weak))
+        .child(footer_bar);
 
     let card = k.elevate(card, &k.elevation.overlay);
     layer.push(
@@ -1283,4 +1366,22 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             .center()
             .child(card),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn palette_visible_range_scrolls_smoothly_past_item_14() {
+        assert_eq!(palette_visible_range(0, 0, 14), 0..0);
+        assert_eq!(palette_visible_range(8, 5, 14), 0..8);
+        assert_eq!(palette_visible_range(30, 0, 14), 0..14);
+        let r = palette_visible_range(30, 18, 14);
+        assert_eq!(r.len(), 14);
+        assert!(r.contains(&18));
+        let r_end = palette_visible_range(30, 29, 14);
+        assert_eq!(r_end, 16..30);
+        assert!(r_end.contains(&29));
+    }
 }

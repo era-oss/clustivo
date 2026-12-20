@@ -109,6 +109,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         text(tr(lang, "cluster.control_plane"))
@@ -121,7 +122,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .child(chip_pill(&cp.version, theme))
                     .child(spacer())
                     .child(
-                        text("Managed / RBAC-hidden components show Not visible honestly")
+                        text(tr(lang, "cluster.not_visible"))
                             .font(k.ty.small)
                             .color(k.c.text_faint)
                             .truncate()
@@ -403,6 +404,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .min_w(0.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         text("CPU & Memory Utilization Trend")
@@ -672,9 +674,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .min_w(0.0)
             .gap(6.0)
             .flex_wrap()
+            .shrink()
             .center_y()
             .child(
-                text("Live Events & Burst Histogram")
+                text(tr(lang, "nav.events"))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
                     .truncate()
@@ -810,6 +813,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(format!(

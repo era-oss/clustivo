@@ -47,10 +47,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let header = view_header(
         tr(lang, "heatmap.title"),
         &format!(
-            "{} pods · {} nodes grouped by {}",
+            "{} pods · {} nodes · {}: {}",
             pods.len(),
             nodes.len(),
-            gui.heatmap_group_by.label()
+            tr(lang, "heatmap.group_by"),
+            gui.heatmap_group_by.label_for(lang)
         ),
         None,
         theme,
@@ -63,10 +64,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(text("Group:").font(theme.ty_overline).color(k.c.text_muted));
+        .child(
+            text(format!("{}:", tr(lang, "heatmap.group_by")))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
     for g in HeatmapGroupBy::ALL {
         controls = controls.child(
-            Button::new(g.label())
+            Button::new(g.label_for(lang))
                 .variant(if gui.heatmap_group_by == g {
                     ButtonVariant::Submit
                 } else {
@@ -79,10 +84,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         );
     }
-    controls = controls.child(text("Color:").font(theme.ty_overline).color(k.c.text_muted));
+    controls = controls.child(
+        text(format!("{}:", tr(lang, "heatmap.color_by")))
+            .font(theme.ty_overline)
+            .color(k.c.text_muted),
+    );
     for c in HeatmapColorBy::ALL {
         controls = controls.child(
-            Button::new(c.label())
+            Button::new(c.label_for(lang))
                 .variant(if gui.heatmap_color_by == c {
                     ButtonVariant::Submit
                 } else {
@@ -190,6 +199,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .min_w(0.0)
                 .gap(6.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(group_name)

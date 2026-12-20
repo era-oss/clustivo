@@ -313,3 +313,142 @@ fn r2_d1_webhooks_operators_terminal_close_logs_sync_and_inspector_form_render_c
         }
     });
 }
+
+#[test]
+fn round4_a11y_labels_and_vietnamese_uppercase_and_unique_keys_audit() {
+    run_on_large_stack(|| {
+        // 1. Verify Vietnamese sidebar headers uppercase cleanly with Unicode (GUI-13)
+        // and interactive controls carry non-empty descriptive accessible labels (GUI-21).
+        let mut state = build_mock_preview_state("workloads-inspector");
+        state.config.language = clustivo_types::Language::Vi;
+        state.bottom_dock_open = true;
+        state.bottom_dock_tab = clustivo_gui::state::BottomDockTab::Logs;
+        let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let elements = rt.elements();
+        let all_texts: Vec<&str> = elements.iter().filter_map(|e| e.text.as_deref()).collect();
+        assert!(
+            all_texts.iter().any(|t| t.contains("KHỐI LƯỢNG CÔNG VIỆC")),
+            "expected proper Unicode uppercase Vietnamese sidebar header, got: {all_texts:?}"
+        );
+        assert!(
+            !all_texts
+                .iter()
+                .any(|t| t.contains("KHốI") || t.contains("LưU")),
+            "mangled ASCII-uppercase Vietnamese diacritics found!"
+        );
+
+        // Unique nav-kind-{group}-{plural} key format (GUI-17)
+        assert!(
+            elements
+                .iter()
+                .any(|e| e.key.as_deref() == Some("nav-kind--pods")
+                    || e.key.as_deref() == Some("nav-kind-apps-deployments")),
+            "expected unique nav-kind-{{group}}-{{plural}} keys"
+        );
+
+        // AccessKit: every button element carries a non-empty accessible label, and glyph-only buttons
+        // expose descriptive labels instead of raw Unicode symbols (GUI-21).
+        let raw_glyphs = ["×", "−", "+", "«", "»", "⧉", "🗑"];
+        let buttons: Vec<_> = elements.iter().filter(|e| e.role == "button").collect();
+        assert!(buttons.len() >= 10, "expected >=10 buttons in shell tree");
+        for btn in &buttons {
+            let lbl = btn.label.as_deref().unwrap_or("").trim();
+            assert!(
+                !lbl.is_empty(),
+                "interactive button {:?} (path={}) is missing accessible label",
+                btn.key,
+                btn.path
+            );
+            assert!(
+                !raw_glyphs.contains(&lbl),
+                "glyph-only button {:?} exposed raw symbol `{lbl}` instead of localized a11y label",
+                btn.key
+            );
+        }
+
+        // Verify hotbar-brand has button role and localized label
+        let brand = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("hotbar-brand"))
+            .expect("hotbar-brand present");
+        assert_eq!(brand.role, "button");
+        assert!(brand.label.as_deref().is_some_and(|l| !l.trim().is_empty()));
+
+        // 2. Verify GUI-03 Argo Sync targets gui.argo_sync_target strictly (never fabricating argocd/payments-app)
+        let mut helm_state = build_mock_preview_state("helm_diff");
+        helm_state.helm_sub_tab = clustivo_gui::state::HelmSubTab::GitOps;
+        helm_state.argo_sync_dialog_open = true;
+        helm_state.argo_sync_target = None;
+        let mut rt_helm = Runtime::new(helm_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_helm.frame(0.0);
+        rt_helm.settle_all();
+        rt_helm.frame(0.0);
+        assert!(
+            !rt_helm
+                .elements()
+                .iter()
+                .filter_map(|e| e.text.as_deref())
+                .any(|t| t.contains("payments-app")),
+            "Argo sync dialog must never fabricate argocd/payments-app when target is None"
+        );
+
+        // 3. Verify GUI-22 Fleet unscanned score shows "—" (never fabricated 92% / 74%)
+        let mut fleet_state = build_mock_preview_state("catalog_fleet");
+        fleet_state.active_view = clustivo_gui::state::ActiveView::Fleet;
+        for cs in fleet_state.clusters.values_mut() {
+            cs.sanitizer_report = None;
+        }
+        let mut rt_fleet =
+            Runtime::new(fleet_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_fleet.frame(0.0);
+        rt_fleet.settle_all();
+        rt_fleet.frame(0.0);
+        let fleet_els = rt_fleet.elements();
+        let fleet_texts: Vec<&str> = fleet_els.iter().filter_map(|e| e.text.as_deref()).collect();
+        assert!(
+            fleet_texts.contains(&"—"),
+            "expected unscanned fleet score to display `—`"
+        );
+        assert!(
+            !fleet_texts.contains(&"92%") && !fleet_texts.contains(&"74%"),
+            "fabricated Popeye scores 92%/74% must not appear on unscanned clusters"
+        );
+
+        // 4. Verify GUI-22 ConfigMap inspector hides Deployment/CronJob/Pod lifecycle card
+        let mut cm_state = build_mock_preview_state("workloads-inspector");
+        let cid = cm_state.active_cluster.clone().expect("active cluster");
+        let cm_key = clustivo_types::ObjectKey {
+            cluster_id: cid,
+            kind: clustivo_types::ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                plural: "configmaps".to_owned(),
+                short_names: vec!["cm".to_owned()],
+                namespaced: true,
+                category: clustivo_types::ResourceCategory::Config,
+            },
+            namespace: Some("default".to_owned()),
+            name: "app-config".to_owned(),
+            uid: clustivo_types::ResourceUid::new("cm:app-config"),
+        };
+        cm_state.inspector.key = Some(cm_key);
+        cm_state.inspector.open = true;
+        cm_state.inspector.tab = clustivo_gui::state::InspectorTab::Actions;
+        let mut rt_cm = Runtime::new(cm_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_cm.frame(0.0);
+        rt_cm.settle_all();
+        rt_cm.frame(0.0);
+        assert!(
+            !rt_cm
+                .elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("inspector-lifecycle-card")),
+            "ConfigMap inspector must not render workload lifecycle mutations card"
+        );
+    });
+}

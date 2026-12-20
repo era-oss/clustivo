@@ -61,22 +61,44 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
     }
 }
 
-fn state_role(bg: Color, fg: Color, high_contrast: bool) -> StateColors {
+fn state_role(bg: Color, fg: Color, high_contrast: bool, dark: bool) -> StateColors {
     if high_contrast {
         StateColors {
-            bg: bg.mix(fg, 0.16),
+            bg: bg.mix(fg, 0.03),
             fg,
             border: fg,
             icon: fg,
         }
+    } else if dark {
+        StateColors {
+            bg: bg.mix(fg, 0.07),
+            fg,
+            border: bg.mix(fg, 0.34),
+            icon: fg,
+        }
     } else {
         StateColors {
-            bg: bg.mix(fg, 0.14),
+            bg: bg.mix(fg, 0.09),
             fg,
-            border: bg.mix(fg, 0.38),
+            border: bg.mix(fg, 0.36),
             icon: fg,
         }
     }
+}
+
+/// Computes WCAG 2.1 relative luminance for a linear-space Rune [`Color`].
+#[must_use]
+pub fn relative_luminance(c: Color) -> f32 {
+    0.2126 * c.r.clamp(0.0, 1.0) + 0.7152 * c.g.clamp(0.0, 1.0) + 0.0722 * c.b.clamp(0.0, 1.0)
+}
+
+/// Computes WCAG 2.1 contrast ratio (`1.0..=21.0`) between two linear-space Rune [`Color`]s.
+#[must_use]
+pub fn contrast_ratio(a: Color, b: Color) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 fn scale_text_style(mut ts: TextStyle, scale: f32) -> TextStyle {
@@ -148,12 +170,12 @@ impl ClustivoTheme {
                     layer_03: rgb(226, 232, 240),
                     layer_04: rgb(209, 218, 230),
                 },
-                rgb(21, 128, 61),
-                rgb(180, 105, 6),
-                rgb(204, 34, 34),
-                rgb(126, 34, 206),
-                rgb(190, 18, 60),
-                rgb(2, 118, 180),
+                rgb(17, 108, 52),
+                rgb(146, 76, 4),
+                rgb(178, 24, 24),
+                rgb(107, 33, 168),
+                rgb(166, 15, 52),
+                rgb(3, 98, 152),
                 PaletteFocus::Accent,
             ),
             ThemeKind::Adaptive if !system_dark => (
@@ -171,12 +193,12 @@ impl ClustivoTheme {
                     layer_03: rgb(226, 232, 240),
                     layer_04: rgb(209, 218, 230),
                 },
-                rgb(21, 128, 61),
-                rgb(180, 105, 6),
-                rgb(204, 34, 34),
-                rgb(126, 34, 206),
-                rgb(190, 18, 60),
-                rgb(2, 118, 180),
+                rgb(17, 108, 52),
+                rgb(146, 76, 4),
+                rgb(178, 24, 24),
+                rgb(107, 33, 168),
+                rgb(166, 15, 52),
+                rgb(3, 98, 152),
                 PaletteFocus::Accent,
             ),
             ThemeKind::Adaptive => (
@@ -194,12 +216,12 @@ impl ClustivoTheme {
                     layer_03: rgb(42, 53, 77),
                     layer_04: rgb(54, 67, 96),
                 },
-                rgb(34, 197, 94),
-                rgb(245, 158, 11),
-                rgb(239, 68, 68),
-                rgb(192, 132, 252),
-                rgb(244, 63, 94),
-                rgb(96, 165, 250),
+                rgb(74, 222, 128),
+                rgb(251, 191, 36),
+                rgb(252, 134, 134),
+                rgb(216, 168, 255),
+                rgb(253, 130, 158),
+                rgb(125, 196, 255),
                 PaletteFocus::Accent,
             ),
             ThemeKind::HighContrast => (
@@ -217,12 +239,12 @@ impl ClustivoTheme {
                     layer_03: rgb(46, 46, 46),
                     layer_04: rgb(62, 62, 62),
                 },
-                rgb(0, 255, 128),
-                rgb(255, 230, 0),
-                rgb(255, 84, 84),
-                rgb(218, 138, 255),
-                rgb(255, 56, 96),
-                rgb(0, 229, 255),
+                rgb(0, 255, 136),
+                rgb(255, 232, 48),
+                rgb(255, 148, 148),
+                rgb(232, 168, 255),
+                rgb(255, 144, 174),
+                rgb(84, 236, 255),
                 PaletteFocus::Ink,
             ),
             ThemeKind::K9sDense => (
@@ -240,12 +262,12 @@ impl ClustivoTheme {
                     layer_03: rgb(36, 46, 62),
                     layer_04: rgb(47, 59, 78),
                 },
-                rgb(63, 219, 114),
-                rgb(255, 176, 0),
-                rgb(255, 92, 92),
-                rgb(198, 120, 255),
-                rgb(255, 59, 92),
-                rgb(0, 215, 255),
+                rgb(74, 222, 128),
+                rgb(255, 191, 36),
+                rgb(255, 134, 134),
+                rgb(216, 156, 255),
+                rgb(255, 128, 154),
+                rgb(64, 224, 255),
                 PaletteFocus::Accent,
             ),
         };
@@ -291,15 +313,24 @@ impl ClustivoTheme {
             kit.c.std_border = stops.layer_04;
         }
 
+        let role_base_bg = if high_contrast {
+            stops.bg_deep
+        } else {
+            stops.bg_base
+        };
         let k8s = K8sStatusPalette {
-            running: state_role(stops.bg_base, running_fg, high_contrast),
-            pending: state_role(stops.bg_base, pending_fg, high_contrast),
-            failed: state_role(stops.bg_base, failed_fg, high_contrast),
-            terminating: state_role(stops.bg_base, terminating_fg, high_contrast),
-            prod_lock: state_role(stops.bg_base, prod_fg, high_contrast),
-            read_only: state_role(stops.bg_base, pending_fg, high_contrast),
+            running: state_role(role_base_bg, running_fg, high_contrast, dark),
+            pending: state_role(role_base_bg, pending_fg, high_contrast, dark),
+            failed: state_role(role_base_bg, failed_fg, high_contrast, dark),
+            terminating: state_role(role_base_bg, terminating_fg, high_contrast, dark),
+            prod_lock: state_role(role_base_bg, prod_fg, high_contrast, dark),
+            read_only: state_role(role_base_bg, pending_fg, high_contrast, dark),
             neutral: StateColors {
-                bg: stops.layer_02,
+                bg: if high_contrast {
+                    stops.bg_deep
+                } else {
+                    stops.layer_02
+                },
                 fg: kit.c.text_muted,
                 border: kit.c.border_weak,
                 icon: kit.c.text_muted,
@@ -309,7 +340,7 @@ impl ClustivoTheme {
         kit.c.success = k8s.running;
         kit.c.warning = k8s.pending;
         kit.c.danger = k8s.failed;
-        kit.c.info = state_role(stops.bg_base, info_fg, high_contrast);
+        kit.c.info = state_role(role_base_bg, info_fg, high_contrast, dark);
         kit.c.scrim = if high_contrast {
             Color::BLACK.alpha(0.78)
         } else if is_light {
@@ -561,4 +592,41 @@ pub fn resolve_cached_theme(
         cache.push(((kind, system_dark, scale_key), Arc::clone(&theme)));
         theme
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semantic_status_badges_meet_wcag_aa_and_high_contrast_aaa() {
+        let cases = [
+            (ThemeKind::Adaptive, true, 4.5, "AdaptiveDark"),
+            (ThemeKind::Adaptive, false, 4.5, "AdaptiveLight"),
+            (ThemeKind::StudioLight, false, 4.5, "StudioLight"),
+            (ThemeKind::K9sDense, true, 4.5, "K9sDense"),
+            (ThemeKind::HighContrast, true, 7.0, "HighContrast"),
+        ];
+
+        for (kind, dark, min_ratio, name) in cases {
+            let theme = ClustivoTheme::resolve(kind, dark);
+            let roles = [
+                ("running", theme.k8s.running),
+                ("pending", theme.k8s.pending),
+                ("failed", theme.k8s.failed),
+                ("terminating", theme.k8s.terminating),
+                ("prod_lock", theme.k8s.prod_lock),
+                ("read_only", theme.k8s.read_only),
+                ("info", theme.kit.c.info),
+                ("neutral", theme.k8s.neutral),
+            ];
+            for (role_name, colors) in roles {
+                let ratio = contrast_ratio(colors.fg, colors.bg);
+                assert!(
+                    ratio >= min_ratio,
+                    "{name} badge `{role_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
+                );
+            }
+        }
+    }
 }

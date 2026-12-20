@@ -49,7 +49,27 @@ pub fn render_shell<S: GuiHost>(
     );
     let theme = &*theme_arc;
     let k = &theme.kit;
-    let ctx = ViewRenderCtx::new(host, theme, reduced_motion, dispatch);
+    let root_size = cx.layout_size("clustivo-root").unwrap_or([1280.0, 800.0]);
+    let topology_pane_size = cx
+        .layout_size("topology-canvas-frame")
+        .filter(|s| s[0] >= 120.0 && s[1] >= 120.0)
+        .unwrap_or([
+            (root_size[0] - 280.0).max(320.0),
+            (root_size[1] - 200.0).max(260.0),
+        ]);
+    let inspector_width = cx
+        .layout_size("inspector-drawer")
+        .map(|s| s[0])
+        .filter(|w| *w >= 120.0)
+        .unwrap_or(if root_size[0] <= 1024.0 { 360.0 } else { 480.0 });
+    let ctx = ViewRenderCtx::new(
+        host,
+        theme,
+        reduced_motion,
+        topology_pane_size,
+        inspector_width,
+        dispatch,
+    );
 
     let mut layer = Vec::new();
     let sidebar_el = render_sidebar(&ctx);
@@ -135,6 +155,8 @@ pub fn render_shell<S: GuiHost>(
 
     let mut main_content_el = col()
         .key("clustivo-main-content")
+        .role("region")
+        .label(tr(ctx.lang, "app.name"))
         .w_full()
         .grow(1.0)
         .min_w(0.0)
@@ -268,6 +290,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                 .py(7.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .fill(theme.k8s.failed.bg)
                 .child(status_pill(
@@ -307,6 +330,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     .py(6.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .fill(k.c.info.bg)
                     .child(status_pill(&label, k.c.info, theme))
@@ -436,6 +460,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                 .py(6.0)
                 .gap(8.0)
                 .flex_wrap()
+                .shrink()
                 .center_y()
                 .fill(theme.k8s.running.bg)
                 .child(status_pill(
@@ -477,6 +502,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     .py(6.0)
                     .gap(8.0)
                     .flex_wrap()
+                    .shrink()
                     .center_y()
                     .fill(theme.k8s.pending.bg)
                     .child(status_pill(
@@ -493,7 +519,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                             .min_w(120.0),
                     )
                     .child(
-                        Button::new("Upgrade Command")
+                        Button::new(tr(lang, "update.copy_command_btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -508,7 +534,8 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::DismissUpdateBanner);
                             })
-                            .build(k),
+                            .build(k)
+                            .label(tr(lang, "a11y.close_dialog")),
                     ),
             )
         }
@@ -538,6 +565,7 @@ fn render_sign_in_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
         .py(7.0)
         .gap(8.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(theme.k8s.pending.bg)
         .child(status_pill(
@@ -681,7 +709,7 @@ fn render_workspace_tab_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             pill = pill.child(
                 text("×")
                     .role("button")
-                    .label(format!("Close tab {}", tab.title))
+                    .label(format!("{}: {}", tr(lang, "a11y.close_tab"), tab.title))
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .px(3.0)
@@ -702,7 +730,8 @@ fn render_workspace_tab_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::NewWorkspaceTab);
                 })
                 .build(k)
-                .key("workspace-new-tab-btn"),
+                .key("workspace-new-tab-btn")
+                .label(tr(lang, "a11y.new_tab")),
         )
         .child(spacer())
         .child(
@@ -778,7 +807,8 @@ fn render_split_secondary_header<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ToggleSplitPane);
             })
-            .build(k),
+            .build(k)
+            .label(tr(ctx.lang, "a11y.close_dialog")),
     )
 }
 
@@ -787,18 +817,19 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
     let rail_items: &[(&str, &str, ActiveView)] = &[
-        ("CAT", "Catalog", ActiveView::Catalog),
-        ("FLT", "Fleet", ActiveView::Fleet),
-        ("PLS", "Pulse", ActiveView::Pulse),
-        ("RES", "Resources", ActiveView::Workloads),
-        ("MAP", "Topology", ActiveView::Topology),
-        ("HLM", "Helm", ActiveView::Helm),
-        ("SAN", "Sanitizer", ActiveView::Sanitizer),
-        ("CAP", "Capacity", ActiveView::Capacity),
-        ("SEC", "Security", ActiveView::Security),
+        ("CAT", tr(lang, "nav.catalog"), ActiveView::Catalog),
+        ("FLT", tr(lang, "nav.fleet"), ActiveView::Fleet),
+        ("PLS", tr(lang, "nav.pulse"), ActiveView::Pulse),
+        ("RES", tr(lang, "nav.workloads"), ActiveView::Workloads),
+        ("MAP", tr(lang, "nav.topology"), ActiveView::Topology),
+        ("HLM", tr(lang, "nav.helm"), ActiveView::Helm),
+        ("SAN", tr(lang, "nav.sanitizer"), ActiveView::Sanitizer),
+        ("CAP", tr(lang, "nav.capacity"), ActiveView::Capacity),
+        ("SEC", tr(lang, "nav.security"), ActiveView::Security),
     ];
 
     let mut rail = col()
@@ -818,7 +849,8 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                     dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
                 })
                 .build(k)
-                .key("icon-rail-expand-btn"),
+                .key("icon-rail-expand-btn")
+                .label(tr(lang, "a11y.expand_sidebar")),
         )
         .child(h_divider(k.c.border_weak));
 
@@ -908,6 +940,16 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 .scroll_bar(k),
             &k.elevation.overlay,
         );
+        layer.push(
+            el().key("sidebar-flyout-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
+                })
+                .a11y_hidden(),
+        );
         layer.push(flyout_card.pin(Some(126.0), Some(72.0), None, None));
     }
 
@@ -920,37 +962,11 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let hotbar_ids = gui.hotbar_clusters();
 
-    let mut rail = col()
-        .key("clustivo-hotbar")
-        .w(56.0)
-        .h_full()
-        .py(10.0)
-        .px(6.0)
-        .gap(8.0)
-        .items_center()
-        .fill(k.c.bg_deep)
-        .child(
-            col()
-                .key("hotbar-brand")
-                .size(38.0, 38.0)
-                .center()
-                .radius(10.0)
-                .fill(k.c.text_accent.alpha(0.16))
-                .border(1.0, k.c.text_accent)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Fleet));
-                })
-                .child(
-                    text("CL")
-                        .font(theme.ty_section)
-                        .color(k.c.text_accent)
-                        .a11y_hidden(),
-                ),
-        )
-        .child(h_divider(k.c.border_weak));
+    let mut clusters_col = col().w_full().min_w(0.0).gap(8.0).items_center();
 
     for (idx, cid) in hotbar_ids.iter().enumerate() {
         let is_active = gui.active_cluster.as_ref() == Some(cid);
@@ -1016,11 +1032,16 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             );
         }
 
-        rail = rail.child(
+        clusters_col = clusters_col.child(
             col()
                 .key(format!("hotbar-cluster-{}", cid.0))
                 .role("button")
-                .label(format!("Cluster {} (Ctrl+{})", name, idx + 1))
+                .label(format!(
+                    "{} {} (Ctrl+{})",
+                    tr(lang, "shell.hotbar"),
+                    name,
+                    idx + 1
+                ))
                 .size(42.0, 44.0)
                 .center()
                 .gap(2.0)
@@ -1055,13 +1076,54 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
 
-    rail = rail
-        .child(spacer())
+    col()
+        .key("clustivo-hotbar")
+        .w(56.0)
+        .h_full()
+        .min_h(0.0)
+        .py(10.0)
+        .px(6.0)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.bg_deep)
+        .child(
+            col()
+                .key("hotbar-brand")
+                .role("button")
+                .label(tr(lang, "a11y.hotbar_brand"))
+                .size(38.0, 38.0)
+                .center()
+                .radius(10.0)
+                .fill(k.c.text_accent.alpha(0.16))
+                .border(1.0, k.c.text_accent)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Fleet));
+                })
+                .child(
+                    text("CL")
+                        .font(theme.ty_section)
+                        .color(k.c.text_accent)
+                        .a11y_hidden(),
+                ),
+        )
+        .child(h_divider(k.c.border_weak))
+        .child(
+            col()
+                .key("hotbar-cluster-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(clusters_col),
+        )
+        .child(h_divider(k.c.border_weak))
         .child(
             col()
                 .key("hotbar-catalog-btn")
                 .role("button")
-                .label("Cluster Catalog")
+                .label(tr(lang, "nav.catalog"))
                 .size(36.0, 30.0)
                 .center()
                 .radius(6.0)
@@ -1074,13 +1136,18 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Catalog));
                 })
-                .child(text("☰").font(theme.ty_mono_num).color(k.c.text_muted)),
+                .child(
+                    text("☰")
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                ),
         )
         .child(
             col()
                 .key("hotbar-shortcuts-btn")
                 .role("button")
-                .label("Keyboard Shortcuts")
+                .label(tr(lang, "shell.shortcuts_title"))
                 .size(36.0, 30.0)
                 .center()
                 .radius(6.0)
@@ -1089,13 +1156,18 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
                 })
-                .child(text("?").font(theme.ty_mono_num).color(k.c.text_muted)),
+                .child(
+                    text("?")
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                ),
         )
         .child(
             col()
                 .key("hotbar-settings-btn")
                 .role("button")
-                .label("Settings")
+                .label(tr(lang, "nav.settings"))
                 .size(36.0, 30.0)
                 .center()
                 .radius(6.0)
@@ -1108,10 +1180,13 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                 })
-                .child(text("⚙").font(theme.ty_mono_num).color(k.c.text_muted)),
-        );
-
-    rail
+                .child(
+                    text("⚙")
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .a11y_hidden(),
+                ),
+        )
 }
 
 /// Floating right-click quick-action menu for Hotbar clusters (`F-01.5`).
@@ -1121,10 +1196,18 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
     };
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let name = ctx.gui.cluster_display_name(&cid);
     let is_ro = ctx.gui.is_read_only(Some(&cid));
     let is_pinned = ctx.gui.config.hotbar_cluster_ids.contains(&cid);
+    let cluster_idx = ctx
+        .gui
+        .hotbar_clusters()
+        .iter()
+        .position(|c| c == &cid)
+        .unwrap_or(0);
+    let anchor_y = (64.0 + cluster_idx as f32 * 52.0).clamp(56.0, 340.0);
 
     let cid_conn = cid.clone();
     let cid_disc = cid.clone();
@@ -1134,6 +1217,8 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
     let card = k.elevate(
         col()
             .key("hotbar-quick-menu")
+            .role("dialog")
+            .label(tr(lang, "a11y.cluster_menu"))
             .w(210.0)
             .padding(10.0)
             .gap(6.0)
@@ -1159,12 +1244,13 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                             })
-                            .build(k),
+                            .build(k)
+                            .label(tr(lang, "a11y.close_dialog")),
                     ),
             )
             .child(h_divider(k.c.border_weak))
             .child(
-                Button::new("Connect")
+                Button::new(tr(lang, "cluster.connect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1174,7 +1260,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                     .build(k),
             )
             .child(
-                Button::new("Disconnect")
+                Button::new(tr(lang, "cluster.disconnect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1211,7 +1297,7 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                 .build(k),
             )
             .child(
-                Button::new("Cluster Settings")
+                Button::new(tr(lang, "nav.settings"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1223,7 +1309,17 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
         &k.elevation.overlay,
     );
 
-    layer.push(card.pin(Some(64.0), Some(70.0), None, None));
+    layer.push(
+        el().key("hotbar-quick-menu-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+            })
+            .a11y_hidden(),
+    );
+    layer.push(card.pin(Some(64.0), Some(anchor_y), None, None));
 }
 
 /// Floating searchable Namespace Picker Popover (`F-01.6`).
@@ -1335,7 +1431,8 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                 dispatch(s, tx, GuiAction::ToggleNamespacePicker);
                             })
-                            .build(k),
+                            .build(k)
+                            .label(tr(lang, "a11y.close_dialog")),
                     ),
             )
             .child(search)
@@ -1354,6 +1451,16 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
         &k.elevation.overlay,
     );
 
+    layer.push(
+        el().key("ns-picker-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
+            })
+            .a11y_hidden(),
+    );
     layer.push(popover.pin(None, Some(44.0), Some(180.0), None));
 }
 
@@ -1406,13 +1513,23 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         ));
     }
 
-    // Searchable Namespace Picker trigger (`F-01.6`)
+    // Searchable Namespace Picker trigger (`F-01.6`), truncated cleanly for narrow panes (`GUI-14`)
     let ns_label = match &gui.namespace_scope {
         NamespaceScope::All => "All NS ▾".to_owned(),
         NamespaceScope::Named(n) => format!("ns: {n} ▾"),
         NamespaceScope::Multiple(list) => format!("ns ({}) ▾", list.len()),
     };
+    let ns_display = ns_label.clone();
     let ns_btn = Button::new(ns_label)
+        .label_with(move |font, ink| {
+            text(ns_display)
+                .font(font)
+                .color(ink)
+                .truncate()
+                .shrink()
+                .min_w(0.0)
+                .max_w(116.0)
+        })
         .variant(if gui.ns_picker_open {
             ButtonVariant::Submit
         } else {
@@ -1423,7 +1540,9 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             dispatch(s, tx, GuiAction::ToggleNamespacePicker);
         })
         .build(k)
-        .key("header-namespace-btn");
+        .key("header-namespace-btn")
+        .shrink()
+        .min_w(0.0);
 
     // Global Read-Only Lock Pill
     let ro_active = gui.is_read_only(None);
@@ -1442,13 +1561,14 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         dispatch(s, tx, GuiAction::ToggleGlobalReadOnly);
     })
     .build(k)
-    .key("header-ro-lock-btn");
+    .key("header-ro-lock-btn")
+    .label(tr(lang, "shell.read_only_badge"));
 
     // Error Zoom Pill
     let ez_btn = Button::new(if gui.error_zoom {
-        "Errors ●"
+        format!("{} ●", tr(lang, "shell.error_zoom"))
     } else {
-        "Errors"
+        tr(lang, "shell.error_zoom").to_owned()
     })
     .variant(if gui.error_zoom {
         ButtonVariant::Danger
@@ -1470,7 +1590,8 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             dispatch(s, tx, GuiAction::OpenPalette(PaletteMode::CommandPalette));
         })
         .build(k)
-        .key("header-palette-btn");
+        .key("header-palette-btn")
+        .label(tr(lang, "shell.command_palette"));
 
     // Quick Theme Cycle & EN/VI Language Toggle
     let next_theme = match gui.config.theme {
@@ -1491,7 +1612,8 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         dispatch(s, tx, GuiAction::SetTheme(next_theme));
     })
     .build(k)
-    .key("header-theme-btn");
+    .key("header-theme-btn")
+    .label(tr(lang, "settings.theme"));
 
     let next_lang = match lang {
         Language::En => Language::Vi,
@@ -1504,12 +1626,14 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             dispatch(s, tx, GuiAction::SetLanguage(next_lang));
         })
         .build(k)
-        .key("header-lang-btn");
+        .key("header-lang-btn")
+        .label(tr(lang, "settings.language"));
 
     let trailing = row()
         .gap(5.0)
         .center_y()
         .shrink()
+        .min_w(0.0)
         .child(ns_btn)
         .child(ez_btn)
         .child(ro_btn)
@@ -1539,6 +1663,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .min_w(0.0)
         .gap(4.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .child(
             Button::new(tr(lang, "settings.persona.operator"))
@@ -1585,7 +1710,8 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
                 })
                 .build(k)
-                .key("sidebar-collapse-rail-btn"),
+                .key("sidebar-collapse-rail-btn")
+                .label(tr(lang, "a11y.collapse_sidebar")),
         );
 
     let mut nav = col()
@@ -1678,7 +1804,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         if cat_kinds.is_empty() {
             continue;
         }
-        nav = nav.child(sidebar_group_header(&heading.to_ascii_uppercase(), theme));
+        nav = nav.child(sidebar_group_header(&heading.to_uppercase(), theme));
         let mut group_col = col().w_full().min_w(0.0).gap(2.0);
         for rk in cat_kinds {
             let count = gui.count_for_kind(rk);
@@ -1691,7 +1817,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let rk_cloned = (*rk).clone();
             let badge = (count > 0).then(|| count.to_string());
             group_col = group_col.child(sidebar_nav_item(
-                &format!("nav-kind-{}", rk.plural),
+                &format!("nav-kind-{}-{}", rk.group, rk.plural),
                 &rk.kind,
                 badge,
                 active,
@@ -1712,7 +1838,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .collect();
     if !crd_kinds.is_empty() {
         nav = nav.child(sidebar_group_header(
-            &tr(lang, "nav.crds").to_ascii_uppercase(),
+            &tr(lang, "nav.crds").to_uppercase(),
             theme,
         ));
         let mut by_domain: BTreeMap<String, BTreeMap<String, Vec<&ResourceKindRef>>> =
@@ -1783,7 +1909,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         let rk_cloned = (*rk).clone();
                         let badge = (count > 0).then(|| count.to_string());
                         crd_tree = crd_tree.child(col().w_full().pl(10.0).child(sidebar_nav_item(
-                            &format!("nav-crd-{}", rk.plural),
+                            &format!("nav-crd-{}-{}", rk.group, rk.plural),
                             &rk.kind,
                             badge,
                             active,
@@ -1907,6 +2033,7 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .py(5.0)
         .gap(6.0)
         .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.bg_deep);
 
@@ -1975,7 +2102,8 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResizeBottomDock(cur_h - 48.0));
                 })
-                .build(k),
+                .build(k)
+                .label(tr(lang, "a11y.zoom_out")),
         )
         .child(
             Button::new("+")
@@ -1984,7 +2112,8 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ResizeBottomDock(cur_h + 48.0));
                 })
-                .build(k),
+                .build(k)
+                .label(tr(lang, "a11y.zoom_in")),
         )
         .child(
             Button::new("×")
@@ -1994,7 +2123,8 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::ToggleBottomDock);
                 })
                 .build(k)
-                .key("bottom-dock-close-btn"),
+                .key("bottom-dock-close-btn")
+                .label(tr(lang, "a11y.close_dock")),
         );
 
     let dock_body = match &gui.bottom_dock_tab {
@@ -2052,7 +2182,7 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(chip_pill("SQLite WAL", theme))
         .child(spacer())
         .child(
-            Button::new("Reload History")
+            Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2132,7 +2262,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let update_label = match &gui.update_state {
         UpdateState::Available(info) => format!("⬆ v{}", info.latest_version),
         UpdateState::StagedReady { target_version, .. } => format!("↻ v{target_version}"),
-        UpdateState::Checking => "Checking updates…".to_owned(),
+        UpdateState::Checking => tr(lang, "update.checking").to_owned(),
         _ => format!("v{}", env!("CARGO_PKG_VERSION")),
     };
     let update_highlighted = matches!(
@@ -2143,11 +2273,13 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut bar = row()
         .key("clustivo-status-bar")
         .w_full()
-        .h(28.0)
+        .min_h(28.0)
         .min_w(0.0)
-        .px(12.0)
-        .gap(8.0)
+        .px(10.0)
+        .py(2.0)
+        .gap(6.0)
         .center_y()
+        .clip_soft(0.0)
         .fill(k.c.bg_deep)
         .child(chip_pill(mode_tag, theme))
         .child(
@@ -2155,14 +2287,23 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .truncate()
+                .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(spacer());
+        );
 
     if min_count > 0 {
-        bar = bar.child(chip_pill(&format!("{min_count} minimized"), theme));
+        bar = bar.child(chip_pill(&format!("{min_count} min"), theme));
     }
+
+    let pf_short = format!("{} ({pf_count})", tr(lang, "nav.port_forwards"));
+    let dock_short = if gui.bottom_dock_open {
+        format!("▾ {}", tr(lang, "shell.toggle_dock"))
+    } else {
+        format!("▴ {}", tr(lang, "shell.toggle_dock"))
+    };
+    let pf_display = pf_short.clone();
+    let dock_display = dock_short.clone();
 
     bar = bar
         .child(
@@ -2180,7 +2321,16 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("status-update-btn"),
         )
         .child(
-            Button::new(format!("Port-Forwards ({pf_count})"))
+            Button::new(pf_short)
+                .label_with(move |font, ink| {
+                    text(pf_display)
+                        .font(font)
+                        .color(ink)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                        .max_w(160.0)
+                })
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2194,18 +2344,23 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .key("status-pf-btn"),
         )
         .child(
-            Button::new(if gui.bottom_dock_open {
-                format!("▾ {}", tr(lang, "shell.toggle_dock"))
-            } else {
-                format!("▴ {}", tr(lang, "shell.toggle_dock"))
-            })
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleBottomDock);
-            })
-            .build(k)
-            .key("status-dock-toggle-btn"),
+            Button::new(dock_short)
+                .label_with(move |font, ink| {
+                    text(dock_display)
+                        .font(font)
+                        .color(ink)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0)
+                        .max_w(150.0)
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleBottomDock);
+                })
+                .build(k)
+                .key("status-dock-toggle-btn"),
         );
 
     bar
