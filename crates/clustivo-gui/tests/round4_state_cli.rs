@@ -1716,14 +1716,14 @@ mod rune_ui_tests {
                     .is_some_and(|b| b.contains("## Clustivo Diagnostic Bundle"))
             );
 
-            // Export & OpenAppLogFile enqueue ErrorLogs slot commands
+            // Export uses dedicated ErrorLogsExport slot (`T4-43`); OpenAppLogFile uses ErrorLogs
             let exp_cmds = apply_action_local(
                 gui,
                 tx,
                 GuiAction::ExportDiagnosticReport(DiagnosticExportFormat::Json),
             );
             assert!(exp_cmds.iter().any(|(slot, _, cmd)| {
-                *slot == TaskSlot::ErrorLogs
+                *slot == TaskSlot::ErrorLogsExport
                     && matches!(
                         cmd,
                         CoreCommand::ExportDiagnosticReport {
@@ -1752,4 +1752,554 @@ mod rune_ui_tests {
             }));
         });
     }
+
+    #[test]
+    fn wave_c1_t4_host_actions_trivy_policy_fleet_dirty_guard_logs_tty_and_operators() {
+        use clustivo_gui::host::encode_key_event_to_tty_with_modes;
+        use clustivo_gui::state::{DirtyYamlGuardAction, TrivyScanMode};
+        use clustivo_types::NetworkTransport;
+
+        let mut state = build_mock_preview_state("workloads");
+        let pod_key = make_key(
+            "prod-us-east",
+            ResourceKindRef::pod(),
+            Some("default"),
+            "api-1",
+        );
+        state.selected_key = Some(pod_key.clone());
+
+        let _ = with_tx(state, move |gui, tx| {
+            // T4-03: Trivy scan defaults to `include_sbom: false` (CVE JSON)
+            assert_eq!(gui.trivy_scan_mode, TrivyScanMode::CveOnly);
+            let trivy_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::RunLocalTrivyScan {
+                    target_image: Some("nginx:1.27".to_owned()),
+                },
+            );
+            assert!(trivy_cmds.iter().any(|(_, _, cmd)| matches!(
+                cmd,
+                CoreCommand::RunTrivyScan {
+                    include_sbom: false,
+                    ..
+                }
+            )));
+
+            // T4-04: Policy pack uses `"builtin-pss-restricted"`
+            let pol_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::SetSecuritySubTab(clustivo_gui::state::SecuritySubTab::PolicySarif),
+            );
+            assert!(pol_cmds.iter().any(|(_, _, cmd)| matches!(
+                cmd,
+                CoreCommand::RunCustomPolicyPack { pack_id, .. }
+                    if pack_id == "builtin-pss-restricted"
+            )));
+
+            // T4-07: `socks5h://` classified as Socks5 transport
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::AddNetworkProxyProfile {
+                    name: "bastion".to_owned(),
+                    url: "socks5h://127.0.0.1:1080".to_owned(),
+                },
+            );
+            assert!(matches!(
+                gui.config.network_profiles.last().map(|p| &p.transport),
+                Some(NetworkTransport::Socks5 { url, .. }) if url == "socks5h://127.0.0.1:1080"
+            ));
+
+            // T4-08: RefreshFleet scopes strictly to connected clusters on FleetRefresh(cid) + RunSanitizer
+            let fleet_cmds = apply_action_local(gui, tx, GuiAction::RefreshFleet);
+            assert!(fleet_cmds.iter().any(|(slot, _, cmd)| {
+                matches!(slot, TaskSlot::FleetRefresh(_))
+                    && matches!(cmd, CoreCommand::RunSanitizer { .. })
+            }));
+
+            // T4-20: Dirty YAML close triggers inline guard instead of silently closing
+            gui.open_inspector_local(pod_key.clone(), InspectorTab::Yaml);
+            gui.inspector.yaml = "kind: Pod\n".to_owned();
+            gui.inspector.yaml_draft = "kind: Pod\n# edited\n".to_owned();
+            gui.inspector.yaml_editing = true;
+            let _ = apply_action_local(gui, tx, GuiAction::CloseInspector);
+            assert!(gui.inspector.open, "dirty YAML must hold inspector open");
+            assert_eq!(
+                gui.inspector.dirty_yaml_guard,
+                Some(DirtyYamlGuardAction::CloseInspector)
+            );
+            let _ = apply_action_local(gui, tx, GuiAction::ConfirmDiscardDirtyYaml);
+            assert!(!gui.inspector.open);
+
+            // T4-25: ToggleLogFollow does NOT emit StopLogStream
+            gui.logs.follow = true;
+            gui.logs.active_stream_id = Some(LogStreamId::new("logs:prod:api"));
+            let follow_cmds = apply_action_local(gui, tx, GuiAction::ToggleLogFollow);
+            assert!(!gui.logs.follow);
+            assert!(
+                !follow_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::StopLogStream { .. }))
+            );
+
+            // T4-27: DECCKM app_cursor, Shift+Tab, and bracketed-paste sanitization
+            let up_app = encode_key_event_to_tty_with_modes(&KeyEvent::from(Key::Up), false, true)
+                .expect("up");
+            assert_eq!(up_app, b"\x1bOA");
+            let mut stab = KeyEvent::from(Key::Tab);
+            stab.mods.shift = true;
+            assert_eq!(
+                encode_key_event_to_tty_with_modes(&stab, false, false),
+                Some(b"\x1b[Z".to_vec())
+            );
+            let malicious_paste = KeyEvent::from(Key::Text("ok\x1b[201~evil".to_owned()));
+            let encoded =
+                encode_key_event_to_tty_with_modes(&malicious_paste, true, false).expect("paste");
+            assert_eq!(encoded, b"\x1b[200~okevil\x1b[201~");
+
+            // T4-28: OpenLocalShell allocates distinct multi-tab local:{cid}:N IDs
+            let sh1 = apply_action_local(gui, tx, GuiAction::OpenLocalShell);
+            let sh2 = apply_action_local(gui, tx, GuiAction::OpenLocalShell);
+            assert_ne!(sh1, sh2);
+
+            // T4-19: cert-manager renew emits ApplyYaml annotation instead of RolloutRestart
+            let cert_key = make_key(
+                "dev-local",
+                ResourceKindRef {
+                    group: "cert-manager.io".to_owned(),
+                    version: "v1".to_owned(),
+                    kind: "Certificate".to_owned(),
+                    plural: "certificates".to_owned(),
+                    namespaced: true,
+                    short_names: Vec::new(),
+                    category: ResourceCategory::Custom,
+                },
+                Some("default"),
+                "tls-cert",
+            );
+            gui.config.global_read_only = false;
+            gui.config.cluster_overrides.clear();
+            let op_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::RunOperatorQuickAction {
+                    key: cert_key,
+                    action: "renew".to_owned(),
+                },
+            );
+            let emitted_direct = op_cmds.iter().any(|(_, _, c)| matches!(
+                c,
+                CoreCommand::ApplyYaml { yaml, .. } if yaml.contains("cert-manager.io/renew-requested-at")
+            ));
+            let queued_confirm = gui.confirm_modal.as_ref().is_some_and(|m| matches!(
+                &m.action,
+                ConfirmActionKind::ApplyYaml { yaml, .. } if yaml.contains("cert-manager.io/renew-requested-at")
+            ));
+            assert!(
+                emitted_direct || queued_confirm,
+                "cert-manager renew must construct ApplyYaml with cert-manager.io/renew-requested-at annotation"
+            );
+        });
+    }
+}
+
+// =========================================================================
+// Wave C1: Headless F-19, F-20, F-23 & Track 4 State / CLI / k9s Tests
+// (runs under BOTH default `rune-ui` and `--no-default-features`)
+// =========================================================================
+
+#[test]
+fn wave_c1_cli_daemon_and_web_server_flags_parse_and_validate() {
+    use clustivo_gui::cli::{DaemonSubcommand, build_web_server_config};
+
+    let daemon_fg = CliArgs::parse_from([
+        "--daemon",
+        "--daemon-socket",
+        "/tmp/clustivo-test.sock",
+        "--idle-timeout",
+        "120",
+    ])
+    .expect("parse --daemon");
+    assert!(daemon_fg.run_daemon);
+    assert_eq!(daemon_fg.daemon_idle_timeout, Some(120));
+
+    let daemon_status = CliArgs::parse_from(["daemon", "status", "--json"]).expect("daemon status");
+    assert_eq!(
+        daemon_status.daemon_subcommand,
+        Some(DaemonSubcommand::Status)
+    );
+    assert!(daemon_status.json_output);
+
+    let daemon_stop = CliArgs::parse_from(["daemon", "stop", "--force"]).expect("daemon stop");
+    assert_eq!(daemon_stop.daemon_subcommand, Some(DaemonSubcommand::Stop));
+    assert!(daemon_stop.force);
+
+    let daemon_restart = CliArgs::parse_from(["daemon", "restart"]).expect("daemon restart");
+    assert_eq!(
+        daemon_restart.daemon_subcommand,
+        Some(DaemonSubcommand::Restart)
+    );
+
+    let web_cli = CliArgs::parse_from([
+        "--web-server",
+        "--bind",
+        "127.0.0.1:9090",
+        "--web-oidc-header",
+        "X-Auth-User",
+        "--web-trusted-proxy-cidr",
+        "127.0.0.1/32",
+        "--web-public-host",
+        "console.internal",
+        "--web-read-only",
+    ])
+    .expect("parse --web-server");
+    assert!(web_cli.web_server);
+    let web_cfg = build_web_server_config(&web_cli).expect("valid loopback web config");
+    assert_eq!(web_cfg.bind_address, "127.0.0.1:9090");
+    assert!(web_cfg.read_only);
+    assert_eq!(web_cfg.oidc_user_header.as_deref(), Some("X-Auth-User"));
+
+    // Fail-closed remote bind without authentication
+    let unsafe_remote =
+        CliArgs::parse_from(["--web-server", "--bind", "0.0.0.0:8787", "--allow-remote"])
+            .expect("parse unsafe remote");
+    assert!(
+        build_web_server_config(&unsafe_remote).is_err(),
+        "--allow-remote without auth must fail closed"
+    );
+}
+
+#[test]
+fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
+    use clustivo_core::daemon::DaemonPushPayload;
+    use clustivo_gui::state::{
+        ActiveView, build_rightsizing_patch_yaml, derive_workload_name_from_raw_json,
+        export_jsonpath_csv_safe, format_utc_hms, merge_helm_schema_field_into_yaml,
+    };
+    use clustivo_types::{
+        AttackPathReport, BreakGlassDuration, BreakGlassUnlockState, DaemonStatusInfo,
+        FederationReport, JsonPathQueryResult, JsonPathQueryRow, OptimizationPlan,
+        OrphanSweepReport, PipelineHubReport, PolicyReportSummary, PvcDiskUsageRow,
+        RightsizingRecommendation, RuntimeSecurityReport, TeamSyncStatusReport, WebServerState,
+        YamlBlameReport,
+    };
+
+    // 1. All 31 ActiveView variants round-trip via slug & have non-empty EN+VI labels
+    assert_eq!(ActiveView::ALL.len(), 31);
+    for view in ActiveView::ALL {
+        let slug = view.as_slug();
+        assert_eq!(
+            ActiveView::from_slug(slug),
+            Some(view),
+            "slug round-trip failed for {view:?} ({slug})"
+        );
+        assert!(!view.localized_label(Language::En).is_empty());
+        assert!(!view.localized_label(Language::Vi).is_empty());
+    }
+
+    let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    assert!(
+        gui.inspector.export_neat_yaml,
+        "T4-51 neat export default true"
+    );
+    let cid = ClusterId::from("prod-us-east");
+    gui.select_cluster_local(cid.clone());
+
+    // 2. All 16 new F-20 & F-23 k9s aliases route to exact views/modals & CoreCommands
+    let alias_views = [
+        (":kor", ActiveView::Orphans),
+        (":orphans", ActiveView::Orphans),
+        (":policies", ActiveView::PolicyReports),
+        (":attackpaths", ActiveView::AttackPaths),
+        (":dfpv", ActiveView::PvcDisk),
+        (":pipelines", ActiveView::Pipelines),
+        (":tekton", ActiveView::Pipelines),
+        (":workflows", ActiveView::Pipelines),
+        (":runtime-sec", ActiveView::RuntimeSecurity),
+        (":falco", ActiveView::RuntimeSecurity),
+        (":tetragon", ActiveView::RuntimeSecurity),
+        (":federation", ActiveView::Federation),
+        (":karmada", ActiveView::Federation),
+        (":ocm", ActiveView::Federation),
+        (":rancher-fleet", ActiveView::Federation),
+        (":gitops-pr", ActiveView::GitOpsPr),
+        (":optimize", ActiveView::GitOpsPr),
+        (":templates-preview", ActiveView::TemplatesPreview),
+        (":kustomize", ActiveView::TemplatesPreview),
+        (":helm-preview", ActiveView::TemplatesPreview),
+        (":sync", ActiveView::TeamSync),
+        (":spaces", ActiveView::TeamSync),
+        (":local-clusters", ActiveView::LocalClusters),
+        (":capi", ActiveView::LocalClusters),
+        (":hubble", ActiveView::Topology),
+        (":flows", ActiveView::Topology),
+        (":wasm", ActiveView::Settings),
+        (":extensions", ActiveView::Settings),
+    ];
+    for (cmd, expected_view) in alias_views {
+        let _ = gui.execute_k9s_command(cmd).expect(cmd);
+        assert_eq!(gui.active_view, expected_view, "alias `{cmd}` mismatch");
+    }
+
+    let find_cmds = gui.execute_k9s_command(":find nginx").expect(":find");
+    assert!(gui.global_search.open);
+    assert!(
+        find_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::GlobalSearchAcrossClusters(_)))
+    );
+    let _ = gui.execute_k9s_command(":intercept").expect(":intercept");
+    assert!(gui.traffic_intercept_modal.open);
+
+    let pod_key = make_key(
+        "prod-us-east",
+        ResourceKindRef::pod(),
+        Some("default"),
+        "web-1",
+    );
+    gui.selected_key = Some(pod_key.clone());
+    let blame_cmds = gui.execute_k9s_command(":blame").expect(":blame");
+    assert!(gui.inspector.blame_enabled);
+    assert!(
+        blame_cmds
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ComputeYamlBlame { .. }))
+    );
+
+    // 3. F-19 Pub/Sub & F-20/F-23 CoreEvents populate state cleanly
+    assert!(
+        gui.apply_daemon_push_payload(DaemonPushPayload::DaemonStatus(DaemonStatusInfo {
+            running: true,
+            pid: Some(4242),
+            ..Default::default()
+        }))
+    );
+    assert!(gui.daemon_status.running);
+    assert_eq!(gui.daemon_status.pid, Some(4242));
+
+    assert!(
+        gui.apply_daemon_push_payload(DaemonPushPayload::WebServerStatus(WebServerState {
+            running: true,
+            bind_address: "127.0.0.1:8787".to_owned(),
+            ..Default::default()
+        }))
+    );
+    assert!(gui.web_server_state.running);
+
+    gui.apply_core_event(CoreEvent::YamlBlameReady(YamlBlameReport {
+        key: pod_key.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.inspector.blame_report.is_some());
+
+    gui.apply_core_event(CoreEvent::OrphanedResourcesReady(OrphanSweepReport {
+        cluster_id: cid.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.clusters[&cid].orphan_report.is_some());
+
+    gui.apply_core_event(CoreEvent::PolicyReportsReady(PolicyReportSummary {
+        cluster_id: cid.clone(),
+        pass_count: 10,
+        ..Default::default()
+    }));
+    assert_eq!(
+        gui.clusters[&cid]
+            .policy_reports
+            .as_ref()
+            .unwrap()
+            .pass_count,
+        10
+    );
+
+    gui.apply_core_event(CoreEvent::AttackPathsReady(AttackPathReport {
+        cluster_id: cid.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.clusters[&cid].attack_paths.is_some());
+
+    gui.apply_core_event(CoreEvent::PvcDiskUsageReady(vec![PvcDiskUsageRow {
+        pvc_key: pod_key.clone(),
+        capacity_bytes: 1024,
+        ..Default::default()
+    }]));
+    assert_eq!(gui.clusters[&cid].pvc_disk_usage.len(), 1);
+
+    gui.apply_core_event(CoreEvent::PipelinesReady(PipelineHubReport {
+        cluster_id: cid.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.clusters[&cid].pipelines.is_some());
+
+    gui.apply_core_event(CoreEvent::RuntimeSecurityReady(RuntimeSecurityReport {
+        cluster_id: cid.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.clusters[&cid].runtime_security.is_some());
+
+    gui.apply_core_event(CoreEvent::FederationReady(FederationReport {
+        hub_cluster_id: cid.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.clusters[&cid].federation.is_some());
+
+    gui.apply_core_event(CoreEvent::OptimizationPlanReady(OptimizationPlan {
+        cluster_id: cid.clone(),
+        ..Default::default()
+    }));
+    assert!(gui.clusters[&cid].optimization_plan.is_some());
+
+    gui.apply_core_event(CoreEvent::TeamSyncStatusUpdated(TeamSyncStatusReport {
+        space_id: "team-a".to_owned(),
+        revision: 3,
+        action: "pulled".to_owned(),
+        ..Default::default()
+    }));
+    assert_eq!(gui.team_sync_status.as_ref().unwrap().revision, 3);
+
+    // 4. F-20.8 Break-Glass: unlocks per-cluster Prod RO but NEVER bypasses `global_read_only`
+    gui.reference_now_ms = Some(1_000_000);
+    gui.config.global_read_only = false;
+    assert!(
+        gui.is_read_only(Some(&cid)),
+        "Prod cluster starts read-only"
+    );
+    gui.apply_core_event(CoreEvent::BreakGlassStateUpdated(vec![
+        BreakGlassUnlockState {
+            cluster_id: cid.clone(),
+            cluster_name: "prod-us-east".to_owned(),
+            unlocked_at_epoch_ms: 1_000_000,
+            expires_at_epoch_ms: 1_900_000,
+            duration: BreakGlassDuration::Minutes15,
+            reason: Some("INC-42".to_owned()),
+        },
+    ]));
+    assert!(
+        !gui.is_read_only(Some(&cid)),
+        "Break-Glass temporarily unlocks Prod"
+    );
+    gui.config.global_read_only = true;
+    assert!(
+        gui.is_read_only(Some(&cid)),
+        "Break-Glass MUST NEVER bypass global_read_only"
+    );
+    gui.config.global_read_only = false;
+    assert!(gui.prune_expired_break_glass(2_000_000));
+    assert!(
+        gui.is_read_only(Some(&cid)),
+        "Expired Break-Glass relocks Prod"
+    );
+
+    // 5. Track 4 pure helpers: T4-21, T4-23, T4-26, T4-31, T4-32, T4-39, T4-45, T4-48, T4-49
+    gui.inspector.yaml = "kind: Pod\nmetadata:\n  name: live\n".to_owned();
+    gui.apply_core_event(CoreEvent::DryRunResult {
+        cluster_id: cid.clone(),
+        ok: true,
+        diff_left: String::new(),
+        diff_right: "kind: Pod\nmetadata:\n  name: dry\n".to_owned(),
+        warnings: Vec::new(),
+        error: None,
+    });
+    assert_eq!(
+        gui.inspector.diff_left, gui.inspector.yaml,
+        "T4-21 fallback"
+    );
+
+    let deploy_with_init = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: 1\n  template:\n    spec:\n      initContainers:\n        - name: init\n          image: busybox:1.36\n      containers:\n        - name: app\n          image: nginx:1.25\n";
+    let patched = apply_form_to_yaml(
+        deploy_with_init,
+        &StructuredResourceForm::Deployment {
+            replicas: 3,
+            container_name: "app".to_owned(),
+            image: "nginx:1.27".to_owned(),
+            container_port: "8080".to_owned(),
+            env_pairs: Vec::new(),
+        },
+    );
+    assert!(
+        patched.contains("image: busybox:1.36"),
+        "T4-23 initContainer untouched"
+    );
+    assert!(
+        patched.contains("image: nginx:1.27"),
+        "T4-23 main container updated"
+    );
+
+    let owner_json = serde_json::json!({
+        "metadata": { "ownerReferences": [{ "kind": "ReplicaSet", "name": "payments-api-7b9d4f5c9b" }] }
+    });
+    assert_eq!(
+        derive_workload_name_from_raw_json(&pod_key, Some(&owner_json)),
+        "payments-api",
+        "T4-26 ReplicaSet hash stripped"
+    );
+
+    let immutable_patch = build_rightsizing_patch_yaml(&RightsizingRecommendation {
+        namespace: "batch".to_owned(),
+        pod_name: "nightly-job-abc".to_owned(),
+        suggested_cpu_request_m: 250,
+        suggested_mem_request_bytes: 256 * 1024 * 1024,
+        patch_yaml: None,
+        ..Default::default()
+    });
+    assert!(
+        immutable_patch.starts_with("# Immutable workload"),
+        "T4-31 no fake Deployment"
+    );
+
+    assert_eq!(
+        format_utc_hms(3_661_000),
+        "01:01:01 UTC",
+        "T4-32 UTC format"
+    );
+
+    let merged_helm = merge_helm_schema_field_into_yaml(
+        "replicaCount: 1\nimage:\n  repository: nginx\n  tag: \"1.25\"\n",
+        "image.tag",
+        "1.27",
+    );
+    assert!(
+        merged_helm.contains("repository: nginx"),
+        "T4-39 sibling preserved"
+    );
+    assert!(merged_helm.contains("tag: \"1.27\"") || merged_helm.contains("tag: 1.27"));
+
+    let jp_csv = export_jsonpath_csv_safe(&JsonPathQueryResult {
+        expression: "$.metadata.name".to_owned(),
+        rows: vec![JsonPathQueryRow {
+            key: pod_key,
+            values: vec!["=CMD('calc')".to_owned()],
+        }],
+        matched_count: 1,
+    });
+    assert!(
+        jp_csv.contains("'=CMD('calc')"),
+        "T4-45 CSV formula neutralized"
+    );
+
+    gui.toggle_namespace_in_multi_scope("payments");
+    assert_eq!(
+        gui.namespace_scope,
+        NamespaceScope::Named("payments".to_owned())
+    );
+    gui.toggle_namespace_in_multi_scope("checkout");
+    assert_eq!(
+        gui.namespace_scope,
+        NamespaceScope::Multiple(vec!["checkout".to_owned(), "payments".to_owned()])
+    );
+
+    gui.split_pane_open = true;
+    gui.bottom_dock_open = true;
+    gui.bottom_dock_height = 310.0;
+    let ws_json = gui.export_workspace_state_json();
+    let mut restored = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    assert!(restored.restore_workspace_state_json(&ws_json));
+    assert!(restored.split_pane_open, "T4-49 split_pane persisted");
+    assert!(restored.bottom_dock_open, "T4-49 bottom_dock persisted");
+    assert_eq!(
+        restored.namespace_scope, gui.namespace_scope,
+        "T4-49 ns_scope persisted"
+    );
 }

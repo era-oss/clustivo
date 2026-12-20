@@ -8,15 +8,24 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use clustivo_core::{CoreBackend, MockCoreBackend, PROD_CLUSTER_ID, RealCoreBackend};
+use clustivo_core::daemon::{
+    DaemonClientConfig, DaemonEndpoint, DaemonServer, DaemonServerConfig, DaemonUpdatePrepOutcome,
+    connect_cli_or_fallback_with_paths, connect_existing, connect_or_spawn,
+    prepare_daemon_for_self_update_endpoint, resolve_daemon_endpoint,
+};
+use clustivo_core::{
+    CoreBackend, MockCoreBackend, PROD_CLUSTER_ID, RealCoreBackend, WebConsoleServer,
+    validate_web_server_config,
+};
 use clustivo_platform::updater::trampoline::{
     cleanup_stale_update_artifacts, confirm_post_update_boot, handoff_manifest_path,
     read_handoff_manifest, run_staged_update_trampoline,
 };
 use clustivo_platform::{StandardPaths, write_export_file_atomic};
 use clustivo_types::{
-    AppError, ClusterId, CoreCommand, CoreEvent, ErrorKind, Language, ResourceCategory,
-    ResourceKindRef, ResourceRecord, RollbackState, ThemeKind,
+    AppError, ClusterId, CoreCommand, CoreEvent, DaemonClientKind, DaemonStatusInfo, ErrorKind,
+    Language, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord, RollbackState,
+    ThemeKind, WebAuthMode, WebServerConfig,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +35,14 @@ const ROLLBACK_ACK_FILENAME: &str = "update_rollback_ack.txt";
 
 /// Default per-kind timeout waiting for initial `ResourceBatch { is_reset: true }` in `--snapshot`.
 const SNAPSHOT_KIND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Positional `clustivo daemon <subcommand>` actions (`F-19`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DaemonSubcommand {
+    Status,
+    Stop,
+    Restart,
+}
 
 /// Parsed command-line options for the `clustivo` binary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -46,13 +63,40 @@ pub struct CliArgs {
     pub lang: Option<Language>,
     pub read_only: bool,
     pub screenshot: Option<(String, PathBuf)>,
+    // F-19 User-Space Daemon CLI flags & subcommands
+    pub run_daemon: bool,
+    pub daemon_socket: Option<PathBuf>,
+    pub daemon_idle_timeout: Option<u64>,
+    pub no_daemon: bool,
+    pub daemon_subcommand: Option<DaemonSubcommand>,
+    pub force: bool,
+    pub json_output: bool,
+    // F-23.2 Self-Hosted Multi-Tenant Web Server CLI flags
+    pub web_server: bool,
+    pub web_bind: Option<String>,
+    pub web_allow_remote: bool,
+    pub web_auth_token_env: Option<String>,
+    pub web_oidc_header: Option<String>,
+    pub web_oidc_groups_header: Option<String>,
+    pub web_oidc_token_header: Option<String>,
+    pub web_trusted_proxy_cidrs: Vec<String>,
+    pub web_public_hosts: Vec<String>,
+    pub web_tls_cert: Option<PathBuf>,
+    pub web_tls_key: Option<PathBuf>,
+    pub web_read_only: bool,
+    pub web_allow_mutations: bool,
 }
 
 impl CliArgs {
     /// Human-readable CLI usage summary for `--help` and argument parse errors.
     #[must_use]
     pub const fn usage() -> &'static str {
-        "Usage: clustivo [OPTIONS]\n\
+        "Usage: clustivo [OPTIONS] [daemon <status|stop|restart>]\n\
+\n\
+Subcommands:\n\
+  daemon status                       Query running background daemon status\n\
+  daemon stop                         Stop running background daemon\n\
+  daemon restart                      Restart background daemon\n\
 \n\
 Options:\n\
   -h, --help                          Print this help message and exit\n\
@@ -68,6 +112,25 @@ Options:\n\
       --diff <LEFT.YAML> <RIGHT.YAML> Semantic unified YAML diff (volatile fields stripped)\n\
   -o, --output <PATH>                 Output path for --diff\n\
       --screenshot <SCENE> <OUT.PNG>  Pure-CPU headless preview scene PNG export\n\
+      --daemon                        Run F-19 User-Space Daemon in the foreground\n\
+      --daemon-socket <PATH>          Override daemon Unix socket or Windows named pipe path\n\
+      --idle-timeout <SECS>           Optional idle auto-exit timeout for --daemon\n\
+      --no-daemon                     Bypass background daemon and run standalone in-process\n\
+      --force                         Force-stop active sessions on `daemon stop|restart`\n\
+      --json                          Emit machine-readable JSON on `daemon status|stop|restart`\n\
+      --web-server                    Run F-23.2 self-hosted multi-tenant web console\n\
+      --bind <HOST:PORT>              Web server listen address (default: 127.0.0.1:8787)\n\
+      --allow-remote                  Allow non-loopback --bind (requires explicit auth)\n\
+      --web-auth-token-env <ENV>      Env var holding Bearer token for --web-server\n\
+      --web-oidc-header <HEADER>      Reverse-proxy OIDC user identity header\n\
+      --web-oidc-groups-header <H>    Reverse-proxy OIDC groups header\n\
+      --web-oidc-token-header <H>     Reverse-proxy OIDC bearer/ID token header\n\
+      --web-trusted-proxy-cidr <CIDR> Trusted reverse-proxy CIDR for OIDC headers (repeatable)\n\
+      --web-public-host <HOST>        Allowed Host header value behind proxy/remote bind (repeatable)\n\
+      --web-tls-cert <PATH>           PEM certificate chain path for native TLS\n\
+      --web-tls-key <PATH>            PEM private key path for native TLS\n\
+      --web-read-only                 Enforce read-only web console mode (default)\n\
+      --web-allow-mutations           Allow explicit cluster mutations through web console\n\
       --apply-staged-update           Run F-17 staged-update trampoline (requires --manifest)\n\
       --manifest <PATH>               Handoff manifest path for --apply-staged-update\n\
       --post-update-handoff           Extend single-instance lock retry window after update"
@@ -158,6 +221,79 @@ Options:\n\
                     let out = next_value(&mut args, "--screenshot <out.png>")?;
                     parsed.screenshot = Some((scene, PathBuf::from(out)));
                 }
+                "--daemon" => parsed.run_daemon = true,
+                "--daemon-socket" => {
+                    parsed.daemon_socket =
+                        Some(PathBuf::from(next_value(&mut args, "--daemon-socket")?));
+                }
+                "--idle-timeout" => {
+                    let raw_secs = next_value(&mut args, "--idle-timeout")?;
+                    let secs = raw_secs.parse::<u64>().map_err(|_| {
+                        format!(
+                            "invalid value `{raw_secs}` for --idle-timeout (expected non-negative integer seconds)"
+                        )
+                    })?;
+                    parsed.daemon_idle_timeout = Some(secs);
+                }
+                "--no-daemon" => parsed.no_daemon = true,
+                "--force" => parsed.force = true,
+                "--json" => parsed.json_output = true,
+                "daemon" => {
+                    if parsed.daemon_subcommand.is_some() {
+                        return Err("duplicate `daemon` subcommand".to_owned());
+                    }
+                    let action = next_value(&mut args, "daemon <status|stop|restart>")?;
+                    parsed.daemon_subcommand = match action.as_str() {
+                        "status" => Some(DaemonSubcommand::Status),
+                        "stop" => Some(DaemonSubcommand::Stop),
+                        "restart" => Some(DaemonSubcommand::Restart),
+                        other => {
+                            return Err(format!(
+                                "unknown daemon subcommand `{other}` (expected: status, stop, restart)"
+                            ));
+                        }
+                    };
+                }
+                "--web-server" => parsed.web_server = true,
+                "--bind" => {
+                    parsed.web_bind = Some(next_value(&mut args, "--bind")?);
+                }
+                "--allow-remote" => parsed.web_allow_remote = true,
+                "--web-auth-token-env" => {
+                    parsed.web_auth_token_env =
+                        Some(next_value(&mut args, "--web-auth-token-env")?);
+                }
+                "--web-oidc-header" => {
+                    parsed.web_oidc_header = Some(next_value(&mut args, "--web-oidc-header")?);
+                }
+                "--web-oidc-groups-header" => {
+                    parsed.web_oidc_groups_header =
+                        Some(next_value(&mut args, "--web-oidc-groups-header")?);
+                }
+                "--web-oidc-token-header" => {
+                    parsed.web_oidc_token_header =
+                        Some(next_value(&mut args, "--web-oidc-token-header")?);
+                }
+                "--web-trusted-proxy-cidr" => {
+                    parsed
+                        .web_trusted_proxy_cidrs
+                        .push(next_value(&mut args, "--web-trusted-proxy-cidr")?);
+                }
+                "--web-public-host" => {
+                    parsed
+                        .web_public_hosts
+                        .push(next_value(&mut args, "--web-public-host")?);
+                }
+                "--web-tls-cert" => {
+                    parsed.web_tls_cert =
+                        Some(PathBuf::from(next_value(&mut args, "--web-tls-cert")?));
+                }
+                "--web-tls-key" => {
+                    parsed.web_tls_key =
+                        Some(PathBuf::from(next_value(&mut args, "--web-tls-key")?));
+                }
+                "--web-read-only" => parsed.web_read_only = true,
+                "--web-allow-mutations" => parsed.web_allow_mutations = true,
                 other => {
                     return Err(format!("unknown argument `{other}`"));
                 }
@@ -444,15 +580,429 @@ pub fn run_headless_diff(
     Ok((changed, diff_text))
 }
 
-fn build_headless_backend(cli: &CliArgs) -> Result<(Arc<dyn CoreBackend>, bool), AppError> {
-    validate_explicit_kubeconfig(cli)?;
-    if cli.demo || (cli.kubeconfig.is_none() && !has_available_kubeconfig(None)) {
-        Ok((Arc::new(MockCoreBackend::new()), true))
-    } else {
-        let real = RealCoreBackend::new()?;
-        real.apply_session_overrides(cli.kubeconfig.as_deref(), true);
-        Ok((Arc::new(real), false))
+/// Resolves the daemon IPC endpoint honoring `--daemon-socket <PATH>` when provided,
+/// or delegating to [`resolve_daemon_endpoint`] (`F-19`).
+pub fn resolve_cli_daemon_endpoint(
+    cli: &CliArgs,
+    paths: &StandardPaths,
+) -> Result<DaemonEndpoint, AppError> {
+    if let Some(socket) = cli.daemon_socket.as_deref() {
+        let raw = socket.to_string_lossy();
+        return DaemonEndpoint::from_override(raw.as_ref());
     }
+    resolve_daemon_endpoint(paths)
+}
+
+/// Runs the F-19 User-Space Daemon in the foreground (`clustivo --daemon`) on a multi-threaded
+/// Tokio runtime until graceful shutdown, signal (`Ctrl+C`/`SIGTERM`), or optional idle timeout.
+pub fn run_daemon_foreground(cli: &CliArgs) -> Result<(), AppError> {
+    let paths = StandardPaths::resolve()?;
+    let endpoint = resolve_cli_daemon_endpoint(cli, &paths)?;
+    let pid_path = paths.daemon_pid_path();
+    let idle_timeout_secs = cli.daemon_idle_timeout;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::internal(format!("failed starting daemon runtime: {e}")))?;
+
+    rt.block_on(async move {
+        let backend = Arc::new(RealCoreBackend::new_for_daemon()?);
+        let dyn_backend: Arc<dyn CoreBackend> = Arc::clone(&backend) as Arc<dyn CoreBackend>;
+        backend.set_web_server_backend(&dyn_backend);
+
+        let config = DaemonServerConfig::new(endpoint)
+            .with_pid_path(pid_path)
+            .with_idle_timeout_secs(idle_timeout_secs);
+        let server = DaemonServer::bind(config, backend).await?;
+        server.serve().await
+    })
+}
+
+fn format_daemon_status_human(status: &DaemonStatusInfo) -> String {
+    let pid_str = status
+        .pid
+        .map_or_else(|| "unknown".to_owned(), |p| p.to_string());
+    format!(
+        "Status:           running\n\
+PID:              {pid_str}\n\
+Version:          {} (protocol v{})\n\
+Endpoint:         {}\n\
+Uptime:           {}s\n\
+Clients:          {}\n\
+Clusters:         {}\n\
+Port Forwards:    {}\n\
+SSH Tunnels:      {}\n\
+Local MCP:        {}\n\
+Keep-Alive:       {}",
+        status.app_version,
+        status.protocol_version,
+        status.endpoint,
+        status.uptime_secs,
+        status.connected_clients,
+        status.connected_clusters,
+        status.active_port_forwards,
+        status.active_ssh_tunnels,
+        if status.mcp_running {
+            "running"
+        } else {
+            "stopped"
+        },
+        if status.keep_alive_on_gui_close {
+            "enabled"
+        } else {
+            "disabled"
+        },
+    )
+}
+
+/// Executes `clustivo daemon status|stop|restart` (`F-19`), returning `(exit_code, output)`.
+///
+/// For `Status`: returns exit code `0` when running, `3` when stopped in human mode, or `0`
+/// with `{"running":false,...}` when `--json` is passed.
+pub fn run_daemon_subcommand(
+    cli: &CliArgs,
+    sub: DaemonSubcommand,
+) -> Result<(i32, String), AppError> {
+    let paths = StandardPaths::resolve()?;
+    let endpoint = resolve_cli_daemon_endpoint(cli, &paths)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::internal(format!("failed starting daemon CLI runtime: {e}")))?;
+
+    rt.block_on(async move {
+        match sub {
+            DaemonSubcommand::Status => {
+                match tokio::time::timeout(
+                    Duration::from_secs(3),
+                    connect_existing(&endpoint, DaemonClientKind::Cli),
+                )
+                .await
+                {
+                    Ok(Ok(client)) => {
+                        let status = match client.daemon_control() {
+                            Some(ctrl) => ctrl.daemon_status().await?,
+                            None => DaemonStatusInfo {
+                                running: true,
+                                endpoint: endpoint.to_string(),
+                                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                ..Default::default()
+                            },
+                        };
+                        client.shutdown().await;
+                        if cli.json_output {
+                            let json = serde_json::to_string_pretty(&status)?;
+                            Ok((0, json))
+                        } else {
+                            Ok((0, format_daemon_status_human(&status)))
+                        }
+                    }
+                    _ => {
+                        let stopped = DaemonStatusInfo {
+                            running: false,
+                            endpoint: endpoint.to_string(),
+                            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                            ..Default::default()
+                        };
+                        if cli.json_output {
+                            let json = serde_json::to_string_pretty(&stopped)?;
+                            Ok((0, json))
+                        } else {
+                            Ok((3, format!("Daemon is stopped (endpoint: {endpoint})")))
+                        }
+                    }
+                }
+            }
+            DaemonSubcommand::Stop => {
+                let outcome = prepare_daemon_for_self_update_endpoint(&endpoint, cli.force).await?;
+                let output = if cli.json_output {
+                    match outcome {
+                        DaemonUpdatePrepOutcome::NotRunning => {
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "stopped": false,
+                                "status": "not_running",
+                                "endpoint": endpoint.to_string(),
+                            }))?
+                        }
+                        DaemonUpdatePrepOutcome::StoppedGracefully { pid } => {
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "stopped": true,
+                                "forced": false,
+                                "pid": pid,
+                                "endpoint": endpoint.to_string(),
+                            }))?
+                        }
+                        DaemonUpdatePrepOutcome::ForceStopped { pid } => {
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "stopped": true,
+                                "forced": true,
+                                "pid": pid,
+                                "endpoint": endpoint.to_string(),
+                            }))?
+                        }
+                    }
+                } else {
+                    match outcome {
+                        DaemonUpdatePrepOutcome::NotRunning => {
+                            format!("Daemon is not running (endpoint: {endpoint})")
+                        }
+                        DaemonUpdatePrepOutcome::StoppedGracefully { pid } => {
+                            format!("Daemon stopped cleanly (PID {pid}, endpoint: {endpoint})")
+                        }
+                        DaemonUpdatePrepOutcome::ForceStopped { pid } => {
+                            format!("Daemon force-stopped (PID {pid}, endpoint: {endpoint})")
+                        }
+                    }
+                };
+                Ok((0, output))
+            }
+            DaemonSubcommand::Restart => {
+                let _prev = prepare_daemon_for_self_update_endpoint(&endpoint, cli.force).await?;
+                let mut client_cfg =
+                    DaemonClientConfig::for_paths(&paths, endpoint.clone(), DaemonClientKind::Cli);
+                client_cfg.auto_spawn = true;
+                client_cfg.idle_timeout_secs = cli.daemon_idle_timeout;
+                let client = connect_or_spawn(client_cfg).await?;
+                let status = match client.daemon_control() {
+                    Some(ctrl) => ctrl.daemon_status().await?,
+                    None => DaemonStatusInfo {
+                        running: true,
+                        endpoint: endpoint.to_string(),
+                        app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                        ..Default::default()
+                    },
+                };
+                client.shutdown().await;
+                let output = if cli.json_output {
+                    serde_json::to_string_pretty(&status)?
+                } else {
+                    let pid_str = status
+                        .pid
+                        .map_or_else(|| "unknown".to_owned(), |p| p.to_string());
+                    format!(
+                        "Daemon restarted (PID {pid_str}, endpoint: {})",
+                        status.endpoint
+                    )
+                };
+                Ok((0, output))
+            }
+        }
+    })
+}
+
+fn build_web_server_config_with_env<F>(
+    cli: &CliArgs,
+    lookup_env: F,
+) -> Result<WebServerConfig, AppError>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if cli.web_read_only && cli.web_allow_mutations {
+        return Err(AppError::validation(
+            "conflicting flags: cannot combine --web-read-only with --web-allow-mutations",
+        ));
+    }
+    if cli.read_only && cli.web_allow_mutations {
+        return Err(AppError::validation(
+            "conflicting flags: cannot combine --read-only with --web-allow-mutations",
+        ));
+    }
+
+    let mut cfg = WebServerConfig {
+        enabled: true,
+        bind_address: cli
+            .web_bind
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:8787".to_owned()),
+        allow_remote: cli.web_allow_remote,
+        read_only: !cli.web_allow_mutations,
+        ..WebServerConfig::default()
+    };
+
+    if let Some(env_name) = cli.web_auth_token_env.as_deref() {
+        let token = lookup_env(env_name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                AppError::config(format!(
+                    "environment variable `{env_name}` specified by --web-auth-token-env is unset or empty"
+                ))
+            })?;
+        cfg.auth_token = Some(RedactedSecret::new(token));
+    }
+
+    cfg.oidc_user_header = cli.web_oidc_header.clone();
+    cfg.oidc_groups_header = cli.web_oidc_groups_header.clone();
+    cfg.oidc_token_header = cli.web_oidc_token_header.clone();
+
+    let has_bearer = cfg.auth_token.is_some();
+    let has_oidc = cfg
+        .oidc_user_header
+        .as_deref()
+        .is_some_and(|h| !h.trim().is_empty());
+    cfg.auth_mode = match (has_bearer, has_oidc) {
+        (true, true) => WebAuthMode::BearerOrOidcProxy,
+        (false, true) => WebAuthMode::OidcProxyHeader,
+        _ => WebAuthMode::BearerToken,
+    };
+
+    if !cli.web_trusted_proxy_cidrs.is_empty() {
+        cfg.trusted_proxy_cidrs = cli.web_trusted_proxy_cidrs.clone();
+    }
+    cfg.allowed_hosts = cli.web_public_hosts.clone();
+    cfg.tls_cert_path = cli
+        .web_tls_cert
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    cfg.tls_key_path = cli
+        .web_tls_key
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    validate_web_server_config(&cfg)?;
+    Ok(cfg)
+}
+
+/// Maps `--web-server` CLI options into a validated [`WebServerConfig`] (`F-23.2`).
+pub fn build_web_server_config(cli: &CliArgs) -> Result<WebServerConfig, AppError> {
+    build_web_server_config_with_env(cli, |name| std::env::var(name).ok())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let ctrl_c = tokio::signal::ctrl_c();
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = ctrl_c => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                drop(ctrl_c.await);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Runs the F-23.2 Self-Hosted Multi-Tenant Web Console (`clustivo --web-server`) in the
+/// foreground until `Ctrl+C` (or `SIGTERM` on Unix), cleanly shutting down server and backend.
+pub fn run_web_server_foreground(cli: &CliArgs) -> Result<(), AppError> {
+    let web_cfg = build_web_server_config(cli)?;
+    validate_explicit_kubeconfig(cli)?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::internal(format!("failed starting web server runtime: {e}")))?;
+
+    rt.block_on(async move {
+        let backend: Arc<dyn CoreBackend> = if cli.demo {
+            Arc::new(MockCoreBackend::new())
+        } else if !cli.no_daemon && cli.kubeconfig.is_none() && !cli.read_only {
+            let paths = StandardPaths::resolve()?;
+            if cli.daemon_socket.is_some() {
+                let endpoint = resolve_cli_daemon_endpoint(cli, &paths)?;
+                match tokio::time::timeout(
+                    Duration::from_millis(500),
+                    connect_existing(&endpoint, DaemonClientKind::Cli),
+                )
+                .await
+                {
+                    Ok(Ok(daemon_backend)) => Arc::new(daemon_backend),
+                    _ => {
+                        let real = RealCoreBackend::new()?;
+                        real.apply_session_overrides(None, web_cfg.read_only);
+                        Arc::new(real)
+                    }
+                }
+            } else {
+                connect_cli_or_fallback_with_paths(&paths, false, false).await?
+            }
+        } else {
+            let real = RealCoreBackend::new()?;
+            real.apply_session_overrides(
+                cli.kubeconfig.as_deref(),
+                cli.read_only || web_cfg.read_only,
+            );
+            Arc::new(real)
+        };
+
+        let had_explicit_token = web_cfg.auth_token.is_some();
+        let server = WebConsoleServer::new();
+        let state = server.start(web_cfg, Arc::clone(&backend)).await?;
+
+        let listen_url = state
+            .listen_url
+            .as_deref()
+            .unwrap_or(state.bind_address.as_str());
+        eprintln!(
+            "Clustivo Web Console listening at {listen_url} (mode: {}, auth: {:?})",
+            if state.read_only {
+                "read-only"
+            } else {
+                "read-write"
+            },
+            state.auth_mode
+        );
+        if !had_explicit_token && let Some(generated_token) = server.active_auth_token() {
+            eprintln!(
+                "Session Bearer token (loopback only, not written to logs): {generated_token}"
+            );
+        }
+
+        wait_for_shutdown_signal().await;
+
+        let _ = server.stop_async().await;
+        backend.shutdown().await;
+        Ok(())
+    })
+}
+
+fn ensure_headless_kubeconfig_present(
+    cli: &CliArgs,
+    kubeconfig_available: bool,
+) -> Result<(), AppError> {
+    validate_explicit_kubeconfig(cli)?;
+    if !cli.demo && !kubeconfig_available {
+        return Err(AppError::not_found(
+            "no Kubernetes kubeconfig found for headless mode (pass --kubeconfig <PATH> or --demo to run against mock clusters)",
+        ));
+    }
+    Ok(())
+}
+
+async fn build_headless_backend(cli: &CliArgs) -> Result<(Arc<dyn CoreBackend>, bool), AppError> {
+    ensure_headless_kubeconfig_present(cli, has_available_kubeconfig(cli.kubeconfig.as_ref()))?;
+    if cli.demo {
+        return Ok((Arc::new(MockCoreBackend::new()), true));
+    }
+    if !cli.no_daemon && cli.kubeconfig.is_none() && !cli.read_only {
+        let paths = StandardPaths::resolve()?;
+        if cli.daemon_socket.is_some() {
+            let endpoint = resolve_cli_daemon_endpoint(cli, &paths)?;
+            if let Ok(Ok(daemon_backend)) = tokio::time::timeout(
+                Duration::from_millis(500),
+                connect_existing(&endpoint, DaemonClientKind::Cli),
+            )
+            .await
+            {
+                return Ok((Arc::new(daemon_backend), false));
+            }
+        } else {
+            let backend = connect_cli_or_fallback_with_paths(&paths, false, false).await?;
+            return Ok((backend, false));
+        }
+    }
+    let real = RealCoreBackend::new()?;
+    real.apply_session_overrides(cli.kubeconfig.as_deref(), true);
+    Ok((Arc::new(real), false))
 }
 
 async fn resolve_target_cluster(
@@ -983,7 +1533,7 @@ pub fn execute_headless_cli(cli: &CliArgs) -> Result<String, AppError> {
             .build()
             .map_err(|e| AppError::internal(format!("failed starting CLI runtime: {e}")))?;
 
-        let (backend, is_demo) = build_headless_backend(cli)?;
+        let (backend, is_demo) = rt.block_on(build_headless_backend(cli))?;
         let cluster_id = rt.block_on(resolve_target_cluster(
             backend.as_ref(),
             cli.context.as_deref(),
@@ -1184,5 +1734,214 @@ mod tests {
         // Second boot should not repeat the acknowledged rollback banner!
         let second = process_post_update_startup(&paths, None);
         assert!(second.rollback_notice.is_none());
+    }
+
+    #[test]
+    fn cli_args_parse_daemon_flags_and_subcommands() {
+        let fg = CliArgs::parse_from([
+            "--daemon",
+            "--daemon-socket",
+            "/tmp/clustivo-test.sock",
+            "--idle-timeout",
+            "120",
+        ])
+        .expect("parse --daemon foreground flags");
+        assert!(fg.run_daemon);
+        assert_eq!(
+            fg.daemon_socket,
+            Some(PathBuf::from("/tmp/clustivo-test.sock"))
+        );
+        assert_eq!(fg.daemon_idle_timeout, Some(120));
+        assert!(!fg.no_daemon);
+        assert_eq!(fg.daemon_subcommand, None);
+
+        let status = CliArgs::parse_from(["daemon", "status", "--json"])
+            .expect("parse daemon status --json");
+        assert_eq!(status.daemon_subcommand, Some(DaemonSubcommand::Status));
+        assert!(status.json_output);
+
+        let stop =
+            CliArgs::parse_from(["daemon", "stop", "--force"]).expect("parse daemon stop --force");
+        assert_eq!(stop.daemon_subcommand, Some(DaemonSubcommand::Stop));
+        assert!(stop.force);
+
+        let restart = CliArgs::parse_from(["daemon", "restart", "--force", "--json"])
+            .expect("parse daemon restart");
+        assert_eq!(restart.daemon_subcommand, Some(DaemonSubcommand::Restart));
+        assert!(restart.force);
+        assert!(restart.json_output);
+
+        let no_daemon = CliArgs::parse_from(["--no-daemon"]).expect("parse --no-daemon");
+        assert!(no_daemon.no_daemon);
+
+        assert!(CliArgs::parse_from(["daemon"]).is_err());
+        assert!(CliArgs::parse_from(["daemon", "bogus"]).is_err());
+        assert!(CliArgs::parse_from(["--idle-timeout", "not-a-number"]).is_err());
+        assert!(CliArgs::usage().contains("--daemon"));
+        assert!(CliArgs::usage().contains("--no-daemon"));
+        assert!(CliArgs::usage().contains("daemon status"));
+    }
+
+    #[test]
+    fn cli_args_parse_web_server_flags_and_build_config() {
+        let cli = CliArgs::parse_from([
+            "--web-server",
+            "--bind",
+            "0.0.0.0:9090",
+            "--allow-remote",
+            "--web-auth-token-env",
+            "CLUSTIVO_TEST_WEB_TOKEN",
+            "--web-oidc-header",
+            "X-Forwarded-Email",
+            "--web-oidc-groups-header",
+            "X-Forwarded-Groups",
+            "--web-oidc-token-header",
+            "X-Forwarded-Access-Token",
+            "--web-trusted-proxy-cidr",
+            "10.0.0.0/8",
+            "--web-trusted-proxy-cidr",
+            "172.16.0.0/12",
+            "--web-public-host",
+            "k8s.example.com",
+            "--web-public-host",
+            "k8s-internal.example.com",
+            "--web-tls-cert",
+            "/etc/clustivo/tls.crt",
+            "--web-tls-key",
+            "/etc/clustivo/tls.key",
+            "--web-allow-mutations",
+        ])
+        .expect("parse --web-server flags");
+
+        assert!(cli.web_server);
+        assert_eq!(cli.web_bind.as_deref(), Some("0.0.0.0:9090"));
+        assert!(cli.web_allow_remote);
+        assert_eq!(
+            cli.web_auth_token_env.as_deref(),
+            Some("CLUSTIVO_TEST_WEB_TOKEN")
+        );
+        assert_eq!(cli.web_oidc_header.as_deref(), Some("X-Forwarded-Email"));
+        assert_eq!(
+            cli.web_oidc_groups_header.as_deref(),
+            Some("X-Forwarded-Groups")
+        );
+        assert_eq!(
+            cli.web_oidc_token_header.as_deref(),
+            Some("X-Forwarded-Access-Token")
+        );
+        assert_eq!(
+            cli.web_trusted_proxy_cidrs,
+            vec!["10.0.0.0/8", "172.16.0.0/12"]
+        );
+        assert_eq!(
+            cli.web_public_hosts,
+            vec!["k8s.example.com", "k8s-internal.example.com"]
+        );
+        assert_eq!(
+            cli.web_tls_cert,
+            Some(PathBuf::from("/etc/clustivo/tls.crt"))
+        );
+        assert_eq!(
+            cli.web_tls_key,
+            Some(PathBuf::from("/etc/clustivo/tls.key"))
+        );
+        assert!(cli.web_allow_mutations);
+        assert!(!cli.web_read_only);
+
+        let cfg = build_web_server_config_with_env(&cli, |name| {
+            assert_eq!(name, "CLUSTIVO_TEST_WEB_TOKEN");
+            Some("super-secret-remote-bearer-token-32chars".to_owned())
+        })
+        .expect("valid remote web server config");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.bind_address, "0.0.0.0:9090");
+        assert!(cfg.allow_remote);
+        assert!(!cfg.read_only);
+        assert_eq!(cfg.auth_mode, WebAuthMode::BearerOrOidcProxy);
+        assert_eq!(cfg.trusted_proxy_cidrs, vec!["10.0.0.0/8", "172.16.0.0/12"]);
+        assert_eq!(
+            cfg.allowed_hosts,
+            vec!["k8s.example.com", "k8s-internal.example.com"]
+        );
+        assert_eq!(cfg.tls_cert_path.as_deref(), Some("/etc/clustivo/tls.crt"));
+        assert_eq!(cfg.tls_key_path.as_deref(), Some("/etc/clustivo/tls.key"));
+
+        // Default loopback config is read-only with loopback trusted proxy CIDRs.
+        let default_cli = CliArgs::parse_from(["--web-server"]).expect("parse default web");
+        let default_cfg = build_web_server_config(&default_cli).expect("default loopback web cfg");
+        assert_eq!(default_cfg.bind_address, "127.0.0.1:8787");
+        assert!(default_cfg.read_only);
+        assert!(!default_cfg.allow_remote);
+        assert_eq!(default_cfg.auth_mode, WebAuthMode::BearerToken);
+        assert!(
+            default_cfg
+                .trusted_proxy_cidrs
+                .iter()
+                .any(|c| c == "127.0.0.1/32")
+        );
+
+        // Fail-closed: --allow-remote without auth must error.
+        let remote_no_auth = CliArgs::parse_from(["--web-server", "--allow-remote"])
+            .expect("parse remote without auth");
+        assert!(build_web_server_config(&remote_no_auth).is_err());
+
+        // Fail-closed: missing auth token env var must error.
+        let missing_env = CliArgs::parse_from([
+            "--web-server",
+            "--web-auth-token-env",
+            "CLUSTIVO_UNSET_TOKEN_ENV",
+        ])
+        .expect("parse missing env");
+        assert!(build_web_server_config_with_env(&missing_env, |_| None).is_err());
+
+        // Conflicting --web-read-only + --web-allow-mutations must error.
+        let conflict =
+            CliArgs::parse_from(["--web-server", "--web-read-only", "--web-allow-mutations"])
+                .expect("parse conflict");
+        assert!(build_web_server_config(&conflict).is_err());
+
+        // OIDC-only mode selects WebAuthMode::OidcProxyHeader.
+        let oidc_cli = CliArgs::parse_from([
+            "--web-server",
+            "--allow-remote",
+            "--web-oidc-header",
+            "X-Auth-Request-User",
+        ])
+        .expect("parse oidc only");
+        let oidc_cfg = build_web_server_config(&oidc_cli).expect("valid oidc config");
+        assert_eq!(oidc_cfg.auth_mode, WebAuthMode::OidcProxyHeader);
+        assert!(oidc_cfg.read_only);
+    }
+
+    #[test]
+    fn headless_backend_fails_closed_without_kubeconfig_or_demo_t4_02() {
+        let cli = CliArgs {
+            snapshot_out: Some(PathBuf::from("/tmp/out.json")),
+            ..Default::default()
+        };
+        let err = ensure_headless_kubeconfig_present(&cli, false)
+            .expect_err("headless mode must fail closed when no kubeconfig exists");
+        assert_eq!(err.kind, ErrorKind::NotFound);
+        assert!(err.message.contains("--kubeconfig"));
+        assert!(err.message.contains("--demo"));
+
+        // Explicit --demo bypasses kubeconfig check.
+        let demo_cli = CliArgs {
+            demo: true,
+            snapshot_out: Some(PathBuf::from("/tmp/out.json")),
+            ..Default::default()
+        };
+        assert!(ensure_headless_kubeconfig_present(&demo_cli, false).is_ok());
+
+        // Missing explicit --kubeconfig fails closed.
+        let missing_kc = CliArgs {
+            kubeconfig: Some(PathBuf::from("/nonexistent/clustivo-t4-02-kubeconfig")),
+            snapshot_out: Some(PathBuf::from("/tmp/out.json")),
+            ..Default::default()
+        };
+        let kc_err = ensure_headless_kubeconfig_present(&missing_kc, false)
+            .expect_err("explicit missing kubeconfig must fail closed");
+        assert_eq!(kc_err.kind, ErrorKind::NotFound);
+        assert!(kc_err.message.contains("--demo"));
     }
 }

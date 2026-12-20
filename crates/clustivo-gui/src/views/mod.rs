@@ -29,10 +29,10 @@ pub mod topology;
 pub mod upgrade;
 pub mod xray;
 
-use clustivo_i18n::format_age;
+use clustivo_i18n::{format_age, tr};
 use clustivo_types::{HealthLevel, Language};
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::StateColors;
+use rune_kit::{Button, ButtonVariant, ControlSize, StateColors};
 
 use crate::host::GuiHost;
 use crate::state::{ActiveView, GuiAction, GuiState, now_epoch_ms};
@@ -100,10 +100,262 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::Rbac => rbac::render(ctx, layer),
         ActiveView::Reachability => reachability::render(ctx, layer),
         ActiveView::Timeline => timeline::render(ctx, layer),
+        ActiveView::Orphans => render_expansion_placeholder_card(
+            ctx,
+            "view-orphans",
+            tr(ctx.lang, "orphans.title"),
+            tr(ctx.lang, "orphans.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.orphan_report.as_ref())
+                .map_or_else(
+                    || "No orphan sweep yet.".to_owned(),
+                    |r| format!("{} orphaned resources detected", r.entries.len()),
+                ),
+            tr(ctx.lang, "orphans.sweep_btn"),
+            GuiAction::ScanOrphanedResources,
+        ),
+        ActiveView::PolicyReports => render_expansion_placeholder_card(
+            ctx,
+            "view-policy-reports",
+            tr(ctx.lang, "policy_reports.title"),
+            tr(ctx.lang, "policy_reports.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.policy_reports.as_ref())
+                .map_or_else(
+                    || "No policy reports loaded yet.".to_owned(),
+                    |r| {
+                        format!(
+                            "Pass: {} • Fail: {} • Warn: {}",
+                            r.pass_count, r.fail_count, r.warn_count
+                        )
+                    },
+                ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::InspectPolicyReports,
+        ),
+        ActiveView::AttackPaths => render_expansion_placeholder_card(
+            ctx,
+            "view-attack-paths",
+            tr(ctx.lang, "attack_paths.title"),
+            tr(ctx.lang, "attack_paths.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.attack_paths.as_ref())
+                .map_or_else(
+                    || tr(ctx.lang, "attack_paths.empty").to_owned(),
+                    |r| format!("{} attack path chains ranked", r.chains.len()),
+                ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::AnalyzeAttackPaths,
+        ),
+        ActiveView::PvcDisk => render_expansion_placeholder_card(
+            ctx,
+            "view-pvc-disk",
+            tr(ctx.lang, "dfpv.title"),
+            tr(ctx.lang, "dfpv.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .map(|cs| format!("{} volumes tracked", cs.pvc_disk_usage.len()))
+                .unwrap_or_else(|| "Select a cluster to inspect PVC usage.".to_owned()),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::ComputePvcDiskUsage,
+        ),
+        ActiveView::Pipelines => render_expansion_placeholder_card(
+            ctx,
+            "view-pipelines",
+            tr(ctx.lang, "pipelines.title"),
+            tr(ctx.lang, "pipelines.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.pipelines.as_ref())
+                .map_or_else(
+                    || "No Tekton or Argo Workflow runs scanned yet.".to_owned(),
+                    |r| {
+                        format!(
+                            "{} pipeline runs • {} IDP links",
+                            r.runs.len(),
+                            r.idp_cards.len()
+                        )
+                    },
+                ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::InspectPipelines,
+        ),
+        ActiveView::RuntimeSecurity => render_expansion_placeholder_card(
+            ctx,
+            "view-runtime-security",
+            tr(ctx.lang, "runtime_sec.title"),
+            tr(ctx.lang, "runtime_sec.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.runtime_security.as_ref())
+                .map_or_else(
+                    || "No Falco/Tetragon alerts captured yet.".to_owned(),
+                    |r| {
+                        format!(
+                            "{} runtime alerts • {} tracing policies",
+                            r.alerts.len(),
+                            r.tracing_policies.len()
+                        )
+                    },
+                ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::InspectRuntimeSecurity,
+        ),
+        ActiveView::Federation => render_expansion_placeholder_card(
+            ctx,
+            "view-federation",
+            tr(ctx.lang, "federation.title"),
+            tr(ctx.lang, "federation.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.federation.as_ref())
+                .map_or_else(
+                    || "No Karmada/OCM/Fleet controllers scanned yet.".to_owned(),
+                    |r| {
+                        format!(
+                            "{} member clusters • {} bindings",
+                            r.member_clusters.len(),
+                            r.bindings.len()
+                        )
+                    },
+                ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::InspectFederation,
+        ),
+        ActiveView::GitOpsPr => render_expansion_placeholder_card(
+            ctx,
+            "view-gitops-pr",
+            tr(ctx.lang, "gitops_pr.title"),
+            tr(ctx.lang, "gitops_pr.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.optimization_plan.as_ref())
+                .map_or_else(
+                    || "Generate a rightsizing/reliability optimization plan.".to_owned(),
+                    |p| {
+                        format!(
+                            "{} proposals • est. ${:.2}/mo savings",
+                            p.proposals.len(),
+                            p.total_estimated_monthly_savings_usd
+                        )
+                    },
+                ),
+            tr(ctx.lang, "gitops_pr.generate_plan"),
+            GuiAction::BuildOptimizationPlan,
+        ),
+        ActiveView::TemplatesPreview => render_expansion_placeholder_card(
+            ctx,
+            "view-templates-preview",
+            tr(ctx.lang, "templates_preview.title"),
+            tr(ctx.lang, "templates_preview.nav"),
+            ctx.gui
+                .active_cluster_state()
+                .and_then(|cs| cs.template_preview.as_ref())
+                .map_or_else(
+                    || "Render local Helm or Kustomize templates to preview manifests.".to_owned(),
+                    |r| {
+                        format!(
+                            "{} rendered docs • {} diagnostics",
+                            r.documents.len(),
+                            r.diagnostics.len()
+                        )
+                    },
+                ),
+            tr(ctx.lang, "templates_preview.render_btn"),
+            GuiAction::RenderTemplatePreview(clustivo_types::TemplatePreviewRequest {
+                local_path: ctx.gui.inspector.local_drift_path.clone(),
+                cluster_id: ctx.gui.active_cluster.clone(),
+                namespace: ctx.gui.selected_single_namespace(),
+                ..Default::default()
+            }),
+        ),
+        ActiveView::TeamSync => render_expansion_placeholder_card(
+            ctx,
+            "view-team-sync",
+            tr(ctx.lang, "sync.title"),
+            tr(ctx.lang, "sync.nav"),
+            ctx.gui.team_sync_status.as_ref().map_or_else(
+                || {
+                    format!(
+                        "{} encrypted spaces discovered",
+                        ctx.gui.team_sync_spaces.len()
+                    )
+                },
+                |s| format!("Space `{}` rev {} ({})", s.space_id, s.revision, s.action),
+            ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::ListTeamSyncSpaces,
+        ),
+        ActiveView::LocalClusters => render_expansion_placeholder_card(
+            ctx,
+            "view-local-clusters",
+            tr(ctx.lang, "local_clusters.title"),
+            tr(ctx.lang, "local_clusters.nav"),
+            format!(
+                "{} local providers probed • {} CAPI clusters",
+                ctx.gui
+                    .local_cluster_providers
+                    .iter()
+                    .filter(|p| p.available)
+                    .count(),
+                ctx.gui
+                    .active_cluster_state()
+                    .and_then(|cs| cs.capi_inventory.as_ref())
+                    .map_or(0, |c| c.clusters.len())
+            ),
+            tr(ctx.lang, "shell.refresh"),
+            GuiAction::ProbeLocalClusterProviders,
+        ),
         ActiveView::AiPanel => ai_panel::render(ctx, layer),
         ActiveView::ErrorLogs => error_logs::render(ctx, layer),
         ActiveView::Settings => settings::render(ctx, layer),
     }
+}
+
+/// Compact structured card rendered for `F-20` / `F-23` views until dedicated Wave C2 modules land.
+#[allow(clippy::too_many_arguments)]
+fn render_expansion_placeholder_card<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key_id: &str,
+    title: &str,
+    subtitle: &str,
+    summary: String,
+    btn_label: &str,
+    action: GuiAction,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let btn = Button::new(btn_label)
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, action.clone());
+        })
+        .build(k);
+
+    col()
+        .key(key_id.to_owned())
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(12.0)
+        .child(view_header(title, subtitle, Some(btn), theme))
+        .child(
+            card_shell(theme).child(
+                text(summary)
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            ),
+        )
 }
 
 /// Routes the active main-pane view cleanly to its owning module.

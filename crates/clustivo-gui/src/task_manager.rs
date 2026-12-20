@@ -235,9 +235,9 @@ impl GuiTaskManager {
             .slots
             .keys()
             .filter(|slot| match slot {
-                TaskSlot::ClusterConnect(cid) | TaskSlot::ResourceWatch(cid, _) => {
-                    cid == cluster_id
-                }
+                TaskSlot::ClusterConnect(cid)
+                | TaskSlot::FleetRefresh(cid)
+                | TaskSlot::ResourceWatch(cid, _) => cid == cluster_id,
                 TaskSlot::ActiveTableWatch(_) => cancel_active_table_watches,
                 TaskSlot::MetricsPoll => cancel_metrics,
                 TaskSlot::LogStream(sid) => {
@@ -582,6 +582,83 @@ impl GuiTaskManager {
                 }
             }
         });
+    }
+
+    /// Subscribes to `DaemonTopicSet::all()` on a daemon-backed backend (`F-19`) and forwards
+    /// live `DaemonPushEvent`s into [`GuiState::apply_daemon_push_payload`] until cancelled.
+    pub fn spawn_daemon_pubsub_listener(&mut self) -> bool {
+        let Some(ctrl) = self.backend.daemon_control() else {
+            return false;
+        };
+        let slot = TaskSlot::DaemonControl;
+        self.cancel_slot(&slot);
+
+        let gen_id = self.alloc_gen_id();
+        let cancel = CancellationToken::new();
+        self.slots.insert(
+            slot.clone(),
+            ActiveSlot {
+                gen_id,
+                cancel: cancel.clone(),
+            },
+        );
+
+        let handle = self.handle.clone();
+        let slot_for_task = slot;
+        self.rt.spawn(async move {
+            let topics = clustivo_core::daemon::DaemonTopicSet::all();
+            let mut rx = match ctrl.subscribe_events(topics).await {
+                Ok(rx) => rx,
+                Err(err) => {
+                    eprintln!("clustivo warning: failed subscribing to daemon Pub/Sub: {err}");
+                    let slot_done = slot_for_task.clone();
+                    handle.update_state(move |state| {
+                        state.tasks.finish_slot(&slot_done, gen_id);
+                        state.gui.active_task_count = state.tasks.active_count();
+                        false
+                    });
+                    return;
+                }
+            };
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = cancel.cancelled() => break,
+                    recv = rx.recv() => {
+                        match recv {
+                            Ok(push_ev) => {
+                                let payload = push_ev.payload;
+                                let slot_check = slot_for_task.clone();
+                                handle.update_state(move |state| {
+                                    if !state.tasks.is_current(&slot_check, gen_id) {
+                                        return false;
+                                    }
+                                    let changed = state.gui.apply_daemon_push_payload(payload);
+                                    if changed {
+                                        state.sync_tray_overlay();
+                                    }
+                                    changed
+                                });
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                // Drop-oldest backpressure: continue consuming freshest retained state.
+                                continue;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                        }
+                    }
+                }
+            }
+
+            let slot_done = slot_for_task;
+            handle.update_state(move |state| {
+                state.tasks.finish_slot(&slot_done, gen_id);
+                state.gui.active_task_count = state.tasks.active_count();
+                false
+            });
+        });
+        true
     }
 
     /// Starts the dedicated live kubeconfig catalog watcher in `TaskSlot::CatalogLiveWatch`

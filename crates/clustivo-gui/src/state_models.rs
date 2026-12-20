@@ -5,12 +5,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use clustivo_types::{
-    ClusterId, ContainerFileContent, ContainerFileEntry, DrainOptions, DrainReport,
-    ExternalLinkTemplate, JsonPathQueryResult, Language, NodeTaintSpec, ObjectKey, ResourceKindRef,
-    ResourceRecord, SweepAllResult,
+    BreakGlassDuration, ClusterId, ContainerFileContent, ContainerFileEntry, DrainOptions,
+    DrainReport, ExternalLinkTemplate, GlobalSearchHit, JsonPathQueryResult, Language,
+    NamespaceScope, NodeTaintSpec, ObjectKey, PodContainerResizeSpec, PodResizePreview,
+    PodResizeStatus, ResourceKindRef, ResourceRecord, SweepAllResult,
+    TrafficInterceptLaunchPreview, TrafficInterceptMode, TrafficInterceptTool,
 };
 
-use crate::state::ActiveView;
+use crate::state::{ActiveView, InspectorTab};
 
 /// RBAC capability checked against [`clustivo_types::RbacEffectiveSummary`] (`F-13.3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -231,17 +233,204 @@ fn percent_encode_url_component(raw: &str) -> String {
     out
 }
 
-/// Expands an [`ExternalLinkTemplate`] with optional container and explicit time window (`F-07.4`),
+/// Trivy scan output mode selectable in Security Center (`T4-03`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TrivyScanMode {
+    #[default]
+    CveOnly,
+    SbomOnly,
+    Both,
+}
+
+impl TrivyScanMode {
+    pub const ALL: [Self; 3] = [Self::CveOnly, Self::SbomOnly, Self::Both];
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::CveOnly => "CVE",
+            Self::SbomOnly => "SBOM",
+            Self::Both => "CVE + SBOM",
+        }
+    }
+}
+
+/// PromQL query execution mode (`T4-32`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PromQlWindowMode {
+    Instant,
+    #[default]
+    Range,
+}
+
+/// Deferred action blocked by unsaved YAML edits pending user confirmation (`T4-20`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DirtyYamlGuardAction {
+    CloseInspector,
+    SwitchKey {
+        key: Box<ObjectKey>,
+        tab: InspectorTab,
+    },
+    ToggleManagedFields,
+}
+
+/// Cross-Cluster Global Search modal (`:find`, `Cmd/Ctrl+Shift+F`, `F-20.8`).
+#[derive(Clone, Debug, Default)]
+pub struct GlobalSearchModalState {
+    pub open: bool,
+    pub query: String,
+    pub results: Vec<GlobalSearchHit>,
+    pub loading: bool,
+    pub selected_idx: usize,
+}
+
+/// Break-Glass temporary Production unlock dialog state (`F-20.8`).
+#[derive(Clone, Debug, Default)]
+pub struct BreakGlassModalState {
+    pub open: bool,
+    pub cluster_id: Option<ClusterId>,
+    pub cluster_name: String,
+    pub confirmation_input: String,
+    pub duration: BreakGlassDuration,
+    pub reason: String,
+    pub error: Option<String>,
+}
+
+/// In-Place Pod Vertical Resize dry-run & apply modal state (`F-20.5`).
+#[derive(Clone, Debug, Default)]
+pub struct PodResizeModalState {
+    pub open: bool,
+    pub key: Option<ObjectKey>,
+    pub container_resizes: Vec<PodContainerResizeSpec>,
+    pub preview: Option<PodResizePreview>,
+    pub status: Option<PodResizeStatus>,
+    pub confirmation_input: String,
+    pub loading: bool,
+}
+
+/// Staging Traffic Intercept launcher modal state (`F-23.6`).
+#[derive(Clone, Debug)]
+pub struct TrafficInterceptModalState {
+    pub open: bool,
+    pub target: Option<ObjectKey>,
+    pub tool: TrafficInterceptTool,
+    pub mode: TrafficInterceptMode,
+    pub container: String,
+    pub local_port: String,
+    pub remote_port: String,
+    pub header_filter: String,
+    pub path_filter: String,
+    pub bpf_filter: String,
+    pub confirmation_input: String,
+    pub preview: Option<TrafficInterceptLaunchPreview>,
+}
+
+impl Default for TrafficInterceptModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            target: None,
+            tool: TrafficInterceptTool::MirrorD,
+            mode: TrafficInterceptMode::Mirror,
+            container: String::new(),
+            local_port: "8080".to_owned(),
+            remote_port: "8080".to_owned(),
+            header_filter: String::new(),
+            path_filter: String::new(),
+            bpf_filter: String::new(),
+            confirmation_input: String::new(),
+            preview: None,
+        }
+    }
+}
+
+/// Formats an epoch millisecond timestamp as `"HH:MM:SS UTC"` for PromQL / Log cursors (`T4-32`).
+#[must_use]
+pub fn format_utc_hms(epoch_ms: i64) -> String {
+    let total_secs = epoch_ms.max(0) as u64 / 1_000;
+    let secs_of_day = (total_secs % 86_400) as u32;
+    let h = secs_of_day / 3_600;
+    let m = (secs_of_day % 3_600) / 60;
+    let s = secs_of_day % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
+/// RFC 4180 CSV cell encoder neutralizing spreadsheet formula injection (`T4-45`).
+#[must_use]
+pub fn csv_escape_cell(raw: &str) -> String {
+    let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        format!("'{raw}")
+    } else {
+        raw.to_owned()
+    };
+    if neutralized.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", neutralized.replace('"', "\"\""))
+    } else {
+        neutralized
+    }
+}
+
+/// Exports a [`JsonPathQueryResult`] to RFC 4180 CSV with formula-injection neutralization (`T4-45`).
+#[must_use]
+pub fn export_jsonpath_csv_safe(result: &JsonPathQueryResult) -> String {
+    let mut out = String::from("cluster,namespace,kind,name,value\n");
+    for row in &result.rows {
+        let joined = row.values.join(" | ");
+        let cells = [
+            csv_escape_cell(&row.key.cluster_id.0),
+            csv_escape_cell(row.key.namespace.as_deref().unwrap_or("")),
+            csv_escape_cell(&row.key.kind.kind),
+            csv_escape_cell(&row.key.name),
+            csv_escape_cell(&joined),
+        ];
+        out.push_str(&cells.join(","));
+        out.push('\n');
+    }
+    out
+}
+
+/// Derives the logical `{workload}` name for a Kubernetes resource by inspecting
+/// `metadata.ownerReferences` (stripping a ReplicaSet template-hash suffix when applicable)
+/// and falling back to `key.name` (`T4-26`).
+#[must_use]
+pub fn derive_workload_name_from_raw_json(
+    key: &ObjectKey,
+    raw_json: Option<&serde_json::Value>,
+) -> String {
+    if let Some(owners) = raw_json
+        .and_then(|v| v.pointer("/metadata/ownerReferences"))
+        .and_then(|v| v.as_array())
+        && let Some(owner) = owners.first()
+        && let Some(owner_name) = owner.get("name").and_then(|v| v.as_str())
+        && !owner_name.is_empty()
+    {
+        let owner_kind = owner.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+        if owner_kind == "ReplicaSet"
+            && let Some((prefix, hash)) = owner_name.rsplit_once('-')
+            && !prefix.is_empty()
+            && (6..=12).contains(&hash.len())
+            && hash.chars().all(|c| c.is_ascii_alphanumeric())
+        {
+            return prefix.to_owned();
+        }
+        return owner_name.to_owned();
+    }
+    key.name.clone()
+}
+
+/// Expands an [`ExternalLinkTemplate`] with explicit workload, container, and time window (`T4-26`),
 /// URL-encoding every substituted placeholder value.
 #[must_use]
-pub fn expand_external_link_template_with_context(
+pub fn expand_external_link_template_full(
     tpl: &ExternalLinkTemplate,
     key: &ObjectKey,
+    workload: Option<&str>,
     container: Option<&str>,
     from: Option<&str>,
     to: Option<&str>,
 ) -> String {
     let ns = key.namespace.as_deref().unwrap_or("default");
+    let workload_val = workload.unwrap_or(&key.name);
     let container_val = container.unwrap_or(&key.name);
     let from_val = from.unwrap_or("now-1h");
     let to_val = to.unwrap_or("now");
@@ -252,10 +441,23 @@ pub fn expand_external_link_template_with_context(
         )
         .replace("{namespace}", &percent_encode_url_component(ns))
         .replace("{pod}", &percent_encode_url_component(&key.name))
-        .replace("{workload}", &percent_encode_url_component(&key.name))
+        .replace("{workload}", &percent_encode_url_component(workload_val))
         .replace("{container}", &percent_encode_url_component(container_val))
         .replace("{from}", &percent_encode_url_component(from_val))
         .replace("{to}", &percent_encode_url_component(to_val))
+}
+
+/// Expands an [`ExternalLinkTemplate`] with optional container and explicit time window (`F-07.4`),
+/// URL-encoding every substituted placeholder value.
+#[must_use]
+pub fn expand_external_link_template_with_context(
+    tpl: &ExternalLinkTemplate,
+    key: &ObjectKey,
+    container: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> String {
+    expand_external_link_template_full(tpl, key, None, container, from, to)
 }
 
 /// Expands an [`ExternalLinkTemplate`] for a specific Kubernetes resource (`F-07.4`).
@@ -906,7 +1108,7 @@ pub fn export_topology_png(
         }
     };
 
-    // Draw group frames
+    // Draw group frames with readable header labels (`T4-35`)
     for g in &graph.groups {
         let x0 = sx(g.x);
         let y0 = sy(g.y);
@@ -914,6 +1116,14 @@ pub fn export_topology_png(
         let h = (g.h * scale).round().max(12.0) as i32;
         fill_rect(&mut img, x0, y0, w, h, [0x16, 0x1b, 0x22, 0xb0]);
         stroke_rect(&mut img, x0, y0, w, h, 1, [0x30, 0x36, 0x3d, 0xff]);
+        let max_chars = ((w - 14) / 6).max(1) as usize;
+        draw_bitmap_text(
+            &mut img,
+            x0 + 7,
+            y0 + 6,
+            &truncate_bitmap_label(&g.title, max_chars),
+            [0x8b, 0x94, 0x9e, 0xff],
+        );
     }
 
     struct NodeRect<'a> {
@@ -990,19 +1200,22 @@ pub fn export_topology_png(
         draw_line(&mut img, p1x, p1y, p1x + 4.0, p1y - arrow, col, 0);
 
         if let Some(m) = metric {
-            let bx = ((p0x + p1x) * 0.5).round() as i32 - 20;
-            let by = my.round() as i32 - 7;
+            let label = format!("{:.0}rps", m.requests_per_sec);
+            let pill_w = ((label.len() as i32) * 6 + 10).max(42);
+            let bx = ((p0x + p1x) * 0.5).round() as i32 - pill_w / 2;
+            let by = my.round() as i32 - 8;
             let bg = if m.error_rate_percent >= 1.0 {
                 [0x49, 0x16, 0x1a, 0xff]
             } else {
                 [0x13, 0x26, 0x3b, 0xff]
             };
-            fill_rect(&mut img, bx, by, 40, 14, bg);
-            stroke_rect(&mut img, bx, by, 40, 14, 1, col);
+            fill_rect(&mut img, bx, by, pill_w, 15, bg);
+            stroke_rect(&mut img, bx, by, pill_w, 15, 1, col);
+            draw_bitmap_text(&mut img, bx + 5, by + 4, &label, [0xf0, 0xf6, 0xfc, 0xff]);
         }
     }
 
-    // Draw node cards with health accent header bars
+    // Draw node cards with health accent dot and readable bitmap text labels (`T4-35`)
     for n in &graph.nodes {
         let x0 = sx(n.x);
         let y0 = sy(n.y);
@@ -1030,19 +1243,34 @@ pub fn export_topology_png(
             if n.in_blast_radius { 2 } else { 1 },
             border,
         );
-        // Health dot + kind/name bars representing text lines cleanly
         fill_rect(&mut img, x0 + 8, y0 + 10, 7, 7, border);
-        let kind_bar_w = ((n.key.kind.kind.len() as i32) * 5).clamp(24, (w - 30).max(24));
-        fill_rect(&mut img, x0 + 20, y0 + 11, kind_bar_w, 5, border);
-        let name_bar_w = ((n.key.name.len() as i32) * 6).clamp(32, (w - 20).max(32));
-        fill_rect(
+        let max_kind_chars = ((w - 28) / 6).max(1) as usize;
+        draw_bitmap_text(
+            &mut img,
+            x0 + 20,
+            y0 + 10,
+            &truncate_bitmap_label(&n.key.kind.kind, max_kind_chars),
+            border,
+        );
+        let max_name_chars = ((w - 16) / 6).max(1) as usize;
+        draw_bitmap_text(
             &mut img,
             x0 + 8,
-            y0 + (h / 2).max(22),
-            name_bar_w,
-            6,
+            y0 + (h / 2).max(24),
+            &truncate_bitmap_label(&n.key.name, max_name_chars),
             [0xe6, 0xed, 0xf3, 0xff],
         );
+        if let Some(ns) = n.key.namespace.as_deref()
+            && h >= 48
+        {
+            draw_bitmap_text(
+                &mut img,
+                x0 + 8,
+                y0 + h - 13,
+                &truncate_bitmap_label(ns, max_name_chars),
+                [0x8b, 0x94, 0x9e, 0xff],
+            );
+        }
     }
 
     let mut out = Vec::with_capacity(16 * 1024);
@@ -1135,6 +1363,9 @@ pub fn default_promql_snippets() -> Vec<clustivo_types::SavedPromQlSnippet> {
 }
 
 /// Generates a minimal PR-ready YAML strategic-merge patch for a rightsizing recommendation (`F-14.1`).
+///
+/// When `rec.patch_yaml` is absent (for example immutable standalone Pods or Jobs), returns a
+/// commented advisory note instead of fabricating a broken `Deployment` manifest (`T4-31`).
 #[must_use]
 pub fn build_rightsizing_patch_yaml(rec: &clustivo_types::RightsizingRecommendation) -> String {
     if let Some(patch) = &rec.patch_yaml
@@ -1144,8 +1375,11 @@ pub fn build_rightsizing_patch_yaml(rec: &clustivo_types::RightsizingRecommendat
     }
     let mem_mi = (rec.suggested_mem_request_bytes / (1024 * 1024)).max(32);
     format!(
-        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          resources:\n            requests:\n              cpu: {}m\n              memory: {}Mi\n",
-        rec.pod_name, rec.namespace, rec.suggested_cpu_request_m, mem_mi
+        "# Immutable workload: `{}/{}` cannot be patched directly via Deployment strategic-merge patch.\n\
+# Update the owning template or use In-Place Pod Vertical Resize (pods/resize) if supported:\n\
+#   suggested_cpu_request: {}m\n\
+#   suggested_memory_request: {}Mi\n",
+        rec.namespace, rec.pod_name, rec.suggested_cpu_request_m, mem_mi
     )
 }
 
@@ -1599,11 +1833,16 @@ pub fn apply_form_to_yaml(base_yaml: &str, form: &StructuredResourceForm) -> Str
         } => {
             out = replace_or_insert_yaml_scalar(&out, "replicas", &replicas.to_string(), "spec:");
             if !image.trim().is_empty() {
-                out = replace_first_yaml_scalar(&out, "image", &format_yaml_scalar(image.trim()));
+                out = replace_yaml_nested_scalar(
+                    &out,
+                    "containers:",
+                    "image",
+                    &format_yaml_scalar(image.trim()),
+                );
             }
             if !container_port.trim().is_empty() {
                 let port_val = format_yaml_int_or_scalar(container_port.trim());
-                out = replace_first_yaml_scalar(&out, "containerPort", &port_val);
+                out = replace_yaml_nested_scalar(&out, "containers:", "containerPort", &port_val);
             }
             out = replace_yaml_env_section(&out, env_pairs);
         }
@@ -2340,7 +2579,264 @@ pub fn parse_log_timestamp_epoch_ms(ts: &str) -> Option<i64> {
     utc_secs.checked_mul(1_000)?.checked_add(millis)
 }
 
-/// Serializable per-cluster UI workspace state persisted to SQLite (`F-02.6`, `F-03.5`).
+/// Safely merges a single dotted Helm schema field (e.g. `replicaCount` or `image.tag`) into an
+/// existing Helm values YAML string without clobbering unrelated sibling keys (`T4-39`).
+#[must_use]
+pub fn merge_helm_schema_field_into_yaml(
+    base_yaml: &str,
+    dotted_key: &str,
+    raw_val: &str,
+) -> String {
+    let trimmed_key = dotted_key.trim();
+    if trimmed_key.is_empty() {
+        return base_yaml.to_owned();
+    }
+    let formatted_val = if raw_val.trim().eq_ignore_ascii_case("true")
+        || raw_val.trim().eq_ignore_ascii_case("false")
+        || raw_val.trim().parse::<i64>().is_ok()
+        || raw_val.trim().parse::<f64>().is_ok()
+    {
+        raw_val.trim().to_owned()
+    } else {
+        format_yaml_scalar(raw_val)
+    };
+
+    let segments: Vec<&str> = trimmed_key
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return base_yaml.to_owned();
+    }
+
+    if segments.len() == 1 {
+        let key_esc = format_yaml_key(segments[0]);
+        let mut lines: Vec<String> = base_yaml.lines().map(ToOwned::to_owned).collect();
+        let prefix = format!("{key_esc}:");
+        for line in &mut lines {
+            if !line.starts_with(' ') && line.starts_with(&prefix) {
+                *line = format!("{key_esc}: {formatted_val}");
+                let mut joined = lines.join("\n");
+                if !joined.ends_with('\n') {
+                    joined.push('\n');
+                }
+                return joined;
+            }
+        }
+        lines.push(format!("{key_esc}: {formatted_val}"));
+        let mut joined = lines.join("\n");
+        if !joined.ends_with('\n') {
+            joined.push('\n');
+        }
+        return joined;
+    }
+
+    // Two-or-more segment nested key merge: locate matching parent section or append cleanly.
+    let parent_key = format_yaml_key(segments[0]);
+    let child_key = format_yaml_key(segments[segments.len() - 1]);
+    let parent_header = format!("{parent_key}:");
+    let mut lines: Vec<String> = base_yaml.lines().map(ToOwned::to_owned).collect();
+    let mut parent_idx: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if !line.starts_with(' ') && line.trim_end() == parent_header {
+            parent_idx = Some(idx);
+            break;
+        }
+    }
+
+    if let Some(p_idx) = parent_idx {
+        let mut insert_at = p_idx + 1;
+        let child_prefix = format!("{child_key}:");
+        for (idx, line) in lines.iter().enumerate().skip(p_idx + 1) {
+            let trimmed = line.trim_start();
+            let indent = line.len().saturating_sub(trimmed.len());
+            if !trimmed.is_empty() && indent == 0 {
+                break;
+            }
+            if indent == 2 && trimmed.starts_with(&child_prefix) {
+                lines[idx] = format!("  {child_key}: {formatted_val}");
+                let mut joined = lines.join("\n");
+                if !joined.ends_with('\n') {
+                    joined.push('\n');
+                }
+                return joined;
+            }
+            insert_at = idx + 1;
+        }
+        lines.insert(insert_at, format!("  {child_key}: {formatted_val}"));
+    } else {
+        let mut indent = 0usize;
+        for seg in &segments[..segments.len() - 1] {
+            lines.push(format!("{}{}:", " ".repeat(indent), format_yaml_key(seg)));
+            indent += 2;
+        }
+        lines.push(format!(
+            "{}{}: {}",
+            " ".repeat(indent),
+            child_key,
+            formatted_val
+        ));
+    }
+
+    let mut joined = lines.join("\n");
+    if !joined.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Applies [`StructuredResourceForm`] edits onto a cloned `serde_json::Value` at exact JSON
+/// pointers (`/spec/replicas`, `/spec/template/spec/containers/0/image`, etc.) (`T4-23`).
+#[must_use]
+pub fn apply_form_to_json_value(
+    raw_json: &serde_json::Value,
+    form: &StructuredResourceForm,
+) -> serde_json::Value {
+    let mut doc = raw_json.clone();
+    match form {
+        StructuredResourceForm::Deployment {
+            replicas,
+            image,
+            container_port,
+            env_pairs,
+            ..
+        } => {
+            if let Some(spec) = doc.pointer_mut("/spec").and_then(|v| v.as_object_mut()) {
+                spec.insert("replicas".to_owned(), serde_json::json!(replicas));
+            }
+            if let Some(c0) = doc
+                .pointer_mut("/spec/template/spec/containers/0")
+                .and_then(|v| v.as_object_mut())
+            {
+                if !image.trim().is_empty() {
+                    c0.insert("image".to_owned(), serde_json::json!(image.trim()));
+                }
+                if let Ok(port_num) = container_port.trim().parse::<i64>() {
+                    if let Some(p0) = c0
+                        .get_mut("ports")
+                        .and_then(|v| v.as_array_mut())
+                        .and_then(|a| a.first_mut())
+                        .and_then(|v| v.as_object_mut())
+                    {
+                        p0.insert("containerPort".to_owned(), serde_json::json!(port_num));
+                    } else {
+                        c0.insert(
+                            "ports".to_owned(),
+                            serde_json::json!([{ "containerPort": port_num }]),
+                        );
+                    }
+                }
+                let env_arr: Vec<serde_json::Value> = env_pairs
+                    .iter()
+                    .filter(|(k, _)| !k.trim().is_empty())
+                    .map(|(k, v)| serde_json::json!({ "name": k.trim(), "value": v }))
+                    .collect();
+                c0.insert("env".to_owned(), serde_json::Value::Array(env_arr));
+            }
+        }
+        StructuredResourceForm::Service {
+            service_type,
+            port,
+            target_port,
+            selector_pairs,
+        } => {
+            if let Some(spec) = doc.pointer_mut("/spec").and_then(|v| v.as_object_mut()) {
+                if !service_type.trim().is_empty() {
+                    spec.insert("type".to_owned(), serde_json::json!(service_type.trim()));
+                }
+                if let Some(p0) = spec
+                    .get_mut("ports")
+                    .and_then(|v| v.as_array_mut())
+                    .and_then(|a| a.first_mut())
+                    .and_then(|v| v.as_object_mut())
+                {
+                    if let Ok(n) = port.trim().parse::<i64>() {
+                        p0.insert("port".to_owned(), serde_json::json!(n));
+                    }
+                    if let Ok(n) = target_port.trim().parse::<i64>() {
+                        p0.insert("targetPort".to_owned(), serde_json::json!(n));
+                    } else if !target_port.trim().is_empty() {
+                        p0.insert(
+                            "targetPort".to_owned(),
+                            serde_json::json!(target_port.trim()),
+                        );
+                    }
+                }
+                let mut sel = serde_json::Map::new();
+                for (k, v) in selector_pairs {
+                    if !k.trim().is_empty() {
+                        sel.insert(k.trim().to_owned(), serde_json::json!(v));
+                    }
+                }
+                spec.insert("selector".to_owned(), serde_json::Value::Object(sel));
+            }
+        }
+        StructuredResourceForm::Ingress {
+            ingress_class,
+            host,
+            path,
+            service_name,
+            service_port,
+        } => {
+            if let Some(spec) = doc.pointer_mut("/spec").and_then(|v| v.as_object_mut()) {
+                if !ingress_class.trim().is_empty() {
+                    spec.insert(
+                        "ingressClassName".to_owned(),
+                        serde_json::json!(ingress_class.trim()),
+                    );
+                }
+                if let Some(r0_val) = spec
+                    .get_mut("rules")
+                    .and_then(|v| v.as_array_mut())
+                    .and_then(|a| a.first_mut())
+                {
+                    if !host.trim().is_empty()
+                        && let Some(r0_obj) = r0_val.as_object_mut()
+                    {
+                        r0_obj.insert("host".to_owned(), serde_json::json!(host.trim()));
+                    }
+                    if let Some(p0_val) = r0_val.pointer_mut("/http/paths/0") {
+                        if !path.trim().is_empty()
+                            && let Some(p0_obj) = p0_val.as_object_mut()
+                        {
+                            p0_obj.insert("path".to_owned(), serde_json::json!(path.trim()));
+                        }
+                        if let Some(svc) = p0_val
+                            .pointer_mut("/backend/service")
+                            .and_then(|v| v.as_object_mut())
+                        {
+                            if !service_name.trim().is_empty() {
+                                svc.insert(
+                                    "name".to_owned(),
+                                    serde_json::json!(service_name.trim()),
+                                );
+                            }
+                            if let Ok(n) = service_port.trim().parse::<i64>() {
+                                svc.insert("port".to_owned(), serde_json::json!({ "number": n }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        StructuredResourceForm::ConfigMap { data_entries } => {
+            let mut map = serde_json::Map::new();
+            for (k, v) in data_entries {
+                if !k.trim().is_empty() {
+                    map.insert(k.trim().to_owned(), serde_json::json!(v));
+                }
+            }
+            if let Some(obj) = doc.as_object_mut() {
+                obj.insert("data".to_owned(), serde_json::Value::Object(map));
+            }
+        }
+        StructuredResourceForm::Unsupported { .. } => {}
+    }
+    doc
+}
+
+/// Serializable per-cluster UI workspace state persisted to SQLite (`F-02.6`, `F-03.5`, `T4-49`).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersistedUiWorkspaceState {
     pub tabs: Vec<WorkspaceTab>,
@@ -2348,10 +2844,16 @@ pub struct PersistedUiWorkspaceState {
     pub filter_query: String,
     pub column_widths: BTreeMap<String, f32>,
     pub collapsed_inspector_cards: Vec<String>,
+    pub namespace_scope: Option<NamespaceScope>,
+    pub split_pane_open: bool,
+    pub split_secondary_view: Option<ActiveView>,
+    pub bottom_dock_open: bool,
+    pub bottom_dock_height: Option<f32>,
 }
 
 impl PersistedUiWorkspaceState {
-    /// Serializes workspace tabs, filter query, column widths, and collapsed cards to JSON.
+    /// Serializes workspace tabs, filter query, column widths, collapsed cards, namespace scope,
+    /// split pane, and bottom dock layout to JSON (`T4-49`).
     #[must_use]
     pub fn to_json_string(&self) -> String {
         let tabs_json: Vec<serde_json::Value> = self
@@ -2373,12 +2875,17 @@ impl PersistedUiWorkspaceState {
             .map(|(k, v)| (k.clone(), serde_json::json!(v)))
             .collect();
         serde_json::json!({
-            "schema_version": 1,
+            "schema_version": 2,
             "tabs": tabs_json,
             "active_tab_id": self.active_tab_id,
             "filter_query": self.filter_query,
             "column_widths": widths_obj,
             "collapsed_inspector_cards": self.collapsed_inspector_cards,
+            "namespace_scope": self.namespace_scope,
+            "split_pane_open": self.split_pane_open,
+            "split_secondary_view": self.split_secondary_view.map(active_view_to_slug),
+            "bottom_dock_open": self.bottom_dock_open,
+            "bottom_dock_height": self.bottom_dock_height,
         })
         .to_string()
     }
@@ -2448,6 +2955,26 @@ impl PersistedUiWorkspaceState {
                     .collect()
             })
             .unwrap_or_default();
+        let namespace_scope = val
+            .get("namespace_scope")
+            .and_then(|v| serde_json::from_value::<NamespaceScope>(v.clone()).ok());
+        let split_pane_open = val
+            .get("split_pane_open")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let split_secondary_view = val
+            .get("split_secondary_view")
+            .and_then(|v| v.as_str())
+            .and_then(active_view_from_slug);
+        let bottom_dock_open = val
+            .get("bottom_dock_open")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let bottom_dock_height = val
+            .get("bottom_dock_height")
+            .and_then(|v| v.as_f64())
+            .filter(|h| h.is_finite() && (120.0..=800.0).contains(h))
+            .map(|h| h as f32);
 
         Some(Self {
             tabs,
@@ -2455,11 +2982,17 @@ impl PersistedUiWorkspaceState {
             filter_query,
             column_widths,
             collapsed_inspector_cards,
+            namespace_scope,
+            split_pane_open,
+            split_secondary_view,
+            bottom_dock_open,
+            bottom_dock_height,
         })
     }
 }
 
-fn active_view_to_slug(view: ActiveView) -> &'static str {
+#[must_use]
+pub fn active_view_to_slug(view: ActiveView) -> &'static str {
     match view {
         ActiveView::Catalog => "catalog",
         ActiveView::Fleet => "fleet",
@@ -2478,13 +3011,25 @@ fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::Rbac => "rbac",
         ActiveView::Reachability => "reachability",
         ActiveView::Timeline => "timeline",
+        ActiveView::Orphans => "orphans",
+        ActiveView::PolicyReports => "policy_reports",
+        ActiveView::AttackPaths => "attack_paths",
+        ActiveView::PvcDisk => "dfpv",
+        ActiveView::Pipelines => "pipelines",
+        ActiveView::RuntimeSecurity => "runtime_sec",
+        ActiveView::Federation => "federation",
+        ActiveView::GitOpsPr => "gitops_pr",
+        ActiveView::TemplatesPreview => "templates_preview",
+        ActiveView::TeamSync => "sync",
+        ActiveView::LocalClusters => "local_clusters",
         ActiveView::AiPanel => "ai_panel",
         ActiveView::ErrorLogs => "error_logs",
         ActiveView::Settings => "settings",
     }
 }
 
-fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
+#[must_use]
+pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
     Some(match slug {
         "catalog" => ActiveView::Catalog,
         "fleet" => ActiveView::Fleet,
@@ -2503,9 +3048,111 @@ fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "rbac" => ActiveView::Rbac,
         "reachability" => ActiveView::Reachability,
         "timeline" => ActiveView::Timeline,
+        "orphans" | "kor" => ActiveView::Orphans,
+        "policy_reports" | "policies" => ActiveView::PolicyReports,
+        "attack_paths" | "attackpaths" => ActiveView::AttackPaths,
+        "dfpv" | "pvc_disk" | "volume_usage" => ActiveView::PvcDisk,
+        "pipelines" | "tekton" | "workflows" => ActiveView::Pipelines,
+        "runtime_sec" | "runtime_security" | "falco" | "tetragon" => ActiveView::RuntimeSecurity,
+        "federation" | "karmada" | "ocm" | "rancher_fleet" => ActiveView::Federation,
+        "gitops_pr" | "optimize" => ActiveView::GitOpsPr,
+        "templates_preview" | "kustomize" | "helm_preview" => ActiveView::TemplatesPreview,
+        "sync" | "team_sync" | "spaces" => ActiveView::TeamSync,
+        "local_clusters" | "capi" => ActiveView::LocalClusters,
         "ai_panel" => ActiveView::AiPanel,
         "error_logs" => ActiveView::ErrorLogs,
         "settings" => ActiveView::Settings,
         _ => return None,
     })
+}
+
+/// Crisp embedded 5×7 ASCII bitmap font rasterizer for headless PNG exports (`T4-35`).
+#[cfg(feature = "rune-ui")]
+fn truncate_bitmap_label(text: &str, max_chars: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        text.to_owned()
+    } else if max_chars <= 1 {
+        chars.into_iter().take(max_chars).collect()
+    } else {
+        let mut s: String = chars.into_iter().take(max_chars - 1).collect();
+        s.push('.');
+        s
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn draw_bitmap_text(buf: &mut image::RgbaImage, x: i32, y: i32, text: &str, color: [u8; 4]) {
+    let (w, h) = (buf.width() as i32, buf.height() as i32);
+    let mut cursor_x = x;
+    for ch in text.chars() {
+        let glyph = bitmap_glyph_5x7(ch);
+        for (row_idx, bits) in glyph.iter().enumerate() {
+            let py = y + row_idx as i32;
+            if py < 0 || py >= h {
+                continue;
+            }
+            for col_idx in 0..5 {
+                if (bits & (1 << (4 - col_idx))) != 0 {
+                    let px = cursor_x + col_idx;
+                    if px >= 0 && px < w {
+                        buf.put_pixel(px as u32, py as u32, image::Rgba(color));
+                    }
+                }
+            }
+        }
+        cursor_x += 6;
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+const fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1C, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1C],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1E, 0x01, 0x01, 0x0E, 0x01, 0x01, 0x1E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x0E, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        ':' => [0x00, 0x0C, 0x0C, 0x00, 0x0C, 0x0C, 0x00],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '%' => [0x19, 0x1A, 0x02, 0x04, 0x08, 0x0B, 0x13],
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => [0x0E, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+    }
 }

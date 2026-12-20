@@ -11,7 +11,10 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use clustivo_gui::cli::{CliArgs, execute_headless_cli, run_trampoline_from_manifest};
+use clustivo_gui::cli::{
+    CliArgs, execute_headless_cli, run_daemon_foreground, run_daemon_subcommand,
+    run_trampoline_from_manifest, run_web_server_foreground,
+};
 #[cfg(feature = "rune-ui")]
 use clustivo_gui::cli::{
     has_available_kubeconfig, process_post_update_startup, validate_explicit_kubeconfig,
@@ -160,10 +163,10 @@ fn format_startup_session_banner(frontend: &str, session_id: &str, epoch_ms: i64
     let version = env!("CARGO_PKG_VERSION");
     let schema = clustivo_platform::LATEST_SCHEMA_VERSION;
     let target = clustivo_platform::diagnostics::current_build_target();
-    let banner_prefix = if frontend == "cli" {
-        "clustivo-cli session started"
-    } else {
+    let banner_prefix = if frontend == "gui" {
         "clustivo-gui session started"
+    } else {
+        "clustivo-cli session started"
     };
     let mut line = format!(
         "{ts}  INFO clustivo_gui: {banner_prefix} version=\"{version}\" schema={schema} session_id=\"{session_id}\" target=\"{target}\""
@@ -184,10 +187,9 @@ fn init_tracing(
     stderr_only: bool,
 ) {
     use std::io::Write as _;
-    use std::sync::Mutex;
 
     use clustivo_platform::diagnostics::{
-        SuppressBenignUpstreamLayer, TracingDiagnosticLayer, current_epoch_ms,
+        ScrubbingLogWriter, SuppressBenignUpstreamLayer, TracingDiagnosticLayer, current_epoch_ms,
         init_process_session, install_diagnostic_panic_hook, try_open_log_file,
     };
     use tracing_subscriber::Layer as _;
@@ -211,7 +213,7 @@ fn init_tracing(
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
         let file_layer = SuppressBenignUpstreamLayer::new(
             tracing_subscriber::fmt::layer()
-                .with_writer(Mutex::new(file))
+                .with_writer(ScrubbingLogWriter::new(file))
                 .with_ansi(false)
                 .with_file(true)
                 .with_line_number(true),
@@ -253,6 +255,38 @@ fn parse_cli_or_exit() -> CliArgs {
     }
 }
 
+fn classify_cli_frontend(cli: &CliArgs, gui_available: bool) -> (&'static str, bool) {
+    if cli.run_daemon {
+        ("daemon", false)
+    } else if cli.web_server {
+        ("web", false)
+    } else if cli.daemon_subcommand.is_some()
+        || cli.has_headless_cli_command()
+        || cli.apply_staged_update
+        || cli.show_help
+        || cli.show_version
+    {
+        ("cli", true)
+    } else if gui_available {
+        ("gui", cli.screenshot.is_some())
+    } else {
+        ("cli", true)
+    }
+}
+
+/// Applies `--daemon-socket <PATH>` to `CLUSTIVO_DAEMON_SOCKET` while the process is still
+/// strictly single-threaded (before constructing any Tokio runtime or spawning background threads).
+fn apply_daemon_socket_override_before_runtime(cli: &CliArgs) {
+    if let Some(socket) = cli.daemon_socket.as_deref() {
+        // SAFETY: Called once at the very beginning of `main()` while the process is strictly
+        // single-threaded (before constructing the Tokio runtime or spawning any thread), so
+        // setting `CLUSTIVO_DAEMON_SOCKET` cannot race with concurrent `std::env` access.
+        unsafe {
+            std::env::set_var(clustivo_core::daemon::CLUSTIVO_DAEMON_SOCKET_ENV, socket);
+        }
+    }
+}
+
 fn handle_early_cli_modes(cli: &CliArgs) {
     if cli.show_help {
         println!("{}", CliArgs::usage());
@@ -281,6 +315,41 @@ fn handle_early_cli_modes(cli: &CliArgs) {
         }
     }
 
+    if cli.run_daemon {
+        match run_daemon_foreground(cli) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("clustivo daemon failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if let Some(sub) = cli.daemon_subcommand {
+        match run_daemon_subcommand(cli, sub) {
+            Ok((exit_code, output)) => {
+                if !output.is_empty() {
+                    println!("{output}");
+                }
+                std::process::exit(exit_code);
+            }
+            Err(err) => {
+                eprintln!("clustivo daemon command failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if cli.web_server {
+        match run_web_server_foreground(cli) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("clustivo web server failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     if cli.has_headless_cli_command() {
         match execute_headless_cli(cli) {
             Ok(output) => {
@@ -300,6 +369,7 @@ fn handle_early_cli_modes(cli: &CliArgs) {
 #[cfg(feature = "rune-ui")]
 fn main() {
     configure_platform_startup_env();
+    let _startup_exe = clustivo_core::daemon::init_startup_exe();
 
     use std::sync::Arc;
 
@@ -319,12 +389,9 @@ fn main() {
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
     let cli = parse_cli_or_exit();
-    let is_cli_mode = cli.has_headless_cli_command()
-        || cli.apply_staged_update
-        || cli.show_help
-        || cli.show_version;
-    let stderr_only = is_cli_mode || cli.screenshot.is_some() || rune::is_headless();
-    let frontend = if is_cli_mode { "cli" } else { "gui" };
+    apply_daemon_socket_override_before_runtime(&cli);
+    let (frontend, base_stderr_only) = classify_cli_frontend(&cli, true);
+    let stderr_only = base_stderr_only || rune::is_headless();
     let resolved_paths = StandardPaths::resolve().ok();
     init_tracing(resolved_paths.as_ref(), frontend, stderr_only);
 
@@ -423,12 +490,34 @@ fn main() {
         let mock = MockCoreBackend::new();
         let gui = preview::hydrate_gui_from_mock(&mock);
         (Arc::new(mock), gui)
+    } else if !cli.no_daemon && cli.kubeconfig.is_none() && !cli.read_only {
+        let daemon_or_local = match resolved_paths.as_ref() {
+            Some(paths) => rt.block_on(clustivo_core::daemon::connect_gui_or_fallback_with_paths(
+                paths, false,
+            )),
+            None => rt.block_on(clustivo_core::daemon::connect_gui_or_fallback(false)),
+        };
+        match daemon_or_local {
+            Ok(backend) => {
+                let gui = GuiState::new(backend.profile(), backend.config());
+                (backend, gui)
+            }
+            Err(err) => {
+                eprintln!("clustivo failed to initialize backend ({err}), falling back to --demo");
+                let mock = MockCoreBackend::new();
+                let gui = preview::hydrate_gui_from_mock(&mock);
+                (Arc::new(mock), gui)
+            }
+        }
     } else {
         match RealCoreBackend::new() {
             Ok(b) => {
                 b.apply_session_overrides(cli.kubeconfig.as_deref(), cli.read_only);
-                let gui = GuiState::new(b.profile(), b.config());
-                (Arc::new(b), gui)
+                let real = Arc::new(b);
+                let dyn_backend: Arc<dyn CoreBackend> = Arc::clone(&real) as Arc<dyn CoreBackend>;
+                real.set_web_server_backend(&dyn_backend);
+                let gui = GuiState::new(real.profile(), real.config());
+                (dyn_backend, gui)
             }
             Err(err) => {
                 if cli.kubeconfig.is_some() {
@@ -492,21 +581,25 @@ fn main() {
 #[cfg(not(feature = "rune-ui"))]
 fn main() {
     configure_platform_startup_env();
+    let _startup_exe = clustivo_core::daemon::init_startup_exe();
 
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     let cli = parse_cli_or_exit();
+    apply_daemon_socket_override_before_runtime(&cli);
+    let (frontend, stderr_only) = classify_cli_frontend(&cli, false);
     let resolved_paths = clustivo_platform::StandardPaths::resolve().ok();
-    init_tracing(resolved_paths.as_ref(), "cli", true);
+    init_tracing(resolved_paths.as_ref(), frontend, stderr_only);
     handle_early_cli_modes(&cli);
     eprintln!(
-        "clustivo requires the `rune-ui` feature to launch the desktop UI (or pass --snapshot / --sanitize / --diff / --apply-staged-update)."
+        "clustivo requires the `rune-ui` feature to launch the desktop UI (or pass --daemon / daemon status|stop|restart / --web-server / --snapshot / --sanitize / --diff / --apply-staged-update)."
     );
     std::process::exit(1);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{format_startup_session_banner, merge_macos_login_path};
+    use super::{classify_cli_frontend, format_startup_session_banner, merge_macos_login_path};
+    use clustivo_gui::cli::{CliArgs, DaemonSubcommand};
 
     #[test]
     fn macos_path_hydration_merges_login_homebrew_and_existing_without_duplicates() {
@@ -542,5 +635,85 @@ mod tests {
             Some(env!("CARGO_PKG_VERSION"))
         );
         assert_eq!(parsed[0].error_code.as_deref(), Some("K8S_WATCH_403"));
+    }
+
+    #[test]
+    fn scrubbing_log_writer_redacts_secrets_on_disk_t4_01() {
+        use std::io::Write as _;
+
+        use clustivo_platform::diagnostics::ScrubbingLogWriter;
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("clustivo.log");
+        let file = std::fs::File::create(&log_path).expect("create log file");
+        let writer = ScrubbingLogWriter::new(file);
+
+        {
+            let mut guard = writer.make_writer();
+            writeln!(
+                guard,
+                "2026-04-12T10:00:00.000Z ERROR clustivo_k8s: auth failed Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.secretpayload.sig url=https://admin:s3cr3tpass@proxy.internal:8443/api"
+            )
+            .expect("write scrubbed log line");
+            guard.flush().expect("flush scrubbed log line");
+        }
+        let _inner = writer.into_inner().expect("flush inner file");
+
+        let on_disk = std::fs::read_to_string(&log_path).expect("read clustivo.log");
+        assert!(
+            !on_disk.contains("eyJhbGciOiJSUzI1NiJ9.secretpayload.sig"),
+            "Bearer token must be scrubbed before touching disk: {on_disk}"
+        );
+        assert!(
+            !on_disk.contains("s3cr3tpass"),
+            "URL userinfo password must be scrubbed before touching disk: {on_disk}"
+        );
+        assert!(
+            on_disk.contains("auth failed"),
+            "non-secret diagnostic message must be preserved: {on_disk}"
+        );
+    }
+
+    #[test]
+    fn classify_cli_frontend_distinguishes_daemon_web_cli_and_gui() {
+        assert_eq!(
+            classify_cli_frontend(
+                &CliArgs {
+                    run_daemon: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            ("daemon", false)
+        );
+        assert_eq!(
+            classify_cli_frontend(
+                &CliArgs {
+                    web_server: true,
+                    ..Default::default()
+                },
+                true,
+            ),
+            ("web", false)
+        );
+        assert_eq!(
+            classify_cli_frontend(
+                &CliArgs {
+                    daemon_subcommand: Some(DaemonSubcommand::Status),
+                    ..Default::default()
+                },
+                true,
+            ),
+            ("cli", true)
+        );
+        assert_eq!(
+            classify_cli_frontend(&CliArgs::default(), true),
+            ("gui", false)
+        );
+        assert_eq!(
+            classify_cli_frontend(&CliArgs::default(), false),
+            ("cli", true)
+        );
     }
 }

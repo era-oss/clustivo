@@ -7,8 +7,9 @@ use std::collections::BTreeMap;
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    ClusterConnectionState, Language, NamespaceScope, ResourceCategory, ResourceKindRef,
-    SidebarPersona, ThemeKind, UpdateState,
+    BreakGlassDuration, ClusterConnectionState, Language, NamespaceScope, ResourceCategory,
+    ResourceKindRef, SidebarPersona, ThemeKind, TrafficInterceptMode, TrafficInterceptTool,
+    UpdateStage, UpdateState,
 };
 use rune::{
     Color, Cx, El, FieldMenuRequest, PopupMenuRequest, ScrollSpec, Spring, Tx, col, el, row,
@@ -19,8 +20,8 @@ use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
 use crate::state::{
-    ActiveView, BottomDockTab, GuiAction, PaletteMode, crd_domain_for_group, parse_sign_in_hint,
-    strip_distro_version,
+    ActiveView, BottomDockTab, GuiAction, InspectorTab, PaletteMode, crd_domain_for_group,
+    format_utc_hms, parse_sign_in_hint, strip_distro_version,
 };
 use crate::theme::{ClustivoTheme, resolve_cached_theme};
 use crate::views::palette::{OverlayMenuHooks, mount_overlays};
@@ -254,6 +255,7 @@ pub fn render_shell<S: GuiHost>(
     // Floating Shell Popovers: Searchable Namespace Picker & Hotbar Cluster Quick-Action Menu
     mount_namespace_picker_popover(&ctx, &mut layer);
     mount_hotbar_quick_menu(&ctx, &mut layer);
+    mount_f20_f23_and_t4_modals(&ctx, &mut layer);
 
     mount_overlays(
         &ctx,
@@ -326,6 +328,14 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
     match &gui.update_state {
         UpdateState::Available(info) => {
             let label = tr_fmt(lang, "update.available", &[("ver", &info.latest_version)]);
+            let detail = tr_fmt(
+                lang,
+                "update.banner_available_detail",
+                &[
+                    ("current", &info.current_version),
+                    ("latest", &info.latest_version),
+                ],
+            );
             Some(
                 row()
                     .key("update-available-banner")
@@ -340,15 +350,12 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     .fill(k.c.info.bg)
                     .child(status_pill(&label, k.c.info, theme))
                     .child(
-                        text(format!(
-                            "v{} → v{} • Verified via Minisign Ed25519 + SHA-256",
-                            info.current_version, info.latest_version
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(140.0),
+                        text(detail)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(140.0),
                     )
                     .child(
                         Button::new(tr(lang, "shell.whats_new_update"))
@@ -374,51 +381,57 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
         UpdateState::Downloading(prog) => {
             let p = gui.update_progress.as_ref().unwrap_or(prog);
             let pct = (p.overall_fraction() * 100.0).round() as u32;
-            Some(
-                row()
-                    .key("update-downloading-banner")
-                    .w_full()
-                    .min_w(0.0)
-                    .px(12.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .fill(k.c.info.bg)
-                    .child(status_pill(
-                        tr(lang, "update.stage.downloading"),
-                        k.c.info,
-                        theme,
-                    ))
-                    .child(
-                        text(format!("{pct}% • {}", p.detail))
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(120.0),
-                    )
-                    .child(
-                        Button::new(tr(lang, "update.open_modal_btn"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::OpenUpdateModal);
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new(tr(lang, "update.cancel_download_btn"))
-                            .variant(ButtonVariant::Danger)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::CancelUpdate);
-                            })
-                            .build(k)
-                            .key("update-banner-cancel-btn"),
-                    ),
-            )
+            // T4-54: Disable Cancel once Installing or Finalizing begins.
+            let cancel_disabled = matches!(
+                p.stage,
+                UpdateStage::Installing | UpdateStage::Finalizing | UpdateStage::Completed
+            );
+            let mut banner_row = row()
+                .key("update-downloading-banner")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(6.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .fill(k.c.info.bg)
+                .child(status_pill(
+                    tr(lang, "update.stage.downloading"),
+                    k.c.info,
+                    theme,
+                ))
+                .child(
+                    text(format!("{pct}% • {}", p.detail))
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(
+                    Button::new(tr(lang, "update.open_modal_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenUpdateModal);
+                        })
+                        .build(k),
+                );
+            if !cancel_disabled {
+                banner_row = banner_row.child(
+                    Button::new(tr(lang, "update.cancel_download_btn"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CancelUpdate);
+                        })
+                        .build(k)
+                        .key("update-banner-cancel-btn"),
+                );
+            }
+            Some(banner_row)
         }
         UpdateState::Verifying { detail } => Some(
             row()
@@ -474,8 +487,10 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                     theme,
                 ))
                 .child(
-                    text(format!(
-                        "Clustivo v{target_version} verified & staged. Ready to restart."
+                    text(tr_fmt(
+                        lang,
+                        "update.banner_staged_detail",
+                        &[("ver", target_version)],
                     ))
                     .font(k.ty.small)
                     .color(k.c.text_base)
@@ -497,7 +512,10 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
             origin,
             release: Some(info),
         } => {
-            let mgr = origin.manager_name().unwrap_or("package manager");
+            // T4-42: Localized strings + direct Copy Upgrade Command action with toast.
+            let mgr = origin
+                .manager_name()
+                .unwrap_or_else(|| tr(lang, "update.package_manager_fallback"));
             Some(
                 row()
                     .key("update-external-banner")
@@ -516,21 +534,26 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                         theme,
                     ))
                     .child(
-                        text(format!("Clustivo v{} available", info.latest_version))
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(120.0),
+                        text(tr_fmt(
+                            lang,
+                            "update.banner_external_available",
+                            &[("ver", &info.latest_version)],
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
                     )
                     .child(
                         Button::new(tr(lang, "update.copy_command_btn"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::OpenUpdateModal);
+                                dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
                             })
-                            .build(k),
+                            .build(k)
+                            .key("update-external-copy-cmd-btn"),
                     )
                     .child(
                         Button::new("×")
@@ -934,8 +957,9 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
     );
 
     if flyout_open {
+        // T4-49: Remove arbitrary `.take(16)` cap so all discovered resource kinds appear in scrollable flyout.
         let mut flyout_list = col().w_full().min_w(0.0).gap(3.0).padding(8.0);
-        for rk in gui.available_kinds().into_iter().take(16) {
+        for rk in gui.available_kinds() {
             let rk_click = rk.clone();
             flyout_list = flyout_list.child(
                 Button::new(format!("{} ({})", rk.kind, gui.count_for_kind(&rk)))
@@ -1076,7 +1100,10 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .border(if is_active || is_prod { 1.5 } else { 1.0 }, border_col)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    // T4-06: Shift+Click opens split pane; Alt+Click toggles merged multi-cluster view.
                     if tx.mods().shift {
+                        dispatch(s, tx, GuiAction::OpenClusterInSplitPane(click_cid.clone()));
+                    } else if tx.mods().alt {
                         dispatch(s, tx, GuiAction::ToggleMultiCluster(click_cid.clone()));
                     } else {
                         dispatch(s, tx, GuiAction::SelectCluster(click_cid.clone()));
@@ -1234,55 +1261,57 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
 
     let cid_conn = cid.clone();
     let cid_disc = cid.clone();
+    let cid_reauth = cid.clone();
     let cid_ro = cid.clone();
+    let cid_bg = cid.clone();
     let cid_pin = cid.clone();
+    let is_prod = ctx.gui.is_production(Some(&cid));
+    let conn_state = ctx
+        .gui
+        .clusters
+        .get(&cid)
+        .map(|cs| cs.entry.connection_state.clone())
+        .unwrap_or(ClusterConnectionState::Disconnected);
 
-    let card = k.elevate(
-        col()
-            .key("hotbar-quick-menu")
-            .role("dialog")
-            .label(tr(lang, "a11y.cluster_menu"))
-            .w(210.0)
-            .padding(10.0)
-            .gap(6.0)
-            .radius(8.0)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_strong)
-            .child(
-                row()
-                    .w_full()
-                    .center_y()
-                    .child(
-                        text(name)
-                            .font(theme.ty_section)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        Button::new("×")
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
-                            })
-                            .build(k)
-                            .label(tr(lang, "a11y.close_dialog")),
-                    ),
-            )
-            .child(h_divider(k.c.border_weak))
-            .child(
-                Button::new(tr(lang, "cluster.connect"))
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ConnectCluster(cid_conn.clone()));
-                        dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
-                    })
-                    .build(k),
-            )
-            .child(
+    let mut menu_col = col()
+        .key("hotbar-quick-menu")
+        .role("dialog")
+        .label(tr(lang, "a11y.cluster_menu"))
+        .w(220.0)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_strong)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text(name)
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+                        })
+                        .build(k)
+                        .label(tr(lang, "a11y.close_dialog")),
+                ),
+        )
+        .child(h_divider(k.c.border_weak));
+
+    // T4-06: Contextual Connect / Disconnect / Reauth actions based on live connection state.
+    match conn_state {
+        ClusterConnectionState::Connected | ClusterConnectionState::Connecting => {
+            menu_col = menu_col.child(
                 Button::new(tr(lang, "cluster.disconnect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
@@ -1291,46 +1320,90 @@ fn mount_hotbar_quick_menu<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut V
                         dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                     })
                     .build(k),
-            )
-            .child(
-                Button::new(if is_ro {
-                    "Disable Read-Only Lock"
-                } else {
-                    "Enable Read-Only Lock"
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleClusterReadOnly(cid_ro.clone()));
-                    dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
-                })
-                .build(k),
-            )
-            .child(
-                Button::new(if is_pinned {
-                    "Unpin from Hotbar"
-                } else {
-                    "Pin to Hotbar"
-                })
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::TogglePinHotbar(cid_pin.clone()));
-                })
-                .build(k),
-            )
-            .child(
-                Button::new(tr(lang, "nav.settings"))
-                    .variant(ButtonVariant::Outline)
+            );
+        }
+        ClusterConnectionState::SignInNeeded(_) | ClusterConnectionState::Error(_) => {
+            menu_col = menu_col.child(
+                Button::new(tr(lang, "cluster.reauth"))
+                    .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
+                        dispatch(s, tx, GuiAction::ReauthCluster(cid_reauth.clone()));
                         dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
                     })
                     .build(k),
-            ),
-        &k.elevation.overlay,
-    );
+            );
+        }
+        ClusterConnectionState::Disconnected => {
+            menu_col = menu_col.child(
+                Button::new(tr(lang, "cluster.connect"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ConnectCluster(cid_conn.clone()));
+                        dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+                    })
+                    .build(k),
+            );
+        }
+    }
+
+    if is_prod && is_ro && !ctx.gui.config.global_read_only {
+        menu_col = menu_col.child(
+            Button::new(tr(lang, "break_glass.unlock_btn"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::OpenBreakGlassModal(cid_bg.clone()));
+                    dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+                })
+                .build(k)
+                .key("hotbar-break-glass-btn"),
+        );
+    }
+
+    menu_col = menu_col
+        .child(
+            Button::new(if is_ro {
+                "Disable Read-Only Lock"
+            } else {
+                "Enable Read-Only Lock"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleClusterReadOnly(cid_ro.clone()));
+                dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+            })
+            .build(k),
+        )
+        .child(
+            Button::new(if is_pinned {
+                "Unpin from Hotbar"
+            } else {
+                "Pin to Hotbar"
+            })
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                // T4-06: Close menu immediately after Pin/Unpin.
+                dispatch(s, tx, GuiAction::TogglePinHotbar(cid_pin.clone()));
+                dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+            })
+            .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "nav.settings"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
+                    dispatch(s, tx, GuiAction::ToggleHotbarMenu(None));
+                })
+                .build(k),
+        );
+
+    let card = k.elevate(menu_col, &k.elevation.overlay);
 
     layer.push(
         el().key("hotbar-quick-menu-backdrop")
@@ -1369,10 +1442,8 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
         .w_full();
 
     let query = gui.ns_picker_filter.trim().to_ascii_lowercase();
-    let namespaces = gui
-        .active_cluster_state()
-        .map(|c| c.namespaces.as_slice())
-        .unwrap_or(&[]);
+    // T4-48: Union of namespaces across all selected clusters + multi-select checkboxes for `NamespaceScope::Multiple`.
+    let namespaces = gui.union_selected_namespaces();
 
     let mut list = col().w_full().min_w(0.0).gap(3.0);
     list = list
@@ -1401,28 +1472,56 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                 .key("ns-picker-prev-btn"),
         );
 
-    for ns in namespaces {
+    for ns in &namespaces {
         if !query.is_empty() && !ns.to_ascii_lowercase().contains(&query) {
             continue;
         }
-        let active = gui.namespace_scope == NamespaceScope::Named(ns.clone());
+        let is_checked = match &gui.namespace_scope {
+            NamespaceScope::Named(n) => n == ns,
+            NamespaceScope::Multiple(v) => v.iter().any(|x| x == ns),
+            NamespaceScope::All => false,
+        };
         let ns_click = ns.clone();
+        let ns_multi = ns.clone();
         list = list.child(
-            Button::new(ns.clone())
-                .variant(if active {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SelectNamespace(NamespaceScope::Named(ns_click.clone())),
-                    );
-                })
-                .build(k),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(
+                    Button::new(if is_checked { "☑" } else { "☐" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ToggleNamespaceInMultiScope(ns_multi.clone()),
+                            );
+                        })
+                        .build(k)
+                        .label(format!("Toggle {ns} in multi-namespace filter")),
+                )
+                .child(
+                    Button::new(ns.clone())
+                        .variant(if is_checked {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SelectNamespace(NamespaceScope::Named(ns_click.clone())),
+                            );
+                        })
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
         );
     }
 
@@ -1525,7 +1624,9 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .active_cluster_state()
         .and_then(|cs| cs.entry.server_version.as_deref())
     {
-        title_row = title_row.child(chip_pill(&strip_distro_version(ver), theme));
+        // T4-49: Attach full distro version hover tooltip on stripped version pill.
+        title_row =
+            title_row.child(chip_pill(&strip_distro_version(ver), theme).help(ver.to_owned()));
     }
 
     if gui.is_production(None) {
@@ -1534,6 +1635,25 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             theme.k8s.prod_lock,
             theme,
         ));
+    }
+
+    // F-20.8: Live Break-Glass Countdown Pill in toolbar with 1-click Re-lock!
+    if let Some(bg) = gui.active_break_glass_states().first().copied() {
+        let rem_secs = ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
+        let time_str = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
+        let pill_label = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
+        let bg_cid = bg.cluster_id.clone();
+        title_row = title_row.child(
+            Button::new(pill_label)
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RelockCluster(bg_cid.clone()));
+                })
+                .build(k)
+                .key("toolbar-break-glass-countdown-pill")
+                .max_w(180.0),
+        );
     }
 
     // Searchable Namespace Picker trigger (`F-01.6`), truncated cleanly for narrow panes (`GUI-14`)
@@ -1567,25 +1687,41 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .shrink()
         .min_w(0.0);
 
-    // Global Read-Only Lock Pill
-    let ro_active = gui.is_read_only(None);
-    let ro_btn = Button::new(if ro_active {
-        "🔒 RO".to_owned()
+    // T4-46: Distinguish Global Read-Only vs Per-Cluster Read-Only on toolbar lock pill.
+    let global_ro = gui.config.global_read_only;
+    let cluster_ro = gui.is_cluster_only_read_only(None);
+    let ro_active = global_ro || cluster_ro;
+    let ro_label = if global_ro {
+        "🔒 Global RO"
+    } else if cluster_ro {
+        "🔒 Cluster RO"
     } else {
-        "RW".to_owned()
-    })
-    .variant(if ro_active {
-        ButtonVariant::Outline
-    } else {
-        ButtonVariant::Ghost
-    })
-    .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleGlobalReadOnly);
-    })
-    .build(k)
-    .key("header-ro-lock-btn")
-    .label(tr(lang, "shell.read_only_badge"));
+        "RW"
+    };
+    let ro_btn = Button::new(ro_label)
+        .variant(if ro_active {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleGlobalReadOnly);
+        })
+        .build(k)
+        .key("header-ro-lock-btn")
+        .label(tr(lang, "shell.read_only_badge"));
+
+    // T4-61: `+ New Manifest` launcher in toolbar (Blank YAML + 36 built-in templates).
+    let new_manifest_btn = Button::new("+ YAML")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::OpenNewManifestLauncher);
+        })
+        .build(k)
+        .key("header-new-manifest-btn")
+        .label("New Manifest");
 
     // Error Zoom Pill
     let ez_btn = Button::new(if gui.error_zoom {
@@ -1616,7 +1752,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .key("header-palette-btn")
         .label(tr(lang, "shell.command_palette"));
 
-    // Quick Theme Cycle & EN/VI Language Toggle
+    // Quick Theme Cycle & EN/VI Language Toggle (T4-42: localized short theme labels)
     let next_theme = match gui.config.theme {
         ThemeKind::Adaptive => ThemeKind::StudioLight,
         ThemeKind::StudioLight => ThemeKind::HighContrast,
@@ -1624,10 +1760,10 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         ThemeKind::K9sDense => ThemeKind::Adaptive,
     };
     let theme_btn = Button::new(match gui.config.theme {
-        ThemeKind::Adaptive => "Dark",
-        ThemeKind::StudioLight => "Light",
-        ThemeKind::HighContrast => "AAA",
-        ThemeKind::K9sDense => "k9s",
+        ThemeKind::Adaptive => tr(lang, "theme.short.adaptive"),
+        ThemeKind::StudioLight => tr(lang, "theme.short.studio_light"),
+        ThemeKind::HighContrast => tr(lang, "theme.short.high_contrast"),
+        ThemeKind::K9sDense => tr(lang, "theme.short.k9s_dense"),
     })
     .variant(ButtonVariant::Ghost)
     .control_size(ControlSize::Small)
@@ -1657,6 +1793,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .center_y()
         .shrink()
         .min_w(0.0)
+        .child(new_manifest_btn)
         .child(ns_btn)
         .child(ez_btn)
         .child(ro_btn)
@@ -1756,9 +1893,19 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             (ActiveView::Pulse, tr(lang, "nav.pulse")),
             (ActiveView::Topology, tr(lang, "nav.topology")),
             (ActiveView::Helm, tr(lang, "nav.helm")),
+            (ActiveView::Pipelines, tr(lang, "nav.pipelines")),
+            (
+                ActiveView::TemplatesPreview,
+                tr(lang, "nav.templates_preview"),
+            ),
+            (ActiveView::GitOpsPr, tr(lang, "nav.gitops_pr")),
+            (ActiveView::LocalClusters, tr(lang, "nav.local_clusters")),
             (ActiveView::Timeline, tr(lang, "nav.timeline")),
             (ActiveView::PromQl, tr(lang, "nav.promql")),
             (ActiveView::XRay, tr(lang, "nav.xray")),
+            (ActiveView::PvcDisk, tr(lang, "dfpv.nav")),
+            (ActiveView::Orphans, tr(lang, "orphans.nav")),
+            (ActiveView::TeamSync, tr(lang, "nav.team_sync")),
             (ActiveView::Catalog, tr(lang, "nav.catalog")),
             (ActiveView::Fleet, tr(lang, "nav.fleet")),
             (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
@@ -1768,20 +1915,34 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         vec![
             (ActiveView::Catalog, tr(lang, "nav.catalog")),
             (ActiveView::Fleet, tr(lang, "nav.fleet")),
+            (ActiveView::Federation, tr(lang, "nav.federation")),
             (ActiveView::Pulse, tr(lang, "nav.pulse")),
             (ActiveView::Topology, tr(lang, "nav.topology")),
             (ActiveView::NodeTopology, tr(lang, "nav.node_topology")),
             (ActiveView::Heatmap, tr(lang, "nav.heatmap")),
             (ActiveView::XRay, tr(lang, "nav.xray")),
             (ActiveView::Helm, tr(lang, "nav.helm")),
+            (ActiveView::Pipelines, tr(lang, "nav.pipelines")),
+            (
+                ActiveView::TemplatesPreview,
+                tr(lang, "nav.templates_preview"),
+            ),
             (ActiveView::PromQl, tr(lang, "nav.promql")),
             (ActiveView::Sanitizer, tr(lang, "nav.sanitizer")),
+            (ActiveView::Orphans, tr(lang, "orphans.nav")),
+            (ActiveView::PolicyReports, tr(lang, "policy_reports.nav")),
+            (ActiveView::AttackPaths, tr(lang, "attack_paths.nav")),
+            (ActiveView::RuntimeSecurity, tr(lang, "nav.runtime_sec")),
             (ActiveView::Upgrade, tr(lang, "nav.upgrade")),
             (ActiveView::Security, tr(lang, "nav.security")),
             (ActiveView::Capacity, tr(lang, "nav.capacity")),
+            (ActiveView::PvcDisk, tr(lang, "dfpv.nav")),
+            (ActiveView::GitOpsPr, tr(lang, "nav.gitops_pr")),
             (ActiveView::Rbac, tr(lang, "nav.rbac")),
             (ActiveView::Reachability, tr(lang, "nav.reachability")),
             (ActiveView::Timeline, tr(lang, "nav.timeline")),
+            (ActiveView::LocalClusters, tr(lang, "nav.local_clusters")),
+            (ActiveView::TeamSync, tr(lang, "nav.team_sync")),
             (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
             (ActiveView::ErrorLogs, tr(lang, "nav.error_logs")),
         ]
@@ -2294,30 +2455,73 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
     } else {
         let mut list = col().w_full().min_w(0.0).padding(10.0).gap(6.0);
-        for entry in gui.audit_log.iter().take(100) {
+        for (idx, entry) in gui.audit_log.iter().take(100).enumerate() {
+            // T4-51: Audit dock displays UTC timestamp + expandable full diff/summary on click.
             let colors = if entry.ok {
                 theme.k8s.running
             } else {
                 theme.k8s.failed
             };
-            list = list.child(
+            let ts_str = format_utc_hms(entry.timestamp_epoch_ms);
+            let entry_key = format!(
+                "{}:{}:{}:{idx}",
+                entry.timestamp_epoch_ms, entry.action, entry.target
+            );
+            let expanded = gui.expanded_audit_entries.contains(&entry_key);
+            let key_click = entry_key.clone();
+            let first_line = entry.summary.lines().next().unwrap_or("").to_owned();
+            let mut item_col = col().w_full().min_w(0.0).gap(4.0).child(
                 row()
                     .w_full()
                     .min_w(0.0)
-                    .gap(8.0)
+                    .gap(6.0)
                     .center_y()
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::ToggleAuditEntryExpanded(key_click.clone()),
+                        );
+                    })
+                    .child(chip_pill(&ts_str, theme))
                     .child(status_pill(&entry.action, colors, theme))
                     .child(chip_pill(&entry.cluster_id.0, theme))
                     .child(chip_pill(&entry.target, theme))
                     .child(
-                        text(entry.summary.clone())
+                        text(first_line)
                             .font(k.ty.small)
                             .color(k.c.text_base)
                             .truncate()
                             .grow(1.0)
                             .min_w(0.0),
+                    )
+                    .child(
+                        text(if expanded { "▾" } else { "▸" })
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_faint),
                     ),
             );
+            if expanded && !entry.summary.is_empty() {
+                item_col = item_col.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .padding(8.0)
+                        .radius(6.0)
+                        .fill(k.c.layer_01)
+                        .border(1.0, k.c.border_weak)
+                        .child(
+                            text(entry.summary.clone())
+                                .font(theme.ty_mono_code)
+                                .color(k.c.text_muted)
+                                .selectable(true)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
+            }
+            list = list.child(item_col);
         }
         col()
             .w_full()
@@ -2364,6 +2568,37 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         UpdateState::Available(_) | UpdateState::StagedReady { .. }
     );
 
+    // F-19: Live Daemon status pill (`Daemon: Running (PID ...)` vs `Standalone`)
+    let daemon_label = if gui.daemon_status.running {
+        match gui.daemon_status.pid {
+            Some(pid) if pid > 0 => format!(
+                "{}: {} (PID {pid})",
+                tr(lang, "daemon.status_bar.running"),
+                tr(lang, "daemon.status.running")
+            ),
+            _ => format!(
+                "{}: {}",
+                tr(lang, "daemon.status_bar.running"),
+                tr(lang, "daemon.status.running")
+            ),
+        }
+    } else {
+        tr(lang, "daemon.status_bar.standalone").to_owned()
+    };
+    let daemon_btn = Button::new(daemon_label)
+        .variant(if gui.daemon_status.running {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::RefreshDaemonStatus);
+            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
+        })
+        .build(k)
+        .key("status-daemon-pill-btn");
+
     let mut bar = row()
         .key("clustivo-status-bar")
         .w_full()
@@ -2376,6 +2611,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .clip_soft(0.0)
         .fill(k.c.bg_deep)
         .child(chip_pill(mode_tag, theme))
+        .child(daemon_btn)
         .child(
             text(gui.status_message.clone())
                 .font(k.ty.small)
@@ -2385,6 +2621,24 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .min_w(0.0),
         );
+
+    // F-20.8: Break-Glass live countdown pill in status bar (with 1-click Relock)
+    if let Some(bg) = gui.active_break_glass_states().first().copied() {
+        let rem_secs = ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
+        let time_str = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
+        let pill_label = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
+        let bg_cid = bg.cluster_id.clone();
+        bar = bar.child(
+            Button::new(pill_label)
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RelockCluster(bg_cid.clone()));
+                })
+                .build(k)
+                .key("status-break-glass-pill-btn"),
+        );
+    }
 
     if min_count > 0 {
         bar = bar.child(chip_pill(&format!("{min_count} min"), theme));
@@ -2498,5 +2752,738 @@ fn localized_kind_nav_label(lang: Language, rk: &ResourceKindRef) -> &str {
         "Service" => tr(lang, "nav.services"),
         "Ingress" => tr(lang, "nav.ingresses"),
         _ => &rk.kind,
+    }
+}
+
+/// Mounts `F-20`, `F-23`, and `T4` modal overlays:
+/// - `T4-20` Dirty YAML discard guard bar
+/// - `T4-61` `+ New Manifest` launcher (Blank YAML + 36 built-in templates)
+/// - `F-20.8` Cross-Cluster Global Search (`:find`, `Cmd/Ctrl+Shift+F`) modal
+/// - `F-20.8` Break-Glass Production Unlock modal
+/// - `F-20.5` In-Place Pod Vertical Resize dry-run/apply modal
+/// - `F-23.6` Staging Traffic Intercept launcher modal
+fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    // 1. T4-20 Dirty YAML inline confirmation guard
+    if gui.inspector.dirty_yaml_guard.is_some() {
+        let dialog = k.elevate(
+            col()
+                .key("dirty-yaml-guard-modal")
+                .role("dialog")
+                .label("Unsaved YAML Edits")
+                .w(420.0)
+                .max_w(520.0)
+                .padding(14.0)
+                .gap(10.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .border(1.5, theme.k8s.pending.fg)
+                .child(
+                    text("Unsaved YAML Edits")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text("You have unsaved YAML draft changes. Discard them or keep editing?")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(spacer())
+                        .child(
+                            Button::new("Keep Editing")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CancelDirtyYamlGuard);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Discard Edits")
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ConfirmDiscardDirtyYaml);
+                                })
+                                .build(k),
+                        ),
+                ),
+            &k.elevation.overlay,
+        );
+        layer.push(
+            el().key("dirty-yaml-guard-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CancelDirtyYamlGuard);
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(16.0)
+                .child(dialog),
+        );
+    }
+
+    // 2. T4-61 `+ New Manifest` Launcher
+    if gui.new_manifest_open {
+        let mut tpl_list = col().w_full().min_w(0.0).gap(4.0);
+        tpl_list = tpl_list.child(
+            Button::new("Blank YAML Manifest")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StartBlankManifest);
+                })
+                .build(k)
+                .key("new-manifest-blank-btn"),
+        );
+        for tpl in &gui.yaml_templates {
+            let yaml_body = tpl.yaml.clone();
+            tpl_list = tpl_list.child(
+                Button::new(format!("{} — {}", tpl.name, tpl.kind))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
+                        dispatch(s, tx, GuiAction::InsertYamlTemplate(yaml_body.clone()));
+                    })
+                    .build(k),
+            );
+        }
+        let dialog = k.elevate(
+            col()
+                .key("new-manifest-launcher-modal")
+                .role("dialog")
+                .label("New Manifest")
+                .w(460.0)
+                .max_h(480.0)
+                .padding(14.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text("New Kubernetes Manifest")
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new("×")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
+                                })
+                                .build(k)
+                                .label(tr(lang, "a11y.close_dialog")),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(tpl_list)
+                        .scroll_bar(k),
+                ),
+            &k.elevation.overlay,
+        );
+        layer.push(
+            el().key("new-manifest-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(16.0)
+                .child(dialog),
+        );
+    }
+
+    // 3. F-20.8 Cross-Cluster Global Search (`:find`) Modal
+    if gui.global_search.open {
+        let search_input = TextInput::new(&gui.widgets.global_search_edit)
+            .placeholder(tr(lang, "global_search.placeholder"))
+            .label(tr(lang, "global_search.title"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.global_search_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let q = s.gui().widgets.global_search_edit.text.clone();
+                dispatch(s, tx, GuiAction::RunGlobalSearch(q));
+            })
+            .build(k)
+            .key("global-search-input")
+            .w_full();
+
+        let mut results_col = col().w_full().min_w(0.0).gap(4.0);
+        if gui.global_search.results.is_empty() {
+            results_col = results_col.child(
+                text(if gui.global_search.loading {
+                    "Searching connected clusters…"
+                } else {
+                    "Type a query (e.g. `image:nginx`, `label.app=api`, or pod name)."
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            );
+        } else {
+            for hit in gui.global_search.results.iter().take(100) {
+                let key = hit.key.clone();
+                let ns = key.namespace.as_deref().unwrap_or("cluster");
+                let label = format!(
+                    "[{}] {}/{}/{} — {}",
+                    hit.cluster_id.0, key.kind.kind, ns, key.name, hit.status
+                );
+                results_col = results_col.child(
+                    Button::new(label)
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CloseGlobalSearch);
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: key.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            }
+        }
+
+        let dialog = k.elevate(
+            col()
+                .key("global-search-modal")
+                .role("dialog")
+                .label(tr(lang, "global_search.title"))
+                .w(560.0)
+                .max_h(500.0)
+                .padding(14.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .child(
+                            text(tr(lang, "global_search.title"))
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(chip_pill(tr(lang, "global_search.shortcut"), theme))
+                        .child(
+                            Button::new("×")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CloseGlobalSearch);
+                                })
+                                .build(k)
+                                .label(tr(lang, "a11y.close_dialog")),
+                        ),
+                )
+                .child(search_input)
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(results_col)
+                        .scroll_bar(k),
+                ),
+            &k.elevation.overlay,
+        );
+        layer.push(
+            el().key("global-search-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseGlobalSearch);
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(16.0)
+                .child(dialog),
+        );
+    }
+
+    // 4. F-20.8 Break-Glass Production Unlock Modal
+    if gui.break_glass_modal.open {
+        let mut dur_row = row().w_full().gap(6.0).flex_wrap().shrink().min_w(0.0);
+        for d in BreakGlassDuration::ALL {
+            let active = gui.break_glass_modal.duration == d;
+            dur_row = dur_row.child(
+                Button::new(d.label())
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetBreakGlassDuration(d));
+                    })
+                    .build(k),
+            );
+        }
+
+        let confirm_input = TextInput::new(&gui.widgets.break_glass_confirm_edit)
+            .placeholder(gui.break_glass_modal.cluster_name.clone())
+            .label(tr(lang, "break_glass.type_cluster_hint"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.break_glass_confirm_edit)
+            .build(k)
+            .key("break-glass-confirm-input")
+            .w_full();
+
+        let reason_input = TextInput::new(&gui.widgets.break_glass_reason_edit)
+            .placeholder("Incident / ticket reference (recorded in SQLite audit_log)")
+            .label(tr(lang, "break_glass.reason"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.break_glass_reason_edit)
+            .build(k)
+            .key("break-glass-reason-input")
+            .w_full();
+
+        let dialog = k.elevate(
+            col()
+                .key("break-glass-modal")
+                .role("dialog")
+                .label(tr(lang, "break_glass.dialog_title"))
+                .w(460.0)
+                .max_h(480.0)
+                .padding(14.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .border(1.5, theme.k8s.prod_lock.fg)
+                .child(
+                    text(tr(lang, "break_glass.dialog_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!(
+                        "{}: {}",
+                        tr(lang, "break_glass.type_cluster_hint"),
+                        gui.break_glass_modal.cluster_name
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                )
+                .child(confirm_input)
+                .child(dur_row)
+                .child(reason_input)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "action.close"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CloseBreakGlassModal);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "break_glass.unlock_btn"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::SubmitBreakGlassUnlock);
+                                })
+                                .build(k),
+                        ),
+                ),
+            &k.elevation.overlay,
+        );
+        layer.push(
+            el().key("break-glass-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseBreakGlassModal);
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(16.0)
+                .child(dialog),
+        );
+    }
+
+    // 5. F-20.5 In-Place Pod Vertical Resize Modal
+    if gui.pod_resize_modal.open {
+        let pod_label = gui
+            .pod_resize_modal
+            .key
+            .as_ref()
+            .map(|k| k.name.clone())
+            .unwrap_or_default();
+        let cpu_req = TextInput::new(&gui.widgets.pod_resize_cpu_req_edit)
+            .placeholder("CPU request (e.g. 200m)")
+            .label("CPU Request")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_cpu_req_edit)
+            .build(k)
+            .w_full();
+        let cpu_lim = TextInput::new(&gui.widgets.pod_resize_cpu_lim_edit)
+            .placeholder("CPU limit (e.g. 500m)")
+            .label("CPU Limit")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_cpu_lim_edit)
+            .build(k)
+            .w_full();
+        let mem_req = TextInput::new(&gui.widgets.pod_resize_mem_req_edit)
+            .placeholder("Memory request (e.g. 256Mi)")
+            .label("Memory Request")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_mem_req_edit)
+            .build(k)
+            .w_full();
+        let mem_lim = TextInput::new(&gui.widgets.pod_resize_mem_lim_edit)
+            .placeholder("Memory limit (e.g. 512Mi)")
+            .label("Memory Limit")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_mem_lim_edit)
+            .build(k)
+            .w_full();
+        let confirm = TextInput::new(&gui.widgets.pod_resize_confirm_edit)
+            .placeholder(format!("Type pod name `{pod_label}` on Prod clusters"))
+            .label(tr(lang, "resize.confirm_prod"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_confirm_edit)
+            .build(k)
+            .w_full();
+
+        let preview_summary = match &gui.pod_resize_modal.preview {
+            Some(p) if !p.supported => p
+                .unsupported_reason
+                .clone()
+                .unwrap_or_else(|| tr(lang, "resize.unsupported").to_owned()),
+            Some(p) => format!(
+                "Dry-Run OK • RestartContainer: {} • NotRequired: {}",
+                p.will_restart_containers.len(),
+                p.no_restart_containers.len()
+            ),
+            None => "Run Dry-Run Preview before applying in-place resize.".to_owned(),
+        };
+
+        let dialog = k.elevate(
+            col()
+                .key("pod-resize-modal")
+                .role("dialog")
+                .label(tr(lang, "resize.dialog_title"))
+                .w(500.0)
+                .max_h(520.0)
+                .padding(14.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .child(
+                    text(format!("{} — {pod_label}", tr(lang, "resize.dialog_title")))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(cpu_req)
+                .child(cpu_lim)
+                .child(mem_req)
+                .child(mem_lim)
+                .child(
+                    text(preview_summary)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(confirm)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "action.close"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ClosePodResizeModal);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "resize.dry_run_preview"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::PreviewPodResize);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "resize.btn"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ApplyPodResize);
+                                })
+                                .build(k),
+                        ),
+                ),
+            &k.elevation.overlay,
+        );
+        layer.push(
+            el().key("pod-resize-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClosePodResizeModal);
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(16.0)
+                .child(dialog),
+        );
+    }
+
+    // 6. F-23.6 Traffic Intercept Modal
+    if gui.traffic_intercept_modal.open {
+        let mut tool_row = row().w_full().gap(6.0).flex_wrap().shrink().min_w(0.0);
+        for (tool, label) in [
+            (TrafficInterceptTool::MirrorD, "MirrorD"),
+            (TrafficInterceptTool::Telepresence, "Telepresence"),
+            (TrafficInterceptTool::KubectlSniff, "kubectl-sniff"),
+        ] {
+            let active = gui.traffic_intercept_modal.tool == tool;
+            tool_row = tool_row.child(
+                Button::new(label)
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetTrafficInterceptTool(tool));
+                    })
+                    .build(k),
+            );
+        }
+        let mut mode_row = row().w_full().gap(6.0).flex_wrap().shrink().min_w(0.0);
+        for (mode, label) in [
+            (
+                TrafficInterceptMode::Mirror,
+                tr(lang, "intercept.mode_mirror"),
+            ),
+            (
+                TrafficInterceptMode::Steal,
+                tr(lang, "intercept.mode_steal"),
+            ),
+            (TrafficInterceptMode::Sniff, "Sniff"),
+        ] {
+            let active = gui.traffic_intercept_modal.mode == mode;
+            mode_row = mode_row.child(
+                Button::new(label)
+                    .variant(if active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetTrafficInterceptMode(mode));
+                    })
+                    .build(k),
+            );
+        }
+
+        let header_in = TextInput::new(&gui.widgets.intercept_header_edit)
+            .placeholder("X-Dev-User: alice")
+            .label(tr(lang, "intercept.header_filter"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_header_edit)
+            .build(k)
+            .w_full();
+        let confirm_in = TextInput::new(&gui.widgets.intercept_confirm_edit)
+            .placeholder("Type target name on Prod clusters")
+            .label(tr(lang, "intercept.prod_confirm"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_confirm_edit)
+            .build(k)
+            .w_full();
+
+        let dialog = k.elevate(
+            col()
+                .key("traffic-intercept-modal")
+                .role("dialog")
+                .label(tr(lang, "intercept.dialog_title"))
+                .w(500.0)
+                .max_h(520.0)
+                .padding(14.0)
+                .gap(8.0)
+                .radius(10.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_strong)
+                .child(
+                    text(tr(lang, "intercept.dialog_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                )
+                .child(tool_row)
+                .child(mode_row)
+                .child(header_in)
+                .child(confirm_in)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "action.close"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CloseTrafficInterceptModal);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("Preview")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::PreviewTrafficIntercept);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "intercept.launch_btn"))
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::LaunchTrafficIntercept);
+                                })
+                                .build(k),
+                        ),
+                ),
+            &k.elevation.overlay,
+        );
+        layer.push(
+            el().key("traffic-intercept-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseTrafficInterceptModal);
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(16.0)
+                .child(dialog),
+        );
     }
 }

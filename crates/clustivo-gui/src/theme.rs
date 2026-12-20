@@ -478,11 +478,11 @@ impl ClustivoTheme {
                 rgb(251, 146, 60),
                 rgb(45, 212, 191),
                 rgb(244, 114, 182),
-                rgb(129, 140, 248),
+                rgb(147, 162, 255),
             ]
         } else {
             [
-                rgb(2, 132, 199),
+                rgb(3, 105, 161),
                 rgb(21, 128, 61),
                 rgb(180, 83, 9),
                 rgb(126, 34, 206),
@@ -626,6 +626,53 @@ mod tests {
                     ratio >= min_ratio,
                     "{name} badge `{role_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn text_roles_and_pod_colors_meet_wcag_aa_and_high_contrast_aaa() {
+        let cases = [
+            (ThemeKind::Adaptive, true, 4.5, "AdaptiveDark"),
+            (ThemeKind::Adaptive, false, 4.5, "AdaptiveLight"),
+            (ThemeKind::StudioLight, false, 4.5, "StudioLight"),
+            (ThemeKind::K9sDense, true, 4.5, "K9sDense"),
+            (ThemeKind::HighContrast, true, 7.0, "HighContrast"),
+        ];
+
+        for (kind, dark, min_ratio, name) in cases {
+            let theme = ClustivoTheme::resolve(kind, dark);
+            let text_roles = [
+                ("text_base", theme.kit.c.text_base),
+                ("text_muted", theme.kit.c.text_muted),
+            ];
+            let surfaces = [
+                ("layer_00", theme.kit.c.bg_base),
+                ("layer_01", theme.kit.c.layer_01),
+                ("layer_02", theme.kit.c.layer_02),
+            ];
+            for (text_name, fg) in text_roles {
+                for (surface_name, bg) in surfaces {
+                    let ratio = contrast_ratio(fg, bg);
+                    assert!(
+                        ratio >= min_ratio,
+                        "{name} `{text_name}` on `{surface_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
+                    );
+                }
+            }
+
+            let pod_surfaces = [
+                ("layer_00", theme.kit.c.bg_base),
+                ("layer_01", theme.kit.c.layer_01),
+            ];
+            for (idx, pod_fg) in theme.pod_colors.iter().copied().enumerate() {
+                for (surface_name, bg) in pod_surfaces {
+                    let ratio = contrast_ratio(pod_fg, bg);
+                    assert!(
+                        ratio >= min_ratio,
+                        "{name} `pod_colors[{idx}]` on `{surface_name}` contrast {ratio:.2}:1 < required {min_ratio:.1}:1"
+                    );
+                }
             }
         }
     }
