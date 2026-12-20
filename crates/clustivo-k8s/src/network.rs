@@ -1337,6 +1337,7 @@ mod tests {
         assert!(dbg_str.contains("proxy.corp.local:8080"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn ssh_tunnel_drains_stderr_without_blocking_child_past_pipe_capacity() {
         // Emit >256 KiB to stderr (far exceeding Linux/macOS/Windows 16–64 KiB pipe buffers),
@@ -1396,6 +1397,7 @@ mod tests {
         assert!(!handle.is_active());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn ssh_tunnel_waits_for_socks_port_readiness_or_early_exit() {
         // Case 1: Child exits immediately with failure -> wait_until_ready detects early exit

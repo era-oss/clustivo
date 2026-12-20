@@ -264,7 +264,9 @@ pub async fn spawn_hubble_flow_bridge(
 
     let task = tokio::spawn(async move {
         let stderr_task = tokio::spawn(drain_stderr_bounded(stderr, MAX_HUBBLE_STDERR_BYTES));
-        let mut lines = BufReader::new(stdout).lines();
+        let mut reader = BufReader::new(stdout);
+        let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+        let mut line_oversized = false;
         let mut ring: VecDeque<HubbleFlowRecord> = VecDeque::new();
         let mut dirty = false;
         let mut ticker = tokio::time::interval(HUBBLE_BATCH_INTERVAL);
@@ -280,12 +282,14 @@ pub async fn spawn_hubble_flow_bridge(
                     cancelled = true;
                     break;
                 }
-                line_res = lines.next_line() => {
+                line_res = read_bounded_hubble_line(
+                    &mut reader,
+                    &mut line_buf,
+                    &mut line_oversized,
+                    MAX_HUBBLE_LINE_BYTES,
+                ) => {
                     match line_res {
-                        Ok(Some(line)) => {
-                            if line.len() > MAX_HUBBLE_LINE_BYTES {
-                                continue;
-                            }
+                        Ok(BoundedLineRead::Line(line)) => {
                             let Some(rec) = parse_hubble_flow_json_line(&line) else {
                                 continue;
                             };
@@ -298,7 +302,10 @@ pub async fn spawn_hubble_flow_bridge(
                             ring.push_back(rec);
                             dirty = true;
                         }
-                        Ok(None) => {
+                        Ok(BoundedLineRead::SkippedOversized) => {
+                            continue;
+                        }
+                        Ok(BoundedLineRead::Eof) => {
                             break;
                         }
                         Err(err) => {
@@ -396,6 +403,78 @@ async fn kill_and_reap_child(child: &mut tokio::process::Child) {
     {
         drop(child.kill().await);
         drop(tokio::time::timeout(HUBBLE_REAP_TIMEOUT, child.wait()).await);
+    }
+}
+
+enum BoundedLineRead {
+    Line(String),
+    SkippedOversized,
+    Eof,
+}
+
+/// Cancel-safe bounded line reader using `fill_buf()` so malformed Hubble streams without `\n`
+/// can never allocate unbounded memory beyond `max_bytes` (`DR-31`).
+async fn read_bounded_hubble_line<R: AsyncBufReadExt + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    oversized: &mut bool,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineRead> {
+    loop {
+        let avail = reader.fill_buf().await?;
+        if avail.is_empty() {
+            if buf.is_empty() && !*oversized {
+                return Ok(BoundedLineRead::Eof);
+            }
+            let was_oversized = *oversized;
+            *oversized = false;
+            if was_oversized {
+                buf.clear();
+                return Ok(BoundedLineRead::SkippedOversized);
+            }
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(BoundedLineRead::Line(line));
+        }
+
+        if let Some(nl_pos) = avail.iter().position(|&b| b == b'\n') {
+            let segment = &avail[..nl_pos];
+            if !*oversized {
+                if buf.len().saturating_add(segment.len()) > max_bytes {
+                    *oversized = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(segment);
+                }
+            }
+            reader.consume(nl_pos + 1);
+            let was_oversized = *oversized;
+            *oversized = false;
+            if was_oversized {
+                buf.clear();
+                return Ok(BoundedLineRead::SkippedOversized);
+            }
+            if buf.ends_with(b"\r") {
+                buf.pop();
+            }
+            let line = String::from_utf8_lossy(buf).into_owned();
+            buf.clear();
+            return Ok(BoundedLineRead::Line(line));
+        }
+
+        let len = avail.len();
+        if !*oversized {
+            if buf.len().saturating_add(len) > max_bytes {
+                *oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(avail);
+            }
+        }
+        reader.consume(len);
     }
 }
 
@@ -819,5 +898,35 @@ mod tests {
             .await
             .expect("cancelled bridge must kill and reap child promptly")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn dr31_bounded_hubble_line_reader_skips_oversized_without_unbounded_alloc() {
+        let huge_line = "x".repeat(512);
+        let data = format!("ok-1\n{huge_line}\nok-2\r\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(data.into_bytes()));
+        let mut buf = Vec::new();
+        let mut oversized = false;
+
+        let r1 = read_bounded_hubble_line(&mut reader, &mut buf, &mut oversized, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r1, BoundedLineRead::Line(ref s) if s == "ok-1"));
+
+        let r2 = read_bounded_hubble_line(&mut reader, &mut buf, &mut oversized, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r2, BoundedLineRead::SkippedOversized));
+        assert!(buf.len() <= 64);
+
+        let r3 = read_bounded_hubble_line(&mut reader, &mut buf, &mut oversized, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r3, BoundedLineRead::Line(ref s) if s == "ok-2"));
+
+        let r4 = read_bounded_hubble_line(&mut reader, &mut buf, &mut oversized, 64)
+            .await
+            .unwrap();
+        assert!(matches!(r4, BoundedLineRead::Eof));
     }
 }

@@ -2249,7 +2249,7 @@ fn layer2_cloud_wizards_parsers_and_isolated_import_args() {
     assert_eq!(gke[0].account_or_project, "my-proj");
 
     let isolated = std::path::Path::new("/tmp/clustivo-isolated-eks.yaml");
-    let (bin, args, _) = build_import_command_args(&eks[1], isolated);
+    let (bin, args, _) = build_import_command_args(&eks[1], isolated).unwrap();
     assert_eq!(bin, "aws");
     assert!(args.iter().any(|a| a == "--kubeconfig"));
     assert!(
@@ -3440,7 +3440,7 @@ async fn cloud_import_rejects_leading_dash_cluster_name() {
         ..DiscoveredCloudCluster::default()
     };
     let (bin, args, _) =
-        build_import_command_args(&valid_gke, tmp.path().join("gke.yaml").as_path());
+        build_import_command_args(&valid_gke, tmp.path().join("gke.yaml").as_path()).unwrap();
     assert_eq!(bin, "gcloud");
     let dash_pos = args
         .iter()

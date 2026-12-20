@@ -1299,9 +1299,15 @@ pub fn strip_ansi_escapes(input: &str) -> String {
                         i += 1;
                     }
                 }
-                _ => {
-                    // 2-byte ESC sequence
-                    i += 2;
+                next => {
+                    // 2-byte ESC sequence only when the following byte is ASCII; if a multi-byte
+                    // UTF-8 lead byte follows ESC, advance by 1 so `i` stays on a valid UTF-8
+                    // char boundary (`DR-05`).
+                    if next.is_ascii() {
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                 }
             }
         } else {
@@ -1444,5 +1450,23 @@ mod tests {
         let warn = parse_log_line(2, "api-0", "app", 0, "WARN cache miss on key=foo", false);
         assert!(!warn.is_json);
         assert_eq!(warn.severity, LogSeverity::Warn);
+    }
+
+    #[test]
+    fn strip_ansi_escapes_handles_multibyte_utf8_after_esc_without_panic() {
+        // DR-05: ESC followed by 2-byte, 3-byte, and 4-byte UTF-8 characters must never land
+        // mid-codepoint and panic on slice indexing.
+        assert_eq!(strip_ansi_escapes("\x1bé"), "é");
+        assert_eq!(strip_ansi_escapes("hello \x1bé world"), "hello é world");
+        assert_eq!(
+            strip_ansi_escapes("\x1b🚀日本語\x1b[31mred\x1b[0m\x1b§end"),
+            "🚀日本語red§end"
+        );
+        // Trailing bare ESC and valid 2-byte ASCII ESC sequences still strip cleanly.
+        assert_eq!(strip_ansi_escapes("prefix\x1b"), "prefix");
+        assert_eq!(strip_ansi_escapes("\x1bMline"), "line");
+
+        let parsed = parse_log_line(3, "api-0", "app", 0, "before \x1bé after", false);
+        assert_eq!(parsed.plain_text, "before é after");
     }
 }

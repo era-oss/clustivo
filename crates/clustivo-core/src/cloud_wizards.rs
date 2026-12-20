@@ -15,32 +15,43 @@ use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_platform::{StandardPaths, enforce_private_file_permissions, ensure_private_dir};
 use clustivo_types::{AppError, CloudProviderKind, DiscoveredCloudCluster, ErrorKind};
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
+
+use crate::safety::SafetyGuard;
+use crate::security::sanitize_https_external_url;
 
 const CLOUD_CLI_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CLOUD_CLI_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CLOUD_CLI_STDERR_BYTES: usize = 256 * 1024;
 
 /// Strictly validates a cloud CLI identifier (`cluster.name`, `region`, `account_or_project`)
-/// against flag injection (`SEC-03`): non-empty, no leading `-`, allowlist `[A-Za-z0-9._:/-]`.
+/// against flag injection (`SEC-03`, `DR-29`): non-empty, already trimmed (no leading/trailing
+/// whitespace or `\r`/`\n`), no leading `-`, allowlist `[A-Za-z0-9._:/-]`.
 pub fn validate_cloud_cli_token<'a>(field: &str, value: &'a str) -> Result<&'a str, AppError> {
-    let trimmed = value.trim();
-    if trimmed.is_empty() {
+    if value.is_empty() {
         return Err(AppError::validation(format!(
             "cloud {field} must not be empty"
         )));
     }
-    if trimmed.starts_with('-') {
+    if value.trim() != value {
         return Err(AppError::validation(format!(
-            "cloud {field} `{trimmed}` must not start with `-`"
+            "cloud {field} must not have leading or trailing whitespace"
         )));
     }
-    if !trimmed
+    if value.starts_with('-') {
+        return Err(AppError::validation(format!(
+            "cloud {field} `{value}` must not start with `-`"
+        )));
+    }
+    if !value
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '/' | '-'))
     {
         return Err(AppError::validation(format!(
-            "cloud {field} `{trimmed}` contains disallowed characters"
+            "cloud {field} `{value}` contains disallowed characters"
         )));
     }
-    Ok(trimmed)
+    Ok(value)
 }
 
 /// Validates all CLI-interpolated fields of a [`DiscoveredCloudCluster`] (`SEC-03`).
@@ -258,7 +269,7 @@ pub fn parse_aks_clusters_json(
         let endpoint = item
             .get("fqdn")
             .and_then(Value::as_str)
-            .map(|f| format!("https://{f}"));
+            .and_then(|f| sanitize_https_external_url(&format!("https://{}", f.trim())));
         let already_imported = existing_contexts
             .iter()
             .any(|c| context_matches_cluster_name(c, name));
@@ -314,7 +325,7 @@ pub fn parse_gke_clusters_json(
         let endpoint = item
             .get("endpoint")
             .and_then(Value::as_str)
-            .map(|e| format!("https://{e}"));
+            .and_then(|e| sanitize_https_external_url(&format!("https://{}", e.trim())));
         let already_imported = existing_contexts
             .iter()
             .any(|c| context_matches_cluster_name(c, name));
@@ -339,15 +350,18 @@ pub fn parse_gke_clusters_json(
     Ok(out)
 }
 
-/// Builds the non-destructive CLI command targeting an isolated kubeconfig path
-/// (never mutating `~/.kube/config`).
-#[must_use]
+/// Validated `(binary, argv, optional_env_pair)` tuple for non-destructive cloud cluster import.
+pub type CloudImportCommandArgs = (&'static str, Vec<String>, Option<(&'static str, String)>);
+
+/// Builds the validated, non-destructive CLI command targeting an isolated kubeconfig path
+/// (never mutating `~/.kube/config`) (`DR-29`).
 pub fn build_import_command_args(
     cluster: &DiscoveredCloudCluster,
     target_kubeconfig: &Path,
-) -> (&'static str, Vec<String>, Option<(&'static str, String)>) {
+) -> Result<CloudImportCommandArgs, AppError> {
+    validate_discovered_cloud_cluster(cluster)?;
     let target_str = target_kubeconfig.display().to_string();
-    match cluster.provider {
+    Ok(match cluster.provider {
         CloudProviderKind::AwsEks => (
             "aws",
             vec![
@@ -398,7 +412,7 @@ pub fn build_import_command_args(
                 Some(("KUBECONFIG", target_str)),
             )
         }
-    }
+    })
 }
 
 /// Executes a non-destructive cloud cluster kubeconfig import into an isolated Clustivo-managed
@@ -432,7 +446,7 @@ pub async fn import_cloud_cluster_non_destructive(
     };
     let target_file = dir.join(format!("{provider_tag}-{safe_name}.yaml"));
 
-    let (default_bin, args, extra_env) = build_import_command_args(cluster, &target_file);
+    let (default_bin, args, extra_env) = build_import_command_args(cluster, &target_file)?;
     let bin = binary_override
         .map(Path::as_os_str)
         .unwrap_or_else(|| std::ffi::OsStr::new(default_bin));
@@ -469,7 +483,7 @@ async fn run_cloud_cli(
         cmd.env(k, v);
     }
 
-    let child = cmd.spawn().map_err(|err| {
+    let mut child = cmd.spawn().map_err(|err| {
         if err.kind() == IoErrorKind::NotFound {
             let name = Path::new(binary).display().to_string();
             AppError::new(
@@ -481,20 +495,52 @@ async fn run_cloud_cli(
         }
     })?;
 
-    let output = tokio::time::timeout(CLOUD_CLI_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| AppError::internal("cloud CLI command timed out"))?
-        .map_err(|err| AppError::internal(format!("cloud CLI wait failed: {err}")))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(CLOUD_CLI_TIMEOUT, async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_cloud_pipe_bounded(stdout_pipe, MAX_CLOUD_CLI_STDOUT_BYTES),
+            read_cloud_pipe_bounded(stderr_pipe, MAX_CLOUD_CLI_STDERR_BYTES),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((status_res?, out_res?, err_res?))
+    })
+    .await
+    .map_err(|_| AppError::internal("cloud CLI command timed out"))?
+    .map_err(|err| AppError::internal(format!("cloud CLI wait failed: {err}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !status.success() {
+        let stderr_raw = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let stderr = SafetyGuard::redact_text_secrets(&stderr_raw);
         return Err(AppError::new(
             ErrorKind::Auth,
             format!("cloud CLI command failed: {stderr}"),
         ));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+async fn read_cloud_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let Some(mut r) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let take = (limit - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(buf)
 }
 
 fn extract_gcp_project_from_self_link(link: &str) -> Option<String> {
@@ -531,7 +577,8 @@ mod tests {
             account_or_project: "demo-proj".to_owned(),
             ..DiscoveredCloudCluster::default()
         };
-        let (_, zonal_args, _) = build_import_command_args(&zonal, Path::new("isolated.yaml"));
+        let (_, zonal_args, _) =
+            build_import_command_args(&zonal, Path::new("isolated.yaml")).unwrap();
         assert!(zonal_args.iter().any(|a| a == "--zone"));
         assert!(!zonal_args.iter().any(|a| a == "--region"));
 
@@ -540,9 +587,28 @@ mod tests {
             ..zonal
         };
         let (_, regional_args, _) =
-            build_import_command_args(&regional, Path::new("isolated.yaml"));
+            build_import_command_args(&regional, Path::new("isolated.yaml")).unwrap();
         assert!(regional_args.iter().any(|a| a == "--region"));
         assert!(!regional_args.iter().any(|a| a == "--zone"));
+
+        // DR-29: Reject untrimmed whitespace/newlines in tokens and validate inside build_import_command_args.
+        let untrimmed = DiscoveredCloudCluster {
+            provider: CloudProviderKind::AwsEks,
+            name: " prod-eks\n".to_owned(),
+            region: "us-east-1".to_owned(),
+            account_or_project: "default".to_owned(),
+            ..DiscoveredCloudCluster::default()
+        };
+        assert!(build_import_command_args(&untrimmed, Path::new("isolated.yaml")).is_err());
+
+        // DR-25: Sanitize cloud cluster endpoint URLs (reject userinfo, bad chars).
+        let bad_gke = parse_gke_clusters_json(
+            r#"[{"name":"c1","location":"us-central1","endpoint":"user:pass@evil.example/x"}]"#,
+            None,
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(bad_gke[0].endpoint, None);
 
         // Exact/delimited matching must NOT treat `prod` as imported when only `prod-canary` exists.
         assert!(!context_matches_cluster_name("prod-canary", "prod"));

@@ -240,7 +240,7 @@ pub fn try_open_log_file(log_path: &Path) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
 
     let file = opts.open(log_path).ok()?;
@@ -1712,13 +1712,16 @@ impl<W: Write> ScrubbingLogGuard<'_, W> {
 impl<W: Write> Write for ScrubbingLogGuard<'_, W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.event_buf.extend_from_slice(buf);
-        if self.event_buf.len() >= MAX_SCRUBBING_LINE_BUFFER_BYTES
-            && let Some(last_nl) = self.event_buf.iter().rposition(|&b| b == b'\n')
-        {
-            let tail = self.event_buf.split_off(last_nl + 1);
-            let res = self.commit_event();
-            self.event_buf = tail;
-            res?;
+        if self.event_buf.len() >= MAX_SCRUBBING_LINE_BUFFER_BYTES {
+            if let Some(last_nl) = self.event_buf.iter().rposition(|&b| b == b'\n') {
+                let tail = self.event_buf.split_off(last_nl + 1);
+                let res = self.commit_event();
+                self.event_buf = tail;
+                res?;
+            }
+            if self.event_buf.len() >= MAX_SCRUBBING_LINE_BUFFER_BYTES {
+                self.commit_event()?;
+            }
         }
         Ok(buf.len())
     }
@@ -2527,6 +2530,64 @@ mod tests {
         let file_mode = fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
+
+        // Dangling symlink must also be refused by symlink_metadata + O_NOFOLLOW.
+        let dangling = tmp.path().join("dangling.log");
+        std::os::unix::fs::symlink(tmp.path().join("nonexistent-target.log"), &dangling).unwrap();
+        assert!(try_open_log_file(&dangling).is_none());
+    }
+
+    #[test]
+    fn scrubbing_log_guard_flushes_unconditionally_at_cap_without_newline() {
+        use std::sync::{Arc, Mutex as StdMutex};
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<StdMutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sink = SharedBuf::default();
+        let writer = ScrubbingLogWriter::new(sink.clone());
+
+        {
+            let mut guard = writer.make_writer();
+            let mut payload = "token=ghp_1234567890abcdef1234567890 ".as_bytes().to_vec();
+            payload.resize(MAX_SCRUBBING_LINE_BUFFER_BYTES + 128, b'A');
+            guard.write_all(&payload).unwrap();
+
+            // Must have flushed before Drop even though there is zero '\n' in payload.
+            assert!(
+                guard.event_buf.is_empty(),
+                "event_buf must be flushed at MAX_SCRUBBING_LINE_BUFFER_BYTES without newline"
+            );
+            let written = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+            assert!(
+                !written.is_empty(),
+                "sink must receive flushed bytes before drop"
+            );
+            assert!(
+                !written.contains("ghp_1234567890abcdef1234567890"),
+                "flushed chunk must still be secret-scrubbed"
+            );
+            assert!(written.contains(REDACTED));
+
+            // Also verify newline followed by oversized tail without trailing newline flushes tail.
+            let mut mixed = b"head\n".to_vec();
+            mixed.resize(mixed.len() + MAX_SCRUBBING_LINE_BUFFER_BYTES + 64, b'B');
+            guard.write_all(&mixed).unwrap();
+            assert!(
+                guard.event_buf.is_empty(),
+                "oversized post-newline tail must also flush immediately"
+            );
+        }
     }
 
     #[test]

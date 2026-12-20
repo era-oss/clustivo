@@ -34,7 +34,8 @@ use serde_json::{Value, json};
 
 use crate::safety::SafetyGuard;
 use crate::wasm_abi::{
-    WasmCapability, discover_wasm_extension_summaries, load_wasm_extension_dir,
+    WasmCapability, discover_wasm_extension_summaries, load_trusted_wasm_pubkeys,
+    load_wasm_extension_dir, load_wasm_extension_dir_with_trusted_keys,
     parse_extension_manifest_toml,
 };
 
@@ -142,7 +143,8 @@ pub fn install_wasm_extension(
     }
 
     // Validate the staged directory completely (manifest, WASM header, SHA-256, optional `.minisig`).
-    let loaded = load_wasm_extension_dir(&stage_dir)?;
+    let trusted_keys = load_trusted_wasm_pubkeys(paths);
+    let loaded = load_wasm_extension_dir_with_trusted_keys(&stage_dir, &trusted_keys)?;
     let ext_id = validate_wasm_extension_id(&loaded.manifest.id)?.to_owned();
 
     if let Some(ref expected_sha) = spec
@@ -406,7 +408,8 @@ pub fn dispatch_wasm_extension_readonly(
     }
 
     let ext_dir = paths.config_dir.join("extensions").join(ext_id);
-    let loaded = load_wasm_extension_dir(&ext_dir)?;
+    let trusted_keys = load_trusted_wasm_pubkeys(paths);
+    let loaded = load_wasm_extension_dir_with_trusted_keys(&ext_dir, &trusted_keys)?;
     if !loaded.manifest.capabilities.contains(&requested_cap) {
         return Err(AppError::new(
             ErrorKind::Forbidden,

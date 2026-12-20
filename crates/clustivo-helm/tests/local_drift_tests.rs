@@ -379,7 +379,13 @@ fn missing_tool_returns_not_installed_error() {
 fn build_kustomize_build_args_preserves_spaces_without_shell_quoting() {
     let p = Path::new("/tmp/my overlay/$(id)");
     let args = build_kustomize_build_args(p);
-    assert_eq!(args, vec!["build", "/tmp/my overlay/$(id)"]);
+    assert_eq!(args, vec!["build", "--", "/tmp/my overlay/$(id)"]);
+
+    let dash = Path::new("--enable-helm");
+    assert_eq!(
+        build_kustomize_build_args(dash),
+        vec!["build", "--", "--enable-helm"]
+    );
 }
 
 #[cfg(unix)]

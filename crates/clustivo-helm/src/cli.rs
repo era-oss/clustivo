@@ -28,6 +28,8 @@ use crate::diff::{diff_text, format_unified_diff};
 
 /// Maximum cumulative bytes read when rendering a plain YAML directory locally (`16 MiB`).
 const MAX_LOCAL_YAML_DIR_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum size read for a local chart `values.schema.json` file (`1 MiB`, `DR-43`).
+const MAX_VALUES_SCHEMA_BYTES: u64 = 1024 * 1024;
 /// Default timeout for mutating Helm CLI commands (`install`, `upgrade`, `rollback`, `uninstall`).
 const DEFAULT_HELM_MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 /// Default timeout for read-only/metadata/template Helm & Kustomize CLI commands.
@@ -555,13 +557,81 @@ impl HelmCli {
             validate_helm_arg("version", ver)?;
         }
         let local_path = Path::new(chart);
-        if local_path.is_dir() {
-            let schema_path = local_path.join("values.schema.json");
-            if schema_path.is_file() {
-                let raw =
-                    std::fs::read_to_string(&schema_path).map_err(|err| HelmCliError::Io {
+        match std::fs::symlink_metadata(local_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(HelmCliError::Io {
+                    message: format!(
+                        "refusing to read symlink chart directory `{}`",
+                        local_path.display()
+                    ),
+                });
+            }
+            Ok(meta) if meta.file_type().is_dir() => {
+                let schema_path = local_path.join("values.schema.json");
+                let schema_meta = match std::fs::symlink_metadata(&schema_path) {
+                    Ok(m) => m,
+                    Err(err) if err.kind() == IoErrorKind::NotFound => return Ok(None),
+                    Err(err) => {
+                        return Err(HelmCliError::Io {
+                            message: format!("failed inspecting {}: {err}", schema_path.display()),
+                        });
+                    }
+                };
+                if schema_meta.file_type().is_symlink() {
+                    return Err(HelmCliError::Io {
+                        message: format!(
+                            "refusing to read symlink schema file `{}`",
+                            schema_path.display()
+                        ),
+                    });
+                }
+                if !schema_meta.file_type().is_file() {
+                    return Err(HelmCliError::Io {
+                        message: format!(
+                            "refusing to read non-regular schema file `{}`",
+                            schema_path.display()
+                        ),
+                    });
+                }
+                if schema_meta.len() > MAX_VALUES_SCHEMA_BYTES {
+                    return Err(HelmCliError::Io {
+                        message: format!(
+                            "values.schema.json `{}` exceeds maximum size limit of {MAX_VALUES_SCHEMA_BYTES} bytes",
+                            schema_path.display()
+                        ),
+                    });
+                }
+                let file = std::fs::File::open(&schema_path).map_err(|err| HelmCliError::Io {
+                    message: format!("failed opening {}: {err}", schema_path.display()),
+                })?;
+                let fd_meta = file.metadata().map_err(|err| HelmCliError::Io {
+                    message: format!("failed inspecting {}: {err}", schema_path.display()),
+                })?;
+                if !fd_meta.file_type().is_file() {
+                    return Err(HelmCliError::Io {
+                        message: format!(
+                            "refusing to read non-regular schema file `{}`",
+                            schema_path.display()
+                        ),
+                    });
+                }
+                let mut raw_bytes = Vec::new();
+                file.take(MAX_VALUES_SCHEMA_BYTES.saturating_add(1))
+                    .read_to_end(&mut raw_bytes)
+                    .map_err(|err| HelmCliError::Io {
                         message: format!("failed reading {}: {err}", schema_path.display()),
                     })?;
+                if raw_bytes.len() as u64 > MAX_VALUES_SCHEMA_BYTES {
+                    return Err(HelmCliError::Io {
+                        message: format!(
+                            "values.schema.json `{}` exceeds maximum size limit of {MAX_VALUES_SCHEMA_BYTES} bytes",
+                            schema_path.display()
+                        ),
+                    });
+                }
+                let raw = String::from_utf8(raw_bytes).map_err(|err| HelmCliError::Io {
+                    message: format!("failed decoding UTF-8 in {}: {err}", schema_path.display()),
+                })?;
                 let parsed: Value =
                     serde_json::from_str(&raw).map_err(|err| HelmCliError::ParseError {
                         context: "values.schema.json".to_owned(),
@@ -569,7 +639,7 @@ impl HelmCli {
                     })?;
                 return Ok(Some(parsed));
             }
-            return Ok(None);
+            Ok(_) | Err(_) => {}
         }
 
         let args = build_show_args("all", chart, version);
@@ -608,7 +678,8 @@ impl HelmCli {
         scope: &HelmCliScope,
         opts: &HelmChartOptions,
     ) -> Result<HelmTemplateDryRunResult, HelmCliError> {
-        match detect_local_manifest_source(dir)? {
+        let canonical_dir = crate::local_drift::validate_local_dir(dir)?;
+        match detect_local_manifest_source(&canonical_dir)? {
             LocalManifestSource::HelmChart(path) => {
                 let chart_str = path.display().to_string();
                 self.template_dry_run_result(scope, release_name, &chart_str, opts)
@@ -1125,10 +1196,14 @@ pub fn build_show_args(subcommand: &str, chart: &str, version: Option<&str>) -> 
     args
 }
 
-/// Builds explicit args for `kubectl kustomize <dir>`.
+/// Builds explicit args for `kubectl kustomize -- <dir>` (`DR-28`).
 #[must_use]
 pub fn build_kustomize_args(dir: &Path) -> Vec<String> {
-    vec!["kustomize".to_owned(), dir.display().to_string()]
+    vec![
+        "kustomize".to_owned(),
+        "--".to_owned(),
+        dir.display().to_string(),
+    ]
 }
 
 /// Extracts warning lines from `helm` (v3 and v4 `slog`) or `kubectl` stderr output.

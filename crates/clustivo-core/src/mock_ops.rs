@@ -4142,7 +4142,9 @@ impl MockCoreBackend {
             guard.clone()
         };
         if let Ok(mut app_cfg) = self.config.write() {
-            app_cfg.web_server = cfg;
+            let mut persisted = cfg;
+            persisted.auth_token = None;
+            app_cfg.web_server = persisted;
         }
         drop(
             events
@@ -4515,7 +4517,8 @@ impl MockCoreBackend {
             spec.cluster_name,
             kubeconfig_path.display()
         );
-        if matches!(spec.provider, LocalClusterProvider::VCluster) && spec.host_cluster_id.is_some()
+        if matches!(spec.provider, LocalClusterProvider::VCluster)
+            && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
         {
             self.audit(cmd, &summary);
         }

@@ -52,16 +52,50 @@ const MAX_FALCO_WEBHOOK_HEADER_BYTES: usize = 16 * 1024;
 const DEFAULT_RUNTIME_DEDUP_WINDOW_MS: i64 = 60_000;
 const WEBHOOK_REJECT_WRITE_TIMEOUT: Duration = Duration::from_millis(250);
 const WEBHOOK_SHUTDOWN_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Maximum distinct cluster keys retained in [`RuntimeAlertRing`] (`DR-34`).
+pub const MAX_RUNTIME_ALERT_CLUSTERS: usize = 64;
+
+/// Minimum length required for caller-supplied Falco webhook Bearer tokens (`DR-41`).
+pub const MIN_FALCO_WEBHOOK_TOKEN_LEN: usize = 16;
+
+const MAX_WEBHOOK_CLUSTER_ID_LEN: usize = 128;
+
 const WEBHOOK_NOTIFY_SEND_TIMEOUT: Duration = Duration::from_millis(250);
 
 static WEBHOOK_TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn redact_runtime_alert_in_place(alert: &mut RuntimeSecurityAlert, cluster_id: &ClusterId) {
+    alert.cluster_id = cluster_id.clone();
+    alert.message = SafetyGuard::redact_text_secrets(&alert.message);
+    alert.rule_name = SafetyGuard::redact_text_secrets(&alert.rule_name);
+    alert.process_binary = alert
+        .process_binary
+        .take()
+        .map(|s| SafetyGuard::redact_text_secrets(&s));
+    alert.action_taken = alert
+        .action_taken
+        .take()
+        .map(|s| SafetyGuard::redact_text_secrets(&s));
+}
+
+fn validate_webhook_cluster_id(raw: &str) -> Option<ClusterId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_WEBHOOK_CLUSTER_ID_LEN
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(ClusterId::from(trimmed))
+}
 
 // ============================================================================
 // Bounded Per-Cluster Runtime Security Alert Ring
 // ============================================================================
 
 /// Thread-safe per-cluster bounded ring holding at most [`MAX_RUNTIME_ALERTS`] (2,000)
-/// deduplicated, secret-redacted [`RuntimeSecurityAlert`] entries (`F-23.8`).
+/// deduplicated, secret-redacted [`RuntimeSecurityAlert`] entries across at most
+/// [`MAX_RUNTIME_ALERT_CLUSTERS`] (64) distinct clusters (`F-23.8`, `DR-34`).
 #[derive(Debug, Default)]
 pub struct RuntimeAlertRing {
     alerts_by_cluster: RwLock<BTreeMap<ClusterId, VecDeque<RuntimeSecurityAlert>>>,
@@ -74,8 +108,9 @@ impl RuntimeAlertRing {
     }
 
     /// Scrubs secrets from incoming alerts via [`SafetyGuard::redact_text_secrets`], merges them
-    /// into `cluster_id`'s ring via [`dedup_runtime_alerts`], and enforces the
-    /// [`MAX_RUNTIME_ALERTS`] (2,000) per-cluster cap.
+    /// into `cluster_id`'s ring via [`dedup_runtime_alerts`], and enforces both the
+    /// [`MAX_RUNTIME_ALERT_CLUSTERS`] (64) cluster cap and [`MAX_RUNTIME_ALERTS`] (2,000)
+    /// per-cluster cap.
     pub fn push_alerts(&self, cluster_id: &ClusterId, alerts: Vec<RuntimeSecurityAlert>) {
         if alerts.is_empty() {
             return;
@@ -83,13 +118,27 @@ impl RuntimeAlertRing {
         let scrubbed: Vec<RuntimeSecurityAlert> = alerts
             .into_iter()
             .map(|mut alert| {
-                alert.cluster_id = cluster_id.clone();
-                alert.message = SafetyGuard::redact_text_secrets(&alert.message);
+                redact_runtime_alert_in_place(&mut alert, cluster_id);
                 alert
             })
             .collect();
 
         if let Ok(mut guard) = self.alerts_by_cluster.write() {
+            if !guard.contains_key(cluster_id) && guard.len() >= MAX_RUNTIME_ALERT_CLUSTERS {
+                // Evict the cluster with the oldest most-recent alert timestamp (`DR-34`).
+                let oldest_cid = guard
+                    .iter()
+                    .min_by_key(|(_, dq)| {
+                        dq.iter()
+                            .map(|a| a.timestamp_epoch_ms)
+                            .max()
+                            .unwrap_or(i64::MIN)
+                    })
+                    .map(|(cid, _)| cid.clone());
+                if let Some(evict) = oldest_cid {
+                    guard.remove(&evict);
+                }
+            }
             let deque = guard.entry(cluster_id.clone()).or_default();
             let mut combined = Vec::with_capacity(deque.len().saturating_add(scrubbed.len()));
             combined.extend(deque.drain(..));
@@ -422,7 +471,14 @@ impl FalcoWebhookReceiver {
             .map(|s| s.expose_secret().trim().to_owned())
             .filter(|s| !s.is_empty())
         {
-            Some(configured) => configured,
+            Some(configured) => {
+                if configured.len() < MIN_FALCO_WEBHOOK_TOKEN_LEN {
+                    return Err(AppError::validation(format!(
+                        "Falco webhook auth_token must be at least {MIN_FALCO_WEBHOOK_TOKEN_LEN} characters"
+                    )));
+                }
+                configured
+            }
             None => generate_webhook_bearer_token()?,
         };
         let auth_secret = Arc::new(RedactedSecret::new(effective_token));
@@ -785,9 +841,18 @@ async fn handle_webhook_connection(
         }
     }
 
-    if let Some(host) = host_header
-        && !is_allowed_loopback_host(host, bound_port)
-    {
+    let Some(host) = host_header else {
+        write_http_json_cancellable(
+            &mut stream,
+            "403 Forbidden",
+            "{\"error\":\"missing Host header on loopback Falco webhook\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    };
+    if !is_allowed_loopback_host(host, bound_port) {
         write_http_json_cancellable(
             &mut stream,
             "403 Forbidden",
@@ -835,9 +900,23 @@ async fn handle_webhook_connection(
     }
 
     let body_str = String::from_utf8_lossy(body_bytes);
-    let target_cluster = cluster_header
-        .map(ClusterId::from)
-        .unwrap_or_else(|| resolve_cluster_from_json(&body_str).unwrap_or(default_cluster_id));
+    let target_cluster = match cluster_header {
+        Some(raw) => {
+            let Some(valid_cid) = validate_webhook_cluster_id(raw) else {
+                write_http_json_cancellable(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":\"invalid X-Clustivo-Cluster header (must be 1..=128 non-control chars)\"}",
+                    io_timeout,
+                    &cancel,
+                )
+                .await;
+                return Ok(());
+            };
+            valid_cid
+        }
+        None => resolve_cluster_from_json(&body_str).unwrap_or(default_cluster_id),
+    };
 
     let parsed_alerts = parse_webhook_payload_alerts(&target_cluster, &body_str);
     if parsed_alerts.is_empty() {
@@ -877,10 +956,8 @@ fn resolve_cluster_from_json(body_str: &str) -> Option<ClusterId> {
         .get("output_fields")
         .and_then(|f| f.get("k8s.cluster.name"))
         .and_then(Value::as_str)
-        .or_else(|| val.get("cluster").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    Some(ClusterId::from(cluster))
+        .or_else(|| val.get("cluster").and_then(Value::as_str))?;
+    validate_webhook_cluster_id(cluster)
 }
 
 fn parse_webhook_payload_alerts(
@@ -913,7 +990,8 @@ fn parse_webhook_payload_alerts(
     }
 
     for alert in &mut alerts {
-        alert.message = SafetyGuard::redact_text_secrets(&alert.message);
+        let cid = alert.cluster_id.clone();
+        redact_runtime_alert_in_place(alert, &cid);
     }
     alerts
 }
@@ -1215,5 +1293,99 @@ mod tests {
         assert_eq!(stopped.port, 0);
         assert_eq!(receiver.active_listener_count(), 0);
         assert!(receiver.active_auth_token().is_none());
+    }
+
+    #[tokio::test]
+    async fn dr34_and_dr41_cluster_cap_missing_host_short_token_and_extra_field_redaction() {
+        let ring = Arc::new(RuntimeAlertRing::new());
+        // DR-34: Cap distinct clusters at MAX_RUNTIME_ALERT_CLUSTERS (64).
+        for i in 0..(MAX_RUNTIME_ALERT_CLUSTERS + 12) {
+            let cid = ClusterId::from(format!("cluster-{i:03}"));
+            let mut alert = sample_alert(
+                &format!("cluster-{i:03}"),
+                "rule Bearer secret-rule-tok-123",
+                "default",
+                "msg",
+                1_750_000_000_000 + i as i64,
+            );
+            alert.process_binary = Some("/usr/bin/curl Bearer secret-proc-tok-456".to_owned());
+            alert.action_taken = Some("password=secret-action-789".to_owned());
+            ring.push_alerts(&cid, vec![alert]);
+        }
+        let distinct = ring.alerts_by_cluster.read().unwrap().len();
+        assert_eq!(distinct, MAX_RUNTIME_ALERT_CLUSTERS);
+        let newest = ClusterId::from(format!("cluster-{:03}", MAX_RUNTIME_ALERT_CLUSTERS + 11));
+        let stored = ring.list_alerts(&newest, None);
+        assert_eq!(stored.len(), 1);
+        // DR-41: Extra alert fields are scrubbed.
+        assert!(!stored[0].rule_name.contains("secret-rule-tok-123"));
+        assert!(
+            !stored[0]
+                .process_binary
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret-proc-tok-456")
+        );
+        assert!(
+            !stored[0]
+                .action_taken
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret-action-789")
+        );
+
+        let receiver = FalcoWebhookReceiver::new(Arc::clone(&ring));
+        let cid = ClusterId::from("default-cluster");
+        // DR-41: Explicit short token (< 16 chars) rejected.
+        let short_err = receiver
+            .start(
+                FALCO_WEBHOOK_BIND_ADDR,
+                0,
+                Some(RedactedSecret::new("short-tok")),
+                cid.clone(),
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(short_err.kind, ErrorKind::Validation);
+
+        let state = receiver
+            .start(
+                FALCO_WEBHOOK_BIND_ADDR,
+                0,
+                Some(RedactedSecret::new("strong-falco-token-123456")),
+                cid,
+                None,
+            )
+            .await
+            .unwrap();
+        let payload = r#"{"rule":"test","priority":"Warning","output":"shell"}"#;
+        // DR-41: Missing Host header rejected with 403.
+        let no_host = format!(
+            "POST /falco HTTP/1.1\r\nAuthorization: Bearer strong-falco-token-123456\r\nContent-Length: {}\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        let resp_no_host = send_raw_http_request(state.port, no_host.as_bytes()).await;
+        assert!(
+            resp_no_host.starts_with("HTTP/1.1 403 Forbidden"),
+            "missing Host header must return 403: {resp_no_host}"
+        );
+
+        // DR-34: Overlong X-Clustivo-Cluster header rejected with 400.
+        let overlong_cid = "a".repeat(200);
+        let bad_cid_req = format!(
+            "POST /falco HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer strong-falco-token-123456\r\nX-Clustivo-Cluster: {overlong_cid}\r\nContent-Length: {}\r\n\r\n{}",
+            state.port,
+            payload.len(),
+            payload
+        );
+        let resp_bad_cid = send_raw_http_request(state.port, bad_cid_req.as_bytes()).await;
+        assert!(
+            resp_bad_cid.starts_with("HTTP/1.1 400 Bad Request"),
+            "overlong X-Clustivo-Cluster must return 400: {resp_bad_cid}"
+        );
+
+        receiver.stop_async().await;
     }
 }

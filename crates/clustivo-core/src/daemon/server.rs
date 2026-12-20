@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use clustivo_platform::LATEST_SCHEMA_VERSION;
 use clustivo_platform::daemon_transport::{
-    DaemonEndpoint, DaemonListener, DaemonStream, PidFileGuard, is_transient_accept_error,
+    DaemonEndpoint, DaemonListener, DaemonStream, PidFileGuard,
 };
 use clustivo_types::{AppError, CoreCommand, CoreEvent, DaemonStatusInfo, ErrorKind};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -447,11 +447,6 @@ impl DaemonServer {
                             });
                         }
                         Err(err) => {
-                            let is_transient = std::io::Error::other(err.message.as_str());
-                            if is_transient_accept_error(&is_transient) {
-                                tracing::debug!(%err, "ignoring transient daemon accept error");
-                                continue;
-                            }
                             tracing::warn!(%err, "daemon listener accept error");
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }

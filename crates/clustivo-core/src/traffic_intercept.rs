@@ -458,6 +458,11 @@ fn validate_bounded_filter_text(value: &str, label: &str) -> Result<(), AppError
             "{label} must be 1..={MAX_FILTER_BYTES} bytes"
         )));
     }
+    if value.trim_start().starts_with('-') {
+        return Err(AppError::validation(format!(
+            "{label} must not start with `-`"
+        )));
+    }
     if value.chars().any(|c| c == '\0' || c.is_control()) {
         return Err(AppError::validation(format!(
             "{label} must not contain NUL or control characters"
@@ -500,24 +505,12 @@ fn validate_bpf_filter(expr: &str) -> Result<(), AppError> {
         b.is_ascii_alphanumeric()
             || matches!(
                 b,
-                b' ' | b'.'
-                    | b'_'
-                    | b':'
-                    | b'/'
-                    | b'('
-                    | b')'
-                    | b'='
-                    | b'!'
-                    | b'<'
-                    | b'>'
-                    | b'&'
-                    | b'|'
-                    | b'-'
+                b' ' | b'.' | b'_' | b':' | b'/' | b'(' | b')' | b'=' | b'!' | b'-'
             )
     };
     if !expr.bytes().all(valid_char) {
         return Err(AppError::validation(format!(
-            "bpf_filter `{expr}` contains disallowed characters outside [A-Za-z0-9 ._:/()=!<>&|-]"
+            "bpf_filter `{expr}` contains disallowed characters outside [A-Za-z0-9 ._:/()=!-]"
         )));
     }
     Ok(())
@@ -920,6 +913,30 @@ mod tests {
                 .mode()
                 & 0o777;
             assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn dr24_rejects_shell_operators_in_bpf_and_leading_dash_in_filters() {
+        for bad_bpf in [
+            "tcp port 80 | id",
+            "tcp port 80 && sh",
+            "tcp port 80 > /tmp/x",
+            "tcp port 80 < /etc/passwd",
+        ] {
+            assert!(
+                validate_bpf_filter(bad_bpf).is_err(),
+                "BPF filter `{bad_bpf}` must be rejected"
+            );
+        }
+        // Standard BPF word operators remain allowed.
+        assert!(validate_bpf_filter("tcp port 80 and not port 443").is_ok());
+
+        for bad_filter in ["--evil", " -x", "-H"] {
+            assert!(
+                validate_bounded_filter_text(bad_filter, "http_header_filter").is_err(),
+                "leading-dash filter `{bad_filter}` must be rejected"
+            );
         }
     }
 }

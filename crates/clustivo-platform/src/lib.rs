@@ -66,10 +66,10 @@ pub use store::{
     ui_workspace_state_kv_key, upsert_keymap_binding, write_toml_atomic,
 };
 pub use sync_crypto::{
-    DEFAULT_SYNC_KDF_ITERATIONS, MIN_SYNC_KDF_ITERATIONS, SYNC_ENVELOPE_CIPHER, SYNC_ENVELOPE_KDF,
-    SYNC_ENVELOPE_MAGIC, chacha20_xor, constant_time_eq, hkdf_expand_sha256,
-    hkdf_expand_sha256_len, hkdf_extract_sha256, hmac_sha256, open_sync_envelope,
-    pbkdf2_hmac_sha256, seal_sync_envelope, sign_aws_sigv4_headers,
+    DEFAULT_SYNC_KDF_ITERATIONS, MAX_SYNC_KDF_ITERATIONS, MIN_SYNC_KDF_ITERATIONS,
+    SYNC_ENVELOPE_CIPHER, SYNC_ENVELOPE_KDF, SYNC_ENVELOPE_MAGIC, chacha20_xor, constant_time_eq,
+    hkdf_expand_sha256, hkdf_expand_sha256_len, hkdf_extract_sha256, hmac_sha256,
+    open_sync_envelope, pbkdf2_hmac_sha256, seal_sync_envelope, sign_aws_sigv4_headers,
 };
 pub use sync_transport::{
     MAX_SYNC_ENVELOPE_BYTES, git_sync_pull_and_read, git_sync_write_and_push,

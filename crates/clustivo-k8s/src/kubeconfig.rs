@@ -30,6 +30,8 @@ use crate::network::{
 
 /// Maximum wait window for interactive device-code SSO exec plugins (15 minutes).
 pub const MAX_INTERACTIVE_EXEC_WAIT: Duration = Duration::from_secs(15 * 60);
+/// Hard upper bound on a single kubeconfig file read from disk (`16 MiB`, `DR-35`).
+pub const MAX_KUBECONFIG_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_EXEC_PROBE_CAPTURE_BYTES: usize = 64 * 1024;
 
 /// Recognized cloud/OIDC authentication mechanism extracted from a kubeconfig user entry.
@@ -155,6 +157,11 @@ fn is_candidate_kubeconfig_file(path: &Path) -> bool {
         ".sqlite3", ".crt", ".cer", ".key", ".pem", ".p12", ".pfx", ".jks", ".pub", ".md",
     ];
     if SKIP_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return false;
+    }
+    if let Ok(meta) = std::fs::metadata(path)
+        && meta.len() > MAX_KUBECONFIG_FILE_BYTES
+    {
         return false;
     }
     // Sniff up to 512 bytes to skip binary files (NUL byte) without failing on I/O errors.
@@ -352,42 +359,56 @@ impl KubeconfigCatalog {
     ) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
-        let mut push_target = |target: PathBuf| {
-            let dedup_key = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-            if seen.insert(dedup_key) {
-                dirs.push(target);
-            }
-        };
         for file in self.discover_files_with_inputs(env_kubeconfig, default_kube_dir) {
-            let target = file.parent().map_or(file.clone(), Path::to_path_buf);
-            push_target(target);
+            push_file_watch_parents(&mut dirs, &mut seen, &file);
         }
         if self.include_env_defaults {
             if let Some(env_val) = env_kubeconfig {
                 for p in split_kubeconfig_env(env_val) {
-                    let target = if p.is_dir() {
-                        p
+                    if p.is_dir() {
+                        push_watch_dir(&mut dirs, &mut seen, p);
                     } else {
-                        p.parent().map_or(p.clone(), Path::to_path_buf)
-                    };
-                    push_target(target);
+                        push_file_watch_parents(&mut dirs, &mut seen, &p);
+                    }
                 }
             }
             if let Some(kube_dir) = default_kube_dir {
-                push_target(kube_dir.to_path_buf());
+                push_watch_dir(&mut dirs, &mut seen, kube_dir.to_path_buf());
             }
         }
         for explicit in &self.explicit_paths {
-            let target = if explicit.is_dir() {
-                explicit.clone()
+            if explicit.is_dir() {
+                push_watch_dir(&mut dirs, &mut seen, explicit.clone());
             } else {
-                explicit
-                    .parent()
-                    .map_or(explicit.clone(), Path::to_path_buf)
-            };
-            push_target(target);
+                push_file_watch_parents(&mut dirs, &mut seen, explicit);
+            }
         }
         dirs
+    }
+}
+
+fn push_watch_dir(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, target: PathBuf) {
+    let dedup_key = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+    if seen.insert(dedup_key) {
+        dirs.push(target);
+    }
+}
+
+fn push_file_watch_parents(dirs: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, file: &Path) {
+    push_watch_dir(dirs, seen, normalized_watch_parent(file));
+    if let Ok(canonical) = std::fs::canonicalize(file)
+        && !canonical.is_dir()
+    {
+        push_watch_dir(dirs, seen, normalized_watch_parent(&canonical));
+    }
+}
+
+/// Returns the parent directory of `path`, normalizing `None` or an empty `""` parent
+/// (produced by single-segment relative paths like `Path::new("config")`) to `"."` (`DR-35`).
+fn normalized_watch_parent(path: &Path) -> PathBuf {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
     }
 }
 
@@ -412,12 +433,50 @@ impl KubeconfigWatcher {
     }
 }
 
-/// Parses a single kubeconfig file read-only into resolved context records.
+/// Parses a single kubeconfig file read-only into resolved context records, enforcing the
+/// [`MAX_KUBECONFIG_FILE_BYTES`] (`16 MiB`) size cap (`DR-35`).
 pub fn parse_kubeconfig_file(path: &Path) -> Result<Vec<ResolvedKubeContext>, AppError> {
-    let raw = std::fs::read_to_string(path).map_err(|err| {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path).map_err(|err| {
         AppError::new(
             ErrorKind::Kubeconfig,
             format!("failed to read kubeconfig `{}`: {err}", path.display()),
+        )
+    })?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > MAX_KUBECONFIG_FILE_BYTES
+    {
+        return Err(AppError::new(
+            ErrorKind::Kubeconfig,
+            format!(
+                "kubeconfig `{}` exceeds maximum size limit of {MAX_KUBECONFIG_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_KUBECONFIG_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            AppError::new(
+                ErrorKind::Kubeconfig,
+                format!("failed to read kubeconfig `{}`: {err}", path.display()),
+            )
+        })?;
+    if buf.len() as u64 > MAX_KUBECONFIG_FILE_BYTES {
+        return Err(AppError::new(
+            ErrorKind::Kubeconfig,
+            format!(
+                "kubeconfig `{}` exceeds maximum size limit of {MAX_KUBECONFIG_FILE_BYTES} bytes",
+                path.display()
+            ),
+        ));
+    }
+    let raw = String::from_utf8(buf).map_err(|err| {
+        AppError::new(
+            ErrorKind::Kubeconfig,
+            format!("kubeconfig `{}` is not valid UTF-8: {err}", path.display()),
         )
     })?;
     parse_kubeconfig_str(&raw, path)
@@ -1268,6 +1327,7 @@ users:
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn probe_exec_plugin_returns_sign_in_required_on_failure() {
         let ctx = ResolvedKubeContext {
@@ -1331,6 +1391,7 @@ users:
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn wait_for_interactive_exec_plugin_streams_device_code_and_returns_token() {
         let script = r#"
@@ -1378,6 +1439,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn wait_for_interactive_exec_plugin_streams_live_before_exit_and_honors_cancel() {
         // Multi-line AWS SSO style prompt followed by a long wait; the callback cancels
@@ -1511,6 +1573,7 @@ sleep 30
         assert!(outcome_dbg.contains("[REDACTED]"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn combine_plugin_streams_scrubs_partial_exec_credential_tokens() {
         // Direct unit check on combine_plugin_streams.
@@ -1552,6 +1615,7 @@ sleep 30
         assert!(full_err.contains("session expired"));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn interactive_exec_plugin_does_not_deadlock_with_more_than_128_output_lines() {
         // Print 300 lines to stderr (exceeding the 128-slot `line_tx` channel capacity) and a
@@ -1603,6 +1667,7 @@ printf '{"apiVersion":"client.authentication.k8s.io/v1beta1","kind":"ExecCredent
         );
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn interactive_exec_plugin_aborts_pipe_readers_on_cancel_with_grandchild() {
         // Spawn a background grandchild that inherits stdout/stderr and sleeps briefly, while
@@ -1716,5 +1781,82 @@ sleep 3
             hermetic.discover_files_with_inputs(Some(&env_val), Some(&kube_dir)),
             vec![extra_dev]
         );
+    }
+
+    #[test]
+    fn rejects_oversized_kubeconfig_files_above_16_mib_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let huge = dir.path().join("huge.yaml");
+        let file = std::fs::File::create(&huge).unwrap();
+        file.set_len(MAX_KUBECONFIG_FILE_BYTES + 1).unwrap();
+        drop(file);
+
+        assert!(
+            !is_candidate_kubeconfig_file(&huge),
+            "oversized file must be excluded from ~/.kube candidate scan"
+        );
+        let err = parse_kubeconfig_file(&huge)
+            .expect_err("parse_kubeconfig_file must reject files > 16 MiB");
+        assert_eq!(err.kind, ErrorKind::Kubeconfig);
+        assert!(err.message.contains("exceeds maximum size limit"));
+    }
+
+    #[test]
+    fn watch_directories_normalizes_relative_parent_and_registers_symlink_target_parent() {
+        // Single-segment relative path in $KUBECONFIG and explicit paths must normalize
+        // empty `parent()` (`""`) to `"."`.
+        let catalog = KubeconfigCatalog::from_paths([PathBuf::from("single-segment.yaml")]);
+        let watched_explicit = catalog.watch_directories_with_inputs(None, None);
+        assert!(
+            watched_explicit.iter().any(|p| p == Path::new(".")),
+            "expected normalized `.` watch dir for single-segment explicit path, got {watched_explicit:?}"
+        );
+        assert!(
+            watched_explicit.iter().all(|p| !p.as_os_str().is_empty()),
+            "watch dirs must never contain empty path"
+        );
+
+        let env_catalog = KubeconfigCatalog::new();
+        let watched_env = env_catalog.watch_directories_with_inputs(Some("rel-kubeconfig"), None);
+        assert!(
+            watched_env.iter().any(|p| p == Path::new(".")),
+            "expected normalized `.` watch dir for single-segment $KUBECONFIG, got {watched_env:?}"
+        );
+
+        // Symlinked kubeconfig must watch both the link's parent AND the canonical target's parent.
+        #[cfg(unix)]
+        {
+            let root = tempfile::tempdir().unwrap();
+            let kube_dir = root.path().join(".kube");
+            let real_dir = root.path().join("shared-configs");
+            std::fs::create_dir_all(&kube_dir).unwrap();
+            std::fs::create_dir_all(&real_dir).unwrap();
+
+            let real_cfg = real_dir.join("prod.yaml");
+            std::fs::write(
+                &real_cfg,
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster:\n    server: http://127.0.0.1:6443\ncontexts:\n- name: c\n  context:\n    cluster: c\n",
+            )
+            .unwrap();
+            let link_cfg = kube_dir.join("linked-prod.yaml");
+            std::os::unix::fs::symlink(&real_cfg, &link_cfg).unwrap();
+
+            let cat = KubeconfigCatalog::from_paths([&link_cfg]);
+            let watched = cat.watch_directories_with_inputs(None, None);
+            let canonical_kube = std::fs::canonicalize(&kube_dir).unwrap();
+            let canonical_real = std::fs::canonicalize(&real_dir).unwrap();
+            assert!(
+                watched
+                    .iter()
+                    .any(|p| std::fs::canonicalize(p).ok().as_ref() == Some(&canonical_kube)),
+                "expected symlink parent dir in watched list: {watched:?}"
+            );
+            assert!(
+                watched
+                    .iter()
+                    .any(|p| std::fs::canonicalize(p).ok().as_ref() == Some(&canonical_real)),
+                "expected canonical symlink target parent dir in watched list: {watched:?}"
+            );
+        }
     }
 }

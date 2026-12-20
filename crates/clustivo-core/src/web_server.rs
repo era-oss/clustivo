@@ -421,11 +421,14 @@ pub fn validate_web_server_config(
         }
     }
 
-    let has_strong_bearer = cfg
+    let non_empty_bearer_len = cfg
         .auth_token
         .as_ref()
         .map(|s| s.expose_secret().trim().len())
-        .is_some_and(|len| len >= MIN_REMOTE_BEARER_TOKEN_LEN);
+        .filter(|&len| len > 0);
+    let has_strong_bearer =
+        non_empty_bearer_len.is_some_and(|len| len >= MIN_REMOTE_BEARER_TOKEN_LEN);
+    let has_weak_bearer = non_empty_bearer_len.is_some_and(|len| len < MIN_REMOTE_BEARER_TOKEN_LEN);
     let has_oidc_proxy = cfg
         .oidc_user_header
         .as_deref()
@@ -433,6 +436,15 @@ pub fn validate_web_server_config(
         && !trusted_cidrs.is_empty();
 
     if cfg.allow_remote {
+        if matches!(
+            cfg.auth_mode,
+            WebAuthMode::BearerToken | WebAuthMode::BearerOrOidcProxy
+        ) && has_weak_bearer
+        {
+            return Err(AppError::validation(format!(
+                "refusing `--allow-remote` web server with weak auth_token (must be at least {MIN_REMOTE_BEARER_TOKEN_LEN} characters)"
+            )));
+        }
         let auth_ok = match cfg.auth_mode {
             WebAuthMode::BearerToken => has_strong_bearer,
             WebAuthMode::OidcProxyHeader => has_oidc_proxy,
@@ -708,16 +720,18 @@ impl WebConsoleServer {
                         let Ok(permit) = Arc::clone(&conn_semaphore).try_acquire_owned() else {
                             if tls_config.is_none() {
                                 let mut plain = WebStream::Plain(tcp);
-                                drop(tokio::time::timeout(
-                                    WEB_REJECT_WRITE_TIMEOUT,
+                                drop(
                                     write_http_response(
                                         &mut plain,
                                         "503 Service Unavailable",
                                         "application/json",
                                         b"{\"error\":\"too many concurrent web connections\"}",
                                         true,
-                                    ),
-                                ).await);
+                                        WEB_REJECT_WRITE_TIMEOUT,
+                                        &loop_token,
+                                    )
+                                    .await,
+                                );
                             }
                             continue;
                         };
@@ -914,29 +928,60 @@ pub fn is_allowed_web_host(host: &str, bound_addr: SocketAddr, allowed_hosts: &[
     false
 }
 
-fn origin_matches_host(origin: &str, host_header: &str, allowed_hosts: &[String]) -> bool {
+fn split_host_and_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = authority.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (ipv6, rest) = after_open.split_once(']')?;
+        let host = format!("[{ipv6}]");
+        if rest.is_empty() {
+            return Some((host, default_port));
+        }
+        let port_str = rest.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host, port));
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if host.is_empty() || host.contains(':') {
+            return None;
+        }
+        let port = port_str.parse::<u16>().ok()?;
+        return Some((host.to_owned(), port));
+    }
+    Some((trimmed, default_port))
+}
+
+/// Validates the HTTP `Origin` header against the request's `Host` header requiring an exact
+/// `(scheme, host, port)` match (`DR-13`).
+fn origin_matches_host(origin: &str, host_header: &str, tls_enabled: bool) -> bool {
     let trimmed = origin.trim().to_ascii_lowercase();
-    let Some(rest) = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-    else {
+    let (origin_scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
         return false;
     };
-    if rest.contains('/') || rest.contains('?') || rest.contains('#') {
+    let expected_scheme = if tls_enabled { "https" } else { "http" };
+    if origin_scheme != expected_scheme {
         return false;
     }
-    let host_lower = host_header.trim().to_ascii_lowercase();
-    if rest == host_lower {
-        return true;
-    }
-    let origin_base = normalize_host_without_port(rest);
-    if origin_base == normalize_host_without_port(&host_lower) {
-        return true;
-    }
-    allowed_hosts.iter().any(|a| {
-        let al = a.trim().to_ascii_lowercase();
-        !al.is_empty() && (rest == al || origin_base == normalize_host_without_port(&al))
-    })
+    let default_port = if tls_enabled { 443 } else { 80 };
+    let Some((origin_host, origin_port)) = split_host_and_port(rest, default_port) else {
+        return false;
+    };
+    let Some((hdr_host, hdr_port)) = split_host_and_port(host_header, default_port) else {
+        return false;
+    };
+    origin_host == hdr_host && origin_port == hdr_port
 }
 
 fn evaluate_auth(req: &ParsedHttpRequest, peer_ip: IpAddr, ctx: &WebRequestContext) -> AuthVerdict {
@@ -1005,12 +1050,45 @@ fn evaluate_auth(req: &ParsedHttpRequest, peer_ip: IpAddr, ctx: &WebRequestConte
     AuthVerdict::Unauthorized
 }
 
+async fn write_all_bounded(
+    stream: &mut WebStream,
+    data: &[u8],
+    io_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), std::io::Error> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+        res = tokio::time::timeout(io_timeout, stream.write_all(data)) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP write timed out")),
+        }
+    }
+}
+
+async fn flush_bounded(
+    stream: &mut WebStream,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), std::io::Error> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "cancelled")),
+        res = tokio::time::timeout(io_timeout, stream.flush()) => match res {
+            Ok(inner) => inner,
+            Err(_) => Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP flush timed out")),
+        }
+    }
+}
+
 async fn write_http_response(
     stream: &mut WebStream,
     status: &str,
     content_type: &str,
     body: &[u8],
     is_api: bool,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
 ) -> Result<(), std::io::Error> {
     let cache_hdr = if is_api {
         "Cache-Control: no-store\r\n"
@@ -1029,17 +1107,19 @@ async fn write_http_response(
          Connection: close\r\n\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await?;
+    write_all_bounded(stream, head.as_bytes(), io_timeout, cancel).await?;
     if !body.is_empty() {
-        stream.write_all(body).await?;
+        write_all_bounded(stream, body, io_timeout, cancel).await?;
     }
-    stream.flush().await
+    flush_bounded(stream, io_timeout, cancel).await
 }
 
 async fn write_json_response(
     stream: &mut WebStream,
     status: &str,
     payload: &Value,
+    io_timeout: Duration,
+    cancel: &CancellationToken,
 ) -> Result<(), std::io::Error> {
     let body = payload.to_string();
     write_http_response(
@@ -1048,14 +1128,30 @@ async fn write_json_response(
         "application/json; charset=utf-8",
         body.as_bytes(),
         true,
+        io_timeout,
+        cancel,
     )
     .await
+}
+
+fn configured_oidc_header_names(cfg: &WebServerConfig) -> Vec<String> {
+    [
+        cfg.oidc_user_header.as_deref(),
+        cfg.oidc_groups_header.as_deref(),
+        cfg.oidc_token_header.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|h| h.trim().to_ascii_lowercase())
+    .filter(|h| !h.is_empty())
+    .collect()
 }
 
 async fn read_http_request(
     stream: &mut WebStream,
     io_timeout: Duration,
     cancel: &CancellationToken,
+    oidc_headers: &[String],
 ) -> Result<Result<ParsedHttpRequest, (&'static str, &'static str)>, std::io::Error> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
@@ -1100,7 +1196,19 @@ async fn read_http_request(
                 let mut headers = BTreeMap::new();
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
-                        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                        let key = k.trim().to_ascii_lowercase();
+                        let val = v.trim().to_owned();
+                        if headers.contains_key(&key)
+                            && (key == "host"
+                                || key == "content-length"
+                                || oidc_headers.iter().any(|h| h == &key))
+                        {
+                            return Ok(Err((
+                                "400 Bad Request",
+                                "duplicate Host, Content-Length, or OIDC identity header",
+                            )));
+                        }
+                        headers.insert(key, val);
                     }
                 }
                 (method.to_ascii_uppercase(), raw_target.to_owned(), headers)
@@ -1171,13 +1279,17 @@ async fn handle_web_connection(
     cancel: CancellationToken,
     io_timeout: Duration,
 ) -> Result<(), std::io::Error> {
-    let req = match read_http_request(&mut stream, io_timeout, &cancel).await? {
+    let oidc_headers = configured_oidc_header_names(&ctx.config);
+    let req = match read_http_request(&mut stream, io_timeout, &cancel, &oidc_headers).await? {
         Ok(r) => r,
         Err((status, msg)) => {
             drop(
-                tokio::time::timeout(
+                write_json_response(
+                    &mut stream,
+                    status,
+                    &json!({ "error": msg }),
                     io_timeout,
-                    write_json_response(&mut stream, status, &json!({ "error": msg })),
+                    &cancel,
                 )
                 .await,
             );
@@ -1191,6 +1303,8 @@ async fn handle_web_connection(
             &mut stream,
             "403 Forbidden",
             &json!({ "error": "missing Host header" }),
+            io_timeout,
+            &cancel,
         )
         .await;
     };
@@ -1199,6 +1313,8 @@ async fn handle_web_connection(
             &mut stream,
             "403 Forbidden",
             &json!({ "error": "disallowed Host header" }),
+            io_timeout,
+            &cancel,
         )
         .await;
     }
@@ -1214,16 +1330,20 @@ async fn handle_web_connection(
                 &mut stream,
                 "403 Forbidden",
                 &json!({ "error": "cross-site API request rejected" }),
+                io_timeout,
+                &cancel,
             )
             .await;
         }
         if let Some(origin) = req.headers.get("origin")
-            && !origin_matches_host(origin, host_hdr, &ctx.config.allowed_hosts)
+            && !origin_matches_host(origin, host_hdr, ctx.tls_enabled)
         {
             return write_json_response(
                 &mut stream,
                 "403 Forbidden",
                 &json!({ "error": "cross-origin API request rejected" }),
+                io_timeout,
+                &cancel,
             )
             .await;
         }
@@ -1244,6 +1364,8 @@ async fn handle_web_connection(
                 &mut stream,
                 "403 Forbidden",
                 &json!({ "error": "CSRF protection: missing X-Clustivo-CSRF: 1 or Bearer Authorization header" }),
+                io_timeout,
+                &cancel,
             )
             .await;
         }
@@ -1261,6 +1383,8 @@ async fn handle_web_connection(
                     "text/html; charset=utf-8",
                     INDEX_HTML.as_bytes(),
                     false,
+                    io_timeout,
+                    &cancel,
                 )
                 .await;
             }
@@ -1271,6 +1395,8 @@ async fn handle_web_connection(
                     "text/css; charset=utf-8",
                     APP_CSS.as_bytes(),
                     false,
+                    io_timeout,
+                    &cancel,
                 )
                 .await;
             }
@@ -1281,6 +1407,8 @@ async fn handle_web_connection(
                     "application/javascript; charset=utf-8",
                     APP_JS.as_bytes(),
                     false,
+                    io_timeout,
+                    &cancel,
                 )
                 .await;
             }
@@ -1294,6 +1422,8 @@ async fn handle_web_connection(
                         "tls_enabled": ctx.tls_enabled,
                         "allow_remote": ctx.config.allow_remote,
                     }),
+                    io_timeout,
+                    &cancel,
                 )
                 .await;
             }
@@ -1306,6 +1436,8 @@ async fn handle_web_connection(
             &mut stream,
             "404 Not Found",
             &json!({ "error": "not found" }),
+            io_timeout,
+            &cancel,
         )
         .await;
     }
@@ -1318,6 +1450,8 @@ async fn handle_web_connection(
                 &mut stream,
                 "403 Forbidden",
                 &json!({ "error": "OIDC proxy header rejected from untrusted peer IP" }),
+                io_timeout,
+                &cancel,
             )
             .await;
         }
@@ -1326,6 +1460,8 @@ async fn handle_web_connection(
                 &mut stream,
                 "401 Unauthorized",
                 &json!({ "error": "missing or invalid authentication credentials" }),
+                io_timeout,
+                &cancel,
             )
             .await;
         }
@@ -1353,13 +1489,14 @@ async fn handle_web_connection(
             &segments[3],
             &segments[5],
             &segments[6],
+            io_timeout,
             &cancel,
         )
         .await;
     }
 
     let (status, payload) = route_api_json(&req, &segments, &identity, &ctx, &cancel).await;
-    write_json_response(&mut stream, status, &payload).await
+    write_json_response(&mut stream, status, &payload, io_timeout, &cancel).await
 }
 
 fn cluster_allowed(cid: &ClusterId, cfg: &WebServerConfig) -> bool {
@@ -1448,6 +1585,12 @@ async fn route_api_json(
 
     // GET /api/v1/error-logs
     if req.method == "GET" && segments == ["api", "v1", "error-logs"] {
+        if !ctx.config.allowed_namespaces.is_empty() {
+            return (
+                "403 Forbidden",
+                json!({ "error": "error-logs endpoint is restricted when allowed_namespaces is set" }),
+            );
+        }
         let events = match run_backend_collect_events(
             &ctx.backend,
             CoreCommand::ListAppErrorLogs {
@@ -1472,8 +1615,18 @@ async fn route_api_json(
                 _ => None,
             })
             .unwrap_or_default();
+        let tenant_cluster_scoped = !ctx.config.allowed_clusters.is_empty();
         let safe_entries: Vec<Value> = entries
             .into_iter()
+            .filter(|e| {
+                if tenant_cluster_scoped {
+                    e.cluster_id
+                        .as_ref()
+                        .is_some_and(|cid| cluster_allowed(cid, &ctx.config))
+                } else {
+                    true
+                }
+            })
             .map(|mut e| {
                 e.message = SafetyGuard::redact_text_secrets(&e.message);
                 e.detail = e.detail.map(|d| SafetyGuard::redact_text_secrets(&d));
@@ -1695,11 +1848,13 @@ async fn route_api_json(
         )
         .await
         .unwrap_or_default();
+        let single_allowed_ns = (ctx.config.allowed_namespaces.len() == 1)
+            .then(|| ctx.config.allowed_namespaces[0].clone());
         let inc_evs = run_backend_collect_events(
             &ctx.backend,
             CoreCommand::BuildIncidents {
                 cluster_id: cid.clone(),
-                namespace: None,
+                namespace: single_allowed_ns,
             },
             cancel,
         )
@@ -1719,17 +1874,43 @@ async fn route_api_json(
             CoreEvent::ControlPlaneUpdated { health, .. } => Some(health),
             _ => None,
         });
-        let incidents = inc_evs
+        let mut incidents = inc_evs
             .into_iter()
             .find_map(|e| match e {
                 CoreEvent::IncidentsReady(list) => Some(list),
                 _ => None,
             })
             .unwrap_or_default();
-        let sanitizer = san_evs.into_iter().find_map(|e| match e {
+        let mut sanitizer = san_evs.into_iter().find_map(|e| match e {
             CoreEvent::SanitizerCompleted(rep) => Some(rep),
             _ => None,
         });
+        if !ctx.config.allowed_namespaces.is_empty() {
+            for inc in &mut incidents {
+                if inc.root_candidate.as_ref().is_some_and(|rc| {
+                    !rc.namespace
+                        .as_deref()
+                        .is_some_and(|ns| namespace_allowed(ns, &ctx.config))
+                }) {
+                    inc.root_candidate = None;
+                }
+                inc.affected_resources.retain(|k| {
+                    k.namespace
+                        .as_deref()
+                        .is_some_and(|ns| namespace_allowed(ns, &ctx.config))
+                });
+            }
+            incidents
+                .retain(|inc| inc.root_candidate.is_some() || !inc.affected_resources.is_empty());
+            if let Some(ref mut rep) = sanitizer {
+                rep.findings.retain(|f| {
+                    f.target
+                        .namespace
+                        .as_deref()
+                        .is_some_and(|ns| namespace_allowed(ns, &ctx.config))
+                });
+            }
+        }
         let effective_ro =
             ctx.config.read_only || SafetyGuard::is_effective_read_only(&cid, &app_cfg);
 
@@ -1825,6 +2006,12 @@ async fn route_api_json(
                         json!({ "error": "missing integer field `replicas`" }),
                     );
                 };
+                if replicas < 0 {
+                    return (
+                        "400 Bad Request",
+                        json!({ "error": "`replicas` must be a non-negative integer" }),
+                    );
+                }
                 CoreCommand::ScaleWorkload { key, replicas }
             }
             _ => {
@@ -1861,6 +2048,7 @@ async fn handle_sse_pod_logs(
     cluster_raw: &str,
     ns: &str,
     pod: &str,
+    io_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<(), std::io::Error> {
     let cid = ClusterId::from(cluster_raw);
@@ -1869,6 +2057,8 @@ async fn handle_sse_pod_logs(
             stream,
             "403 Forbidden",
             &json!({ "error": "cluster is not permitted by allowed_clusters" }),
+            io_timeout,
+            cancel,
         )
         .await;
     }
@@ -1877,6 +2067,8 @@ async fn handle_sse_pod_logs(
             stream,
             "403 Forbidden",
             &json!({ "error": "namespace is not permitted by allowed_namespaces" }),
+            io_timeout,
+            cancel,
         )
         .await;
     }
@@ -1891,8 +2083,8 @@ async fn handle_sse_pod_logs(
          X-Frame-Options: DENY\r\n\
          Connection: close\r\n\r\n"
     );
-    stream.write_all(sse_head.as_bytes()).await?;
-    stream.flush().await?;
+    write_all_bounded(stream, sse_head.as_bytes(), io_timeout, cancel).await?;
+    flush_bounded(stream, io_timeout, cancel).await?;
 
     let stream_id = LogStreamId::new(format!(
         "web-sse-{}",
@@ -1931,13 +2123,13 @@ async fn handle_sse_pod_logs(
     let deadline = tokio::time::sleep(WEB_SSE_MAX_DURATION);
     tokio::pin!(deadline);
 
-    loop {
+    'sse: loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => break,
-            () = &mut deadline => break,
+            () = cancel.cancelled() => break 'sse,
+            () = &mut deadline => break 'sse,
             ev = rx.recv() => {
-                let Some(event) = ev else { break; };
+                let Some(event) = ev else { break 'sse; };
                 if let CoreEvent::LogChunkReceived(chunk) = event {
                     for line in chunk.lines {
                         let safe_text = SafetyGuard::redact_text_secrets(&line.plain_text);
@@ -1948,12 +2140,12 @@ async fn handle_sse_pod_logs(
                             "text": safe_text,
                         });
                         let payload = format!("data: {frame}\n\n");
-                        if stream.write_all(payload.as_bytes()).await.is_err() {
-                            break;
+                        if write_all_bounded(stream, payload.as_bytes(), io_timeout, cancel).await.is_err() {
+                            break 'sse;
                         }
                     }
-                    if stream.flush().await.is_err() {
-                        break;
+                    if flush_bounded(stream, io_timeout, cancel).await.is_err() {
+                        break 'sse;
                     }
                 }
             }
@@ -2016,6 +2208,132 @@ fn kind_ref_for_name(raw_kind: &str) -> ResourceKindRef {
             namespaced: true,
             short_names: vec!["ing".to_owned()],
             category: ResourceCategory::Networking,
+        },
+        "statefulset" | "statefulsets" | "sts" => ResourceKindRef {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "StatefulSet".to_owned(),
+            plural: "statefulsets".to_owned(),
+            namespaced: true,
+            short_names: vec!["sts".to_owned()],
+            category: ResourceCategory::Workloads,
+        },
+        "daemonset" | "daemonsets" | "ds" => ResourceKindRef {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "DaemonSet".to_owned(),
+            plural: "daemonsets".to_owned(),
+            namespaced: true,
+            short_names: vec!["ds".to_owned()],
+            category: ResourceCategory::Workloads,
+        },
+        "replicaset" | "replicasets" | "rs" => ResourceKindRef {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            plural: "replicasets".to_owned(),
+            namespaced: true,
+            short_names: vec!["rs".to_owned()],
+            category: ResourceCategory::Workloads,
+        },
+        "job" | "jobs" => ResourceKindRef {
+            group: "batch".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Job".to_owned(),
+            plural: "jobs".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Workloads,
+        },
+        "cronjob" | "cronjobs" | "cj" => ResourceKindRef {
+            group: "batch".to_owned(),
+            version: "v1".to_owned(),
+            kind: "CronJob".to_owned(),
+            plural: "cronjobs".to_owned(),
+            namespaced: true,
+            short_names: vec!["cj".to_owned()],
+            category: ResourceCategory::Workloads,
+        },
+        "role" | "roles" => ResourceKindRef {
+            group: "rbac.authorization.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Role".to_owned(),
+            plural: "roles".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Rbac,
+        },
+        "rolebinding" | "rolebindings" => ResourceKindRef {
+            group: "rbac.authorization.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "RoleBinding".to_owned(),
+            plural: "rolebindings".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Rbac,
+        },
+        "clusterrole" | "clusterroles" => ResourceKindRef {
+            group: "rbac.authorization.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ClusterRole".to_owned(),
+            plural: "clusterroles".to_owned(),
+            namespaced: false,
+            short_names: Vec::new(),
+            category: ResourceCategory::Rbac,
+        },
+        "clusterrolebinding" | "clusterrolebindings" => ResourceKindRef {
+            group: "rbac.authorization.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ClusterRoleBinding".to_owned(),
+            plural: "clusterrolebindings".to_owned(),
+            namespaced: false,
+            short_names: Vec::new(),
+            category: ResourceCategory::Rbac,
+        },
+        "namespace" | "namespaces" | "ns" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Namespace".to_owned(),
+            plural: "namespaces".to_owned(),
+            namespaced: false,
+            short_names: vec!["ns".to_owned()],
+            category: ResourceCategory::Cluster,
+        },
+        "serviceaccount" | "serviceaccounts" | "sa" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ServiceAccount".to_owned(),
+            plural: "serviceaccounts".to_owned(),
+            namespaced: true,
+            short_names: vec!["sa".to_owned()],
+            category: ResourceCategory::Rbac,
+        },
+        "persistentvolumeclaim" | "persistentvolumeclaims" | "pvc" => ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "PersistentVolumeClaim".to_owned(),
+            plural: "persistentvolumeclaims".to_owned(),
+            namespaced: true,
+            short_names: vec!["pvc".to_owned()],
+            category: ResourceCategory::Storage,
+        },
+        "networkpolicy" | "networkpolicies" | "netpol" => ResourceKindRef {
+            group: "networking.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "NetworkPolicy".to_owned(),
+            plural: "networkpolicies".to_owned(),
+            namespaced: true,
+            short_names: vec!["netpol".to_owned()],
+            category: ResourceCategory::Networking,
+        },
+        "horizontalpodautoscaler" | "horizontalpodautoscalers" | "hpa" => ResourceKindRef {
+            group: "autoscaling".to_owned(),
+            version: "v2".to_owned(),
+            kind: "HorizontalPodAutoscaler".to_owned(),
+            plural: "horizontalpodautoscalers".to_owned(),
+            namespaced: true,
+            short_names: vec!["hpa".to_owned()],
+            category: ResourceCategory::Workloads,
         },
         other => ResourceKindRef {
             group: String::new(),
@@ -2211,6 +2529,210 @@ mod tests {
         )
         .await;
         assert!(ro_post.starts_with("HTTP/1.1 403 Forbidden"), "{ro_post}");
+
+        // 5. DR-13: Cross-port and cross-scheme Origin rejected with 403, exact same origin allowed.
+        let cross_port = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://127.0.0.1:3000\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            cross_port.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-port Origin must be rejected: {cross_port}"
+        );
+        let cross_scheme = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://{addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            cross_scheme.starts_with("HTTP/1.1 403 Forbidden"),
+            "cross-scheme Origin must be rejected: {cross_scheme}"
+        );
+        let same_origin = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            same_origin.starts_with("HTTP/1.1 200 OK"),
+            "exact same-origin must succeed: {same_origin}"
+        );
+
+        // 6. DR-13: Duplicate Host or Content-Length rejected with 400 Bad Request.
+        let dup_host = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters HTTP/1.1\r\nHost: {addr}\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            dup_host.starts_with("HTTP/1.1 400 Bad Request"),
+            "duplicate Host must return 400: {dup_host}"
+        );
+        let dup_cl = send_http(
+            &addr,
+            &format!(
+                "POST /api/v1/clusters/dev-local/actions/restart HTTP/1.1\r\nHost: {addr}\r\nContent-Length: 2\r\nContent-Length: 2\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n{{}}"
+            ),
+        )
+        .await;
+        assert!(
+            dup_cl.starts_with("HTTP/1.1 400 Bad Request"),
+            "duplicate Content-Length must return 400: {dup_cl}"
+        );
+
+        server.stop_async().await;
+    }
+
+    #[test]
+    fn dr08_and_dr37_bearer_or_oidc_weak_token_and_kind_ref_mappings() {
+        // DR-08: BearerOrOidcProxy with allow_remote=true must reject short auth_token even when OIDC is configured.
+        let weak_hybrid = WebServerConfig {
+            bind_address: "0.0.0.0:8787".to_owned(),
+            allow_remote: true,
+            auth_mode: WebAuthMode::BearerOrOidcProxy,
+            auth_token: Some(RedactedSecret::new("short")),
+            oidc_user_header: Some("X-Forwarded-User".to_owned()),
+            trusted_proxy_cidrs: vec!["127.0.0.1/32".to_owned()],
+            ..WebServerConfig::default()
+        };
+        assert!(validate_web_server_config(&weak_hybrid).is_err());
+
+        // DR-08: BearerOrOidcProxy with allow_remote=true and None auth_token + valid OIDC succeeds.
+        let oidc_only_hybrid = WebServerConfig {
+            auth_token: None,
+            ..weak_hybrid
+        };
+        assert!(validate_web_server_config(&oidc_only_hybrid).is_ok());
+
+        // DR-37: apps/v1, batch/v1, and rbac.authorization.k8s.io/v1 mappings in kind_ref_for_name.
+        let sts = super::kind_ref_for_name("StatefulSet");
+        assert_eq!(sts.group, "apps");
+        assert_eq!(sts.version, "v1");
+        assert_eq!(sts.plural, "statefulsets");
+        let ds = super::kind_ref_for_name("DaemonSet");
+        assert_eq!(ds.group, "apps");
+        let job = super::kind_ref_for_name("Job");
+        assert_eq!(job.group, "batch");
+        let cj = super::kind_ref_for_name("CronJob");
+        assert_eq!(cj.group, "batch");
+        let cr = super::kind_ref_for_name("ClusterRole");
+        assert_eq!(cr.group, "rbac.authorization.k8s.io");
+        assert!(!cr.namespaced);
+    }
+
+    #[tokio::test]
+    async fn dr08_and_dr37_tenant_scoping_and_negative_replicas_rejection() {
+        use crate::CoreBackend;
+        use clustivo_types::{
+            AppErrorLogEntry, AppErrorLogOrigin, AppErrorSeverity, AppErrorSource, ClusterId,
+            CoreCommand,
+        };
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        let backend = Arc::new(MockCoreBackend::new());
+        // Record two error logs: one for allowed cluster `dev-local` and one for `prod-cluster`.
+        for (cid, msg) in [
+            ("dev-local", "dev error"),
+            ("prod-cluster", "prod secret error"),
+        ] {
+            let (tx, _rx) = mpsc::channel(8);
+            backend
+                .execute(
+                    CoreCommand::RecordAppErrorLog {
+                        entry: AppErrorLogEntry {
+                            id: 0,
+                            timestamp_epoch_ms: 1_750_000_000_000,
+                            severity: AppErrorSeverity::Error,
+                            source: AppErrorSource::Core,
+                            target: "test".to_owned(),
+                            error_kind: None,
+                            error_code: None,
+                            os_errno: None,
+                            cluster_id: Some(ClusterId::new(cid)),
+                            message: msg.to_owned(),
+                            detail: None,
+                            callsite: None,
+                            thread_name: None,
+                            span_trace: Vec::new(),
+                            session_id: None,
+                            app_version: None,
+                            schema_version: None,
+                            origin: AppErrorLogOrigin::Live,
+                            occurrence_count: 1,
+                            first_seen_epoch_ms: None,
+                            last_seen_epoch_ms: None,
+                        },
+                    },
+                    tx,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+        }
+
+        let server = WebConsoleServer::new();
+        let state = server
+            .start(
+                WebServerConfig {
+                    enabled: true,
+                    bind_address: "127.0.0.1:0".to_owned(),
+                    allow_remote: false,
+                    read_only: false,
+                    auth_mode: WebAuthMode::BearerToken,
+                    allowed_clusters: vec![ClusterId::new("dev-local")],
+                    ..WebServerConfig::default()
+                },
+                backend.clone(),
+            )
+            .await
+            .unwrap();
+        let addr = state.bind_address.clone();
+        let token = server.active_auth_token().unwrap();
+
+        async fn send_http(addr: &str, raw: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // DR-08: error-logs must filter out prod-cluster when allowed_clusters = [dev-local].
+        let logs = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/error-logs HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(logs.starts_with("HTTP/1.1 200 OK"), "{logs}");
+        assert!(logs.contains("dev error"), "{logs}");
+        assert!(!logs.contains("prod secret error"), "{logs}");
+
+        // DR-37: negative replicas must be rejected with 400 Bad Request.
+        let neg_body = r#"{"namespace":"default","name":"web","kind":"Deployment","replicas":-5}"#;
+        let neg_resp = send_http(
+            &addr,
+            &format!(
+                "POST /api/v1/clusters/dev-local/actions/scale HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nX-Clustivo-CSRF: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{neg_body}",
+                neg_body.len()
+            ),
+        )
+        .await;
+        assert!(
+            neg_resp.starts_with("HTTP/1.1 400 Bad Request"),
+            "negative replicas must return 400: {neg_resp}"
+        );
 
         server.stop_async().await;
     }

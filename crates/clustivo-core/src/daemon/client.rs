@@ -5,7 +5,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock, Weak};
+use std::sync::{Arc, Mutex as StdMutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -1025,7 +1025,7 @@ impl DaemonSessionManager {
     }
 
     fn spawn_connection_tasks(
-        self: &Arc<Self>,
+        &self,
         stream: DaemonStream,
         daemon_pid: u32,
         daemon_endpoint: String,
@@ -1091,7 +1091,7 @@ impl DaemonSessionManager {
         let reader_closed = closed.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_push_tx = self.push_tx.clone();
-        let weak_mgr: Weak<DaemonSessionManager> = Arc::downgrade(self);
+        let weak_slot = Arc::downgrade(&self.slot);
         tokio::spawn(async move {
             let mut reader = BufReader::new(read_half);
             let close_reason = loop {
@@ -1123,20 +1123,15 @@ impl DaemonSessionManager {
                     );
                 }
             }
-            if let Some(mgr) = weak_mgr.upgrade() {
-                mgr.on_connection_dropped(generation);
+            if let Some(slot) = weak_slot.upgrade()
+                && let Ok(mut guard) = slot.write()
+                && matches!(&*guard, ConnectionSlot::Connected(c) if c.generation == generation)
+            {
+                *guard = ConnectionSlot::Disconnected;
             }
         });
 
         conn
-    }
-
-    fn on_connection_dropped(&self, generation: u64) {
-        if let Ok(mut guard) = self.slot.write()
-            && matches!(&*guard, ConnectionSlot::Connected(c) if c.generation == generation)
-        {
-            *guard = ConnectionSlot::Disconnected;
-        }
     }
 
     fn current_connected(&self) -> Option<Arc<DaemonConnection>> {
@@ -1542,6 +1537,7 @@ impl DaemonControl for DaemonSessionManager {
     }
 
     async fn restart_daemon(&self) -> Result<DaemonStatusInfo, AppError> {
+        let _exec_guard = self.reconnect_exec_lock.lock().await;
         let endpoint = self.config.endpoint.clone();
         let _outcome = prepare_daemon_for_self_update_endpoint(&endpoint, true).await?;
         if let Ok(mut throttle) = self.throttle.lock() {
@@ -1556,90 +1552,34 @@ impl DaemonControl for DaemonSessionManager {
             *cfg = hs.config.clone();
         }
         self.last_daemon_pid.store(pid, Ordering::SeqCst);
-        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
-        let (read_half, mut write_half) = tokio::io::split(hs.stream);
-        let (write_tx, mut write_rx) = mpsc::channel::<OutboundClientFrame>(256);
-        let pending: Arc<Mutex<HashMap<u64, PendingRequest>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let closed = self.backend_shutdown.child_token();
-        let conn = Arc::new(DaemonConnection {
-            generation,
-            daemon_pid: pid,
-            daemon_endpoint: ep_str,
-            next_req_id: AtomicU64::new(1),
-            write_tx,
-            pending: Arc::clone(&pending),
-            closed: closed.clone(),
-        });
-        let writer_closed = closed.clone();
-        let writer_pending = Arc::clone(&pending);
-        tokio::spawn(async move {
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    () = writer_closed.cancelled() => break,
-                    item = write_rx.recv() => item,
-                };
-                let Some(outbound) = next else {
-                    break;
-                };
-                let req_id_opt = outbound.frame.req_id();
-                if let Some(flag) = &outbound.dispatched_to_socket {
-                    flag.store(true, Ordering::SeqCst);
-                }
-                match write_frame_typed(&mut write_half, &outbound.frame).await {
-                    Ok(()) => {}
-                    Err(FrameWriteError::RejectedBeforeWrite(reason)) => {
-                        if let Some(req_id) = req_id_opt
-                            && let Some(entry) = writer_pending.lock().await.remove(&req_id)
-                        {
-                            fail_pending_entry(
-                                entry,
-                                PendingTerminalError::RejectedBeforeWrite(reason),
-                            );
-                        }
-                    }
-                    Err(FrameWriteError::Transport(_)) => {
-                        writer_closed.cancel();
-                        break;
-                    }
-                }
-            }
-            drop(write_half.shutdown().await);
-        });
-        let reader_closed = closed.clone();
-        let reader_pending = Arc::clone(&pending);
-        let reader_push_tx = self.push_tx.clone();
-        tokio::spawn(async move {
-            let mut reader = BufReader::new(read_half);
-            loop {
-                let res = tokio::select! {
-                    biased;
-                    () = reader_closed.cancelled() => break,
-                    frame = read_frame::<_, ServerFrame>(&mut reader) => frame,
-                };
-                match res {
-                    Ok(Some(frame)) => {
-                        dispatch_server_frame(frame, &reader_pending, &reader_push_tx).await;
-                    }
-                    Ok(None) | Err(_) => break,
-                }
-            }
-            reader_closed.cancel();
-            let mut map = reader_pending.lock().await;
-            for (_, entry) in map.drain() {
-                fail_pending_entry(
-                    entry,
-                    PendingTerminalError::ConnectionLost("daemon IPC closed".to_owned()),
-                );
-            }
-        });
+        let conn = self.spawn_connection_tasks(hs.stream, pid, ep_str);
         if let Ok(mut slot) = self.slot.write() {
             if let ConnectionSlot::Connected(prev) = &*slot {
                 prev.closed.cancel();
             }
-            *slot = ConnectionSlot::Connected(conn);
+            *slot = ConnectionSlot::Connected(Arc::clone(&conn));
         }
+        if let Ok(mut throttle) = self.throttle.lock() {
+            throttle.record_success(Instant::now(), false);
+        }
+        // Re-subscribe active Pub/Sub topics on the replacement connection (`DR-14`).
+        let topics = self
+            .subscribed_topics
+            .read()
+            .map(|g| *g)
+            .unwrap_or(DaemonTopicSet::EMPTY);
+        if !topics.is_empty() {
+            let req_id = conn.alloc_req_id();
+            drop(
+                conn.write_tx
+                    .send(OutboundClientFrame {
+                        frame: ClientFrame::SubscribeEvents { req_id, topics },
+                        dispatched_to_socket: None,
+                    })
+                    .await,
+            );
+        }
+        drop(_exec_guard);
         self.daemon_status().await
     }
 
@@ -2116,8 +2056,8 @@ impl CoreBackend for DaemonCoreBackend {
             }
             CoreCommand::StopDaemon => {
                 let endpoint = self.session.config.endpoint.clone();
-                self.session.mark_explicit_shutdown();
                 let _outcome = prepare_daemon_for_self_update_endpoint(&endpoint, false).await?;
+                self.session.mark_explicit_shutdown();
                 let stopped = self.session.standalone_status_snapshot();
                 drop(events.send(CoreEvent::DaemonStatusUpdated(stopped)).await);
                 return Ok(());
@@ -2468,6 +2408,26 @@ pub async fn prepare_daemon_for_self_update_endpoint(
     endpoint: &DaemonEndpoint,
     force: bool,
 ) -> Result<DaemonUpdatePrepOutcome, AppError> {
+    let (outcome, _, _) =
+        prepare_daemon_for_self_update_endpoint_with_counts(endpoint, force).await?;
+    Ok(outcome)
+}
+
+/// Resolves the daemon endpoint for `paths`, queries active daemon session counts before
+/// teardown (preserving `active_sessions_warning` for standalone `RealCoreBackend`), stops the
+/// daemon cleanly, and returns `(outcome, active_terminals, active_tunnels)` (`DR-06`).
+pub(crate) async fn prepare_daemon_for_self_update_with_session_counts(
+    paths: &StandardPaths,
+    force: bool,
+) -> Result<(DaemonUpdatePrepOutcome, usize, usize), AppError> {
+    let endpoint = resolve_daemon_endpoint(paths)?;
+    prepare_daemon_for_self_update_endpoint_with_counts(&endpoint, force).await
+}
+
+async fn prepare_daemon_for_self_update_endpoint_with_counts(
+    endpoint: &DaemonEndpoint,
+    force: bool,
+) -> Result<(DaemonUpdatePrepOutcome, usize, usize), AppError> {
     let hs = match tokio::time::timeout(
         Duration::from_secs(3),
         connect_and_handshake(endpoint, DaemonClientKind::Cli, build_id(), true),
@@ -2479,12 +2439,12 @@ pub async fn prepare_daemon_for_self_update_endpoint(
             if is_connect_missing_or_refused(&io_err) =>
         {
             remove_stale_socket_if_dead(endpoint);
-            return Ok(DaemonUpdatePrepOutcome::NotRunning);
+            return Ok((DaemonUpdatePrepOutcome::NotRunning, 0, 0));
         }
         Ok(Err(HandshakeAttemptError::Transport(io_err))) => {
             if force {
                 remove_stale_socket_if_dead(endpoint);
-                return Ok(DaemonUpdatePrepOutcome::NotRunning);
+                return Ok((DaemonUpdatePrepOutcome::NotRunning, 0, 0));
             }
             return Err(AppError::new(ErrorKind::Network, io_err.to_string()));
         }
@@ -2500,21 +2460,21 @@ pub async fn prepare_daemon_for_self_update_endpoint(
                     .await?;
                 }
                 remove_stale_socket_if_dead(endpoint);
-                return Ok(DaemonUpdatePrepOutcome::ForceStopped { pid });
+                return Ok((DaemonUpdatePrepOutcome::ForceStopped { pid }, 0, 0));
             }
             return Err(AppError::unsupported(reason));
         }
         Ok(Err(HandshakeAttemptError::Protocol(err))) => {
             if force {
                 remove_stale_socket_if_dead(endpoint);
-                return Ok(DaemonUpdatePrepOutcome::NotRunning);
+                return Ok((DaemonUpdatePrepOutcome::NotRunning, 0, 0));
             }
             return Err(err);
         }
         Err(_) => {
             if force {
                 remove_stale_socket_if_dead(endpoint);
-                return Ok(DaemonUpdatePrepOutcome::NotRunning);
+                return Ok((DaemonUpdatePrepOutcome::NotRunning, 0, 0));
             }
             return Err(AppError::new(
                 ErrorKind::Network,
@@ -2528,14 +2488,31 @@ pub async fn prepare_daemon_for_self_update_endpoint(
     cfg.auto_spawn = false;
     let client = DaemonCoreBackend::from_handshake(cfg, build_id().to_owned(), hs);
 
+    let status_timeout = if force {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_secs(2)
+    };
+    let status_opt = tokio::time::timeout(status_timeout, client.daemon_status())
+        .await
+        .ok()
+        .and_then(Result::ok);
+
+    let (active_terms, active_tunnels) = status_opt.as_ref().map_or((0, 0), |status| {
+        (
+            status.active_terminals,
+            status.active_port_forwards + status.active_ssh_tunnels,
+        )
+    });
+
     if !force
-        && let Ok(Ok(status)) =
-            tokio::time::timeout(Duration::from_secs(2), client.daemon_status()).await
+        && let Some(ref status) = status_opt
         && (status.active_commands > 0
             || status.active_port_forwards > 0
             || status.active_ssh_tunnels > 0
             || status.active_terminals > 0)
     {
+        client.shutdown().await;
         return Err(daemon_busy_error(format!(
             "daemon has active sessions (commands={}, port_forwards={}, ssh_tunnels={}, terminals={})",
             status.active_commands,
@@ -2557,13 +2534,20 @@ pub async fn prepare_daemon_for_self_update_endpoint(
                 Duration::from_secs(6)
             };
             ensure_daemon_pid_stopped(Some(endpoint), pid, wait_timeout, force).await?;
-            Ok(if force {
-                DaemonUpdatePrepOutcome::ForceStopped { pid }
-            } else {
-                DaemonUpdatePrepOutcome::StoppedGracefully { pid }
-            })
+            Ok((
+                if force {
+                    DaemonUpdatePrepOutcome::ForceStopped { pid }
+                } else {
+                    DaemonUpdatePrepOutcome::StoppedGracefully { pid }
+                },
+                active_terms,
+                active_tunnels,
+            ))
         }
-        Ok(Ok((false, reason))) => Err(daemon_busy_error(reason)),
+        Ok(Ok((false, reason))) => {
+            client.shutdown().await;
+            Err(daemon_busy_error(reason))
+        }
         Ok(Err(_)) | Err(_) => {
             client.shutdown().await;
             drop(client);
@@ -2573,11 +2557,15 @@ pub async fn prepare_daemon_for_self_update_endpoint(
                 Duration::from_secs(5)
             };
             ensure_daemon_pid_stopped(Some(endpoint), pid, wait_timeout, force).await?;
-            Ok(if force {
-                DaemonUpdatePrepOutcome::ForceStopped { pid }
-            } else {
-                DaemonUpdatePrepOutcome::StoppedGracefully { pid }
-            })
+            Ok((
+                if force {
+                    DaemonUpdatePrepOutcome::ForceStopped { pid }
+                } else {
+                    DaemonUpdatePrepOutcome::StoppedGracefully { pid }
+                },
+                active_terms,
+                active_tunnels,
+            ))
         }
     }
 }

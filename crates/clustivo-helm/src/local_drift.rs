@@ -145,10 +145,14 @@ pub struct RenderedLocalManifests {
     pub warnings: Vec<String>,
 }
 
-/// Builds explicit argument vector for `kustomize build <dir>`.
+/// Builds explicit argument vector for `kustomize build -- <dir>` (`DR-28`).
 #[must_use]
 pub fn build_kustomize_build_args(dir: &Path) -> Vec<String> {
-    vec!["build".to_owned(), dir.display().to_string()]
+    vec![
+        "build".to_owned(),
+        "--".to_owned(),
+        dir.display().to_string(),
+    ]
 }
 
 /// Renders a local directory (Helm chart, Kustomize overlay, or plain YAML files) safely without

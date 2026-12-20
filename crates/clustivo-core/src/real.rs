@@ -495,6 +495,10 @@ impl RealCoreBackend {
         self.break_glass_gen_seq.fetch_add(1, Ordering::AcqRel) + 1
     }
 
+    pub(crate) fn config_arc(&self) -> Arc<RwLock<AppConfig>> {
+        Arc::clone(&self.config)
+    }
+
     pub(crate) fn event_observer_arc(&self) -> Arc<RwLock<Option<EventObserverCallback>>> {
         Arc::clone(&self.event_observer)
     }
@@ -564,9 +568,10 @@ impl RealCoreBackend {
         }
         let active = self.break_glass.active_states(now_ms);
         let ev = CoreEvent::BreakGlassStateUpdated(active);
-        self.notify_event_observer(&ev);
         if let Some(tx) = events {
             drop(tx.send(ev).await);
+        } else {
+            self.notify_event_observer(&ev);
         }
     }
 
@@ -2725,9 +2730,11 @@ impl RealCoreBackend {
 
     async fn handle_save_config(
         &self,
-        next_cfg: AppConfig,
+        mut next_cfg: AppConfig,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        // Never persist plaintext web server bearer tokens to config.toml or retain them in AppConfig (`DR-10`).
+        next_cfg.web_server.auth_token = None;
         let prev_cfg = self.config();
         let kubeconfig_paths_changed = prev_cfg.kubeconfig_paths != next_cfg.kubeconfig_paths;
         let paths = self.paths.clone();
@@ -4356,8 +4363,18 @@ impl RealCoreBackend {
                 Ok(())
             }
             CoreCommand::ApplyStagedUpdate => {
-                let active_terms = self.term_cancels.read().map(|g| g.len()).unwrap_or(0);
-                let active_pfs = self.pf_cancels.read().map(|g| g.len()).unwrap_or(0);
+                let mut active_terms = self.term_cancels.read().map(|g| g.len()).unwrap_or(0);
+                let mut active_pfs = self.pf_cancels.read().map(|g| g.len()).unwrap_or(0);
+                if !self.is_daemon_mode() {
+                    let (_outcome, daemon_terms, daemon_tunnels) =
+                        crate::daemon::prepare_daemon_for_self_update_with_session_counts(
+                            &self.paths,
+                            true,
+                        )
+                        .await?;
+                    active_terms = active_terms.saturating_add(daemon_terms);
+                    active_pfs = active_pfs.saturating_add(daemon_tunnels);
+                }
                 let updater = Arc::clone(&self.updater);
                 let paths = self.paths.clone();
                 let (handoff_path, active_sessions_warning) =

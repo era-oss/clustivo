@@ -22,9 +22,14 @@ pub const UPDATE_HANDOFF_FILENAME: &str = "update_handoff.json";
 /// Maximum duration waiting for `parent_pid` to exit gracefully before escalating signals.
 pub const DEFAULT_PARENT_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Post-launch crash watchdog duration (`3 seconds`): non-zero exits inside this window trigger
-/// automatic `.old` rollback.
+/// Post-launch crash watchdog duration for direct binary relaunches (`3 seconds`): non-zero exits
+/// inside this window trigger automatic `.old` rollback.
 pub const DEFAULT_CRASH_WATCHDOG_DURATION: Duration = Duration::from_secs(3);
+
+/// Post-launch confirmation watchdog duration for macOS `.app` bundle relaunches via
+/// `/usr/bin/open -n` (`15 seconds`), comfortably exceeding [`POST_UPDATE_LOCK_RETRY_MAX`] (`5s`)
+/// and LaunchServices/Gatekeeper cold-start latency (`DR-46`).
+pub const DEFAULT_MACOS_APP_WATCHDOG_DURATION: Duration = Duration::from_secs(15);
 
 /// Single-instance lock retry budget for normal launches (`3 seconds`).
 pub const NORMAL_LAUNCH_LOCK_RETRY_MAX: Duration = Duration::from_secs(3);
@@ -492,14 +497,12 @@ pub fn run_staged_update_trampoline_with_options(
     let launched_pid = Some(child.id());
 
     let is_macos_bundle = cfg!(target_os = "macos") && is_macos_app_bundle_path(&relaunch_exe);
+    let effective_watchdog =
+        effective_relaunch_watchdog_duration(is_macos_bundle, opts.crash_watchdog_duration);
     let verdict = if is_macos_bundle {
-        monitor_macos_app_relaunch_watchdog(
-            manifest_path,
-            &mut child,
-            opts.crash_watchdog_duration,
-        )?
+        monitor_macos_app_relaunch_watchdog(manifest_path, &mut child, effective_watchdog)?
     } else {
-        monitor_post_launch_watchdog(&mut child, opts.crash_watchdog_duration)?
+        monitor_post_launch_watchdog(&mut child, effective_watchdog)?
     };
     match verdict {
         WatchdogVerdict::Healthy => {
@@ -515,7 +518,7 @@ pub fn run_staged_update_trampoline_with_options(
                     detail: format!(
                         "updated target `{}` confirmed clean startup within {}ms watchdog",
                         relaunch_exe.display(),
-                        opts.crash_watchdog_duration.as_millis()
+                        effective_watchdog.as_millis()
                     ),
                 });
             }
@@ -528,7 +531,7 @@ pub fn run_staged_update_trampoline_with_options(
                 detail: format!(
                     "updated binary `{}` passed {}ms post-launch watchdog",
                     relaunch_exe.display(),
-                    opts.crash_watchdog_duration.as_millis()
+                    effective_watchdog.as_millis()
                 ),
             })
         }
@@ -1078,6 +1081,19 @@ fn is_macos_app_bundle_path(path: &Path) -> bool {
         .trim_end_matches('/')
         .to_ascii_lowercase()
         .ends_with(".app")
+}
+
+/// Resolves the effective relaunch watchdog budget: macOS `.app` bundle relaunches using the
+/// default 3-second [`DEFAULT_CRASH_WATCHDOG_DURATION`] are widened to
+/// [`DEFAULT_MACOS_APP_WATCHDOG_DURATION`] (`15s`), while direct binary relaunches keep `3s`
+/// and explicit caller overrides (e.g., short durations in tests) are preserved verbatim.
+#[must_use]
+fn effective_relaunch_watchdog_duration(is_macos_bundle: bool, configured: Duration) -> Duration {
+    if is_macos_bundle && configured == DEFAULT_CRASH_WATCHDOG_DURATION {
+        DEFAULT_MACOS_APP_WATCHDOG_DURATION
+    } else {
+        configured
+    }
 }
 
 /// Post-launch watchdog for macOS `.app` bundle relaunches via `/usr/bin/open -n` (`T1-01`).
@@ -2136,6 +2152,31 @@ fn main() {{
         let err = ensure_trampoline_not_target_exe(&target_exe, &target_exe)
             .expect_err("self-locked target_exe must be rejected");
         assert!(err.message.contains("stage_trampoline_copy"));
+    }
+
+    #[test]
+    fn macos_app_default_watchdog_budget_is_15s_while_binary_stays_3s() {
+        assert_eq!(DEFAULT_CRASH_WATCHDOG_DURATION, Duration::from_secs(3));
+        assert_eq!(DEFAULT_MACOS_APP_WATCHDOG_DURATION, Duration::from_secs(15));
+        assert!(DEFAULT_MACOS_APP_WATCHDOG_DURATION > POST_UPDATE_LOCK_RETRY_MAX);
+
+        assert_eq!(
+            effective_relaunch_watchdog_duration(true, DEFAULT_CRASH_WATCHDOG_DURATION),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            effective_relaunch_watchdog_duration(false, DEFAULT_CRASH_WATCHDOG_DURATION),
+            Duration::from_secs(3)
+        );
+        // Explicit caller overrides (e.g. fast tests or zero-duration bypass) remain untouched.
+        assert_eq!(
+            effective_relaunch_watchdog_duration(true, Duration::from_millis(80)),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            effective_relaunch_watchdog_duration(true, Duration::ZERO),
+            Duration::ZERO
+        );
     }
 
     #[cfg(unix)]

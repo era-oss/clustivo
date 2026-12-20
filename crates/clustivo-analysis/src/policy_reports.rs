@@ -115,7 +115,11 @@ pub fn parse_policy_reports_in_namespace(
                 &mut detected_sources,
             );
             let include_summary_counts = ns_filter.is_none_or(|req_ns| {
-                report_ns == Some(req_ns) || json_str(raw, &["scope", "namespace"]) == Some(req_ns)
+                report_ns == Some(req_ns)
+                    || json_str(raw, &["scope", "namespace"]) == Some(req_ns)
+                    || (json_str(raw, &["scope", "kind"])
+                        .is_some_and(|k| k.eq_ignore_ascii_case("Namespace"))
+                        && json_str(raw, &["scope", "name"]) == Some(req_ns))
             });
             if include_summary_counts {
                 summary_pass = summary_pass.saturating_add(extra_counts.0);
@@ -128,7 +132,12 @@ pub fn parse_policy_reports_in_namespace(
     }
 
     if let Some(req_ns) = ns_filter {
-        findings.retain(|f| f.target.as_ref().and_then(|t| t.namespace.as_deref()) == Some(req_ns));
+        findings.retain(|f| {
+            f.target.as_ref().is_some_and(|t| {
+                t.namespace.as_deref() == Some(req_ns)
+                    || (t.kind.kind.eq_ignore_ascii_case("Namespace") && t.name == req_ns)
+            })
+        });
     }
 
     // Tally counts from parsed findings + summary-only reports.
@@ -532,8 +541,8 @@ fn parse_wgpolicy_timestamp(val: &Value) -> Option<i64> {
         return secs.checked_mul(1_000)?.checked_add(millis);
     }
     if let Some(n) = val.as_i64() {
-        // Distinguish seconds (~1.7e9) from milliseconds (~1.7e12).
-        return if n.abs() < 100_000_000_000 {
+        // Distinguish seconds (~1.7e9) from milliseconds (~1.7e12) without overflowing on `i64::MIN` (`DR-36`).
+        return if n.unsigned_abs() < 100_000_000_000 {
             n.checked_mul(1_000)
         } else {
             Some(n)

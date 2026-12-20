@@ -2031,8 +2031,23 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
             .any(|e| matches!(e, CoreEvent::BreakGlassStateUpdated(s) if s.len() == 1))
     );
 
-    // F-20.2 Orphan delete on unlocked Prod: must require confirmation, write 0o600 backup bundle,
-    // and record SQLite audit entry!
+    // F-20.2 Orphan delete on unlocked Prod: must require confirmation, write 0o600 backup bundle
+    // from live object data (`DR-11`), and record SQLite audit entry!
+    server.upsert_object(
+        "/api/v1/configmaps",
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "orphan-cm",
+                "namespace": "default",
+                "uid": "cm-1"
+            },
+            "data": {
+                "owner": "platform-team"
+            }
+        }),
+    );
     let cm_key = ObjectKey {
         cluster_id: cid.clone(),
         kind: ResourceKindRef {
@@ -2080,6 +2095,11 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
         })
         .expect("expected OrphanedResourcesDeleted");
     assert!(backup_path.is_file(), "backup bundle must exist on disk");
+    let backup_yaml = std::fs::read_to_string(&backup_path).unwrap();
+    assert!(
+        backup_yaml.contains("platform-team"),
+        "DR-11: backup bundle must contain live ConfigMap data, got:\n{backup_yaml}"
+    );
 
     // Relock cluster and verify dual audit trail (`break_glass_unlock` + `break_glass_revoke` + `delete_orphaned_resources`).
     let (res, _) = run_cmd(
@@ -2467,5 +2487,241 @@ fn t3_13_compute_used_by_refs_covers_sa_env_projected_pull_secrets_and_ingress_t
     assert_eq!(
         clustivo_core::format_rfc3339_utc(1_766_100_000_000),
         "2025-12-18T23:20:00Z"
+    );
+}
+
+#[tokio::test]
+async fn delta_review_dr01_dr02_dr10_dr11_dr17_backend_security_regressions() {
+    // 1. DR-01: Cross-cluster orphan deletion rejected in SafetyGuard before any backup/delete.
+    let dev_cid = ClusterId::new("dev-cluster");
+    let prod_cid = ClusterId::new("prod-cluster");
+    let prod_cm_key = ObjectKey {
+        cluster_id: prod_cid.clone(),
+        kind: ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+            plural: "configmaps".to_owned(),
+            namespaced: true,
+            short_names: vec!["cm".to_owned()],
+            category: ResourceCategory::Config,
+        },
+        namespace: Some("default".to_owned()),
+        name: "prod-config".to_owned(),
+        uid: ResourceUid::from("uid-prod-cm"),
+    };
+    let cross_cluster_cmd = CoreCommand::DeleteOrphanedResources {
+        cluster_id: dev_cid.clone(),
+        keys: vec![prod_cm_key],
+        confirmation_name: Some(dev_cid.0.clone()),
+    };
+    let cfg_unlocked = AppConfig::default();
+    assert_eq!(
+        SafetyGuard::check_command(&cross_cluster_cmd, &cfg_unlocked)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Validation,
+        "DR-01: cross-cluster DeleteOrphanedResources must fail validation in SafetyGuard"
+    );
+
+    // 2. DR-02: VCluster mutating actions are unconditionally classified as mutations even when
+    // host_cluster_id is None, blocked under global_read_only, and fail validation without host_cluster_id.
+    let vcluster_no_host = CoreCommand::RunLocalClusterAction(LocalClusterActionSpec {
+        provider: LocalClusterProvider::VCluster,
+        action: LocalClusterActionKind::Create,
+        cluster_name: "tenant-vc".to_owned(),
+        host_cluster_id: None,
+        ..LocalClusterActionSpec::default()
+    });
+    assert!(vcluster_no_host.is_cluster_mutation());
+    assert!(MutationAction::from_command(&vcluster_no_host).is_some());
+    let global_ro_cfg = AppConfig {
+        global_read_only: true,
+        ..AppConfig::default()
+    };
+    assert_eq!(
+        SafetyGuard::check_command(&vcluster_no_host, &global_ro_cfg)
+            .unwrap_err()
+            .kind,
+        ErrorKind::ReadOnlyBlocked
+    );
+    assert_eq!(
+        SafetyGuard::check_command(&vcluster_no_host, &cfg_unlocked)
+            .unwrap_err()
+            .kind,
+        ErrorKind::Validation
+    );
+
+    // 3. DR-10: StartWebServer IPC serialization preserves auth_token while SaveConfig strips it from config.toml.
+    let secret_tok = "super-secret-web-bearer-token-24chars";
+    let start_cmd = CoreCommand::StartWebServer(WebServerConfig {
+        auth_token: Some(RedactedSecret::new(secret_tok)),
+        ..WebServerConfig::default()
+    });
+    let ipc_json = serde_json::to_string(&start_cmd).unwrap();
+    let decoded: CoreCommand = serde_json::from_str(&ipc_json).unwrap();
+    match decoded {
+        CoreCommand::StartWebServer(cfg) => {
+            assert_eq!(
+                cfg.auth_token.as_ref().map(RedactedSecret::expose_secret),
+                Some(secret_tok),
+                "DR-10: StartWebServer IPC must preserve auth_token"
+            );
+        }
+        other => panic!("unexpected decoded command: {other:?}"),
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let server = FakeKubeServer::start().await.unwrap();
+    let kc_path = tmp.path().join("kubeconfig.yaml");
+    server.write_kubeconfig(&kc_path, "dev-dr11").unwrap();
+    let mut initial_cfg = AppConfig {
+        kubeconfig_paths: vec![kc_path.to_string_lossy().into_owned()],
+        ..AppConfig::default()
+    };
+    initial_cfg.web_server.auth_token = Some(RedactedSecret::new(secret_tok));
+    save_config_atomic(&paths, &initial_cfg).unwrap();
+    let disk_toml = std::fs::read_to_string(paths.config_toml_path()).unwrap();
+    assert!(
+        !disk_toml.contains(secret_tok),
+        "DR-10: save_config_atomic must strip web_server.auth_token before writing config.toml"
+    );
+
+    let backend =
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap();
+    let (res, _) = run_cmd(&backend, CoreCommand::SaveConfig(initial_cfg.clone())).await;
+    assert!(res.is_ok());
+    assert!(backend.config().web_server.auth_token.is_none());
+    let disk_after_save = std::fs::read_to_string(paths.config_toml_path()).unwrap();
+    assert!(!disk_after_save.contains(secret_tok));
+
+    // 4. DR-11: Live fetch error (403) or empty/404-only backup aborts DeleteOrphanedResources with 0 deletions!
+    let (res, ev) = run_cmd(&backend, CoreCommand::ReloadKubeconfigs).await;
+    assert!(res.is_ok());
+    let cid = ev
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::CatalogUpdated(list) => Some(list[0].cluster_id.clone()),
+            _ => None,
+        })
+        .expect("expected catalog entry");
+    let (res, _) = run_cmd(
+        &backend,
+        CoreCommand::ConnectCluster {
+            cluster_id: cid.clone(),
+        },
+    )
+    .await;
+    assert!(res.is_ok());
+
+    server.upsert_object(
+        "/api/v1/configmaps",
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "protected-cm", "namespace": "default", "uid": "uid-prot" },
+            "data": { "keep": "me" }
+        }),
+    );
+    let cm_kind = ResourceKindRef {
+        group: String::new(),
+        version: "v1".to_owned(),
+        kind: "ConfigMap".to_owned(),
+        plural: "configmaps".to_owned(),
+        namespaced: true,
+        short_names: vec!["cm".to_owned()],
+        category: ResourceCategory::Config,
+    };
+    let protected_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: cm_kind.clone(),
+        namespace: Some("default".to_owned()),
+        name: "protected-cm".to_owned(),
+        uid: ResourceUid::from("uid-prot"),
+    };
+    // Simulate RBAC 403 on GET of protected-cm: must abort BEFORE backup/delete!
+    server.set_path_status_override(
+        "/api/v1/namespaces/default/configmaps/protected-cm",
+        Some(403),
+    );
+    let (err_403, _) = run_cmd(
+        &backend,
+        CoreCommand::DeleteOrphanedResources {
+            cluster_id: cid.clone(),
+            keys: vec![protected_key.clone()],
+            confirmation_name: Some(cid.0.clone()),
+        },
+    )
+    .await;
+    assert!(
+        err_403.is_err(),
+        "DR-11: 403 on live YAML fetch must abort DeleteOrphanedResources"
+    );
+    // Clear 403 and prove protected-cm was NOT deleted!
+    server.set_path_status_override("/api/v1/namespaces/default/configmaps/protected-cm", None);
+    assert!(
+        server
+            .get_object("/api/v1/configmaps", "default", "protected-cm")
+            .is_some(),
+        "DR-11: live object must survive when backup fetch fails"
+    );
+
+    // All-404 missing key must abort with NotFound (never writing a hollow stub backup).
+    let missing_key = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: cm_kind,
+        namespace: Some("default".to_owned()),
+        name: "already-gone-cm".to_owned(),
+        uid: ResourceUid::from("uid-gone"),
+    };
+    let (err_404, _) = run_cmd(
+        &backend,
+        CoreCommand::DeleteOrphanedResources {
+            cluster_id: cid.clone(),
+            keys: vec![missing_key],
+            confirmation_name: Some(cid.0.clone()),
+        },
+    )
+    .await;
+    assert_eq!(err_404.unwrap_err().kind, ErrorKind::NotFound);
+
+    // 5. DR-17: Compact JSON with sensitive leading key stays valid JSON after redact_text_secrets,
+    // and redact_json_secrets recursively scrubs inline Bearer tokens inside Value::String leaves.
+    let compact =
+        r#"{"api_key":"[REDACTED]","note":"Authorization: Bearer secret-inline-token-777"}"#;
+    let scrubbed = SafetyGuard::redact_text_secrets(compact);
+    let parsed: serde_json::Value = serde_json::from_str(&scrubbed).unwrap_or_else(|e| {
+        panic!("DR-17: redact_text_secrets broke compact JSON `{scrubbed}`: {e}")
+    });
+    assert_eq!(parsed["api_key"].as_str(), Some("[REDACTED]"));
+    assert!(
+        !parsed["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("secret-inline-token-777"),
+        "DR-17: inline bearer token must be redacted: {parsed}"
+    );
+
+    let json_val = json!({
+        "api_key": "raw-api-key-val",
+        "nested": {
+            "note": "Bearer nested-secret-tok-888"
+        }
+    });
+    let redacted_val = SafetyGuard::redact_json_secrets(&json_val);
+    assert_eq!(redacted_val["api_key"].as_str(), Some("[REDACTED]"));
+    assert!(
+        !redacted_val["nested"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("nested-secret-tok-888")
+    );
+    assert!(
+        redacted_val["nested"]["note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("[REDACTED]")
     );
 }

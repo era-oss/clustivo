@@ -23,6 +23,9 @@ pub const DEFAULT_SYNC_KDF_ITERATIONS: u32 = 600_000;
 /// Hard fail-closed minimum PBKDF2-HMAC-SHA256 iteration floor on production seal/open.
 pub const MIN_SYNC_KDF_ITERATIONS: u32 = 100_000;
 
+/// Hard fail-closed maximum PBKDF2-HMAC-SHA256 iteration ceiling on seal/open to prevent CPU DoS.
+pub const MAX_SYNC_KDF_ITERATIONS: u32 = 2_000_000;
+
 /// Envelope magic version tag (`"CLVSYNC1"`).
 pub const SYNC_ENVELOPE_MAGIC: &str = "CLVSYNC1";
 
@@ -285,7 +288,7 @@ fn compute_sync_mac(
 /// Encrypts and authenticates `plaintext_json` into an [`EncryptedSyncEnvelope`] using
 /// `PBKDF2-HMAC-SHA256` + `HKDF-SHA256` + `ChaCha20` + Encrypt-then-MAC `HMAC-SHA256`.
 ///
-/// Enforces `iterations >= MIN_SYNC_KDF_ITERATIONS` (`100_000`).
+/// Enforces `MIN_SYNC_KDF_ITERATIONS <= iterations <= MAX_SYNC_KDF_ITERATIONS`.
 pub fn seal_sync_envelope(
     space_id: &str,
     revision: u64,
@@ -328,6 +331,11 @@ fn seal_sync_envelope_inner(
             "sync KDF iterations {iterations} below minimum safe floor {min_iterations}"
         )));
     }
+    if iterations > MAX_SYNC_KDF_ITERATIONS {
+        return Err(AppError::validation(format!(
+            "sync KDF iterations {iterations} exceeds maximum safe ceiling {MAX_SYNC_KDF_ITERATIONS}"
+        )));
+    }
 
     let mut salt = [0u8; SYNC_SALT_LEN];
     let mut nonce = [0u8; SYNC_NONCE_LEN];
@@ -367,8 +375,9 @@ fn seal_sync_envelope_inner(
 
 /// Verifies and decrypts an [`EncryptedSyncEnvelope`].
 ///
-/// Validates algorithm identifiers, KDF iteration floor (`>= MIN_SYNC_KDF_ITERATIONS`), AAD
-/// binding, and constant-time MAC **before** decrypting ciphertext.
+/// Validates algorithm identifiers, KDF iteration bounds
+/// (`MIN_SYNC_KDF_ITERATIONS..=MAX_SYNC_KDF_ITERATIONS`), AAD binding, and constant-time MAC
+/// **before** decrypting ciphertext.
 pub fn open_sync_envelope(
     envelope: &EncryptedSyncEnvelope,
     passphrase: &str,
@@ -408,6 +417,12 @@ fn open_sync_envelope_inner(
     if envelope.kdf_iterations < min_iterations {
         return Err(AppError::validation(format!(
             "sync envelope KDF iterations {} below minimum floor {min_iterations}",
+            envelope.kdf_iterations
+        )));
+    }
+    if envelope.kdf_iterations > MAX_SYNC_KDF_ITERATIONS {
+        return Err(AppError::validation(format!(
+            "sync envelope KDF iterations {} exceeds maximum ceiling {MAX_SYNC_KDF_ITERATIONS}",
             envelope.kdf_iterations
         )));
     }
@@ -783,6 +798,40 @@ mod tests {
             open_sync_envelope(&env_a, pass).unwrap_err().kind,
             ErrorKind::Validation
         );
+    }
+
+    #[test]
+    fn sync_envelope_rejects_kdf_iterations_above_max_ceiling() {
+        let plaintext = br#"{"ok":true}"#;
+        let pass = "correct-horse-battery-staple-42";
+
+        for bad_iters in [MAX_SYNC_KDF_ITERATIONS + 1, u32::MAX] {
+            let seal_err = seal_sync_envelope(
+                "platform-team",
+                1,
+                1_770_000_000_000,
+                plaintext,
+                pass,
+                bad_iters,
+            )
+            .expect_err("seal must reject iterations above MAX_SYNC_KDF_ITERATIONS");
+            assert_eq!(seal_err.kind, ErrorKind::Validation);
+
+            let mut env = seal_sync_envelope_inner(
+                "platform-team",
+                1,
+                1_770_000_000_000,
+                plaintext,
+                pass,
+                2_000,
+                1_000,
+            )
+            .unwrap();
+            env.kdf_iterations = bad_iters;
+            let open_err = open_sync_envelope(&env, pass)
+                .expect_err("open must reject iterations above MAX_SYNC_KDF_ITERATIONS");
+            assert_eq!(open_err.kind, ErrorKind::Validation);
+        }
     }
 
     #[test]

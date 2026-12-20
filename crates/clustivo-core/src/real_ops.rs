@@ -54,15 +54,15 @@ use clustivo_types::{
     DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions, DrainReport,
     EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig, GitOpsPrRequest, GitOpsTool,
     GlobalSearchQuery, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry, HelmUpgradeSpec,
-    HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, LocalClusterActionSpec,
-    LocalClusterProvider, LocalManifestSourceKind, LogChunk, LogStreamId, LogStreamSpec, LogTarget,
-    MetricUnit, NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult, PodContainerResizeSpec,
-    PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind, RedactedSecret, ResourceCategory,
-    ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource,
-    SavedPromQlSnippet, SecretPatchEntry, SweepAllFilter, SyncConflictResolution, TeamSyncConfig,
-    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
-    TerminalSize, TrafficInterceptSpec, WasmExtensionInstallSpec, WasmHostDispatchRequest,
-    WebServerConfig,
+    HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, LocalClusterActionKind,
+    LocalClusterActionSpec, LocalClusterProvider, LocalManifestSourceKind, LogChunk, LogStreamId,
+    LogStreamSpec, LogTarget, MetricUnit, NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult,
+    PodContainerResizeSpec, PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind, RedactedSecret,
+    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecurityAlert,
+    RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry, SweepAllFilter,
+    SyncConflictResolution, TeamSyncConfig, TeamSyncStatusReport, TemplatePreviewReport,
+    TemplatePreviewRequest, TerminalSessionId, TerminalSize, TrafficInterceptSpec,
+    WasmExtensionInstallSpec, WasmHostDispatchRequest, WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -82,7 +82,9 @@ use crate::diagnostics::{
 use crate::gitops_pr::{execute_gitops_pr, orchestrate_optimization_plan};
 use crate::http_local::http_request;
 use crate::hubble_bridge::HubbleBridgeHandle;
-use crate::local_clusters::{probe_local_cluster_providers, run_local_cluster_action};
+use crate::local_clusters::{
+    probe_local_cluster_providers, run_local_cluster_action_with_host_kubeconfig,
+};
 use crate::opencost::{
     IN_CLUSTER_OPENCOST_CANDIDATES, build_k8s_service_proxy_opencost_path,
     fetch_opencost_allocations, parse_k8s_proxy_opencost_response,
@@ -3457,50 +3459,62 @@ impl RealCoreBackend {
             ));
         }
 
-        // Step 1 (`F-20.2` SafetyGuard invariant): Export clean local `0o600` YAML backup bundle
-        // BEFORE deleting ANY object. If backup fails, abort with 0 deletions!
-        let snap = self.snapshot_or_empty(cluster_id);
-        let mut yaml_docs: Vec<String> = Vec::with_capacity(keys.len());
+        // Reject cross-cluster keys before any fetch, backup, or deletion (`DR-01`).
         for key in keys {
-            let doc_yaml = match self.pool.fetch_resource_yaml(key, true).await {
+            if &key.cluster_id != cluster_id {
+                return Err(AppError::validation(format!(
+                    "cross-cluster orphan deletion rejected: key `{}` belongs to cluster `{}`, expected `{cluster_id}`",
+                    key.display_qualified(),
+                    key.cluster_id
+                )));
+            }
+        }
+
+        // Step 1 (`F-20.2` SafetyGuard invariant + `DR-11`): Export live `0o600` YAML backup
+        // bundle BEFORE deleting ANY object. Never synthesize hollow stubs; treat live fetch
+        // errors (other than `NotFound` for already-gone objects) as fatal and abort with 0 deletes.
+        let mut yaml_docs: Vec<String> = Vec::with_capacity(keys.len());
+        let mut keys_to_delete: Vec<ObjectKey> = Vec::with_capacity(keys.len());
+        for key in keys {
+            match self.pool.fetch_resource_yaml(key, true).await {
                 Ok((yaml, raw_json)) => {
-                    if key.kind.kind.eq_ignore_ascii_case("Secret") {
+                    let doc_yaml = if key.kind.kind.eq_ignore_ascii_case("Secret") {
                         let redacted = SafetyGuard::redact_json_secrets(&raw_json);
                         json_to_yaml(&redacted)
                             .unwrap_or_else(|_| SafetyGuard::redact_yaml_secrets(&yaml))
                     } else {
                         SafetyGuard::redact_yaml_secrets(&yaml)
+                    };
+                    let trimmed = doc_yaml.trim();
+                    if trimmed.is_empty() {
+                        return Err(AppError::internal(format!(
+                            "empty live YAML backup fetched for `{}` in cluster `{cluster_id}`; aborting deletion",
+                            key.display_qualified()
+                        )));
                     }
+                    yaml_docs.push(trimmed.to_owned());
+                    keys_to_delete.push(key.clone());
                 }
-                Err(_) => {
-                    // Best-effort fallback to cached snapshot record if live fetch fails.
-                    let cached_json = snap
-                        .resources_by_kind
-                        .get(&key.kind.canonical_key())
-                        .and_then(|rows| {
-                            rows.iter().find(|r| {
-                                r.key.name == key.name && r.key.namespace == key.namespace
-                            })
-                        })
-                        .and_then(|r| r.summary_json.clone())
-                        .map(|v| SafetyGuard::redact_json_secrets(&v))
-                        .unwrap_or_else(|| {
-                            json!({
-                                "apiVersion": key.kind.api_version(),
-                                "kind": key.kind.kind,
-                                "metadata": {
-                                    "name": key.name,
-                                    "namespace": key.namespace,
-                                }
-                            })
-                        });
-                    json_to_yaml(&cached_json).unwrap_or_default()
+                Err(err) if err.kind == ErrorKind::NotFound => {
+                    // Resource already deleted on the cluster: skip backup and skip deletion.
                 }
-            };
-            let trimmed = doc_yaml.trim();
-            if !trimmed.is_empty() {
-                yaml_docs.push(trimmed.to_owned());
+                Err(err) => {
+                    return Err(AppError::new(
+                        err.kind,
+                        format!(
+                            "failed to fetch live YAML backup for `{}` before deletion: {}",
+                            key.display_qualified(),
+                            err.message
+                        ),
+                    ));
+                }
             }
+        }
+
+        if yaml_docs.is_empty() || keys_to_delete.is_empty() {
+            return Err(AppError::not_found(format!(
+                "no live orphaned resources found to back up in cluster `{cluster_id}`; aborting deletion"
+            )));
         }
 
         let yaml_bundle = format!("{}\n", yaml_docs.join("\n---\n"));
@@ -3517,7 +3531,7 @@ impl RealCoreBackend {
         // Step 2: Execute selective deletes one-by-one AFTER the backup bundle is safely on disk.
         let mut deleted_keys = Vec::new();
         let mut failed = Vec::new();
-        for key in keys {
+        for key in &keys_to_delete {
             match self.pool.delete_resource(key, false).await {
                 Ok(()) => deleted_keys.push(key.clone()),
                 Err(err) => failed.push((key.clone(), err.message)),
@@ -3993,10 +4007,10 @@ impl RealCoreBackend {
         let bg_store = Arc::clone(self.break_glass());
         let bg_timers = Arc::clone(self.break_glass_timers());
         let sql_store = Arc::clone(self.store());
+        let config_bg = self.config_arc();
         let observer_arc = self.event_observer_arc();
         let shard_bg = shard;
         let cid_bg = cluster_id.clone();
-        let events_bg = events.clone();
         let wait_dur = Duration::from_secs(duration.as_secs());
         tokio::spawn(async move {
             tokio::select! {
@@ -4033,8 +4047,15 @@ impl RealCoreBackend {
                     })
                     .await,
                 );
+                let live_cfg = config_bg.read().map(|g| g.clone()).unwrap_or_default();
+                let effective_ro = SafetyGuard::is_effective_read_only_with_break_glass(
+                    &cid_bg,
+                    &live_cfg,
+                    &bg_store,
+                    expired_now,
+                );
                 if let Ok(mut entry) = shard_bg.write() {
-                    entry.snapshot.read_only = true;
+                    entry.snapshot.read_only = effective_ro;
                 }
                 let remaining = bg_store.active_states(expired_now);
                 let ev = CoreEvent::BreakGlassStateUpdated(remaining);
@@ -4043,13 +4064,11 @@ impl RealCoreBackend {
                 {
                     obs(&ev);
                 }
-                drop(events_bg.try_send(ev));
             }
         });
 
         let active = self.break_glass().active_states(now_ms);
         let ev = CoreEvent::BreakGlassStateUpdated(active);
-        self.notify_event_observer(&ev);
         drop(events.send(ev).await);
         Ok(())
     }
@@ -4095,7 +4114,6 @@ impl RealCoreBackend {
 
         let active = self.break_glass().active_states(now_ms);
         let ev = CoreEvent::BreakGlassStateUpdated(active);
-        self.notify_event_observer(&ev);
         drop(events.send(ev).await);
         Ok(())
     }
@@ -4248,7 +4266,6 @@ impl RealCoreBackend {
         let backend = self.resolve_web_server_backend();
         let state = self.web_server().start(web_cfg, backend).await?;
         let ev = CoreEvent::WebServerStatusUpdated(state);
-        self.notify_event_observer(&ev);
         drop(events.send(ev).await);
         Ok(())
     }
@@ -4259,7 +4276,6 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let state = self.web_server().stop_async().await;
         let ev = CoreEvent::WebServerStatusUpdated(state);
-        self.notify_event_observer(&ev);
         drop(events.send(ev).await);
         Ok(())
     }
@@ -4532,8 +4548,46 @@ impl RealCoreBackend {
         spec: &LocalClusterActionSpec,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let result = run_local_cluster_action(spec, &self.paths(), None).await?;
-        if matches!(spec.provider, LocalClusterProvider::VCluster) && spec.host_cluster_id.is_some()
+        // Bind `vcluster` invocations strictly to a scoped KUBECONFIG for `spec.host_cluster_id`
+        // so ambient `~/.kube/config` is never read or mutated (`DR-02`).
+        let (_ephemeral_guard, host_kc_path, host_ctx_name) =
+            if matches!(spec.provider, LocalClusterProvider::VCluster) {
+                let host_cid = spec.host_cluster_id.as_ref().ok_or_else(|| {
+                    AppError::validation("vcluster actions require an explicit host_cluster_id")
+                })?;
+                let (ephemeral, fallback_kc) = self
+                    .build_scoped_ephemeral_kubeconfig(host_cid, spec.host_namespace.clone())
+                    .await;
+                if let Some(guard) = ephemeral {
+                    let path = guard.path().to_path_buf();
+                    (Some(guard), Some(path), None)
+                } else if let Some(fb) = fallback_kc {
+                    let ctx_name = self
+                        .cached_catalog_entries()
+                        .into_iter()
+                        .find(|e| &e.cluster_id == host_cid)
+                        .map(|e| e.context_name)
+                        .unwrap_or_else(|| host_cid.0.clone());
+                    (None, Some(fb), Some(ctx_name))
+                } else {
+                    return Err(AppError::validation(format!(
+                        "unable to resolve scoped kubeconfig for vcluster host cluster `{host_cid}`"
+                    )));
+                }
+            } else {
+                (None, None, None)
+            };
+
+        let result = run_local_cluster_action_with_host_kubeconfig(
+            spec,
+            &self.paths(),
+            None,
+            host_kc_path.as_deref(),
+            host_ctx_name.as_deref(),
+        )
+        .await?;
+        if matches!(spec.provider, LocalClusterProvider::VCluster)
+            && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
         {
             drop(SafetyGuard::record_mutation_audit(
                 self.store(),
@@ -4624,22 +4678,33 @@ impl RealCoreBackend {
         cancel: &CancellationToken,
     ) -> Result<(), AppError> {
         // Generate preview and (for MirrorD) persist a `0o600` temp JSON intercept config file.
-        let initial_preview = preview_traffic_intercept(&spec, None)?;
-        let temp_cfg_path = if let Some(ref cfg_json) = initial_preview.generated_config_json {
-            let paths = self.paths();
-            let sid = session_id.0.clone();
-            let json_copy = cfg_json.clone();
-            let written = tokio::task::spawn_blocking(move || {
-                write_temp_intercept_config(&paths, &sid, &json_copy)
-            })
-            .await
-            .map_err(|e| AppError::internal(format!("intercept config task failed: {e}")))??;
-            Some(written)
-        } else {
-            None
-        };
+        struct TempInterceptCfgGuard(Option<PathBuf>);
+        impl Drop for TempInterceptCfgGuard {
+            fn drop(&mut self) {
+                if let Some(path) = self.0.take() {
+                    drop(std::fs::remove_file(path));
+                }
+            }
+        }
 
-        let preview = preview_traffic_intercept(&spec, temp_cfg_path.as_deref())?;
+        let initial_preview = preview_traffic_intercept(&spec, None)?;
+        let temp_cfg_guard = TempInterceptCfgGuard(
+            if let Some(ref cfg_json) = initial_preview.generated_config_json {
+                let paths = self.paths();
+                let sid = session_id.0.clone();
+                let json_copy = cfg_json.clone();
+                let written = tokio::task::spawn_blocking(move || {
+                    write_temp_intercept_config(&paths, &sid, &json_copy)
+                })
+                .await
+                .map_err(|e| AppError::internal(format!("intercept config task failed: {e}")))??;
+                Some(written)
+            } else {
+                None
+            },
+        );
+
+        let preview = preview_traffic_intercept(&spec, temp_cfg_guard.0.as_deref())?;
         let (binary, args) = preview
             .argv
             .split_first()
@@ -4709,9 +4774,7 @@ impl RealCoreBackend {
             )
             .await;
 
-        if let Some(cfg_file) = temp_cfg_path {
-            drop(std::fs::remove_file(cfg_file));
-        }
+        drop(temp_cfg_guard);
         run_res
     }
 
@@ -4934,7 +4997,6 @@ impl RealCoreBackend {
                 cluster_id: cluster_id.clone(),
                 alerts: batch,
             };
-            self.notify_event_observer(&ev);
             if events.send(ev).await.is_err() {
                 break;
             }
@@ -4992,7 +5054,6 @@ impl RealCoreBackend {
             .await?;
 
         let observer_arc = self.event_observer_arc();
-        let events_bg = events.clone();
         tokio::spawn(async move {
             while let Some((cid, alerts)) = notify_rx.recv().await {
                 let ev = CoreEvent::RuntimeSecurityAlertsBatch {
@@ -5004,7 +5065,6 @@ impl RealCoreBackend {
                 {
                     obs(&ev);
                 }
-                drop(events_bg.try_send(ev));
             }
         });
 

@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
+use clustivo_platform::validate_external_url;
 use clustivo_types::{
     AppError, ClusterId, ClusterSnapshot, ErrorKind, SecurityReportKind, SecurityReportSummary,
     SecuritySeverity, VulnerabilityItem,
 };
 use serde_json::Value;
+use tokio::io::AsyncReadExt;
 
 use crate::safety::SafetyGuard;
 
@@ -22,7 +24,81 @@ use crate::safety::SafetyGuard;
 pub const TRIVY_NOT_INSTALLED_CODE: &str = "TrivyNotInstalled";
 
 const TRIVY_SCAN_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_TRIVY_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TRIVY_STDERR_BYTES: usize = 256 * 1024;
 static TRIVY_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Strictly validates an untrusted external reference URL as `https://`-only, non-empty host,
+/// zero authority userinfo (`@`), zero control/shell characters, and passing
+/// [`clustivo_platform::validate_external_url`] (`DR-25`).
+pub(crate) fn sanitize_https_external_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let after_scheme = trimmed.strip_prefix("https://")?;
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    if trimmed.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_control()
+            || matches!(c, '"' | '\'' | '`' | '\\' | '<' | '>' | '{' | '}')
+    }) {
+        return None;
+    }
+    validate_external_url(trimmed).ok()?;
+    Some(trimmed.to_owned())
+}
+
+async fn read_stream_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let Some(mut r) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let take = (limit - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(buf)
+}
+
+async fn wait_child_bounded(
+    mut child: tokio::process::Child,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), AppError> {
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let res = tokio::time::timeout(timeout, async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_stream_bounded(stdout_pipe, stdout_limit),
+            read_stream_bounded(stderr_pipe, stderr_limit),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((status_res?, out_res?, err_res?))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(tuple)) => Ok(tuple),
+        Ok(Err(err)) => Err(AppError::internal(format!("trivy wait failed: {err}"))),
+        Err(_) => {
+            drop(child.kill().await);
+            drop(child.wait().await);
+            Err(AppError::internal("trivy scan timed out"))
+        }
+    }
+}
 
 /// RAII cleanup guard ensuring temporary Trivy manifest files are always deleted on drop,
 /// including when the enclosing async task is cancelled (`CONC-16`).
@@ -97,10 +173,11 @@ pub async fn run_trivy_cli_scan(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let tmp_guard = TempManifestGuard(tmp_path.clone());
         let mut file = opts.open(&tmp_path).map_err(|err| {
             AppError::internal(format!("failed creating temp manifest for trivy: {err}"))
         })?;
+        // Arm RAII guard ONLY after `create_new(true)` succeeds so a pre-existing file is never deleted (`DR-42`).
+        let tmp_guard = TempManifestGuard(tmp_path.clone());
         if let Err(err) = file
             .write_all(redacted_yaml.as_bytes())
             .and_then(|()| file.flush())
@@ -167,22 +244,27 @@ pub async fn run_trivy_cli_scan(
         }
     };
 
-    let output = tokio::time::timeout(TRIVY_SCAN_TIMEOUT, child.wait_with_output()).await;
+    let wait_res = wait_child_bounded(
+        child,
+        TRIVY_SCAN_TIMEOUT,
+        MAX_TRIVY_STDOUT_BYTES,
+        MAX_TRIVY_STDERR_BYTES,
+    )
+    .await;
     drop(temp_file_path);
 
-    let output = output
-        .map_err(|_| AppError::internal("trivy scan timed out"))?
-        .map_err(|err| AppError::internal(format!("trivy wait failed: {err}")))?;
+    let (status, stdout_bytes, stderr_bytes) = wait_res?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    if !status.success() {
+        let stderr_raw = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let stderr = SafetyGuard::redact_text_secrets(&stderr_raw);
         return Err(AppError::internal(format!(
             "trivy scan exited with {:?}: {stderr}",
-            output.status.code()
+            status.code()
         )));
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let mut summary = parse_trivy_cli_json(
         cluster_id,
         &resource_name,
@@ -220,11 +302,16 @@ pub async fn run_trivy_cli_scan(
             sbom_cmd.env("PATH", path);
         }
         if let Ok(sbom_child) = sbom_cmd.spawn()
-            && let Ok(Ok(sbom_out)) =
-                tokio::time::timeout(TRIVY_SCAN_TIMEOUT, sbom_child.wait_with_output()).await
-            && sbom_out.status.success()
+            && let Ok((sbom_status, sbom_stdout_bytes, _)) = wait_child_bounded(
+                sbom_child,
+                TRIVY_SCAN_TIMEOUT,
+                MAX_TRIVY_STDOUT_BYTES,
+                MAX_TRIVY_STDERR_BYTES,
+            )
+            .await
+            && sbom_status.success()
         {
-            let sbom_stdout = String::from_utf8_lossy(&sbom_out.stdout);
+            let sbom_stdout = String::from_utf8_lossy(&sbom_stdout_bytes);
             if let Ok(sbom_report) = parse_trivy_cli_json(
                 cluster_id,
                 &resource_name,
@@ -307,7 +394,11 @@ pub fn parse_trivy_cli_json(
                     fixed_version: None,
                     severity: sev,
                     title: opt_str_field(v, "description").unwrap_or_default(),
-                    primary_url: opt_str_field(v, "source"),
+                    primary_url: v
+                        .pointer("/source/url")
+                        .and_then(Value::as_str)
+                        .or_else(|| v.get("source").and_then(Value::as_str))
+                        .and_then(sanitize_https_external_url),
                 });
             }
         }
@@ -360,7 +451,8 @@ pub fn parse_trivy_cli_json(
                         title: opt_str_field(v, "Title")
                             .or_else(|| opt_str_field(v, "Description"))
                             .unwrap_or_default(),
-                        primary_url: opt_str_field(v, "PrimaryURL"),
+                        primary_url: opt_str_field(v, "PrimaryURL")
+                            .and_then(|u| sanitize_https_external_url(&u)),
                     });
                 }
             }
@@ -390,7 +482,8 @@ pub fn parse_trivy_cli_json(
                         title: opt_str_field(m, "Title")
                             .or_else(|| opt_str_field(m, "Message"))
                             .unwrap_or_default(),
-                        primary_url: opt_str_field(m, "PrimaryURL"),
+                        primary_url: opt_str_field(m, "PrimaryURL")
+                            .and_then(|u| sanitize_https_external_url(&u)),
                     });
                 }
             }
@@ -497,7 +590,8 @@ pub fn parse_trivy_operator_crd(
                 fixed_version: opt_str_field(v, "fixedVersion"),
                 severity: sev,
                 title: str_field(v, "title"),
-                primary_url: opt_str_field(v, "primaryLink"),
+                primary_url: opt_str_field(v, "primaryLink")
+                    .and_then(|u| sanitize_https_external_url(&u)),
             });
         }
     }
@@ -655,5 +749,53 @@ mod tests {
         assert_eq!(cdx.sbom_component_count, Some(2));
         assert_eq!(cdx.critical, 1);
         assert_eq!(cdx.items.len(), 1);
+    }
+
+    #[test]
+    fn dr25_sanitizes_trivy_and_cyclonedx_external_urls() {
+        let cid = ClusterId::from("sec-cluster");
+        let cdx = r#"{
+            "bomFormat": "CycloneDX",
+            "components": [],
+            "vulnerabilities": [
+                {
+                    "id": "CVE-2025-1001",
+                    "ratings": [{"severity": "high"}],
+                    "description": "good url",
+                    "source": {"name": "NVD", "url": "https://nvd.nist.gov/vuln/detail/CVE-2025-1001"}
+                },
+                {
+                    "id": "CVE-2025-1002",
+                    "ratings": [{"severity": "high"}],
+                    "description": "bad scheme",
+                    "source": {"name": "Evil", "url": "javascript:alert(1)"}
+                },
+                {
+                    "id": "CVE-2025-1003",
+                    "ratings": [{"severity": "high"}],
+                    "description": "http scheme",
+                    "source": {"name": "Insecure", "url": "http://example.com/cve"}
+                }
+            ]
+        }"#;
+        let report = parse_trivy_cli_json(
+            &cid,
+            "app:1.0",
+            None,
+            SecurityReportKind::SbomReport,
+            cdx,
+            1_760_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(
+            report.items[0].primary_url.as_deref(),
+            Some("https://nvd.nist.gov/vuln/detail/CVE-2025-1001")
+        );
+        assert_eq!(report.items[1].primary_url, None);
+        assert_eq!(report.items[2].primary_url, None);
+
+        assert!(super::sanitize_https_external_url("https://user:pass@evil.example/a").is_none());
+        assert!(super::sanitize_https_external_url("https:///no-host").is_none());
+        assert!(super::sanitize_https_external_url("https://trivy.dev/docs").is_some());
     }
 }

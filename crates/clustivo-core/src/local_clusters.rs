@@ -26,6 +26,8 @@ use clustivo_types::{
 use serde_json::Value;
 use tokio::io::AsyncReadExt;
 
+use crate::safety::SafetyGuard;
+
 /// Maximum worker node count permitted when provisioning local Kubernetes clusters (`F-23.5`).
 pub const MAX_LOCAL_CLUSTER_WORKERS: u8 = 8;
 
@@ -67,6 +69,18 @@ pub fn validate_local_cluster_action(spec: &LocalClusterActionSpec) -> Result<()
 
     if let Some(ref ns) = spec.host_namespace {
         let _ = validate_rfc1123_label(ns, "host_namespace")?;
+    }
+
+    if matches!(spec.provider, LocalClusterProvider::VCluster) {
+        let host_ok = spec
+            .host_cluster_id
+            .as_ref()
+            .is_some_and(|cid| !cid.0.trim().is_empty());
+        if !host_ok {
+            return Err(AppError::validation(
+                "vcluster actions require an explicit host_cluster_id",
+            ));
+        }
     }
 
     if matches!(
@@ -278,6 +292,18 @@ pub async fn run_local_cluster_action(
     paths: &StandardPaths,
     binary_override: Option<&Path>,
 ) -> Result<LocalClusterActionResult, AppError> {
+    run_local_cluster_action_with_host_kubeconfig(spec, paths, binary_override, None, None).await
+}
+
+/// Executes a validated local cluster lifecycle action with an optional scoped host kubeconfig
+/// (required for [`LocalClusterProvider::VCluster`] so ambient `~/.kube/config` is never touched).
+pub async fn run_local_cluster_action_with_host_kubeconfig(
+    spec: &LocalClusterActionSpec,
+    paths: &StandardPaths,
+    binary_override: Option<&Path>,
+    host_kubeconfig: Option<&Path>,
+    host_context: Option<&str>,
+) -> Result<LocalClusterActionResult, AppError> {
     validate_local_cluster_action(spec)?;
 
     let kubeconfig_path = managed_local_kubeconfig_path(paths, spec.provider, &spec.cluster_name)?;
@@ -286,16 +312,43 @@ pub async fn run_local_cluster_action(
         .ok_or_else(|| AppError::config("managed kubeconfig path missing parent directory"))?;
     ensure_private_dir(kubeconfig_dir)?;
 
-    let (default_bin, args) = build_local_cluster_command(spec, &kubeconfig_path)?;
+    let (default_bin, mut args) = build_local_cluster_command(spec, &kubeconfig_path)?;
     let bin = resolve_action_binary(default_bin, binary_override).await;
 
-    // Isolate KUBECONFIG for local Docker/VM cluster providers so `~/.kube/config` is untouched.
-    // `vcluster` reads the host cluster's KUBECONFIG and uses `--connect=false` / `--print`.
+    // Isolate KUBECONFIG for every provider so ambient `~/.kube/config` is NEVER read or mutated.
+    // `vcluster` MUST receive a scoped kubeconfig bound to `spec.host_cluster_id`.
+    let validated_host_ctx = match host_context {
+        Some(ctx) if matches!(spec.provider, LocalClusterProvider::VCluster) => {
+            let trimmed = ctx.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(AppError::validation(format!(
+                    "invalid vcluster host context `{ctx}`"
+                )));
+            }
+            Some(trimmed.to_owned())
+        }
+        _ => None,
+    };
+
     let isolated_kubeconfig_env = match spec.provider {
         LocalClusterProvider::K3d | LocalClusterProvider::Kind | LocalClusterProvider::Minikube => {
             Some(kubeconfig_path.as_path())
         }
-        LocalClusterProvider::VCluster => None,
+        LocalClusterProvider::VCluster => {
+            let Some(host_kc) = host_kubeconfig else {
+                return Err(AppError::validation(
+                    "vcluster actions require a scoped host KUBECONFIG bound to host_cluster_id",
+                ));
+            };
+            if let Some(ref ctx) = validated_host_ctx {
+                args.push("--context".to_owned());
+                args.push(ctx.clone());
+            }
+            Some(host_kc)
+        }
     };
 
     let (exit_code, mut stdout, mut stderr) =
@@ -309,7 +362,11 @@ pub async fn run_local_cluster_action(
             action: LocalClusterActionKind::Create,
             ..spec.clone()
         };
-        let (_, create_args) = build_local_cluster_command(&create_spec, &kubeconfig_path)?;
+        let (_, mut create_args) = build_local_cluster_command(&create_spec, &kubeconfig_path)?;
+        if let Some(ref ctx) = validated_host_ctx {
+            create_args.push("--context".to_owned());
+            create_args.push(ctx.clone());
+        }
         let (create_code, create_out, create_err) = run_cli_bounded(
             &bin,
             &create_args,
@@ -333,6 +390,7 @@ pub async fn run_local_cluster_action(
     }
 
     let mut imported_kubeconfig_path = None;
+    let mut persisted_kubeconfig_from_stdout = false;
     if final_exit_code == 0 {
         match spec.action {
             LocalClusterActionKind::ImportKubeconfig => {
@@ -340,6 +398,7 @@ pub async fn run_local_cluster_action(
                     write_export_file_atomic(&kubeconfig_path, stdout.as_bytes())?;
                     enforce_private_file_permissions(&kubeconfig_path)?;
                     imported_kubeconfig_path = Some(kubeconfig_path.display().to_string());
+                    persisted_kubeconfig_from_stdout = true;
                 }
             }
             LocalClusterActionKind::Create | LocalClusterActionKind::Reset => {
@@ -350,6 +409,7 @@ pub async fn run_local_cluster_action(
                     write_export_file_atomic(&kubeconfig_path, stdout.as_bytes())?;
                     enforce_private_file_permissions(&kubeconfig_path)?;
                     imported_kubeconfig_path = Some(kubeconfig_path.display().to_string());
+                    persisted_kubeconfig_from_stdout = true;
                 }
             }
             LocalClusterActionKind::Start
@@ -357,6 +417,19 @@ pub async fn run_local_cluster_action(
             | LocalClusterActionKind::Delete => {}
         }
     }
+
+    // Never return raw kubeconfig credentials (tokens, client-key-data) over CoreEvent / IPC.
+    if persisted_kubeconfig_from_stdout || looks_like_kubeconfig_yaml(&stdout) {
+        stdout = match &imported_kubeconfig_path {
+            Some(kc) => format!(
+                "Managed kubeconfig persisted to `{kc}` with private permissions; raw credentials redacted."
+            ),
+            None => "[REDACTED kubeconfig output]".to_owned(),
+        };
+    } else {
+        stdout = SafetyGuard::redact_text_secrets(&stdout);
+    }
+    stderr = SafetyGuard::redact_text_secrets(&stderr);
 
     let summary = if final_exit_code == 0 {
         match &imported_kubeconfig_path {
@@ -387,6 +460,7 @@ pub async fn run_local_cluster_action(
             spec.cluster_name
         )
     };
+    let summary = SafetyGuard::redact_text_secrets(&summary);
 
     Ok(LocalClusterActionResult {
         provider: spec.provider,
@@ -900,12 +974,13 @@ mod tests {
         assert_eq!(bin, "kind");
         assert_eq!(args, vec!["get", "kubeconfig", "--name", "demo-kind"]);
 
-        // vcluster create & import use --connect=false / --print
+        // vcluster create & import use --connect=false / --print and require host_cluster_id
         let (bin, args) = build_local_cluster_command(
             &LocalClusterActionSpec {
                 provider: LocalClusterProvider::VCluster,
                 action: LocalClusterActionKind::ImportKubeconfig,
                 cluster_name: "tenant-a".to_owned(),
+                host_cluster_id: Some(clustivo_types::ClusterId::new("host-dev")),
                 host_namespace: Some("vc-ns".to_owned()),
                 ..LocalClusterActionSpec::default()
             },
@@ -955,7 +1030,8 @@ mod tests {
         let fake_cli = tmp.path().join("fake-k3d.sh");
         let script = concat!(
             "#!/bin/sh\n",
-            "printf 'apiVersion: v1\\nkind: Config\\nclusters: []\\ncontexts: []\\n'\n",
+            "printf 'apiVersion: v1\\nkind: Config\\nclusters: []\\ncontexts: []\\nusers:\\n- name: admin\\n  user:\\n    token: super-secret-k3d-token-xyz\\n    client-key-data: c2VjcmV0LWtleQ==\\n'\n",
+            "printf 'stderr warning: Bearer leaked-bearer-token-999\\n' >&2\n",
         );
         std::fs::write(&fake_cli, script).unwrap();
         std::fs::set_permissions(&fake_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -971,6 +1047,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.exit_code, 0);
+        assert!(
+            !result.stdout.contains("super-secret-k3d-token-xyz"),
+            "DR-26: raw kubeconfig token must be redacted from result.stdout"
+        );
+        assert!(
+            !result.stdout.contains("c2VjcmV0LWtleQ=="),
+            "DR-26: raw client-key-data must be redacted from result.stdout"
+        );
+        assert!(
+            !result.stderr.contains("leaked-bearer-token-999"),
+            "DR-26: bearer token must be redacted from result.stderr"
+        );
         let expected_path =
             managed_local_kubeconfig_path(&paths, LocalClusterProvider::K3d, "dev-k3d").unwrap();
         assert_eq!(
@@ -979,6 +1067,7 @@ mod tests {
         );
         let written = std::fs::read_to_string(&expected_path).unwrap();
         assert!(written.contains("apiVersion: v1"));
+        assert!(written.contains("super-secret-k3d-token-xyz"));
         let mode = std::fs::symlink_metadata(&expected_path)
             .unwrap()
             .permissions()
@@ -986,5 +1075,73 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
         assert!(!paths.default_kubeconfig_path().exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn vcluster_requires_host_cluster_id_and_uses_scoped_host_kubeconfig() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        // DR-02: Missing host_cluster_id must fail validation.
+        let missing_host = LocalClusterActionSpec {
+            provider: LocalClusterProvider::VCluster,
+            action: LocalClusterActionKind::Create,
+            cluster_name: "tenant-vc".to_owned(),
+            host_cluster_id: None,
+            ..LocalClusterActionSpec::default()
+        };
+        assert_eq!(
+            validate_local_cluster_action(&missing_host)
+                .unwrap_err()
+                .kind,
+            ErrorKind::Validation
+        );
+
+        let fake_vc = tmp.path().join("fake-vcluster.sh");
+        let captured_kc = tmp.path().join("captured-kc.txt");
+        let script = format!(
+            "#!/bin/sh\nprintf '%s' \"$KUBECONFIG\" > \"{}\"\nprintf 'ARGS=%s\\n' \"$*\"\n",
+            captured_kc.display()
+        );
+        std::fs::write(&fake_vc, script).unwrap();
+        std::fs::set_permissions(&fake_vc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let with_host = LocalClusterActionSpec {
+            provider: LocalClusterProvider::VCluster,
+            action: LocalClusterActionKind::Create,
+            cluster_name: "tenant-vc".to_owned(),
+            host_cluster_id: Some(clustivo_types::ClusterId::new("dev-host")),
+            ..LocalClusterActionSpec::default()
+        };
+
+        // Calling without a scoped host kubeconfig must fail closed (never ambient ~/.kube/config).
+        assert_eq!(
+            run_local_cluster_action(&with_host, &paths, Some(&fake_vc))
+                .await
+                .unwrap_err()
+                .kind,
+            ErrorKind::Validation
+        );
+
+        let scoped_kc = tmp.path().join("scoped-host.yaml");
+        std::fs::write(&scoped_kc, "apiVersion: v1\nkind: Config\n").unwrap();
+        let res = run_local_cluster_action_with_host_kubeconfig(
+            &with_host,
+            &paths,
+            Some(&fake_vc),
+            Some(&scoped_kc),
+            Some("dev-host-ctx"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0);
+        assert_eq!(
+            std::fs::read_to_string(&captured_kc).unwrap(),
+            scoped_kc.to_string_lossy().as_ref()
+        );
+        assert!(res.stdout.contains("--context dev-host-ctx"));
     }
 }

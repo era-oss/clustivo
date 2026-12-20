@@ -1665,8 +1665,13 @@ pub fn load_config_or_default(paths: &StandardPaths) -> Result<AppConfig, AppErr
 }
 
 /// Atomically saves [`AppConfig`] to `paths.config_toml_path()`.
+///
+/// Strips ephemeral runtime secrets (such as `web_server.auth_token`) before writing TOML so
+/// plaintext bearer tokens are never persisted to `config.toml` (`DR-10`).
 pub fn save_config_atomic(paths: &StandardPaths, config: &AppConfig) -> Result<(), AppError> {
-    write_toml_atomic(&paths.config_toml_path(), config)
+    let mut sanitized = config.clone();
+    sanitized.web_server.auth_token = None;
+    write_toml_atomic(&paths.config_toml_path(), &sanitized)
 }
 
 /// Root TOML document persisted to `plugins.toml` (`F-15.1`).
@@ -1892,6 +1897,33 @@ mod tests {
         assert_eq!(reloaded.theme, ThemeKind::K9sDense);
         assert!(reloaded.global_read_only);
         assert!((reloaded.ui_font_scale - 1.15).abs() < 0.001);
+    }
+
+    #[test]
+    fn save_config_atomic_strips_web_server_auth_token_from_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let mut cfg = AppConfig::default();
+        cfg.web_server.enabled = true;
+        cfg.web_server.auth_token = Some(clustivo_types::RedactedSecret::new(
+            "super-secret-web-bearer-token-987654321",
+        ));
+        save_config_atomic(&paths, &cfg).unwrap();
+
+        let raw_toml = fs::read_to_string(paths.config_toml_path()).unwrap();
+        assert!(
+            !raw_toml.contains("super-secret-web-bearer-token-987654321"),
+            "config.toml must never persist web_server.auth_token in plaintext"
+        );
+        assert!(
+            !raw_toml.contains("auth_token"),
+            "config.toml must omit web_server.auth_token field"
+        );
+
+        let reloaded = load_config_or_default(&paths).unwrap();
+        assert!(reloaded.web_server.enabled);
+        assert!(reloaded.web_server.auth_token.is_none());
     }
 
     #[test]

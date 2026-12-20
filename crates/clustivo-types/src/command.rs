@@ -20,13 +20,14 @@ use crate::error_logs::{
 };
 use crate::expansion::{
     CapiInventoryReport, FalcoWebhookReceiverState, FederationReport, GitOpsPrRequest,
-    GitOpsPrResult, HubbleFlowBatch, HubbleStreamFilter, LocalClusterActionResult,
-    LocalClusterActionSpec, LocalClusterProvider, LocalClusterProviderStatus, OptimizationPlan,
-    PipelineHubReport, RuntimeSecurityAlert, RuntimeSecurityReport, SyncConflictResolution,
-    TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport,
-    TemplatePreviewRequest, TrafficInterceptLaunchPreview, TrafficInterceptSpec,
-    TrafficInterceptToolStatus, WasmExtensionInstallSpec, WasmHostDispatchRequest,
-    WasmHostDispatchResult, WebServerConfig, WebServerState,
+    GitOpsPrResult, HubbleFlowBatch, HubbleStreamFilter, LocalClusterActionKind,
+    LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProvider,
+    LocalClusterProviderStatus, OptimizationPlan, PipelineHubReport, RuntimeSecurityAlert,
+    RuntimeSecurityReport, SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary,
+    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest,
+    TrafficInterceptLaunchPreview, TrafficInterceptSpec, TrafficInterceptToolStatus,
+    WasmExtensionInstallSpec, WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig,
+    WebServerState,
 };
 use crate::helm::{
     ArgoSyncOptions, GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
@@ -834,7 +835,7 @@ impl CoreCommand {
             Self::GitOpsSync { options, .. } => !options.dry_run,
             Self::RunLocalClusterAction(spec) => {
                 matches!(spec.provider, LocalClusterProvider::VCluster)
-                    && spec.host_cluster_id.is_some()
+                    && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig)
             }
             Self::ReloadKubeconfigs
             | Self::ConnectCluster { .. }

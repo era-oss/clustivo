@@ -116,8 +116,16 @@ pub struct LoadedWasmExtension {
     pub wasm_path: PathBuf,
     pub binary_info: WasmBinaryInfo,
     pub sha256_hex: String,
+    /// `true` ONLY when `<entrypoint>.minisig` verified against a user-pinned trusted publisher
+    /// key (never from an untrusted archive-bundled self-signed key) (`DR-30`).
     pub signature_verified: bool,
+    /// `true` when `<entrypoint>.minisig` cryptographically verified against an archive-bundled
+    /// self-signed key (`manifest.minisign_pubkey` or `<entrypoint>.pub`) (`DR-30`).
+    pub self_signed_valid: bool,
 }
+
+const MAX_WASM_MANIFEST_BYTES: usize = 64 * 1024;
+const MAX_WASM_SIGNATURE_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Default, Deserialize)]
 struct RawExtensionMetadata {
@@ -403,11 +411,88 @@ fn encode_leb128_u32(mut val: u32, out: &mut Vec<u8>) {
     }
 }
 
+fn read_bounded_utf8_file(path: &Path, max_bytes: usize, label: &str) -> Result<String, AppError> {
+    let file = std::fs::File::open(path).map_err(|e| {
+        AppError::new(
+            ErrorKind::Config,
+            format!("failed opening {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    let mut bytes = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            AppError::new(
+                ErrorKind::Config,
+                format!("failed reading {label} `{}`: {e}", path.display()),
+            )
+        })?;
+    if bytes.len() > max_bytes {
+        return Err(AppError::validation(format!(
+            "{label} `{}` exceeds max allowed size ({max_bytes} bytes)",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| {
+        AppError::validation(format!(
+            "{label} `{}` is not valid UTF-8: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// Loads user-pinned trusted Minisign publisher public keys from
+/// `<paths.config_dir>/trusted-extension-keys/*.pub` (ignoring symlinks and dot-files) (`DR-30`).
+#[must_use]
+pub fn load_trusted_wasm_pubkeys(paths: &StandardPaths) -> Vec<MinisignPublicKey> {
+    let keys_dir = paths.config_dir.join("trusted-extension-keys");
+    let Ok(dir_meta) = std::fs::symlink_metadata(&keys_dir) else {
+        return Vec::new();
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.file_type().is_dir() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&keys_dir) else {
+        return Vec::new();
+    };
+    let mut keys = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') || !fname.ends_with(".pub") {
+            continue;
+        }
+        if ensure_regular_non_symlink(&p, "trusted WASM pubkey").is_err() {
+            continue;
+        }
+        if let Ok(raw) = read_bounded_utf8_file(&p, MAX_WASM_SIGNATURE_BYTES, "trusted WASM pubkey")
+            && let Ok(pk) = MinisignPublicKey::parse(&raw)
+        {
+            keys.push(pk);
+        }
+    }
+    keys
+}
+
 /// Loads and validates a single extension directory containing `clustivo-extension.toml`
 /// and its referenced `.wasm` module binary, enforcing symlink rejection, canonical directory
-/// containment, bounded streaming reads (`SEC-14`), optional SHA-256 pinning, and optional
-/// Ed25519 `.minisig` verification (`F-23.10`).
+/// containment, bounded streaming reads (`SEC-14`, `DR-43`), optional SHA-256 pinning, and
+/// Ed25519 `.minisig` verification (`F-23.10`, `DR-30`).
+///
+/// Without pinned trusted publisher keys, archive-bundled signatures validate integrity into
+/// `self_signed_valid` while keeping `signature_verified == false`.
 pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppError> {
+    load_wasm_extension_dir_with_trusted_keys(dir, &[])
+}
+
+/// Loads and validates a WASM extension directory against an explicit list of user-pinned
+/// trusted Minisign publisher public keys (`DR-30`).
+pub fn load_wasm_extension_dir_with_trusted_keys(
+    dir: &Path,
+    trusted_pubkeys: &[MinisignPublicKey],
+) -> Result<LoadedWasmExtension, AppError> {
     let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
         AppError::new(
             ErrorKind::Config,
@@ -434,15 +519,11 @@ pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppErr
             manifest_path.display()
         )));
     }
-    let raw = std::fs::read_to_string(&canonical_manifest).map_err(|e| {
-        AppError::new(
-            ErrorKind::Config,
-            format!(
-                "failed reading WASM extension manifest `{}`: {e}",
-                manifest_path.display()
-            ),
-        )
-    })?;
+    let raw = read_bounded_utf8_file(
+        &canonical_manifest,
+        MAX_WASM_MANIFEST_BYTES,
+        "WASM extension manifest",
+    )?;
     let manifest = parse_extension_manifest_toml(&raw)?;
     let wasm_path = dir.join(&manifest.entrypoint_wasm);
     ensure_regular_non_symlink(&wasm_path, "WASM module")?;
@@ -494,44 +575,49 @@ pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppErr
         )));
     }
 
-    // Optional sibling Ed25519 `.minisig` verification (`F-23.10`):
-    // If `<entrypoint>.minisig` is present, verify against `manifest.minisign_pubkey` or
-    // `<entrypoint>.pub` (failing closed if a signature is present and invalid).
+    // Optional sibling Ed25519 `.minisig` verification (`F-23.10`, `DR-30`):
+    // - `signature_verified = true` ONLY when verified against a user-pinned key in `trusted_pubkeys`.
+    // - Archive-bundled keys (`manifest.minisign_pubkey` or `<entrypoint>.pub`) still fail closed
+    //   when the signature is invalid, setting `self_signed_valid = true` without granting
+    //   `signature_verified = true` unless that key is also pinned in `trusted_pubkeys`.
     let sig_path = PathBuf::from(format!("{}.minisig", canonical_wasm.display()));
     let pub_path = PathBuf::from(format!("{}.pub", canonical_wasm.display()));
-    let signature_verified = if sig_path.exists() {
+    let (signature_verified, self_signed_valid) = if sig_path.exists() {
         ensure_regular_non_symlink(&sig_path, "WASM minisig signature")?;
-        let sig_text = std::fs::read_to_string(&sig_path).map_err(|e| {
-            AppError::new(
-                ErrorKind::Config,
-                format!(
-                    "failed reading WASM signature `{}`: {e}",
-                    sig_path.display()
-                ),
-            )
-        })?;
-        let pubkey_raw = if let Some(ref pk) = manifest.minisign_pubkey {
+        let sig_text = read_bounded_utf8_file(
+            &sig_path,
+            MAX_WASM_SIGNATURE_BYTES,
+            "WASM minisig signature",
+        )?;
+
+        let trusted_ok = trusted_pubkeys
+            .iter()
+            .any(|tpk| verify_minisign_signature(tpk, &wasm_bytes, &sig_text).is_ok());
+
+        let bundled_pubkey_raw = if let Some(ref pk) = manifest.minisign_pubkey {
             Some(pk.clone())
         } else if pub_path.exists() {
             ensure_regular_non_symlink(&pub_path, "WASM minisig public key")?;
-            Some(std::fs::read_to_string(&pub_path).map_err(|e| {
-                AppError::new(
-                    ErrorKind::Config,
-                    format!("failed reading WASM pubkey `{}`: {e}", pub_path.display()),
-                )
-            })?)
+            Some(read_bounded_utf8_file(
+                &pub_path,
+                MAX_WASM_SIGNATURE_BYTES,
+                "WASM minisig public key",
+            )?)
         } else {
             None
         };
-        if let Some(raw_pk) = pubkey_raw {
+
+        let self_ok = if let Some(raw_pk) = bundled_pubkey_raw {
             let pk = MinisignPublicKey::parse(&raw_pk)?;
             verify_minisign_signature(&pk, &wasm_bytes, &sig_text)?;
             true
         } else {
             false
-        }
+        };
+
+        (trusted_ok, self_ok)
     } else {
-        false
+        (false, false)
     };
 
     Ok(LoadedWasmExtension {
@@ -540,6 +626,7 @@ pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppErr
         binary_info,
         sha256_hex: actual_sha,
         signature_verified,
+        self_signed_valid,
     })
 }
 
@@ -625,13 +712,29 @@ pub fn loaded_extension_to_summary(loaded: &LoadedWasmExtension) -> WasmExtensio
 
 pub(crate) fn sorted_extension_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
     let ext_root = paths.config_dir.join("extensions");
+    let Ok(root_meta) = std::fs::symlink_metadata(&ext_root) else {
+        return Vec::new();
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Vec::new();
+    }
     let Ok(entries) = std::fs::read_dir(&ext_root) else {
         return Vec::new();
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| {
+            let is_dot_dir = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_none_or(|name| name.starts_with('.'));
+            if is_dot_dir {
+                return false;
+            }
+            std::fs::symlink_metadata(p)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        })
         .collect();
     dirs.sort();
     dirs
@@ -642,9 +745,10 @@ pub(crate) fn sorted_extension_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
 pub fn discover_wasm_extensions(
     paths: &StandardPaths,
 ) -> Vec<Result<LoadedWasmExtension, AppError>> {
+    let trusted_keys = load_trusted_wasm_pubkeys(paths);
     sorted_extension_dirs(paths)
         .into_iter()
-        .map(|dir| load_wasm_extension_dir(&dir))
+        .map(|dir| load_wasm_extension_dir_with_trusted_keys(&dir, &trusted_keys))
         .collect()
 }
 
@@ -652,6 +756,7 @@ pub fn discover_wasm_extensions(
 /// invalid extension directories into [`WasmExtensionSummary`] rows for Settings/UI display (`F-15.4`).
 #[must_use]
 pub fn discover_wasm_extension_summaries(paths: &StandardPaths) -> Vec<WasmExtensionSummary> {
+    let trusted_keys = load_trusted_wasm_pubkeys(paths);
     sorted_extension_dirs(paths)
         .into_iter()
         .map(|dir| {
@@ -659,7 +764,7 @@ pub fn discover_wasm_extension_summaries(paths: &StandardPaths) -> Vec<WasmExten
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "unknown".to_owned());
-            match load_wasm_extension_dir(&dir) {
+            match load_wasm_extension_dir_with_trusted_keys(&dir, &trusted_keys) {
                 Ok(loaded) => loaded_extension_to_summary(&loaded),
                 Err(err) => WasmExtensionSummary {
                     id: folder_id.clone(),
@@ -793,16 +898,60 @@ description = "Displays owner badge column"
         std::fs::write(tmp.path().join("ext.wasm"), &wasm_bytes).unwrap();
         std::fs::write(tmp.path().join("ext.wasm.minisig"), sig_doc).unwrap();
 
-        let loaded = load_wasm_extension_dir(tmp.path()).unwrap();
-        assert!(loaded.signature_verified);
-        assert!(loaded.binary_info.has_abi_v1_descriptor);
+        // DR-30: Self-signed archive-bundled pubkey validates integrity (`self_signed_valid = true`)
+        // without granting trusted `signature_verified = true`.
+        let loaded_self = load_wasm_extension_dir(tmp.path()).unwrap();
+        assert!(loaded_self.self_signed_valid);
+        assert!(!loaded_self.signature_verified);
+        assert!(loaded_self.binary_info.has_abi_v1_descriptor);
         assert_eq!(
-            loaded.binary_info.abi_v1_descriptor_json.as_deref(),
+            loaded_self.binary_info.abi_v1_descriptor_json.as_deref(),
             Some(desc)
         );
-        let summary = loaded_extension_to_summary(&loaded);
-        assert_eq!(summary.sha256_hex.len(), 64);
-        assert!(summary.signature_verified);
-        assert!(summary.has_abi_v1_descriptor);
+        let self_summary = loaded_extension_to_summary(&loaded_self);
+        assert_eq!(self_summary.sha256_hex.len(), 64);
+        assert!(!self_summary.signature_verified);
+        assert!(self_summary.has_abi_v1_descriptor);
+
+        // With user-pinned trusted publisher key, `signature_verified` becomes `true`.
+        let loaded_trusted =
+            super::load_wasm_extension_dir_with_trusted_keys(tmp.path(), &[pubkey]).unwrap();
+        assert!(loaded_trusted.signature_verified);
+        let trusted_summary = loaded_extension_to_summary(&loaded_trusted);
+        assert!(trusted_summary.signature_verified);
+    }
+
+    #[test]
+    fn dr30_and_dr43_sorted_extension_dirs_skips_symlinks_and_dot_dirs_and_caps_manifest_size() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = clustivo_platform::StandardPaths::for_home(tmp.path().to_path_buf());
+        let ext_root = paths.config_dir.join("extensions");
+        std::fs::create_dir_all(ext_root.join("valid-ext")).unwrap();
+        std::fs::create_dir_all(ext_root.join(".staging-123")).unwrap();
+        std::fs::create_dir_all(ext_root.join(".backup-456")).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = tmp.path().join("outside-ext");
+            std::fs::create_dir_all(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, ext_root.join("symlink-ext")).unwrap();
+        }
+
+        let dirs = super::sorted_extension_dirs(&paths);
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(
+            dirs[0].file_name().and_then(|n| n.to_str()),
+            Some("valid-ext")
+        );
+
+        // DR-43: Oversized clustivo-extension.toml (> 64 KiB) is rejected.
+        let huge_dir = tmp.path().join("huge-manifest");
+        std::fs::create_dir_all(&huge_dir).unwrap();
+        std::fs::write(
+            huge_dir.join("clustivo-extension.toml"),
+            "a".repeat(super::MAX_WASM_MANIFEST_BYTES + 128),
+        )
+        .unwrap();
+        assert!(load_wasm_extension_dir(&huge_dir).is_err());
     }
 }

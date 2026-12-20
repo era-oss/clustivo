@@ -8,8 +8,8 @@ use clustivo_analysis::{
     build_topology, canonical_attack_object_key, classify_container_role, classify_pod_containers,
     classify_pod_state, compute_pod_startup_waterfall, compute_pvc_disk_usage,
     compute_reachability, compute_yaml_blame, extract_pod_resize_status, global_search_snapshots,
-    index_policy_findings_by_target, parse_policy_reports, scan_orphaned_resources,
-    scan_orphaned_resources_with_verified_crds, triage_pod,
+    index_policy_findings_by_target, parse_policy_reports, parse_policy_reports_in_namespace,
+    scan_orphaned_resources, scan_orphaned_resources_with_verified_crds, triage_pod,
 };
 use clustivo_types::{
     AttackPathRiskTag, ClusterId, ClusterSnapshot, ContainerRoleKind, GlobalSearchQuery,
@@ -880,6 +880,23 @@ fn f20_2_orphan_sweeper_cross_references_kinds_skips_defaults_and_honors_annotat
             })),
         ),
     );
+
+    // Record empty inventoried buckets for Deployments and ClusterRoleBindings (simulating
+    // successful cluster watches that returned 0 objects) so HPA, SA, and ClusterRole rules
+    // know inventory is complete rather than RBAC-403 / partial (`DR-12`).
+    snap.resources_by_kind
+        .entry(ResourceKindRef::deployment().canonical_key())
+        .or_default();
+    let crb_kind = kind_ref(
+        "rbac.authorization.k8s.io",
+        "v1",
+        "ClusterRoleBinding",
+        "clusterrolebindings",
+        false,
+    );
+    snap.resources_by_kind
+        .entry(crb_kind.canonical_key())
+        .or_default();
 
     let report = scan_orphaned_resources(&snap, None, &[], NOW_MS);
     let names: Vec<&str> = report.entries.iter().map(|e| e.key.name.as_str()).collect();
@@ -2263,4 +2280,393 @@ fn f20_8_global_search_snapshots_matches_across_clusters_fields_and_filter_dsl()
         )
         .is_empty()
     );
+}
+
+// =========================================================================
+// Delta Review Regressions: DR-12, DR-36, DR-47
+// =========================================================================
+
+#[test]
+fn dr12_orphans_partial_snapshot_crd_hpa_and_same_kind_different_group_crds() {
+    // 1. Partial snapshot missing Pod/Service/Deployment/RoleBinding/ClusterRoleBinding/PV/PVC:
+    // none of the inventory-dependent rules may produce false positives.
+    let mut partial = empty_snapshot("prod");
+    let cm_kind = kind_ref("", "v1", "ConfigMap", "configmaps", true);
+    let sec_kind = kind_ref("", "v1", "Secret", "secrets", true);
+    let pvc_kind = kind_ref(
+        "",
+        "v1",
+        "PersistentVolumeClaim",
+        "persistentvolumeclaims",
+        true,
+    );
+    let sc_kind = kind_ref(
+        "storage.k8s.io",
+        "v1",
+        "StorageClass",
+        "storageclasses",
+        false,
+    );
+    let ing_kind = kind_ref("networking.k8s.io", "v1", "Ingress", "ingresses", true);
+    let hr_kind = kind_ref(
+        "gateway.networking.k8s.io",
+        "v1",
+        "HTTPRoute",
+        "httproutes",
+        true,
+    );
+    let hpa_kind = kind_ref(
+        "autoscaling",
+        "v2",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        true,
+    );
+    let pdb_kind = kind_ref(
+        "policy",
+        "v1",
+        "PodDisruptionBudget",
+        "poddisruptionbudgets",
+        true,
+    );
+    let np_kind = kind_ref(
+        "networking.k8s.io",
+        "v1",
+        "NetworkPolicy",
+        "networkpolicies",
+        true,
+    );
+    let sa_kind = kind_ref("", "v1", "ServiceAccount", "serviceaccounts", true);
+    let role_kind = kind_ref("rbac.authorization.k8s.io", "v1", "Role", "roles", true);
+    let crole_kind = kind_ref(
+        "rbac.authorization.k8s.io",
+        "v1",
+        "ClusterRole",
+        "clusterroles",
+        false,
+    );
+    let pc_kind = kind_ref(
+        "scheduling.k8s.io",
+        "v1",
+        "PriorityClass",
+        "priorityclasses",
+        false,
+    );
+
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            cm_kind,
+            Some("app"),
+            "live-cm",
+            "cm-1",
+            Some(json!({})),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            sec_kind.clone(),
+            Some("app"),
+            "live-sec",
+            "sec-1",
+            Some(json!({"type": "Opaque"})),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            pvc_kind,
+            Some("app"),
+            "live-pvc",
+            "pvc-1",
+            Some(json!({})),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record("prod", sc_kind, None, "live-sc", "sc-1", Some(json!({}))),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            ing_kind,
+            Some("app"),
+            "live-ing",
+            "ing-1",
+            Some(json!({
+                "spec": { "rules": [{ "http": { "paths": [{ "backend": { "service": { "name": "api" } } }] } }] }
+            })),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            hr_kind,
+            Some("app"),
+            "live-hr",
+            "hr-1",
+            Some(json!({
+                "spec": { "rules": [{ "backendRefs": [{ "name": "api" }] }] }
+            })),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            hpa_kind.clone(),
+            Some("app"),
+            "live-deploy-hpa",
+            "hpa-1",
+            Some(json!({
+                "spec": { "scaleTargetRef": { "apiVersion": "apps/v1", "kind": "Deployment", "name": "api" } }
+            })),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            pdb_kind,
+            Some("app"),
+            "live-pdb",
+            "pdb-1",
+            Some(json!({ "spec": { "selector": { "matchLabels": { "app": "api" } } } })),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            np_kind,
+            Some("app"),
+            "live-np",
+            "np-1",
+            Some(json!({ "spec": { "podSelector": { "matchLabels": { "app": "api" } } } })),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            sa_kind,
+            Some("app"),
+            "live-sa",
+            "sa-1",
+            Some(json!({})),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            role_kind,
+            Some("app"),
+            "live-role",
+            "role-1",
+            Some(json!({})),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record(
+            "prod",
+            crole_kind,
+            None,
+            "live-crole",
+            "cr-1",
+            Some(json!({})),
+        ),
+    );
+    push_record(
+        &mut partial,
+        make_record("prod", pc_kind, None, "live-pc", "pc-1", Some(json!({}))),
+    );
+
+    let partial_rep = scan_orphaned_resources(&partial, None, &[], NOW_MS);
+    assert!(
+        partial_rep.entries.is_empty(),
+        "partial snapshot without referencing kinds must yield 0 false-positive orphans, got: {:?}",
+        partial_rep
+            .entries
+            .iter()
+            .map(|e| (&e.key.kind.kind, &e.key.name))
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Even when Pod is loaded, a TLS Secret without Ingress/Gateway inventory and a Service
+    // selector without Pod inventory must not produce false positives; and CRD-backed HPA
+    // targeting `argoproj.io/v1alpha1` `Rollout` must NOT be flagged even when Deployments are loaded.
+    let mut crd_hpa_snap = empty_snapshot("prod");
+    crd_hpa_snap
+        .resources_by_kind
+        .entry(ResourceKindRef::pod().canonical_key())
+        .or_default();
+    crd_hpa_snap
+        .resources_by_kind
+        .entry(ResourceKindRef::deployment().canonical_key())
+        .or_default();
+    push_record(
+        &mut crd_hpa_snap,
+        make_record(
+            "prod",
+            sec_kind,
+            Some("app"),
+            "gateway-tls-cert",
+            "sec-tls",
+            Some(json!({ "type": "kubernetes.io/tls" })),
+        ),
+    );
+    push_record(
+        &mut crd_hpa_snap,
+        make_record(
+            "prod",
+            hpa_kind,
+            Some("app"),
+            "rollout-hpa",
+            "hpa-rollout",
+            Some(json!({
+                "spec": {
+                    "scaleTargetRef": {
+                        "apiVersion": "argoproj.io/v1alpha1",
+                        "kind": "Rollout",
+                        "name": "checkout-rollout"
+                    }
+                }
+            })),
+        ),
+    );
+    let crd_hpa_rep = scan_orphaned_resources(&crd_hpa_snap, None, &[], NOW_MS);
+    assert!(
+        crd_hpa_rep.entries.is_empty(),
+        "CRD-backed HPA and TLS secret without Ingress/Gateway must not be flagged, got: {:?}",
+        crd_hpa_rep
+            .entries
+            .iter()
+            .map(|e| &e.key.name)
+            .collect::<Vec<_>>()
+    );
+
+    // 3. Same-kind, different-group CRDs: live instance of `acme.internal/v1` `Certificate`
+    // must NOT suppress verified zero-instance `cert-manager.io` `Certificate` CRD, while
+    // `acme.internal` `Certificate` CRD MUST NOT be flagged because its `(group, kind)` has instances.
+    let mut crd_snap = empty_snapshot("prod");
+    let crd_kind = kind_ref(
+        "apiextensions.k8s.io",
+        "v1",
+        "CustomResourceDefinition",
+        "customresourcedefinitions",
+        false,
+    );
+    push_record(
+        &mut crd_snap,
+        make_record(
+            "prod",
+            crd_kind.clone(),
+            None,
+            "certificates.cert-manager.io",
+            "crd-cm",
+            Some(json!({
+                "spec": {
+                    "group": "cert-manager.io",
+                    "names": { "kind": "Certificate" }
+                }
+            })),
+        ),
+    );
+    push_record(
+        &mut crd_snap,
+        make_record(
+            "prod",
+            crd_kind,
+            None,
+            "certificates.acme.internal",
+            "crd-acme",
+            Some(json!({
+                "spec": {
+                    "group": "acme.internal",
+                    "names": { "kind": "Certificate" }
+                }
+            })),
+        ),
+    );
+    let acme_cert_kind = kind_ref("acme.internal", "v1", "Certificate", "certificates", true);
+    push_record(
+        &mut crd_snap,
+        make_record(
+            "prod",
+            acme_cert_kind,
+            Some("app"),
+            "wildcard-cert",
+            "cert-1",
+            Some(json!({})),
+        ),
+    );
+
+    let mut verified = std::collections::HashSet::new();
+    verified.insert("certificates.cert-manager.io".to_owned());
+    verified.insert("certificates.acme.internal".to_owned());
+    let crd_rep =
+        scan_orphaned_resources_with_verified_crds(&crd_snap, None, &[], Some(&verified), NOW_MS);
+    let crd_names: Vec<&str> = crd_rep
+        .entries
+        .iter()
+        .map(|e| e.key.name.as_str())
+        .collect();
+    assert_eq!(
+        crd_names,
+        vec!["certificates.cert-manager.io"],
+        "only the zero-instance group/kind CRD should be flagged"
+    );
+}
+
+#[test]
+fn dr36_and_dr47_policy_reports_handle_i64_min_timestamp_and_namespace_object_targets() {
+    let snap = empty_snapshot("prod");
+    let raw_reports = vec![json!({
+        "apiVersion": "wgpolicyk8s.io/v1alpha2",
+        "kind": "ClusterPolicyReport",
+        "metadata": { "name": "cpolr-ns-checks" },
+        "results": [
+            {
+                "policy": "require-ns-labels",
+                "rule": "check-team-label",
+                "source": "kyverno",
+                "severity": "medium",
+                "result": "fail",
+                "message": "Namespace payments missing team label",
+                "timestamp": i64::MIN,
+                "resources": [
+                    { "apiVersion": "v1", "kind": "Namespace", "name": "payments" }
+                ]
+            },
+            {
+                "policy": "require-ns-labels",
+                "rule": "check-team-label",
+                "source": "kyverno",
+                "severity": "medium",
+                "result": "fail",
+                "message": "Namespace staging missing team label",
+                "timestamp": 1_760_000_000_i64,
+                "resources": [
+                    { "apiVersion": "v1", "kind": "Namespace", "name": "staging" }
+                ]
+            }
+        ]
+    })];
+
+    let filtered = parse_policy_reports_in_namespace(&snap, &raw_reports, Some("payments"), NOW_MS);
+    assert_eq!(filtered.findings.len(), 1);
+    assert_eq!(filtered.fail_count, 1);
+    assert_eq!(filtered.findings[0].timestamp_epoch_ms, Some(i64::MIN));
+    let target = filtered.findings[0].target.as_ref().expect("target");
+    assert_eq!(target.kind.kind, "Namespace");
+    assert_eq!(target.name, "payments");
+    assert_eq!(target.namespace, None);
 }

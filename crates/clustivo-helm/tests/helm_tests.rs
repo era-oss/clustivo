@@ -876,7 +876,11 @@ fn show_args_warnings_and_local_manifest_detection() {
     );
     assert_eq!(
         build_kustomize_args(std::path::Path::new("/tmp/overlay")),
-        vec!["kustomize", "/tmp/overlay"]
+        vec!["kustomize", "--", "/tmp/overlay"]
+    );
+    assert_eq!(
+        build_kustomize_args(std::path::Path::new("--enable-helm")),
+        vec!["kustomize", "--", "--enable-helm"]
     );
 
     let warnings = parse_cli_warnings(
@@ -947,6 +951,70 @@ fn show_args_warnings_and_local_manifest_detection() {
         assert!(rendered.rendered_yaml.contains("kind: Namespace"));
         assert!(rendered.rendered_yaml.contains("---"));
         assert!(rendered.rendered_yaml.contains("kind: ConfigMap"));
+
+        // DR-28: render_local_directory validates & canonicalizes dir (rejecting empty/missing
+        // and safely rendering a directory whose basename starts with `--`).
+        assert!(
+            cli.render_local_directory(
+                std::path::Path::new(""),
+                "plain-release",
+                &HelmCliScope::default(),
+                &HelmChartOptions::default(),
+            )
+            .await
+            .is_err()
+        );
+        let dash_dir = base.join("--enable-helm");
+        std::fs::create_dir_all(&dash_dir).unwrap();
+        std::fs::write(dash_dir.join("01-cm.yaml"), "kind: ConfigMap\n").unwrap();
+        let dash_rendered = cli
+            .render_local_directory(
+                &dash_dir,
+                "dash-release",
+                &HelmCliScope::default(),
+                &HelmChartOptions::default(),
+            )
+            .await
+            .expect("canonicalized leading-dash dir should render safely");
+        assert!(dash_rendered.rendered_yaml.contains("kind: ConfigMap"));
+
+        // DR-43: show_schema rejects oversized values.schema.json (> 1 MiB) and symlinks.
+        let big_chart = base.join("big-schema-chart");
+        std::fs::create_dir_all(&big_chart).unwrap();
+        std::fs::write(big_chart.join("Chart.yaml"), "name: big\nversion: 0.1.0\n").unwrap();
+        let big_schema_path = big_chart.join("values.schema.json");
+        let big_file = std::fs::File::create(&big_schema_path).unwrap();
+        big_file.set_len(1024 * 1024 + 1).unwrap();
+        drop(big_file);
+        let big_err = cli
+            .show_schema(&big_chart.display().to_string(), None)
+            .await
+            .expect_err("oversized values.schema.json must be rejected");
+        assert!(matches!(big_err, HelmCliError::Io { .. }));
+
+        #[cfg(unix)]
+        {
+            let sym_chart = base.join("sym-schema-chart");
+            std::fs::create_dir_all(&sym_chart).unwrap();
+            std::fs::write(sym_chart.join("Chart.yaml"), "name: sym\nversion: 0.1.0\n").unwrap();
+            let outside_schema = base.join("outside.schema.json");
+            std::fs::write(&outside_schema, r#"{"type":"object"}"#).unwrap();
+            std::os::unix::fs::symlink(&outside_schema, sym_chart.join("values.schema.json"))
+                .unwrap();
+            let sym_err = cli
+                .show_schema(&sym_chart.display().to_string(), None)
+                .await
+                .expect_err("symlinked values.schema.json must be rejected");
+            assert!(matches!(sym_err, HelmCliError::Io { .. }));
+
+            let sym_chart_dir = base.join("sym-chart-dir");
+            std::os::unix::fs::symlink(&chart_dir, &sym_chart_dir).unwrap();
+            let sym_dir_err = cli
+                .show_schema(&sym_chart_dir.display().to_string(), None)
+                .await
+                .expect_err("symlinked chart dir must be rejected by show_schema");
+            assert!(matches!(sym_dir_err, HelmCliError::Io { .. }));
+        }
     });
 
     std::fs::remove_dir_all(&base).expect("cleanup temp dir");

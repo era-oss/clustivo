@@ -250,8 +250,8 @@ pub fn hubble_summaries_to_traffic_edges(
 fn parse_verdict(raw: Option<&str>) -> HubbleVerdict {
     match raw.map(str::trim).map(str::to_ascii_uppercase).as_deref() {
         Some("FORWARDED") => HubbleVerdict::Forwarded,
-        Some("DROPPED" | "TRACED") => HubbleVerdict::Dropped,
-        Some("AUDIT") => HubbleVerdict::Audit,
+        Some("DROPPED") => HubbleVerdict::Dropped,
+        Some("AUDIT" | "TRACED") => HubbleVerdict::Audit,
         Some("ERROR") => HubbleVerdict::Error,
         _ => HubbleVerdict::Unknown,
     }

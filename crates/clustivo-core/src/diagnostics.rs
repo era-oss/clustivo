@@ -1010,6 +1010,7 @@ mod tests {
                 base_ts + i * 1_000,
             )
             .unwrap();
+            assert!(p.is_file());
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;

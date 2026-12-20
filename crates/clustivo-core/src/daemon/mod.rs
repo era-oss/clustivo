@@ -17,6 +17,7 @@ pub use clustivo_platform::daemon_transport::{
     startup_exe,
 };
 
+pub(crate) use client::prepare_daemon_for_self_update_with_session_counts;
 pub use client::{
     DaemonClientConfig, DaemonCoreBackend, DaemonUpdatePrepOutcome, GuiDaemonQuitAction,
     POST_CANCEL_DONE_GRACE, RecoveryTimings, connect_cli_or_fallback,

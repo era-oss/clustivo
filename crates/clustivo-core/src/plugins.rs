@@ -78,11 +78,11 @@ pub fn builtin_fallback_plugins() -> Vec<PluginActionDef> {
             args: vec![
                 "neat".to_owned(),
                 "get".to_owned(),
+                "-n".to_owned(),
+                "$NAMESPACE".to_owned(),
                 "--".to_owned(),
                 "$KIND".to_owned(),
                 "$NAME".to_owned(),
-                "-n".to_owned(),
-                "$NAMESPACE".to_owned(),
             ],
             confirm: false,
             background: false,

@@ -53,8 +53,8 @@ pub fn scan_orphaned_resources_with_verified_crds(
     let ctx = UsageIndex::build(snapshot);
     let mut entries: Vec<OrphanedResourceEntry> = Vec::new();
 
-    // 1. ConfigMaps
-    if kind_allowed("ConfigMap", &kind_filter) {
+    // 1. ConfigMaps (requires Pod inventory so partial/RBAC-403 snapshots do not false-positive)
+    if kind_allowed("ConfigMap", &kind_filter) && ctx.has_kind("Pod") {
         for rec in resources_of_kind(snapshot, "ConfigMap") {
             if !matches_ns_filter(rec, ns_filter) || is_system_configmap(rec) {
                 continue;
@@ -73,10 +73,28 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 2. Secrets
-    if kind_allowed("Secret", &kind_filter) {
+    // 2. Secrets (requires Pod inventory plus type-specific consumer inventories)
+    if kind_allowed("Secret", &kind_filter) && ctx.has_kind("Pod") {
         for rec in resources_of_kind(snapshot, "Secret") {
             if !matches_ns_filter(rec, ns_filter) || is_system_secret(rec, &ctx) {
+                continue;
+            }
+            let secret_type = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| json_str(j, &["type"]))
+                .unwrap_or("");
+            if secret_type == "kubernetes.io/tls"
+                && !ctx.has_kind("Ingress")
+                && !ctx.has_kind("Gateway")
+            {
+                continue;
+            }
+            if matches!(
+                secret_type,
+                "kubernetes.io/dockerconfigjson" | "kubernetes.io/dockercfg"
+            ) && !ctx.has_kind("ServiceAccount")
+            {
                 continue;
             }
             let ns = rec_ns(rec);
@@ -93,10 +111,16 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 3. PersistentVolumeClaims
-    if kind_allowed("PersistentVolumeClaim", &kind_filter) {
+    // 3. PersistentVolumeClaims (requires Pod inventory; StatefulSet-owned PVCs require StatefulSet inventory)
+    if kind_allowed("PersistentVolumeClaim", &kind_filter) && ctx.has_kind("Pod") {
         for rec in resources_of_kind(snapshot, "PersistentVolumeClaim") {
             if !matches_ns_filter(rec, ns_filter) {
+                continue;
+            }
+            let owned_by_sts_kind = owner_ref_tuples(rec)
+                .iter()
+                .any(|(_, kind, _)| kind == "StatefulSet");
+            if owned_by_sts_kind && !ctx.has_kind("StatefulSet") {
                 continue;
             }
             let ns = rec_ns(rec);
@@ -136,7 +160,7 @@ pub fn scan_orphaned_resources_with_verified_crds(
                     Some((c_ns.to_owned(), c_name.to_owned()))
                 })
                 .is_some_and(|pair| {
-                    !ctx.existing_pvcs.is_empty() && !ctx.existing_pvcs.contains(&pair)
+                    ctx.has_kind("PersistentVolumeClaim") && !ctx.existing_pvcs.contains(&pair)
                 });
 
             if is_released_or_avail || dangling_claim {
@@ -151,8 +175,12 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 5. StorageClasses (cluster-scoped)
-    if ns_filter.is_none() && kind_allowed("StorageClass", &kind_filter) {
+    // 5. StorageClasses (cluster-scoped; requires both PVC and PV inventories)
+    if ns_filter.is_none()
+        && kind_allowed("StorageClass", &kind_filter)
+        && ctx.has_kind("PersistentVolumeClaim")
+        && ctx.has_kind("PersistentVolume")
+    {
         for rec in resources_of_kind(snapshot, "StorageClass") {
             if is_default_storage_class(rec) {
                 continue;
@@ -192,7 +220,12 @@ pub fn scan_orphaned_resources_with_verified_crds(
                 continue;
             }
             let matched_pods = match extract_workload_selector(rec) {
-                Some(sel) if !sel.is_empty() => count_matching_pods(&ctx.pods_by_ns, &ns, &sel),
+                Some(sel) if !sel.is_empty() => {
+                    if !ctx.has_kind("Pod") {
+                        continue;
+                    }
+                    count_matching_pods(&ctx.pods_by_ns, &ns, &sel)
+                }
                 _ => {
                     // Selector-less Services (e.g. external DBs with manual Endpoints) cannot be
                     // proven orphaned unless Endpoints or EndpointSlice inventory is loaded.
@@ -215,7 +248,7 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 7. Ingresses
+    // 7. Ingresses (missing-Service check gated on Service inventory)
     if kind_allowed("Ingress", &kind_filter) {
         for rec in resources_of_kind(snapshot, "Ingress") {
             if !matches_ns_filter(rec, ns_filter) {
@@ -223,21 +256,37 @@ pub fn scan_orphaned_resources_with_verified_crds(
             }
             let ns = rec_ns(rec);
             let backends = extract_ingress_backend_services(rec);
+            if backends.is_empty() {
+                push_orphan(
+                    &mut entries,
+                    rec,
+                    "Networking",
+                    "Ingress defines no backend Services",
+                    None,
+                    now_ms,
+                );
+                continue;
+            }
+            if !ctx.has_kind("Service") {
+                continue;
+            }
             let any_exists = backends
                 .iter()
                 .any(|svc| ctx.existing_services.contains(&(ns.clone(), svc.clone())));
-            if backends.is_empty() || !any_exists {
-                let reason = if backends.is_empty() {
-                    "Ingress defines no backend Services"
-                } else {
-                    "All Ingress backend Services are missing"
-                };
-                push_orphan(&mut entries, rec, "Networking", reason, None, now_ms);
+            if !any_exists {
+                push_orphan(
+                    &mut entries,
+                    rec,
+                    "Networking",
+                    "All Ingress backend Services are missing",
+                    None,
+                    now_ms,
+                );
             }
         }
     }
 
-    // 8. HTTPRoutes (Gateway API)
+    // 8. HTTPRoutes (Gateway API; missing-Service check gated on Service inventory)
     if kind_allowed("HTTPRoute", &kind_filter) {
         for rec in resources_of_kind(snapshot, "HTTPRoute") {
             if !matches_ns_filter(rec, ns_filter) {
@@ -248,17 +297,33 @@ pub fn scan_orphaned_resources_with_verified_crds(
             if info.has_redirect_or_direct_response || info.has_non_service_backend_ref {
                 continue;
             }
+            if info.service_backends.is_empty() {
+                push_orphan(
+                    &mut entries,
+                    rec,
+                    "Networking",
+                    "HTTPRoute defines no backendRefs",
+                    None,
+                    now_ms,
+                );
+                continue;
+            }
+            if !ctx.has_kind("Service") {
+                continue;
+            }
             let any_exists = info
                 .service_backends
                 .iter()
                 .any(|(b_ns, svc)| ctx.existing_services.contains(&(b_ns.clone(), svc.clone())));
-            if info.service_backends.is_empty() || !any_exists {
-                let reason = if info.service_backends.is_empty() {
-                    "HTTPRoute defines no backendRefs"
-                } else {
-                    "All HTTPRoute backendRef Services are missing"
-                };
-                push_orphan(&mut entries, rec, "Networking", reason, None, now_ms);
+            if !any_exists {
+                push_orphan(
+                    &mut entries,
+                    rec,
+                    "Networking",
+                    "All HTTPRoute backendRef Services are missing",
+                    None,
+                    now_ms,
+                );
             }
         }
     }
@@ -350,7 +415,12 @@ pub fn scan_orphaned_resources_with_verified_crds(
             let is_evicted = status_reason.eq_ignore_ascii_case("Evicted");
             let is_finished =
                 phase.eq_ignore_ascii_case("Succeeded") || phase.eq_ignore_ascii_case("Failed");
-            let owned_by_active_job = owner_ref_tuples(rec)
+            let owners = owner_ref_tuples(rec);
+            let has_job_owner = owners.iter().any(|(_, kind, _)| kind == "Job");
+            if has_job_owner && !ctx.has_kind("Job") {
+                continue;
+            }
+            let owned_by_active_job = owners
                 .iter()
                 .any(|(uid, kind, _)| kind == "Job" && ctx.active_job_uids.contains(uid));
             if (is_evicted || is_finished) && !owned_by_active_job {
@@ -458,6 +528,9 @@ pub fn scan_orphaned_resources_with_verified_crds(
     }
 
     // 15. HorizontalPodAutoscalers
+    // Skip CRD-backed targets (non-built-in scaleTargetRef.apiVersion groups such as
+    // `argoproj.io/v1alpha1` `Rollout`) and gate built-in targets on that workload kind being
+    // present in `snapshot.resources_by_kind` (`DR-12`).
     if kind_allowed("HorizontalPodAutoscaler", &kind_filter) {
         for rec in resources_of_kind(snapshot, "HorizontalPodAutoscaler") {
             if !matches_ns_filter(rec, ns_filter) {
@@ -465,14 +538,23 @@ pub fn scan_orphaned_resources_with_verified_crds(
             }
             let ns = rec_ns(rec);
             let target = rec.summary_json.as_ref().and_then(|j| {
+                let api_version =
+                    json_str(j, &["spec", "scaleTargetRef", "apiVersion"]).unwrap_or("");
                 let kind = json_str(j, &["spec", "scaleTargetRef", "kind"])?;
                 let name = json_str(j, &["spec", "scaleTargetRef", "name"])?;
-                Some((kind.to_ascii_lowercase(), name.to_owned()))
+                Some((api_version, kind, name))
             });
             let missing_target = match target {
-                Some((ref t_kind, ref t_name)) => {
+                Some((api_version, t_kind, t_name)) => {
+                    if !is_builtin_hpa_scale_target(api_version, t_kind) {
+                        continue;
+                    }
+                    let t_kind_lower = t_kind.to_ascii_lowercase();
+                    if !ctx.has_kind(&t_kind_lower) {
+                        continue;
+                    }
                     !ctx.existing_workloads
-                        .contains(&(ns.clone(), t_kind.clone(), t_name.clone()))
+                        .contains(&(ns.clone(), t_kind_lower, t_name.to_owned()))
                 }
                 None => true,
             };
@@ -489,8 +571,8 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 16. PodDisruptionBudgets
-    if kind_allowed("PodDisruptionBudget", &kind_filter) {
+    // 16. PodDisruptionBudgets (requires Pod inventory)
+    if kind_allowed("PodDisruptionBudget", &kind_filter) && ctx.has_kind("Pod") {
         for rec in resources_of_kind(snapshot, "PodDisruptionBudget") {
             if !matches_ns_filter(rec, ns_filter) {
                 continue;
@@ -514,8 +596,8 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 17. NetworkPolicies
-    if kind_allowed("NetworkPolicy", &kind_filter) {
+    // 17. NetworkPolicies (requires Pod inventory)
+    if kind_allowed("NetworkPolicy", &kind_filter) && ctx.has_kind("Pod") {
         for rec in resources_of_kind(snapshot, "NetworkPolicy") {
             if !matches_ns_filter(rec, ns_filter) {
                 continue;
@@ -539,8 +621,12 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 18. ServiceAccounts
-    if kind_allowed("ServiceAccount", &kind_filter) {
+    // 18. ServiceAccounts (requires Pod, RoleBinding, and ClusterRoleBinding inventories)
+    if kind_allowed("ServiceAccount", &kind_filter)
+        && ctx.has_kind("Pod")
+        && ctx.has_kind("RoleBinding")
+        && ctx.has_kind("ClusterRoleBinding")
+    {
         for rec in resources_of_kind(snapshot, "ServiceAccount") {
             if !matches_ns_filter(rec, ns_filter) || rec.key.name == "default" {
                 continue;
@@ -560,8 +646,8 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 19. Roles
-    if kind_allowed("Role", &kind_filter) {
+    // 19. Roles (requires RoleBinding inventory)
+    if kind_allowed("Role", &kind_filter) && ctx.has_kind("RoleBinding") {
         for rec in resources_of_kind(snapshot, "Role") {
             if !matches_ns_filter(rec, ns_filter) || is_system_rbac_name(&rec.key.name) {
                 continue;
@@ -580,8 +666,12 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 20. ClusterRoles (cluster-scoped)
-    if ns_filter.is_none() && kind_allowed("ClusterRole", &kind_filter) {
+    // 20. ClusterRoles (cluster-scoped; requires RoleBinding and ClusterRoleBinding inventories)
+    if ns_filter.is_none()
+        && kind_allowed("ClusterRole", &kind_filter)
+        && ctx.has_kind("RoleBinding")
+        && ctx.has_kind("ClusterRoleBinding")
+    {
         for rec in resources_of_kind(snapshot, "ClusterRole") {
             if is_system_cluster_role(rec) {
                 continue;
@@ -623,8 +713,8 @@ pub fn scan_orphaned_resources_with_verified_crds(
         }
     }
 
-    // 23. PriorityClasses (cluster-scoped)
-    if ns_filter.is_none() && kind_allowed("PriorityClass", &kind_filter) {
+    // 23. PriorityClasses (cluster-scoped; requires Pod inventory)
+    if ns_filter.is_none() && kind_allowed("PriorityClass", &kind_filter) && ctx.has_kind("Pod") {
         for rec in resources_of_kind(snapshot, "PriorityClass") {
             let is_global_default = rec
                 .summary_json
@@ -648,7 +738,8 @@ pub fn scan_orphaned_resources_with_verified_crds(
     }
 
     // 24. CustomResourceDefinitions (cluster-scoped)
-    // Strictly gated behind `verified_zero_instance_crds` so partial snapshots never flag live CRDs.
+    // Strictly gated behind `verified_zero_instance_crds` so partial snapshots never flag live CRDs,
+    // and keyed by `(group, kind)` so same-kind CRDs in different API groups never collide (`DR-12`).
     if ns_filter.is_none()
         && kind_allowed("CustomResourceDefinition", &kind_filter)
         && let Some(verified_crds) = verified_zero_instance_crds
@@ -662,12 +753,25 @@ pub fn scan_orphaned_resources_with_verified_crds(
             if crd_kind.is_empty() {
                 continue;
             }
+            let crd_group = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| json_str(j, &["spec", "group"]))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| rec.key.name.split_once('.').map(|(_, g)| g))
+                .unwrap_or("");
+            let crd_group_lower = crd_group.to_ascii_lowercase();
             let crd_kind_lower = crd_kind.to_ascii_lowercase();
             let verified_zero = verified_crds.contains(&rec.key.name)
                 || verified_crds.contains(&rec.key.name.to_ascii_lowercase())
                 || verified_crds.contains(crd_kind)
                 || verified_crds.contains(&crd_kind_lower);
-            if verified_zero && !ctx.present_resource_kinds.contains(&crd_kind_lower) {
+            if verified_zero
+                && !ctx
+                    .present_resource_group_kinds
+                    .contains(&(crd_group_lower, crd_kind_lower))
+            {
                 push_orphan(
                     &mut entries,
                     rec,
@@ -738,10 +842,15 @@ struct UsageIndex<'a> {
     services_with_ready_endpoints: HashSet<(String, String)>,
     has_endpoint_inventory: bool,
     pods_by_ns: HashMap<String, Vec<&'a ResourceRecord>>,
-    present_resource_kinds: HashSet<String>,
+    loaded_kinds: HashSet<String>,
+    present_resource_group_kinds: HashSet<(String, String)>,
 }
 
 impl<'a> UsageIndex<'a> {
+    fn has_kind(&self, kind: &str) -> bool {
+        self.loaded_kinds.contains(&kind.to_ascii_lowercase())
+    }
+
     fn build(snapshot: &'a ClusterSnapshot) -> Self {
         let mut idx = Self {
             used_configmaps: HashSet::new(),
@@ -764,14 +873,27 @@ impl<'a> UsageIndex<'a> {
             services_with_ready_endpoints: HashSet::new(),
             has_endpoint_inventory: false,
             pods_by_ns: HashMap::new(),
-            present_resource_kinds: HashSet::new(),
+            loaded_kinds: HashSet::new(),
+            present_resource_group_kinds: HashSet::new(),
         };
 
-        for records in snapshot.resources_by_kind.values() {
+        for (kind_key, records) in &snapshot.resources_by_kind {
+            if let Some(kind_name) = kind_key.rsplit('/').next().filter(|s| !s.is_empty()) {
+                idx.loaded_kinds.insert(kind_name.to_ascii_lowercase());
+            }
             for rec in records {
-                if rec.key.kind.kind != "CustomResourceDefinition" {
-                    idx.present_resource_kinds
-                        .insert(rec.key.kind.kind.to_ascii_lowercase());
+                let kind_lower = rec.key.kind.kind.to_ascii_lowercase();
+                if !kind_lower.is_empty() {
+                    idx.loaded_kinds.insert(kind_lower.clone());
+                }
+                if !rec
+                    .key
+                    .kind
+                    .kind
+                    .eq_ignore_ascii_case("CustomResourceDefinition")
+                {
+                    idx.present_resource_group_kinds
+                        .insert((rec.key.kind.group.to_ascii_lowercase(), kind_lower));
                 }
             }
         }
@@ -846,7 +968,7 @@ impl<'a> UsageIndex<'a> {
         // Index Endpoints & EndpointSlices for Service readiness
         let endpoint_slices = resources_of_kind(snapshot, "EndpointSlice");
         let legacy_endpoints = resources_of_kind(snapshot, "Endpoints");
-        idx.has_endpoint_inventory = !endpoint_slices.is_empty() || !legacy_endpoints.is_empty();
+        idx.has_endpoint_inventory = idx.has_kind("EndpointSlice") || idx.has_kind("Endpoints");
 
         for ep in endpoint_slices {
             let ns = rec_ns(ep);
@@ -966,6 +1088,13 @@ impl<'a> UsageIndex<'a> {
             "CronJob",
         ] {
             for rec in resources_of_kind(snapshot, wl_kind) {
+                let is_builtin_group = rec.key.kind.group.is_empty()
+                    || rec.key.kind.group.eq_ignore_ascii_case("apps")
+                    || rec.key.kind.group.eq_ignore_ascii_case("extensions")
+                    || rec.key.kind.group.eq_ignore_ascii_case("batch");
+                if !is_builtin_group {
+                    continue;
+                }
                 let ns = rec_ns(rec);
                 idx.existing_workloads.insert((
                     ns.clone(),
@@ -1232,6 +1361,9 @@ fn is_system_secret(rec: &ResourceRecord, ctx: &UsageIndex<'_>) -> bool {
         return true;
     }
     if secret_type == "kubernetes.io/service-account-token" {
+        if !ctx.has_kind("ServiceAccount") {
+            return true;
+        }
         let sa_name = rec
             .annotations
             .get("kubernetes.io/service-account.name")
@@ -1435,6 +1567,30 @@ fn inspect_httproute_backends(rec: &ResourceRecord, default_ns: &str) -> HttpRou
     info
 }
 
+fn is_builtin_hpa_scale_target(api_version: &str, kind: &str) -> bool {
+    let group = match api_version.trim().split_once('/') {
+        Some((g, _)) => g.trim(),
+        None => "",
+    };
+    let is_builtin_group = group.is_empty()
+        || group.eq_ignore_ascii_case("apps")
+        || group.eq_ignore_ascii_case("extensions")
+        || group.eq_ignore_ascii_case("batch");
+    if !is_builtin_group {
+        return false;
+    }
+    matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "deployment"
+            | "statefulset"
+            | "daemonset"
+            | "replicaset"
+            | "replicationcontroller"
+            | "job"
+            | "cronjob"
+    )
+}
+
 fn check_binding_orphan_reason(
     rec: &ResourceRecord,
     is_cluster: bool,
@@ -1454,15 +1610,13 @@ fn check_binding_orphan_reason(
 
     if role_kind == "Role" && !is_cluster {
         let ns = rec_ns(rec);
-        if !ctx.existing_roles.is_empty()
-            && !ctx.existing_roles.contains(&(ns, role_name.to_owned()))
-        {
+        if ctx.has_kind("Role") && !ctx.existing_roles.contains(&(ns, role_name.to_owned())) {
             return Some(format!("RoleBinding targets missing Role '{role_name}'"));
         }
     } else if role_kind == "ClusterRole"
         && !is_system_rbac_name(role_name)
         && !matches!(role_name, "cluster-admin" | "admin" | "edit" | "view")
-        && !ctx.existing_cluster_roles.is_empty()
+        && ctx.has_kind("ClusterRole")
         && !ctx.existing_cluster_roles.contains(role_name)
     {
         return Some(format!("Binding targets missing ClusterRole '{role_name}'"));
@@ -1470,7 +1624,7 @@ fn check_binding_orphan_reason(
 
     // If all subjects are ServiceAccounts and SAs were captured in snapshot, check if any exists.
     if let Some(subjs) = subjects
-        && !ctx.existing_sas.is_empty()
+        && ctx.has_kind("ServiceAccount")
         && subjs
             .iter()
             .all(|s| s.get("kind").and_then(Value::as_str) == Some("ServiceAccount"))

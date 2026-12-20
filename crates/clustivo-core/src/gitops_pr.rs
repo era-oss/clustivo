@@ -27,8 +27,13 @@ use clustivo_types::{
     GitOpsPrResult, OptimizationPlan, OptimizationProposal, OrphanSweepReport, PolicyReportSummary,
     RightsizingRecommendation, SanitizerReport,
 };
+use tokio::io::AsyncReadExt;
 
 use crate::safety::SafetyGuard;
+use crate::security::sanitize_https_external_url;
+
+const MAX_GITOPS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_GITOPS_STDERR_BYTES: usize = 256 * 1024;
 
 /// Branch names strictly protected from direct Clustivo GitOps PR branch creation (`F-23.4`).
 pub const PROTECTED_GIT_BRANCHES: &[&str] = &["main", "master", "production", "prod"];
@@ -238,10 +243,8 @@ pub async fn execute_gitops_pr(
                 prepared.base_branch.clone(),
                 "--head".to_owned(),
                 prepared.branch_name.clone(),
-                "--title".to_owned(),
-                prepared.pr_title.clone(),
-                "--body".to_owned(),
-                prepared.pr_body_markdown.clone(),
+                format!("--title={}", prepared.pr_title),
+                format!("--body={}", prepared.pr_body_markdown),
             ]);
             let output = run_forge_cli("gh", &prepared.canonical_repo, &gh_args).await?;
             extract_first_https_url(&output)
@@ -256,10 +259,8 @@ pub async fn execute_gitops_pr(
                 prepared.base_branch.clone(),
                 "--source-branch".to_owned(),
                 prepared.branch_name.clone(),
-                "--title".to_owned(),
-                prepared.pr_title.clone(),
-                "--description".to_owned(),
-                prepared.pr_body_markdown.clone(),
+                format!("--title={}", prepared.pr_title),
+                format!("--description={}", prepared.pr_body_markdown),
             ]);
             let output = run_forge_cli("glab", &prepared.canonical_repo, &glab_args).await?;
             extract_first_https_url(&output)
@@ -576,10 +577,16 @@ fn validate_relative_manifest_path(suggested_rel_path: &str) -> Result<PathBuf, 
 
     let mut rel = PathBuf::new();
     for seg in suggested_rel_path.split('/') {
+        let trimmed_ntfs = seg.trim_end_matches(['.', ' ']);
         if seg.is_empty()
             || seg == "."
             || seg == ".."
-            || seg.eq_ignore_ascii_case(".git")
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg.contains(':')
+            || seg.contains('~')
+            || trimmed_ntfs.is_empty()
+            || trimmed_ntfs.eq_ignore_ascii_case(".git")
             || seg.starts_with('-')
         {
             return Err(AppError::validation(format!(
@@ -651,6 +658,28 @@ fn ensure_safe_parent_dirs_inside_repo(
     Ok(())
 }
 
+async fn read_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let Some(mut r) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let take = (limit - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(buf)
+}
+
 async fn run_git_checked(repo_path: &Path, args: &[String]) -> Result<String, AppError> {
     let mut cmd = command_no_window("git");
     cmd.arg("-C")
@@ -667,37 +696,48 @@ async fn run_git_checked(repo_path: &Path, args: &[String]) -> Result<String, Ap
         cmd.env("PATH", path);
     }
 
-    let output = tokio::time::timeout(GITOPS_CMD_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            AppError::new(
-                ErrorKind::Network,
-                format!(
-                    "git command timed out after {}s",
-                    GITOPS_CMD_TIMEOUT.as_secs()
-                ),
-            )
-        })?
-        .map_err(|err| {
-            if err.kind() == IoErrorKind::NotFound {
-                AppError::unsupported("`git` CLI is not installed or not found on PATH")
-            } else {
-                AppError::internal(format!("failed running git: {err}"))
-            }
-        })?;
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == IoErrorKind::NotFound {
+            AppError::unsupported("`git` CLI is not installed or not found on PATH")
+        } else {
+            AppError::internal(format!("failed running git: {err}"))
+        }
+    })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(GITOPS_CMD_TIMEOUT, async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_pipe_bounded(stdout_pipe, MAX_GITOPS_STDOUT_BYTES),
+            read_pipe_bounded(stderr_pipe, MAX_GITOPS_STDERR_BYTES),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((status_res?, out_res?, err_res?))
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!(
+                "git command timed out after {}s",
+                GITOPS_CMD_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|err| AppError::internal(format!("failed waiting on git: {err}")))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        let detail = if stderr.is_empty() { stdout } else { stderr };
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+        let raw_detail = if stderr.is_empty() { stdout } else { stderr };
+        let detail = SafetyGuard::redact_text_secrets(&raw_detail);
         return Err(AppError::storage(format!(
             "git {:?} failed (exit {:?}): {detail}",
             args.first().map_or("", String::as_str),
-            output.status.code()
+            status.code()
         )));
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
 async fn git_has_staged_changes(
@@ -748,41 +788,49 @@ async fn run_forge_cli(
         cmd.env("PATH", path);
     }
 
-    let output = tokio::time::timeout(GITOPS_CMD_TIMEOUT, cmd.output())
-        .await
-        .map_err(|_| {
-            AppError::new(
-                ErrorKind::Network,
-                format!(
-                    "`{binary}` CLI timed out after {}s",
-                    GITOPS_CMD_TIMEOUT.as_secs()
-                ),
-            )
-        })?
-        .map_err(|err| {
-            if err.kind() == IoErrorKind::NotFound {
-                AppError::unsupported(format!(
-                    "Git forge CLI `{binary}` is not installed or not found on PATH"
-                ))
-            } else {
-                AppError::internal(format!("failed spawning `{binary}`: {err}"))
-            }
-        })?;
+    let mut child = cmd.spawn().map_err(|err| {
+        if err.kind() == IoErrorKind::NotFound {
+            AppError::unsupported(format!(
+                "Git forge CLI `{binary}` is not installed or not found on PATH"
+            ))
+        } else {
+            AppError::internal(format!("failed spawning `{binary}`: {err}"))
+        }
+    })?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (status, stdout_bytes, stderr_bytes) = tokio::time::timeout(GITOPS_CMD_TIMEOUT, async {
+        let (out_res, err_res, status_res) = tokio::join!(
+            read_pipe_bounded(stdout_pipe, MAX_GITOPS_STDOUT_BYTES),
+            read_pipe_bounded(stderr_pipe, MAX_GITOPS_STDERR_BYTES),
+            child.wait()
+        );
+        Ok::<_, std::io::Error>((status_res?, out_res?, err_res?))
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!(
+                "`{binary}` CLI timed out after {}s",
+                GITOPS_CMD_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|err| AppError::internal(format!("failed waiting on `{binary}`: {err}")))?;
 
-    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-    if !output.status.success() {
-        let detail = if stderr.trim().is_empty() {
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    if !status.success() {
+        let raw_detail = if stderr.trim().is_empty() {
             stdout.trim()
         } else {
             stderr.trim()
         };
+        let detail = SafetyGuard::redact_text_secrets(raw_detail);
         return Err(AppError::new(
             ErrorKind::Network,
-            format!(
-                "`{binary}` failed (exit {:?}): {detail}",
-                output.status.code()
-            ),
+            format!("`{binary}` failed (exit {:?}): {detail}", status.code()),
         ));
     }
 
@@ -792,8 +840,8 @@ async fn run_forge_cli(
 fn extract_first_https_url(raw: &str) -> Option<String> {
     for token in raw.split_whitespace() {
         let trimmed = token.trim_matches(|c| matches!(c, '(' | ')' | '<' | '>' | '"' | '\'' | ','));
-        if trimmed.starts_with("https://") && trimmed.len() > "https://".len() {
-            return Some(trimmed.to_owned());
+        if let Some(valid) = sanitize_https_external_url(trimmed) {
+            return Some(valid);
         }
     }
     None
@@ -1072,5 +1120,34 @@ mod tests {
         assert_eq!(entries[0].action, "gitops_pr_create");
         assert!(!entries[0].diff_summary.contains("super-secret-token-12345"));
         assert!(entries[0].diff_summary.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn dr22_and_dr25_rejects_ntfs_git_aliases_ads_and_malformed_pr_urls() {
+        for bad_path in [
+            ".git./hooks/pre-commit",
+            ".git /config",
+            "dir/foo:bar.yaml",
+            "dir/GIT~1/config",
+            "dir/trailing-dot.",
+            "dir/trailing-space ",
+        ] {
+            assert!(
+                validate_relative_manifest_path(bad_path).is_err(),
+                "DR-22: unsafe path `{bad_path}` must be rejected"
+            );
+        }
+        assert!(validate_relative_manifest_path("clusters/dev/app.yaml").is_ok());
+
+        // DR-25: extract_first_https_url rejects malformed/userinfo/non-https URLs.
+        assert_eq!(extract_first_https_url("https:///only-path"), None);
+        assert_eq!(
+            extract_first_https_url("https://user:pass@github.com/org/repo/pull/1"),
+            None
+        );
+        assert_eq!(
+            extract_first_https_url("Opened https://github.com/org/repo/pull/42 successfully"),
+            Some("https://github.com/org/repo/pull/42".to_owned())
+        );
     }
 }

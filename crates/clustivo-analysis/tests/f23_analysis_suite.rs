@@ -2215,3 +2215,19 @@ resources:
         Some(SanitizerSeverity::Error)
     );
 }
+
+#[test]
+fn dr36_hubble_traced_verdict_maps_to_audit_without_inflating_drops_or_error_rate() {
+    let traced_line = r#"{"flow":{"time":"2026-04-12T10:00:05Z","verdict":"TRACED","source":{"namespace":"prod","pod_name":"web-0","workloads":[{"name":"web"}]},"destination":{"namespace":"prod","pod_name":"api-0","workloads":[{"name":"api"}]},"l4":{"TCP":{"destination_port":8080}},"l7":{"latency_ns":5000000,"http":{"method":"GET","url":"/healthz","code":200}}}}"#;
+    let rec = parse_hubble_flow_json_line(traced_line).expect("valid TRACED flow");
+    assert_eq!(rec.verdict, HubbleVerdict::Audit);
+    assert!(!rec.is_error);
+    assert!(rec.drop_reason.is_none());
+
+    let summaries = aggregate_hubble_l7_summaries(&[rec]);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].total_flows, 1);
+    assert_eq!(summaries[0].audit_flows, 1);
+    assert_eq!(summaries[0].dropped_flows, 0);
+    assert!((summaries[0].error_rate_percent - 0.0).abs() < f64::EPSILON);
+}

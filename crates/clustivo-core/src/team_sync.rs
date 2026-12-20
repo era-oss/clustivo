@@ -645,7 +645,7 @@ pub async fn preview_team_sync_diff(
     };
 
     let remote_sha = envelope_sha256_hex(&remote_env)?;
-    let remote_payload = open_team_payload(&remote_env, passphrase.expose_secret())?;
+    let remote_payload = open_team_payload_async(remote_env, passphrase).await?;
     let changed_sections = compute_payload_diff_sections(&local_payload, &remote_payload);
     let conflict = has_sync_conflict(&config.team_sync, remote_payload.revision, &remote_sha);
 
@@ -668,6 +668,27 @@ pub async fn preview_team_sync_diff(
             )
         }),
     })
+}
+
+async fn open_team_payload_async(
+    envelope: EncryptedSyncEnvelope,
+    passphrase: RedactedSecret,
+) -> Result<TeamSpacePayload, AppError> {
+    tokio::task::spawn_blocking(move || open_team_payload(&envelope, passphrase.expose_secret()))
+        .await
+        .map_err(|e| AppError::internal(format!("team sync decrypt task failed: {e}")))?
+}
+
+async fn seal_team_payload_async(
+    payload: TeamSpacePayload,
+    passphrase: RedactedSecret,
+    iterations: u32,
+) -> Result<EncryptedSyncEnvelope, AppError> {
+    tokio::task::spawn_blocking(move || {
+        seal_team_payload_with_iterations(&payload, passphrase.expose_secret(), iterations)
+    })
+    .await
+    .map_err(|e| AppError::internal(format!("team sync encrypt task failed: {e}")))?
 }
 
 /// Applies a decrypted [`TeamSpacePayload`] non-destructively into local config, TOML files, and
@@ -853,7 +874,7 @@ pub async fn pull_team_sync_space(
         .await?
         .ok_or_else(|| AppError::not_found(format!("team sync space `{space_id}` not found")))?;
     let remote_sha = envelope_sha256_hex(&remote_env)?;
-    let remote_payload = open_team_payload(&remote_env, passphrase.expose_secret())?;
+    let remote_payload = open_team_payload_async(remote_env, passphrase).await?;
     let changed_sections = compute_payload_diff_sections(&local_before, &remote_payload);
 
     let effective_allow_plugins = allow_import_plugins && config.team_sync.allow_import_plugins;
@@ -943,7 +964,8 @@ pub async fn push_team_sync_space_with_iterations(
                 "local",
                 now_epoch_ms,
             )?;
-            let changed_sections = open_team_payload(&remote_env, passphrase.expose_secret())
+            let changed_sections = open_team_payload_async(remote_env.clone(), passphrase.clone())
+                .await
                 .map(|rem| compute_payload_diff_sections(&local_preview, &rem))
                 .unwrap_or_else(|_| vec!["remote_changed".to_owned()]);
             return Ok(TeamSyncStatusReport {
@@ -973,8 +995,7 @@ pub async fn push_team_sync_space_with_iterations(
         "clustivo-user",
         now_epoch_ms,
     )?;
-    let envelope =
-        seal_team_payload_with_iterations(&payload, passphrase.expose_secret(), iterations)?;
+    let envelope = seal_team_payload_async(payload, passphrase, iterations).await?;
     let new_sha = envelope_sha256_hex(&envelope)?;
 
     write_remote_envelope(&config.team_sync.backend, &envelope, keychain).await?;
@@ -1065,7 +1086,7 @@ pub async fn resolve_team_sync_conflict_with_iterations(
             if let Some(remote_env) =
                 fetch_remote_envelope(&config.team_sync.backend, space_id, keychain).await?
             {
-                let remote_payload = open_team_payload(&remote_env, passphrase.expose_secret())?;
+                let remote_payload = open_team_payload_async(remote_env, passphrase).await?;
                 // Merge remote non-destructively into local state first (keeping local aliases
                 // for colliding keys and preserving SEC-06 plugin opt-in default).
                 let local_aliases = config.aliases.clone();

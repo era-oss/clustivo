@@ -307,6 +307,85 @@ async fn run_git_checked(repo_path: &Path, args: &[&str]) -> Result<String, AppE
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Walks every component of `rel_subdir` beneath `repo_path` with `symlink_metadata`,
+/// rejecting symlinks or non-directory intermediate entries, optionally creating missing
+/// directories when `create_if_missing` is true, and verifying canonical containment inside
+/// `repo_path` (`DR-23`).
+///
+/// Returns `Ok(None)` when `create_if_missing == false` and an intermediate component does not
+/// exist yet.
+fn resolve_safe_git_target_dir(
+    repo_path: &Path,
+    rel_subdir: &Path,
+    create_if_missing: bool,
+) -> Result<Option<PathBuf>, AppError> {
+    let canonical_repo = fs::canonicalize(repo_path).map_err(|e| {
+        AppError::storage(format!(
+            "failed canonicalizing git sync repository `{}`: {e}",
+            repo_path.display()
+        ))
+    })?;
+
+    let mut cur = repo_path.to_path_buf();
+    for comp in rel_subdir.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AppError::validation(format!(
+                    "refusing symlink component `{}` inside git sync subdir",
+                    cur.display()
+                )));
+            }
+            Ok(meta) if !meta.file_type().is_dir() => {
+                return Err(AppError::validation(format!(
+                    "git sync subdir component `{}` is not a directory",
+                    cur.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !create_if_missing {
+                    return Ok(None);
+                }
+                ensure_private_dir(&cur)?;
+                let post_meta = fs::symlink_metadata(&cur).map_err(|e| {
+                    AppError::storage(format!(
+                        "failed verifying created git sync subdir `{}`: {e}",
+                        cur.display()
+                    ))
+                })?;
+                if post_meta.file_type().is_symlink() || !post_meta.file_type().is_dir() {
+                    return Err(AppError::validation(format!(
+                        "refusing symlink or non-directory git sync subdir `{}`",
+                        cur.display()
+                    )));
+                }
+            }
+            Err(err) => {
+                return Err(AppError::storage(format!(
+                    "failed inspecting git sync subdir `{}`: {err}",
+                    cur.display()
+                )));
+            }
+        }
+    }
+
+    let canonical_target = fs::canonicalize(&cur).map_err(|e| {
+        AppError::storage(format!(
+            "failed canonicalizing git sync target directory `{}`: {e}",
+            cur.display()
+        ))
+    })?;
+    if !canonical_target.starts_with(&canonical_repo) {
+        return Err(AppError::validation(format!(
+            "git sync target directory `{}` escaped repository root `{}`",
+            cur.display(),
+            repo_path.display()
+        )));
+    }
+    Ok(Some(cur))
+}
+
 /// Pulls fast-forward updates from `remote`/`branch` in `repo_path` and reads the encrypted
 /// envelope for `space_id` inside `subdir`.
 pub async fn git_sync_pull_and_read(
@@ -326,14 +405,13 @@ pub async fn git_sync_pull_and_read(
             repo_path.display()
         )));
     }
+    let _ = resolve_safe_git_target_dir(repo_path, &rel_subdir, false)?;
 
     let _ = run_git_checked(repo_path, &["fetch", "--", remote, branch]).await?;
     let _ = run_git_checked(repo_path, &["pull", "--ff-only", "--", remote, branch]).await?;
 
-    let target_dir = if rel_subdir.as_os_str().is_empty() {
-        repo_path.to_path_buf()
-    } else {
-        repo_path.join(&rel_subdir)
+    let Some(target_dir) = resolve_safe_git_target_dir(repo_path, &rel_subdir, false)? else {
+        return Ok(None);
     };
     read_local_sync_envelope(&target_dir, space_id)
 }
@@ -358,11 +436,8 @@ pub async fn git_sync_write_and_push(
         )));
     }
 
-    let target_dir = if rel_subdir.as_os_str().is_empty() {
-        repo_path.to_path_buf()
-    } else {
-        repo_path.join(&rel_subdir)
-    };
+    let target_dir = resolve_safe_git_target_dir(repo_path, &rel_subdir, true)?
+        .ok_or_else(|| AppError::storage("failed resolving git sync target directory"))?;
     let written = write_local_sync_envelope(&target_dir, envelope)?;
 
     let rel_file = if rel_subdir.as_os_str().is_empty() {
@@ -384,6 +459,7 @@ pub async fn git_sync_write_and_push(
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            .kill_on_drop(true)
             .status(),
     )
     .await
@@ -414,9 +490,9 @@ fn is_loopback_host(host: &str) -> bool {
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host.trim());
     clean.eq_ignore_ascii_case("localhost")
-        || clean == "127.0.0.1"
-        || clean == "::1"
-        || clean.starts_with("127.")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Validates a WebDAV or S3 endpoint URL, refusing non-loopback `http://` unless
@@ -481,7 +557,7 @@ fn build_sync_http_agent() -> Agent {
         .tls_config(tls)
         .timeout_global(Some(HTTP_SYNC_TIMEOUT))
         .timeout_connect(Some(HTTP_SYNC_CONNECT_TIMEOUT))
-        .max_redirects(3)
+        .max_redirects(0)
         .redirect_auth_headers(RedirectAuthHeaders::Never)
         .http_status_as_error(false)
         .user_agent(concat!("clustivo/", env!("CARGO_PKG_VERSION")))
@@ -955,14 +1031,105 @@ mod tests {
             validate_sync_endpoint_url("https://dav.example.com/clustivo", false, "WebDAV").is_ok()
         );
         assert!(validate_sync_endpoint_url("http://127.0.0.1:9000/sync", false, "WebDAV").is_ok());
+        assert!(validate_sync_endpoint_url("http://127.0.0.2:9000/sync", false, "WebDAV").is_ok());
+        assert!(validate_sync_endpoint_url("http://[::1]:9000/sync", false, "S3").is_ok());
         assert!(validate_sync_endpoint_url("http://localhost:9000/sync", false, "S3").is_ok());
         assert!(
             validate_sync_endpoint_url("http://dav.example.com/sync", false, "WebDAV").is_err()
+        );
+        // DR-07: Hostnames starting with `127.` are NOT loopback IPs and must be rejected over HTTP.
+        assert!(
+            validate_sync_endpoint_url("http://127.evil.example/sync", false, "WebDAV").is_err()
+        );
+        assert!(validate_sync_endpoint_url("http://127.evil.example/sync", false, "S3").is_err());
+        assert!(
+            validate_sync_endpoint_url("http://127.0.0.1.evil.example/sync", false, "WebDAV")
+                .is_err()
         );
         assert!(validate_sync_endpoint_url("http://dav.example.com/sync", true, "WebDAV").is_ok());
         assert!(
             validate_sync_endpoint_url("https://user:pass@dav.example.com/sync", false, "WebDAV")
                 .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_sync_rejects_intermediate_symlink_subdir_escape() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&repo).unwrap();
+        fs::create_dir_all(outside.join("nested")).unwrap();
+
+        // Intermediate symlink component `repo/link -> outside` with non-symlink leaf `nested`.
+        symlink(&outside, repo.join("link")).unwrap();
+
+        let rel = validate_safe_subdir("link/nested").unwrap();
+        let err_read = resolve_safe_git_target_dir(&repo, &rel, false)
+            .expect_err("intermediate symlink in git subdir must be rejected on read");
+        assert_eq!(err_read.kind, ErrorKind::Validation);
+
+        let err_write = resolve_safe_git_target_dir(&repo, &rel, true)
+            .expect_err("intermediate symlink in git subdir must be rejected on write");
+        assert_eq!(err_write.kind, ErrorKind::Validation);
+
+        let env = sample_envelope("team-escape");
+        let push_err = git_sync_write_and_push(&repo, "origin", "main", "link/nested", &env)
+            .await
+            .expect_err("git_sync_write_and_push must reject intermediate symlink subdir");
+        assert_eq!(push_err.kind, ErrorKind::Validation);
+
+        let pull_err =
+            git_sync_pull_and_read(&repo, "origin", "main", "link/nested", "team-escape")
+                .await
+                .expect_err("git_sync_pull_and_read must reject intermediate symlink subdir");
+        assert_eq!(pull_err.kind, ErrorKind::Validation);
+    }
+
+    #[test]
+    fn sync_http_agent_refuses_redirects_preventing_downgrade() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        target_listener.set_nonblocking(true).unwrap();
+
+        let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let redirect_addr = redirect_listener.local_addr().unwrap();
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let target_hit_srv = Arc::clone(&target_hit);
+
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = redirect_listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            drop(stream.read(&mut buf));
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/downgraded\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            if target_listener.accept().is_ok() {
+                target_hit_srv.store(true, Ordering::SeqCst);
+            }
+        });
+
+        let err = webdav_get_envelope(
+            &format!("http://{redirect_addr}/dav"),
+            "team-a",
+            Some("alice"),
+            Some("secret"),
+            false,
+        )
+        .expect_err("302 redirect must not be followed by sync HTTP transport");
+        assert_eq!(err.kind, ErrorKind::Network);
+
+        server.join().unwrap();
+        assert!(
+            !target_hit.load(Ordering::SeqCst),
+            "redirect target must never be contacted"
         );
     }
 

@@ -401,27 +401,26 @@ pub async fn run_ai_prompt_with_keychain_arc(
     keychain: Arc<dyn KeychainBackend>,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
 ) -> Result<AiPromptOutcome, AppError> {
-    let preloaded_api_key = if matches!(
-        ai_config.provider,
-        AiProviderKind::OpenAiCompatible | AiProviderKind::Anthropic
-    ) && ai_config
-        .endpoint_url
-        .as_deref()
-        .is_some_and(|e| !e.trim().is_empty())
-        && let Some(kref) = ai_config.keychain_api_key_ref.clone()
-    {
-        tokio::task::spawn_blocking(move || {
-            keychain
-                .get_secret(CLUSTIVO_KEYCHAIN_SERVICE, &kref)
-                .ok()
-                .flatten()
-        })
-        .await
-        .ok()
-        .flatten()
-    } else {
-        None
-    };
+    let needs_keychain_key = matches!(ai_config.provider, AiProviderKind::Anthropic)
+        || (matches!(ai_config.provider, AiProviderKind::OpenAiCompatible)
+            && ai_config
+                .endpoint_url
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty()));
+    let preloaded_api_key =
+        if needs_keychain_key && let Some(kref) = ai_config.keychain_api_key_ref.clone() {
+            tokio::task::spawn_blocking(move || {
+                keychain
+                    .get_secret(CLUSTIVO_KEYCHAIN_SERVICE, &kref)
+                    .ok()
+                    .flatten()
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
     run_ai_prompt_inner(
         session_id,
         agent_id,
@@ -450,14 +449,13 @@ pub async fn run_ai_prompt(
     keychain: &dyn KeychainBackend,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
 ) -> Result<AiPromptOutcome, AppError> {
-    let preloaded_api_key = if matches!(
-        ai_config.provider,
-        AiProviderKind::OpenAiCompatible | AiProviderKind::Anthropic
-    ) && ai_config
-        .endpoint_url
-        .as_deref()
-        .is_some_and(|e| !e.trim().is_empty())
-    {
+    let needs_keychain_key = matches!(ai_config.provider, AiProviderKind::Anthropic)
+        || (matches!(ai_config.provider, AiProviderKind::OpenAiCompatible)
+            && ai_config
+                .endpoint_url
+                .as_deref()
+                .is_some_and(|e| !e.trim().is_empty()));
+    let preloaded_api_key = if needs_keychain_key {
         ai_config
             .keychain_api_key_ref
             .as_deref()
@@ -587,9 +585,9 @@ async fn run_ai_prompt_inner(
             // Honest offline diagnostic summary if local agent/endpoint is unreachable,
             // while still preserving Ask-First proposal workflow when applicable.
             if proposed_mutation.is_some() {
+                let safe_err = SafetyGuard::redact_text_secrets(&err.message);
                 format!(
-                    "Prepared redacted change proposal for review (provider `{agent_id}` unavailable: {}). Approve or Deny below before any cluster mutation executes.",
-                    err.message
+                    "Prepared redacted change proposal for review (provider `{agent_id}` unavailable: {safe_err}). Approve or Deny below before any cluster mutation executes."
                 )
             } else {
                 return Err(err);
@@ -849,6 +847,37 @@ pub fn build_acp_cli_args(agent_id: &str, model: Option<&str>) -> Result<Vec<Str
     }
 }
 
+const MAX_ACP_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ACP_STDERR_BYTES: usize = 256 * 1024;
+
+async fn read_acp_pipe_bounded<R: tokio::io::AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+) -> std::io::Result<Vec<u8>> {
+    let Some(mut r) = reader else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < limit {
+            let take = (limit - buf.len()).min(n);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    }
+    Ok(buf)
+}
+
+fn isolated_missing_kubeconfig_path() -> PathBuf {
+    std::env::temp_dir()
+        .join(format!("clustivo-ai-no-kubeconfig-{}", std::process::id()))
+        .join("nonexistent-kubeconfig.yaml")
+}
+
 async fn call_local_acp_cli(
     agent_id: &str,
     model: Option<&str>,
@@ -868,9 +897,24 @@ async fn call_local_acp_cli(
     let combined = format!(
         "Read-only Kubernetes diagnosis (do not apply mutations).\nContext:\n{context}\n\nRequest:\n{prompt}"
     );
-    // Pass prompt/context via stdin (never process `argv`) and strip `KUBECONFIG` when no
-    // scoped ephemeral kubeconfig is attached (`SEC-16`).
-    let mut cmd = command_no_window(agent_id);
+
+    let login_path = if cfg!(target_os = "macos") {
+        resolve_login_shell_path().await
+    } else {
+        None
+    };
+    let search_path = login_path
+        .clone()
+        .or_else(|| std::env::var("PATH").ok())
+        .unwrap_or_default();
+    let extra_dirs = expanded_ai_cli_search_dirs(resolve_os_home_dir().as_deref());
+    let resolved_bin = find_executable_in_path_and_dirs(agent_id, &search_path, &extra_dirs)
+        .unwrap_or_else(|| PathBuf::from(agent_id));
+
+    // Pass prompt/context via stdin (never process `argv`) and point `KUBECONFIG` to a
+    // guaranteed-nonexistent private path when no scoped ephemeral kubeconfig is attached so
+    // external CLIs can never silently fall back to `~/.kube/config` (`SEC-16`, `DR-27`, `DR-44`).
+    let mut cmd = command_no_window(&resolved_bin);
     cmd.args(&cli_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -879,11 +923,9 @@ async fn call_local_acp_cli(
     if let Some(guard) = scoped_kubeconfig {
         cmd.env("KUBECONFIG", guard.path());
     } else {
-        cmd.env_remove("KUBECONFIG");
+        cmd.env("KUBECONFIG", isolated_missing_kubeconfig_path());
     }
-    if cfg!(target_os = "macos")
-        && let Some(path) = resolve_login_shell_path().await
-    {
+    if let Some(path) = login_path {
         cmd.env("PATH", path);
     }
     let child = cmd.spawn().map_err(|e| {
@@ -895,8 +937,8 @@ async fn call_local_acp_cli(
     run_acp_child_with_stdin_timeout(agent_id, child, combined.as_bytes(), AI_HTTP_TIMEOUT).await
 }
 
-/// Writes `stdin_payload` and drains stdout/stderr concurrently inside `timeout` so a hung
-/// ACP CLI subprocess with a large prompt cannot deadlock `stdin.write_all` (`CONC-16`).
+/// Writes `stdin_payload` and drains stdout/stderr concurrently inside `timeout` with bounded
+/// output caps (`2 MiB` stdout / `256 KiB` stderr) and redacted stderr errors (`CONC-16`, `DR-27`).
 pub async fn run_acp_child_with_stdin_timeout(
     agent_id: &str,
     mut child: tokio::process::Child,
@@ -913,20 +955,8 @@ pub async fn run_acp_child_with_stdin_timeout(
                 drop(stdin.shutdown().await);
             }
         };
-        let read_out = async {
-            let mut buf = Vec::new();
-            if let Some(mut out) = child_stdout {
-                out.read_to_end(&mut buf).await?;
-            }
-            Ok::<Vec<u8>, std::io::Error>(buf)
-        };
-        let read_err = async {
-            let mut buf = Vec::new();
-            if let Some(mut err) = child_stderr {
-                err.read_to_end(&mut buf).await?;
-            }
-            Ok::<Vec<u8>, std::io::Error>(buf)
-        };
+        let read_out = read_acp_pipe_bounded(child_stdout, MAX_ACP_STDOUT_BYTES);
+        let read_err = read_acp_pipe_bounded(child_stderr, MAX_ACP_STDERR_BYTES);
         let ((), out_res, err_res, status_res) =
             tokio::join!(write_fut, read_out, read_err, child.wait());
         Ok::<_, std::io::Error>((out_res?, err_res?, status_res?))
@@ -949,7 +979,8 @@ pub async fn run_acp_child_with_stdin_timeout(
         }
     };
     if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let stderr_raw = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let stderr = SafetyGuard::redact_text_secrets(&stderr_raw);
         return Err(AppError::internal(format!(
             "ACP agent `{agent_id}` failed: {stderr}"
         )));
@@ -1363,5 +1394,38 @@ mod tests {
             find_executable_in_path_and_dirs_for_mode("codex", "", &extra, false),
             Some(nvm_bin.join("codex"))
         );
+
+        // 6. DR-27: Isolated missing KUBECONFIG path does not exist and never points to ~/.kube/config.
+        let missing_kc = super::isolated_missing_kubeconfig_path();
+        assert!(!missing_kc.exists());
+        assert!(
+            missing_kc
+                .to_string_lossy()
+                .contains("clustivo-ai-no-kubeconfig")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dr27_acp_child_caps_output_and_redacts_stderr_secrets() {
+        use std::process::Stdio;
+        use std::time::Duration;
+
+        let mut cmd = clustivo_platform::process::command_no_window("sh");
+        cmd.args([
+            "-c",
+            "printf 'fatal error: Bearer sk-ant-secret-token-999999 password=hunter2\\n' >&2; exit 1",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let child = cmd.spawn().unwrap();
+        let err =
+            super::run_acp_child_with_stdin_timeout("claude", child, b"hi", Duration::from_secs(5))
+                .await
+                .unwrap_err();
+        assert!(!err.message.contains("sk-ant-secret-token-999999"));
+        assert!(!err.message.contains("hunter2"));
+        assert!(err.message.contains("[REDACTED]"));
     }
 }

@@ -8,8 +8,8 @@ use clustivo_analysis::render_minimal_unified_diff;
 use clustivo_platform::LocalStore;
 use clustivo_types::{
     AppConfig, AppError, BreakGlassDuration, BreakGlassUnlockState, ClusterCatalogEntry,
-    ClusterEnvironment, ClusterId, ClusterUserSettings, CoreCommand, LocalClusterProvider,
-    TerminalTarget, TrafficInterceptMode,
+    ClusterEnvironment, ClusterId, ClusterUserSettings, CoreCommand, LocalClusterActionKind,
+    LocalClusterProvider, TerminalTarget, TrafficInterceptMode,
 };
 use serde_json::Value;
 
@@ -162,7 +162,7 @@ impl MutationAction {
             }
             CoreCommand::RunLocalClusterAction(spec)
                 if matches!(spec.provider, LocalClusterProvider::VCluster)
-                    && spec.host_cluster_id.is_some() =>
+                    && !matches!(spec.action, LocalClusterActionKind::ImportKubeconfig) =>
             {
                 Some(Self::LocalVClusterAction)
             }
@@ -494,12 +494,31 @@ impl SafetyGuard {
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(());
         };
+        if let CoreCommand::DeleteOrphanedResources {
+            cluster_id, keys, ..
+        } = cmd
+        {
+            for key in keys {
+                if &key.cluster_id != cluster_id {
+                    return Err(AppError::validation(format!(
+                        "cross-cluster orphan deletion rejected: key `{}` belongs to cluster `{}`, expected `{cluster_id}`",
+                        key.display_qualified(),
+                        key.cluster_id
+                    )));
+                }
+            }
+        }
         let Some(cid) = cmd.target_cluster_id() else {
             if config.global_read_only {
                 return Err(AppError::read_only_blocked(format!(
                     "mutation `{}` blocked: global read-only mode is enabled",
                     action.as_str()
                 )));
+            }
+            if matches!(action, MutationAction::LocalVClusterAction) {
+                return Err(AppError::validation(
+                    "vcluster mutating actions require an explicit host_cluster_id",
+                ));
             }
             return Ok(());
         };
@@ -747,6 +766,7 @@ impl SafetyGuard {
             Value::Array(items) => {
                 Value::Array(items.iter().map(Self::redact_json_secrets).collect())
             }
+            Value::String(s) => Value::String(Self::redact_text_secrets(s)),
             other => other.clone(),
         }
     }
@@ -1336,7 +1356,10 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
             }
         }
 
-        if let Some((key_part, val_part)) = trimmed.split_once(':') {
+        if !trimmed.starts_with('{')
+            && !trimmed.starts_with('[')
+            && let Some((key_part, val_part)) = trimmed.split_once(':')
+        {
             let key_clean = key_part.trim().trim_matches('"').trim_matches('\'');
             let val_trimmed = val_part.trim();
             if key_clean == "kubectl.kubernetes.io/last-applied-configuration" {
