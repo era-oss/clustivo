@@ -22,6 +22,16 @@ platforms:
   amd64:
   arm64:
 
+plugs:
+  dot-kube:
+    interface: personal-files
+    read:
+      - $HOME/.kube
+  dot-ssh:
+    interface: personal-files
+    read:
+      - $HOME/.ssh
+
 apps:
   clustivo:
     command: bin/clustivo
@@ -30,6 +40,8 @@ apps:
       - gnome
     plugs:
       - home
+      - dot-kube
+      - dot-ssh
       - desktop
       - desktop-legacy
       - wayland
@@ -43,8 +55,11 @@ parts:
   clustivo:
     plugin: rust
     source: .
+    rust-channel: "1.100.1"
     rust-features: []
     build-packages:
+      - ca-certificates
+      - curl
       - cmake
       - perl
       - pkg-config
@@ -65,7 +80,16 @@ parts:
       - libxcb-shape0
       - libxcb-xfixes0
       - libfontconfig1
+      - libvulkan1
+      - libgl1
     override-build: |
+      set -euo pipefail
+      if ! command -v rustup >/dev/null 2>&1; then
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.100.1 --profile minimal
+      fi
+      export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+      rustup toolchain install 1.100.1 --profile minimal
+      rustup default 1.100.1
       cargo build --locked --release -p clustivo-gui
       install -Dm755 target/release/clustivo "$CRAFT_PART_INSTALL/bin/clustivo"
       install -Dm644 packaging/linux/dev.clustivo.app.desktop \

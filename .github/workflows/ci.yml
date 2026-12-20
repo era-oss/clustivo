@@ -293,34 +293,11 @@ jobs:
         with:
           key: macos-typecheck
 
-      - name: Install Zig (SHA-256 verified)
-        env:
-          VERSION: '0.17.1'
-          SHA256: 3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a
-        run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/zig.tar.xz"
-          curl --proto '=https' --tlsv1.2 --retry 3 -fsSL \
-            "https://ziglang.org/download/${VERSION}/zig-x86_64-linux-${VERSION}.tar.xz" \
-            -o "$archive"
-          echo "$SHA256  $archive" | sha256sum -c -
-          tar -xJf "$archive" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/zig-x86_64-linux-${VERSION}" >> "$GITHUB_PATH"
-
-      - name: Install CMake and Perl for aws-lc-rs
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake perl
-
-      - name: Check macOS target (headless crates)
-        env:
-          CC_aarch64_apple_darwin: "zig cc -target aarch64-macos"
-          CXX_aarch64_apple_darwin: "zig c++ -target aarch64-macos"
+      - name: Check macOS target (pure-Rust crates)
         run: |
           cargo check --locked --target aarch64-apple-darwin \
-            -p clustivo-types -p clustivo-platform -p clustivo-helm \
-            -p clustivo-analysis -p clustivo-terminal -p clustivo-i18n \
-            -p clustivo-gui --no-default-features
+            -p clustivo-types -p clustivo-analysis -p clustivo-i18n \
+            -p clustivo-terminal --all-targets
 
   required:
     name: CI Required

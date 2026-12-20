@@ -23,9 +23,12 @@ cask "clustivo" do
   binary "#{appdir}/Clustivo.app/Contents/MacOS/clustivo"
 
   zap trash: [
+    "~/Library/Application Support/dev.clustivo.clustivo",
+    "~/Library/Caches/dev.clustivo.clustivo",
     "~/Library/Application Support/dev.clustivo.app",
     "~/Library/Caches/dev.clustivo.app",
     "~/Library/Preferences/dev.clustivo.app.plist",
     "~/Library/Logs/clustivo",
+    "~/.config/clustivo",
   ]
 end

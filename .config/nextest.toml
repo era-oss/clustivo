@@ -12,8 +12,8 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 status-level = "pass"
 final-status-level = "slow"
 
-# Uncomment in Track G once `crates/clustivo-core/tests/fakekube_e2e.rs` exists:
-# [[profile.ci.overrides]]
-# filter = "package(clustivo-core) & binary(fakekube_e2e)"
-# test-group = "fakekube-e2e"
-# slow-timeout = { period = "60s", terminate-after = 5 }
+# Serialize heavy FakeKube E2E binaries to avoid local ephemeral-port contention:
+[[profile.ci.overrides]]
+filter = "(package(clustivo-core) & binary(real_backend_e2e)) | (package(clustivo-k8s) & binary(fakekube_integration))"
+test-group = "fakekube-e2e"
+slow-timeout = { period = "60s", terminate-after = 5 }

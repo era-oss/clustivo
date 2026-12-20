@@ -237,7 +237,7 @@ jobs:
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
           - target: aarch64-pc-windows-msvc
-            runner: windows-latest
+            runner: windows-11-arm
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     steps:
@@ -330,7 +330,9 @@ jobs:
             Write-Host "Using PATH lld-link at $($cmd.Source) for $env:TARGET ($targetEnv)"
           } else {
             $sysroot = (& rustc --print sysroot).Trim()
-            $rustLld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+            $hostLld = Join-Path $sysroot "lib\rustlib\$env:TARGET\bin\rust-lld.exe"
+            $x64Lld = Join-Path $sysroot 'lib\rustlib\x86_64-pc-windows-msvc\bin\rust-lld.exe'
+            $rustLld = if (Test-Path $hostLld) { $hostLld } else { $x64Lld }
             if (Test-Path $rustLld) {
               $shimDir = Join-Path $env:RUNNER_TEMP 'lld-bin'
               New-Item -ItemType Directory -Force -Path $shimDir | Out-Null
@@ -364,10 +366,17 @@ jobs:
           $pfxPath = Join-Path ([System.IO.Path]::GetTempPath()) ("clustivo-sign-bin-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
           try {
             [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String(($env:WINDOWS_SIGN_PFX_BASE64 -replace '\s', '')))
+            $archDir = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x64' }
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
-              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Where-Object { $_.FullName -match "\\${archDir}\\signtool\.exe$" } |
               Sort-Object FullName -Descending |
               Select-Object -First 1
+            if (-not $signtool -and $archDir -eq 'arm64') {
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+            }
             if (-not $signtool) { throw "signtool.exe not found on runner" }
             $exePath = "target/$env:TARGET/dist/clustivo.exe"
             if (-not (Test-Path -LiteralPath $exePath)) { throw "Expected built binary at $exePath" }
@@ -422,7 +431,7 @@ jobs:
             echo "error: expected clustivo-gui archive in target/distrib for ${TARGET}" >&2
             exit 1
           fi
-          mkdir -p "$STAGE/extract" "$STAGE/AppDir/usr/bin" "$STAGE/AppDir/usr/share/icons/hicolor/scalable/apps"
+          mkdir -p "$STAGE/extract" "$STAGE/AppDir/usr/bin" "$STAGE/AppDir/usr/share/applications" "$STAGE/AppDir/usr/share/icons/hicolor/scalable/apps"
           tar -xf "$GUI_ARCHIVE" -C "$STAGE/extract"
           GUI_BIN="$(find "$STAGE/extract" -maxdepth 3 -type f -name "clustivo" | head -n1)"
           if [[ -z "$GUI_BIN" ]]; then
@@ -438,8 +447,10 @@ jobs:
           EOF
           chmod +x "$STAGE/AppDir/AppRun"
           cp packaging/linux/dev.clustivo.app.desktop "$STAGE/AppDir/dev.clustivo.app.desktop"
-          cp assets/clustivo.svg "$STAGE/AppDir/clustivo.svg"
-          cp assets/clustivo.svg "$STAGE/AppDir/usr/share/icons/hicolor/scalable/apps/clustivo.svg"
+          cp packaging/linux/dev.clustivo.app.desktop "$STAGE/AppDir/usr/share/applications/dev.clustivo.app.desktop"
+          cp assets/clustivo.svg "$STAGE/AppDir/dev.clustivo.app.svg"
+          cp assets/clustivo.svg "$STAGE/AppDir/.DirIcon"
+          cp assets/clustivo.svg "$STAGE/AppDir/usr/share/icons/hicolor/scalable/apps/dev.clustivo.app.svg"
 
           OUT_APPIMAGE="target/distrib/clustivo-gui-${TAG}-${TARGET}.AppImage"
           ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMAGETOOL_BIN" "$STAGE/AppDir" "$OUT_APPIMAGE"
@@ -486,15 +497,15 @@ jobs:
           trap cleanup EXIT
 
           APP="$STAGE/Clustivo.app"
-          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" target/distrib
+          mkdir -p "$STAGE/extract" "$APP/Contents/MacOS" "$APP/Contents/Resources" target/distrib
           GUI_ARCHIVE="$(find target/distrib -maxdepth 1 -type f -name "clustivo-gui-*${TARGET}.tar.*" ! -name "*.sha256" | head -n1)"
           if [[ -z "$GUI_ARCHIVE" ]]; then
             echo "error: expected clustivo-gui archive in target/distrib for ${TARGET}" >&2
             ls -la target/distrib >&2
             exit 1
           fi
-          tar -xf "$GUI_ARCHIVE" -C "$STAGE"
-          GUI_BIN="$(find "$STAGE" -maxdepth 3 -type f -name "clustivo" | head -n1)"
+          tar -xf "$GUI_ARCHIVE" -C "$STAGE/extract"
+          GUI_BIN="$(find "$STAGE/extract" -maxdepth 3 -type f -name "clustivo" | head -n1)"
           if [[ -z "$GUI_BIN" ]]; then
             echo "error: extracted clustivo binary missing from ${GUI_ARCHIVE}" >&2
             exit 1
@@ -557,8 +568,12 @@ jobs:
             codesign --force --deep -i dev.clustivo.app --sign - "$APP"
           fi
 
-          ln -s /Applications "$STAGE/Applications"
-          hdiutil create -volname "Clustivo" -srcfolder "$STAGE" -ov -format UDZO "$DMG"
+          mkdir -p "$STAGE/dmg-root"
+          cp -R "$APP" "$STAGE/dmg-root/Clustivo.app"
+          ln -s /Applications "$STAGE/dmg-root/Applications"
+          STAGE_MB="$(du -sm "$STAGE/dmg-root" | awk '{print $1}')"
+          DMG_SIZE_MB="$((STAGE_MB + 128))"
+          hdiutil create -volname "Clustivo" -srcfolder "$STAGE/dmg-root" -size "${DMG_SIZE_MB}m" -ov -format UDZO "$DMG"
 
           if [[ "$use_dev_id" == "1" ]]; then
             codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$DMG"
@@ -582,7 +597,10 @@ jobs:
             echo "error: ${DMG} was not produced." >&2
             exit 1
           fi
-          shasum -a 256 "$DMG" > "${DMG}.sha256"
+          (
+            cd target/distrib
+            shasum -a 256 "$(basename "$DMG")" > "$(basename "$DMG").sha256"
+          )
           ls -la "$DMG"
 
       - name: Sign Windows artifacts (when configured or required)
@@ -603,10 +621,17 @@ jobs:
           $pfxPath = Join-Path ([System.IO.Path]::GetTempPath()) ("clustivo-sign-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
           try {
             [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String(($env:WINDOWS_SIGN_PFX_BASE64 -replace '\s', '')))
+            $archDir = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'Arm64') { 'arm64' } else { 'x64' }
             $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
-              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Where-Object { $_.FullName -match "\\${archDir}\\signtool\.exe$" } |
               Sort-Object FullName -Descending |
               Select-Object -First 1
+            if (-not $signtool -and $archDir -eq 'arm64') {
+              $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Recurse -Filter signtool.exe |
+                Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+                Sort-Object FullName -Descending |
+                Select-Object -First 1
+            }
             if (-not $signtool) { throw "signtool.exe not found on runner" }
             $files = Get-ChildItem -Path "target/distrib" -File | Where-Object { $_.Extension -in '.exe', '.msi' }
             $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
