@@ -5,6 +5,7 @@
 
 pub mod command;
 pub mod config;
+pub mod daemon;
 pub mod ecosystem;
 pub mod error;
 pub mod error_logs;
@@ -30,6 +31,7 @@ pub use config::{
     KubeBinaryOverride, Language, LocalPricingConfig, McpConfig, NetworkProfile, NetworkTransport,
     OsKind, PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
 };
+pub use daemon::{DaemonClientKind, DaemonStatusInfo};
 pub use ecosystem::{
     AiActionProposal, AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster,
     McpServerState, PluginActionDef, PluginExecutionResult, PluginScope, SshConfigHost,
@@ -279,6 +281,8 @@ mod tests {
         assert!(parsed.mcp_config.read_only);
         assert_eq!(parsed.mcp_config.bind_address, "127.0.0.1");
         assert!(!parsed.tray_enabled);
+        assert!(parsed.daemon_enabled);
+        assert!(parsed.daemon_keep_alive_on_close);
         assert!(parsed.custom_label_columns.is_empty());
         assert!(parsed.external_links.is_empty());
         assert!(parsed.app_projects.is_empty());

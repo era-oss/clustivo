@@ -192,6 +192,25 @@ impl StandardPaths {
         self.home.join(".kube").join("config")
     }
 
+    /// Resolved IPC endpoint path for the local User-Space Daemon (`F-19`), respecting
+    /// `CLUSTIVO_DAEMON_SOCKET`, `CLUSTIVO_HOME` sandbox isolation, and Unix `sun_path <= 100`.
+    #[must_use]
+    pub fn daemon_socket_path(&self) -> PathBuf {
+        crate::daemon_transport::default_daemon_socket_path(self)
+    }
+
+    /// Exclusive advisory lockfile guarding daemon auto-spawn races (`F-19`).
+    #[must_use]
+    pub fn daemon_lock_path(&self) -> PathBuf {
+        crate::daemon_transport::default_daemon_lock_path(self)
+    }
+
+    /// Diagnostic PID file (`<state_dir>/daemon.pid`, `0o600` atomic write on bind).
+    #[must_use]
+    pub fn daemon_pid_path(&self) -> PathBuf {
+        self.state_dir.join("daemon.pid")
+    }
+
     /// Creates `config_dir`, `data_dir`, `state_dir`, and `cache_dir` and enforces `0o700`
     /// directory permissions on Unix (`SEC-19`).
     pub fn ensure_private_dirs(&self) -> Result<(), AppError> {
@@ -302,6 +321,22 @@ mod tests {
         assert_eq!(
             paths.default_kubeconfig_path(),
             tmp.path().join(".kube").join("config")
+        );
+        assert_eq!(
+            paths.daemon_pid_path(),
+            tmp.path()
+                .join(".local")
+                .join("state")
+                .join("clustivo")
+                .join("daemon.pid")
+        );
+        let sock = paths.daemon_socket_path();
+        let lock = paths.daemon_lock_path();
+        assert!(!sock.as_os_str().is_empty());
+        assert!(!lock.as_os_str().is_empty());
+        #[cfg(unix)]
+        assert!(
+            sock.to_string_lossy().len() <= crate::daemon_transport::MAX_UNIX_SOCKET_PATH_BYTES
         );
         assert!(!paths.is_real_home());
     }

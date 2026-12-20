@@ -450,6 +450,13 @@ pub struct AppConfig {
     pub app_projects: Vec<AppProject>,
     #[serde(default)]
     pub update_settings: UpdateSettings,
+    /// Enables auto-connecting/spawning the local User-Space Daemon (`F-19`).
+    #[serde(default = "default_true")]
+    pub daemon_enabled: bool,
+    /// Keeps the background daemon alive after the GUI window closes so clusters,
+    /// port-forwards, SSH tunnels, and local MCP persist across reopens (`F-19`).
+    #[serde(default = "default_true")]
+    pub daemon_keep_alive_on_close: bool,
 }
 
 impl Default for AppConfig {
@@ -495,6 +502,8 @@ impl Default for AppConfig {
             kube_binary_overrides: BTreeMap::new(),
             app_projects: Vec::new(),
             update_settings: UpdateSettings::default(),
+            daemon_enabled: true,
+            daemon_keep_alive_on_close: true,
         }
     }
 }

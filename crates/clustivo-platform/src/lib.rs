@@ -2,6 +2,7 @@
 //! read-only SSH config host discovery, cross-platform OS clipboard/browser/export helpers,
 //! and process helpers for Clustivo.
 
+pub mod daemon_transport;
 pub mod diagnostics;
 pub mod keychain;
 pub mod os_utils;
@@ -11,6 +12,13 @@ pub mod ssh_config;
 pub mod store;
 pub mod updater;
 
+pub use daemon_transport::{
+    CLUSTIVO_DAEMON_CHILD_ENV, CLUSTIVO_DAEMON_SOCKET_ENV, CLUSTIVO_NO_DAEMON_ENV, DaemonEndpoint,
+    DaemonListener, DaemonLock, DaemonStream, MAX_UNIX_SOCKET_PATH_BYTES, PidFileGuard,
+    connect_stream, ensure_secure_socket_dir, init_startup_exe, is_daemon_child_env_set,
+    is_no_daemon_env_set, is_pid_alive, is_transient_accept_error, remove_stale_socket_if_dead,
+    resolve_daemon_endpoint, spawn_detached_daemon, startup_exe, terminate_pid,
+};
 pub use diagnostics::{
     BURST_DEDUP_WINDOW_MS, BreadcrumbRingBuffer, DEFAULT_BREADCRUMB_CAPACITY,
     DEFAULT_DIAGNOSTIC_RING_CAPACITY, DEFAULT_LOG_ROTATE_BYTES, DiagnosticRingBuffer,

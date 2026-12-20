@@ -1174,6 +1174,56 @@ define_i18n_catalog! {
         "Inspect captured runtime errors, open clustivo.log, or export a secret-redacted diagnostic bundle.",
         "Xem lỗi khi chạy đã ghi nhận, mở clustivo.log hoặc xuất gói chẩn đoán đã ẩn bí mật."
     ),
+
+    // Cross-Platform User-Space Daemon (F-19)
+    DaemonCardTitle => ("daemon.card_title", "Background Daemon", "Dịch Vụ Nền (Daemon)"),
+    DaemonCardSubtitle => (
+        "daemon.card_subtitle",
+        "Shares warm cluster caches, port-forwards, SSH tunnels, and local MCP across GUI & CLI",
+        "Chia sẻ bộ nhớ đệm cụm, chuyển tiếp cổng, hầm SSH và MCP cục bộ giữa GUI & CLI"
+    ),
+    DaemonStatusRunning => ("daemon.status.running", "Running", "Đang chạy"),
+    DaemonStatusStopped => ("daemon.status.stopped", "Stopped", "Đã dừng"),
+    DaemonStatusStandalone => ("daemon.status.standalone", "Standalone", "Độc lập"),
+    DaemonStatusBarRunning => ("daemon.status_bar.running", "Daemon", "Daemon"),
+    DaemonStatusBarStandalone => ("daemon.status_bar.standalone", "Standalone", "Độc lập"),
+    DaemonEnableToggle => (
+        "daemon.enable_toggle",
+        "Enable background daemon",
+        "Bật dịch vụ nền (Daemon)"
+    ),
+    DaemonKeepAliveToggle => (
+        "daemon.keep_alive_toggle",
+        "Keep running when window closes",
+        "Giữ chạy nền khi đóng cửa sổ"
+    ),
+    DaemonFieldPid => ("daemon.field.pid", "PID", "PID"),
+    DaemonFieldUptime => ("daemon.field.uptime", "Uptime", "Thời gian hoạt động"),
+    DaemonFieldEndpoint => ("daemon.field.endpoint", "Endpoint", "Điểm kết nối"),
+    DaemonFieldClients => ("daemon.field.clients", "Clients", "Kết nối"),
+    DaemonFieldClusters => ("daemon.field.clusters", "Clusters", "Cụm"),
+    DaemonFieldPortForwards => ("daemon.field.port_forwards", "Port Forwards", "Chuyển tiếp cổng"),
+    DaemonFieldSshTunnels => ("daemon.field.ssh_tunnels", "SSH Tunnels", "Hầm SSH"),
+    DaemonFieldMcp => ("daemon.field.mcp", "Local MCP", "MCP Cục Bộ"),
+    DaemonBtnStart => ("daemon.btn.start", "Start Daemon", "Khởi Động"),
+    DaemonBtnRestart => ("daemon.btn.restart", "Restart", "Khởi Động Lại"),
+    DaemonBtnStop => ("daemon.btn.stop", "Stop", "Dừng"),
+    DaemonBtnRefresh => ("daemon.btn.refresh", "Refresh", "Làm mới"),
+    DaemonToastStarted => (
+        "daemon.toast.started",
+        "Background daemon running (PID {pid})",
+        "Dịch vụ nền đang chạy (PID {pid})"
+    ),
+    DaemonToastStopped => (
+        "daemon.toast.stopped",
+        "Background daemon stopped",
+        "Đã dừng dịch vụ nền"
+    ),
+    DaemonToastRestarted => (
+        "daemon.toast.restarted",
+        "Background daemon restarted (PID {pid})",
+        "Đã khởi động lại dịch vụ nền (PID {pid})"
+    ),
 }
 
 /// Looks up a static localized string by key.
