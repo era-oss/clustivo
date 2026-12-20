@@ -882,6 +882,225 @@ fn gui24_parse_log_timestamp_applies_rfc3339_offsets_and_rejects_overflow() {
 }
 
 // =========================================================================
+// F-18: Headless Application Error Logs & Diagnostics state tests
+//       (runs under BOTH default `rune-ui` and `--no-default-features`)
+// =========================================================================
+
+fn make_error_log(
+    id: u64,
+    ts: i64,
+    severity: clustivo_types::AppErrorSeverity,
+    source: clustivo_types::AppErrorSource,
+    message: &str,
+    detail: Option<&str>,
+) -> clustivo_types::AppErrorLogEntry {
+    clustivo_types::AppErrorLogEntry {
+        id,
+        timestamp_epoch_ms: ts,
+        severity,
+        source,
+        target: "clustivo_k8s::watch".to_owned(),
+        error_kind: None,
+        error_code: Some("K8S_WATCH_403".to_owned()),
+        os_errno: None,
+        cluster_id: Some(ClusterId::from("prod-us-east")),
+        message: message.to_owned(),
+        detail: detail.map(str::to_owned),
+        callsite: Some("crates/clustivo-k8s/src/watch.rs:42".to_owned()),
+        thread_name: Some("tokio-worker".to_owned()),
+        span_trace: vec!["watch_pods".to_owned()],
+        session_id: Some("gui-100-abc123".to_owned()),
+        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        schema_version: Some(clustivo_platform::LATEST_SCHEMA_VERSION),
+        origin: clustivo_types::AppErrorLogOrigin::Live,
+        occurrence_count: 1,
+        first_seen_epoch_ms: Some(ts),
+        last_seen_epoch_ms: Some(ts),
+    }
+}
+
+#[test]
+fn f18_error_logs_burst_collapse_synthetic_ids_and_unread_badge() {
+    use clustivo_gui::state::ActiveView;
+    use clustivo_types::{AppErrorSeverity, AppErrorSource};
+
+    let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    assert_eq!(state.active_view, ActiveView::Workloads);
+    assert_eq!(state.unread_error_count, 0);
+
+    // 1. Synthetic ID uniqueness when id == 0 or colliding across sources
+    state.push_app_error_log(make_error_log(
+        0,
+        1_750_000_000_000,
+        AppErrorSeverity::Error,
+        AppErrorSource::K8s,
+        "watch forbidden on pods",
+        Some("sample-1"),
+    ));
+    state.push_app_error_log(make_error_log(
+        0,
+        1_750_000_001_000,
+        AppErrorSeverity::Warn,
+        AppErrorSource::Helm,
+        "helm release checksum mismatch",
+        None,
+    ));
+    assert_eq!(state.app_error_logs.len(), 2);
+    let ids: Vec<u64> = state.app_error_logs.iter().map(|e| e.id).collect();
+    assert_ne!(ids[0], ids[1]);
+    assert!(ids.iter().all(|id| (id & (1_u64 << 63)) != 0));
+    // Only Error/Panic increments unread_error_count (Warn does not)
+    assert_eq!(state.unread_error_count, 1);
+
+    // 2. Burst collapse within 60s increments occurrence_count (x2, x3) and preserves first_seen
+    state.push_app_error_log(make_error_log(
+        0,
+        1_750_000_015_000,
+        AppErrorSeverity::Error,
+        AppErrorSource::K8s,
+        "watch forbidden on pods",
+        Some("sample-2"),
+    ));
+    state.push_app_error_log(make_error_log(
+        0,
+        1_750_000_030_000,
+        AppErrorSeverity::Error,
+        AppErrorSource::K8s,
+        "watch forbidden on pods",
+        Some("sample-3"),
+    ));
+    let burst = state
+        .app_error_logs
+        .iter()
+        .find(|e| e.message == "watch forbidden on pods")
+        .expect("collapsed burst entry");
+    assert_eq!(burst.occurrence_count, 3);
+    assert_eq!(burst.first_seen_epoch_ms, Some(1_750_000_000_000));
+    assert_eq!(burst.last_seen_epoch_ms, Some(1_750_000_030_000));
+    assert_eq!(state.unread_error_count, 3);
+
+    // 3. k9s `:errors` and `:errlog` route to ActiveView::ErrorLogs, reset unread_error_count,
+    //    and return CoreCommand::ListAppErrorLogs
+    let cmds = state.execute_k9s_command(":errors").expect(":errors");
+    assert_eq!(state.active_view, ActiveView::ErrorLogs);
+    assert_eq!(state.unread_error_count, 0);
+    assert!(
+        cmds.iter()
+            .any(|c| matches!(c, CoreCommand::ListAppErrorLogs { .. }))
+    );
+
+    // While on ErrorLogs view, new errors do NOT increment unread_error_count
+    state.push_app_error_log(make_error_log(
+        0,
+        1_750_000_200_000,
+        AppErrorSeverity::Panic,
+        AppErrorSource::Panic,
+        "panic in parser",
+        None,
+    ));
+    assert_eq!(state.unread_error_count, 0);
+
+    // `:errlog` and `:diagnostics` aliases also work
+    state.active_view = ActiveView::Pulse;
+    let cmds2 = state.execute_k9s_command(":errlog").expect(":errlog");
+    assert_eq!(state.active_view, ActiveView::ErrorLogs);
+    assert!(
+        cmds2
+            .iter()
+            .any(|c| matches!(c, CoreCommand::ListAppErrorLogs { .. }))
+    );
+    state.active_view = ActiveView::Pulse;
+    let _ = state
+        .execute_k9s_command(":diagnostics")
+        .expect(":diagnostics");
+    assert_eq!(state.active_view, ActiveView::ErrorLogs);
+
+    // 4. Workspace state JSON round-trip preserves ActiveView::ErrorLogs ("error_logs")
+    state.sync_active_tab();
+    let json = state.export_workspace_state_json();
+    assert!(json.contains("\"error_logs\""));
+    let mut restored = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    assert!(restored.restore_workspace_state_json(&json));
+    assert_eq!(restored.workspace_tabs[0].view, ActiveView::ErrorLogs);
+}
+
+#[test]
+fn f18_error_logs_clear_watermark_ring_drain_and_modal_gate() {
+    use clustivo_types::{AppErrorSeverity, AppErrorSource};
+
+    let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    let ring = clustivo_platform::DiagnosticRingBuffer::with_capacity(16);
+
+    let _ = ring.record_entry(make_error_log(
+        0,
+        1_750_000_010_000,
+        AppErrorSeverity::Error,
+        AppErrorSource::K8s,
+        "stale error before clear",
+        None,
+    ));
+    assert!(state.drain_live_diagnostics_from(&ring));
+    assert_eq!(state.app_error_logs.len(), 1);
+    assert_eq!(state.unread_error_count, 1);
+
+    // Detail modal marks has_any_modal_open() == true
+    assert!(!state.has_any_modal_open());
+    state.selected_app_error_id = Some(state.app_error_logs[0].id);
+    state.app_error_detail_modal_open = true;
+    assert!(state.has_any_modal_open());
+
+    // ClearAppErrorLogs event sets watermark, clears list, closes detail modal & resets unread
+    state.apply_core_event(CoreEvent::AppErrorLogsCleared {
+        deleted_rows: 1,
+        cleared_at_epoch_ms: 1_750_000_050_000,
+    });
+    assert!(state.app_error_logs.is_empty());
+    assert_eq!(state.unread_error_count, 0);
+    assert!(!state.app_error_detail_modal_open);
+    assert!(!state.has_any_modal_open());
+    assert_eq!(state.app_errors_cleared_after_ms, Some(1_750_000_050_000));
+
+    // Older entries arriving via ring or AppErrorLogsLoaded are suppressed by watermark
+    let _ = ring.record_entry(make_error_log(
+        0,
+        1_750_000_040_000,
+        AppErrorSeverity::Error,
+        AppErrorSource::K8s,
+        "resurrected old error",
+        None,
+    ));
+    assert!(!state.drain_live_diagnostics_from(&ring));
+    assert!(state.app_error_logs.is_empty());
+
+    state.apply_core_event(CoreEvent::AppErrorLogsLoaded {
+        entries: vec![make_error_log(
+            99,
+            1_750_000_045_000,
+            AppErrorSeverity::Error,
+            AppErrorSource::Helm,
+            "old sqlite entry",
+            None,
+        )],
+        total_stored: 1,
+        log_file_path: "/tmp/clustivo.log".to_owned(),
+    });
+    assert!(state.app_error_logs.is_empty());
+
+    // Newer entries strictly after watermark ARE accepted
+    let _ = ring.record_entry(make_error_log(
+        0,
+        1_750_000_060_000,
+        AppErrorSeverity::Error,
+        AppErrorSource::Terminal,
+        "fresh post-clear error",
+        None,
+    ));
+    assert!(state.drain_live_diagnostics_from(&ring));
+    assert_eq!(state.app_error_logs.len(), 1);
+    assert_eq!(state.app_error_logs[0].message, "fresh post-clear error");
+}
+
+// =========================================================================
 // `rune-ui` feature tests: Host, Keyboard Capture, RBAC, Base64, Preview
 // =========================================================================
 
@@ -1445,9 +1664,91 @@ mod rune_ui_tests {
         assert!(validate_preview_scene("pulse").is_ok());
         assert!(validate_preview_scene("workloads").is_ok());
         assert!(validate_preview_scene("workloads-inspector").is_ok());
+        assert!(validate_preview_scene("error_logs").is_ok());
         let err = validate_preview_scene("worklods").expect_err("typo must be rejected");
         assert!(err.contains("unknown screenshot scene"));
         assert!(err.contains("Valid scenes:"));
         assert!(err.contains("workloads"));
+    }
+
+    #[test]
+    fn f18_error_logs_actions_keyboard_and_github_issue_dispatch() {
+        use clustivo_types::DiagnosticExportFormat;
+
+        let state = build_mock_preview_state("error_logs");
+        let first_id = state
+            .app_error_logs
+            .first()
+            .expect("seeded mock error logs")
+            .id;
+
+        let _ = with_tx(state, |gui, tx| {
+            // Enter opens detail modal on selected entry
+            assert!(!gui.app_error_detail_modal_open);
+            let enter_ev = KeyEvent::from(Key::Enter);
+            assert!(handle_key_capture(gui, &enter_ev, tx));
+            assert!(gui.app_error_detail_modal_open);
+            assert!(gui.has_any_modal_open());
+
+            // Toggle raw detail expanded state
+            let _ = apply_action_local(gui, tx, GuiAction::ToggleErrorLogRawDetail(first_id));
+            assert!(gui.app_error_raw_detail_expanded.contains(&first_id));
+
+            // Copy Bug Report produces redacted Markdown
+            let _ = apply_action_local(gui, tx, GuiAction::CopyErrorBugReport);
+            let copied = gui
+                .last_clipboard_text
+                .as_deref()
+                .expect("bug report copied");
+            assert!(copied.contains("## Clustivo Diagnostic Report"));
+
+            // Open Prefilled GitHub Issue targets era-oss/clustivo
+            let _ = apply_action_local(gui, tx, GuiAction::OpenPrefilledGithubIssue);
+            let url = gui.last_opened_url.as_deref().expect("github issue url");
+            assert!(url.starts_with("https://github.com/era-oss/clustivo/issues/new?title="));
+
+            // Copy All Error Bug Reports builds bundle
+            let _ = apply_action_local(gui, tx, GuiAction::CopyAllErrorBugReports);
+            assert!(
+                gui.last_clipboard_text
+                    .as_deref()
+                    .is_some_and(|b| b.contains("## Clustivo Diagnostic Bundle"))
+            );
+
+            // Export & OpenAppLogFile enqueue ErrorLogs slot commands
+            let exp_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::ExportDiagnosticReport(DiagnosticExportFormat::Json),
+            );
+            assert!(exp_cmds.iter().any(|(slot, _, cmd)| {
+                *slot == TaskSlot::ErrorLogs
+                    && matches!(
+                        cmd,
+                        CoreCommand::ExportDiagnosticReport {
+                            format: DiagnosticExportFormat::Json,
+                            ..
+                        }
+                    )
+            }));
+
+            let open_cmds = apply_action_local(gui, tx, GuiAction::OpenAppLogFile);
+            assert!(open_cmds.iter().any(|(slot, _, cmd)| {
+                *slot == TaskSlot::ErrorLogs && matches!(cmd, CoreCommand::OpenAppLogFile)
+            }));
+
+            // Esc closes detail modal cleanly
+            let esc_ev = KeyEvent::from(Key::Escape);
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(!gui.app_error_detail_modal_open);
+
+            // ClearAppErrorLogs clears list, sets watermark, and enqueues ClearAppErrorLogs
+            let clear_cmds = apply_action_local(gui, tx, GuiAction::ClearAppErrorLogs);
+            assert!(gui.app_error_logs.is_empty());
+            assert!(gui.app_errors_cleared_after_ms.is_some());
+            assert!(clear_cmds.iter().any(|(slot, _, cmd)| {
+                *slot == TaskSlot::ErrorLogs && matches!(cmd, CoreCommand::ClearAppErrorLogs { .. })
+            }));
+        });
     }
 }

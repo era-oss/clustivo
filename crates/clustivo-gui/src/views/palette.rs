@@ -271,7 +271,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .gap(12.0)
                 .center_y()
                 .child(
-                    text("Aliases: :po :deploy :svc :ing :cm :sec :no :ns :ev :helm :xray :map :pulse :san :cap :rbac :net :pf :ro")
+                    text("Aliases: :po :deploy :svc :ing :cm :sec :no :ns :ev :helm :xray :map :pulse :san :cap :rbac :net :pf :errors :ro")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .truncate()
@@ -449,7 +449,11 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         ("Ctrl/Cmd+K", "Global Fuzzy Command Palette"),
         (
             ":",
-            "k9s Command Mode (:po, :deploy, :helm, :map, :san, :pf, :ro)",
+            "k9s Command Mode (:po, :deploy, :helm, :map, :san, :pf, :errors, :ro)",
+        ),
+        (
+            ":errors / :errlog",
+            "Open Application Error & Diagnostic Logs (F-18)",
         ),
         ("/ or Ctrl+F", "Focus Property Filter DSL bar"),
         (

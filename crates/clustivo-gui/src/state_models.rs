@@ -2479,6 +2479,7 @@ fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::Reachability => "reachability",
         ActiveView::Timeline => "timeline",
         ActiveView::AiPanel => "ai_panel",
+        ActiveView::ErrorLogs => "error_logs",
         ActiveView::Settings => "settings",
     }
 }
@@ -2503,6 +2504,7 @@ fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "reachability" => ActiveView::Reachability,
         "timeline" => ActiveView::Timeline,
         "ai_panel" => ActiveView::AiPanel,
+        "error_logs" => ActiveView::ErrorLogs,
         "settings" => ActiveView::Settings,
         _ => return None,
     })

@@ -11,16 +11,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(feature = "rune-ui")]
-use clustivo_core::CoreBackend;
+use clustivo_core::{
+    CoreBackend, build_prefilled_github_issue_url, describe_filter_summary, format_bundle_markdown,
+    format_single_error_markdown, redact_diagnostic_text,
+};
 #[cfg(feature = "rune-ui")]
-use clustivo_platform::validate_external_url;
+use clustivo_i18n::{tr, tr_fmt};
+#[cfg(feature = "rune-ui")]
+use clustivo_platform::{global_breadcrumbs, record_breadcrumb, validate_external_url};
 #[cfg(feature = "rune-ui")]
 use clustivo_types::{
     AiSessionId, AppProject, AppProjectSelector, ClusterConnectionState, ClusterId, CoreCommand,
-    EphemeralContainerSpec, HttpBenchmarkSpec, KeymapBinding, LogStreamId, LogStreamSpec,
-    LogTarget, NodeTaintLabelPatch, NodeTaintSpec, PortForwardId, PortForwardSpec,
-    PortForwardTarget, PromQlQuerySpec, ResourceKindRef, SecretPatchEntry, SweepAllFilter,
-    TerminalSessionId, TerminalSize, TerminalTarget,
+    DiagnosticBreadcrumbKind, EphemeralContainerSpec, HttpBenchmarkSpec, KeymapBinding,
+    LogStreamId, LogStreamSpec, LogTarget, NodeTaintLabelPatch, NodeTaintSpec, PortForwardId,
+    PortForwardSpec, PortForwardTarget, PromQlQuerySpec, ResourceKindRef, SecretPatchEntry,
+    SweepAllFilter, TerminalSessionId, TerminalSize, TerminalTarget,
 };
 #[cfg(feature = "rune-ui")]
 use rune::{
@@ -394,6 +399,13 @@ impl RuneAppState {
             SpawnPolicy::ReplacePrevious,
             vec![CoreCommand::LoadKeymaps],
         );
+        self.tasks.spawn_commands(
+            TaskSlot::ErrorLogs,
+            SpawnPolicy::ReplacePrevious,
+            vec![CoreCommand::ListAppErrorLogs {
+                filter: self.gui.current_error_log_filter(),
+            }],
+        );
         if self.gui.config.update_settings.auto_check {
             self.gui.last_periodic_update_check_ms = now_epoch_ms();
             self.gui.last_periodic_update_check_instant = Some(Instant::now());
@@ -648,6 +660,10 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
             (TaskSlot::OperatorsInspect, SpawnPolicy::ReplacePrevious)
         }
         CoreCommand::CheckForUpdates { .. } => (TaskSlot::Updater, SpawnPolicy::ReplacePrevious),
+        CoreCommand::ListAppErrorLogs { .. }
+        | CoreCommand::ClearAppErrorLogs { .. }
+        | CoreCommand::ExportDiagnosticReport { .. }
+        | CoreCommand::OpenAppLogFile => (TaskSlot::ErrorLogs, SpawnPolicy::ReplacePrevious),
         _ => (TaskSlot::Mutation, SpawnPolicy::AlwaysRun),
     }
 }
@@ -754,6 +770,7 @@ fn apply_action_local_inner(
     let mut cmds = Vec::new();
     match action {
         GuiAction::SelectCluster(cid) => {
+            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("cluster:{}", cid.0));
             let prev_kind = gui.active_kind.clone();
             let prev_clusters = gui.active_table_clusters();
             for prev_cid in prev_clusters {
@@ -903,7 +920,12 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::SetActiveView(view) => {
+            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("view:{view:?}"));
             gui.active_view = view;
+            if view == ActiveView::ErrorLogs {
+                gui.mark_app_errors_read();
+                let _ = gui.drain_global_live_diagnostics();
+            }
             gui.sync_active_tab();
             gui.bump_revision();
             enqueue_view_refresh(gui, &mut cmds);
@@ -1267,6 +1289,10 @@ fn apply_action_local_inner(
         }
         GuiAction::SubmitConfirmModal => {
             if let Ok(Some(cmd)) = gui.submit_confirm_modal() {
+                record_breadcrumb(
+                    DiagnosticBreadcrumbKind::Command,
+                    &format!("confirm_mutation:{:?}", std::mem::discriminant(&cmd)),
+                );
                 tx.blur();
                 if let CoreCommand::OpenTerminal {
                     ref session_id,
@@ -5337,6 +5363,209 @@ fn apply_action_local_inner(
             gui.bump_revision();
             enqueue_save_workspace_state(gui, &mut cmds);
         }
+        GuiAction::SetErrorLogSeverityFilter(sev) => {
+            gui.app_error_severity_filter = sev;
+            gui.app_error_page = 0;
+            gui.bump_revision();
+        }
+        GuiAction::SetErrorLogSourceFilter(src) => {
+            gui.app_error_source_filter = src;
+            gui.app_error_page = 0;
+            gui.bump_revision();
+        }
+        GuiAction::SetErrorLogSessionFilter(sess) => {
+            gui.app_error_session_filter = sess;
+            gui.app_error_page = 0;
+            gui.bump_revision();
+        }
+        GuiAction::SetErrorLogSearch(query) => {
+            gui.app_error_search = query;
+            gui.app_error_page = 0;
+            gui.bump_revision();
+        }
+        GuiAction::SetErrorLogPage(page) => {
+            gui.app_error_page = page;
+            gui.bump_revision();
+        }
+        GuiAction::SelectErrorLog(id) => {
+            gui.selected_app_error_id = Some(id);
+            gui.app_error_detail_modal_open = true;
+            gui.bump_revision();
+        }
+        GuiAction::CloseErrorLogDetailModal => {
+            gui.app_error_detail_modal_open = false;
+            gui.maybe_flush_pending_update_modal();
+            gui.bump_revision();
+        }
+        GuiAction::ToggleErrorLogRawDetail(id) => {
+            if !gui.app_error_raw_detail_expanded.remove(&id) {
+                gui.app_error_raw_detail_expanded.insert(id);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::CopyErrorBugReport => {
+            if let Some(entry) = gui.selected_app_error_entry().cloned() {
+                let env = gui.build_diagnostic_env();
+                let (report_md, _) = format_single_error_markdown(&entry, &gui.profile, &env);
+                let lang = gui.config.language;
+                gui.last_clipboard_text = Some(report_md.clone());
+                if let Some(queue) = os_io {
+                    queue.push(PendingOsIo::ClipboardCopy {
+                        label: tr(lang, "error_logs.btn_copy_report").to_owned(),
+                        content: report_md,
+                        sensitive: false,
+                    });
+                } else {
+                    gui.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "nav.error_logs"),
+                        tr(lang, "error_logs.toast_copied"),
+                    );
+                }
+                gui.bump_revision();
+            }
+        }
+        GuiAction::CopyErrorRawDetail(id) => {
+            if let Some(raw_detail) = gui
+                .app_error_logs
+                .iter()
+                .find(|e| e.id == id)
+                .and_then(|e| e.detail.clone())
+            {
+                let (redacted, _) = redact_diagnostic_text(&raw_detail, true);
+                let lang = gui.config.language;
+                gui.last_clipboard_text = Some(redacted.clone());
+                if let Some(queue) = os_io {
+                    queue.push(PendingOsIo::ClipboardCopy {
+                        label: tr(lang, "error_logs.field_detail").to_owned(),
+                        content: redacted,
+                        sensitive: false,
+                    });
+                } else {
+                    gui.push_toast(
+                        GuiToastLevel::Success,
+                        tr(lang, "nav.error_logs"),
+                        tr(lang, "error_logs.toast_copied_raw"),
+                    );
+                }
+                gui.bump_revision();
+            }
+        }
+        GuiAction::CopyAllErrorBugReports => {
+            let entries: Vec<clustivo_types::AppErrorLogEntry> =
+                gui.filtered_app_error_logs().into_iter().cloned().collect();
+            let count = entries.len();
+            let filter_summary = describe_filter_summary(&gui.current_error_log_filter());
+            let env = gui.build_diagnostic_env();
+            let (bundle_md, _) =
+                format_bundle_markdown(&entries, &gui.profile, &env, &filter_summary);
+            let lang = gui.config.language;
+            gui.last_clipboard_text = Some(bundle_md.clone());
+            if let Some(queue) = os_io {
+                queue.push(PendingOsIo::ClipboardCopy {
+                    label: tr_fmt(
+                        lang,
+                        "error_logs.btn_copy_all",
+                        &[("count", &count.to_string())],
+                    ),
+                    content: bundle_md,
+                    sensitive: false,
+                });
+            } else {
+                let msg = tr_fmt(
+                    lang,
+                    "error_logs.toast_copied_all",
+                    &[("count", &count.to_string())],
+                );
+                gui.push_toast(GuiToastLevel::Success, tr(lang, "nav.error_logs"), msg);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ExportDiagnosticReport(format) => {
+            record_breadcrumb(
+                DiagnosticBreadcrumbKind::Action,
+                &format!("export_diagnostic_report:{}", format.file_extension()),
+            );
+            cmds.push((
+                TaskSlot::ErrorLogs,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ExportDiagnosticReport {
+                    filter: gui.current_error_log_filter(),
+                    format,
+                    output_path: None,
+                    active_view: Some(format!("{:?}", gui.active_view)),
+                    breadcrumbs: global_breadcrumbs().snapshot(),
+                },
+            ));
+        }
+        GuiAction::OpenAppLogFile => {
+            record_breadcrumb(DiagnosticBreadcrumbKind::Action, "open_app_log_file");
+            let lang = gui.config.language;
+            gui.push_toast(
+                GuiToastLevel::Info,
+                tr(lang, "nav.error_logs"),
+                tr(lang, "error_logs.toast_opened_file"),
+            );
+            cmds.push((
+                TaskSlot::ErrorLogs,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::OpenAppLogFile,
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::OpenPrefilledGithubIssue => {
+            if let Some(entry) = gui.selected_app_error_entry().cloned() {
+                let env = gui.build_diagnostic_env();
+                let (report_md, _) = format_single_error_markdown(&entry, &gui.profile, &env);
+                let lang = gui.config.language;
+                match build_prefilled_github_issue_url(&entry, &report_md) {
+                    Ok(url) => {
+                        gui.last_opened_url = Some(url.clone());
+                        if let Some(queue) = os_io {
+                            queue.push(PendingOsIo::OpenUrl { url });
+                        }
+                        gui.push_toast(
+                            GuiToastLevel::Info,
+                            tr(lang, "nav.error_logs"),
+                            tr(lang, "error_logs.toast_opening_issue"),
+                        );
+                    }
+                    Err(err) => {
+                        gui.push_toast(
+                            GuiToastLevel::Error,
+                            tr(lang, "nav.error_logs"),
+                            err.to_string(),
+                        );
+                    }
+                }
+                gui.bump_revision();
+            }
+        }
+        GuiAction::ReloadAppErrorLogs => {
+            let _ = gui.drain_global_live_diagnostics();
+            cmds.push((
+                TaskSlot::ErrorLogs,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListAppErrorLogs {
+                    filter: gui.current_error_log_filter(),
+                },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ClearAppErrorLogs => {
+            record_breadcrumb(DiagnosticBreadcrumbKind::Action, "clear_app_error_logs");
+            let now = gui.reference_now_ms.unwrap_or_else(now_epoch_ms);
+            let cleared_count = gui.app_error_logs.len();
+            gui.apply_app_error_logs_cleared(cleared_count, now);
+            cmds.push((
+                TaskSlot::ErrorLogs,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ClearAppErrorLogs {
+                    cleared_before_epoch_ms: None,
+                },
+            ));
+            gui.bump_revision();
+        }
     }
     if !had_confirm_modal && gui.confirm_modal.is_some() {
         tx.focus("confirm-typed-name-input", true);
@@ -5363,6 +5592,16 @@ fn enqueue_save_workspace_state(
 
 #[cfg(feature = "rune-ui")]
 fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>) {
+    if gui.active_view == ActiveView::ErrorLogs {
+        cmds.push((
+            TaskSlot::ErrorLogs,
+            SpawnPolicy::ReplacePrevious,
+            CoreCommand::ListAppErrorLogs {
+                filter: gui.current_error_log_filter(),
+            },
+        ));
+        return;
+    }
     let Some(cid) = gui.active_cluster.clone() else {
         return;
     };
@@ -5596,7 +5835,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 CoreCommand::ListAiAgents,
             ));
         }
-        ActiveView::Settings => {}
+        ActiveView::ErrorLogs | ActiveView::Settings => {}
     }
 }
 
@@ -5765,6 +6004,10 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
             host.dispatch_action(tx, GuiAction::CloseUpdateModal);
             return true;
         }
+        if host.gui().app_error_detail_modal_open {
+            host.dispatch_action(tx, GuiAction::CloseErrorLogDetailModal);
+            return true;
+        }
         if host.gui().palette_mode.is_some() {
             host.dispatch_action(tx, GuiAction::ClosePalette);
             return true;
@@ -5887,7 +6130,11 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     }
 
     if Chord::parse("mod+f").is_ok_and(|c| c.matches_tx(ev, tx)) {
-        tx.focus("property-filter-input", true);
+        if host.gui().active_view == ActiveView::ErrorLogs {
+            tx.focus("error-logs-search-input", true);
+        } else {
+            tx.focus("property-filter-input", true);
+        }
         return true;
     }
 
@@ -5967,7 +6214,11 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
             return true;
         }
         Some("/") => {
-            tx.focus("property-filter-input", true);
+            if host.gui().active_view == ActiveView::ErrorLogs {
+                tx.focus("error-logs-search-input", true);
+            } else {
+                tx.focus("property-filter-input", true);
+            }
             return true;
         }
         Some("?") => {
@@ -5975,11 +6226,19 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
             return true;
         }
         Some("j") => {
-            host.dispatch_action(tx, GuiAction::MoveSelection(1));
+            if host.gui().active_view == ActiveView::ErrorLogs {
+                host.gui_mut().move_error_log_selection(1);
+            } else {
+                host.dispatch_action(tx, GuiAction::MoveSelection(1));
+            }
             return true;
         }
         Some("k") => {
-            host.dispatch_action(tx, GuiAction::MoveSelection(-1));
+            if host.gui().active_view == ActiveView::ErrorLogs {
+                host.gui_mut().move_error_log_selection(-1);
+            } else {
+                host.dispatch_action(tx, GuiAction::MoveSelection(-1));
+            }
             return true;
         }
         Some("d") => {
@@ -6049,17 +6308,28 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
         _ => {}
     }
 
-    if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx))
-        && let Some(key) = host.gui().selected_key.clone()
-    {
-        host.dispatch_action(
-            tx,
-            GuiAction::OpenInspector {
-                key,
-                tab: InspectorTab::Overview,
-            },
-        );
-        return true;
+    if Chord::parse("enter").is_ok_and(|c| c.matches_tx(ev, tx)) {
+        if host.gui().active_view == ActiveView::ErrorLogs {
+            let target_id = host.gui().selected_app_error_id.or_else(|| {
+                host.gui()
+                    .filtered_app_error_logs()
+                    .first()
+                    .map(|entry| entry.id)
+            });
+            if let Some(id) = target_id {
+                host.dispatch_action(tx, GuiAction::SelectErrorLog(id));
+                return true;
+            }
+        } else if let Some(key) = host.gui().selected_key.clone() {
+            host.dispatch_action(
+                tx,
+                GuiAction::OpenInspector {
+                    key,
+                    tab: InspectorTab::Overview,
+                },
+            );
+            return true;
+        }
     }
 
     // Force Delete rebound to Ctrl+Shift+D so it never collides with Command Palette Ctrl+K (`GUI-04`).
@@ -6217,6 +6487,9 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
         }
     }
 
+    if state.gui.drain_global_live_diagnostics() {
+        changed = true;
+    }
     if state.gui.prune_expired_toasts_monotonic(now_instant) {
         changed = true;
     }
@@ -6449,6 +6722,9 @@ pub fn run_gui_headless_preview() {
         }),
         ("narrow-960", |s| {
             crate::preview::apply_scene_preset(s, "narrow-960")
+        }),
+        ("error_logs", |s| {
+            crate::preview::apply_scene_preset(s, "error_logs")
         }),
     ];
 

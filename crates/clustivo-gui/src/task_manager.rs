@@ -862,6 +862,9 @@ fn flush_batch(
         for cid in newly_connected {
             state.on_cluster_connected(&cid);
         }
+        if state.gui.drain_global_live_diagnostics() {
+            changed = true;
+        }
         state.gui.active_task_count = state.tasks.active_count();
         changed
     });

@@ -243,6 +243,12 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         viewport: (960.0, 620.0),
         dark: true,
     },
+    PreviewSceneMeta {
+        id: "error_logs",
+        title: "Application Error & Diagnostic Logs (Broomie-Grade F-18)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
 ];
 
 /// Hydrates a [`GuiState`] synchronously from [`MockCoreBackend`] for deterministic previews/tests.
@@ -397,6 +403,9 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             },
             CoreCommand::BuildGitOpsFleetMatrix {
                 cluster_ids: vec![prod.clone(), staging.clone()],
+            },
+            CoreCommand::ListAppErrorLogs {
+                filter: clustivo_types::AppErrorLogFilter::default(),
             },
             CoreCommand::ListSshConfigHosts,
             CoreCommand::DiscoverCloudClusters {
@@ -788,6 +797,7 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
     state.bottom_dock_open = false;
     state.split_pane_open = false;
     state.update_modal_open = false;
+    state.app_error_detail_modal_open = false;
     state.inspector.open = false;
     state.widgets.inspector_pane.set_open(false);
 
@@ -1030,6 +1040,13 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
         "gitops_fleet" => {
             state.active_view = ActiveView::Helm;
             state.helm_sub_tab = HelmSubTab::FleetMatrix;
+        }
+        "error_logs" => {
+            state.active_view = ActiveView::ErrorLogs;
+            state.mark_app_errors_read();
+            if let Some(first_id) = state.app_error_logs.first().map(|e| e.id) {
+                state.selected_app_error_id = Some(first_id);
+            }
         }
         _ => {
             state.active_view = ActiveView::Workloads;

@@ -92,6 +92,7 @@ pub struct GuiWidgets {
     pub form_kv_key_edit: TextEdit,
     pub form_kv_val_edit: TextEdit,
     pub local_drift_path_edit: TextEdit,
+    pub error_logs_search_edit: TextEdit,
     /// Secret scratch buffer zeroized on drop.
     pub secret_edit_scratch: String,
     pub toast_stack: ToastStack<u64>,
@@ -184,6 +185,7 @@ impl Default for GuiWidgets {
             form_kv_key_edit: TextEdit::new(""),
             form_kv_val_edit: TextEdit::new(""),
             local_drift_path_edit: TextEdit::new("./k8s"),
+            error_logs_search_edit: TextEdit::new(""),
             secret_edit_scratch: String::new(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),

@@ -3,15 +3,17 @@
 
 use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
-    CloudProviderKind, Language, SidebarPersona, SshConfigHostSource, ThemeKind, UpdateChannel,
-    UpdateState,
+    CloudProviderKind, DiagnosticExportFormat, Language, SidebarPersona, SshConfigHostSource,
+    ThemeKind, UpdateChannel, UpdateState,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, SettingsSubTab};
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, h_divider, status_pill, view_header};
+use crate::state::{ActiveView, GuiAction, SettingsSubTab};
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row, status_pill, view_header,
+};
 
 fn cloud_provider_label(provider: CloudProviderKind, lang: Language) -> &'static str {
     match provider {
@@ -218,7 +220,7 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .build(k),
         );
 
-    card_shell(theme)
+    let appearance_card = card_shell(theme)
         .gap(10.0)
         .child(
             text(tr(lang, "settings.section.appearance"))
@@ -283,7 +285,78 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k)
                         .label(tr(lang, "settings.tray_enabled")),
                 ),
+        );
+
+    let diagnostics_card = card_shell(theme)
+        .key("settings-diagnostics-card")
+        .gap(10.0)
+        .child(
+            text(tr(lang, "settings.diagnostics_card"))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         )
+        .child(
+            text(tr(lang, "settings.diagnostics_desc"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(kv_row("clustivo.log", &gui.app_error_log_file_path, theme))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new(tr(lang, "nav.error_logs"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
+                        })
+                        .build(k)
+                        .key("settings-open-error-logs-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "error_logs.btn_open_file"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenAppLogFile);
+                        })
+                        .build(k)
+                        .key("settings-open-log-file-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "error_logs.btn_export_md"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ExportDiagnosticReport(DiagnosticExportFormat::Markdown),
+                            );
+                        })
+                        .build(k)
+                        .key("settings-export-diag-btn"),
+                ),
+        );
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(12.0)
+        .child(appearance_card)
+        .child(diagnostics_card)
 }
 
 fn scale_btn<S: GuiHost>(label: &str, scale: f32, ctx: &ViewRenderCtx<'_, S>) -> El {

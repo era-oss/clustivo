@@ -6,25 +6,31 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
-use clustivo_platform::StandardPaths;
+use clustivo_core::{ClustivoDiagnosticEnv, ConfirmationLevel, MutationAction, SafetyGuard};
+use clustivo_platform::{
+    DiagnosticRingBuffer, LATEST_SCHEMA_VERSION, StandardPaths, current_build_target,
+    current_git_sha, current_session_id, global_breadcrumbs, global_diagnostic_ring,
+    merge_burst_detail,
+};
 use clustivo_types::{
-    AiActionProposal, AiAgentInfo, AiEvent, AppConfig, AppError, AppProject, ArgoSyncOptions,
-    CapacityRow, CapacityRowLevel, ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport,
-    CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
-    ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand,
-    CoreEvent, DiscoveredCloudCluster, DrainOptions, EphemeralContainerSpec, ErrorKind,
-    GitOpsFleetMatrix, GitOpsTool, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
-    HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
-    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult,
-    KeymapBinding, KubeletNodeStats, Language, LocalDevClusterInfo, LocalDriftEntry, LogChunk,
-    LogLine, LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope,
-    NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation,
-    OperatorKind, OperatorMicroViewSummary, PlatformProfile, PluginActionDef,
-    PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec,
-    PortForwardState, PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary,
-    RbacSubjectTree, ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
+    AiActionProposal, AiAgentInfo, AiEvent, AppConfig, AppError, AppErrorLogEntry,
+    AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter, AppErrorSeverity, AppErrorSource,
+    AppProject, ArgoSyncOptions, CapacityRow, CapacityRowLevel, ChangeTimelineEntry,
+    ChangeTimelineKind, CloudIamReport, CloudProviderKind, ClusterCatalogEntry,
+    ClusterConnectionState, ClusterEnvironment, ClusterId, ColumnFilterExpr, ConfigSnapshotDiff,
+    ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand, CoreEvent, DiagnosticExportFormat,
+    DiscoveredCloudCluster, DrainOptions, EphemeralContainerSpec, ErrorKind, GitOpsFleetMatrix,
+    GitOpsTool, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
+    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, KeymapBinding,
+    KubeletNodeStats, Language, LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine,
+    LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch,
+    NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, OperatorKind,
+    OperatorMicroViewSummary, PlatformProfile, PluginActionDef, PluginExecutionResult,
+    PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec, PortForwardState,
+    PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree,
+    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
     SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
     TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
     TrafficEdgeMetric, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot,
@@ -60,6 +66,11 @@ pub const MAX_WORKSPACE_TABS: usize = 20;
 pub const MAX_STOPPED_PORT_FORWARDS: usize = 50;
 pub const MAX_COLLAPSED_UI_IDS: usize = 1_000;
 pub const DEFAULT_TOAST_TTL_MS: u64 = 4_500;
+pub const ERROR_LOGS_PAGE_SIZE: usize = 50;
+pub const MAX_GUI_APP_ERROR_LOGS: usize = 500;
+const APP_ERROR_BURST_COLLAPSE_WINDOW_MS: i64 = 60_000;
+const APP_ERROR_ECHO_WINDOW_MS: i64 = 2_000;
+const SYNTHETIC_ERROR_ID_BIT: u64 = 1_u64 << 63;
 
 fn zeroize_string(buf: &mut String) {
     #[cfg(feature = "rune-ui")]
@@ -213,11 +224,12 @@ pub enum ActiveView {
     Reachability,
     Timeline,
     AiPanel,
+    ErrorLogs,
     Settings,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 20] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -236,6 +248,7 @@ impl ActiveView {
         Self::Reachability,
         Self::Timeline,
         Self::AiPanel,
+        Self::ErrorLogs,
         Self::Settings,
     ];
 
@@ -260,6 +273,7 @@ impl ActiveView {
             Self::Reachability => "nav.reachability",
             Self::Timeline => "nav.timeline",
             Self::AiPanel => "nav.ai_agent",
+            Self::ErrorLogs => "nav.error_logs",
             Self::Settings => "nav.settings",
         }
     }
@@ -290,6 +304,7 @@ impl ActiveView {
             Self::Reachability => "Reachability Matrix",
             Self::Timeline => "Change Timeline",
             Self::AiPanel => "AI Agent",
+            Self::ErrorLogs => "Error Logs",
             Self::Settings => "Settings",
         }
     }
@@ -837,6 +852,7 @@ pub enum TaskSlot {
     Keymaps,
     TrafficOverlay,
     WasmExtensions,
+    ErrorLogs,
     Mutation,
 }
 
@@ -1750,6 +1766,24 @@ pub enum GuiAction {
         agent_id: String,
         model: String,
     },
+
+    // Application Error Logs & Diagnostics (F-18)
+    SetErrorLogSeverityFilter(Option<AppErrorSeverity>),
+    SetErrorLogSourceFilter(Option<AppErrorSource>),
+    SetErrorLogSessionFilter(AppErrorSessionFilter),
+    SetErrorLogSearch(String),
+    SetErrorLogPage(usize),
+    SelectErrorLog(u64),
+    CloseErrorLogDetailModal,
+    ToggleErrorLogRawDetail(u64),
+    CopyErrorBugReport,
+    CopyErrorRawDetail(u64),
+    CopyAllErrorBugReports,
+    ExportDiagnosticReport(DiagnosticExportFormat),
+    OpenAppLogFile,
+    OpenPrefilledGithubIssue,
+    ReloadAppErrorLogs,
+    ClearAppErrorLogs,
 }
 
 /// Complete Clustivo UI state machine.
@@ -1935,6 +1969,23 @@ pub struct GuiState {
     pub ai_agent_models: BTreeMap<String, String>,
     pub ai_pending_proposals: Vec<AiActionProposal>,
     pub ai_tool_notices: Vec<(String, String)>,
+
+    // Application Error Logs & Diagnostics (F-18; compiles identically under `--no-default-features`)
+    pub app_error_logs: Vec<AppErrorLogEntry>,
+    pub app_error_total_stored: usize,
+    pub app_error_log_file_path: String,
+    pub app_error_severity_filter: Option<AppErrorSeverity>,
+    pub app_error_source_filter: Option<AppErrorSource>,
+    pub app_error_session_filter: AppErrorSessionFilter,
+    pub app_error_search: String,
+    pub selected_app_error_id: Option<u64>,
+    pub app_error_detail_modal_open: bool,
+    pub app_error_raw_detail_expanded: BTreeSet<u64>,
+    pub unread_error_count: usize,
+    pub app_errors_cleared_after_ms: Option<i64>,
+    pub next_synthetic_error_id: u64,
+    pub app_error_page: usize,
+    pub last_drained_diagnostic_id: u64,
 
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
@@ -2148,6 +2199,23 @@ impl GuiState {
             ai_agent_models: BTreeMap::new(),
             ai_pending_proposals: Vec::new(),
             ai_tool_notices: Vec::new(),
+            app_error_logs: Vec::new(),
+            app_error_total_stored: 0,
+            app_error_log_file_path: StandardPaths::resolve()
+                .map(|p| p.clustivo_log_file().display().to_string())
+                .unwrap_or_else(|_| "clustivo.log".to_owned()),
+            app_error_severity_filter: None,
+            app_error_source_filter: None,
+            app_error_session_filter: AppErrorSessionFilter::All,
+            app_error_search: String::new(),
+            selected_app_error_id: None,
+            app_error_detail_modal_open: false,
+            app_error_raw_detail_expanded: BTreeSet::new(),
+            unread_error_count: 0,
+            app_errors_cleared_after_ms: None,
+            next_synthetic_error_id: SYNTHETIC_ERROR_ID_BIT | 1,
+            app_error_page: 0,
+            last_drained_diagnostic_id: 0,
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -2236,6 +2304,7 @@ impl GuiState {
             || self.palette_mode.is_some()
             || self.shortcuts_help_open
             || self.argo_sync_dialog_open
+            || self.app_error_detail_modal_open
     }
 
     /// Returns `true` when ANY modal or blocking picker overlay is open (`GUI-04`).
@@ -3572,6 +3641,13 @@ impl GuiState {
                 }
                 cmds.push(CoreCommand::CheckForUpdates { force: true });
             }
+            "errors" | "errlog" | "errlogs" | "diagnostics" => {
+                self.active_view = ActiveView::ErrorLogs;
+                self.mark_app_errors_read();
+                cmds.push(CoreCommand::ListAppErrorLogs {
+                    filter: self.current_error_log_filter(),
+                });
+            }
             "settings" => {
                 self.active_view = ActiveView::Settings;
             }
@@ -3950,6 +4026,13 @@ impl GuiState {
                 GuiAction::ExecuteK9sCommand(":pf".into()),
             ),
             (
+                ":errors",
+                "Error Logs (:errors)",
+                "Captured runtime errors, panics & sanitized bug reports",
+                "view",
+                GuiAction::ExecuteK9sCommand(":errors".into()),
+            ),
+            (
                 ":ro",
                 "Toggle Global Read-Only",
                 "SafetyGuard Mutation Lock",
@@ -4031,6 +4114,31 @@ impl GuiState {
         }
 
         // Quick UI actions
+        items.push(CommandPaletteItem {
+            id: "act:error_logs".to_owned(),
+            title: "Error Logs (:errors)".to_owned(),
+            subtitle: "Inspect runtime errors, warnings, panics & sanitized reports".to_owned(),
+            badge: "diag".to_owned(),
+            shortcut: None,
+            action: GuiAction::SetActiveView(ActiveView::ErrorLogs),
+        });
+        items.push(CommandPaletteItem {
+            id: "act:export_diagnostics".to_owned(),
+            title: "Export Sanitized Diagnostic Bundle".to_owned(),
+            subtitle: "Save redacted Markdown diagnostic report to state reports/".to_owned(),
+            badge: "diag".to_owned(),
+            shortcut: None,
+            action: GuiAction::ExportDiagnosticReport(DiagnosticExportFormat::Markdown),
+        });
+        items.push(CommandPaletteItem {
+            id: "act:open_clustivo_log".to_owned(),
+            title: "Open clustivo.log".to_owned(),
+            subtitle: "Open rotating application diagnostic log in default system viewer"
+                .to_owned(),
+            badge: "diag".to_owned(),
+            shortcut: None,
+            action: GuiAction::OpenAppLogFile,
+        });
         items.push(CommandPaletteItem {
             id: "act:catalog".to_owned(),
             title: ":catalog  Cluster Catalog & App Projects".to_owned(),
@@ -5208,10 +5316,36 @@ impl GuiState {
                     let _ = self.restore_workspace_state_json(&json);
                 }
             }
-            CoreEvent::AppErrorLogsLoaded { .. }
-            | CoreEvent::AppErrorLogRecorded(_)
-            | CoreEvent::AppErrorLogsCleared { .. }
-            | CoreEvent::DiagnosticReportExported(_) => {}
+            CoreEvent::AppErrorLogsLoaded {
+                entries,
+                total_stored,
+                log_file_path,
+            } => {
+                self.merge_app_error_logs(entries, total_stored, log_file_path);
+            }
+            CoreEvent::AppErrorLogRecorded(entry) => {
+                self.push_app_error_log(entry);
+            }
+            CoreEvent::AppErrorLogsCleared {
+                deleted_rows,
+                cleared_at_epoch_ms,
+            } => {
+                self.apply_app_error_logs_cleared(deleted_rows, cleared_at_epoch_ms);
+            }
+            CoreEvent::DiagnosticReportExported(summary) => {
+                let lang = self.config.language;
+                self.last_export_path = Some(summary.saved_path.clone());
+                let msg = clustivo_i18n::tr_fmt(
+                    lang,
+                    "error_logs.toast_exported",
+                    &[("path", &summary.saved_path)],
+                );
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    clustivo_i18n::tr(lang, "nav.error_logs"),
+                    msg,
+                );
+            }
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }
@@ -5261,12 +5395,550 @@ impl GuiState {
                         self.widgets.yaml_diff.set_files(vec![file_diff]);
                     }
                 }
+                if !matches!(
+                    err.kind,
+                    ErrorKind::Cancelled | ErrorKind::UpdateCheckUnavailable
+                ) {
+                    let ts = self.reference_now_ms.unwrap_or_else(now_epoch_ms);
+                    let synthetic = AppErrorLogEntry {
+                        id: 0,
+                        timestamp_epoch_ms: ts,
+                        severity: AppErrorSeverity::Error,
+                        source: AppErrorSource::Core,
+                        target: "clustivo_core::error".to_owned(),
+                        error_kind: Some(err.kind),
+                        error_code: None,
+                        os_errno: None,
+                        cluster_id: self.active_cluster.clone(),
+                        message: SafetyGuard::redact_text_secrets(&err.message),
+                        detail: err.detail.as_deref().map(SafetyGuard::redact_text_secrets),
+                        callsite: None,
+                        thread_name: None,
+                        span_trace: Vec::new(),
+                        session_id: current_session_id().map(str::to_owned),
+                        app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                        schema_version: Some(LATEST_SCHEMA_VERSION),
+                        origin: AppErrorLogOrigin::Live,
+                        occurrence_count: 1,
+                        first_seen_epoch_ms: Some(ts),
+                        last_seen_epoch_ms: Some(ts),
+                    };
+                    self.push_app_error_log(synthetic);
+                }
                 self.status_message = err.to_string();
                 self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
             }
         }
         self.bump_revision();
         true
+    }
+
+    // -------------------------------------------------------------------------
+    // Application Error Logs & Diagnostics state helpers (F-18)
+    // -------------------------------------------------------------------------
+
+    /// Resets the unread error badge count (called whenever navigating to `ActiveView::ErrorLogs`).
+    pub fn mark_app_errors_read(&mut self) {
+        self.unread_error_count = 0;
+    }
+
+    /// Builds an [`AppErrorLogFilter`] reflecting the current Error Logs view toolbar filters.
+    #[must_use]
+    pub fn current_error_log_filter(&self) -> AppErrorLogFilter {
+        let search_query = {
+            let trimmed = self.app_error_search.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        AppErrorLogFilter {
+            min_severity: None,
+            exact_severity: self.app_error_severity_filter,
+            source: self.app_error_source_filter,
+            session: self.app_error_session_filter,
+            cluster_id: None,
+            search_query,
+            limit: MAX_GUI_APP_ERROR_LOGS,
+        }
+    }
+
+    /// Allocates a collision-free synthetic ID with the high bit (`1u64 << 63`) set so
+    /// live/synthesized UI entries never collide with SQLite row IDs.
+    pub fn alloc_synthetic_error_id(&mut self) -> u64 {
+        let id = self.next_synthetic_error_id | SYNTHETIC_ERROR_ID_BIT;
+        let next_low = (id & !SYNTHETIC_ERROR_ID_BIT).wrapping_add(1).max(1);
+        self.next_synthetic_error_id = SYNTHETIC_ERROR_ID_BIT | next_low;
+        id
+    }
+
+    /// Pushes or burst-collapses a single [`AppErrorLogEntry`] into `app_error_logs`.
+    ///
+    /// - Drops entries older than or equal to `app_errors_cleared_after_ms`.
+    /// - Suppresses duplicate echoes within ±2s across origins (e.g. `CoreEvent::Error`
+    ///   following `CoreEvent::AppErrorLogRecorded`) without double-counting occurrences.
+    /// - Collapses repeated identical bursts within 60s (`×N`), preserving `first_seen_epoch_ms`.
+    /// - Increments `unread_error_count` iff `entry.severity.is_error_like()` and
+    ///   `self.active_view != ActiveView::ErrorLogs`.
+    pub fn push_app_error_log(&mut self, mut entry: AppErrorLogEntry) -> bool {
+        if let Some(cutoff) = self.app_errors_cleared_after_ms
+            && entry.timestamp_epoch_ms <= cutoff
+        {
+            return false;
+        }
+
+        entry.occurrence_count = entry.occurrence_count.max(1);
+        if entry.first_seen_epoch_ms.is_none() {
+            entry.first_seen_epoch_ms = Some(entry.timestamp_epoch_ms);
+        }
+        if entry.last_seen_epoch_ms.is_none() {
+            entry.last_seen_epoch_ms = Some(entry.timestamp_epoch_ms);
+        }
+
+        let scan_limit = self.app_error_logs.len().min(32);
+
+        // 1. Exact non-zero ID match (e.g., live ring updated an existing entry in-place).
+        if entry.id != 0
+            && let Some(existing) = self
+                .app_error_logs
+                .iter_mut()
+                .take(scan_limit)
+                .find(|e| e.id == entry.id && e.origin == entry.origin)
+        {
+            let prev_count = existing.occurrence_count;
+            let new_count = prev_count.max(entry.occurrence_count);
+            let grew = new_count > prev_count;
+            existing.occurrence_count = new_count;
+            existing.timestamp_epoch_ms = existing.timestamp_epoch_ms.max(entry.timestamp_epoch_ms);
+            if let (Some(a), Some(b)) = (existing.first_seen_epoch_ms, entry.first_seen_epoch_ms) {
+                existing.first_seen_epoch_ms = Some(a.min(b));
+            }
+            if let (Some(a), Some(b)) = (existing.last_seen_epoch_ms, entry.last_seen_epoch_ms) {
+                existing.last_seen_epoch_ms = Some(a.max(b));
+            }
+            existing.detail =
+                merge_burst_detail(existing.detail.as_deref(), entry.detail.as_deref());
+            if existing.error_code.is_none() {
+                existing.error_code = entry.error_code;
+            }
+            if existing.callsite.is_none() {
+                existing.callsite = entry.callsite;
+            }
+            if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                existing.span_trace = entry.span_trace;
+            }
+            if grew
+                && existing.severity.is_error_like()
+                && self.active_view != ActiveView::ErrorLogs
+            {
+                self.unread_error_count = self.unread_error_count.saturating_add(1);
+            }
+            self.sort_and_cap_app_error_logs();
+            return true;
+        }
+
+        // 2. Echo suppression within ±2s across origins (e.g. CoreEvent::Error after AppErrorLogRecorded,
+        // or SQLite persisted echo of a live entry).
+        if let Some(existing) = self
+            .app_error_logs
+            .iter_mut()
+            .take(scan_limit)
+            .find(|prev| {
+                prev.severity == entry.severity
+                    && prev.message == entry.message
+                    && (prev.timestamp_epoch_ms - entry.timestamp_epoch_ms).abs()
+                        <= APP_ERROR_ECHO_WINDOW_MS
+                    && (prev.origin != entry.origin
+                        || (entry.id == 0 && prev.target != entry.target))
+            })
+        {
+            existing.occurrence_count = existing.occurrence_count.max(entry.occurrence_count);
+            existing.timestamp_epoch_ms = existing.timestamp_epoch_ms.max(entry.timestamp_epoch_ms);
+            if existing.error_kind.is_none() {
+                existing.error_kind = entry.error_kind;
+            }
+            if existing.error_code.is_none() {
+                existing.error_code = entry.error_code;
+            }
+            if existing.detail.is_none() {
+                existing.detail = entry.detail;
+            }
+            if existing.callsite.is_none() {
+                existing.callsite = entry.callsite;
+            }
+            if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                existing.span_trace = entry.span_trace;
+            }
+            return true;
+        }
+
+        // 3. Burst collapse within 60s for identical `(severity, source, target, message, callsite, cluster_id)`.
+        if let Some(existing) = self
+            .app_error_logs
+            .iter_mut()
+            .take(scan_limit)
+            .find(|prev| {
+                prev.severity == entry.severity
+                    && prev.source == entry.source
+                    && prev.target == entry.target
+                    && prev.message == entry.message
+                    && prev.callsite == entry.callsite
+                    && prev.cluster_id == entry.cluster_id
+                    && (entry.timestamp_epoch_ms - prev.timestamp_epoch_ms).abs()
+                        <= APP_ERROR_BURST_COLLAPSE_WINDOW_MS
+            })
+        {
+            let add_count = if entry.occurrence_count > existing.occurrence_count
+                && entry.origin == AppErrorLogOrigin::Live
+                && entry.id != 0
+            {
+                // Live ring already collapsed and emitted updated total count with a fresh monotonic ID.
+                entry.occurrence_count - existing.occurrence_count
+            } else {
+                entry.occurrence_count
+            };
+            existing.occurrence_count = existing.occurrence_count.saturating_add(add_count);
+            let prev_first = existing
+                .first_seen_epoch_ms
+                .unwrap_or(existing.timestamp_epoch_ms);
+            let inc_first = entry
+                .first_seen_epoch_ms
+                .unwrap_or(entry.timestamp_epoch_ms);
+            let prev_last = existing
+                .last_seen_epoch_ms
+                .unwrap_or(existing.timestamp_epoch_ms);
+            let inc_last = entry.last_seen_epoch_ms.unwrap_or(entry.timestamp_epoch_ms);
+            existing.first_seen_epoch_ms = Some(prev_first.min(inc_first));
+            existing.last_seen_epoch_ms = Some(prev_last.max(inc_last));
+            existing.timestamp_epoch_ms = existing.timestamp_epoch_ms.max(entry.timestamp_epoch_ms);
+            existing.detail =
+                merge_burst_detail(existing.detail.as_deref(), entry.detail.as_deref());
+            if existing.error_code.is_none() {
+                existing.error_code = entry.error_code;
+            }
+            if existing.os_errno.is_none() {
+                existing.os_errno = entry.os_errno;
+            }
+            if existing.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                existing.span_trace = entry.span_trace;
+            }
+            if add_count > 0
+                && existing.severity.is_error_like()
+                && self.active_view != ActiveView::ErrorLogs
+            {
+                self.unread_error_count = self.unread_error_count.saturating_add(1);
+            }
+            self.sort_and_cap_app_error_logs();
+            return true;
+        }
+
+        // 4. Fresh entry: assign unique synthetic ID if `id == 0` or colliding with an existing record.
+        let id_collides = entry.id == 0 || self.app_error_logs.iter().any(|e| e.id == entry.id);
+        if id_collides {
+            entry.id = self.alloc_synthetic_error_id();
+        }
+        let is_err_like = entry.severity.is_error_like();
+        self.app_error_logs.insert(0, entry);
+        self.sort_and_cap_app_error_logs();
+        self.app_error_total_stored = self.app_error_total_stored.max(self.app_error_logs.len());
+        if is_err_like && self.active_view != ActiveView::ErrorLogs {
+            self.unread_error_count = self.unread_error_count.saturating_add(1);
+        }
+        true
+    }
+
+    /// Merges backend-loaded error logs (`AppErrorLogsLoaded`) with any live entries,
+    /// preserving `selected_app_error_id` and respecting `app_errors_cleared_after_ms`.
+    pub fn merge_app_error_logs(
+        &mut self,
+        entries: Vec<AppErrorLogEntry>,
+        total_stored: usize,
+        log_file_path: String,
+    ) {
+        self.app_error_total_stored = total_stored;
+        if !log_file_path.trim().is_empty() {
+            self.app_error_log_file_path = log_file_path;
+        }
+
+        let cutoff = self.app_errors_cleared_after_ms;
+        let prev_live: Vec<AppErrorLogEntry> = self
+            .app_error_logs
+            .iter()
+            .filter(|e| {
+                e.origin == AppErrorLogOrigin::Live
+                    && cutoff.is_none_or(|c| e.timestamp_epoch_ms > c)
+            })
+            .cloned()
+            .collect();
+
+        let mut merged: Vec<AppErrorLogEntry> = Vec::with_capacity(entries.len() + prev_live.len());
+        for mut item in entries {
+            if cutoff.is_some_and(|c| item.timestamp_epoch_ms <= c) {
+                continue;
+            }
+            if item.id == 0 || merged.iter().any(|e| e.id == item.id) {
+                item.id = self.alloc_synthetic_error_id();
+            }
+            merged.push(item);
+        }
+
+        for mut live in prev_live {
+            let echoed = merged.iter_mut().find(|existing| {
+                existing.severity == live.severity
+                    && existing.message == live.message
+                    && (existing.timestamp_epoch_ms - live.timestamp_epoch_ms).abs()
+                        <= APP_ERROR_ECHO_WINDOW_MS
+            });
+            if let Some(existing) = echoed {
+                existing.occurrence_count = existing.occurrence_count.max(live.occurrence_count);
+                if existing.detail.is_none() {
+                    existing.detail = live.detail;
+                }
+                if existing.span_trace.is_empty() && !live.span_trace.is_empty() {
+                    existing.span_trace = live.span_trace;
+                }
+                if self.selected_app_error_id == Some(live.id) {
+                    self.selected_app_error_id = Some(existing.id);
+                }
+            } else {
+                if live.id == 0 || merged.iter().any(|e| e.id == live.id) {
+                    live.id = self.alloc_synthetic_error_id();
+                }
+                merged.push(live);
+            }
+        }
+
+        self.app_error_logs = merged;
+        self.sort_and_cap_app_error_logs();
+
+        if let Some(sel) = self.selected_app_error_id
+            && !self.app_error_logs.iter().any(|e| e.id == sel)
+        {
+            self.selected_app_error_id = None;
+            self.app_error_detail_modal_open = false;
+        }
+    }
+
+    /// Applies `CoreEvent::AppErrorLogsCleared` (or optimistic local clear).
+    pub fn apply_app_error_logs_cleared(&mut self, deleted_rows: usize, cleared_at_epoch_ms: i64) {
+        self.app_error_logs.clear();
+        self.app_error_total_stored = 0;
+        self.app_errors_cleared_after_ms = Some(
+            self.app_errors_cleared_after_ms
+                .map_or(cleared_at_epoch_ms, |prev| prev.max(cleared_at_epoch_ms)),
+        );
+        self.unread_error_count = 0;
+        self.selected_app_error_id = None;
+        self.app_error_detail_modal_open = false;
+        self.app_error_raw_detail_expanded.clear();
+        self.app_error_page = 0;
+
+        let lang = self.config.language;
+        let count_str = deleted_rows.to_string();
+        let msg = clustivo_i18n::tr_fmt(lang, "error_logs.toast_cleared", &[("count", &count_str)]);
+        self.push_toast(
+            GuiToastLevel::Success,
+            clustivo_i18n::tr(lang, "nav.error_logs"),
+            msg,
+        );
+    }
+
+    /// Drains newly recorded entries from `ring` since `self.last_drained_diagnostic_id`,
+    /// respecting `app_errors_cleared_after_ms`.
+    pub fn drain_live_diagnostics_from(&mut self, ring: &DiagnosticRingBuffer) -> bool {
+        let fresh = ring.entries_since(self.last_drained_diagnostic_id);
+        if fresh.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for entry in fresh {
+            self.last_drained_diagnostic_id = self.last_drained_diagnostic_id.max(entry.id);
+            if self.push_app_error_log(entry) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.bump_revision();
+        }
+        changed
+    }
+
+    /// Drains newly recorded entries from the process-wide [`global_diagnostic_ring`].
+    pub fn drain_global_live_diagnostics(&mut self) -> bool {
+        self.drain_live_diagnostics_from(global_diagnostic_ring())
+    }
+
+    fn sort_and_cap_app_error_logs(&mut self) {
+        self.app_error_logs.sort_by(|a, b| {
+            b.timestamp_epoch_ms
+                .cmp(&a.timestamp_epoch_ms)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        if self.app_error_logs.len() > MAX_GUI_APP_ERROR_LOGS {
+            self.app_error_logs.truncate(MAX_GUI_APP_ERROR_LOGS);
+        }
+    }
+
+    /// Returns whether `entry` belongs to the current process session.
+    #[must_use]
+    pub fn is_current_session_error(entry: &AppErrorLogEntry) -> bool {
+        if entry.origin == AppErrorLogOrigin::Live {
+            return true;
+        }
+        current_session_id().is_some_and(|sid| entry.session_id.as_deref() == Some(sid))
+    }
+
+    /// Returns all currently loaded error logs matching the active UI severity, source,
+    /// session, and text search filters.
+    #[must_use]
+    pub fn filtered_app_error_logs(&self) -> Vec<&AppErrorLogEntry> {
+        let needle = self.app_error_search.trim().to_ascii_lowercase();
+        self.app_error_logs
+            .iter()
+            .filter(|entry| {
+                if let Some(sev) = self.app_error_severity_filter {
+                    let matches_sev = match sev {
+                        AppErrorSeverity::Error => entry.severity.is_error_like(),
+                        other => entry.severity == other,
+                    };
+                    if !matches_sev {
+                        return false;
+                    }
+                }
+                if let Some(src) = self.app_error_source_filter
+                    && entry.source != src
+                {
+                    return false;
+                }
+                match self.app_error_session_filter {
+                    AppErrorSessionFilter::All => {}
+                    AppErrorSessionFilter::CurrentSession => {
+                        if !Self::is_current_session_error(entry) {
+                            return false;
+                        }
+                    }
+                    AppErrorSessionFilter::History => {
+                        if Self::is_current_session_error(entry) {
+                            return false;
+                        }
+                    }
+                }
+                if !needle.is_empty() {
+                    let hit = entry.message.to_ascii_lowercase().contains(&needle)
+                        || entry.target.to_ascii_lowercase().contains(&needle)
+                        || entry
+                            .error_code
+                            .as_deref()
+                            .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                        || entry
+                            .cluster_id
+                            .as_ref()
+                            .is_some_and(|c| c.0.to_ascii_lowercase().contains(&needle))
+                        || entry
+                            .detail
+                            .as_deref()
+                            .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+                        || entry
+                            .callsite
+                            .as_deref()
+                            .is_some_and(|c| c.to_ascii_lowercase().contains(&needle));
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// Returns `(all, errors_and_panics, warnings, info)` counts across all loaded entries.
+    #[must_use]
+    pub fn app_error_severity_counts(&self) -> (usize, usize, usize, usize) {
+        let mut errs = 0;
+        let mut warns = 0;
+        let mut infos = 0;
+        for e in &self.app_error_logs {
+            match e.severity {
+                AppErrorSeverity::Error | AppErrorSeverity::Panic => errs += 1,
+                AppErrorSeverity::Warn => warns += 1,
+                AppErrorSeverity::Info => infos += 1,
+            }
+        }
+        (self.app_error_logs.len(), errs, warns, infos)
+    }
+
+    /// Returns `(current_session, history)` counts across all loaded entries.
+    #[must_use]
+    pub fn app_error_session_counts(&self) -> (usize, usize) {
+        let live = self
+            .app_error_logs
+            .iter()
+            .filter(|e| Self::is_current_session_error(e))
+            .count();
+        (live, self.app_error_logs.len().saturating_sub(live))
+    }
+
+    /// Returns the currently selected [`AppErrorLogEntry`], if any.
+    #[must_use]
+    pub fn selected_app_error_entry(&self) -> Option<&AppErrorLogEntry> {
+        let id = self.selected_app_error_id?;
+        self.app_error_logs.iter().find(|e| e.id == id)
+    }
+
+    /// Moves keyboard selection up/down within the filtered Error Logs list.
+    pub fn move_error_log_selection(&mut self, delta: isize) {
+        let filtered: Vec<u64> = self
+            .filtered_app_error_logs()
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        if filtered.is_empty() {
+            self.selected_app_error_id = None;
+            return;
+        }
+        let current_idx = self
+            .selected_app_error_id
+            .and_then(|id| filtered.iter().position(|&eid| eid == id));
+        let next_idx = match current_idx {
+            Some(idx) => {
+                if delta >= 0 {
+                    (idx + delta as usize).min(filtered.len() - 1)
+                } else {
+                    idx.saturating_sub(delta.unsigned_abs())
+                }
+            }
+            None => 0,
+        };
+        self.selected_app_error_id = Some(filtered[next_idx]);
+        self.app_error_page = next_idx / ERROR_LOGS_PAGE_SIZE;
+        self.bump_revision();
+    }
+
+    /// Constructs a zero-syscall [`ClustivoDiagnosticEnv`] snapshot for bug reports and bundles.
+    #[must_use]
+    pub fn build_diagnostic_env(&self) -> ClustivoDiagnosticEnv {
+        let connected_clusters = self
+            .clusters
+            .values()
+            .filter(|cs| matches!(cs.entry.connection_state, ClusterConnectionState::Connected))
+            .count();
+        let theme = match self.config.theme {
+            ThemeKind::Adaptive => "adaptive",
+            ThemeKind::StudioLight => "studio_light",
+            ThemeKind::HighContrast => "high_contrast",
+            ThemeKind::K9sDense => "k9s_dense",
+        };
+        ClustivoDiagnosticEnv {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_target: current_build_target(),
+            git_sha: current_git_sha(),
+            session_id: current_session_id().map(str::to_owned),
+            sqlite_schema_version: LATEST_SCHEMA_VERSION,
+            os_arch: format!("{:?}/{}", self.profile.os, self.profile.arch),
+            connected_clusters,
+            global_read_only: self.config.global_read_only,
+            theme: theme.to_owned(),
+            locale: self.config.language.code().to_owned(),
+            active_view: Some(format!("{:?}", self.active_view)),
+            breadcrumbs: global_breadcrumbs().snapshot(),
+        }
     }
 
     fn apply_log_chunk(&mut self, chunk: LogChunk) {

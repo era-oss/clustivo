@@ -220,7 +220,12 @@ pub fn render_shell<S: GuiHost>(
             .toolbar(toolbar)
             .toolbar_in_panel()
             .titlebar_inset(cx.titlebar_inset())
-            .sidebar_toggle(SidebarToggle::new().past_lights(14.0).in_header())
+            .sidebar_toggle(
+                SidebarToggle::new()
+                    .past_lights(14.0)
+                    .in_header()
+                    .unread(gui.unread_error_count > 0),
+            )
             .pane_motion(motion)
             .reduced_motion(reduced_motion)
             .build(k)
@@ -830,6 +835,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
         ("SAN", tr(lang, "nav.sanitizer"), ActiveView::Sanitizer),
         ("CAP", tr(lang, "nav.capacity"), ActiveView::Capacity),
         ("SEC", tr(lang, "nav.security"), ActiveView::Security),
+        ("ERR", tr(lang, "nav.error_logs"), ActiveView::ErrorLogs),
     ];
 
     let mut rail = col()
@@ -857,21 +863,35 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
 
     for (abbr, label, view) in rail_items {
         let active = gui.active_view == *view;
+        let has_unread = *view == ActiveView::ErrorLogs && gui.unread_error_count > 0;
         let v = *view;
+        let a11y_lbl = if has_unread {
+            format!("{} ({})", label, gui.unread_error_count)
+        } else {
+            (*label).to_owned()
+        };
         rail = rail.child(
             col()
                 .key(format!("icon-rail-{abbr}"))
                 .role("button")
-                .label((*label).to_owned())
+                .label(a11y_lbl)
                 .w(50.0)
                 .py(6.0)
                 .center()
                 .radius(6.0)
-                .fill(if active { k.c.layer_02 } else { k.c.layer_01 })
+                .fill(if active {
+                    k.c.layer_02
+                } else if has_unread {
+                    theme.k8s.failed.bg
+                } else {
+                    k.c.layer_01
+                })
                 .border(
                     1.0,
                     if active {
                         k.c.text_accent
+                    } else if has_unread {
+                        theme.k8s.failed.border
                     } else {
                         k.c.border_weak
                     },
@@ -882,6 +902,8 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 })
                 .child(text(*abbr).font(theme.ty_mono_num).color(if active {
                     k.c.text_accent
+                } else if has_unread {
+                    theme.k8s.failed.fg
                 } else {
                     k.c.text_muted
                 })),
@@ -1740,6 +1762,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             (ActiveView::Catalog, tr(lang, "nav.catalog")),
             (ActiveView::Fleet, tr(lang, "nav.fleet")),
             (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
+            (ActiveView::ErrorLogs, tr(lang, "nav.error_logs")),
         ]
     } else {
         vec![
@@ -1760,16 +1783,23 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             (ActiveView::Reachability, tr(lang, "nav.reachability")),
             (ActiveView::Timeline, tr(lang, "nav.timeline")),
             (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
+            (ActiveView::ErrorLogs, tr(lang, "nav.error_logs")),
         ]
     };
     let mut insight_col = col().w_full().min_w(0.0).gap(2.0);
     for (view, label) in insight_views {
         let active = gui.active_view == view;
         let has_open_tab = gui.workspace_tabs.iter().any(|t| t.view == view);
-        insight_col = insight_col.child(sidebar_nav_item(
+        let danger_unread = if view == ActiveView::ErrorLogs && gui.unread_error_count > 0 {
+            Some(gui.unread_error_count)
+        } else {
+            None
+        };
+        insight_col = insight_col.child(sidebar_nav_item_with_danger(
             &format!("nav-view-{view:?}"),
             label,
             None,
+            danger_unread,
             active,
             has_open_tab,
             theme,
@@ -1965,11 +1995,38 @@ fn sidebar_nav_item<S: GuiHost>(
     theme: &ClustivoTheme,
     on_press: impl Fn(&mut S, &mut Tx) + 'static,
 ) -> El {
+    sidebar_nav_item_with_danger(
+        key_id,
+        label,
+        badge,
+        None,
+        active,
+        has_open_tab,
+        theme,
+        on_press,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_nav_item_with_danger<S: GuiHost>(
+    key_id: &str,
+    label: &str,
+    badge: Option<String>,
+    danger_unread: Option<usize>,
+    active: bool,
+    has_open_tab: bool,
+    theme: &ClustivoTheme,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
     let k = &theme.kit;
+    let a11y_label = match danger_unread {
+        Some(n) if n > 0 => format!("{label} ({n})"),
+        _ => label.to_owned(),
+    };
     let mut r = row()
         .key(key_id.to_owned())
         .role("button")
-        .label(label.to_owned())
+        .label(a11y_label)
         .w_full()
         .min_w(0.0)
         .px(8.0)
@@ -2017,7 +2074,26 @@ fn sidebar_nav_item<S: GuiHost>(
             .grow(1.0)
             .min_w(0.0),
     );
-    if let Some(b) = badge {
+    if let Some(unread) = danger_unread
+        && unread > 0
+    {
+        r = r.child(
+            row()
+                .key("sidebar-error-logs-unread-badge")
+                .shrink_by(0.0)
+                .center_y()
+                .px(6.0)
+                .py(1.0)
+                .radius(999.0)
+                .fill(theme.k8s.failed.bg)
+                .border(1.0, theme.k8s.failed.border)
+                .child(
+                    text(unread.to_string())
+                        .font(theme.ty_mono_num)
+                        .color(theme.k8s.failed.fg),
+                ),
+        );
+    } else if let Some(b) = badge {
         r = r.child(chip_pill(&b, theme));
     }
     r
@@ -2178,6 +2254,8 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .px(10.0)
         .py(5.0)
         .gap(8.0)
+        .flex_wrap()
+        .shrink()
         .center_y()
         .fill(k.c.layer_01)
         .child(
@@ -2187,6 +2265,16 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         )
         .child(chip_pill("SQLite WAL", theme))
         .child(spacer())
+        .child(
+            Button::new(format!("{} →", tr(lang, "nav.error_logs")))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
+                })
+                .build(k)
+                .key("audit-view-error-logs-btn"),
+        )
         .child(
             Button::new(tr(lang, "shell.refresh"))
                 .variant(ButtonVariant::Outline)
@@ -2311,7 +2399,34 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let pf_display = pf_short.clone();
     let dock_display = dock_short.clone();
 
+    let unread_errs = gui.unread_error_count;
+    let err_btn_label = if unread_errs > 0 {
+        format!("⚠ {unread_errs}")
+    } else {
+        tr(lang, "nav.error_logs").to_owned()
+    };
+    let err_btn_a11y = if unread_errs > 0 {
+        format!("{} ({unread_errs})", tr(lang, "nav.error_logs"))
+    } else {
+        tr(lang, "nav.error_logs").to_owned()
+    };
+
     bar = bar
+        .child(
+            Button::new(err_btn_label)
+                .variant(if unread_errs > 0 {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
+                })
+                .build(k)
+                .key("status-error-logs-btn")
+                .label(err_btn_a11y),
+        )
         .child(
             Button::new(update_label)
                 .variant(if update_highlighted {

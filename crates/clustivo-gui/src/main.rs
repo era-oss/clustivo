@@ -129,6 +129,120 @@ fn configure_platform_startup_env() {
     configure_windows_kube_exec_no_window();
 }
 
+fn format_rfc3339_utc_ms(epoch_ms: i64) -> String {
+    let clamped_ms = epoch_ms.max(0) as u64;
+    let total_secs = clamped_ms / 1_000;
+    let millis = clamped_ms % 1_000;
+    let days = (total_secs / 86_400) as i64;
+    let secs_of_day = (total_secs % 86_400) as u32;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if month <= 2 { y + 1 } else { y };
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+/// Formats the structured startup session banner written to `clustivo.log` so tail-parsed
+/// crash/panic lines inherit `session_id` and `version` while remaining suppressed from the
+/// live in-app Error Logs ring buffer.
+fn format_startup_session_banner(frontend: &str, session_id: &str, epoch_ms: i64) -> String {
+    let ts = format_rfc3339_utc_ms(epoch_ms);
+    let version = env!("CARGO_PKG_VERSION");
+    let schema = clustivo_platform::LATEST_SCHEMA_VERSION;
+    let target = clustivo_platform::diagnostics::current_build_target();
+    let banner_prefix = if frontend == "cli" {
+        "clustivo-cli session started"
+    } else {
+        "clustivo-gui session started"
+    };
+    let mut line = format!(
+        "{ts}  INFO clustivo_gui: {banner_prefix} version=\"{version}\" schema={schema} session_id=\"{session_id}\" target=\"{target}\""
+    );
+    if let Some(git_sha) = clustivo_platform::diagnostics::current_git_sha() {
+        line.push_str(&format!(" git_sha=\"{git_sha}\""));
+    }
+    line
+}
+
+/// Initializes Clustivo's rotating file logger (5 MiB rotation + `0o600` on Unix), benign
+/// upstream warning filter, and live `TracingDiagnosticLayer`, then installs the deadlock-free
+/// panic hook. In headless CLI / `--screenshot` modes, logs strictly to `stderr` so `stdout`
+/// stays clean for JSON/YAML automation.
+fn init_tracing(
+    paths: Option<&clustivo_platform::StandardPaths>,
+    frontend: &str,
+    stderr_only: bool,
+) {
+    use std::io::Write as _;
+    use std::sync::Mutex;
+
+    use clustivo_platform::diagnostics::{
+        SuppressBenignUpstreamLayer, TracingDiagnosticLayer, current_epoch_ms,
+        init_process_session, install_diagnostic_panic_hook, try_open_log_file,
+    };
+    use tracing_subscriber::Layer as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+
+    let session_id = init_process_session(frontend);
+
+    let opened_file = if stderr_only {
+        None
+    } else {
+        paths.and_then(|p| try_open_log_file(&p.clustivo_log_file()))
+    };
+
+    if let Some(mut file) = opened_file {
+        let banner = format_startup_session_banner(frontend, session_id, current_epoch_ms());
+        drop(writeln!(file, "{banner}"));
+        drop(file.flush());
+
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let file_layer = SuppressBenignUpstreamLayer::new(
+            tracing_subscriber::fmt::layer()
+                .with_writer(Mutex::new(file))
+                .with_ansi(false)
+                .with_file(true)
+                .with_line_number(true),
+        )
+        .with_filter(env_filter);
+        drop(
+            tracing_subscriber::registry()
+                .with(file_layer)
+                .with(TracingDiagnosticLayer::global())
+                .try_init(),
+        );
+    } else {
+        let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
+        let stderr_layer = SuppressBenignUpstreamLayer::new(
+            tracing_subscriber::fmt::layer()
+                .with_writer(std::io::stderr)
+                .with_ansi(false),
+        )
+        .with_filter(env_filter);
+        drop(
+            tracing_subscriber::registry()
+                .with(stderr_layer)
+                .with(TracingDiagnosticLayer::global())
+                .try_init(),
+        );
+    }
+
+    install_diagnostic_panic_hook();
+}
+
 fn parse_cli_or_exit() -> CliArgs {
     match CliArgs::parse_env() {
         Ok(cli) => cli,
@@ -204,16 +318,16 @@ fn main() {
     // Install process-wide rustls CryptoProvider before any TLS handshake or kube::Client starts.
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
 
-    drop(
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .try_init(),
-    );
-
     let cli = parse_cli_or_exit();
+    let is_cli_mode = cli.has_headless_cli_command()
+        || cli.apply_staged_update
+        || cli.show_help
+        || cli.show_version;
+    let stderr_only = is_cli_mode || cli.screenshot.is_some() || rune::is_headless();
+    let frontend = if is_cli_mode { "cli" } else { "gui" };
+    let resolved_paths = StandardPaths::resolve().ok();
+    init_tracing(resolved_paths.as_ref(), frontend, stderr_only);
+
     handle_early_cli_modes(&cli);
 
     // Pure-CPU headless screenshot export (`--screenshot <scene> <out.png>`)
@@ -380,15 +494,9 @@ fn main() {
     configure_platform_startup_env();
 
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
-    drop(
-        tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-            )
-            .try_init(),
-    );
     let cli = parse_cli_or_exit();
+    let resolved_paths = clustivo_platform::StandardPaths::resolve().ok();
+    init_tracing(resolved_paths.as_ref(), "cli", true);
     handle_early_cli_modes(&cli);
     eprintln!(
         "clustivo requires the `rune-ui` feature to launch the desktop UI (or pass --snapshot / --sanitize / --diff / --apply-staged-update)."
@@ -398,7 +506,7 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::merge_macos_login_path;
+    use super::{format_startup_session_banner, merge_macos_login_path};
 
     #[test]
     fn macos_path_hydration_merges_login_homebrew_and_existing_without_duplicates() {
@@ -413,5 +521,26 @@ mod tests {
 
         let fallback = merge_macos_login_path(None, Some("/usr/bin:/bin"));
         assert_eq!(fallback, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+    }
+
+    #[test]
+    fn startup_session_banner_propagates_session_id_and_is_suppressed_from_entries() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let log_path = tmp.path().join("clustivo.log");
+        let banner = format_startup_session_banner("gui", "gui-42-abcdef", 1_750_000_000_000);
+        let log_body = format!(
+            "{banner}\n2025-06-15T17:21:00.000Z ERROR clustivo_k8s::watch: watch failed error_code=\"K8S_WATCH_403\"\n"
+        );
+        std::fs::write(&log_path, log_body).expect("write log");
+
+        let parsed =
+            clustivo_platform::diagnostics::read_recent_log_file_after(&log_path, None, 20);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].session_id.as_deref(), Some("gui-42-abcdef"));
+        assert_eq!(
+            parsed[0].app_version.as_deref(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(parsed[0].error_code.as_deref(), Some("K8S_WATCH_403"));
     }
 }

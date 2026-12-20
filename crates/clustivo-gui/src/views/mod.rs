@@ -7,6 +7,7 @@
 pub mod ai_panel;
 pub mod capacity;
 pub mod catalog;
+pub mod error_logs;
 pub mod fleet;
 pub mod heatmap;
 pub mod helm;
@@ -100,6 +101,7 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::Reachability => reachability::render(ctx, layer),
         ActiveView::Timeline => timeline::render(ctx, layer),
         ActiveView::AiPanel => ai_panel::render(ctx, layer),
+        ActiveView::ErrorLogs => error_logs::render(ctx, layer),
         ActiveView::Settings => settings::render(ctx, layer),
     }
 }
