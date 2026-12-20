@@ -4,7 +4,7 @@ use clustivo_platform::StandardPaths;
 use clustivo_types::{
     AppConfig, AppError, AppErrorLogEntry, BreakGlassUnlockState, ClusterCatalogEntry,
     ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, DaemonStatusInfo, ErrorKind,
-    McpServerState, PlatformProfile, PortForwardStatus,
+    McpServerState, PlatformProfile, PortForwardStatus, RuntimeSecurityAlert, WebServerState,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
@@ -119,11 +119,15 @@ pub enum DaemonTopic {
     ErrorLogs,
     /// Active temporary Break-Glass Prod unlock states (`F-20.8`), retained.
     BreakGlassState,
+    /// Opt-in self-hosted multi-tenant web server status (`F-23.2`), retained.
+    WebServerStatus,
+    /// Live Falco/Tetragon runtime security alert fan-out (`F-23.8`), non-retained stream.
+    RuntimeSecurity,
 }
 
 impl DaemonTopic {
     /// Every supported topic, in stable wire order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::DaemonStatus,
         Self::ClusterState,
         Self::CatalogUpdated,
@@ -131,6 +135,8 @@ impl DaemonTopic {
         Self::McpStatus,
         Self::ErrorLogs,
         Self::BreakGlassState,
+        Self::WebServerStatus,
+        Self::RuntimeSecurity,
     ];
 
     /// Stable zero-based index for per-topic atomic subscriber counters.
@@ -144,13 +150,15 @@ impl DaemonTopic {
             Self::McpStatus => 4,
             Self::ErrorLogs => 5,
             Self::BreakGlassState => 6,
+            Self::WebServerStatus => 7,
+            Self::RuntimeSecurity => 8,
         }
     }
 
     /// Single-bit mask inside [`DaemonTopicSet`].
     #[must_use]
-    pub const fn bit(self) -> u8 {
-        1u8 << self.index()
+    pub const fn bit(self) -> u16 {
+        1u16 << self.index()
     }
 
     /// Canonical `snake_case` wire label for this topic.
@@ -164,13 +172,18 @@ impl DaemonTopic {
             Self::McpStatus => "mcp_status",
             Self::ErrorLogs => "error_logs",
             Self::BreakGlassState => "break_glass_state",
+            Self::WebServerStatus => "web_server_status",
+            Self::RuntimeSecurity => "runtime_security",
         }
     }
 }
 
-/// Compact `u8` bitmask representing a set of subscribed [`DaemonTopic`]s.
+/// Compact `u16` bitmask representing a set of subscribed [`DaemonTopic`]s.
+///
+/// Serializes on the wire as `Vec<DaemonTopic>`, preserving 100% wire compatibility with
+/// `DAEMON_PROTOCOL_VERSION = 1`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct DaemonTopicSet(u8);
+pub struct DaemonTopicSet(u16);
 
 impl DaemonTopicSet {
     /// Empty topic set.
@@ -179,7 +192,7 @@ impl DaemonTopicSet {
     /// Builds a topic set from an explicit slice (empty slice stays empty).
     #[must_use]
     pub fn from_topics(topics: &[DaemonTopic]) -> Self {
-        let mask = topics.iter().fold(0u8, |acc, t| acc | t.bit());
+        let mask = topics.iter().fold(0u16, |acc, t| acc | t.bit());
         Self(mask)
     }
 
@@ -201,7 +214,7 @@ impl DaemonTopicSet {
 
     /// Raw underlying bitmask.
     #[must_use]
-    pub const fn bits(self) -> u8 {
+    pub const fn bits(self) -> u16 {
         self.0
     }
 
@@ -281,6 +294,11 @@ pub enum DaemonPushPayload {
     McpStatus(McpServerState),
     ErrorLog(AppErrorLogEntry),
     BreakGlassState(Vec<BreakGlassUnlockState>),
+    WebServerStatus(WebServerState),
+    RuntimeSecurityAlerts {
+        cluster_id: ClusterId,
+        alerts: Vec<RuntimeSecurityAlert>,
+    },
 }
 
 impl DaemonPushPayload {
@@ -295,6 +313,8 @@ impl DaemonPushPayload {
             Self::McpStatus(_) => DaemonTopic::McpStatus,
             Self::ErrorLog(_) => DaemonTopic::ErrorLogs,
             Self::BreakGlassState(_) => DaemonTopic::BreakGlassState,
+            Self::WebServerStatus(_) => DaemonTopic::WebServerStatus,
+            Self::RuntimeSecurityAlerts { .. } => DaemonTopic::RuntimeSecurity,
         }
     }
 }
@@ -958,6 +978,25 @@ mod tests {
                 duration: BreakGlassDuration::Minutes15,
                 reason: Some("incident".to_owned()),
             }]),
+            DaemonPushPayload::WebServerStatus(WebServerState {
+                running: true,
+                bind_address: "127.0.0.1:8787".to_owned(),
+                read_only: true,
+                listen_url: Some("http://127.0.0.1:8787".to_owned()),
+                ..WebServerState::default()
+            }),
+            DaemonPushPayload::RuntimeSecurityAlerts {
+                cluster_id: ClusterId::from("prod"),
+                alerts: vec![RuntimeSecurityAlert {
+                    id: "rt-1".to_owned(),
+                    cluster_id: ClusterId::from("prod"),
+                    rule_name: "Terminal shell in container".to_owned(),
+                    message: "shell spawned".to_owned(),
+                    timestamp_epoch_ms: 1_766_000_000_000,
+                    occurrence_count: 1,
+                    ..RuntimeSecurityAlert::default()
+                }],
+            },
         ];
 
         for (idx, payload) in payloads.into_iter().enumerate() {

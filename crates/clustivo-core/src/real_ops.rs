@@ -1,42 +1,68 @@
 //! Round 1 operational, observability, Helm CLI/GitOps, security, intelligence, FinOps,
 //! plugin, preset, AI/ACP, and MCP handlers for [`RealCoreBackend`].
 
-use std::collections::HashSet;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use clustivo_analysis::{
-    DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, analyze_cloud_iam, analyze_webhook_objects,
-    assess_drain_pdb_risks, build_change_timeline, build_node_topology,
-    compute_rightsizing_recommendations, default_pod_security_policy_pack,
-    detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
-    export_sarif_2_1_0_string, inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
-    run_sanitizer_with_options, scan_upgrade_readiness,
+    DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, TopologyOptions,
+    analyze_attack_paths_with_runtime, analyze_cloud_iam, analyze_webhook_objects,
+    assess_drain_pdb_risks, build_change_timeline, build_correlated_incidents, build_node_topology,
+    build_rbac_subject_tree, build_topology, compute_pod_startup_waterfall, compute_pvc_disk_usage,
+    compute_reachability, compute_rightsizing_recommendations, compute_yaml_blame,
+    correlate_timeline, default_pod_security_policy_pack, detect_local_dev_clusters,
+    detect_operators, diff_cluster_snapshots, evaluate_policy_pack, export_sarif_2_1_0_string,
+    extract_workload_idp_cards, global_search_snapshots, inspect_cluster_api, inspect_federation,
+    inspect_pipelines, inspect_tls_certs, lint_helm_template_sources, lint_kustomization_yaml,
+    lint_rendered_manifests, list_yaml_templates, parse_falco_event_json,
+    parse_policy_reports_in_namespace, parse_tetragon_event_json, run_jsonpath_query,
+    run_sanitizer_with_options, scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness,
 };
 use clustivo_helm::{
-    HelmChartOptions, HelmCli, LocalDriftOptions, argocd_refresh_patch, argocd_sync_patch,
-    build_gitops_fleet_matrix, compute_local_drift, flux_reconcile_patch, flux_suspend_patch,
-    parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
+    HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel, argocd_refresh_patch,
+    argocd_sync_patch, build_gitops_fleet_matrix, compute_local_drift, flux_reconcile_patch,
+    flux_suspend_patch, parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
+    render_template_preview,
 };
 use clustivo_k8s::codec::json_to_yaml;
-use clustivo_k8s::metrics::{promql_cpu_cfs_throttling, promql_oom_kills};
-use clustivo_platform::{
-    CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, LATEST_SCHEMA_VERSION, clear_persisted_log_file,
-    current_build_target, current_git_sha, current_session_id, global_breadcrumbs,
-    global_diagnostic_ring, load_keymaps_or_default, load_logs_cleared_after,
-    load_policies_or_default, open_local_file_in_os, parse_ssh_config_hosts,
-    read_recent_log_file_after, save_config_atomic, save_keymaps_atomic,
+use clustivo_k8s::metrics::{
+    ExternalPrometheusClientCert, promql_cpu_cfs_throttling, promql_oom_kills,
 };
+use clustivo_k8s::{
+    RuntimeSecurityPodKind, apply_pod_resize, fetch_capi_resources, fetch_federation_resources,
+    fetch_pipeline_resources, fetch_policy_reports, fetch_prometheus_volume_stats,
+    fetch_runtime_security_resources, find_runtime_security_pods, preview_pod_resize,
+    query_hubble_l7_metrics, update_pvc_volume_attributes_class,
+};
+use clustivo_platform::process::resolve_login_shell_path;
+use clustivo_platform::{
+    CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, LATEST_SCHEMA_VERSION, PromQlFile,
+    clear_persisted_log_file, current_build_target, current_git_sha, current_session_id,
+    global_breadcrumbs, global_diagnostic_ring, load_keymaps_or_default, load_logs_cleared_after,
+    load_policies_or_default, load_promql_snippets_or_default, open_local_file_in_os,
+    parse_ssh_config_hosts, read_recent_log_file_after, save_config_atomic, save_keymaps_atomic,
+    save_promql_snippets_atomic, validate_external_url, write_orphan_backup_bundle,
+};
+use clustivo_terminal::{LocalPtyConfig, strip_and_parse_ansi};
 use clustivo_types::{
     AiEvent, AiSessionId, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
     AppErrorSeverity, AppErrorSource, AppProject, ArgoSyncOptions, AuditHistoryItem,
-    CloudProviderKind, ClusterId, ClusterSnapshot, ConfigSnapshotMeta, CoreCommand, CoreEvent,
-    DiagnosticBreadcrumb, DiagnosticBundleSummary, DiagnosticExportFormat, DiscoveredCloudCluster,
-    DrainOptions, DrainReport, EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig,
-    GitOpsTool, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry, HelmUpgradeSpec,
-    HttpBenchmarkSpec, KeymapBinding, MetricUnit, NodeTaintLabelPatch, ObjectKey, PortForwardSpec,
-    PromQlQuerySpec, ResourceCategory, ResourceKindRef, ResourceUid, SecretPatchEntry,
-    SweepAllFilter,
+    BreakGlassDuration, CloudProviderKind, ClusterId, ClusterSnapshot, ClusterWorkspaceDef,
+    ConfigSnapshotMeta, CoreCommand, CoreEvent, DiagnosticBreadcrumb, DiagnosticBundleSummary,
+    DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions, DrainReport,
+    EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig, GitOpsPrRequest, GitOpsTool,
+    GlobalSearchQuery, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry, HelmUpgradeSpec,
+    HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, LocalClusterActionSpec,
+    LocalClusterProvider, LocalManifestSourceKind, LogChunk, LogStreamId, LogStreamSpec, LogTarget,
+    MetricUnit, NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult, PodContainerResizeSpec,
+    PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind, RedactedSecret, ResourceCategory,
+    ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource,
+    SavedPromQlSnippet, SecretPatchEntry, SweepAllFilter, SyncConflictResolution, TeamSyncConfig,
+    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
+    TerminalSize, TrafficInterceptSpec, WasmExtensionInstallSpec, WasmHostDispatchRequest,
+    WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -53,20 +79,41 @@ use crate::diagnostics::{
     merge_error_log_sources, redact_diagnostic_text, save_diagnostic_report_to_dir,
     save_diagnostic_report_to_path,
 };
-use crate::opencost::fetch_opencost_allocations;
-use crate::plugins::{DEFAULT_PLUGIN_TIMEOUT, PluginContext, execute_plugin_action, load_plugins};
+use crate::gitops_pr::{execute_gitops_pr, orchestrate_optimization_plan};
+use crate::http_local::http_request;
+use crate::hubble_bridge::HubbleBridgeHandle;
+use crate::local_clusters::{probe_local_cluster_providers, run_local_cluster_action};
+use crate::opencost::{
+    IN_CLUSTER_OPENCOST_CANDIDATES, build_k8s_service_proxy_opencost_path,
+    fetch_opencost_allocations, parse_k8s_proxy_opencost_response,
+};
+use crate::plugins::{
+    DEFAULT_PLUGIN_TIMEOUT, PluginContext, execute_plugin_action, load_plugins_with_builtins,
+};
 use crate::presets::{export_workspace_preset, import_workspace_preset};
 use crate::real::RealCoreBackend;
 use crate::real_helpers::{
-    RealMcpDataSource, build_helm_cli_scope, collect_gitops_apps_from_snapshot,
-    compute_node_cfs_throttled_percent, convert_node_topology, current_epoch_ms,
-    extract_all_snapshot_manifests, extract_snapshot_objects_of_kind, label_prom_series,
+    RealMcpDataSource, build_helm_cli_scope, build_local_pty_env_and_path,
+    collect_gitops_apps_from_snapshot, compute_node_cfs_throttled_percent, convert_node_topology,
+    current_epoch_ms, extract_all_snapshot_manifests, extract_ephemeral_kubeconfig_auth,
+    extract_snapshot_objects_of_kind, format_rfc3339_utc, label_prom_series,
     load_sanitizer_suppressions, normalize_keymap_bindings, redact_snapshot_for_storage,
     resolve_user_home_dir, secret_entries_to_updates_and_removals,
 };
+use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, build_runtime_security_report};
 use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
 use crate::security::{extract_trivy_operator_reports, run_trivy_cli_scan};
-use crate::wasm_abi::discover_wasm_extension_summaries;
+use crate::team_sync::{
+    list_team_sync_spaces, preview_team_sync_diff, pull_team_sync_space, push_team_sync_space,
+    resolve_team_sync_conflict, store_team_sync_secrets,
+};
+use crate::traffic_intercept::{
+    preview_traffic_intercept, probe_traffic_intercept_tools, write_temp_intercept_config,
+};
+use crate::wasm_registry::{
+    dispatch_wasm_extension_readonly, install_wasm_extension, list_wasm_extension_summaries,
+    remove_wasm_extension, set_wasm_extension_enabled,
+};
 
 impl RealCoreBackend {
     pub(crate) async fn handle_sweep_all_resources(
@@ -362,19 +409,30 @@ impl RealCoreBackend {
         let snap = self.snapshot_or_empty(cluster_id);
         let risks = assess_drain_pdb_risks(&snap, node_name);
         if options.dry_run {
-            let report = DrainReport {
-                node_name: node_name.to_owned(),
-                cordoned: false,
-                evicted_pods: Vec::new(),
-                skipped_pods: Vec::new(),
-                pdb_blocked_pods: risks
-                    .iter()
-                    .filter(|r| r.pdb_name.is_some())
-                    .map(|r| format!("{}/{}", r.namespace, r.pod_name))
-                    .collect(),
-                risks,
-                dry_run: true,
+            // Combine live `pool.drain_node(dry_run=true)` (`evicted_pods`) with static
+            // `assess_drain_pdb_risks` so Drain Preview shows real evictable pods (`T3-32`).
+            let mut report = match self.pool.drain_node(cluster_id, node_name, options).await {
+                Ok(live_report) => live_report,
+                Err(_) => DrainReport {
+                    node_name: node_name.to_owned(),
+                    cordoned: false,
+                    evicted_pods: Vec::new(),
+                    skipped_pods: Vec::new(),
+                    pdb_blocked_pods: Vec::new(),
+                    risks: Vec::new(),
+                    dry_run: true,
+                },
             };
+            for r in &risks {
+                if r.pdb_name.is_some() {
+                    let pod_ref = format!("{}/{}", r.namespace, r.pod_name);
+                    if !report.pdb_blocked_pods.contains(&pod_ref) {
+                        report.pdb_blocked_pods.push(pod_ref);
+                    }
+                }
+            }
+            report.risks = risks;
+            report.dry_run = true;
             drop(events.send(CoreEvent::DrainCompleted(report)).await);
             return Ok(());
         }
@@ -409,9 +467,13 @@ impl RealCoreBackend {
         patch: &NodeTaintLabelPatch,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let before_yaml = self
+            .cached_node_labels_taints_yaml(cluster_id, node_name)
+            .unwrap_or_default();
         self.pool
             .patch_node_taints_labels(cluster_id, node_name, patch)
             .await?;
+        let after_yaml = build_node_patch_after_yaml(&before_yaml, cluster_id, node_name, patch);
         let summary = format!(
             "Patched Node `{node_name}` (+{} labels, -{} labels, +{} taints, -{} taints)",
             patch.add_labels.len(),
@@ -419,7 +481,14 @@ impl RealCoreBackend {
             patch.add_taints.len(),
             patch.remove_taint_keys.len()
         );
-        drop(self.audit_mutation(cmd, &summary));
+        drop(SafetyGuard::record_mutation_audit_with_diff(
+            self.store(),
+            cmd,
+            &summary,
+            Some(&before_yaml),
+            Some(&after_yaml),
+            current_epoch_ms(),
+        ));
         drop(
             events
                 .send(CoreEvent::MutationCompleted {
@@ -573,14 +642,33 @@ impl RealCoreBackend {
             let persisted = store
                 .list_timeline_events(&cid_bg, namespace.as_deref(), since_epoch_ms, 500)
                 .unwrap_or_default();
-            if persisted.is_empty() {
+            let base = if persisted.is_empty() {
                 live_entries
                     .into_iter()
                     .filter(|e| since_epoch_ms.is_none_or(|s| e.timestamp_epoch_ms >= s))
                     .collect()
             } else {
                 persisted
-            }
+            };
+            // Correlate failure entries with preceding rollout/config changes (`T3-31`, `F-11.8`).
+            correlate_timeline(&base, 60_000, 300_000)
+                .into_iter()
+                .map(|item| {
+                    let mut entry = item.entry;
+                    if item.repeat_count > 1 {
+                        entry.summary = format!("{} (x{})", entry.summary, item.repeat_count);
+                    }
+                    if let Some(note) = item.correlation_note {
+                        entry.detail = Some(match entry.detail {
+                            Some(existing) if !existing.trim().is_empty() => {
+                                format!("{existing}\nCorrelation: {note}")
+                            }
+                            _ => note,
+                        });
+                    }
+                    entry
+                })
+                .collect()
         })
         .await
         .map_err(|e| AppError::internal(format!("change timeline task failed: {e}")))?;
@@ -1147,11 +1235,11 @@ impl RealCoreBackend {
         tool: GitOpsTool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let now_str = current_epoch_ms().to_string();
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
         let patch = match tool {
             GitOpsTool::ArgoCd => argocd_refresh_patch(false),
             GitOpsTool::FluxKustomization | GitOpsTool::FluxHelmRelease => {
-                flux_reconcile_patch(&now_str)
+                flux_reconcile_patch(&now_rfc3339)
             }
         };
         self.apply_gitops_patch_object(key, patch, false).await?;
@@ -1208,38 +1296,10 @@ impl RealCoreBackend {
         patch_body: Value,
         dry_run: bool,
     ) -> Result<(), AppError> {
-        let mut obj = json!({
-            "apiVersion": key.kind.api_version(),
-            "kind": key.kind.kind,
-            "metadata": {
-                "name": key.name,
-            }
-        });
-        if let Some(ref ns) = key.namespace
-            && let Some(meta) = obj.get_mut("metadata").and_then(Value::as_object_mut)
-        {
-            meta.insert("namespace".to_owned(), Value::String(ns.clone()));
-        }
-        if let (Some(dst), Some(src)) = (obj.as_object_mut(), patch_body.as_object()) {
-            for (k, v) in src {
-                if k == "metadata"
-                    && let (Some(dst_m), Some(src_m)) = (
-                        dst.get_mut("metadata").and_then(Value::as_object_mut),
-                        v.as_object(),
-                    )
-                {
-                    for (mk, mv) in src_m {
-                        dst_m.insert(mk.clone(), mv.clone());
-                    }
-                } else {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-        }
-        let yaml = json_to_yaml(&obj)?;
+        // Use RFC 7396 JSON Merge Patch directly (`T3-20`, `F-12.3`, `F-12.4`) instead of SSA.
         let _ = self
             .pool
-            .apply_yaml(&key.cluster_id, &yaml, dry_run, true)
+            .merge_patch_object(key, patch_body, dry_run)
             .await?;
         Ok(())
     }
@@ -1261,15 +1321,38 @@ impl RealCoreBackend {
 
     // --- Observability, Intelligence, Security, OpenAPI, Templates & FinOps ---
 
+    /// Loads saved PromQL snippets from `promql.toml` (`T3-18`, `F-10.7`).
+    pub fn load_promql_snippets(&self) -> Result<Vec<SavedPromQlSnippet>, AppError> {
+        Ok(load_promql_snippets_or_default(&self.paths())?.snippets)
+    }
+
+    /// Saves PromQL snippets atomically to `promql.toml` (`T3-18`, `F-10.7`).
+    pub fn save_promql_snippets(&self, snippets: Vec<SavedPromQlSnippet>) -> Result<(), AppError> {
+        save_promql_snippets_atomic(&self.paths(), &PromQlFile { snippets })
+    }
+
     pub(crate) async fn handle_run_promql_query(
         &self,
-        spec: PromQlQuerySpec,
+        mut spec: PromQlQuerySpec,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let res = self
-            .pool
-            .run_promql_query(&spec, MetricUnit::Millicores)
-            .await?;
+        // Resolve saved snippet name/id from `promql.toml` when query starts with `@` (`T3-18`).
+        let mut unit = MetricUnit::Raw;
+        if let Some(snippet_ref) = spec.query.trim().strip_prefix('@') {
+            let paths = self.paths();
+            let wanted = snippet_ref.trim().to_owned();
+            if let Ok(Ok(file)) =
+                tokio::task::spawn_blocking(move || load_promql_snippets_or_default(&paths)).await
+                && let Some(found) = file
+                    .snippets
+                    .into_iter()
+                    .find(|s| s.id == wanted || s.name.eq_ignore_ascii_case(&wanted))
+            {
+                spec.query = found.query;
+                unit = found.unit;
+            }
+        }
+        let res = self.pool.run_promql_query(&spec, unit).await?;
         drop(events.send(CoreEvent::PromQlQueryReady(res)).await);
         Ok(())
     }
@@ -1419,12 +1502,23 @@ impl RealCoreBackend {
         };
 
         let (net_prof, proxy_secret) = self.resolve_network_profile_and_secret(&cluster_id).await;
+        // Parse optional mTLS client certificate + key PEM when `auth_kind == ClientCert` (`T3-17`).
+        let client_cert = if prom_config.auth_kind == PrometheusAuthKind::ClientCert {
+            parse_external_prom_client_cert(effective_token.as_deref())
+        } else {
+            None
+        };
+        let bearer_or_basic_token = if prom_config.auth_kind == PrometheusAuthKind::ClientCert {
+            None
+        } else {
+            effective_token.as_deref()
+        };
         if self.pool.session(&cluster_id).is_ok() {
             self.pool.configure_external_prometheus(
                 &cluster_id,
                 prom_config.clone(),
-                effective_token.as_deref(),
-                None,
+                bearer_or_basic_token,
+                client_cert.as_ref(),
                 net_prof.as_ref(),
                 proxy_secret.as_deref(),
             )?;
@@ -1626,17 +1720,15 @@ impl RealCoreBackend {
         let snap = self.snapshot_or_empty(&cluster_id);
         let paths = self.paths();
         let report = tokio::task::spawn_blocking(move || {
+            let builtin = default_pod_security_policy_pack();
+            let normalized_id = normalize_policy_pack_id(&pack_id, &builtin.id).to_owned();
             let packs = load_policies_or_default(&paths)
                 .map(|f| f.packs)
                 .unwrap_or_default();
             let pack = packs
                 .into_iter()
-                .find(|p| p.id == pack_id)
-                .or_else(|| {
-                    let builtin = default_pod_security_policy_pack();
-                    (pack_id.is_empty() || pack_id == builtin.id || pack_id == "default")
-                        .then_some(builtin)
-                })
+                .find(|p| p.id == normalized_id)
+                .or_else(|| (normalized_id == builtin.id).then_some(builtin))
                 .ok_or_else(|| AppError::not_found(format!("policy pack `{pack_id}` not found")))?;
             Ok::<_, AppError>(evaluate_policy_pack(&snap, &pack, current_epoch_ms()))
         })
@@ -1669,15 +1761,23 @@ impl RealCoreBackend {
                     suppressed_targets,
                 },
             );
+            let builtin = default_pod_security_policy_pack();
+            let normalized_wanted = pack_id
+                .as_deref()
+                .map(|id| normalize_policy_pack_id(id, &builtin.id).to_owned());
             let mut packs = load_policies_or_default(&paths)
                 .map(|f| f.packs)
                 .unwrap_or_default();
-            if packs.is_empty() {
-                packs.push(default_pod_security_policy_pack());
+            if !packs.iter().any(|p| p.id == builtin.id) {
+                packs.push(builtin);
             }
             let policy_reports: Vec<_> = packs
                 .iter()
-                .filter(|p| pack_id.as_deref().is_none_or(|wanted| p.id == wanted))
+                .filter(|p| {
+                    normalized_wanted
+                        .as_deref()
+                        .is_none_or(|wanted| p.id == wanted)
+                })
                 .map(|p| evaluate_policy_pack(&snap, p, now_ms))
                 .collect();
             let refs: Vec<_> = policy_reports.iter().collect();
@@ -1761,6 +1861,25 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let snap = self.snapshot_or_empty(&cluster_id);
         let cfg = self.config();
+
+        // Auto-discover & probe in-cluster OpenCost / Kubecost Services via Kubernetes API
+        // Service Proxy before falling back to external URL / local estimates (`T3-23`, `F-14.2`).
+        if let Some(proxied) = self
+            .probe_in_cluster_opencost_proxy(&cluster_id, &window, &snap)
+            .await
+            && !proxied.is_empty()
+        {
+            drop(
+                events
+                    .send(CoreEvent::OpenCostReady {
+                        cluster_id,
+                        allocations: proxied,
+                    })
+                    .await,
+            );
+            return Ok(());
+        }
+
         let allocations =
             fetch_opencost_allocations(&cluster_id, &window, None, &snap, &cfg.pricing).await?;
         drop(
@@ -1772,6 +1891,92 @@ impl RealCoreBackend {
                 .await,
         );
         Ok(())
+    }
+
+    async fn probe_in_cluster_opencost_proxy(
+        &self,
+        cluster_id: &ClusterId,
+        window: &str,
+        snap: &ClusterSnapshot,
+    ) -> Option<Vec<clustivo_types::OpenCostAllocation>> {
+        let session = self.pool.session(cluster_id).ok()?;
+        let server_base = session.server_url.trim().trim_end_matches('/').to_owned();
+        if server_base.is_empty() {
+            return None;
+        }
+        // Extract bearer token (if any) from catalog kubeconfig so K8s API proxy auth succeeds.
+        let catalog_entry = self
+            .cached_catalog_entries()
+            .into_iter()
+            .find(|e| &e.cluster_id == cluster_id);
+        let bearer_token = if let Some(entry) = catalog_entry {
+            let kc_path = PathBuf::from(&entry.kubeconfig_path);
+            let ctx_name = entry.context_name;
+            tokio::task::spawn_blocking(move || {
+                let (_, _, auth) = extract_ephemeral_kubeconfig_auth(&kc_path, &ctx_name);
+                auth.token
+            })
+            .await
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+        let auth_header_val = bearer_token.map(|tok| format!("Bearer {tok}"));
+
+        let svc_kind = ResourceKindRef::service();
+        let cached_svcs: HashSet<(String, String)> =
+            extract_snapshot_objects_of_kind(snap, "Service")
+                .into_iter()
+                .filter_map(|v| {
+                    let name = v
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)?
+                        .to_owned();
+                    let ns = v
+                        .pointer("/metadata/namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or("default")
+                        .to_owned();
+                    Some((ns, name))
+                })
+                .collect();
+
+        for &(ns, svc_name, port, ep_path) in IN_CLUSTER_OPENCOST_CANDIDATES {
+            let svc_exists = cached_svcs.contains(&(ns.to_owned(), svc_name.to_owned())) || {
+                let svc_key = ObjectKey {
+                    cluster_id: cluster_id.clone(),
+                    kind: svc_kind.clone(),
+                    namespace: Some(ns.to_owned()),
+                    name: svc_name.to_owned(),
+                    uid: ResourceUid::default(),
+                };
+                self.pool.fetch_resource_yaml(&svc_key, false).await.is_ok()
+            };
+            if !svc_exists {
+                continue;
+            }
+            let Ok(proxy_path) =
+                build_k8s_service_proxy_opencost_path(ns, svc_name, port, ep_path, window)
+            else {
+                continue;
+            };
+            let full_url = format!("{server_base}{proxy_path}");
+            let mut hdrs: Vec<(&str, &str)> = vec![("Accept", "application/json")];
+            if let Some(ref auth_val) = auth_header_val {
+                hdrs.push(("Authorization", auth_val.as_str()));
+            }
+            if let Ok(resp) =
+                http_request("GET", &full_url, &hdrs, None, Duration::from_secs(5)).await
+                && (200..300).contains(&resp.status_code)
+                && let Ok(parsed) =
+                    parse_k8s_proxy_opencost_response(cluster_id, window, resp.body.as_bytes())
+                && !parsed.is_empty()
+            {
+                return Some(parsed);
+            }
+        }
+        None
     }
 
     // --- Cloud Wizards, SSH Hosts, Local Dev, Plugins, Presets, AI & MCP ---
@@ -1873,7 +2078,8 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let paths = self.paths();
-        let plugins = tokio::task::spawn_blocking(move || load_plugins(&paths))
+        // Load user plugins merged with built-in fallbacks (`kubectl-neat`, `kubeshark-tap`, `T3-24`).
+        let plugins = tokio::task::spawn_blocking(move || load_plugins_with_builtins(&paths))
             .await
             .map_err(|e| AppError::internal(format!("load_plugins task failed: {e}")))??;
         let def = plugins
@@ -1907,9 +2113,7 @@ impl RealCoreBackend {
             DEFAULT_PLUGIN_TIMEOUT,
         )
         .await?;
-        if def.confirm
-            && let Some(cid) = effective_cid
-        {
+        if let Some(cid) = effective_cid {
             let store = Arc::clone(self.store());
             let obj_ref = format!("Plugin/{}", def.id);
             let detail = format!("Executed plugin `{}` (exit={})", def.name, result.exit_code);
@@ -1919,9 +2123,7 @@ impl RealCoreBackend {
                     SafetyGuard::record_action_audit(
                         &store,
                         &cid,
-                        MutationAction::ApplyYaml {
-                            force_conflicts: false,
-                        },
+                        MutationAction::RunPlugin,
                         &obj_ref,
                         &detail,
                         now_ms,
@@ -2152,8 +2354,9 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let paths = self.paths();
+        let cfg = self.config();
         let extensions =
-            tokio::task::spawn_blocking(move || discover_wasm_extension_summaries(&paths))
+            tokio::task::spawn_blocking(move || list_wasm_extension_summaries(&paths, &cfg))
                 .await
                 .map_err(|e| {
                     AppError::internal(format!("wasm extensions discovery task failed: {e}"))
@@ -2415,19 +2618,24 @@ impl RealCoreBackend {
         let mut webhook_objs = Vec::with_capacity(
             webhook_snap.mutating_webhooks.len()
                 + webhook_snap.validating_webhooks.len()
-                + webhook_snap.validating_admission_policies.len(),
+                + webhook_snap.validating_admission_policies.len()
+                + webhook_snap.mutating_admission_policies.len()
+                + webhook_snap.mutating_admission_policy_bindings.len(),
         );
         webhook_objs.extend(webhook_snap.mutating_webhooks);
         webhook_objs.extend(webhook_snap.validating_webhooks);
         webhook_objs.extend(webhook_snap.validating_admission_policies);
+        // Append K8s 1.32–1.34 MutatingAdmissionPolicy & Binding objects (`T3-14`, `F-05.8`, `F-20.3`).
+        webhook_objs.extend(webhook_snap.mutating_admission_policies);
+        webhook_objs.extend(webhook_snap.mutating_admission_policy_bindings);
 
         let snap = self.snapshot_or_empty(&cluster_id);
         let mut services = extract_snapshot_objects_of_kind(&snap, "Service");
-        let endpoint_slices = extract_snapshot_objects_of_kind(&snap, "EndpointSlice");
+        let mut endpoint_slices = extract_snapshot_objects_of_kind(&snap, "EndpointSlice");
         let mut endpoints = extract_snapshot_objects_of_kind(&snap, "Endpoints");
 
-        // Ensure every webhook-referenced Service and its backing Endpoints are probed live
-        // even if the user hasn't watched Services/Endpoints yet (`F-05.8`).
+        // Ensure every webhook-referenced Service and its backing EndpointSlice (preferred) or
+        // Endpoints (fallback) are probed live even if not yet watched (`T3-14`, `F-05.8`).
         let mut known_services: HashSet<(String, String)> = services
             .iter()
             .filter_map(|v| {
@@ -2464,6 +2672,15 @@ impl RealCoreBackend {
         }
 
         let svc_kind = ResourceKindRef::service();
+        let ep_slice_kind = ResourceKindRef {
+            group: "discovery.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "EndpointSlice".to_owned(),
+            plural: "endpointslices".to_owned(),
+            namespaced: true,
+            short_names: Vec::new(),
+            category: ResourceCategory::Networking,
+        };
         let ep_kind = ResourceKindRef {
             group: String::new(),
             version: "v1".to_owned(),
@@ -2487,6 +2704,54 @@ impl RealCoreBackend {
                             .and_then(Value::as_str)
                             .unwrap_or("default");
                         referenced_svcs.insert((ns.to_owned(), name.to_owned()));
+                    }
+                }
+            }
+        }
+
+        // First probe EndpointSlices across namespaces missing backing endpoint info (`T3-14`).
+        let missing_ep_namespaces: Vec<String> = referenced_svcs
+            .iter()
+            .filter(|pair| !known_ep_targets.contains(*pair))
+            .map(|(ns, _)| ns.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !missing_ep_namespaces.is_empty()
+            && let Ok(session) = self.pool.session(&cluster_id)
+            && let Ok(slice_records) = session
+                .watches
+                .list_namespaces_fallback(
+                    &session.client,
+                    &session.discovery,
+                    &ep_slice_kind,
+                    &missing_ep_namespaces,
+                )
+                .await
+        {
+            for rec in slice_records {
+                let svc_label = rec
+                    .labels
+                    .get("kubernetes.io/service-name")
+                    .cloned()
+                    .or_else(|| {
+                        rec.summary_json
+                            .as_ref()
+                            .and_then(|j| j.pointer("/metadata/labels/kubernetes.io~1service-name"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    });
+                if let Some(svc_name) = svc_label {
+                    let ns = rec
+                        .key
+                        .namespace
+                        .clone()
+                        .unwrap_or_else(|| "default".to_owned());
+                    if referenced_svcs.contains(&(ns.clone(), svc_name.clone()))
+                        && let Some(val) = rec.summary_json
+                    {
+                        known_ep_targets.insert((ns, svc_name));
+                        endpoint_slices.push(val);
                     }
                 }
             }
@@ -2651,9 +2916,32 @@ impl RealCoreBackend {
             | CoreCommand::SendAiPrompt { .. }
             | CoreCommand::ApproveAiAction { .. }
             | CoreCommand::DenyAiAction { .. } => (AppErrorSource::Ai, "clustivo_core::ai_acp"),
-            CoreCommand::RunPluginAction { .. } | CoreCommand::ListWasmExtensions => {
+            CoreCommand::RunPluginAction { .. }
+            | CoreCommand::ListWasmExtensions
+            | CoreCommand::InstallWasmExtension(_)
+            | CoreCommand::SetWasmExtensionEnabled { .. }
+            | CoreCommand::RemoveWasmExtension { .. }
+            | CoreCommand::DispatchWasmExtensionReadOnly(_) => {
                 (AppErrorSource::Plugin, "clustivo_core::plugins")
             }
+            CoreCommand::RenderTemplatePreview(_) => (AppErrorSource::Helm, "clustivo_helm"),
+            CoreCommand::LaunchTrafficIntercept { .. } => {
+                (AppErrorSource::Terminal, "clustivo_core::traffic_intercept")
+            }
+            CoreCommand::ComputeYamlBlame { .. }
+            | CoreCommand::ScanOrphanedResources { .. }
+            | CoreCommand::DeleteOrphanedResources { .. }
+            | CoreCommand::InspectPolicyReports { .. }
+            | CoreCommand::PreviewResizePodInPlace { .. }
+            | CoreCommand::ResizePodInPlace { .. }
+            | CoreCommand::UpdatePvcVolumeAttributesClass { .. }
+            | CoreCommand::ComputePodStartupWaterfall { .. }
+            | CoreCommand::ComputePvcDiskUsage { .. }
+            | CoreCommand::InspectClusterApi { .. }
+            | CoreCommand::InspectPipelines { .. }
+            | CoreCommand::InspectRuntimeSecurity { .. }
+            | CoreCommand::StartRuntimeSecurityStream { .. }
+            | CoreCommand::InspectFederation { .. } => (AppErrorSource::K8s, "clustivo_k8s"),
             CoreCommand::ReloadKubeconfigs
             | CoreCommand::ConnectCluster { .. }
             | CoreCommand::DisconnectCluster { .. }
@@ -2768,8 +3056,7 @@ impl RealCoreBackend {
     }
 
     /// Persists `err` (skipping `ErrorKind::Cancelled`), emits `CoreEvent::AppErrorLogRecorded`,
-    /// and then emits `CoreEvent::Error(err)`.
-    #[allow(dead_code)]
+    /// and then emits `CoreEvent::Error(err)` (`T3-28`).
     pub(crate) async fn emit_and_record_error(
         &self,
         events: &mpsc::Sender<CoreEvent>,
@@ -3036,9 +3323,2129 @@ impl RealCoreBackend {
                 .collect()
         }
     }
+
+    /// Runs non-fatal local `kubectl` and `helm` version skew checks against `cluster_version`
+    /// (`T3-16`, `F-08.5`), emitting a `WarningToast` if skew exceeds Kubernetes support policy.
+    pub(crate) async fn check_cli_version_skew(
+        &self,
+        cluster_id: &ClusterId,
+        cluster_version: &str,
+        events: &mpsc::Sender<CoreEvent>,
+    ) {
+        if cluster_version.trim().is_empty() {
+            return;
+        }
+        let cfg = self.config();
+        let kubectl_override = cfg
+            .kube_binary_overrides
+            .get(cluster_id)
+            .and_then(|ov| ov.kubectl_path.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let helm_cli = self.helm_cli_for_cluster(Some(cluster_id));
+
+        let kubectl_fut = tokio::time::timeout(
+            Duration::from_secs(2),
+            helm_cli.check_kubectl_version_skew(kubectl_override.as_deref(), cluster_version),
+        );
+        let helm_fut = tokio::time::timeout(
+            Duration::from_secs(2),
+            helm_cli.check_helm_version_skew(cluster_version),
+        );
+        let (kubectl_res, helm_res) = tokio::join!(kubectl_fut, helm_fut);
+
+        for res in [kubectl_res, helm_res] {
+            if let Ok(Ok(report)) = res
+                && matches!(
+                    report.level,
+                    VersionSkewLevel::MinorSkewWarning | VersionSkewLevel::UnsupportedSkew
+                )
+            {
+                drop(events.send(CoreEvent::WarningToast(report.message)).await);
+            }
+        }
+    }
+
+    fn cached_node_labels_taints_yaml(
+        &self,
+        cluster_id: &ClusterId,
+        node_name: &str,
+    ) -> Option<String> {
+        let snap = self.cached_snapshot(cluster_id)?;
+        let node = snap
+            .resources_by_kind
+            .iter()
+            .filter(|(k, _)| k.ends_with("/Node"))
+            .flat_map(|(_, rows)| rows.iter())
+            .find(|r| r.key.name == node_name)?;
+        let taints = node
+            .summary_json
+            .as_ref()
+            .and_then(|j| j.pointer("/spec/taints"))
+            .cloned()
+            .unwrap_or_else(|| Value::Array(Vec::new()));
+        let obj = json!({
+            "metadata": {
+                "name": node_name,
+                "labels": node.labels,
+            },
+            "spec": {
+                "taints": taints,
+            }
+        });
+        json_to_yaml(&obj).ok()
+    }
+
+    // =========================================================================
+    // F-20 Global P0 Feature Handlers (`F-20.1` through `F-20.8`)
+    // =========================================================================
+
+    pub(crate) async fn handle_compute_yaml_blame(
+        &self,
+        key: ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        // Fetch live object WITH `metadata.managedFields` intact (`strip_managed_fields = false`).
+        let (_, mut raw_json) = self.pool.fetch_resource_yaml(&key, false).await?;
+        if key.kind.group.is_empty() && key.kind.kind == "Secret" {
+            raw_json = SafetyGuard::redact_json_secrets(&raw_json);
+        }
+        let report = tokio::task::spawn_blocking(move || compute_yaml_blame(&key, &raw_json))
+            .await
+            .map_err(|e| AppError::internal(format!("yaml blame task failed: {e}")))?;
+        drop(events.send(CoreEvent::YamlBlameReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_scan_orphaned_resources(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        include_kinds: Vec<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let now_ms = current_epoch_ms();
+        let report = tokio::task::spawn_blocking(move || {
+            // Pass `None` for verified_zero_instance_crds so partial snapshots never falsely mark
+            // live CRDs for deletion (`T2-01`, `F-20.2`).
+            scan_orphaned_resources_with_verified_crds(
+                &snap,
+                namespace.as_deref(),
+                &include_kinds,
+                None,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("orphan sweep task failed: {e}")))?;
+        drop(events.send(CoreEvent::OrphanedResourcesReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_delete_orphaned_resources(
+        &self,
+        cmd: &CoreCommand,
+        cluster_id: &ClusterId,
+        keys: &[ObjectKey],
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if keys.is_empty() {
+            return Err(AppError::validation(
+                "select at least one orphaned resource to delete",
+            ));
+        }
+
+        // Step 1 (`F-20.2` SafetyGuard invariant): Export clean local `0o600` YAML backup bundle
+        // BEFORE deleting ANY object. If backup fails, abort with 0 deletions!
+        let snap = self.snapshot_or_empty(cluster_id);
+        let mut yaml_docs: Vec<String> = Vec::with_capacity(keys.len());
+        for key in keys {
+            let doc_yaml = match self.pool.fetch_resource_yaml(key, true).await {
+                Ok((yaml, raw_json)) => {
+                    if key.kind.kind.eq_ignore_ascii_case("Secret") {
+                        let redacted = SafetyGuard::redact_json_secrets(&raw_json);
+                        json_to_yaml(&redacted)
+                            .unwrap_or_else(|_| SafetyGuard::redact_yaml_secrets(&yaml))
+                    } else {
+                        SafetyGuard::redact_yaml_secrets(&yaml)
+                    }
+                }
+                Err(_) => {
+                    // Best-effort fallback to cached snapshot record if live fetch fails.
+                    let cached_json = snap
+                        .resources_by_kind
+                        .get(&key.kind.canonical_key())
+                        .and_then(|rows| {
+                            rows.iter().find(|r| {
+                                r.key.name == key.name && r.key.namespace == key.namespace
+                            })
+                        })
+                        .and_then(|r| r.summary_json.clone())
+                        .map(|v| SafetyGuard::redact_json_secrets(&v))
+                        .unwrap_or_else(|| {
+                            json!({
+                                "apiVersion": key.kind.api_version(),
+                                "kind": key.kind.kind,
+                                "metadata": {
+                                    "name": key.name,
+                                    "namespace": key.namespace,
+                                }
+                            })
+                        });
+                    json_to_yaml(&cached_json).unwrap_or_default()
+                }
+            };
+            let trimmed = doc_yaml.trim();
+            if !trimmed.is_empty() {
+                yaml_docs.push(trimmed.to_owned());
+            }
+        }
+
+        let yaml_bundle = format!("{}\n", yaml_docs.join("\n---\n"));
+        let backups_dir = self.paths().orphan_backups_dir();
+        let cid_str = cluster_id.0.clone();
+        let now_ms = current_epoch_ms();
+        let backup_path = tokio::task::spawn_blocking(move || {
+            write_orphan_backup_bundle(&backups_dir, &cid_str, &yaml_bundle, now_ms)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("orphan backup task failed: {e}")))??;
+        let backup_bundle_path = backup_path.to_string_lossy().into_owned();
+
+        // Step 2: Execute selective deletes one-by-one AFTER the backup bundle is safely on disk.
+        let mut deleted_keys = Vec::new();
+        let mut failed = Vec::new();
+        for key in keys {
+            match self.pool.delete_resource(key, false).await {
+                Ok(()) => deleted_keys.push(key.clone()),
+                Err(err) => failed.push((key.clone(), err.message)),
+            }
+        }
+
+        // Step 3: Record redacted SQLite audit trail entry with backup bundle path.
+        let summary = format!(
+            "Deleted {} orphaned resource(s), {} failed; backup saved to `{backup_bundle_path}`",
+            deleted_keys.len(),
+            failed.len()
+        );
+        drop(SafetyGuard::record_mutation_audit(
+            self.store(),
+            cmd,
+            &summary,
+            current_epoch_ms(),
+        ));
+
+        let result = OrphanDeleteResult {
+            backup_bundle_path,
+            deleted_keys,
+            failed,
+        };
+        drop(
+            events
+                .send(CoreEvent::OrphanedResourcesDeleted(result))
+                .await,
+        );
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "delete_orphaned_resources".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_policy_reports(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let session = self.pool.session(&cluster_id)?;
+        let fetched = fetch_policy_reports(
+            &session.client,
+            Some(&session.discovery),
+            namespace.as_deref(),
+        )
+        .await?;
+        let raw_reports = fetched.all_raw_reports();
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let now_ms = current_epoch_ms();
+        let summary = tokio::task::spawn_blocking(move || {
+            parse_policy_reports_in_namespace(&snap, &raw_reports, namespace.as_deref(), now_ms)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("policy report parse task failed: {e}")))?;
+        drop(events.send(CoreEvent::PolicyReportsReady(summary)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_analyze_attack_paths(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let security = self.all_security_reports(&cluster_id, namespace.as_deref());
+        let runtime_alerts = self
+            .runtime_alerts()
+            .list_alerts(&cluster_id, namespace.as_deref());
+        let now_ms = current_epoch_ms();
+        let report = tokio::task::spawn_blocking(move || {
+            let topology = build_topology(
+                &snap,
+                &TopologyOptions {
+                    namespace: namespace.clone(),
+                    ..TopologyOptions::default()
+                },
+            );
+            let reach_ns = namespace.as_deref().unwrap_or("default");
+            let reachability = compute_reachability(&snap, reach_ns);
+            let rbac = build_rbac_subject_tree(&snap);
+            let cloud_iam = analyze_cloud_iam(&snap, now_ms);
+            analyze_attack_paths_with_runtime(
+                &snap,
+                &topology,
+                &reachability,
+                &rbac,
+                &cloud_iam,
+                &security,
+                &runtime_alerts,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("attack path analysis task failed: {e}")))?;
+        drop(events.send(CoreEvent::AttackPathsReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_preview_resize_pod_in_place(
+        &self,
+        key: ObjectKey,
+        container_resizes: Vec<PodContainerResizeSpec>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let session = self.pool.session(&key.cluster_id)?;
+        let preview = preview_pod_resize(&session.client, &key, &container_resizes).await?;
+        drop(events.send(CoreEvent::PodResizePreviewReady(preview)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_resize_pod_in_place(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        container_resizes: &[PodContainerResizeSpec],
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let session = self.pool.session(&key.cluster_id)?;
+        // Mandatory fresh `--dry-run=server` check + `resizePolicy` impact before live PATCH (`F-20.5`).
+        let preview = preview_pod_resize(&session.client, key, container_resizes).await?;
+        if !preview.supported {
+            return Err(AppError::validation(
+                preview.unsupported_reason.unwrap_or_else(|| {
+                    "In-place Pod vertical resize is not supported by this cluster".to_owned()
+                }),
+            ));
+        }
+
+        let status = apply_pod_resize(&session.client, key, container_resizes).await?;
+        let summary = format!(
+            "Resized Pod {} in-place (status={:?}, restart_containers={:?}, no_restart_containers={:?})",
+            key.display_qualified(),
+            status.status_resize,
+            preview.will_restart_containers,
+            preview.no_restart_containers
+        );
+        drop(SafetyGuard::record_mutation_audit_with_diff(
+            self.store(),
+            cmd,
+            &summary,
+            Some(&preview.before_yaml),
+            Some(&preview.after_yaml),
+            current_epoch_ms(),
+        ));
+        drop(events.send(CoreEvent::PodResizeApplied(status)).await);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "resize_pod_in_place".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_update_pvc_volume_attributes_class(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        class_name: &str,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let session = self.pool.session(&key.cluster_id)?;
+        update_pvc_volume_attributes_class(&session.client, key, class_name).await?;
+        let summary = format!(
+            "Updated PVC {} VolumeAttributesClass to `{}`",
+            key.display_qualified(),
+            class_name.trim()
+        );
+        drop(SafetyGuard::record_mutation_audit(
+            self.store(),
+            cmd,
+            &summary,
+            current_epoch_ms(),
+        ));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "update_pvc_volume_attributes_class".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_compute_pod_startup_waterfall(
+        &self,
+        key: ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&key.cluster_id);
+        let pod_json = match self.pool.fetch_resource_yaml(&key, true).await {
+            Ok((_, json_val)) => json_val,
+            Err(_) => snap
+                .resources_by_kind
+                .get(&ResourceKindRef::pod().canonical_key())
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|r| r.key.name == key.name && r.key.namespace == key.namespace)
+                })
+                .and_then(|r| r.summary_json.clone())
+                .ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "Pod {} not found in cluster or snapshot",
+                        key.display_qualified()
+                    ))
+                })?,
+        };
+        let raw_events = extract_snapshot_objects_of_kind(&snap, "Event");
+        let waterfall = tokio::task::spawn_blocking(move || {
+            compute_pod_startup_waterfall(&key, &pod_json, &raw_events)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("pod startup waterfall task failed: {e}")))?;
+        drop(
+            events
+                .send(CoreEvent::PodStartupWaterfallReady(waterfall))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_build_incidents(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let alerts = self
+            .pool
+            .list_prometheus_alerts(&cluster_id)
+            .await
+            .unwrap_or_default();
+        let now_ms = current_epoch_ms();
+        let incidents = tokio::task::spawn_blocking(move || {
+            let topology = build_topology(
+                &snap,
+                &TopologyOptions {
+                    namespace,
+                    ..TopologyOptions::default()
+                },
+            );
+            let raw_events = extract_snapshot_objects_of_kind(&snap, "Event");
+            build_correlated_incidents(&snap, &topology, &alerts, &raw_events, now_ms)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("incident correlation task failed: {e}")))?;
+        drop(events.send(CoreEvent::IncidentsReady(incidents)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_compute_pvc_disk_usage(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let ns_filter = namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        // 1. Try Prometheus volume stats (external Prometheus first, then in-cluster Prometheus).
+        let mut prom_tuples = Vec::new();
+        if let Ok(session) = self.pool.session(&cluster_id) {
+            if let Some(ext) = session.external_prometheus() {
+                if let Ok(tuples) = ext.fetch_volume_stats(ns_filter).await {
+                    prom_tuples = tuples;
+                }
+            } else if let Ok(Some(prom_svc)) = self.pool.discover_prometheus(&cluster_id).await
+                && let Ok(tuples) =
+                    fetch_prometheus_volume_stats(&session.client, &prom_svc, ns_filter).await
+            {
+                prom_tuples = tuples;
+            }
+        }
+
+        // 2. Scrape kubelet stats summary for cached Nodes (bounded, graceful on 403/404).
+        let node_names: Vec<String> = snap
+            .resources_by_kind
+            .iter()
+            .filter(|(k, _)| k.ends_with("/Node"))
+            .flat_map(|(_, rows)| rows.iter())
+            .map(|r| r.key.name.clone())
+            .take(64)
+            .collect();
+        let mut kubelet_stats = Vec::new();
+        if self.pool.session(&cluster_id).is_ok() {
+            for node_name in node_names {
+                if let Ok(stats) = self
+                    .pool
+                    .fetch_kubelet_node_stats(&cluster_id, &node_name)
+                    .await
+                {
+                    kubelet_stats.push(stats);
+                }
+            }
+        }
+
+        let ns_owned = ns_filter.map(str::to_owned);
+        let rows = tokio::task::spawn_blocking(move || {
+            let mut rows = compute_pvc_disk_usage(&snap, &kubelet_stats, &prom_tuples);
+            if let Some(ref ns) = ns_owned {
+                rows.retain(|r| r.pvc_key.namespace.as_deref() == Some(ns.as_str()));
+            }
+            rows
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("pvc disk usage task failed: {e}")))?;
+        drop(events.send(CoreEvent::PvcDiskUsageReady(rows)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_save_cluster_workspace(
+        &self,
+        workspace: ClusterWorkspaceDef,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if workspace.id.trim().is_empty() || workspace.name.trim().is_empty() {
+            return Err(AppError::validation(
+                "cluster workspace `id` and `name` must not be empty",
+            ));
+        }
+        let mut cfg = self.config();
+        if let Some(existing) = cfg
+            .cluster_workspaces
+            .iter_mut()
+            .find(|w| w.id == workspace.id)
+        {
+            *existing = workspace;
+        } else {
+            cfg.cluster_workspaces.push(workspace);
+        }
+        let workspaces = cfg.cluster_workspaces.clone();
+        let paths = self.paths();
+        let cfg_save = cfg.clone();
+        tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
+            .await
+            .map_err(|e| {
+                AppError::internal(format!("save_cluster_workspace task failed: {e}"))
+            })??;
+        self.replace_in_memory_config(cfg);
+        drop(
+            events
+                .send(CoreEvent::ClusterWorkspacesUpdated(workspaces))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_delete_cluster_workspace(
+        &self,
+        workspace_id: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut cfg = self.config();
+        cfg.cluster_workspaces.retain(|w| w.id != workspace_id);
+        let workspaces = cfg.cluster_workspaces.clone();
+        let paths = self.paths();
+        let cfg_save = cfg.clone();
+        tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
+            .await
+            .map_err(|e| {
+                AppError::internal(format!("delete_cluster_workspace task failed: {e}"))
+            })??;
+        self.replace_in_memory_config(cfg);
+        drop(
+            events
+                .send(CoreEvent::ClusterWorkspacesUpdated(workspaces))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_global_search_across_clusters(
+        &self,
+        query: GlobalSearchQuery,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snaps: Vec<ClusterSnapshot> = self.snapshot_map_clone().into_values().collect();
+        let hits = tokio::task::spawn_blocking(move || {
+            let refs: Vec<&ClusterSnapshot> = snaps.iter().collect();
+            global_search_snapshots(&refs, &query)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("global search task failed: {e}")))?;
+        drop(events.send(CoreEvent::GlobalSearchResults(hits)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_unlock_cluster_temporarily(
+        &self,
+        cluster_id: ClusterId,
+        confirmation_name: String,
+        duration: BreakGlassDuration,
+        reason: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let cluster_name = cfg
+            .cluster_overrides
+            .get(&cluster_id)
+            .and_then(|ov| ov.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.cached_catalog_entries()
+                    .into_iter()
+                    .find(|e| e.cluster_id == cluster_id)
+                    .map(|e| e.display_name)
+            })
+            .unwrap_or_else(|| cluster_id.0.clone());
+
+        let now_ms = current_epoch_ms();
+        let state = self.break_glass().unlock(
+            &cluster_id,
+            &cluster_name,
+            &confirmation_name,
+            duration,
+            reason,
+            &cfg,
+            now_ms,
+        )?;
+
+        // Record SQLite `break_glass_unlock` audit trail entry (`F-20.8`).
+        let store = Arc::clone(self.store());
+        let cid_audit = cluster_id.clone();
+        let detail = format!(
+            "Break-Glass unlock granted for `{}` (duration={}, expires_at={}, reason={})",
+            state.cluster_name,
+            state.duration.label(),
+            state.expires_at_epoch_ms,
+            state.reason.as_deref().unwrap_or("none")
+        );
+        tokio::task::spawn_blocking(move || {
+            SafetyGuard::record_break_glass_audit(
+                &store,
+                &cid_audit,
+                "break_glass_unlock",
+                &detail,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("break-glass audit task failed: {e}")))??;
+
+        let shard = self.snapshot_shard(&cluster_id);
+        if let Ok(mut entry) = shard.write() {
+            entry.snapshot.read_only = self.is_effective_read_only_now(&cluster_id, &cfg);
+        }
+
+        // Schedule cancellable auto-relock timer that audits `break_glass_relock` & broadcasts
+        // `CoreEvent::BreakGlassStateUpdated` on expiry (`F-20.8`).
+        let gen_id = self.next_break_glass_gen();
+        let timer_cancel = CancellationToken::new();
+        if let Ok(mut guard) = self.break_glass_timers().write()
+            && let Some((_, prev)) =
+                guard.insert(cluster_id.clone(), (gen_id, timer_cancel.clone()))
+        {
+            prev.cancel();
+        }
+        let bg_store = Arc::clone(self.break_glass());
+        let bg_timers = Arc::clone(self.break_glass_timers());
+        let sql_store = Arc::clone(self.store());
+        let observer_arc = self.event_observer_arc();
+        let shard_bg = shard;
+        let cid_bg = cluster_id.clone();
+        let events_bg = events.clone();
+        let wait_dur = Duration::from_secs(duration.as_secs());
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = timer_cancel.cancelled() => return,
+                () = tokio::time::sleep(wait_dur) => {}
+            }
+            let expired_now = current_epoch_ms();
+            let expired = bg_store.prune_expired(expired_now);
+            if let Ok(mut guard) = bg_timers.write()
+                && matches!(guard.get(&cid_bg), Some((g, _)) if *g == gen_id)
+            {
+                guard.remove(&cid_bg);
+            }
+            if !expired.is_empty() {
+                let expired_copy = expired.clone();
+                drop(
+                    tokio::task::spawn_blocking(move || {
+                        for st in &expired_copy {
+                            let msg = format!(
+                                "Break-Glass unlock expired automatically (duration={}, unlocked_at={}, expired_at={})",
+                                st.duration.label(),
+                                st.unlocked_at_epoch_ms,
+                                st.expires_at_epoch_ms
+                            );
+                            drop(SafetyGuard::record_break_glass_audit(
+                                &sql_store,
+                                &st.cluster_id,
+                                "break_glass_relock",
+                                &msg,
+                                expired_now,
+                            ));
+                        }
+                    })
+                    .await,
+                );
+                if let Ok(mut entry) = shard_bg.write() {
+                    entry.snapshot.read_only = true;
+                }
+                let remaining = bg_store.active_states(expired_now);
+                let ev = CoreEvent::BreakGlassStateUpdated(remaining);
+                if let Ok(obs_guard) = observer_arc.read()
+                    && let Some(obs) = obs_guard.as_ref()
+                {
+                    obs(&ev);
+                }
+                drop(events_bg.try_send(ev));
+            }
+        });
+
+        let active = self.break_glass().active_states(now_ms);
+        let ev = CoreEvent::BreakGlassStateUpdated(active);
+        self.notify_event_observer(&ev);
+        drop(events.send(ev).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_relock_cluster(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if let Ok(mut guard) = self.break_glass_timers().write()
+            && let Some((_, tok)) = guard.remove(&cluster_id)
+        {
+            tok.cancel();
+        }
+        let removed = self.break_glass().revoke(&cluster_id);
+        let now_ms = current_epoch_ms();
+        let store = Arc::clone(self.store());
+        let cid_audit = cluster_id.clone();
+        let detail = match removed {
+            Some(prev) => format!(
+                "Break-Glass unlock manually revoked for `{}` (was unlocked at {}, scheduled expiry {})",
+                prev.cluster_name, prev.unlocked_at_epoch_ms, prev.expires_at_epoch_ms
+            ),
+            None => format!("Manual Break-Glass relock requested for `{cluster_id}`"),
+        };
+        tokio::task::spawn_blocking(move || {
+            SafetyGuard::record_break_glass_audit(
+                &store,
+                &cid_audit,
+                "break_glass_revoke",
+                &detail,
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("break-glass revoke audit task failed: {e}")))??;
+
+        let cfg = self.config();
+        let shard = self.snapshot_shard(&cluster_id);
+        if let Ok(mut entry) = shard.write() {
+            entry.snapshot.read_only = self.is_effective_read_only_now(&cluster_id, &cfg);
+        }
+
+        let active = self.break_glass().active_states(now_ms);
+        let ev = CoreEvent::BreakGlassStateUpdated(active);
+        self.notify_event_observer(&ev);
+        drop(events.send(ev).await);
+        Ok(())
+    }
+
+    // =========================================================================
+    // F-23 Pillar 3.21 Expansion Handlers (`F-23.1` through `F-23.10`)
+    // =========================================================================
+
+    pub(crate) async fn handle_configure_team_sync(
+        &self,
+        mut sync_cfg: TeamSyncConfig,
+        passphrase: Option<RedactedSecret>,
+        backend_secret: Option<RedactedSecret>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let keychain = Arc::clone(self.keychain());
+        let paths = self.paths();
+        let mut app_cfg = self.config();
+        let (updated_cfg, space_id, rev, sha) = tokio::task::spawn_blocking(move || {
+            store_team_sync_secrets(
+                &mut sync_cfg,
+                passphrase.as_ref(),
+                backend_secret.as_ref(),
+                keychain.as_ref(),
+            )?;
+            let space_id = sync_cfg.space_id.clone();
+            let rev = sync_cfg.last_synced_revision;
+            let sha = sync_cfg.last_synced_sha256.clone().unwrap_or_default();
+            app_cfg.team_sync = sync_cfg;
+            save_config_atomic(&paths, &app_cfg)?;
+            Ok::<_, AppError>((app_cfg, space_id, rev, sha))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("configure_team_sync task failed: {e}")))??;
+
+        self.replace_in_memory_config(updated_cfg);
+        let report = TeamSyncStatusReport {
+            space_id: space_id.clone(),
+            revision: rev,
+            bundle_sha256: sha,
+            action: "configured".to_owned(),
+            conflict_detected: false,
+            changed_sections: Vec::new(),
+            message: Some(format!("Configured encrypted team sync space `{space_id}`")),
+        };
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_list_team_sync_spaces(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let spaces = list_team_sync_spaces(&cfg, self.keychain().as_ref()).await?;
+        drop(events.send(CoreEvent::TeamSyncSpacesListed(spaces)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_preview_team_sync_diff(
+        &self,
+        space_id: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let report = preview_team_sync_diff(
+            &space_id,
+            &cfg,
+            &self.paths(),
+            self.store(),
+            self.keychain().as_ref(),
+            current_epoch_ms(),
+        )
+        .await?;
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_pull_team_sync_space(
+        &self,
+        space_id: String,
+        allow_import_plugins: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut cfg = self.config();
+        let report = pull_team_sync_space(
+            &space_id,
+            allow_import_plugins,
+            &mut cfg,
+            &self.paths(),
+            self.store(),
+            self.keychain().as_ref(),
+            current_epoch_ms(),
+        )
+        .await?;
+        self.replace_in_memory_config(cfg);
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_push_team_sync_space(
+        &self,
+        space_id: String,
+        force: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut cfg = self.config();
+        let report = push_team_sync_space(
+            &space_id,
+            force,
+            &mut cfg,
+            &self.paths(),
+            self.store(),
+            self.keychain().as_ref(),
+            current_epoch_ms(),
+        )
+        .await?;
+        self.replace_in_memory_config(cfg);
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_resolve_team_sync_conflict(
+        &self,
+        space_id: String,
+        resolution: SyncConflictResolution,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut cfg = self.config();
+        let report = resolve_team_sync_conflict(
+            &space_id,
+            resolution,
+            &mut cfg,
+            &self.paths(),
+            self.store(),
+            self.keychain().as_ref(),
+            current_epoch_ms(),
+        )
+        .await?;
+        self.replace_in_memory_config(cfg);
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_start_web_server(
+        &self,
+        web_cfg: WebServerConfig,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let backend = self.resolve_web_server_backend();
+        let state = self.web_server().start(web_cfg, backend).await?;
+        let ev = CoreEvent::WebServerStatusUpdated(state);
+        self.notify_event_observer(&ev);
+        drop(events.send(ev).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_stop_web_server(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state = self.web_server().stop_async().await;
+        let ev = CoreEvent::WebServerStatusUpdated(state);
+        self.notify_event_observer(&ev);
+        drop(events.send(ev).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_get_web_server_status(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state = self.web_server().status();
+        drop(events.send(CoreEvent::WebServerStatusUpdated(state)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_fetch_hubble_l7_flows(
+        &self,
+        filter: HubbleStreamFilter,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let ns_filter = filter
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut batch = HubbleFlowBatch {
+            cluster_id: filter.cluster_id.clone(),
+            flows: Vec::new(),
+            service_summaries: Vec::new(),
+            topology_edges: Vec::new(),
+        };
+
+        if let Ok(session) = self.pool.session(&filter.cluster_id) {
+            let prom_snap = if let Some(ext) = session.external_prometheus() {
+                ext.query_hubble_l7_metrics(ns_filter).await.ok()
+            } else if let Ok(Some(prom_svc)) =
+                self.pool.discover_prometheus(&filter.cluster_id).await
+            {
+                query_hubble_l7_metrics(&session.client, &prom_svc, ns_filter)
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            if let Some(snap) = prom_snap {
+                batch.service_summaries = snap.summaries;
+                batch.topology_edges = snap.edges;
+            }
+        }
+
+        drop(events.send(CoreEvent::HubbleFlowBatchReady(batch)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_start_hubble_flow_stream(
+        &self,
+        filter: HubbleStreamFilter,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AppError> {
+        let cid = filter.cluster_id.clone();
+        let gen_id = self.next_hubble_gen();
+        let child_cancel = cancel.child_token();
+        if let Ok(mut guard) = self.hubble_bridges().write()
+            && let Some((_, prev)) = guard.insert(cid.clone(), (gen_id, child_cancel.clone()))
+        {
+            prev.cancel();
+        }
+
+        let (batch_tx, mut batch_rx) = mpsc::channel::<HubbleFlowBatch>(32);
+        let bridge =
+            HubbleBridgeHandle::spawn(filter, None, batch_tx, child_cancel.clone()).await?;
+
+        let fwd_events = events.clone();
+        let fwd_cancel = child_cancel.clone();
+        let mut fwd = tokio::spawn(async move {
+            while let Some(batch) = tokio::select! {
+                biased;
+                () = fwd_cancel.cancelled() => None,
+                item = batch_rx.recv() => item,
+            } {
+                if fwd_events
+                    .send(CoreEvent::HubbleFlowBatchReady(batch))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let bridge_res = if let Some(join_handle) = bridge.into_join_handle() {
+            tokio::select! {
+                biased;
+                () = child_cancel.cancelled() => Ok(()),
+                res = join_handle => match res {
+                    Ok(inner) => inner,
+                    Err(e) => Err(AppError::internal(format!("hubble bridge task failed: {e}"))),
+                },
+            }
+        } else {
+            Ok(())
+        };
+
+        child_cancel.cancel();
+        if tokio::time::timeout(Duration::from_secs(2), &mut fwd)
+            .await
+            .is_err()
+        {
+            fwd.abort();
+        }
+        if let Ok(mut guard) = self.hubble_bridges().write()
+            && matches!(guard.get(&cid), Some((g, _)) if *g == gen_id)
+        {
+            guard.remove(&cid);
+        }
+        bridge_res
+    }
+
+    pub(crate) async fn handle_stop_hubble_flow_stream(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if let Ok(mut guard) = self.hubble_bridges().write()
+            && let Some((_, tok)) = guard.remove(&cluster_id)
+        {
+            tok.cancel();
+        }
+        drop(
+            events
+                .send(CoreEvent::WarningToast(format!(
+                    "Stopped Hubble flow stream for `{cluster_id}`"
+                )))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_build_optimization_plan(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let plan = self
+            .compute_optimization_plan(&cluster_id, namespace.as_deref())
+            .await?;
+        self.store_optimization_plan(cluster_id, plan.clone());
+        drop(events.send(CoreEvent::OptimizationPlanReady(plan)).await);
+        Ok(())
+    }
+
+    async fn compute_optimization_plan(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+    ) -> Result<clustivo_types::OptimizationPlan, AppError> {
+        let snap = self.snapshot_or_empty(cluster_id);
+        let pricing = self.config().pricing;
+        let store = Arc::clone(self.store());
+        let cid_bg = cluster_id.clone();
+        let ns_owned = namespace
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let security = self.all_security_reports(cluster_id, ns_owned.as_deref());
+        let runtime_alerts = self
+            .runtime_alerts()
+            .list_alerts(cluster_id, ns_owned.as_deref());
+        let now_ms = current_epoch_ms();
+
+        tokio::task::spawn_blocking(move || {
+            let mut rightsizing = compute_rightsizing_recommendations(&[&snap], &pricing);
+            if let Some(ref ns) = ns_owned {
+                rightsizing.retain(|r| &r.namespace == ns);
+            }
+            let orphans = scan_orphaned_resources_with_verified_crds(
+                &snap,
+                ns_owned.as_deref(),
+                &[],
+                None,
+                now_ms,
+            );
+            let (suppressed_rule_ids, suppressed_targets) =
+                load_sanitizer_suppressions(&store, &cid_bg);
+            let sanitizer = run_sanitizer_with_options(
+                &snap,
+                &SanitizerOptions {
+                    now_epoch_ms: now_ms,
+                    tls_expiry_warn_days: 30,
+                    suppressed_rule_ids,
+                    suppressed_targets,
+                },
+            );
+            let topology = build_topology(
+                &snap,
+                &TopologyOptions {
+                    namespace: ns_owned.clone(),
+                    ..TopologyOptions::default()
+                },
+            );
+            let reachability =
+                compute_reachability(&snap, ns_owned.as_deref().unwrap_or("default"));
+            let rbac = build_rbac_subject_tree(&snap);
+            let cloud_iam = analyze_cloud_iam(&snap, now_ms);
+            let attack_paths = analyze_attack_paths_with_runtime(
+                &snap,
+                &topology,
+                &reachability,
+                &rbac,
+                &cloud_iam,
+                &security,
+                &runtime_alerts,
+                now_ms,
+            );
+            let mut plan = orchestrate_optimization_plan(
+                &snap,
+                &rightsizing,
+                &orphans,
+                &sanitizer,
+                None,
+                Some(&attack_paths),
+                now_ms,
+            );
+            if let Some(ref ns) = ns_owned {
+                plan.proposals
+                    .retain(|p| p.target.namespace.as_deref() == Some(ns.as_str()));
+            }
+            plan
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("optimization plan task failed: {e}")))
+    }
+
+    pub(crate) async fn handle_create_gitops_pr(
+        &self,
+        req: GitOpsPrRequest,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let plan = match self.cached_optimization_plan(&req.cluster_id) {
+            Some(cached) => cached,
+            None => {
+                let fresh = self
+                    .compute_optimization_plan(&req.cluster_id, None)
+                    .await?;
+                self.store_optimization_plan(req.cluster_id.clone(), fresh.clone());
+                fresh
+            }
+        };
+        let result = execute_gitops_pr(&req, &plan, Some(self.store()), current_epoch_ms()).await?;
+        drop(events.send(CoreEvent::GitOpsPrCompleted(result)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_probe_local_cluster_providers(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let providers = probe_local_cluster_providers().await;
+        drop(
+            events
+                .send(CoreEvent::LocalClusterProvidersReady(providers))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_run_local_cluster_action(
+        &self,
+        cmd: &CoreCommand,
+        spec: &LocalClusterActionSpec,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let result = run_local_cluster_action(spec, &self.paths(), None).await?;
+        if matches!(spec.provider, LocalClusterProvider::VCluster) && spec.host_cluster_id.is_some()
+        {
+            drop(SafetyGuard::record_mutation_audit(
+                self.store(),
+                cmd,
+                &result.summary,
+                current_epoch_ms(),
+            ));
+        }
+
+        if let Some(ref imported_path) = result.imported_kubeconfig_path {
+            let mut cfg = self.config();
+            if !cfg.kubeconfig_paths.contains(imported_path) {
+                cfg.kubeconfig_paths.push(imported_path.clone());
+                let paths = self.paths();
+                let cfg_save = cfg.clone();
+                if tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
+                    .await
+                    .is_ok_and(|r| r.is_ok())
+                {
+                    self.replace_in_memory_config(cfg);
+                    drop(self.handle_reload_kubeconfigs(events).await);
+                }
+            }
+        }
+
+        drop(
+            events
+                .send(CoreEvent::LocalClusterActionCompleted(result))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_cluster_api(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut snap = self.snapshot_or_empty(&cluster_id);
+        if let Ok(session) = self.pool.session(&cluster_id)
+            && let Ok(capi_raw) = fetch_capi_resources(&session.client, namespace.as_deref()).await
+        {
+            merge_raw_json_objects_into_snapshot(&mut snap, &cluster_id, capi_raw.all_objects());
+        }
+        let now_ms = current_epoch_ms();
+        let report = tokio::task::spawn_blocking(move || inspect_cluster_api(&snap, now_ms))
+            .await
+            .map_err(|e| AppError::internal(format!("CAPI inspection task failed: {e}")))?;
+        drop(events.send(CoreEvent::ClusterApiReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_probe_traffic_intercept_tools(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let tools = probe_traffic_intercept_tools().await;
+        drop(
+            events
+                .send(CoreEvent::TrafficInterceptToolsReady(tools))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_preview_traffic_intercept(
+        &self,
+        spec: TrafficInterceptSpec,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let preview = preview_traffic_intercept(&spec, None)?;
+        drop(
+            events
+                .send(CoreEvent::TrafficInterceptPreviewReady(preview))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_launch_traffic_intercept(
+        &self,
+        cmd: &CoreCommand,
+        session_id: TerminalSessionId,
+        spec: TrafficInterceptSpec,
+        size: TerminalSize,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AppError> {
+        // Generate preview and (for MirrorD) persist a `0o600` temp JSON intercept config file.
+        let initial_preview = preview_traffic_intercept(&spec, None)?;
+        let temp_cfg_path = if let Some(ref cfg_json) = initial_preview.generated_config_json {
+            let paths = self.paths();
+            let sid = session_id.0.clone();
+            let json_copy = cfg_json.clone();
+            let written = tokio::task::spawn_blocking(move || {
+                write_temp_intercept_config(&paths, &sid, &json_copy)
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("intercept config task failed: {e}")))??;
+            Some(written)
+        } else {
+            None
+        };
+
+        let preview = preview_traffic_intercept(&spec, temp_cfg_path.as_deref())?;
+        let (binary, args) = preview
+            .argv
+            .split_first()
+            .ok_or_else(|| AppError::validation("traffic intercept argv cannot be empty"))?;
+
+        let summary = format!(
+            "Launched {:?} ({:?}) intercept targeting {}",
+            spec.tool,
+            spec.mode,
+            spec.target.display_qualified()
+        );
+        drop(SafetyGuard::record_mutation_audit(
+            self.store(),
+            cmd,
+            &summary,
+            current_epoch_ms(),
+        ));
+
+        let login_path = resolve_login_shell_path().await;
+        let cfg = self.config();
+        let (net_profile, proxy_secret) = self
+            .resolve_network_profile_and_secret(&spec.target.cluster_id)
+            .await;
+        let (pty_env, pty_secret_env, effective_login_path) = build_local_pty_env_and_path(
+            net_profile.as_ref(),
+            proxy_secret.as_deref(),
+            cfg.kube_binary_overrides.get(&spec.target.cluster_id),
+            login_path,
+        );
+        let (ephemeral_kubeconfig, kubeconfig_path) = self
+            .build_scoped_ephemeral_kubeconfig(
+                &spec.target.cluster_id,
+                spec.target.namespace.clone(),
+            )
+            .await;
+
+        let pty_cfg = LocalPtyConfig {
+            shell: Some(binary.clone()),
+            args: args.to_vec(),
+            size,
+            kubeconfig_path,
+            ephemeral_kubeconfig,
+            login_path: effective_login_path,
+            context_name: Some(spec.target.cluster_id.0.clone()),
+            namespace: spec.target.namespace.clone(),
+            env: pty_env,
+            secret_env: pty_secret_env,
+            ..LocalPtyConfig::default()
+        };
+
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "traffic_intercept_launch".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+
+        let run_res = self
+            .run_local_pty_session(
+                session_id,
+                pty_cfg,
+                Some(spec.target.cluster_id),
+                events,
+                cancel,
+            )
+            .await;
+
+        if let Some(cfg_file) = temp_cfg_path {
+            drop(std::fs::remove_file(cfg_file));
+        }
+        run_res
+    }
+
+    pub(crate) async fn handle_inspect_pipelines(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut snap = self.snapshot_or_empty(&cluster_id);
+        if let Ok(session) = self.pool.session(&cluster_id)
+            && let Ok(pipe_raw) =
+                fetch_pipeline_resources(&session.client, namespace.as_deref()).await
+        {
+            merge_raw_json_objects_into_snapshot(&mut snap, &cluster_id, pipe_raw.all_objects());
+        }
+        let now_ms = current_epoch_ms();
+        let report = tokio::task::spawn_blocking(move || {
+            let mut report = inspect_pipelines(&snap, now_ms);
+            let mut cards = extract_workload_idp_cards(&snap);
+            for card in report.idp_cards.drain(..) {
+                if !cards
+                    .iter()
+                    .any(|c| c.workload_key == card.workload_key && c.https_url == card.https_url)
+                {
+                    cards.push(card);
+                }
+            }
+            // Security invariant (`F-23.7`): re-validate every URL strictly as `https://` + `validate_external_url`.
+            cards.retain(|card| {
+                card.https_url.starts_with("https://")
+                    && validate_external_url(&card.https_url).is_ok()
+            });
+            report.idp_cards = cards;
+            report
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("pipelines inspection task failed: {e}")))?;
+        drop(events.send(CoreEvent::PipelinesReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_runtime_security(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut snap = self.snapshot_or_empty(&cluster_id);
+        let mut extra_sources: Vec<RuntimeSecuritySource> = Vec::new();
+        if let Ok(session) = self.pool.session(&cluster_id)
+            && let Ok(raw_rt) =
+                fetch_runtime_security_resources(&session.client, namespace.as_deref()).await
+        {
+            if raw_rt.detected_falco {
+                extra_sources.push(RuntimeSecuritySource::FalcoPodLogs);
+            }
+            if raw_rt.detected_tetragon {
+                extra_sources.push(RuntimeSecuritySource::TetragonCrd);
+            }
+            merge_raw_json_objects_into_snapshot(
+                &mut snap,
+                &cluster_id,
+                raw_rt.all_policy_objects(),
+            );
+        }
+
+        let ring = Arc::clone(self.runtime_alerts());
+        let webhook_state = self.falco_webhook().status();
+        let now_ms = current_epoch_ms();
+        let mut report = tokio::task::spawn_blocking(move || {
+            build_runtime_security_report(
+                &cluster_id,
+                Some(&snap),
+                &ring,
+                webhook_state,
+                namespace.as_deref(),
+                now_ms,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("runtime security report task failed: {e}")))?;
+        for src in extra_sources {
+            if !report.detected_sources.contains(&src) {
+                report.detected_sources.push(src);
+            }
+        }
+        drop(events.send(CoreEvent::RuntimeSecurityReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_start_runtime_security_stream(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+        cancel: &CancellationToken,
+    ) -> Result<(), AppError> {
+        let session = self.pool.session(&cluster_id)?;
+        let targets = find_runtime_security_pods(&session.client).await?;
+        let gen_id = self.next_runtime_stream_gen();
+        let child_cancel = cancel.child_token();
+        if let Ok(mut guard) = self.runtime_stream_cancels().write()
+            && let Some((_, prev)) =
+                guard.insert(cluster_id.clone(), (gen_id, child_cancel.clone()))
+        {
+            prev.cancel();
+        }
+
+        if targets.is_empty() {
+            if let Ok(mut guard) = self.runtime_stream_cancels().write()
+                && matches!(guard.get(&cluster_id), Some((g, _)) if *g == gen_id)
+            {
+                guard.remove(&cluster_id);
+            }
+            return self
+                .handle_inspect_runtime_security(cluster_id, namespace, events)
+                .await;
+        }
+
+        let (alert_tx, mut alert_rx) = mpsc::channel::<RuntimeSecurityAlert>(128);
+        let mut pod_tasks = Vec::new();
+        for target in targets {
+            let pool = Arc::clone(&self.pool);
+            let cid = cluster_id.clone();
+            let ns_filter = namespace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let tx = alert_tx.clone();
+            let pod_cancel = child_cancel.child_token();
+            pod_tasks.push(tokio::spawn(async move {
+                let (log_tx, mut log_rx) = mpsc::channel::<LogChunk>(64);
+                let stream_spec = LogStreamSpec {
+                    stream_id: LogStreamId::new(format!(
+                        "runtime-sec-{}-{}-{}",
+                        cid.0, target.namespace, target.pod_name
+                    )),
+                    cluster_id: cid.clone(),
+                    namespace: target.namespace.clone(),
+                    target: LogTarget::Pod {
+                        name: target.pod_name.clone(),
+                        container: target.container_name.clone(),
+                    },
+                    follow: true,
+                    previous: false,
+                    timestamps: false,
+                    tail_lines: Some(50),
+                    since_seconds: None,
+                    max_concurrent_streams: 4,
+                    include_init_containers: false,
+                    watch_rollout: false,
+                };
+                let parser_cancel = pod_cancel.clone();
+                let parser_cid = cid.clone();
+                let pod_kind = target.kind;
+                let mut parse_task = tokio::spawn(async move {
+                    while let Some(chunk) = tokio::select! {
+                        biased;
+                        () = parser_cancel.cancelled() => None,
+                        item = log_rx.recv() => item,
+                    } {
+                        for line in chunk.lines {
+                            let raw_line = if !line.raw_text.is_empty() {
+                                line.raw_text
+                            } else {
+                                line.plain_text
+                            };
+                            let (clean_line, _) = strip_and_parse_ansi(&raw_line);
+                            let parsed = match pod_kind {
+                                RuntimeSecurityPodKind::Falco => parse_falco_event_json(
+                                    &parser_cid,
+                                    RuntimeSecuritySource::FalcoPodLogs,
+                                    &clean_line,
+                                ),
+                                RuntimeSecurityPodKind::Tetragon => {
+                                    parse_tetragon_event_json(&parser_cid, &clean_line)
+                                }
+                            };
+                            if let Some(mut alert) = parsed {
+                                alert.message = SafetyGuard::redact_text_secrets(&alert.message);
+                                if ns_filter
+                                    .as_deref()
+                                    .is_some_and(|want| alert.namespace.as_deref() != Some(want))
+                                {
+                                    continue;
+                                }
+                                if tx.send(alert).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                });
+                drop(pool.stream_logs(stream_spec, log_tx, pod_cancel).await);
+                drop(tokio::time::timeout(Duration::from_secs(1), &mut parse_task).await);
+                parse_task.abort();
+            }));
+        }
+        drop(alert_tx);
+
+        loop {
+            let first = tokio::select! {
+                biased;
+                () = child_cancel.cancelled() => None,
+                item = alert_rx.recv() => item,
+            };
+            let Some(first_alert) = first else { break };
+            let mut batch = vec![first_alert];
+            while batch.len() < 64 {
+                match alert_rx.try_recv() {
+                    Ok(a) => batch.push(a),
+                    Err(_) => break,
+                }
+            }
+            self.runtime_alerts()
+                .push_alerts(&cluster_id, batch.clone());
+            let ev = CoreEvent::RuntimeSecurityAlertsBatch {
+                cluster_id: cluster_id.clone(),
+                alerts: batch,
+            };
+            self.notify_event_observer(&ev);
+            if events.send(ev).await.is_err() {
+                break;
+            }
+        }
+
+        child_cancel.cancel();
+        for task in pod_tasks {
+            task.abort();
+        }
+        if let Ok(mut guard) = self.runtime_stream_cancels().write()
+            && matches!(guard.get(&cluster_id), Some((g, _)) if *g == gen_id)
+        {
+            guard.remove(&cluster_id);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn handle_stop_runtime_security_stream(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if let Ok(mut guard) = self.runtime_stream_cancels().write()
+            && let Some((_, tok)) = guard.remove(&cluster_id)
+        {
+            tok.cancel();
+        }
+        self.handle_inspect_runtime_security(cluster_id, None, events)
+            .await
+    }
+
+    pub(crate) async fn handle_start_falco_webhook_receiver(
+        &self,
+        port: u16,
+        auth_token: Option<RedactedSecret>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let default_cid = self
+            .cached_catalog_entries()
+            .into_iter()
+            .next()
+            .map(|e| e.cluster_id)
+            .unwrap_or_else(|| ClusterId::from("default"));
+        let (notify_tx, mut notify_rx) =
+            mpsc::channel::<(ClusterId, Vec<RuntimeSecurityAlert>)>(64);
+        let state = self
+            .falco_webhook()
+            .start(
+                FALCO_WEBHOOK_BIND_ADDR,
+                port,
+                auth_token,
+                default_cid,
+                Some(notify_tx),
+            )
+            .await?;
+
+        let observer_arc = self.event_observer_arc();
+        let events_bg = events.clone();
+        tokio::spawn(async move {
+            while let Some((cid, alerts)) = notify_rx.recv().await {
+                let ev = CoreEvent::RuntimeSecurityAlertsBatch {
+                    cluster_id: cid,
+                    alerts,
+                };
+                if let Ok(obs_guard) = observer_arc.read()
+                    && let Some(obs) = obs_guard.as_ref()
+                {
+                    obs(&ev);
+                }
+                drop(events_bg.try_send(ev));
+            }
+        });
+
+        drop(
+            events
+                .send(CoreEvent::FalcoWebhookStatusUpdated(state))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_stop_falco_webhook_receiver(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state = self.falco_webhook().stop_async().await;
+        drop(
+            events
+                .send(CoreEvent::FalcoWebhookStatusUpdated(state))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_federation(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let mut snap = self.snapshot_or_empty(&cluster_id);
+        if let Ok(session) = self.pool.session(&cluster_id)
+            && let Ok(fed_raw) =
+                fetch_federation_resources(&session.client, namespace.as_deref()).await
+        {
+            merge_raw_json_objects_into_snapshot(&mut snap, &cluster_id, fed_raw.all_objects());
+        }
+        let now_ms = current_epoch_ms();
+        let report = tokio::task::spawn_blocking(move || inspect_federation(&snap, now_ms))
+            .await
+            .map_err(|e| AppError::internal(format!("federation inspection task failed: {e}")))?;
+        drop(events.send(CoreEvent::FederationReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_render_template_preview(
+        &self,
+        req: TemplatePreviewRequest,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let catalog_entries = self.cached_catalog_entries();
+        let mut opts = LocalDriftOptions {
+            include_cluster_only: false,
+            ..LocalDriftOptions::default()
+        };
+        let mut target_k8s_version: Option<String> = None;
+        let mut live_manifests: Vec<Value> = Vec::new();
+        if let Some(ref cid) = req.cluster_id {
+            opts.scope = build_helm_cli_scope(
+                &cfg,
+                &catalog_entries,
+                cid,
+                req.namespace.as_deref().unwrap_or(""),
+            );
+            if let Some(ov) = cfg.kube_binary_overrides.get(cid) {
+                if let Some(ref helm) = ov.helm_path
+                    && !helm.trim().is_empty()
+                {
+                    opts.helm_binary = PathBuf::from(helm.trim());
+                }
+                if let Some(ref kubectl) = ov.kubectl_path
+                    && !kubectl.trim().is_empty()
+                {
+                    opts.kubectl_binary = PathBuf::from(kubectl.trim());
+                }
+            }
+            let snap = self.snapshot_or_empty(cid);
+            target_k8s_version = snap.server_version.clone();
+            if req.diff_against_live {
+                live_manifests = extract_all_snapshot_manifests(&snap, req.namespace.as_deref())
+                    .into_iter()
+                    .map(|v| SafetyGuard::redact_json_secrets(&v))
+                    .collect();
+            }
+        }
+
+        let mut output = render_template_preview(&req, &live_manifests, &opts)
+            .await
+            .map_err(|e| AppError::internal(format!("template preview failed: {e}")))?;
+
+        for doc in &mut output.documents {
+            doc.rendered_yaml = SafetyGuard::redact_yaml_secrets(&doc.rendered_yaml);
+        }
+        for drift in &mut output.drift_entries {
+            drift.local_yaml = SafetyGuard::redact_yaml_secrets(&drift.local_yaml);
+            if let Some(ref live) = drift.live_yaml {
+                drift.live_yaml = Some(SafetyGuard::redact_yaml_secrets(live));
+            }
+            drift.summary = SafetyGuard::redact_yaml_secrets(&drift.summary);
+        }
+
+        let source_kind = output.source_kind;
+        let source_path = output.source_path;
+        let documents = output.documents;
+        let drift_entries = output.drift_entries;
+        let source_files = output.source_files;
+        let cli_warnings = output.cli_warnings;
+        let now_ms = current_epoch_ms();
+
+        let report = tokio::task::spawn_blocking(move || {
+            let mut diagnostics = Vec::new();
+            match source_kind {
+                LocalManifestSourceKind::HelmChart => {
+                    diagnostics.extend(lint_helm_template_sources(
+                        &source_files,
+                        target_k8s_version.as_deref(),
+                    ));
+                }
+                LocalManifestSourceKind::Kustomize => {
+                    let existing_files: Vec<String> =
+                        source_files.iter().map(|(p, _)| p.clone()).collect();
+                    for (rel_path, content) in &source_files {
+                        let fname = Path::new(rel_path)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("");
+                        if matches!(
+                            fname,
+                            "kustomization.yaml" | "kustomization.yml" | "Kustomization"
+                        ) {
+                            diagnostics.extend(lint_kustomization_yaml(
+                                rel_path,
+                                content,
+                                &existing_files,
+                            ));
+                        }
+                    }
+                }
+                LocalManifestSourceKind::RawYaml => {}
+            }
+            diagnostics.extend(lint_rendered_manifests(
+                &documents,
+                target_k8s_version.as_deref(),
+            ));
+
+            TemplatePreviewReport {
+                source_kind,
+                source_path,
+                documents,
+                drift_entries,
+                diagnostics,
+                cli_warnings,
+                rendered_at_epoch_ms: now_ms,
+            }
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("template lint task failed: {e}")))?;
+
+        drop(events.send(CoreEvent::TemplatePreviewReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_install_wasm_extension(
+        &self,
+        spec: WasmExtensionInstallSpec,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let mut cfg = self.config();
+        let (cfg, extensions) = tokio::task::spawn_blocking(move || {
+            let exts = install_wasm_extension(&paths, &mut cfg, &spec)?;
+            Ok::<_, AppError>((cfg, exts))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("install_wasm_extension task failed: {e}")))??;
+        self.replace_in_memory_config(cfg);
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_set_wasm_extension_enabled(
+        &self,
+        extension_id: String,
+        enabled: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let mut cfg = self.config();
+        let (cfg, extensions) = tokio::task::spawn_blocking(move || {
+            let exts = set_wasm_extension_enabled(&paths, &mut cfg, &extension_id, enabled)?;
+            Ok::<_, AppError>((cfg, exts))
+        })
+        .await
+        .map_err(|e| {
+            AppError::internal(format!("set_wasm_extension_enabled task failed: {e}"))
+        })??;
+        self.replace_in_memory_config(cfg);
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_remove_wasm_extension(
+        &self,
+        extension_id: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let mut cfg = self.config();
+        let (cfg, extensions) = tokio::task::spawn_blocking(move || {
+            let exts = remove_wasm_extension(&paths, &mut cfg, &extension_id)?;
+            Ok::<_, AppError>((cfg, exts))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("remove_wasm_extension task failed: {e}")))??;
+        self.replace_in_memory_config(cfg);
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_dispatch_wasm_extension_readonly(
+        &self,
+        req: WasmHostDispatchRequest,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let cfg = self.config();
+        let result = tokio::task::spawn_blocking(move || {
+            dispatch_wasm_extension_readonly(&paths, &cfg, &req)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("wasm dispatch task failed: {e}")))??;
+        drop(events.send(CoreEvent::WasmHostDispatchReady(result)).await);
+        Ok(())
+    }
 }
 
-fn resolve_kind_ref_for_manifest(
+fn normalize_policy_pack_id<'a>(pack_id: &'a str, builtin_id: &'a str) -> &'a str {
+    let trimmed = pack_id.trim();
+    if trimmed.is_empty()
+        || trimmed == "default"
+        || trimmed == "default-guardrails"
+        || trimmed == builtin_id
+    {
+        builtin_id
+    } else {
+        trimmed
+    }
+}
+
+fn parse_external_prom_client_cert(
+    raw_secret: Option<&str>,
+) -> Option<ExternalPrometheusClientCert> {
+    let raw = raw_secret?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = serde_json::from_str::<Value>(raw)
+        && let (Some(cert), Some(key)) = (
+            parsed.get("cert_pem").and_then(Value::as_str),
+            parsed.get("key_pem").and_then(Value::as_str),
+        )
+    {
+        return Some(ExternalPrometheusClientCert {
+            cert_pem: cert.as_bytes().to_vec(),
+            key_pem: key.as_bytes().to_vec(),
+        });
+    }
+    if let (Some(cert_start), Some(key_start)) = (
+        raw.find("-----BEGIN CERTIFICATE-----"),
+        raw.find("-----BEGIN ")
+            .and_then(|_| raw.find("PRIVATE KEY-----"))
+            .and_then(|end| raw[..end].rfind("-----BEGIN ")),
+    ) {
+        let (cert_part, key_part) = if cert_start < key_start {
+            (&raw[cert_start..key_start], &raw[key_start..])
+        } else {
+            (&raw[cert_start..], &raw[key_start..cert_start])
+        };
+        return Some(ExternalPrometheusClientCert {
+            cert_pem: cert_part.trim().as_bytes().to_vec(),
+            key_pem: key_part.trim().as_bytes().to_vec(),
+        });
+    }
+    if let Some((cert_path, key_path)) = raw.split_once("::")
+        && let (Ok(cert_pem), Ok(key_pem)) = (
+            std::fs::read(cert_path.trim()),
+            std::fs::read(key_path.trim()),
+        )
+    {
+        return Some(ExternalPrometheusClientCert { cert_pem, key_pem });
+    }
+    None
+}
+
+fn build_node_patch_after_yaml(
+    before_yaml: &str,
+    _cluster_id: &ClusterId,
+    node_name: &str,
+    patch: &NodeTaintLabelPatch,
+) -> String {
+    let mut parsed = parse_drift_yaml_documents(before_yaml)
+        .ok()
+        .and_then(|mut docs| (!docs.is_empty()).then(|| docs.remove(0)))
+        .unwrap_or_else(|| {
+            json!({
+                "metadata": { "name": node_name, "labels": {} },
+                "spec": { "taints": [] }
+            })
+        });
+    if let Some(labels) = parsed
+        .pointer_mut("/metadata/labels")
+        .and_then(Value::as_object_mut)
+    {
+        for rem in &patch.remove_labels {
+            labels.remove(rem);
+        }
+        for (k, v) in &patch.add_labels {
+            labels.insert(k.clone(), Value::String(v.clone()));
+        }
+    }
+    if let Some(taints) = parsed
+        .pointer_mut("/spec/taints")
+        .and_then(Value::as_array_mut)
+    {
+        taints.retain(|t| {
+            t.get("key")
+                .and_then(Value::as_str)
+                .is_none_or(|k| !patch.remove_taint_keys.iter().any(|r| r == k))
+        });
+        for taint in &patch.add_taints {
+            taints.push(json!({
+                "key": taint.key,
+                "value": taint.value,
+                "effect": taint.effect,
+            }));
+        }
+    }
+    json_to_yaml(&parsed).unwrap_or_else(|_| before_yaml.to_owned())
+}
+
+fn merge_raw_json_objects_into_snapshot(
+    snapshot: &mut ClusterSnapshot,
+    cluster_id: &ClusterId,
+    objects: Vec<Value>,
+) {
+    for obj in objects {
+        let Some(api_version) = obj.get("apiVersion").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(kind_name) = obj.get("kind").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(name) = obj.pointer("/metadata/name").and_then(Value::as_str) else {
+            continue;
+        };
+        let namespace = obj
+            .pointer("/metadata/namespace")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let uid = obj
+            .pointer("/metadata/uid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ResourceUid::from)
+            .unwrap_or_else(|| {
+                ResourceUid::from(format!(
+                    "{api_version}/{kind_name}/{}/{name}",
+                    namespace.as_deref().unwrap_or("_cluster")
+                ))
+            });
+        let (group, version) = match api_version.split_once('/') {
+            Some((g, v)) => (g.to_owned(), v.to_owned()),
+            None => (String::new(), api_version.to_owned()),
+        };
+        let kind_ref = ResourceKindRef {
+            group,
+            version,
+            kind: kind_name.to_owned(),
+            plural: format!("{}s", kind_name.to_ascii_lowercase()),
+            namespaced: namespace.is_some(),
+            short_names: Vec::new(),
+            category: ResourceCategory::Custom,
+        };
+        let canonical = kind_ref.canonical_key();
+        let labels: BTreeMap<String, String> = obj
+            .pointer("/metadata/labels")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let annotations: BTreeMap<String, String> = obj
+            .pointer("/metadata/annotations")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rec = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cluster_id.clone(),
+                kind: kind_ref,
+                namespace: namespace.clone(),
+                name: name.to_owned(),
+                uid,
+            },
+            labels,
+            annotations,
+            summary_json: Some(obj),
+            ..ResourceRecord::default()
+        };
+        let list = snapshot.resources_by_kind.entry(canonical).or_default();
+        if let Some(existing) = list
+            .iter_mut()
+            .find(|r| r.key.name == rec.key.name && r.key.namespace == rec.key.namespace)
+        {
+            *existing = rec;
+        } else {
+            list.push(rec);
+        }
+    }
+}
+
+pub(crate) fn resolve_kind_ref_for_manifest(
     discovered: &[ResourceKindRef],
     api_version: &str,
     kind: &str,

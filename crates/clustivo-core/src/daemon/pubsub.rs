@@ -32,6 +32,7 @@ pub const fn is_retained_topic(topic: DaemonTopic) -> bool {
             | DaemonTopic::PortForwards
             | DaemonTopic::McpStatus
             | DaemonTopic::BreakGlassState
+            | DaemonTopic::WebServerStatus
     )
 }
 
@@ -276,6 +277,17 @@ impl DaemonEventBus {
             }
             CoreEvent::BreakGlassStateUpdated(states) => {
                 self.publish(DaemonPushPayload::BreakGlassState(states.clone()));
+                1
+            }
+            CoreEvent::WebServerStatusUpdated(state) => {
+                self.publish(DaemonPushPayload::WebServerStatus(state.clone()));
+                1
+            }
+            CoreEvent::RuntimeSecurityAlertsBatch { cluster_id, alerts } => {
+                self.publish(DaemonPushPayload::RuntimeSecurityAlerts {
+                    cluster_id: cluster_id.clone(),
+                    alerts: alerts.clone(),
+                });
                 1
             }
             _ => 0,

@@ -108,8 +108,9 @@ impl ServerState {
     }
 
     fn status_info(&self) -> DaemonStatusInfo {
-        let (connected_clusters, active_port_forwards, active_ssh_tunnels, mcp_running) =
+        let (connected_clusters, active_port_forwards, _backend_ssh, mcp_running) =
             self.backend.daemon_runtime_metrics();
+        let active_ssh_tunnels = self.backend.pool().active_ssh_tunnel_count();
         let cfg = self.backend.config();
         DaemonStatusInfo {
             running: true,
@@ -1020,6 +1021,8 @@ async fn handle_client_connection(
                                 | CoreCommand::StopPortForward { .. }
                                 | CoreCommand::StartMcpServer
                                 | CoreCommand::StopMcpServer
+                                | CoreCommand::StartWebServer(_)
+                                | CoreCommand::StopWebServer
                                 | CoreCommand::SaveConfig(_)
                         );
                         let active_guard = ActiveCommandDropGuard::acquire(

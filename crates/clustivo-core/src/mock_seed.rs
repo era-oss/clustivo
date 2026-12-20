@@ -4,17 +4,25 @@
 use std::collections::BTreeMap;
 
 use clustivo_types::{
-    AppConfig, CapacityRow, CapacityRowLevel, ClusterCatalogEntry, ClusterConnectionState,
-    ClusterEnvironment, ClusterId, ClusterUserSettings, ControlPlaneComponent,
-    ControlPlaneComponentStatus, ControlPlaneHealth, DerivedPodHealth, HealthLevel,
-    HelmHookSummary, HelmReleaseDetail, HelmReleaseSummary, HelmStorageDriver, MetricPoint,
-    MetricUnit, MetricsSeries, MetricsSourceKind, ObjectKey, PodStateBreakdown, PodTriageCard,
-    PodTriageCause, RbacBindingEntry, RbacEffectiveSummary, RbacRuleEntry, RbacSubjectKind,
-    RbacSubjectNode, RbacSubjectTree, ReachabilityCell, ReachabilityMatrix, ReachabilityVerdict,
-    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, SanitizerFinding,
-    SanitizerReport, SanitizerSeverity,
+    AppConfig, CapacityRow, CapacityRowLevel, CapiClusterSummary, CapiInventoryReport,
+    CapiMachineRow, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
+    ClusterUserSettings, ControlPlaneComponent, ControlPlaneComponentStatus, ControlPlaneHealth,
+    DerivedPodHealth, FederatedMemberCluster, FederationBindingRow, FederationControllerKind,
+    FederationReport, HealthLevel, HelmHookSummary, HelmReleaseDetail, HelmReleaseSummary,
+    HelmStorageDriver, HubbleFlowRecord, HubbleL7Protocol, HubbleVerdict, IdpDeepLinkCard,
+    MetricPoint, MetricUnit, MetricsSeries, MetricsSourceKind, ObjectKey, OptimizationCategory,
+    OptimizationProposal, PipelineEngineKind, PipelineHubReport, PipelineRunSummary,
+    PipelineStepSpan, PodStateBreakdown, PodTriageCard, PodTriageCause, PolicyReportFinding,
+    PolicyReportResult, PolicyReportSummary, RbacBindingEntry, RbacEffectiveSummary, RbacRuleEntry,
+    RbacSubjectKind, RbacSubjectNode, RbacSubjectTree, ReachabilityCell, ReachabilityMatrix,
+    ReachabilityVerdict, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    RuntimeAlertCategory, RuntimeSecurityAlert, RuntimeSecuritySource, SanitizerFinding,
+    SanitizerReport, SanitizerSeverity, SecuritySeverity, TeamSyncSpaceSummary,
+    TetragonPolicySummary, WasmExtensionSummary,
 };
 use serde_json::json;
+
+use crate::wasm_abi::CLUSTIVO_WASM_ABI_VERSION;
 
 pub const PROD_CLUSTER_ID: &str = "prod-us-east-eks";
 pub const STAGING_CLUSTER_ID: &str = "staging-eu-west-gke";
@@ -704,7 +712,21 @@ fn make_pod(
                 "serviceAccountName": format!("{app}-sa"),
                 "containers": [{
                     "name": app,
-                    "image": format!("ghcr.io/clustivo/{app}:v4.19.0")
+                    "image": format!("ghcr.io/clustivo/{app}:v4.19.0"),
+                    "resources": {
+                        "requests": {
+                            "cpu": format!("{cpu_req}m"),
+                            "memory": format!("{}Mi", (mem_req / MIB).max(16))
+                        },
+                        "limits": {
+                            "cpu": format!("{cpu_lim}m"),
+                            "memory": format!("{}Mi", (mem_lim / MIB).max(32))
+                        }
+                    },
+                    "resizePolicy": [
+                        { "resourceName": "cpu", "restartPolicy": "NotRequired" },
+                        { "resourceName": "memory", "restartPolicy": "RestartContainer" }
+                    ]
                 }],
                 "volumes": volumes
             },
@@ -996,7 +1018,20 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     "apiVersion": "apps/v1",
                     "kind": "Deployment",
                     "metadata": { "name": name, "namespace": ns, "uid": uid },
-                    "spec": { "replicas": ratio.1, "selector": { "matchLabels": { "app": name } } },
+                    "spec": {
+                        "replicas": ratio.1,
+                        "selector": { "matchLabels": { "app": name } },
+                        "template": {
+                            "metadata": { "labels": { "app": name } },
+                            "spec": {
+                                "serviceAccountName": format!("{name}-sa"),
+                                "containers": [{
+                                    "name": name,
+                                    "image": format!("ghcr.io/clustivo/{name}:v4.19.0")
+                                }]
+                            }
+                        }
+                    },
                     "status": { "readyReplicas": ratio.0, "replicas": ratio.1 }
                 })),
                 ..ResourceRecord::default()
@@ -1955,6 +1990,17 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                     ("PORTS", port),
                     ("ENDPOINTS", endpoints),
                 ]),
+                summary_json: Some(json!({
+                    "apiVersion": "v1",
+                    "kind": "Service",
+                    "metadata": { "name": name, "namespace": ns, "uid": uid, "labels": { "app": name } },
+                    "spec": {
+                        "type": svc_type,
+                        "selector": {
+                            "app": if name == "checkout-svc" { "checkout-api" } else { name }
+                        }
+                    }
+                })),
                 ..ResourceRecord::default()
             },
         );
@@ -1998,6 +2044,29 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 status_phase: "Ready".to_owned(),
                 health: HealthLevel::Healthy,
                 extra_columns: extra(&[("HOSTS", host), ("CLASS", "nginx")]),
+                summary_json: Some(json!({
+                    "apiVersion": "networking.k8s.io/v1",
+                    "kind": "Ingress",
+                    "metadata": { "name": name, "namespace": ns, "uid": uid },
+                    "spec": {
+                        "ingressClassName": "nginx",
+                        "rules": [{
+                            "host": host,
+                            "http": {
+                                "paths": [{
+                                    "path": "/",
+                                    "pathType": "Prefix",
+                                    "backend": {
+                                        "service": {
+                                            "name": if name == "api-ingress" { "checkout-svc" } else { "web-frontend" },
+                                            "port": { "number": if name == "api-ingress" { 8080 } else { 80 } }
+                                        }
+                                    }
+                                }]
+                            }
+                        }]
+                    }
+                })),
                 ..ResourceRecord::default()
             },
         );
@@ -2108,13 +2177,26 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
         },
     );
 
-    // ConfigMaps
-    for (ns, name, uid) in [
-        ("payments", "checkout-config", "prod-cm-co"),
-        ("default", "web-config", "prod-cm-web"),
-        ("monitoring", "grafana-dashboards", "prod-cm-graf"),
-        ("kube-system", "coredns", "prod-cm-dns"),
+    // ConfigMaps (active + seeded orphan + kor/used kept resource for F-20.2)
+    for (ns, name, uid, extra_annos) in [
+        ("payments", "checkout-config", "prod-cm-co", &[][..]),
+        ("default", "web-config", "prod-cm-web", &[][..]),
+        ("monitoring", "grafana-dashboards", "prod-cm-graf", &[][..]),
+        ("kube-system", "coredns", "prod-cm-dns", &[][..]),
+        (
+            "payments",
+            "legacy-checkout-v1-config",
+            "prod-cm-orphan-1",
+            &[][..],
+        ),
+        (
+            "default",
+            "shared-banner-config",
+            "prod-cm-kept-1",
+            &[("kor/used", "true")][..],
+        ),
     ] {
+        let annos = labels(extra_annos);
         push_rec(
             &mut r,
             ResourceRecord {
@@ -2135,13 +2217,19 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 ),
                 resource_version: "4000".to_owned(),
                 created_at_epoch_ms: now - 30 * DAY,
+                annotations: annos.clone(),
                 status_phase: "Active".to_owned(),
                 health: HealthLevel::Healthy,
                 extra_columns: extra(&[("DATA", "3")]),
                 summary_json: Some(json!({
                     "apiVersion": "v1",
                     "kind": "ConfigMap",
-                    "metadata": { "name": name, "namespace": ns, "uid": uid },
+                    "metadata": {
+                        "name": name,
+                        "namespace": ns,
+                        "uid": uid,
+                        "annotations": annos
+                    },
                     "data": { "LOG_LEVEL": "info", "ENVIRONMENT": "production", "TIMEOUT_MS": "2500" }
                 })),
                 ..ResourceRecord::default()
@@ -2237,8 +2325,8 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
         );
     }
 
-    // PVCs & StorageClasses
-    for (ns, name, uid, phase, health, cap, sc) in [
+    // PVCs & StorageClasses (incl. unused PVC for F-20.2 Orphan Sweeper + VAC metadata for F-20.5/F-20.7)
+    for (ns, name, uid, phase, health, cap, sc, vac) in [
         (
             "payments",
             "pg-data-0",
@@ -2247,6 +2335,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
             HealthLevel::Healthy,
             "200Gi",
             "io2-prod",
+            Some("gold-iops"),
         ),
         (
             "monitoring",
@@ -2256,6 +2345,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
             HealthLevel::Healthy,
             "500Gi",
             "gp3",
+            None,
         ),
         (
             "default",
@@ -2265,8 +2355,29 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
             HealthLevel::Pending,
             "100Gi",
             "gp3",
+            None,
+        ),
+        (
+            "payments",
+            "archived-ledger-2025",
+            "prod-pvc-orphan-1",
+            "Bound",
+            HealthLevel::Warning,
+            "50Gi",
+            "gp3",
+            None,
         ),
     ] {
+        let mut spec_obj = serde_json::Map::new();
+        spec_obj.insert("storageClassName".to_owned(), json!(sc));
+        spec_obj.insert("accessModes".to_owned(), json!(["ReadWriteOnce"]));
+        spec_obj.insert(
+            "resources".to_owned(),
+            json!({ "requests": { "storage": cap } }),
+        );
+        if let Some(vac_name) = vac {
+            spec_obj.insert("volumeAttributesClassName".to_owned(), json!(vac_name));
+        }
         push_rec(
             &mut r,
             ResourceRecord {
@@ -2290,6 +2401,16 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 status_phase: phase.to_owned(),
                 health,
                 extra_columns: extra(&[("CAPACITY", cap), ("STORAGECLASS", sc), ("ACCESS", "RWO")]),
+                summary_json: Some(json!({
+                    "apiVersion": "v1",
+                    "kind": "PersistentVolumeClaim",
+                    "metadata": { "name": name, "namespace": ns, "uid": uid },
+                    "spec": serde_json::Value::Object(spec_obj),
+                    "status": {
+                        "phase": phase,
+                        "capacity": { "storage": cap }
+                    }
+                })),
                 ..ResourceRecord::default()
             },
         );
@@ -2325,6 +2446,13 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
                 },
                 health: HealthLevel::Healthy,
                 extra_columns: extra(&[("PROVISIONER", "ebs.csi.aws.com"), ("EXPAND", "true")]),
+                summary_json: Some(json!({
+                    "apiVersion": "storage.k8s.io/v1",
+                    "kind": "StorageClass",
+                    "metadata": { "name": name, "uid": uid },
+                    "provisioner": "ebs.csi.aws.com",
+                    "allowVolumeExpansion": true
+                })),
                 ..ResourceRecord::default()
             },
         );
@@ -3522,6 +3650,152 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
         },
     );
 
+    // Seeded orphaned ConfigMap, unused PVC, kept ConfigMap, and StorageClass for staging F-20 tests
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "ConfigMap",
+                    "configmaps",
+                    true,
+                    &["cm"],
+                    ResourceCategory::Config,
+                ),
+                Some("default"),
+                "legacy-feature-flags",
+                "stg-cm-orphan-1",
+            ),
+            resource_version: "231".to_owned(),
+            created_at_epoch_ms: now - 12 * DAY,
+            status_phase: "Active".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": "legacy-feature-flags", "namespace": "default", "uid": "stg-cm-orphan-1" },
+                "data": { "ENABLE_V1": "false" }
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "ConfigMap",
+                    "configmaps",
+                    true,
+                    &["cm"],
+                    ResourceCategory::Config,
+                ),
+                Some("default"),
+                "preserved-defaults",
+                "stg-cm-kept-1",
+            ),
+            resource_version: "232".to_owned(),
+            created_at_epoch_ms: now - 12 * DAY,
+            annotations: labels(&[("kor/used", "true")]),
+            status_phase: "Active".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "preserved-defaults",
+                    "namespace": "default",
+                    "uid": "stg-cm-kept-1",
+                    "annotations": { "kor/used": "true" }
+                },
+                "data": { "KEEP": "true" }
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "PersistentVolumeClaim",
+                    "persistentvolumeclaims",
+                    true,
+                    &["pvc"],
+                    ResourceCategory::Storage,
+                ),
+                Some("payments"),
+                "stale-cache-pvc",
+                "stg-pvc-orphan-1",
+            ),
+            resource_version: "233".to_owned(),
+            created_at_epoch_ms: now - 9 * DAY,
+            status_phase: "Bound".to_owned(),
+            health: HealthLevel::Warning,
+            extra_columns: extra(&[
+                ("CAPACITY", "20Gi"),
+                ("STORAGECLASS", "standard-rwo"),
+                ("ACCESS", "RWO"),
+            ]),
+            summary_json: Some(json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": { "name": "stale-cache-pvc", "namespace": "payments", "uid": "stg-pvc-orphan-1" },
+                "spec": {
+                    "storageClassName": "standard-rwo",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": { "requests": { "storage": "20Gi" } }
+                },
+                "status": {
+                    "phase": "Bound",
+                    "capacity": { "storage": "20Gi" }
+                }
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "storage.k8s.io",
+                    "v1",
+                    "StorageClass",
+                    "storageclasses",
+                    false,
+                    &["sc"],
+                    ResourceCategory::Storage,
+                ),
+                None,
+                "standard-rwo",
+                "stg-sc-std",
+            ),
+            resource_version: "234".to_owned(),
+            created_at_epoch_ms: now - 40 * DAY,
+            status_phase: "Default".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": { "name": "standard-rwo", "uid": "stg-sc-std" },
+                "provisioner": "pd.csi.storage.gke.io",
+                "allowVolumeExpansion": true
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+
     let mut helm_revisions = BTreeMap::new();
     for rev in 1..=2_u32 {
         helm_revisions.insert(
@@ -3888,6 +4162,152 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
         },
     );
 
+    // Seeded orphaned ConfigMap, unused PVC, and kor/used kept ConfigMap for dev F-20 tests
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "ConfigMap",
+                    "configmaps",
+                    true,
+                    &["cm"],
+                    ResourceCategory::Config,
+                ),
+                Some("sandbox"),
+                "unused-sandbox-config",
+                "dev-cm-orphan-1",
+            ),
+            resource_version: "32".to_owned(),
+            created_at_epoch_ms: now - 2 * DAY,
+            status_phase: "Active".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": { "name": "unused-sandbox-config", "namespace": "sandbox", "uid": "dev-cm-orphan-1" },
+                "data": { "DEBUG": "true" }
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "ConfigMap",
+                    "configmaps",
+                    true,
+                    &["cm"],
+                    ResourceCategory::Config,
+                ),
+                Some("default"),
+                "kept-dev-defaults",
+                "dev-cm-kept-1",
+            ),
+            resource_version: "33".to_owned(),
+            created_at_epoch_ms: now - 2 * DAY,
+            annotations: labels(&[("kor/used", "true")]),
+            status_phase: "Active".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(json!({
+                "apiVersion": "v1",
+                "kind": "ConfigMap",
+                "metadata": {
+                    "name": "kept-dev-defaults",
+                    "namespace": "default",
+                    "uid": "dev-cm-kept-1",
+                    "annotations": { "kor/used": "true" }
+                },
+                "data": { "KEEP": "true" }
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "",
+                    "v1",
+                    "PersistentVolumeClaim",
+                    "persistentvolumeclaims",
+                    true,
+                    &["pvc"],
+                    ResourceCategory::Storage,
+                ),
+                Some("sandbox"),
+                "dev-scratch-pvc",
+                "dev-pvc-orphan-1",
+            ),
+            resource_version: "34".to_owned(),
+            created_at_epoch_ms: now - 2 * DAY,
+            status_phase: "Bound".to_owned(),
+            health: HealthLevel::Healthy,
+            extra_columns: extra(&[
+                ("CAPACITY", "10Gi"),
+                ("STORAGECLASS", "local-path"),
+                ("ACCESS", "RWO"),
+            ]),
+            summary_json: Some(json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": { "name": "dev-scratch-pvc", "namespace": "sandbox", "uid": "dev-pvc-orphan-1" },
+                "spec": {
+                    "storageClassName": "local-path",
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": { "requests": { "storage": "10Gi" } }
+                },
+                "status": {
+                    "phase": "Bound",
+                    "capacity": { "storage": "10Gi" }
+                }
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+    push_rec(
+        &mut r,
+        ResourceRecord {
+            key: key_for(
+                &cid,
+                kind(
+                    "storage.k8s.io",
+                    "v1",
+                    "StorageClass",
+                    "storageclasses",
+                    false,
+                    &["sc"],
+                    ResourceCategory::Storage,
+                ),
+                None,
+                "local-path",
+                "dev-sc-local",
+            ),
+            resource_version: "35".to_owned(),
+            created_at_epoch_ms: now - 7 * DAY,
+            status_phase: "Default".to_owned(),
+            health: HealthLevel::Healthy,
+            summary_json: Some(json!({
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": { "name": "local-path", "uid": "dev-sc-local" },
+                "provisioner": "rancher.io/local-path",
+                "allowVolumeExpansion": true
+            })),
+            ..ResourceRecord::default()
+        },
+    );
+
     let mut helm_revisions = BTreeMap::new();
     helm_revisions.insert(
         ("default".to_owned(), "demo-api".to_owned(), 1),
@@ -4053,4 +4473,1072 @@ fn build_metrics_series(now: i64, cpu_base: f64, mem_base: f64) -> Vec<MetricsSe
             points: mem_pts,
         },
     ]
+}
+
+// ============================================================================
+// F-20 & F-23 Rich Deterministic Offline Seed Builders
+// ============================================================================
+
+/// Deterministic encrypted team sync spaces seeded for offline `--demo` & layout audits (`F-23.1`).
+#[must_use]
+pub(crate) fn seed_mock_team_sync_spaces(now_epoch_ms: i64) -> Vec<TeamSyncSpaceSummary> {
+    vec![
+        TeamSyncSpaceSummary {
+            space_id: "platform-sre".to_owned(),
+            space_name: "Platform SRE Core".to_owned(),
+            local_revision: 4,
+            remote_revision: 4,
+            remote_sha256: "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0"
+                .to_owned(),
+            updated_at_epoch_ms: now_epoch_ms.saturating_sub(15 * MIN),
+            has_conflict: false,
+            diff_summary: vec!["In sync with encrypted bundle rev 4".to_owned()],
+        },
+        TeamSyncSpaceSummary {
+            space_id: "payments-oncall".to_owned(),
+            space_name: "Payments On-Call Views".to_owned(),
+            local_revision: 2,
+            remote_revision: 3,
+            remote_sha256: "f0e1d2c3b4a5968778695a4b3c2d1e0ffedcba9876543210fedcba9876543210"
+                .to_owned(),
+            updated_at_epoch_ms: now_epoch_ms.saturating_sub(4 * MIN),
+            has_conflict: true,
+            diff_summary: vec![
+                "aliases (+2 added on remote)".to_owned(),
+                "promql_snippets (1 updated)".to_owned(),
+            ],
+        },
+    ]
+}
+
+/// Deterministic built-in valid ABI v1 WASM extensions seeded for offline mock mode (`F-23.10`).
+#[must_use]
+pub(crate) fn seed_mock_wasm_extensions() -> Vec<WasmExtensionSummary> {
+    vec![
+        WasmExtensionSummary {
+            id: "pod-slo-columns".to_owned(),
+            name: "Pod SLO Burn-Rate Columns".to_owned(),
+            version: "1.2.0".to_owned(),
+            abi_version: CLUSTIVO_WASM_ABI_VERSION,
+            description: "Adds read-only SLO error-budget burn-rate columns to Pod tables."
+                .to_owned(),
+            author: Some("Clustivo Community".to_owned()),
+            capabilities: vec!["read_resources".to_owned(), "custom_column".to_owned()],
+            entrypoint_wasm: "pod_slo_columns.wasm".to_owned(),
+            wasm_bytes: 48_128,
+            valid: true,
+            error: None,
+            sha256_hex: "111122223333444455556666777788889999aaaabbbbccccddddeeeeffff0001"
+                .to_owned(),
+            enabled: true,
+            signature_verified: true,
+            has_abi_v1_descriptor: true,
+        },
+        WasmExtensionSummary {
+            id: "cost-efficiency-rules".to_owned(),
+            name: "FinOps Efficiency Sanitizer".to_owned(),
+            version: "0.9.4".to_owned(),
+            abi_version: CLUSTIVO_WASM_ABI_VERSION,
+            description:
+                "Flags overprovisioned GPU/memory requests inside the local Cluster Sanitizer."
+                    .to_owned(),
+            author: Some("Clustivo Community".to_owned()),
+            capabilities: vec![
+                "read_resources".to_owned(),
+                "read_metrics".to_owned(),
+                "sanitizer_rule".to_owned(),
+            ],
+            entrypoint_wasm: "cost_rules.wasm".to_owned(),
+            wasm_bytes: 61_440,
+            valid: true,
+            error: None,
+            sha256_hex: "aaaa22223333444455556666777788889999aaaabbbbccccddddeeeeffff0002"
+                .to_owned(),
+            enabled: true,
+            signature_verified: true,
+            has_abi_v1_descriptor: true,
+        },
+    ]
+}
+
+/// Deterministic Kyverno / Trivy / Gatekeeper policy report findings (`F-20.3`).
+#[must_use]
+pub(crate) fn seed_mock_policy_reports(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+    now_epoch_ms: i64,
+) -> PolicyReportSummary {
+    let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+    let mut findings = vec![
+        PolicyReportFinding {
+            report_name: "polr-ns-payments".to_owned(),
+            policy: "disallow-privileged-containers".to_owned(),
+            rule: "privileged-containers".to_owned(),
+            source: "kyverno".to_owned(),
+            category: "Pod Security Standards (Baseline)".to_owned(),
+            severity: SecuritySeverity::High,
+            result: PolicyReportResult::Fail,
+            message:
+                "Container `checkout-api` must set securityContext.allowPrivilegeEscalation=false"
+                    .to_owned(),
+            target: Some(key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("payments"),
+                "checkout-api",
+                "prod-dep-checkout",
+            )),
+            timestamp_epoch_ms: Some(now_epoch_ms.saturating_sub(12 * MIN)),
+        },
+        PolicyReportFinding {
+            report_name: "polr-ns-payments".to_owned(),
+            policy: "require-run-as-nonroot".to_owned(),
+            rule: "run-as-non-root".to_owned(),
+            source: "kyverno".to_owned(),
+            category: "Pod Security Standards (Restricted)".to_owned(),
+            severity: SecuritySeverity::Low,
+            result: PolicyReportResult::Pass,
+            message: "All containers enforce runAsNonRoot: true".to_owned(),
+            target: Some(key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("payments"),
+                "billing-worker",
+                "prod-dep-billing",
+            )),
+            timestamp_epoch_ms: Some(now_epoch_ms.saturating_sub(18 * MIN)),
+        },
+        PolicyReportFinding {
+            report_name: "trivy-config-audit-default".to_owned(),
+            policy: "KSV014".to_owned(),
+            rule: "root-file-system-not-read-only".to_owned(),
+            source: "trivy".to_owned(),
+            category: "Kubernetes Security Checklist".to_owned(),
+            severity: SecuritySeverity::Medium,
+            result: PolicyReportResult::Warn,
+            message: "Container `web-frontend` should mount root filesystem as read-only"
+                .to_owned(),
+            target: Some(key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("default"),
+                "web-frontend",
+                "prod-dep-web",
+            )),
+            timestamp_epoch_ms: Some(now_epoch_ms.saturating_sub(25 * MIN)),
+        },
+        PolicyReportFinding {
+            report_name: "gatekeeper-k8srequiredlabels".to_owned(),
+            policy: "K8sRequiredLabels".to_owned(),
+            rule: "must-have-owner-label".to_owned(),
+            source: "gatekeeper".to_owned(),
+            category: "Governance".to_owned(),
+            severity: SecuritySeverity::Medium,
+            result: PolicyReportResult::Fail,
+            message: "Deployment `default/search-indexer` missing required label `team/owner`"
+                .to_owned(),
+            target: Some(key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("default"),
+                "search-indexer",
+                "prod-dep-search",
+            )),
+            timestamp_epoch_ms: Some(now_epoch_ms.saturating_sub(30 * MIN)),
+        },
+        PolicyReportFinding {
+            report_name: "cpolr-cluster-baseline".to_owned(),
+            policy: "restrict-host-namespaces".to_owned(),
+            rule: "host-namespaces".to_owned(),
+            source: "kyverno".to_owned(),
+            category: "Pod Security Standards (Baseline)".to_owned(),
+            severity: SecuritySeverity::Low,
+            result: PolicyReportResult::Pass,
+            message: "Cluster workloads do not share host PID, IPC, or Network namespaces"
+                .to_owned(),
+            target: None,
+            timestamp_epoch_ms: Some(now_epoch_ms.saturating_sub(45 * MIN)),
+        },
+    ];
+
+    if let Some(ns) = ns_filter {
+        findings.retain(|f| {
+            f.target
+                .as_ref()
+                .and_then(|k| k.namespace.as_deref())
+                .is_none_or(|target_ns| target_ns == ns)
+        });
+    }
+
+    let mut pass_count = 0_usize;
+    let mut fail_count = 0_usize;
+    let mut warn_count = 0_usize;
+    let mut error_count = 0_usize;
+    let mut skip_count = 0_usize;
+    for f in &findings {
+        match f.result {
+            PolicyReportResult::Pass => pass_count += 1,
+            PolicyReportResult::Fail => fail_count += 1,
+            PolicyReportResult::Warn => warn_count += 1,
+            PolicyReportResult::Error => error_count += 1,
+            PolicyReportResult::Skip => skip_count += 1,
+        }
+    }
+
+    PolicyReportSummary {
+        cluster_id: cluster_id.clone(),
+        pass_count,
+        fail_count,
+        warn_count,
+        error_count,
+        skip_count,
+        findings,
+        detected_sources: vec![
+            "kyverno".to_owned(),
+            "trivy".to_owned(),
+            "gatekeeper".to_owned(),
+        ],
+        scanned_at_epoch_ms: now_epoch_ms,
+    }
+}
+
+/// Deterministic Falco & Tetragon runtime security alerts seeded per mock cluster (`F-23.8`).
+///
+/// Targets live seeded pods (e.g. `payments/checkout-api-7f9b8c-c3`) so `AnalyzeAttackPaths`
+/// surfaces genuine `AttackPathRiskTag::ActiveRuntimeAlert` score boosts offline.
+#[must_use]
+pub(crate) fn seed_mock_runtime_alerts(
+    now_epoch_ms: i64,
+) -> BTreeMap<ClusterId, Vec<RuntimeSecurityAlert>> {
+    let mut by_cluster = BTreeMap::new();
+
+    let prod_id = ClusterId::from(PROD_CLUSTER_ID);
+    by_cluster.insert(
+        prod_id.clone(),
+        vec![
+            RuntimeSecurityAlert {
+                id: "falco-prod-shell-1".to_owned(),
+                cluster_id: prod_id.clone(),
+                source: RuntimeSecuritySource::FalcoPodLogs,
+                category: RuntimeAlertCategory::UnexpectedShell,
+                severity: SecuritySeverity::Critical,
+                rule_name: "Terminal shell in container".to_owned(),
+                message: "A shell `/bin/sh` was spawned in container `checkout-api` (pod `payments/checkout-api-7f9b8c-c3`, user=root)"
+                    .to_owned(),
+                namespace: Some("payments".to_owned()),
+                pod_name: Some("checkout-api-7f9b8c-c3".to_owned()),
+                container_name: Some("checkout-api".to_owned()),
+                process_binary: Some("/bin/sh".to_owned()),
+                action_taken: Some("Alert".to_owned()),
+                timestamp_epoch_ms: now_epoch_ms.saturating_sub(4 * MIN),
+                occurrence_count: 3,
+            },
+            RuntimeSecurityAlert {
+                id: "tetragon-prod-kprobe-1".to_owned(),
+                cluster_id: prod_id.clone(),
+                source: RuntimeSecuritySource::TetragonPodLogs,
+                category: RuntimeAlertCategory::SensitiveFileRead,
+                severity: SecuritySeverity::High,
+                rule_name: "block-sa-token-exfil".to_owned(),
+                message: "Tetragon TracingPolicy blocked unexpected read of `/var/run/secrets/kubernetes.io/serviceaccount/token` by `/usr/bin/curl`"
+                    .to_owned(),
+                namespace: Some("payments".to_owned()),
+                pod_name: Some("checkout-api-7f9b8c-a1".to_owned()),
+                container_name: Some("checkout-api".to_owned()),
+                process_binary: Some("/usr/bin/curl".to_owned()),
+                action_taken: Some("Sigkill".to_owned()),
+                timestamp_epoch_ms: now_epoch_ms.saturating_sub(9 * MIN),
+                occurrence_count: 1,
+            },
+            RuntimeSecurityAlert {
+                id: "falco-prod-outbound-1".to_owned(),
+                cluster_id: prod_id,
+                source: RuntimeSecuritySource::FalcosidekickWebhook,
+                category: RuntimeAlertCategory::OutboundSuspicious,
+                severity: SecuritySeverity::Medium,
+                rule_name: "Unexpected outbound connection destination".to_owned(),
+                message: "Outbound TCP connection to unapproved metadata endpoint 169.254.169.254:80 from `billing-worker-6c4d-x2`"
+                    .to_owned(),
+                namespace: Some("payments".to_owned()),
+                pod_name: Some("billing-worker-6c4d-x2".to_owned()),
+                container_name: Some("billing-worker".to_owned()),
+                process_binary: Some("/app/worker".to_owned()),
+                action_taken: Some("Alert".to_owned()),
+                timestamp_epoch_ms: now_epoch_ms.saturating_sub(17 * MIN),
+                occurrence_count: 2,
+            },
+        ],
+    );
+
+    let stg_id = ClusterId::from(STAGING_CLUSTER_ID);
+    by_cluster.insert(
+        stg_id.clone(),
+        vec![RuntimeSecurityAlert {
+            id: "falco-stg-shell-1".to_owned(),
+            cluster_id: stg_id,
+            source: RuntimeSecuritySource::FalcoPodLogs,
+            category: RuntimeAlertCategory::UnexpectedShell,
+            severity: SecuritySeverity::High,
+            rule_name: "Terminal shell in container".to_owned(),
+            message: "Interactive shell `/bin/bash` opened in `payments/checkout-api-stg-1`"
+                .to_owned(),
+            namespace: Some("payments".to_owned()),
+            pod_name: Some("checkout-api-stg-1".to_owned()),
+            container_name: Some("checkout-api".to_owned()),
+            process_binary: Some("/bin/bash".to_owned()),
+            action_taken: Some("Alert".to_owned()),
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(11 * MIN),
+            occurrence_count: 1,
+        }],
+    );
+
+    let dev_id = ClusterId::from(DEV_CLUSTER_ID);
+    by_cluster.insert(
+        dev_id.clone(),
+        vec![RuntimeSecurityAlert {
+            id: "tetragon-dev-exec-1".to_owned(),
+            cluster_id: dev_id,
+            source: RuntimeSecuritySource::TetragonPodLogs,
+            category: RuntimeAlertCategory::KernelProbeEnforcement,
+            severity: SecuritySeverity::Medium,
+            rule_name: "dev-trace-exec".to_owned(),
+            message: "Observed process execution `/bin/sh` inside `default/demo-api-dev-1`"
+                .to_owned(),
+            namespace: Some("default".to_owned()),
+            pod_name: Some("demo-api-dev-1".to_owned()),
+            container_name: Some("demo-api".to_owned()),
+            process_binary: Some("/bin/sh".to_owned()),
+            action_taken: Some("Alert".to_owned()),
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(6 * MIN),
+            occurrence_count: 1,
+        }],
+    );
+
+    by_cluster
+}
+
+/// Deterministic Tetragon `TracingPolicy` summaries seeded per mock cluster (`F-23.8`).
+#[must_use]
+pub(crate) fn seed_mock_tetragon_policies(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+) -> Vec<TetragonPolicySummary> {
+    let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+    let tp_cluster_kind = kind(
+        "cilium.io",
+        "v1alpha1",
+        "TracingPolicy",
+        "tracingpolicies",
+        false,
+        &["tp"],
+        ResourceCategory::Custom,
+    );
+    let tp_ns_kind = kind(
+        "cilium.io",
+        "v1alpha1",
+        "TracingPolicyNamespaced",
+        "tracingpoliciesnamespaced",
+        true,
+        &["tpn"],
+        ResourceCategory::Custom,
+    );
+    let mut policies = vec![
+        TetragonPolicySummary {
+            key: key_for(
+                cluster_id,
+                tp_cluster_kind,
+                None,
+                "block-sa-token-exfil",
+                "mock-tp-sa-token",
+            ),
+            namespaced: false,
+            kprobe_count: 2,
+            tracepoint_count: 0,
+            enforces_sigkill: true,
+            hooks: vec!["security_file_open".to_owned(), "sys_execve".to_owned()],
+        },
+        TetragonPolicySummary {
+            key: key_for(
+                cluster_id,
+                tp_ns_kind,
+                Some("payments"),
+                "payments-egress-audit",
+                "mock-tpn-payments",
+            ),
+            namespaced: true,
+            kprobe_count: 1,
+            tracepoint_count: 1,
+            enforces_sigkill: false,
+            hooks: vec![
+                "tcp_connect".to_owned(),
+                "syscalls/sys_enter_connect".to_owned(),
+            ],
+        },
+    ];
+    if let Some(ns) = ns_filter {
+        policies.retain(|p| !p.namespaced || p.key.namespace.as_deref() == Some(ns));
+    }
+    policies
+}
+
+/// Deterministic Cilium Hubble L4/L7 flows (HTTP 200/503, DNS, gRPC, Dropped L4) (`F-23.3`).
+#[must_use]
+pub(crate) fn seed_mock_hubble_flows(now_epoch_ms: i64) -> Vec<HubbleFlowRecord> {
+    vec![
+        HubbleFlowRecord {
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(15_000),
+            verdict: HubbleVerdict::Forwarded,
+            drop_reason: None,
+            source_namespace: "ingress-nginx".to_owned(),
+            source_pod: "ingress-nginx-controller-4f2".to_owned(),
+            source_workload: "ingress-nginx-controller".to_owned(),
+            dest_namespace: "payments".to_owned(),
+            dest_pod: "checkout-api-7f9b8c-a1".to_owned(),
+            dest_workload: "checkout-api".to_owned(),
+            dest_port: 8080,
+            protocol: HubbleL7Protocol::Http,
+            l7_summary: Some("POST /v1/checkout -> 200".to_owned()),
+            status_code: Some(200),
+            latency_ms: Some(14.2),
+            is_error: false,
+        },
+        HubbleFlowRecord {
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(12_000),
+            verdict: HubbleVerdict::Forwarded,
+            drop_reason: None,
+            source_namespace: "ingress-nginx".to_owned(),
+            source_pod: "ingress-nginx-controller-4f2".to_owned(),
+            source_workload: "ingress-nginx-controller".to_owned(),
+            dest_namespace: "payments".to_owned(),
+            dest_pod: "checkout-api-7f9b8c-c3".to_owned(),
+            dest_workload: "checkout-api".to_owned(),
+            dest_port: 8080,
+            protocol: HubbleL7Protocol::Http,
+            l7_summary: Some("POST /v1/checkout -> 503".to_owned()),
+            status_code: Some(503),
+            latency_ms: Some(186.5),
+            is_error: true,
+        },
+        HubbleFlowRecord {
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(10_000),
+            verdict: HubbleVerdict::Forwarded,
+            drop_reason: None,
+            source_namespace: "payments".to_owned(),
+            source_pod: "checkout-api-7f9b8c-a1".to_owned(),
+            source_workload: "checkout-api".to_owned(),
+            dest_namespace: "kube-system".to_owned(),
+            dest_pod: "coredns-5d78c9869d-a".to_owned(),
+            dest_workload: "coredns".to_owned(),
+            dest_port: 53,
+            protocol: HubbleL7Protocol::Dns,
+            l7_summary: Some("A postgres-primary.payments.svc.cluster.local -> NOERROR".to_owned()),
+            status_code: Some(0),
+            latency_ms: Some(1.8),
+            is_error: false,
+        },
+        HubbleFlowRecord {
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(8_000),
+            verdict: HubbleVerdict::Forwarded,
+            drop_reason: None,
+            source_namespace: "payments".to_owned(),
+            source_pod: "checkout-api-7f9b8c-b2".to_owned(),
+            source_workload: "checkout-api".to_owned(),
+            dest_namespace: "payments".to_owned(),
+            dest_pod: "billing-worker-6c4d-x1".to_owned(),
+            dest_workload: "billing-worker".to_owned(),
+            dest_port: 9090,
+            protocol: HubbleL7Protocol::Grpc,
+            l7_summary: Some("grpc /payments.Ledger/Commit -> OK".to_owned()),
+            status_code: Some(0),
+            latency_ms: Some(22.4),
+            is_error: false,
+        },
+        HubbleFlowRecord {
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(5_000),
+            verdict: HubbleVerdict::Dropped,
+            drop_reason: Some("POLICY_DENIED".to_owned()),
+            source_namespace: "default".to_owned(),
+            source_pod: "web-frontend-88f-1".to_owned(),
+            source_workload: "web-frontend".to_owned(),
+            dest_namespace: "payments".to_owned(),
+            dest_pod: "postgres-primary-0".to_owned(),
+            dest_workload: "postgres-primary".to_owned(),
+            dest_port: 5432,
+            protocol: HubbleL7Protocol::Tcp,
+            l7_summary: None,
+            status_code: None,
+            latency_ms: None,
+            is_error: true,
+        },
+    ]
+}
+
+/// Deterministic Cluster API (`CAPI`) inventory report (`F-23.5`).
+#[must_use]
+pub(crate) fn seed_mock_capi_report(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+    now_epoch_ms: i64,
+) -> CapiInventoryReport {
+    let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+    let capi_cluster_kind = kind(
+        "cluster.x-k8s.io",
+        "v1beta1",
+        "Cluster",
+        "clusters",
+        true,
+        &["capi"],
+        ResourceCategory::Custom,
+    );
+    let capi_machine_kind = kind(
+        "cluster.x-k8s.io",
+        "v1beta1",
+        "Machine",
+        "machines",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+
+    let mut clusters = vec![
+        CapiClusterSummary {
+            key: key_for(
+                cluster_id,
+                capi_cluster_kind.clone(),
+                Some("capi-system"),
+                "workload-eu-prod",
+                "mock-capi-cl-1",
+            ),
+            phase: "Provisioned".to_owned(),
+            control_plane_ready: true,
+            infrastructure_ready: true,
+            k8s_version: Some("v1.32.2".to_owned()),
+            desired_machines: 3,
+            ready_machines: 3,
+            machine_deployments: vec!["workload-eu-prod-md-0".to_owned()],
+            machines: vec![
+                CapiMachineRow {
+                    key: key_for(
+                        cluster_id,
+                        capi_machine_kind.clone(),
+                        Some("capi-system"),
+                        "workload-eu-prod-cp-0",
+                        "mock-capi-m-1",
+                    ),
+                    cluster_name: "workload-eu-prod".to_owned(),
+                    phase: "Running".to_owned(),
+                    version: Some("v1.32.2".to_owned()),
+                    node_name: Some("ip-10-20-1-10.eu-west-1.compute.internal".to_owned()),
+                    failure_message: None,
+                },
+                CapiMachineRow {
+                    key: key_for(
+                        cluster_id,
+                        capi_machine_kind.clone(),
+                        Some("capi-system"),
+                        "workload-eu-prod-md-0-abc1",
+                        "mock-capi-m-2",
+                    ),
+                    cluster_name: "workload-eu-prod".to_owned(),
+                    phase: "Running".to_owned(),
+                    version: Some("v1.32.2".to_owned()),
+                    node_name: Some("ip-10-20-1-21.eu-west-1.compute.internal".to_owned()),
+                    failure_message: None,
+                },
+                CapiMachineRow {
+                    key: key_for(
+                        cluster_id,
+                        capi_machine_kind.clone(),
+                        Some("capi-system"),
+                        "workload-eu-prod-md-0-def2",
+                        "mock-capi-m-3",
+                    ),
+                    cluster_name: "workload-eu-prod".to_owned(),
+                    phase: "Running".to_owned(),
+                    version: Some("v1.32.2".to_owned()),
+                    node_name: Some("ip-10-20-1-22.eu-west-1.compute.internal".to_owned()),
+                    failure_message: None,
+                },
+            ],
+            health: HealthLevel::Healthy,
+        },
+        CapiClusterSummary {
+            key: key_for(
+                cluster_id,
+                capi_cluster_kind,
+                Some("default"),
+                "workload-ap-canary",
+                "mock-capi-cl-2",
+            ),
+            phase: "Provisioning".to_owned(),
+            control_plane_ready: true,
+            infrastructure_ready: false,
+            k8s_version: Some("v1.33.0".to_owned()),
+            desired_machines: 2,
+            ready_machines: 1,
+            machine_deployments: vec!["workload-ap-canary-md-0".to_owned()],
+            machines: vec![
+                CapiMachineRow {
+                    key: key_for(
+                        cluster_id,
+                        capi_machine_kind.clone(),
+                        Some("default"),
+                        "workload-ap-canary-cp-0",
+                        "mock-capi-m-4",
+                    ),
+                    cluster_name: "workload-ap-canary".to_owned(),
+                    phase: "Running".to_owned(),
+                    version: Some("v1.33.0".to_owned()),
+                    node_name: Some("ip-10-30-1-10.ap-south-1.compute.internal".to_owned()),
+                    failure_message: None,
+                },
+                CapiMachineRow {
+                    key: key_for(
+                        cluster_id,
+                        capi_machine_kind,
+                        Some("default"),
+                        "workload-ap-canary-md-0-xyz9",
+                        "mock-capi-m-5",
+                    ),
+                    cluster_name: "workload-ap-canary".to_owned(),
+                    phase: "Provisioning".to_owned(),
+                    version: Some("v1.33.0".to_owned()),
+                    node_name: None,
+                    failure_message: Some(
+                        "Waiting for cloud instance quota approval in ap-south-1a".to_owned(),
+                    ),
+                },
+            ],
+            health: HealthLevel::Warning,
+        },
+    ];
+
+    if let Some(ns) = ns_filter {
+        clusters.retain(|c| c.key.namespace.as_deref() == Some(ns));
+    }
+
+    CapiInventoryReport {
+        cluster_id: cluster_id.clone(),
+        detected: true,
+        clusters,
+        scanned_at_epoch_ms: now_epoch_ms,
+    }
+}
+
+/// Deterministic Tekton + Argo Workflows runs & strictly `https://` IDP cards (`F-23.7`).
+#[must_use]
+pub(crate) fn seed_mock_pipelines_report(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+    now_epoch_ms: i64,
+) -> PipelineHubReport {
+    let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+    let tekton_kind = kind(
+        "tekton.dev",
+        "v1",
+        "PipelineRun",
+        "pipelineruns",
+        true,
+        &["pr"],
+        ResourceCategory::Custom,
+    );
+    let argo_wf_kind = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "Workflow",
+        "workflows",
+        true,
+        &["wf"],
+        ResourceCategory::Custom,
+    );
+
+    let mut runs = vec![
+        PipelineRunSummary {
+            engine: PipelineEngineKind::Tekton,
+            key: key_for(
+                cluster_id,
+                tekton_kind,
+                Some("payments"),
+                "checkout-release-v4-19-0",
+                "mock-tkn-pr-1",
+            ),
+            pipeline_name: "checkout-build-and-sign".to_owned(),
+            phase: "Succeeded".to_owned(),
+            health: HealthLevel::Healthy,
+            progress_label: "3/3 steps".to_owned(),
+            started_at_epoch_ms: now_epoch_ms.saturating_sub(24 * MIN),
+            duration_ms: 142_000,
+            git_revision: Some("a8c3f19d".to_owned()),
+            steps: vec![
+                PipelineStepSpan {
+                    task_name: "git-clone".to_owned(),
+                    step_name: "clone".to_owned(),
+                    phase: "Succeeded".to_owned(),
+                    started_at_epoch_ms: now_epoch_ms.saturating_sub(24 * MIN),
+                    finished_at_epoch_ms: Some(now_epoch_ms.saturating_sub(24 * MIN) + 18_000),
+                    duration_ms: 18_000,
+                    exit_code: Some(0),
+                    pod_name: Some("checkout-release-v4-19-0-git-clone-pod".to_owned()),
+                    container_name: Some("step-clone".to_owned()),
+                    depends_on: Vec::new(),
+                },
+                PipelineStepSpan {
+                    task_name: "cargo-test-build".to_owned(),
+                    step_name: "build-image".to_owned(),
+                    phase: "Succeeded".to_owned(),
+                    started_at_epoch_ms: now_epoch_ms.saturating_sub(24 * MIN) + 18_000,
+                    finished_at_epoch_ms: Some(now_epoch_ms.saturating_sub(24 * MIN) + 114_000),
+                    duration_ms: 96_000,
+                    exit_code: Some(0),
+                    pod_name: Some("checkout-release-v4-19-0-build-pod".to_owned()),
+                    container_name: Some("step-build-image".to_owned()),
+                    depends_on: vec!["git-clone".to_owned()],
+                },
+                PipelineStepSpan {
+                    task_name: "cosign-attest".to_owned(),
+                    step_name: "sign-sbom".to_owned(),
+                    phase: "Succeeded".to_owned(),
+                    started_at_epoch_ms: now_epoch_ms.saturating_sub(24 * MIN) + 114_000,
+                    finished_at_epoch_ms: Some(now_epoch_ms.saturating_sub(24 * MIN) + 142_000),
+                    duration_ms: 28_000,
+                    exit_code: Some(0),
+                    pod_name: Some("checkout-release-v4-19-0-sign-pod".to_owned()),
+                    container_name: Some("step-sign-sbom".to_owned()),
+                    depends_on: vec!["cargo-test-build".to_owned()],
+                },
+            ],
+        },
+        PipelineRunSummary {
+            engine: PipelineEngineKind::ArgoWorkflows,
+            key: key_for(
+                cluster_id,
+                argo_wf_kind,
+                Some("default"),
+                "nightly-db-anonymize-9x2k",
+                "mock-argo-wf-1",
+            ),
+            pipeline_name: "nightly-db-anonymize".to_owned(),
+            phase: "Failed".to_owned(),
+            health: HealthLevel::Error,
+            progress_label: "1/2 steps".to_owned(),
+            started_at_epoch_ms: now_epoch_ms.saturating_sub(11 * MIN),
+            duration_ms: 54_000,
+            git_revision: Some("77e4b210".to_owned()),
+            steps: vec![
+                PipelineStepSpan {
+                    task_name: "snapshot-export".to_owned(),
+                    step_name: "pg-dump".to_owned(),
+                    phase: "Succeeded".to_owned(),
+                    started_at_epoch_ms: now_epoch_ms.saturating_sub(11 * MIN),
+                    finished_at_epoch_ms: Some(now_epoch_ms.saturating_sub(11 * MIN) + 32_000),
+                    duration_ms: 32_000,
+                    exit_code: Some(0),
+                    pod_name: Some("nightly-db-anonymize-9x2k-101".to_owned()),
+                    container_name: Some("main".to_owned()),
+                    depends_on: Vec::new(),
+                },
+                PipelineStepSpan {
+                    task_name: "pii-scrub".to_owned(),
+                    step_name: "mask-columns".to_owned(),
+                    phase: "Failed".to_owned(),
+                    started_at_epoch_ms: now_epoch_ms.saturating_sub(11 * MIN) + 32_000,
+                    finished_at_epoch_ms: Some(now_epoch_ms.saturating_sub(11 * MIN) + 54_000),
+                    duration_ms: 22_000,
+                    exit_code: Some(1),
+                    pod_name: Some("nightly-db-anonymize-9x2k-102".to_owned()),
+                    container_name: Some("main".to_owned()),
+                    depends_on: vec!["snapshot-export".to_owned()],
+                },
+            ],
+        },
+    ];
+
+    let mut idp_cards = vec![
+        IdpDeepLinkCard {
+            workload_key: key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("payments"),
+                "checkout-api",
+                "prod-dep-checkout",
+            ),
+            provider_label: "Backstage".to_owned(),
+            component_id: Some("component:default/checkout-api".to_owned()),
+            git_revision: Some("a8c3f19d".to_owned()),
+            https_url: "https://backstage.clustivo.example/catalog/default/component/checkout-api"
+                .to_owned(),
+        },
+        IdpDeepLinkCard {
+            workload_key: key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("payments"),
+                "checkout-api",
+                "prod-dep-checkout",
+            ),
+            provider_label: "GitHub".to_owned(),
+            component_id: Some("clustivo/checkout-api".to_owned()),
+            git_revision: Some("a8c3f19d".to_owned()),
+            https_url: "https://github.com/clustivo/checkout-api/commit/a8c3f19d".to_owned(),
+        },
+        IdpDeepLinkCard {
+            workload_key: key_for(
+                cluster_id,
+                ResourceKindRef::deployment(),
+                Some("default"),
+                "web-frontend",
+                "prod-dep-web",
+            ),
+            provider_label: "Argo CD".to_owned(),
+            component_id: Some("web-frontend-prod".to_owned()),
+            git_revision: Some("42f91c0b".to_owned()),
+            https_url: "https://argocd.clustivo.example/applications/web-frontend-prod".to_owned(),
+        },
+    ];
+
+    if let Some(ns) = ns_filter {
+        runs.retain(|r| r.key.namespace.as_deref() == Some(ns));
+        idp_cards.retain(|c| c.workload_key.namespace.as_deref() == Some(ns));
+    }
+
+    PipelineHubReport {
+        cluster_id: cluster_id.clone(),
+        detected_engines: vec![
+            PipelineEngineKind::Tekton,
+            PipelineEngineKind::ArgoWorkflows,
+        ],
+        runs,
+        idp_cards,
+        scanned_at_epoch_ms: now_epoch_ms,
+    }
+}
+
+/// Deterministic Multi-Cluster Federation report across Karmada, OCM, and Rancher Fleet (`F-23.9`).
+#[must_use]
+pub(crate) fn seed_mock_federation_report(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+    now_epoch_ms: i64,
+) -> FederationReport {
+    let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
+    let karmada_cluster_kind = kind(
+        "cluster.karmada.io",
+        "v1alpha1",
+        "Cluster",
+        "clusters",
+        false,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let ocm_cluster_kind = kind(
+        "cluster.open-cluster-management.io",
+        "v1",
+        "ManagedCluster",
+        "managedclusters",
+        false,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let fleet_cluster_kind = kind(
+        "fleet.cattle.io",
+        "v1alpha1",
+        "Cluster",
+        "clusters",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let karmada_prop_kind = kind(
+        "policy.karmada.io",
+        "v1alpha1",
+        "PropagationPolicy",
+        "propagationpolicies",
+        true,
+        &["pp"],
+        ResourceCategory::Custom,
+    );
+    let ocm_work_kind = kind(
+        "work.open-cluster-management.io",
+        "v1",
+        "ManifestWork",
+        "manifestworks",
+        true,
+        &["mw"],
+        ResourceCategory::Custom,
+    );
+    let fleet_gitrepo_kind = kind(
+        "fleet.cattle.io",
+        "v1alpha1",
+        "GitRepo",
+        "gitrepos",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+
+    let member_clusters = vec![
+        FederatedMemberCluster {
+            controller: FederationControllerKind::Karmada,
+            key: key_for(
+                cluster_id,
+                karmada_cluster_kind,
+                None,
+                "member-us-east-1",
+                "mock-fed-karmada-1",
+            ),
+            member_name: "member-us-east-1".to_owned(),
+            ready: true,
+            health: HealthLevel::Healthy,
+            sync_mode: Some("Push".to_owned()),
+            k8s_version: Some("v1.32.2".to_owned()),
+            summary: "Ready (Push mode, 14 workloads synced)".to_owned(),
+        },
+        FederatedMemberCluster {
+            controller: FederationControllerKind::OpenClusterManagement,
+            key: key_for(
+                cluster_id,
+                ocm_cluster_kind,
+                None,
+                "eu-west-managed",
+                "mock-fed-ocm-1",
+            ),
+            member_name: "eu-west-managed".to_owned(),
+            ready: true,
+            health: HealthLevel::Healthy,
+            sync_mode: Some("HubAcceptsClient".to_owned()),
+            k8s_version: Some("v1.32.2-gke.1100".to_owned()),
+            summary: "Available & Joined (ManagedClusterConditionAvailable=True)".to_owned(),
+        },
+        FederatedMemberCluster {
+            controller: FederationControllerKind::RancherFleet,
+            key: key_for(
+                cluster_id,
+                fleet_cluster_kind,
+                Some("fleet-default"),
+                "edge-ap-south",
+                "mock-fed-fleet-1",
+            ),
+            member_name: "edge-ap-south".to_owned(),
+            ready: false,
+            health: HealthLevel::Warning,
+            sync_mode: Some("Pull".to_owned()),
+            k8s_version: Some("v1.31.6+k3s1".to_owned()),
+            summary: "1 bundle WaitApplied (agent heartbeat 45s ago)".to_owned(),
+        },
+    ];
+
+    let mut bindings = vec![
+        FederationBindingRow {
+            controller: FederationControllerKind::Karmada,
+            key: key_for(
+                cluster_id,
+                karmada_prop_kind,
+                Some("payments"),
+                "checkout-global-spread",
+                "mock-fed-bind-1",
+            ),
+            policy_or_repo_name: "checkout-global-spread".to_owned(),
+            target_resource: "Deployment/payments/checkout-api".to_owned(),
+            placed_clusters: vec!["member-us-east-1".to_owned(), "eu-west-managed".to_owned()],
+            ready_clusters: 2,
+            desired_clusters: 2,
+            health: HealthLevel::Healthy,
+            status_summary: "Propagated to 2/2 clusters (Duplicated)".to_owned(),
+        },
+        FederationBindingRow {
+            controller: FederationControllerKind::OpenClusterManagement,
+            key: key_for(
+                cluster_id,
+                ocm_work_kind,
+                Some("default"),
+                "web-frontend-manifestwork",
+                "mock-fed-bind-2",
+            ),
+            policy_or_repo_name: "web-frontend-manifestwork".to_owned(),
+            target_resource: "Deployment/default/web-frontend".to_owned(),
+            placed_clusters: vec!["eu-west-managed".to_owned()],
+            ready_clusters: 1,
+            desired_clusters: 1,
+            health: HealthLevel::Healthy,
+            status_summary: "Applied & Available on eu-west-managed".to_owned(),
+        },
+        FederationBindingRow {
+            controller: FederationControllerKind::RancherFleet,
+            key: key_for(
+                cluster_id,
+                fleet_gitrepo_kind,
+                Some("fleet-default"),
+                "edge-observability-gitrepo",
+                "mock-fed-bind-3",
+            ),
+            policy_or_repo_name: "edge-observability-gitrepo".to_owned(),
+            target_resource: "Bundle/monitoring/node-exporter".to_owned(),
+            placed_clusters: vec!["member-us-east-1".to_owned(), "edge-ap-south".to_owned()],
+            ready_clusters: 1,
+            desired_clusters: 2,
+            health: HealthLevel::Warning,
+            status_summary: "1/2 clusters ready (edge-ap-south WaitApplied)".to_owned(),
+        },
+    ];
+
+    if let Some(ns) = ns_filter {
+        bindings.retain(|b| b.key.namespace.as_deref() == Some(ns));
+    }
+
+    FederationReport {
+        hub_cluster_id: cluster_id.clone(),
+        detected_controllers: vec![
+            FederationControllerKind::Karmada,
+            FederationControllerKind::OpenClusterManagement,
+            FederationControllerKind::RancherFleet,
+        ],
+        member_clusters,
+        bindings,
+        scanned_at_epoch_ms: now_epoch_ms,
+    }
+}
+
+/// Deterministic fallback optimization proposals when live snapshot analysis yields zero items (`F-23.4`).
+#[must_use]
+pub(crate) fn seed_mock_optimization_proposals(
+    cluster_id: &ClusterId,
+    namespace: Option<&str>,
+) -> Vec<OptimizationProposal> {
+    let ns = namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("payments");
+    let before_yaml = format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing-worker\n  namespace: {ns}\nspec:\n  template:\n    spec:\n      containers:\n        - name: billing-worker\n          resources:\n            requests:\n              cpu: 500m\n              memory: 1024Mi\n"
+    );
+    let after_yaml = format!(
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: billing-worker\n  namespace: {ns}\nspec:\n  template:\n    spec:\n      containers:\n        - name: billing-worker\n          resources:\n            requests:\n              cpu: 350m\n              memory: 768Mi\n"
+    );
+    let suggested_file_path = format!("apps/{ns}/billing-worker-rightsizing.yaml");
+    let unified_diff = clustivo_analysis::render_minimal_unified_diff(
+        &suggested_file_path,
+        &before_yaml,
+        &after_yaml,
+    );
+    vec![OptimizationProposal {
+        id: format!("opt-rightsize-{ns}-billing-worker"),
+        category: OptimizationCategory::Rightsizing,
+        target: key_for(
+            cluster_id,
+            ResourceKindRef::deployment(),
+            Some(ns),
+            "billing-worker",
+            "prod-dep-billing",
+        ),
+        title: format!("Rightsize Deployment `{ns}/billing-worker` CPU/Memory requests"),
+        rationale:
+            "Observed 7-day P95 usage sits below 65% of requested resources while protected by PDB."
+                .to_owned(),
+        risk_level: "low".to_owned(),
+        estimated_monthly_savings_usd: Some(24.80),
+        suggested_file_path,
+        before_yaml,
+        after_yaml,
+        unified_diff,
+    }]
 }

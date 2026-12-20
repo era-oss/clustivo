@@ -2,11 +2,14 @@
 //! secret redaction for audit/AI/export contexts, and SQLite audit trail persistence.
 
 use std::collections::BTreeMap;
+use std::sync::RwLock;
 
+use clustivo_analysis::render_minimal_unified_diff;
 use clustivo_platform::LocalStore;
 use clustivo_types::{
-    AppConfig, AppError, ClusterCatalogEntry, ClusterEnvironment, ClusterId, ClusterUserSettings,
-    CoreCommand, TerminalTarget,
+    AppConfig, AppError, BreakGlassDuration, BreakGlassUnlockState, ClusterCatalogEntry,
+    ClusterEnvironment, ClusterId, ClusterUserSettings, CoreCommand, LocalClusterProvider,
+    TerminalTarget, TrafficInterceptMode,
 };
 use serde_json::Value;
 
@@ -48,6 +51,12 @@ pub enum MutationAction {
     HelmRollback,
     HelmUninstall,
     GitOpsReconcile,
+    RunPlugin,
+    DeleteOrphanedResources,
+    ResizePodInPlace,
+    UpdatePvcVolumeAttributesClass,
+    TrafficInterceptLaunch { steal: bool },
+    LocalVClusterAction,
 }
 
 impl MutationAction {
@@ -74,6 +83,12 @@ impl MutationAction {
             Self::HelmRollback => "helm_rollback",
             Self::HelmUninstall => "helm_uninstall",
             Self::GitOpsReconcile => "gitops_reconcile",
+            Self::RunPlugin => "run_plugin",
+            Self::DeleteOrphanedResources => "delete_orphaned_resources",
+            Self::ResizePodInPlace => "resize_pod_in_place",
+            Self::UpdatePvcVolumeAttributesClass => "update_pvc_volume_attributes_class",
+            Self::TrafficInterceptLaunch { .. } => "traffic_intercept_launch",
+            Self::LocalVClusterAction => "local_vcluster_action",
         }
     }
 
@@ -134,23 +149,45 @@ impl MutationAction {
             CoreCommand::GitOpsReconcile { .. } | CoreCommand::GitOpsSuspend { .. } => {
                 Some(Self::GitOpsReconcile)
             }
+            CoreCommand::RunPluginAction { .. } => Some(Self::RunPlugin),
+            CoreCommand::DeleteOrphanedResources { .. } => Some(Self::DeleteOrphanedResources),
+            CoreCommand::ResizePodInPlace { .. } => Some(Self::ResizePodInPlace),
+            CoreCommand::UpdatePvcVolumeAttributesClass { .. } => {
+                Some(Self::UpdatePvcVolumeAttributesClass)
+            }
+            CoreCommand::LaunchTrafficIntercept { spec, .. } => {
+                Some(Self::TrafficInterceptLaunch {
+                    steal: matches!(spec.mode, TrafficInterceptMode::Steal),
+                })
+            }
+            CoreCommand::RunLocalClusterAction(spec)
+                if matches!(spec.provider, LocalClusterProvider::VCluster)
+                    && spec.host_cluster_id.is_some() =>
+            {
+                Some(Self::LocalVClusterAction)
+            }
             _ => None,
         }
     }
 
     /// Returns `true` when this action is inherently high-risk and demands typed confirmation
-    /// (always on Production clusters, or for destructive force operations everywhere).
+    /// (always on Production clusters, or for destructive force / traffic-steal operations everywhere).
     #[must_use]
     pub const fn is_high_risk_in(self, is_production: bool) -> bool {
         match self {
             Self::DeleteResource { force: true } | Self::ForceFinalize => true,
+            Self::TrafficInterceptLaunch { steal } => is_production || steal,
             Self::DeleteResource { force: false }
             | Self::DrainNode
             | Self::HelmUninstall
             | Self::NodeDebugShell
             | Self::ApplyYaml {
                 force_conflicts: true,
-            } => is_production,
+            }
+            | Self::DeleteOrphanedResources
+            | Self::ResizePodInPlace
+            | Self::UpdatePvcVolumeAttributesClass
+            | Self::LocalVClusterAction => is_production,
             Self::ApplyYaml {
                 force_conflicts: false,
             }
@@ -165,7 +202,146 @@ impl MutationAction {
             | Self::HelmInstall
             | Self::HelmUpgrade
             | Self::HelmRollback
-            | Self::GitOpsReconcile => false,
+            | Self::GitOpsReconcile
+            | Self::RunPlugin => false,
+        }
+    }
+}
+
+/// Thread-safe per-cluster time-boxed Break-Glass unlock state (`F-20.8`).
+///
+/// Active unlocks ONLY relax per-cluster `read_only` until `expires_at_epoch_ms` — they **NEVER**
+/// bypass `config.global_read_only` or Production typed-confirmation gates.
+#[derive(Debug, Default)]
+pub struct BreakGlassStore {
+    states: RwLock<BTreeMap<ClusterId, BreakGlassUnlockState>>,
+}
+
+impl BreakGlassStore {
+    /// Creates an empty break-glass unlock registry.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when `cluster_id` has an active, non-expired Break-Glass unlock at `now_epoch_ms`.
+    #[must_use]
+    pub fn is_unlocked_at(&self, cluster_id: &ClusterId, now_epoch_ms: i64) -> bool {
+        self.states
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.get(cluster_id)
+                    .map(|s| now_epoch_ms < s.expires_at_epoch_ms)
+            })
+            .unwrap_or(false)
+    }
+
+    /// Returns all currently active (non-expired) Break-Glass unlock states ordered by `ClusterId`.
+    #[must_use]
+    pub fn active_states(&self, now_epoch_ms: i64) -> Vec<BreakGlassUnlockState> {
+        self.states
+            .read()
+            .ok()
+            .map(|g| {
+                g.values()
+                    .filter(|s| now_epoch_ms < s.expires_at_epoch_ms)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Atomically removes and returns any expired Break-Glass unlock states (`now_epoch_ms >= expires_at_epoch_ms`).
+    #[must_use]
+    pub fn prune_expired(&self, now_epoch_ms: i64) -> Vec<BreakGlassUnlockState> {
+        let Ok(mut guard) = self.states.write() else {
+            return Vec::new();
+        };
+        let expired_ids: Vec<ClusterId> = guard
+            .iter()
+            .filter(|(_, s)| now_epoch_ms >= s.expires_at_epoch_ms)
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        let mut expired = Vec::with_capacity(expired_ids.len());
+        for cid in expired_ids {
+            if let Some(state) = guard.remove(&cid) {
+                expired.push(state);
+            }
+        }
+        expired
+    }
+
+    /// Validates and activates a time-boxed per-cluster Break-Glass unlock (`F-20.8`).
+    ///
+    /// - Hard-blocks when `config.global_read_only == true` (NEVER bypasses Global Read-Only).
+    /// - Requires `confirmation_name` to match `cluster_name` or `cluster_id` exactly.
+    pub fn unlock(
+        &self,
+        cluster_id: &ClusterId,
+        cluster_name: &str,
+        confirmation_name: &str,
+        duration: BreakGlassDuration,
+        reason: Option<String>,
+        config: &AppConfig,
+        now_epoch_ms: i64,
+    ) -> Result<BreakGlassUnlockState, AppError> {
+        if config.global_read_only {
+            return Err(AppError::read_only_blocked(
+                "Global Read-Only mode cannot be bypassed by Break-Glass unlock.",
+            ));
+        }
+
+        let display = cluster_name.trim();
+        let expected_display = if display.is_empty() {
+            cluster_id.as_str()
+        } else {
+            display
+        };
+        let typed = confirmation_name.trim();
+        let confirmed = !typed.is_empty()
+            && (typed == cluster_id.as_str() || (!display.is_empty() && typed == display));
+        if !confirmed {
+            return Err(AppError::confirmation_required(format!(
+                "type `{expected_display}` to confirm Break-Glass unlock for cluster `{cluster_id}`"
+            )));
+        }
+
+        let duration_ms = i64::try_from(duration.as_secs())
+            .unwrap_or(900)
+            .saturating_mul(1_000);
+        let expires_at_epoch_ms = now_epoch_ms.saturating_add(duration_ms);
+        let clean_reason = reason
+            .map(|r| SafetyGuard::redact_text_secrets(r.trim()))
+            .filter(|r| !r.is_empty());
+
+        let state = BreakGlassUnlockState {
+            cluster_id: cluster_id.clone(),
+            cluster_name: expected_display.to_owned(),
+            unlocked_at_epoch_ms: now_epoch_ms,
+            expires_at_epoch_ms,
+            duration,
+            reason: clean_reason,
+        };
+
+        if let Ok(mut guard) = self.states.write() {
+            guard.insert(cluster_id.clone(), state.clone());
+        }
+        Ok(state)
+    }
+
+    /// Immediately revokes any active Break-Glass unlock for `cluster_id`, returning the removed state.
+    pub fn revoke(&self, cluster_id: &ClusterId) -> Option<BreakGlassUnlockState> {
+        self.states
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.remove(cluster_id))
+    }
+
+    /// Clears all Break-Glass unlocks (e.g. on cluster disconnect or backend shutdown).
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.states.write() {
+            guard.clear();
         }
     }
 }
@@ -214,6 +390,27 @@ impl SafetyGuard {
         } else {
             Self::is_production_cluster_name(cluster_id.as_str())
         }
+    }
+
+    /// Break-Glass-aware read-only evaluation (`F-20.8`).
+    ///
+    /// **CRITICAL INVARIANT:** `config.global_read_only == true` ALWAYS returns `true` — Break-Glass
+    /// unlocks ONLY relax per-cluster `read_only` until `expires_at_epoch_ms` and **NEVER** bypass
+    /// Global Read-Only mode.
+    #[must_use]
+    pub fn is_effective_read_only_with_break_glass(
+        cluster_id: &ClusterId,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        now_epoch_ms: i64,
+    ) -> bool {
+        if config.global_read_only {
+            return true;
+        }
+        if break_glass.is_unlocked_at(cluster_id, now_epoch_ms) {
+            return false;
+        }
+        Self::is_effective_read_only(cluster_id, config)
     }
 
     /// Auto-detects Production clusters discovered in `entries` into per-cluster
@@ -269,9 +466,31 @@ impl SafetyGuard {
     ///
     /// - Blocks **all** mutating commands when `global_read_only` or per-cluster `read_only` is set.
     /// - Permits read-only inspection, logs, metrics, and `DryRunApplyYaml` even in Read-Only mode.
-    /// - Enforces typed `confirmation_name` matching `key.name` for `DeleteResource` and
-    ///   `ForceFinalize` in Production-tagged clusters.
+    /// - Enforces typed `confirmation_name` matching resource/cluster name for high-risk mutations
+    ///   in Production-tagged clusters (and force/steal operations everywhere).
     pub fn check_command(cmd: &CoreCommand, config: &AppConfig) -> Result<(), AppError> {
+        Self::check_command_inner(cmd, config, None, 0)
+    }
+
+    /// Validates `cmd` against `config` and active time-boxed Break-Glass unlocks (`F-20.8`).
+    ///
+    /// Active Break-Glass unlocks ONLY relax per-cluster `read_only` until expiry; `global_read_only`
+    /// and Production typed-confirmation gates are ALWAYS enforced.
+    pub fn check_command_with_break_glass(
+        cmd: &CoreCommand,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        now_epoch_ms: i64,
+    ) -> Result<(), AppError> {
+        Self::check_command_inner(cmd, config, Some(break_glass), now_epoch_ms)
+    }
+
+    fn check_command_inner(
+        cmd: &CoreCommand,
+        config: &AppConfig,
+        break_glass: Option<&BreakGlassStore>,
+        now_epoch_ms: i64,
+    ) -> Result<(), AppError> {
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(());
         };
@@ -295,7 +514,35 @@ impl SafetyGuard {
             | CoreCommand::ForceFinalize {
                 key,
                 confirmation_name,
+            }
+            | CoreCommand::ResizePodInPlace {
+                key,
+                confirmation_name,
+                ..
+            }
+            | CoreCommand::UpdatePvcVolumeAttributesClass {
+                key,
+                confirmation_name,
+                ..
             } => (Some(key.name.as_str()), confirmation_name.as_deref()),
+            CoreCommand::DeleteOrphanedResources {
+                cluster_id,
+                confirmation_name,
+                ..
+            } => {
+                let display_name = config
+                    .cluster_overrides
+                    .get(cluster_id)
+                    .and_then(|ov| ov.display_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let expected = if confirmation_name.as_deref() == Some(cluster_id.as_str()) {
+                    Some(cluster_id.as_str())
+                } else {
+                    display_name.or(Some(cluster_id.as_str()))
+                };
+                (expected, confirmation_name.as_deref())
+            }
             CoreCommand::DrainNode {
                 node_name,
                 confirmation_name,
@@ -322,27 +569,52 @@ impl SafetyGuard {
                 ..
             } => {
                 yaml_name_owned = extract_yaml_object_name(yaml);
-                let expected = if confirmation_name.is_some()
-                    && yaml_name_owned.as_deref() == confirmation_name.as_deref()
-                {
-                    yaml_name_owned.as_deref()
-                } else {
+                let expected = if confirmation_name.as_deref() == Some(cluster_id.as_str()) {
                     Some(cluster_id.as_str())
+                } else {
+                    yaml_name_owned.as_deref().or(Some(cluster_id.as_str()))
                 };
                 (expected, confirmation_name.as_deref())
             }
+            CoreCommand::LaunchTrafficIntercept { spec, .. } => (
+                Some(spec.target.name.as_str()),
+                spec.confirmation_name.as_deref(),
+            ),
+            CoreCommand::RunLocalClusterAction(spec) => (
+                Some(spec.cluster_name.as_str()),
+                spec.confirmation_name.as_deref(),
+            ),
+            CoreCommand::RunPluginAction {
+                target,
+                confirmation_name,
+                ..
+            } => (
+                target.as_ref().map(|k| k.name.as_str()),
+                confirmation_name.as_deref(),
+            ),
             CoreCommand::ScaleWorkload { key, .. } | CoreCommand::RolloutRestart { key } => {
                 (Some(key.name.as_str()), None)
             }
             _ => (None, None),
         };
 
-        Self::check_mutation_action(action, cid, resource_name, confirmation_name, config)
+        match break_glass {
+            Some(bg) => Self::check_mutation_action_with_break_glass(
+                action,
+                cid,
+                resource_name,
+                confirmation_name,
+                config,
+                bg,
+                now_epoch_ms,
+            ),
+            None => {
+                Self::check_mutation_action(action, cid, resource_name, confirmation_name, config)
+            }
+        }
     }
 
-    /// Validates any [`MutationAction`] (including future commands such as `CordonNode`,
-    /// `DrainNode`, `EvictPod`, `SecretEdit`, Helm lifecycle, and `GitOpsReconcile`)
-    /// against Read-Only locks and Production confirmation rules.
+    /// Validates any [`MutationAction`] against Read-Only locks and Production confirmation rules.
     pub fn check_mutation_action(
         action: MutationAction,
         cluster_id: &ClusterId,
@@ -373,6 +645,57 @@ impl SafetyGuard {
             }
         }
         Ok(())
+    }
+
+    /// Validates any [`MutationAction`] while honoring an active time-boxed Break-Glass unlock.
+    ///
+    /// **CRITICAL INVARIANT:** NEVER bypasses `config.global_read_only` or Production typed
+    /// confirmation gates.
+    pub fn check_mutation_action_with_break_glass(
+        action: MutationAction,
+        cluster_id: &ClusterId,
+        resource_name: Option<&str>,
+        confirmation_name: Option<&str>,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        now_epoch_ms: i64,
+    ) -> Result<(), AppError> {
+        if config.global_read_only {
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: global read-only mode is enabled",
+                action.as_str()
+            )));
+        }
+        if Self::is_effective_read_only_with_break_glass(
+            cluster_id,
+            config,
+            break_glass,
+            now_epoch_ms,
+        ) {
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: cluster `{cluster_id}` is in read-only mode",
+                action.as_str()
+            )));
+        }
+        let is_prod = Self::is_effective_production(cluster_id, config);
+        if action.is_high_risk_in(is_prod) {
+            let expected = resource_name.unwrap_or(cluster_id.as_str());
+            if confirmation_name != Some(expected) {
+                return Err(AppError::confirmation_required(format!(
+                    "type `{expected}` to confirm `{}` in cluster `{cluster_id}`",
+                    action.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Produces a secret-redacted minimal unified diff between `before` and `after` (`T3-36`).
+    #[must_use]
+    pub fn build_redacted_unified_diff(label: &str, before: &str, after: &str) -> String {
+        let safe_before = Self::redact_text_secrets(&Self::redact_yaml_secrets(before));
+        let safe_after = Self::redact_text_secrets(&Self::redact_yaml_secrets(after));
+        render_minimal_unified_diff(label, &safe_before, &safe_after)
     }
 
     /// Redacts a single secret string value for audit logs, exports, and AI contexts.
@@ -674,12 +997,107 @@ impl SafetyGuard {
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 Self::redact_yaml_secrets(summary),
             ),
+            CoreCommand::RunPluginAction {
+                plugin_id, target, ..
+            } => (
+                target.as_ref().map_or_else(
+                    || format!("Plugin/{plugin_id}"),
+                    |k| format!("Plugin/{plugin_id}:{}", k.display_qualified()),
+                ),
+                Self::redact_text_secrets(summary),
+            ),
+            CoreCommand::DeleteOrphanedResources { keys, .. } => (
+                format!("OrphanSweep/{} resources", keys.len()),
+                Self::redact_text_secrets(summary),
+            ),
+            CoreCommand::ResizePodInPlace { key, .. } => (
+                format!("Pod/{}", key.display_qualified()),
+                Self::redact_yaml_secrets(summary),
+            ),
+            CoreCommand::UpdatePvcVolumeAttributesClass {
+                key, class_name, ..
+            } => (
+                format!("PersistentVolumeClaim/{}", key.display_qualified()),
+                format!("{summary} (volumeAttributesClassName={class_name})"),
+            ),
+            CoreCommand::LaunchTrafficIntercept { spec, .. } => (
+                format!(
+                    "{}/{}",
+                    spec.target.kind.kind,
+                    spec.target.display_qualified()
+                ),
+                Self::redact_text_secrets(summary),
+            ),
+            CoreCommand::RunLocalClusterAction(spec) => (
+                format!("vCluster/{}", spec.cluster_name),
+                Self::redact_text_secrets(summary),
+            ),
             _ => return Ok(None),
         };
 
         let row_id =
             store.record_audit(cid, action.as_str(), &object_ref, &raw_diff, now_epoch_ms)?;
         Ok(Some(row_id))
+    }
+
+    /// Writes a redacted mutation audit record attaching a minimal unified diff when `before`
+    /// and `after` snapshots are available (`T3-36`).
+    pub fn record_mutation_audit_with_diff(
+        store: &LocalStore,
+        cmd: &CoreCommand,
+        summary: &str,
+        before_text: Option<&str>,
+        after_text: Option<&str>,
+        now_epoch_ms: i64,
+    ) -> Result<Option<i64>, AppError> {
+        let Some(action) = MutationAction::from_command(cmd) else {
+            return Ok(None);
+        };
+        let Some(cid) = cmd.target_cluster_id() else {
+            return Ok(None);
+        };
+        let (Some(before), Some(after)) = (before_text, after_text) else {
+            return Self::record_mutation_audit(store, cmd, summary, now_epoch_ms);
+        };
+        let object_ref = match cmd {
+            CoreCommand::ApplyYaml { yaml, .. } => {
+                extract_yaml_object_ref(yaml).unwrap_or_else(|| "yaml-manifest".to_owned())
+            }
+            CoreCommand::ScaleWorkload { key, .. } | CoreCommand::ResizePodInPlace { key, .. } => {
+                format!("{}/{}", key.kind.kind, key.display_qualified())
+            }
+            CoreCommand::PatchNodeTaintsLabels { node_name, .. } => format!("Node/{node_name}"),
+            _ => return Self::record_mutation_audit(store, cmd, summary, now_epoch_ms),
+        };
+        let unified = Self::build_redacted_unified_diff(&object_ref, before, after);
+        let safe_summary = Self::redact_text_secrets(&Self::redact_yaml_secrets(summary));
+        let payload = if unified.is_empty() {
+            safe_summary
+        } else {
+            format!("{safe_summary}\n{unified}")
+        };
+        let row_id =
+            store.record_audit(cid, action.as_str(), &object_ref, &payload, now_epoch_ms)?;
+        Ok(Some(row_id))
+    }
+
+    /// Writes a Break-Glass lifecycle audit entry (`"break_glass_unlock"`, `"break_glass_relock"`,
+    /// or `"break_glass_revoke"`) into `store` (`F-20.8`).
+    pub fn record_break_glass_audit(
+        store: &LocalStore,
+        cluster_id: &ClusterId,
+        action: &str,
+        detail: &str,
+        now_epoch_ms: i64,
+    ) -> Result<i64, AppError> {
+        let sanitized = Self::redact_text_secrets(detail);
+        store.record_audit(
+            cluster_id,
+            action,
+            &format!("Cluster/{cluster_id}"),
+            &sanitized,
+            now_epoch_ms,
+        )
     }
 
     /// Writes a custom redacted audit entry directly to `store`.
@@ -691,7 +1109,7 @@ impl SafetyGuard {
         diff_summary: &str,
         now_epoch_ms: i64,
     ) -> Result<i64, AppError> {
-        let sanitized = Self::redact_yaml_secrets(diff_summary);
+        let sanitized = Self::redact_text_secrets(&Self::redact_yaml_secrets(diff_summary));
         store.record_audit(
             cluster_id,
             action.as_str(),

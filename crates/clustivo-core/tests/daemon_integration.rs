@@ -50,10 +50,14 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
 fn create_test_endpoint(tag: &str) -> (tempfile::TempDir, StandardPaths, DaemonEndpoint) {
+    let base = std::env::var_os("TMPDIR")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.as_os_str().len() <= 40 && p.is_dir())
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
     let tmp = tempfile::Builder::new()
         .prefix("cld-")
-        .tempdir_in("/tmp")
-        .expect("create short /tmp tempdir for Unix socket sun_path limit");
+        .tempdir_in(&base)
+        .expect("create short tempdir for Unix socket sun_path limit");
     let paths = StandardPaths::for_home(tmp.path().to_path_buf());
     let sock_dir = tmp.path().join("s");
     clustivo_platform::ensure_secure_socket_dir(&sock_dir).expect("create secure sock dir");

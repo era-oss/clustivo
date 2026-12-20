@@ -7,31 +7,48 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use clustivo_analysis::template_lint::lint_rendered_manifests;
 use clustivo_analysis::{
-    DEFAULT_TLS_EXPIRY_WARN_DAYS, analyze_cloud_iam, analyze_webhook_objects,
-    assess_drain_pdb_risks, build_change_timeline, build_node_topology,
-    compute_rightsizing_recommendations, default_pod_security_policy_pack,
+    DEFAULT_TLS_EXPIRY_WARN_DAYS, aggregate_hubble_l7_summaries, analyze_attack_paths_with_runtime,
+    analyze_cloud_iam, analyze_webhook_objects, assess_drain_pdb_risks, build_change_timeline,
+    build_correlated_incidents, build_node_topology, compute_pvc_disk_usage,
+    compute_rightsizing_recommendations, compute_yaml_blame, default_pod_security_policy_pack,
     detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
-    export_sarif_2_1_0_string, inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
-    scan_upgrade_readiness, sweep_all_resources,
+    export_sarif_2_1_0_string, global_search_snapshots, hubble_summaries_to_traffic_edges,
+    inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
+    scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness, sweep_all_resources,
 };
 use clustivo_helm::{
     LocalDriftOptions, build_gitops_fleet_matrix, diff_local_directory_against_cluster,
 };
+use clustivo_k8s::codec::strip_neat_gitops_yaml;
+use clustivo_platform::updater::crypto::sha256_hex;
+use clustivo_platform::{validate_sync_space_id, write_orphan_backup_bundle};
 use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AiSessionId, AppError, AppProject,
-    AuditHistoryItem, CloudProviderKind, ClusterId, ClusterSnapshot, ConfigSnapshotMeta,
-    ContainerFileContent, ContainerFileEntry, CoreCommand, CoreEvent, DiscoveredCloudCluster,
-    DrainOptions, DrainReport, EphemeralContainerSpec, ExternalPrometheusConfig, HealthLevel,
-    HelmChartReadme, HelmChartSearchHit, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary,
-    HelmRepoEntry, HelmStorageDriver, HelmTemplateDryRunResult, HelmUpgradeSpec,
-    HttpBenchmarkResult, HttpBenchmarkSpec, KeymapBinding, KubeletNodeStats, KubeletVolumeStat,
-    LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, NodeTaintLabelPatch, ObjectKey,
-    OpenApiFieldDoc, OpenApiSchemaDoc, PluginExecutionResult, PortForwardSpec, PromQlQueryResult,
-    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, ResourceCategory, ResourceKindRef,
-    ResourceRecord, ResourceUid, SecretPatchEntry, SecurityReportKind, SecurityReportSummary,
-    SecuritySeverity, SshConfigHost, SshConfigHostSource, SweepAllFilter, TrafficEdgeMetric,
-    TrafficOverlaySource, VulnerabilityItem, WasmExtensionSummary,
+    AuditHistoryItem, BreakGlassDuration, CloudProviderKind, ClusterId, ClusterSnapshot,
+    ClusterWorkspaceDef, ConfigSnapshotMeta, ContainerFileContent, ContainerFileEntry,
+    ContainerResizePolicy, CoreCommand, CoreEvent, CorrelatedIncident, CpuMillicores,
+    DiscoveredCloudCluster, DrainOptions, DrainReport, EphemeralContainerSpec,
+    ExternalPrometheusConfig, GitForgeCliKind, GitOpsPrRequest, GitOpsPrResult, GlobalSearchQuery,
+    HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmInstallSpec, HelmReleaseDetail,
+    HelmReleaseSummary, HelmRepoEntry, HelmStorageDriver, HelmTemplateDryRunResult,
+    HelmUpgradeSpec, HttpBenchmarkResult, HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter,
+    KeymapBinding, KubeletNodeStats, KubeletVolumeStat, LocalClusterActionKind,
+    LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProvider,
+    LocalClusterProviderStatus, LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind,
+    MemoryBytes, NodeTaintLabelPatch, ObjectKey, OpenApiFieldDoc, OpenApiSchemaDoc,
+    OrphanDeleteResult, PluginExecutionResult, PodContainerResizeSpec, PodResizePreview,
+    PodResizeStatus, PodStartupPhase, PodStartupWaterfall, PortForwardSpec, PromQlQueryResult,
+    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, RbacSubjectTree, ReachabilityMatrix,
+    RedactedSecret, RenderedTemplateDoc, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, RuntimeSecuritySource, SecretPatchEntry, SecurityReportKind,
+    SecurityReportSummary, SecuritySeverity, SshConfigHost, SshConfigHostSource, SweepAllFilter,
+    SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport,
+    TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId, TerminalSize,
+    TopologyLayoutKind, TrafficEdgeMetric, TrafficInterceptSpec, TrafficInterceptTool,
+    TrafficInterceptToolStatus, TrafficOverlaySource, VulnerabilityItem, WasmExtensionInstallSpec,
+    WasmExtensionSummary, WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -39,9 +56,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::PendingAiProposal;
+use crate::gitops_pr::{orchestrate_optimization_plan, validate_gitops_branch_name};
+use crate::local_clusters::{managed_local_kubeconfig_path, validate_local_cluster_action};
 use crate::mcp::StaticMcpDataSource;
-use crate::mock::MockCoreBackend;
-use crate::mock_seed::{MockClusterState, b64_decode, b64_encode};
+use crate::mock::{MockCoreBackend, current_epoch_ms, json_to_simple_yaml};
+use crate::mock_seed::{
+    MockClusterState, b64_decode, b64_encode, seed_mock_capi_report, seed_mock_federation_report,
+    seed_mock_hubble_flows, seed_mock_optimization_proposals, seed_mock_pipelines_report,
+    seed_mock_policy_reports, seed_mock_tetragon_policies,
+};
 use crate::opencost::estimate_local_allocations;
 use crate::plugins::load_plugins;
 use crate::presets::{export_workspace_preset, import_workspace_preset};
@@ -49,8 +72,15 @@ use crate::real_helpers::{
     collect_gitops_apps_from_snapshot, convert_node_topology, extract_all_snapshot_manifests,
     normalize_keymap_bindings, redact_snapshot_for_storage, secret_entries_to_updates_and_removals,
 };
+use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, build_runtime_security_report};
 use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
-use crate::wasm_abi::{CLUSTIVO_WASM_ABI_VERSION, discover_wasm_extension_summaries};
+use crate::team_sync::store_team_sync_secrets;
+use crate::traffic_intercept::preview_traffic_intercept;
+use crate::wasm_abi::{
+    CLUSTIVO_WASM_ABI_VERSION, WasmCapability, discover_wasm_extension_summaries,
+};
+use crate::wasm_registry::{MAX_WASM_DISPATCH_INPUT_BYTES, validate_wasm_extension_id};
+use crate::web_server::validate_web_server_config;
 
 impl MockCoreBackend {
     pub(crate) fn mock_cluster_snapshot(
@@ -67,12 +97,18 @@ impl MockCoreBackend {
             .get(cluster_id)
             .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
         let mut snap = cluster_state_to_snapshot(cluster, world.now_epoch_ms);
-        snap.read_only = SafetyGuard::is_effective_read_only(cluster_id, &cfg);
+        snap.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+            cluster_id,
+            &cfg,
+            &self.break_glass,
+            current_epoch_ms(),
+        );
         Ok(snap)
     }
 
     pub(crate) fn mock_all_snapshots(&self) -> BTreeMap<ClusterId, ClusterSnapshot> {
         let cfg = self.config();
+        let now_ms = current_epoch_ms();
         let Ok(world) = self.world.read() else {
             return BTreeMap::new();
         };
@@ -81,7 +117,12 @@ impl MockCoreBackend {
             .iter()
             .map(|(cid, c)| {
                 let mut snap = cluster_state_to_snapshot(c, world.now_epoch_ms);
-                snap.read_only = SafetyGuard::is_effective_read_only(cid, &cfg);
+                snap.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+                    cid,
+                    &cfg,
+                    &self.break_glass,
+                    now_ms,
+                );
                 (cid.clone(), snap)
             })
             .collect()
@@ -1717,7 +1758,12 @@ impl MockCoreBackend {
                 )));
             }
             if let Some(ref cid) = effective_cid
-                && SafetyGuard::is_effective_read_only(cid, &cfg)
+                && SafetyGuard::is_effective_read_only_with_break_glass(
+                    cid,
+                    &cfg,
+                    &self.break_glass,
+                    current_epoch_ms(),
+                )
             {
                 return Err(AppError::read_only_blocked(format!(
                     "plugin `{plugin_id}` blocked: cluster `{cid}` is in read-only mode"
@@ -1919,7 +1965,12 @@ impl MockCoreBackend {
             .ok_or_else(|| AppError::not_found(format!("AI proposal `{proposal_id}` not found")))?;
         let summary = if let Some(cmd) = pending.command {
             let cfg = self.config();
-            SafetyGuard::check_command(&cmd, &cfg)?;
+            SafetyGuard::check_command_with_break_glass(
+                &cmd,
+                &cfg,
+                &self.break_glass,
+                current_epoch_ms(),
+            )?;
             self.execute(cmd, events.clone(), cancel).await?;
             format!("Approved & executed `{}`", pending.proposal.title)
         } else {
@@ -1984,53 +2035,28 @@ impl MockCoreBackend {
 
     // --- Round 2 Mock Handlers ---
 
+    pub(crate) fn mock_wasm_extensions_snapshot(&self) -> Vec<WasmExtensionSummary> {
+        let mut extensions = self
+            .wasm_extensions
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let cfg = self.config();
+        for mut ext in discover_wasm_extension_summaries(&self.paths()) {
+            if !extensions.iter().any(|existing| existing.id == ext.id) {
+                ext.enabled =
+                    ext.valid && cfg.enabled_wasm_extensions.iter().any(|id| id == &ext.id);
+                extensions.push(ext);
+            }
+        }
+        extensions
+    }
+
     pub(crate) async fn mock_list_wasm_extensions(
         &self,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let mut extensions = discover_wasm_extension_summaries(&self.paths());
-        let built_ins = vec![
-            WasmExtensionSummary {
-                id: "pod-slo-columns".to_owned(),
-                name: "Pod SLO Burn-Rate Columns".to_owned(),
-                version: "1.2.0".to_owned(),
-                abi_version: CLUSTIVO_WASM_ABI_VERSION,
-                description: "Adds read-only SLO error-budget burn-rate columns to Pod tables."
-                    .to_owned(),
-                author: Some("Clustivo Community".to_owned()),
-                capabilities: vec!["read_resources".to_owned(), "custom_column".to_owned()],
-                entrypoint_wasm: "pod_slo_columns.wasm".to_owned(),
-                wasm_bytes: 48_128,
-                valid: true,
-                error: None,
-                ..WasmExtensionSummary::default()
-            },
-            WasmExtensionSummary {
-                id: "cost-efficiency-rules".to_owned(),
-                name: "FinOps Efficiency Sanitizer".to_owned(),
-                version: "0.9.4".to_owned(),
-                abi_version: CLUSTIVO_WASM_ABI_VERSION,
-                description:
-                    "Flags overprovisioned GPU/memory requests inside the local Cluster Sanitizer."
-                        .to_owned(),
-                author: Some("Clustivo Community".to_owned()),
-                capabilities: vec![
-                    "read_resources".to_owned(),
-                    "read_metrics".to_owned(),
-                    "sanitizer_rule".to_owned(),
-                ],
-                entrypoint_wasm: "cost_rules.wasm".to_owned(),
-                wasm_bytes: 61_440,
-                valid: true,
-                error: None,
-                ..WasmExtensionSummary::default()
-            },
-        ];
-        for ext in built_ins {
-            if !extensions.iter().any(|existing| existing.id == ext.id) {
-                extensions.push(ext);
-            }
-        }
+        let extensions = self.mock_wasm_extensions_snapshot();
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
@@ -2478,6 +2504,2695 @@ impl MockCoreBackend {
                 .await,
         );
         Ok(())
+    }
+
+    // ========================================================================
+    // F-20 Global P0 Deterministic Mock Handlers (F-20.1 through F-20.8)
+    // ========================================================================
+
+    pub(crate) async fn mock_compute_yaml_blame(
+        &self,
+        key: ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&key.cluster_id)?;
+        let base_json = if let Some(rec) = self.find_resource(&key) {
+            rec.summary_json.unwrap_or_else(|| {
+                json!({
+                    "apiVersion": rec.key.kind.api_version(),
+                    "kind": rec.key.kind.kind,
+                    "metadata": {
+                        "name": rec.key.name,
+                        "namespace": rec.key.namespace,
+                        "uid": rec.key.uid.as_str(),
+                        "labels": rec.labels,
+                        "annotations": rec.annotations,
+                    },
+                    "status": {
+                        "phase": rec.status_phase
+                    }
+                })
+            })
+        } else {
+            json!({
+                "apiVersion": key.kind.api_version(),
+                "kind": key.kind.kind,
+                "metadata": {
+                    "name": key.name,
+                    "namespace": key.namespace,
+                    "uid": key.uid.as_str(),
+                    "labels": { "app": key.name },
+                },
+                "spec": {
+                    "replicas": 3
+                },
+                "status": {
+                    "phase": "Running"
+                }
+            })
+        };
+
+        let mut safe_json = SafetyGuard::redact_json_secrets(&base_json);
+        let has_spec = safe_json.get("spec").is_some();
+        let has_spec_replicas = safe_json.pointer("/spec/replicas").is_some();
+        let has_data = safe_json.get("data").is_some();
+
+        if let Some(root) = safe_json.as_object_mut() {
+            if !root.contains_key("status") {
+                root.insert("status".to_owned(), json!({ "phase": "Active" }));
+            }
+            let meta = root
+                .entry("metadata".to_owned())
+                .or_insert_with(|| json!({}));
+            if let Some(meta_obj) = meta.as_object_mut() {
+                let labels_obj = meta_obj
+                    .entry("labels".to_owned())
+                    .or_insert_with(|| json!({}));
+                if let Some(lm) = labels_obj.as_object_mut()
+                    && !lm.contains_key("app")
+                {
+                    lm.insert("app".to_owned(), json!(key.name));
+                }
+                let annos_obj = meta_obj
+                    .entry("annotations".to_owned())
+                    .or_insert_with(|| json!({}));
+                if let Some(am) = annos_obj.as_object_mut() {
+                    am.insert("clustivo.dev/managed-by".to_owned(), json!("argocd"));
+                    am.insert(
+                        "kubectl.kubernetes.io/restartedAt".to_owned(),
+                        json!("2026-12-19T12:00:00Z"),
+                    );
+                }
+
+                let mut argo_fields = serde_json::Map::new();
+                argo_fields.insert(
+                    "f:metadata".to_owned(),
+                    json!({
+                        "f:labels": { "f:app": {} },
+                        "f:annotations": { "f:clustivo.dev/managed-by": {} }
+                    }),
+                );
+                if has_spec {
+                    argo_fields.insert("f:spec".to_owned(), json!({}));
+                } else if has_data {
+                    argo_fields.insert("f:data".to_owned(), json!({}));
+                }
+
+                let mut kubectl_fields = serde_json::Map::new();
+                kubectl_fields.insert(
+                    "f:metadata".to_owned(),
+                    json!({
+                        "f:annotations": {
+                            "f:clustivo.dev/managed-by": {},
+                            "f:kubectl.kubernetes.io/restartedAt": {}
+                        }
+                    }),
+                );
+                if has_spec_replicas {
+                    kubectl_fields.insert("f:spec".to_owned(), json!({ "f:replicas": {} }));
+                }
+
+                meta_obj.insert(
+                    "managedFields".to_owned(),
+                    json!([
+                        {
+                            "manager": "argocd-application-controller",
+                            "operation": "Apply",
+                            "apiVersion": key.kind.api_version(),
+                            "time": "2026-12-19T10:15:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": Value::Object(argo_fields)
+                        },
+                        {
+                            "manager": "kubectl-client-side-apply",
+                            "operation": "Update",
+                            "apiVersion": key.kind.api_version(),
+                            "time": "2026-12-19T11:30:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": Value::Object(kubectl_fields)
+                        },
+                        {
+                            "manager": "kube-controller-manager",
+                            "operation": "Update",
+                            "subresource": "status",
+                            "apiVersion": key.kind.api_version(),
+                            "time": "2026-12-19T11:45:00Z",
+                            "fieldsType": "FieldsV1",
+                            "fieldsV1": { "f:status": {} }
+                        }
+                    ]),
+                );
+            }
+        }
+
+        let report = compute_yaml_blame(&key, &safe_json);
+        drop(events.send(CoreEvent::YamlBlameReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_scan_orphaned_resources(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        include_kinds: Vec<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.mock_cluster_snapshot(&cluster_id)?;
+        let report = scan_orphaned_resources_with_verified_crds(
+            &snap,
+            namespace.as_deref(),
+            &include_kinds,
+            None,
+            self.mock_now_ms(),
+        );
+        drop(events.send(CoreEvent::OrphanedResourcesReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_delete_orphaned_resources(
+        &self,
+        cmd: &CoreCommand,
+        cluster_id: &ClusterId,
+        keys: &[ObjectKey],
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if keys.is_empty() {
+            return Err(AppError::validation(
+                "at least one orphaned resource key must be selected for deletion",
+            ));
+        }
+        let _ = self.mock_cluster_snapshot(cluster_id)?;
+        let now_ms = current_epoch_ms();
+
+        // Mandatory local 0o600 YAML backup bundle written BEFORE deleting any resources (F-20.2).
+        let mut docs = Vec::new();
+        for key in keys {
+            if &key.cluster_id != cluster_id {
+                continue;
+            }
+            if let Ok((yaml, _, _, _)) = self.build_resource_full_payload(key, true) {
+                let neat = strip_neat_gitops_yaml(&yaml).unwrap_or(yaml);
+                docs.push(SafetyGuard::redact_yaml_secrets(&neat));
+            }
+        }
+        let yaml_bundle = if docs.is_empty() {
+            format!("# Clustivo orphan backup bundle for {cluster_id} (no matching live objects)\n")
+        } else {
+            docs.join("\n---\n")
+        };
+        let backup_path = write_orphan_backup_bundle(
+            &self.paths.orphan_backups_dir(),
+            cluster_id.as_str(),
+            &yaml_bundle,
+            now_ms,
+        )?;
+        let backup_bundle_path = backup_path.to_string_lossy().into_owned();
+
+        let mut deleted_keys = Vec::new();
+        let mut failed = Vec::new();
+        let mut batch_deletes: Vec<(ResourceKindRef, ResourceUid)> = Vec::new();
+
+        {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get_mut(cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            for key in keys {
+                if &key.cluster_id != cluster_id {
+                    failed.push((
+                        key.clone(),
+                        format!(
+                            "resource belongs to cluster `{}` instead of `{cluster_id}`",
+                            key.cluster_id
+                        ),
+                    ));
+                    continue;
+                }
+                let canonical = key.kind.canonical_key();
+                if let Some(list) = cluster.resources.get_mut(&canonical)
+                    && let Some(pos) = list.iter().position(|r| {
+                        r.key.uid == key.uid
+                            || (r.key.name == key.name && r.key.namespace == key.namespace)
+                    })
+                {
+                    let removed = list.remove(pos);
+                    batch_deletes.push((removed.key.kind.clone(), removed.key.uid.clone()));
+                    deleted_keys.push(removed.key);
+                } else {
+                    failed.push((
+                        key.clone(),
+                        format!("resource `{}` not found", key.display_qualified()),
+                    ));
+                }
+            }
+        }
+
+        let summary = format!(
+            "Deleted {} orphaned resource(s) in `{cluster_id}` (failed={}; backup={backup_bundle_path})",
+            deleted_keys.len(),
+            failed.len()
+        );
+        drop(SafetyGuard::record_mutation_audit(
+            self.store(),
+            cmd,
+            &summary,
+            now_ms,
+        ));
+
+        for (kind, uid) in batch_deletes {
+            drop(
+                events
+                    .send(CoreEvent::ResourceBatch {
+                        cluster_id: cluster_id.clone(),
+                        kind,
+                        is_reset: false,
+                        upserts: Vec::new(),
+                        deletes: vec![uid],
+                    })
+                    .await,
+            );
+        }
+
+        drop(
+            events
+                .send(CoreEvent::OrphanedResourcesDeleted(OrphanDeleteResult {
+                    backup_bundle_path,
+                    deleted_keys,
+                    failed,
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_policy_reports(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let report =
+            seed_mock_policy_reports(&cluster_id, namespace.as_deref(), self.mock_now_ms());
+        drop(events.send(CoreEvent::PolicyReportsReady(report)).await);
+        Ok(())
+    }
+
+    fn compute_mock_attack_paths(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+    ) -> Result<clustivo_types::AttackPathReport, AppError> {
+        let snap = self.mock_cluster_snapshot(cluster_id)?;
+        let now_ms = self.mock_now_ms();
+        let (topology, reachability, rbac) = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let topo = Self::build_topology_graph(
+                cluster,
+                None,
+                TopologyLayoutKind::Architecture,
+                &[],
+                None,
+                1,
+            );
+            let reach = namespace
+                .and_then(|ns| cluster.reachability.get(ns).cloned())
+                .or_else(|| cluster.reachability.values().next().cloned())
+                .unwrap_or_else(|| ReachabilityMatrix {
+                    cluster_id: cluster_id.clone(),
+                    namespace: namespace.unwrap_or("payments").to_owned(),
+                    workloads: Vec::new(),
+                    cells: Vec::new(),
+                });
+            let rbac: RbacSubjectTree = cluster.rbac_tree.clone();
+            (topo, reach, rbac)
+        };
+        let cloud_iam = analyze_cloud_iam(&snap, now_ms);
+        let security = vec![
+            SecurityReportSummary {
+                id: format!("mock-sec-checkout-{}", cluster_id.0),
+                cluster_id: cluster_id.clone(),
+                namespace: Some("payments".to_owned()),
+                resource_name: "checkout-api".to_owned(),
+                image: Some("ghcr.io/clustivo/checkout-api:v4.19.0".to_owned()),
+                kind: SecurityReportKind::VulnerabilityReport,
+                critical: 1,
+                high: 2,
+                medium: 3,
+                low: 1,
+                unknown: 0,
+                items: vec![VulnerabilityItem {
+                    vuln_id: "CVE-2026-0001".to_owned(),
+                    pkg_name: "openssl".to_owned(),
+                    installed_version: "3.0.11".to_owned(),
+                    fixed_version: Some("3.0.15".to_owned()),
+                    severity: SecuritySeverity::Critical,
+                    title: "Critical TLS parser vulnerability in checkout-api".to_owned(),
+                    primary_url: Some("https://avd.aquasec.com/nvd/cve-2026-0001".to_owned()),
+                }],
+                sbom_component_count: None,
+                scanned_at_epoch_ms: now_ms,
+            },
+            SecurityReportSummary {
+                id: format!("mock-sec-demo-{}", cluster_id.0),
+                cluster_id: cluster_id.clone(),
+                namespace: Some("default".to_owned()),
+                resource_name: "demo-api".to_owned(),
+                image: Some("ghcr.io/clustivo/demo-api:v4.19.0".to_owned()),
+                kind: SecurityReportKind::VulnerabilityReport,
+                critical: 1,
+                high: 0,
+                medium: 1,
+                low: 0,
+                unknown: 0,
+                items: vec![VulnerabilityItem {
+                    vuln_id: "CVE-2026-0042".to_owned(),
+                    pkg_name: "libcrypto".to_owned(),
+                    installed_version: "3.0.11".to_owned(),
+                    fixed_version: Some("3.0.15".to_owned()),
+                    severity: SecuritySeverity::Critical,
+                    title: "Critical crypto vulnerability in demo-api".to_owned(),
+                    primary_url: Some("https://avd.aquasec.com/nvd/cve-2026-0042".to_owned()),
+                }],
+                sbom_component_count: None,
+                scanned_at_epoch_ms: now_ms,
+            },
+        ];
+        let runtime_alerts = self.runtime_alerts.list_alerts(cluster_id, namespace);
+        let mut report = analyze_attack_paths_with_runtime(
+            &snap,
+            &topology,
+            &reachability,
+            &rbac,
+            &cloud_iam,
+            &security,
+            &runtime_alerts,
+            now_ms,
+        );
+        if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+            report.chains.retain(|chain| {
+                chain
+                    .hops
+                    .iter()
+                    .any(|hop| hop.namespace.as_deref() == Some(ns))
+            });
+        }
+        Ok(report)
+    }
+
+    pub(crate) async fn mock_analyze_attack_paths(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = self.compute_mock_attack_paths(&cluster_id, namespace.as_deref())?;
+        drop(events.send(CoreEvent::AttackPathsReady(report)).await);
+        Ok(())
+    }
+
+    fn build_mock_pod_resize_preview(
+        &self,
+        key: &ObjectKey,
+        container_resizes: &[PodContainerResizeSpec],
+    ) -> Result<MockPodResizeComputation, AppError> {
+        let rec = self.find_resource(key).ok_or_else(|| {
+            AppError::not_found(format!("pod `{}` not found", key.display_qualified()))
+        })?;
+        for spec in container_resizes {
+            if spec.container_name.trim().is_empty() {
+                return Err(AppError::validation(
+                    "container_name must not be empty in PodContainerResizeSpec",
+                ));
+            }
+            if let Some(ref v) = spec.cpu_request {
+                let _ = CpuMillicores::parse_k8s(v)
+                    .map_err(|e| AppError::validation(format!("invalid cpu_request `{v}`: {e}")))?;
+            }
+            if let Some(ref v) = spec.cpu_limit {
+                let _ = CpuMillicores::parse_k8s(v)
+                    .map_err(|e| AppError::validation(format!("invalid cpu_limit `{v}`: {e}")))?;
+            }
+            if let Some(ref v) = spec.memory_request {
+                let _ = MemoryBytes::parse_k8s(v).map_err(|e| {
+                    AppError::validation(format!("invalid memory_request `{v}`: {e}"))
+                })?;
+            }
+            if let Some(ref v) = spec.memory_limit {
+                let _ = MemoryBytes::parse_k8s(v).map_err(|e| {
+                    AppError::validation(format!("invalid memory_limit `{v}`: {e}"))
+                })?;
+            }
+        }
+
+        let before_raw = rec.summary_json.unwrap_or_else(|| {
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": rec.key.name,
+                    "namespace": rec.key.namespace,
+                    "uid": rec.key.uid.as_str(),
+                },
+                "spec": {
+                    "containers": [{
+                        "name": rec.key.name,
+                        "resources": {
+                            "requests": { "cpu": "250m", "memory": "512Mi" },
+                            "limits": { "cpu": "1000m", "memory": "1024Mi" }
+                        },
+                        "resizePolicy": [
+                            { "resourceName": "cpu", "restartPolicy": "NotRequired" },
+                            { "resourceName": "memory", "restartPolicy": "RestartContainer" }
+                        ]
+                    }]
+                }
+            })
+        });
+        let before_json = SafetyGuard::redact_json_secrets(&before_raw);
+        let before_yaml = json_to_simple_yaml(&before_json);
+
+        let mut after_json = before_json.clone();
+        let mut will_restart_containers = Vec::new();
+        let mut no_restart_containers = Vec::new();
+        let mut allocated_resources: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+
+        if let Some(containers) = after_json
+            .pointer_mut("/spec/containers")
+            .and_then(Value::as_array_mut)
+        {
+            for spec in container_resizes {
+                let target_idx = containers
+                    .iter()
+                    .position(|c| {
+                        c.get("name").and_then(Value::as_str) == Some(spec.container_name.as_str())
+                    })
+                    .or_else(|| (!containers.is_empty()).then_some(0));
+
+                let mut cpu_restart_from_pod = false;
+                let mut mem_restart_from_pod = false;
+
+                if let Some(idx) = target_idx
+                    && let Some(c_obj) = containers[idx].as_object_mut()
+                {
+                    if let Some(policies) = c_obj.get("resizePolicy").and_then(Value::as_array) {
+                        for pol in policies {
+                            let res_name = pol.get("resourceName").and_then(Value::as_str);
+                            let restart = pol.get("restartPolicy").and_then(Value::as_str)
+                                == Some("RestartContainer");
+                            if res_name == Some("cpu") && restart {
+                                cpu_restart_from_pod = true;
+                            }
+                            if res_name == Some("memory") && restart {
+                                mem_restart_from_pod = true;
+                            }
+                        }
+                    }
+
+                    let resources = c_obj
+                        .entry("resources".to_owned())
+                        .or_insert_with(|| json!({}));
+                    if let Some(res_obj) = resources.as_object_mut() {
+                        let reqs = res_obj
+                            .entry("requests".to_owned())
+                            .or_insert_with(|| json!({}));
+                        if let Some(req_obj) = reqs.as_object_mut() {
+                            if let Some(ref cpu_req) = spec.cpu_request {
+                                req_obj.insert("cpu".to_owned(), json!(cpu_req));
+                            }
+                            if let Some(ref mem_req) = spec.memory_request {
+                                req_obj.insert("memory".to_owned(), json!(mem_req));
+                            }
+                        }
+                        let lims = res_obj
+                            .entry("limits".to_owned())
+                            .or_insert_with(|| json!({}));
+                        if let Some(lim_obj) = lims.as_object_mut() {
+                            if let Some(ref cpu_lim) = spec.cpu_limit {
+                                lim_obj.insert("cpu".to_owned(), json!(cpu_lim));
+                            }
+                            if let Some(ref mem_lim) = spec.memory_limit {
+                                lim_obj.insert("memory".to_owned(), json!(mem_lim));
+                            }
+                        }
+                    }
+
+                    let mut alloc_map = BTreeMap::new();
+                    if let Some(cpu_val) = spec.cpu_request.clone().or_else(|| {
+                        containers[idx]
+                            .pointer("/resources/requests/cpu")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    }) {
+                        alloc_map.insert("cpu".to_owned(), cpu_val);
+                    }
+                    if let Some(mem_val) = spec.memory_request.clone().or_else(|| {
+                        containers[idx]
+                            .pointer("/resources/requests/memory")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    }) {
+                        alloc_map.insert("memory".to_owned(), mem_val);
+                    }
+                    allocated_resources.insert(spec.container_name.clone(), alloc_map);
+                }
+
+                let cpu_changed = spec.cpu_request.is_some() || spec.cpu_limit.is_some();
+                let mem_changed = spec.memory_request.is_some() || spec.memory_limit.is_some();
+                let will_restart = (cpu_changed
+                    && (cpu_restart_from_pod
+                        || spec.cpu_restart_policy == ContainerResizePolicy::RestartContainer))
+                    || (mem_changed
+                        && (mem_restart_from_pod
+                            || spec.memory_restart_policy
+                                == ContainerResizePolicy::RestartContainer));
+                if will_restart {
+                    will_restart_containers.push(spec.container_name.clone());
+                } else {
+                    no_restart_containers.push(spec.container_name.clone());
+                }
+            }
+        }
+
+        let after_yaml = json_to_simple_yaml(&after_json);
+        let preview = PodResizePreview {
+            key: key.clone(),
+            supported: true,
+            unsupported_reason: None,
+            before_yaml,
+            after_yaml,
+            will_restart_containers,
+            no_restart_containers,
+            server_status_resize: Some("Proposed".to_owned()),
+        };
+        Ok(MockPodResizeComputation {
+            preview,
+            after_json,
+            allocated_resources,
+        })
+    }
+
+    pub(crate) async fn mock_preview_resize_pod_in_place(
+        &self,
+        key: ObjectKey,
+        container_resizes: Vec<PodContainerResizeSpec>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let computed = self.build_mock_pod_resize_preview(&key, &container_resizes)?;
+        drop(
+            events
+                .send(CoreEvent::PodResizePreviewReady(computed.preview))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_resize_pod_in_place(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        container_resizes: &[PodContainerResizeSpec],
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if container_resizes.is_empty() {
+            return Err(AppError::validation(
+                "at least one container resize specification is required",
+            ));
+        }
+        let MockPodResizeComputation {
+            preview,
+            mut after_json,
+            allocated_resources,
+        } = self.build_mock_pod_resize_preview(key, container_resizes)?;
+
+        if let Some(root) = after_json.as_object_mut() {
+            let status = root.entry("status".to_owned()).or_insert_with(|| json!({}));
+            if let Some(st) = status.as_object_mut() {
+                st.insert("resize".to_owned(), json!("InProgress"));
+            }
+        }
+
+        let updated_rec = {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            world.next_resource_version += 1;
+            let rv = world.next_resource_version.to_string();
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let list = cluster
+                .resources
+                .get_mut(&key.kind.canonical_key())
+                .ok_or_else(|| {
+                    AppError::not_found(format!("kind `{}` not found", key.kind.kind))
+                })?;
+            let rec = list
+                .iter_mut()
+                .find(|r| {
+                    r.key.uid == key.uid
+                        || (r.key.name == key.name && r.key.namespace == key.namespace)
+                })
+                .ok_or_else(|| {
+                    AppError::not_found(format!("pod `{}` not found", key.display_qualified()))
+                })?;
+            rec.resource_version = rv;
+            rec.summary_json = Some(after_json);
+            if let Some(first) = container_resizes.first() {
+                if let Some(ref c_req) = first.cpu_request
+                    && let Ok(parsed) = CpuMillicores::parse_k8s(c_req)
+                {
+                    rec.cpu_request_m = Some(parsed.as_millicores());
+                }
+                if let Some(ref c_lim) = first.cpu_limit
+                    && let Ok(parsed) = CpuMillicores::parse_k8s(c_lim)
+                {
+                    rec.cpu_limit_m = Some(parsed.as_millicores());
+                }
+                if let Some(ref m_req) = first.memory_request
+                    && let Ok(parsed) = MemoryBytes::parse_k8s(m_req)
+                {
+                    rec.mem_request_bytes = Some(parsed.as_bytes());
+                }
+                if let Some(ref m_lim) = first.memory_limit
+                    && let Ok(parsed) = MemoryBytes::parse_k8s(m_lim)
+                {
+                    rec.mem_limit_bytes = Some(parsed.as_bytes());
+                }
+            }
+            rec.clone()
+        };
+
+        let summary = format!(
+            "Applied in-place Pod resize to {} (restart={}, no_restart={})",
+            key.display_qualified(),
+            preview.will_restart_containers.len(),
+            preview.no_restart_containers.len()
+        );
+        drop(SafetyGuard::record_mutation_audit_with_diff(
+            self.store(),
+            cmd,
+            &summary,
+            Some(&preview.before_yaml),
+            Some(&preview.after_yaml),
+            current_epoch_ms(),
+        ));
+
+        drop(
+            events
+                .send(CoreEvent::ResourceBatch {
+                    cluster_id: key.cluster_id.clone(),
+                    kind: key.kind.clone(),
+                    is_reset: false,
+                    upserts: vec![updated_rec],
+                    deletes: Vec::new(),
+                })
+                .await,
+        );
+        drop(
+            events
+                .send(CoreEvent::PodResizeApplied(PodResizeStatus {
+                    key: key.clone(),
+                    status_resize: Some("InProgress".to_owned()),
+                    allocated_resources,
+                    conditions: vec!["PodResizeInProgress: True".to_owned()],
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_update_pvc_volume_attributes_class(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        class_name: &str,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let trimmed = class_name.trim();
+        if !is_valid_dns_subdomain(trimmed) {
+            return Err(AppError::validation(format!(
+                "invalid VolumeAttributesClass name `{class_name}` (must be a non-empty RFC 1123 DNS subdomain)"
+            )));
+        }
+
+        let updated = {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            world.next_resource_version += 1;
+            let rv = world.next_resource_version.to_string();
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let list = cluster
+                .resources
+                .get_mut(&key.kind.canonical_key())
+                .ok_or_else(|| {
+                    AppError::not_found(format!("kind `{}` not found", key.kind.kind))
+                })?;
+            let rec = list
+                .iter_mut()
+                .find(|r| {
+                    r.key.uid == key.uid
+                        || (r.key.name == key.name && r.key.namespace == key.namespace)
+                })
+                .ok_or_else(|| {
+                    AppError::not_found(format!("PVC `{}` not found", key.display_qualified()))
+                })?;
+            rec.resource_version = rv;
+            rec.extra_columns
+                .insert("VAC".to_owned(), trimmed.to_owned());
+            if let Some(spec) = rec
+                .summary_json
+                .as_mut()
+                .and_then(|j| j.get_mut("spec"))
+                .and_then(Value::as_object_mut)
+            {
+                spec.insert("volumeAttributesClassName".to_owned(), json!(trimmed));
+            }
+            rec.clone()
+        };
+
+        let summary = format!(
+            "Updated PVC {} volumeAttributesClassName to `{trimmed}`",
+            key.display_qualified()
+        );
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::ResourceBatch {
+                    cluster_id: key.cluster_id.clone(),
+                    kind: key.kind.clone(),
+                    is_reset: false,
+                    upserts: vec![updated],
+                    deletes: Vec::new(),
+                })
+                .await,
+        );
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "update_pvc_volume_attributes_class".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_compute_pod_startup_waterfall(
+        &self,
+        key: ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&key.cluster_id)?;
+        let pod_opt = self.find_resource(&key);
+        let base_ms = pod_opt
+            .as_ref()
+            .map(|p| p.created_at_epoch_ms)
+            .unwrap_or_else(|| self.mock_now_ms().saturating_sub(120_000));
+        let is_ready = pod_opt
+            .as_ref()
+            .is_none_or(|p| p.health == HealthLevel::Healthy);
+        let image = pod_opt
+            .as_ref()
+            .and_then(|p| {
+                p.summary_json
+                    .as_ref()
+                    .and_then(|j| j.pointer("/spec/containers/0/image"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("ghcr.io/clustivo/checkout-api:v4.19.0");
+
+        let d_sched = 180_u64;
+        let d_vol = 420_u64;
+        let d_pull = 4_850_u64;
+        let d_init = 610_u64;
+        let d_start = 340_u64;
+        let d_probe = 1_120_u64;
+        let mut cursor = base_ms;
+
+        let mut phases = Vec::with_capacity(7);
+        for (name, dur, detail, bottleneck) in [
+            (
+                "Scheduling",
+                d_sched,
+                "Bound to worker node via kube-scheduler".to_owned(),
+                false,
+            ),
+            (
+                "VolumeAttach",
+                d_vol,
+                "Attached CSI volume and mounted ConfigMaps/Secrets".to_owned(),
+                false,
+            ),
+            (
+                "ImagePull",
+                d_pull,
+                format!("Pulled image `{image}` (largest startup bottleneck)"),
+                true,
+            ),
+            (
+                "InitContainers",
+                d_init,
+                "Completed init container preflight checks".to_owned(),
+                false,
+            ),
+            (
+                "ContainerStart",
+                d_start,
+                "Started container runtime process via containerd".to_owned(),
+                false,
+            ),
+            (
+                "ReadinessProbe",
+                d_probe,
+                "HTTP GET /healthz returned 200 OK".to_owned(),
+                false,
+            ),
+            (
+                "Ready",
+                0_u64,
+                if is_ready {
+                    "Pod condition Ready=True".to_owned()
+                } else {
+                    "Pod degraded after startup (check Triage card)".to_owned()
+                },
+                false,
+            ),
+        ] {
+            phases.push(PodStartupPhase {
+                phase_name: name.to_owned(),
+                start_epoch_ms: cursor,
+                duration_ms: dur,
+                detail,
+                bottleneck,
+            });
+            cursor = cursor.saturating_add(i64::try_from(dur).unwrap_or(0));
+        }
+
+        let total_duration_ms = d_sched + d_vol + d_pull + d_init + d_start + d_probe;
+        drop(
+            events
+                .send(CoreEvent::PodStartupWaterfallReady(PodStartupWaterfall {
+                    key,
+                    total_duration_ms,
+                    is_ready,
+                    phases,
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_build_incidents(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.mock_cluster_snapshot(&cluster_id)?;
+        let now_ms = self.mock_now_ms();
+        let topology = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            Self::build_topology_graph(
+                cluster,
+                namespace.as_deref(),
+                TopologyLayoutKind::Architecture,
+                &[],
+                None,
+                1,
+            )
+        };
+
+        let mut alert_labels = BTreeMap::new();
+        alert_labels.insert("severity".to_owned(), "critical".to_owned());
+        alert_labels.insert("namespace".to_owned(), "payments".to_owned());
+        let alerts = vec![PrometheusAlert {
+            name: "KubePodCrashLooping".to_owned(),
+            severity: "critical".to_owned(),
+            state: PrometheusAlertState::Firing,
+            namespace: Some("payments".to_owned()),
+            pod: Some("checkout-api-7f9b8c-c3".to_owned()),
+            summary: "Pod checkout-api-7f9b8c-c3 restarted 14 times".to_owned(),
+            active_at: Some("2026-12-19T18:00:00Z".to_owned()),
+            labels: alert_labels,
+        }];
+
+        let mut incidents = build_correlated_incidents(&snap, &topology, &alerts, &[], now_ms);
+        if let Some(ns) = namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            incidents.retain(|inc| {
+                inc.root_candidate
+                    .as_ref()
+                    .and_then(|k| k.namespace.as_deref())
+                    == Some(ns)
+                    || inc
+                        .affected_resources
+                        .iter()
+                        .any(|k| k.namespace.as_deref() == Some(ns))
+            });
+        }
+
+        if incidents.is_empty() {
+            let ns = namespace.unwrap_or_else(|| "default".to_owned());
+            let root = ObjectKey {
+                cluster_id: cluster_id.clone(),
+                kind: ResourceKindRef::deployment(),
+                namespace: Some(ns.clone()),
+                name: "demo-api".to_owned(),
+                uid: ResourceUid::from("mock-inc-root"),
+            };
+            incidents.push(CorrelatedIncident {
+                id: format!("inc-mock-{}-{ns}", cluster_id.0),
+                severity: HealthLevel::Warning,
+                root_candidate: Some(root.clone()),
+                title: format!("Elevated restart velocity in `{ns}`"),
+                first_seen_epoch_ms: now_ms.saturating_sub(300_000),
+                last_seen_epoch_ms: now_ms,
+                affected_resources: vec![root],
+                alert_names: vec!["KubePodRestartRateHigh".to_owned()],
+                warning_event_count: 2,
+                summary: "Deterministic fallback incident correlated across events and alerts."
+                    .to_owned(),
+            });
+        }
+
+        drop(events.send(CoreEvent::IncidentsReady(incidents)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_compute_pvc_disk_usage(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.mock_cluster_snapshot(&cluster_id)?;
+        let now_ms = self.mock_now_ms();
+        let gib = 1024_u64 * 1024 * 1024;
+        let kubelet_stats = vec![
+            KubeletNodeStats {
+                cluster_id: cluster_id.clone(),
+                node_name: "ip-10-0-12-41.ec2.internal".to_owned(),
+                fs_used_bytes: 34 * gib,
+                fs_capacity_bytes: 100 * gib,
+                fs_available_bytes: 66 * gib,
+                volumes: vec![
+                    KubeletVolumeStat {
+                        pvc_name: "pg-data-0".to_owned(),
+                        namespace: "payments".to_owned(),
+                        pod_name: "postgres-primary-0".to_owned(),
+                        used_bytes: 138 * gib,
+                        capacity_bytes: 200 * gib,
+                        available_bytes: 62 * gib,
+                        inodes_used: Some(142_000),
+                        inodes_total: Some(1_048_576),
+                    },
+                    KubeletVolumeStat {
+                        pvc_name: "stale-cache-pvc".to_owned(),
+                        namespace: "payments".to_owned(),
+                        pod_name: "redis-cache-0".to_owned(),
+                        used_bytes: 6 * gib,
+                        capacity_bytes: 20 * gib,
+                        available_bytes: 14 * gib,
+                        inodes_used: Some(4_200),
+                        inodes_total: Some(262_144),
+                    },
+                    KubeletVolumeStat {
+                        pvc_name: "dev-scratch-pvc".to_owned(),
+                        namespace: "sandbox".to_owned(),
+                        pod_name: "echo-svc-dev-1".to_owned(),
+                        used_bytes: 2 * gib,
+                        capacity_bytes: 10 * gib,
+                        available_bytes: 8 * gib,
+                        inodes_used: Some(1_100),
+                        inodes_total: Some(131_072),
+                    },
+                ],
+                collected_at_epoch_ms: now_ms,
+                ..KubeletNodeStats::default()
+            },
+            KubeletNodeStats {
+                cluster_id: cluster_id.clone(),
+                node_name: "ip-10-0-18-92.ec2.internal".to_owned(),
+                fs_used_bytes: 42 * gib,
+                fs_capacity_bytes: 100 * gib,
+                fs_available_bytes: 58 * gib,
+                volumes: vec![KubeletVolumeStat {
+                    pvc_name: "prom-tsdb-0".to_owned(),
+                    namespace: "monitoring".to_owned(),
+                    pod_name: "prometheus-stack-0".to_owned(),
+                    used_bytes: 415 * gib,
+                    capacity_bytes: 500 * gib,
+                    available_bytes: 85 * gib,
+                    inodes_used: Some(520_000),
+                    inodes_total: Some(2_097_152),
+                }],
+                collected_at_epoch_ms: now_ms,
+                ..KubeletNodeStats::default()
+            },
+        ];
+
+        let mut rows = compute_pvc_disk_usage(&snap, &kubelet_stats, &[]);
+        if let Some(ns) = namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rows.retain(|r| r.pvc_key.namespace.as_deref() == Some(ns));
+        }
+        drop(events.send(CoreEvent::PvcDiskUsageReady(rows)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_save_cluster_workspace(
+        &self,
+        mut ws: ClusterWorkspaceDef,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        ws.id = ws.id.trim().to_owned();
+        ws.name = ws.name.trim().to_owned();
+        if ws.name.is_empty() {
+            return Err(AppError::validation(
+                "cluster workspace name must not be empty",
+            ));
+        }
+        if ws.id.is_empty() {
+            ws.id = slugify_id(&ws.name);
+        }
+        let workspaces = {
+            let mut cfg = self
+                .config
+                .write()
+                .map_err(|_| AppError::internal("mock config lock poisoned"))?;
+            if let Some(existing) = cfg.cluster_workspaces.iter_mut().find(|w| w.id == ws.id) {
+                *existing = ws;
+            } else {
+                cfg.cluster_workspaces.push(ws);
+            }
+            cfg.cluster_workspaces.clone()
+        };
+        drop(
+            events
+                .send(CoreEvent::ClusterWorkspacesUpdated(workspaces))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_delete_cluster_workspace(
+        &self,
+        workspace_id: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let workspaces = {
+            let mut cfg = self
+                .config
+                .write()
+                .map_err(|_| AppError::internal("mock config lock poisoned"))?;
+            cfg.cluster_workspaces.retain(|w| w.id != workspace_id);
+            cfg.cluster_workspaces.clone()
+        };
+        drop(
+            events
+                .send(CoreEvent::ClusterWorkspacesUpdated(workspaces))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_global_search_across_clusters(
+        &self,
+        query: GlobalSearchQuery,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snaps = self.mock_all_snapshots();
+        let snap_refs: Vec<&ClusterSnapshot> = snaps.values().collect();
+        let hits = global_search_snapshots(&snap_refs, &query);
+        drop(events.send(CoreEvent::GlobalSearchResults(hits)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_unlock_cluster_temporarily(
+        &self,
+        cluster_id: ClusterId,
+        confirmation_name: String,
+        duration: BreakGlassDuration,
+        reason: Option<String>,
+        now_ms: i64,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let cfg = self.config();
+        let cluster_name = cfg
+            .cluster_overrides
+            .get(&cluster_id)
+            .and_then(|ov| ov.display_name.clone())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.world.read().ok().and_then(|w| {
+                    w.clusters
+                        .get(&cluster_id)
+                        .map(|c| c.catalog.display_name.clone())
+                })
+            })
+            .unwrap_or_else(|| cluster_id.as_str().to_owned());
+
+        let state = self.break_glass.unlock(
+            &cluster_id,
+            &cluster_name,
+            &confirmation_name,
+            duration,
+            reason,
+            &cfg,
+            now_ms,
+        )?;
+
+        let detail = format!(
+            "Break-Glass unlocked `{}` for {} (expires_at={}{})",
+            state.cluster_name,
+            state.duration.label(),
+            state.expires_at_epoch_ms,
+            state
+                .reason
+                .as_deref()
+                .map_or(String::new(), |r| format!(", reason={r}"))
+        );
+        drop(SafetyGuard::record_break_glass_audit(
+            self.store(),
+            &cluster_id,
+            "break_glass_unlock",
+            &detail,
+            now_ms,
+        ));
+
+        drop(
+            events
+                .send(CoreEvent::BreakGlassStateUpdated(
+                    self.break_glass.active_states(now_ms),
+                ))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_relock_cluster(
+        &self,
+        cluster_id: ClusterId,
+        now_ms: i64,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let revoked = self.break_glass.revoke(&cluster_id);
+        let detail = match revoked {
+            Some(prev) => format!(
+                "Break-Glass unlock manually revoked for `{}` (duration={})",
+                prev.cluster_name,
+                prev.duration.label()
+            ),
+            None => format!("Explicit Break-Glass relock confirmed for `{cluster_id}`"),
+        };
+        drop(SafetyGuard::record_break_glass_audit(
+            self.store(),
+            &cluster_id,
+            "break_glass_revoke",
+            &detail,
+            now_ms,
+        ));
+        drop(
+            events
+                .send(CoreEvent::BreakGlassStateUpdated(
+                    self.break_glass.active_states(now_ms),
+                ))
+                .await,
+        );
+        Ok(())
+    }
+
+    // ========================================================================
+    // F-23 Pillar 3.21 Deterministic Mock Handlers (F-23.1 through F-23.10)
+    // ========================================================================
+
+    pub(crate) async fn mock_configure_team_sync(
+        &self,
+        mut config: TeamSyncConfig,
+        passphrase: Option<RedactedSecret>,
+        backend_secret: Option<RedactedSecret>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if config.enabled && config.space_id.trim().is_empty() {
+            return Err(AppError::validation(
+                "team sync space_id must not be empty when enabled",
+            ));
+        }
+        store_team_sync_secrets(
+            &mut config,
+            passphrase.as_ref(),
+            backend_secret.as_ref(),
+            self.keychain.as_ref(),
+        )?;
+
+        let space_id = if config.space_id.trim().is_empty() {
+            "platform-sre".to_owned()
+        } else {
+            config.space_id.trim().to_owned()
+        };
+        let space_name = if config.space_name.trim().is_empty() {
+            space_id.clone()
+        } else {
+            config.space_name.trim().to_owned()
+        };
+        let now_ms = self.mock_now_ms();
+        let bundle_sha256 = sha256_hex(format!("mock-team-sync:{space_id}:{now_ms}").as_bytes());
+
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.team_sync = config.clone();
+        }
+
+        let revision = if let Ok(mut spaces) = self.team_sync_spaces.write() {
+            if let Some(existing) = spaces.iter_mut().find(|s| s.space_id == space_id) {
+                existing.space_name = space_name;
+                existing.updated_at_epoch_ms = now_ms;
+                existing.local_revision
+            } else {
+                spaces.push(TeamSyncSpaceSummary {
+                    space_id: space_id.clone(),
+                    space_name,
+                    local_revision: 1,
+                    remote_revision: 1,
+                    remote_sha256: bundle_sha256.clone(),
+                    updated_at_epoch_ms: now_ms,
+                    has_conflict: false,
+                    diff_summary: vec!["Configured encrypted mock space".to_owned()],
+                });
+                1
+            }
+        } else {
+            1
+        };
+
+        drop(
+            events
+                .send(CoreEvent::TeamSyncStatusUpdated(TeamSyncStatusReport {
+                    space_id,
+                    revision,
+                    bundle_sha256,
+                    action: "configured".to_owned(),
+                    conflict_detected: false,
+                    changed_sections: vec!["team_sync.config".to_owned()],
+                    message: Some(
+                        "Encrypted team sync configuration saved (passphrase stored in keychain)"
+                            .to_owned(),
+                    ),
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_list_team_sync_spaces(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let spaces = self
+            .team_sync_spaces
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        drop(events.send(CoreEvent::TeamSyncSpacesListed(spaces)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_preview_team_sync_diff(
+        &self,
+        space_id: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let trimmed = space_id.trim();
+        validate_sync_space_id(trimmed)?;
+        let report = {
+            let spaces = self
+                .team_sync_spaces
+                .read()
+                .map_err(|_| AppError::internal("mock team sync lock poisoned"))?;
+            if let Some(s) = spaces.iter().find(|s| s.space_id == trimmed) {
+                TeamSyncStatusReport {
+                    space_id: s.space_id.clone(),
+                    revision: s.remote_revision,
+                    bundle_sha256: s.remote_sha256.clone(),
+                    action: "preview".to_owned(),
+                    conflict_detected: s.has_conflict,
+                    changed_sections: s.diff_summary.clone(),
+                    message: Some(format!(
+                        "Encrypted preview for `{}` (local rev {} vs remote rev {})",
+                        s.space_name, s.local_revision, s.remote_revision
+                    )),
+                }
+            } else {
+                TeamSyncStatusReport {
+                    space_id: trimmed.to_owned(),
+                    revision: 1,
+                    bundle_sha256: sha256_hex(format!("mock-preview:{trimmed}").as_bytes()),
+                    action: "preview".to_owned(),
+                    conflict_detected: false,
+                    changed_sections: vec!["aliases".to_owned(), "cluster_workspaces".to_owned()],
+                    message: Some(format!("No remote drift detected for `{trimmed}`")),
+                }
+            }
+        };
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_pull_team_sync_space(
+        &self,
+        space_id: String,
+        allow_import_plugins: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let trimmed = space_id.trim();
+        validate_sync_space_id(trimmed)?;
+        let now_ms = self.mock_now_ms();
+        let (revision, bundle_sha256) = {
+            let mut spaces = self
+                .team_sync_spaces
+                .write()
+                .map_err(|_| AppError::internal("mock team sync lock poisoned"))?;
+            if let Some(s) = spaces.iter_mut().find(|s| s.space_id == trimmed) {
+                s.local_revision = s.remote_revision;
+                s.has_conflict = false;
+                s.updated_at_epoch_ms = now_ms;
+                s.diff_summary = vec![format!("Pulled encrypted rev {}", s.remote_revision)];
+                (s.remote_revision, s.remote_sha256.clone())
+            } else {
+                let sha = sha256_hex(format!("mock-pull:{trimmed}:1").as_bytes());
+                spaces.push(TeamSyncSpaceSummary {
+                    space_id: trimmed.to_owned(),
+                    space_name: trimmed.to_owned(),
+                    local_revision: 1,
+                    remote_revision: 1,
+                    remote_sha256: sha.clone(),
+                    updated_at_epoch_ms: now_ms,
+                    has_conflict: false,
+                    diff_summary: vec!["Pulled encrypted rev 1".to_owned()],
+                });
+                (1, sha)
+            }
+        };
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.team_sync.last_synced_revision = revision;
+            cfg.team_sync.last_synced_sha256 = Some(bundle_sha256.clone());
+        }
+        let mut changed = vec!["aliases".to_owned(), "promql_snippets".to_owned()];
+        if allow_import_plugins {
+            changed.push("plugins".to_owned());
+        }
+        drop(
+            events
+                .send(CoreEvent::TeamSyncStatusUpdated(TeamSyncStatusReport {
+                    space_id: trimmed.to_owned(),
+                    revision,
+                    bundle_sha256,
+                    action: "pulled".to_owned(),
+                    conflict_detected: false,
+                    changed_sections: changed,
+                    message: Some(if allow_import_plugins {
+                        format!("Pulled encrypted space `{trimmed}` rev {revision} (plugins imported)")
+                    } else {
+                        format!(
+                            "Pulled encrypted space `{trimmed}` rev {revision} (plugins skipped unless explicitly opted in)"
+                        )
+                    }),
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_push_team_sync_space(
+        &self,
+        space_id: String,
+        force: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let trimmed = space_id.trim();
+        validate_sync_space_id(trimmed)?;
+        let now_ms = self.mock_now_ms();
+        let report = {
+            let mut spaces = self
+                .team_sync_spaces
+                .write()
+                .map_err(|_| AppError::internal("mock team sync lock poisoned"))?;
+            if let Some(s) = spaces.iter_mut().find(|s| s.space_id == trimmed) {
+                if s.has_conflict && !force {
+                    TeamSyncStatusReport {
+                        space_id: s.space_id.clone(),
+                        revision: s.remote_revision,
+                        bundle_sha256: s.remote_sha256.clone(),
+                        action: "conflict".to_owned(),
+                        conflict_detected: true,
+                        changed_sections: s.diff_summary.clone(),
+                        message: Some(format!(
+                            "Conflict detected on `{trimmed}` (local rev {} < remote rev {}); resolve or pass force=true",
+                            s.local_revision, s.remote_revision
+                        )),
+                    }
+                } else {
+                    let next_rev = s.remote_revision.max(s.local_revision).saturating_add(1);
+                    let next_sha = sha256_hex(format!("mock-push:{trimmed}:{next_rev}").as_bytes());
+                    s.local_revision = next_rev;
+                    s.remote_revision = next_rev;
+                    s.remote_sha256 = next_sha.clone();
+                    s.has_conflict = false;
+                    s.updated_at_epoch_ms = now_ms;
+                    s.diff_summary = vec![format!("Pushed encrypted rev {next_rev}")];
+                    TeamSyncStatusReport {
+                        space_id: s.space_id.clone(),
+                        revision: next_rev,
+                        bundle_sha256: next_sha,
+                        action: "pushed".to_owned(),
+                        conflict_detected: false,
+                        changed_sections: vec![
+                            "aliases".to_owned(),
+                            "cluster_workspaces".to_owned(),
+                        ],
+                        message: Some(format!(
+                            "Sealed & pushed encrypted space `{trimmed}` rev {next_rev}"
+                        )),
+                    }
+                }
+            } else {
+                let sha = sha256_hex(format!("mock-push:{trimmed}:1").as_bytes());
+                spaces.push(TeamSyncSpaceSummary {
+                    space_id: trimmed.to_owned(),
+                    space_name: trimmed.to_owned(),
+                    local_revision: 1,
+                    remote_revision: 1,
+                    remote_sha256: sha.clone(),
+                    updated_at_epoch_ms: now_ms,
+                    has_conflict: false,
+                    diff_summary: vec!["Pushed encrypted rev 1".to_owned()],
+                });
+                TeamSyncStatusReport {
+                    space_id: trimmed.to_owned(),
+                    revision: 1,
+                    bundle_sha256: sha,
+                    action: "pushed".to_owned(),
+                    conflict_detected: false,
+                    changed_sections: vec!["aliases".to_owned()],
+                    message: Some(format!(
+                        "Sealed & pushed new encrypted space `{trimmed}` rev 1"
+                    )),
+                }
+            }
+        };
+        if !report.conflict_detected
+            && let Ok(mut cfg) = self.config.write()
+        {
+            cfg.team_sync.last_synced_revision = report.revision;
+            cfg.team_sync.last_synced_sha256 = Some(report.bundle_sha256.clone());
+        }
+        drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_resolve_team_sync_conflict(
+        &self,
+        space_id: String,
+        resolution: SyncConflictResolution,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let trimmed = space_id.trim();
+        validate_sync_space_id(trimmed)?;
+        let now_ms = self.mock_now_ms();
+        let (action, revision, bundle_sha256) = {
+            let mut spaces = self
+                .team_sync_spaces
+                .write()
+                .map_err(|_| AppError::internal("mock team sync lock poisoned"))?;
+            if let Some(s) = spaces.iter_mut().find(|s| s.space_id == trimmed) {
+                s.has_conflict = false;
+                s.updated_at_epoch_ms = now_ms;
+                match resolution {
+                    SyncConflictResolution::AcceptRemote => {
+                        s.local_revision = s.remote_revision;
+                        s.diff_summary = vec!["Accepted remote encrypted bundle".to_owned()];
+                        (
+                            "pulled".to_owned(),
+                            s.remote_revision,
+                            s.remote_sha256.clone(),
+                        )
+                    }
+                    SyncConflictResolution::KeepLocalForcePush => {
+                        let next_rev = s.remote_revision.saturating_add(1);
+                        let sha = sha256_hex(format!("mock-force:{trimmed}:{next_rev}").as_bytes());
+                        s.local_revision = next_rev;
+                        s.remote_revision = next_rev;
+                        s.remote_sha256 = sha.clone();
+                        s.diff_summary = vec!["Force-pushed local encrypted bundle".to_owned()];
+                        ("pushed".to_owned(), next_rev, sha)
+                    }
+                    SyncConflictResolution::MergeNonConflicting => {
+                        let next_rev = s.remote_revision.saturating_add(1);
+                        let sha = sha256_hex(format!("mock-merge:{trimmed}:{next_rev}").as_bytes());
+                        s.local_revision = next_rev;
+                        s.remote_revision = next_rev;
+                        s.remote_sha256 = sha.clone();
+                        s.diff_summary = vec!["Merged non-conflicting sections".to_owned()];
+                        ("pushed".to_owned(), next_rev, sha)
+                    }
+                }
+            } else {
+                let sha = sha256_hex(format!("mock-resolve:{trimmed}:1").as_bytes());
+                ("pulled".to_owned(), 1, sha)
+            }
+        };
+        drop(
+            events
+                .send(CoreEvent::TeamSyncStatusUpdated(TeamSyncStatusReport {
+                    space_id: trimmed.to_owned(),
+                    revision,
+                    bundle_sha256,
+                    action,
+                    conflict_detected: false,
+                    changed_sections: vec!["conflict_resolved".to_owned()],
+                    message: Some(format!(
+                        "Resolved team sync conflict on `{trimmed}` using {resolution:?}"
+                    )),
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_start_web_server(
+        &self,
+        cfg: WebServerConfig,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let (addr, _) = validate_web_server_config(&cfg)?;
+        let tls_enabled = cfg
+            .tls_cert_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            && cfg
+                .tls_key_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty());
+        let scheme = if tls_enabled { "https" } else { "http" };
+        let listen_url = format!("{scheme}://{addr}");
+        let next_state = {
+            let mut guard = self
+                .web_server_state
+                .write()
+                .map_err(|_| AppError::internal("mock web server lock poisoned"))?;
+            guard.running = true;
+            guard.bind_address = addr.to_string();
+            guard.tls_enabled = tls_enabled;
+            guard.allow_remote = cfg.allow_remote;
+            guard.read_only = cfg.read_only;
+            guard.auth_mode = cfg.auth_mode;
+            guard.active_connections = 0;
+            guard.request_count = guard.request_count.saturating_add(1);
+            guard.listen_url = Some(listen_url);
+            guard.last_error = None;
+            guard.clone()
+        };
+        if let Ok(mut app_cfg) = self.config.write() {
+            app_cfg.web_server = cfg;
+        }
+        drop(
+            events
+                .send(CoreEvent::WebServerStatusUpdated(next_state))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_stop_web_server(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let next_state = {
+            let mut guard = self
+                .web_server_state
+                .write()
+                .map_err(|_| AppError::internal("mock web server lock poisoned"))?;
+            guard.running = false;
+            guard.active_connections = 0;
+            guard.listen_url = None;
+            guard.last_error = None;
+            guard.clone()
+        };
+        drop(
+            events
+                .send(CoreEvent::WebServerStatusUpdated(next_state))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_get_web_server_status(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state = self
+            .web_server_state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        drop(events.send(CoreEvent::WebServerStatusUpdated(state)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_fetch_hubble_l7_flows(
+        &self,
+        filter: HubbleStreamFilter,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&filter.cluster_id)?;
+        let mut flows = seed_mock_hubble_flows(self.mock_now_ms());
+        if let Some(ns) = filter
+            .namespace
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            flows.retain(|f| f.source_namespace == ns || f.dest_namespace == ns);
+        }
+        if let Some(pod) = filter
+            .pod
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            flows.retain(|f| f.source_pod.contains(pod) || f.dest_pod.contains(pod));
+        }
+        if let Some(verdict) = filter.verdict {
+            flows.retain(|f| f.verdict == verdict);
+        }
+        if let Some(proto) = filter.protocol {
+            flows.retain(|f| f.protocol == proto);
+        }
+        let service_summaries = aggregate_hubble_l7_summaries(&flows);
+        let topology_edges = hubble_summaries_to_traffic_edges(&service_summaries);
+        drop(
+            events
+                .send(CoreEvent::HubbleFlowBatchReady(HubbleFlowBatch {
+                    cluster_id: filter.cluster_id,
+                    flows,
+                    service_summaries,
+                    topology_edges,
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_stop_hubble_flow_stream(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        drop(
+            events
+                .send(CoreEvent::WarningToast(format!(
+                    "Stopped mock Hubble L7 flow stream for `{cluster_id}`"
+                )))
+                .await,
+        );
+        Ok(())
+    }
+
+    fn build_mock_optimization_plan_inner(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+    ) -> Result<clustivo_types::OptimizationPlan, AppError> {
+        let snap = self.mock_cluster_snapshot(cluster_id)?;
+        let now_ms = self.mock_now_ms();
+        let pricing = self.config().pricing;
+        let mut rightsizing = compute_rightsizing_recommendations(&[&snap], &pricing);
+        if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
+            rightsizing.retain(|r| r.namespace == ns);
+        }
+        let orphans =
+            scan_orphaned_resources_with_verified_crds(&snap, namespace, &[], None, now_ms);
+        let sanitizer = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            world
+                .clusters
+                .get(cluster_id)
+                .map(|c| c.sanitizer.clone())
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?
+        };
+        let policy_reports = seed_mock_policy_reports(cluster_id, namespace, now_ms);
+        let attack_paths = self.compute_mock_attack_paths(cluster_id, namespace)?;
+
+        let mut plan = orchestrate_optimization_plan(
+            &snap,
+            &rightsizing,
+            &orphans,
+            &sanitizer,
+            Some(&policy_reports),
+            Some(&attack_paths),
+            now_ms,
+        );
+        if plan.proposals.is_empty() {
+            let fallback = seed_mock_optimization_proposals(cluster_id, namespace);
+            let savings: f64 = fallback
+                .iter()
+                .filter_map(|p| p.estimated_monthly_savings_usd)
+                .sum();
+            plan.proposals = fallback;
+            plan.total_estimated_monthly_savings_usd = (savings * 100.0).round() / 100.0;
+            plan.pr_title = format!("chore(k8s): optimize {} workload manifests", cluster_id.0);
+            plan.pr_body_markdown = format!(
+                "## Clustivo Optimization Plan ({})\n\n- {} diff-gated manifest proposal(s)\n- Estimated monthly savings: ${:.2}\n",
+                cluster_id.0,
+                plan.proposals.len(),
+                plan.total_estimated_monthly_savings_usd
+            );
+        }
+        if let Ok(mut guard) = self.last_opt_plans.write() {
+            guard.insert(cluster_id.clone(), plan.clone());
+        }
+        Ok(plan)
+    }
+
+    pub(crate) async fn mock_build_optimization_plan(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let plan = self.build_mock_optimization_plan_inner(&cluster_id, namespace.as_deref())?;
+        drop(events.send(CoreEvent::OptimizationPlanReady(plan)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_create_gitops_pr(
+        &self,
+        req: GitOpsPrRequest,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        // Strictly validate target branch so protected branches (main/master/production/prod) fail closed!
+        let branch = validate_gitops_branch_name(&req.branch_name)?;
+        if req.repo_path.trim().is_empty() {
+            return Err(AppError::validation(
+                "GitOps repository path must not be empty",
+            ));
+        }
+
+        let plan = match self
+            .last_opt_plans
+            .read()
+            .ok()
+            .and_then(|g| g.get(&req.cluster_id).cloned())
+        {
+            Some(existing) => existing,
+            None => self.build_mock_optimization_plan_inner(&req.cluster_id, None)?,
+        };
+
+        let selected: Vec<_> = if req.proposal_ids.is_empty() {
+            plan.proposals.iter().collect()
+        } else {
+            plan.proposals
+                .iter()
+                .filter(|p| req.proposal_ids.iter().any(|id| id == &p.id))
+                .collect()
+        };
+        if selected.is_empty() {
+            return Err(AppError::validation(
+                "no matching optimization proposals selected for GitOps PR",
+            ));
+        }
+
+        let touched_files: Vec<String> = selected
+            .iter()
+            .map(|p| p.suggested_file_path.clone())
+            .collect();
+        let base_branch = if req.base_branch.trim().is_empty() {
+            "main".to_owned()
+        } else {
+            req.base_branch.trim().to_owned()
+        };
+        let commit_msg = if req.commit_message.trim().is_empty() {
+            plan.pr_title.clone()
+        } else {
+            req.commit_message.trim().to_owned()
+        };
+        let pr_title = if req.pr_title.trim().is_empty() {
+            plan.pr_title.clone()
+        } else {
+            req.pr_title.trim().to_owned()
+        };
+
+        let mut command_preview = vec![
+            format!("git checkout -B {branch}"),
+            format!("git add -- {}", touched_files.join(" ")),
+            format!(
+                "git commit -m \"{commit_msg}\" -- {}",
+                touched_files.join(" ")
+            ),
+        ];
+        match req.forge_cli {
+            GitForgeCliKind::GitLocalOnly => {}
+            GitForgeCliKind::GitHubGh => {
+                command_preview.push(format!(
+                    "gh pr create {}--base {base_branch} --head {branch} --title \"{pr_title}\"",
+                    if req.draft { "--draft " } else { "" }
+                ));
+            }
+            GitForgeCliKind::GitLabGlab => {
+                command_preview.push(format!(
+                    "glab mr create {}--target-branch {base_branch} --source-branch {branch} --title \"{pr_title}\"",
+                    if req.draft { "--draft " } else { "" }
+                ));
+            }
+        }
+
+        let pr_url = if req.dry_run {
+            None
+        } else {
+            let safe_summary = SafetyGuard::redact_text_secrets(&format!(
+                "Created mock GitOps PR on branch `{branch}` ({} file(s), forge={:?})",
+                touched_files.len(),
+                req.forge_cli
+            ));
+            drop(self.store().record_audit(
+                &req.cluster_id,
+                "gitops_pr_create",
+                &format!("GitOpsPr/{branch}"),
+                &safe_summary,
+                current_epoch_ms(),
+            ));
+            match req.forge_cli {
+                GitForgeCliKind::GitLocalOnly => None,
+                GitForgeCliKind::GitHubGh => {
+                    Some("https://github.com/clustivo/gitops-demo/pull/42".to_owned())
+                }
+                GitForgeCliKind::GitLabGlab => {
+                    Some("https://gitlab.com/clustivo/gitops-demo/-/merge_requests/42".to_owned())
+                }
+            }
+        };
+
+        let summary = if req.dry_run {
+            format!(
+                "Dry-run preview: {} file(s) staged for branch `{branch}` (no files modified)",
+                touched_files.len()
+            )
+        } else {
+            format!(
+                "Committed {} optimization manifest(s) on branch `{branch}` (mock)",
+                touched_files.len()
+            )
+        };
+
+        drop(
+            events
+                .send(CoreEvent::GitOpsPrCompleted(GitOpsPrResult {
+                    dry_run: req.dry_run,
+                    branch_name: branch,
+                    touched_files,
+                    command_preview,
+                    pr_url,
+                    summary,
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_probe_local_cluster_providers(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let providers = vec![
+            LocalClusterProviderStatus {
+                provider: LocalClusterProvider::K3d,
+                available: true,
+                binary_path: Some("/usr/local/bin/k3d".to_owned()),
+                version: Some("v5.8.3".to_owned()),
+                existing_clusters: vec!["local-k3d-dev".to_owned()],
+            },
+            LocalClusterProviderStatus {
+                provider: LocalClusterProvider::Kind,
+                available: true,
+                binary_path: Some("/usr/local/bin/kind".to_owned()),
+                version: Some("v0.27.0".to_owned()),
+                existing_clusters: vec!["kind-sandbox".to_owned()],
+            },
+            LocalClusterProviderStatus {
+                provider: LocalClusterProvider::Minikube,
+                available: true,
+                binary_path: Some("/usr/local/bin/minikube".to_owned()),
+                version: Some("v1.35.0".to_owned()),
+                existing_clusters: Vec::new(),
+            },
+            LocalClusterProviderStatus {
+                provider: LocalClusterProvider::VCluster,
+                available: true,
+                binary_path: Some("/usr/local/bin/vcluster".to_owned()),
+                version: Some("v0.24.1".to_owned()),
+                existing_clusters: vec!["vc-staging-preview".to_owned()],
+            },
+        ];
+        drop(
+            events
+                .send(CoreEvent::LocalClusterProvidersReady(providers))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_run_local_cluster_action(
+        &self,
+        cmd: &CoreCommand,
+        spec: &LocalClusterActionSpec,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        validate_local_cluster_action(spec)?;
+        let kubeconfig_path =
+            managed_local_kubeconfig_path(&self.paths, spec.provider, &spec.cluster_name)?;
+        let imported_kubeconfig_path = matches!(
+            spec.action,
+            LocalClusterActionKind::Create | LocalClusterActionKind::ImportKubeconfig
+        )
+        .then(|| kubeconfig_path.to_string_lossy().into_owned());
+
+        let summary = format!(
+            "Executed mock {:?} {:?} for `{}` (isolated kubeconfig: {})",
+            spec.provider,
+            spec.action,
+            spec.cluster_name,
+            kubeconfig_path.display()
+        );
+        if matches!(spec.provider, LocalClusterProvider::VCluster) && spec.host_cluster_id.is_some()
+        {
+            self.audit(cmd, &summary);
+        }
+
+        drop(
+            events
+                .send(CoreEvent::LocalClusterActionCompleted(
+                    LocalClusterActionResult {
+                        provider: spec.provider,
+                        action: spec.action,
+                        cluster_name: spec.cluster_name.clone(),
+                        exit_code: 0,
+                        summary: summary.clone(),
+                        imported_kubeconfig_path,
+                        stdout: format!("[mock] {summary}\n"),
+                        stderr: String::new(),
+                    },
+                ))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_cluster_api(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let report = seed_mock_capi_report(&cluster_id, namespace.as_deref(), self.mock_now_ms());
+        drop(events.send(CoreEvent::ClusterApiReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_probe_traffic_intercept_tools(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let tools = vec![
+            TrafficInterceptToolStatus {
+                tool: TrafficInterceptTool::MirrorD,
+                available: true,
+                binary_path: Some("/usr/local/bin/mirrord".to_owned()),
+                version: Some("3.128.0".to_owned()),
+            },
+            TrafficInterceptToolStatus {
+                tool: TrafficInterceptTool::Telepresence,
+                available: true,
+                binary_path: Some("/usr/local/bin/telepresence".to_owned()),
+                version: Some("2.21.1".to_owned()),
+            },
+            TrafficInterceptToolStatus {
+                tool: TrafficInterceptTool::KubectlSniff,
+                available: true,
+                binary_path: Some("/usr/local/bin/kubectl-sniff".to_owned()),
+                version: Some("1.6.2".to_owned()),
+            },
+        ];
+        drop(
+            events
+                .send(CoreEvent::TrafficInterceptToolsReady(tools))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_preview_traffic_intercept(
+        &self,
+        spec: TrafficInterceptSpec,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let preview = preview_traffic_intercept(&spec, None)?;
+        drop(
+            events
+                .send(CoreEvent::TrafficInterceptPreviewReady(preview))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_launch_traffic_intercept(
+        &self,
+        cmd: &CoreCommand,
+        session_id: &TerminalSessionId,
+        spec: &TrafficInterceptSpec,
+        size: TerminalSize,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let preview = preview_traffic_intercept(spec, None)?;
+        let ns = spec
+            .target
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let cmdline = preview.argv.join(" ");
+        let mut lines = vec![
+            format!(
+                "Clustivo Traffic Intercept ({:?} {:?}) -> {}",
+                spec.tool,
+                spec.mode,
+                spec.target.display_qualified()
+            ),
+            format!("$ {cmdline}"),
+        ];
+        for w in &preview.warnings {
+            lines.push(format!("WARNING: {w}"));
+        }
+        lines.push("Mock intercept session active. Type `exit` to terminate.".to_owned());
+
+        let snapshot = self.open_mock_intercept_terminal(
+            session_id,
+            format!("intercept {}/{}", ns, spec.target.name),
+            spec.target.cluster_id.clone(),
+            ns,
+            lines,
+            size,
+        );
+
+        let summary = format!(
+            "Launched {:?} ({:?}) intercept targeting {}",
+            spec.tool,
+            spec.mode,
+            spec.target.display_qualified()
+        );
+        self.audit(cmd, &summary);
+
+        drop(
+            events
+                .send(CoreEvent::TerminalFrameUpdated {
+                    session_id: session_id.clone(),
+                    snapshot,
+                })
+                .await,
+        );
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "traffic_intercept_launch".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_pipelines(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let report =
+            seed_mock_pipelines_report(&cluster_id, namespace.as_deref(), self.mock_now_ms());
+        drop(events.send(CoreEvent::PipelinesReady(report)).await);
+        Ok(())
+    }
+
+    fn build_mock_runtime_report(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: Option<&str>,
+    ) -> Result<clustivo_types::RuntimeSecurityReport, AppError> {
+        let snap = self.mock_cluster_snapshot(cluster_id)?;
+        let webhook_state = self
+            .falco_webhook_state
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let mut report = build_runtime_security_report(
+            cluster_id,
+            Some(&snap),
+            &self.runtime_alerts,
+            webhook_state,
+            namespace,
+            self.mock_now_ms(),
+        );
+        if report.tracing_policies.is_empty() {
+            report.tracing_policies = seed_mock_tetragon_policies(cluster_id, namespace);
+        }
+        for src in [
+            RuntimeSecuritySource::FalcoPodLogs,
+            RuntimeSecuritySource::TetragonPodLogs,
+            RuntimeSecuritySource::TetragonCrd,
+        ] {
+            if !report.detected_sources.contains(&src) {
+                report.detected_sources.push(src);
+            }
+        }
+        Ok(report)
+    }
+
+    pub(crate) async fn mock_inspect_runtime_security(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = self.build_mock_runtime_report(&cluster_id, namespace.as_deref())?;
+        drop(events.send(CoreEvent::RuntimeSecurityReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_start_runtime_security_stream(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let alerts = self
+            .runtime_alerts
+            .list_alerts(&cluster_id, namespace.as_deref());
+        drop(
+            events
+                .send(CoreEvent::RuntimeSecurityAlertsBatch { cluster_id, alerts })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_stop_runtime_security_stream(
+        &self,
+        cluster_id: ClusterId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = self.build_mock_runtime_report(&cluster_id, None)?;
+        drop(events.send(CoreEvent::RuntimeSecurityReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_start_falco_webhook_receiver(
+        &self,
+        port: u16,
+        _auth_token: Option<RedactedSecret>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let effective_port = if port == 0 { 2801 } else { port };
+        let state = {
+            let mut guard = self
+                .falco_webhook_state
+                .write()
+                .map_err(|_| AppError::internal("mock falco webhook lock poisoned"))?;
+            guard.running = true;
+            guard.bind_address = FALCO_WEBHOOK_BIND_ADDR.to_owned();
+            guard.port = effective_port;
+            guard.received_events = guard.received_events.max(3);
+            guard.last_error = None;
+            guard.clone()
+        };
+        drop(
+            events
+                .send(CoreEvent::FalcoWebhookStatusUpdated(state))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_stop_falco_webhook_receiver(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let state = {
+            let mut guard = self
+                .falco_webhook_state
+                .write()
+                .map_err(|_| AppError::internal("mock falco webhook lock poisoned"))?;
+            guard.running = false;
+            guard.last_error = None;
+            guard.clone()
+        };
+        drop(
+            events
+                .send(CoreEvent::FalcoWebhookStatusUpdated(state))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_federation(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let _ = self.mock_cluster_snapshot(&cluster_id)?;
+        let report =
+            seed_mock_federation_report(&cluster_id, namespace.as_deref(), self.mock_now_ms());
+        drop(events.send(CoreEvent::FederationReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_render_template_preview(
+        &self,
+        req: TemplatePreviewRequest,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let path_trimmed = req.local_path.trim();
+        let source_path = if path_trimmed.is_empty() {
+            "./charts/checkout-api".to_owned()
+        } else {
+            path_trimmed.to_owned()
+        };
+        let lower = source_path.to_ascii_lowercase();
+        let source_kind = if lower.contains("kustomiz") || lower.contains("overlay") {
+            LocalManifestSourceKind::Kustomize
+        } else {
+            LocalManifestSourceKind::HelmChart
+        };
+        let ns = req
+            .namespace
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "payments".to_owned());
+        let release = req
+            .release_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "checkout-api".to_owned());
+        let replicas = req
+            .set_overrides
+            .iter()
+            .find(|(k, _)| k == "replicaCount" || k == "replicas")
+            .map(|(_, v)| v.as_str())
+            .unwrap_or("4");
+
+        let dep_yaml = SafetyGuard::redact_yaml_secrets(&format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {release}\n  namespace: {ns}\nspec:\n  replicas: {replicas}\n  template:\n    spec:\n      containers:\n        - name: {release}\n          image: ghcr.io/clustivo/{release}:latest\n"
+        ));
+        let svc_yaml = SafetyGuard::redact_yaml_secrets(&format!(
+            "apiVersion: v1\nkind: Service\nmetadata:\n  name: {release}-svc\n  namespace: {ns}\nspec:\n  type: ClusterIP\n  ports:\n    - port: 8080\n"
+        ));
+
+        let documents = vec![
+            RenderedTemplateDoc {
+                source_file: "templates/deployment.yaml".to_owned(),
+                api_version: "apps/v1".to_owned(),
+                kind: "Deployment".to_owned(),
+                namespace: Some(ns.clone()),
+                name: release.clone(),
+                rendered_yaml: dep_yaml.clone(),
+            },
+            RenderedTemplateDoc {
+                source_file: "templates/service.yaml".to_owned(),
+                api_version: "v1".to_owned(),
+                kind: "Service".to_owned(),
+                namespace: Some(ns.clone()),
+                name: format!("{release}-svc"),
+                rendered_yaml: svc_yaml,
+            },
+        ];
+
+        let diagnostics = lint_rendered_manifests(&documents, Some("1.35"));
+        let drift_entries = if req.diff_against_live {
+            vec![LocalDriftEntry {
+                api_version: "apps/v1".to_owned(),
+                kind: "Deployment".to_owned(),
+                namespace: Some(ns.clone()),
+                name: release.clone(),
+                status: LocalDriftStatus::Drifted,
+                source_kind,
+                source_file: "templates/deployment.yaml".to_owned(),
+                local_yaml: dep_yaml,
+                live_yaml: Some(format!(
+                    "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {release}\n  namespace: {ns}\nspec:\n  replicas: 3\n"
+                )),
+                summary: format!("spec.replicas differs (local {replicas} vs live 3)"),
+            }]
+        } else {
+            Vec::new()
+        };
+
+        drop(
+            events
+                .send(CoreEvent::TemplatePreviewReady(TemplatePreviewReport {
+                    source_kind,
+                    source_path,
+                    documents,
+                    drift_entries,
+                    diagnostics,
+                    cli_warnings: Vec::new(),
+                    rendered_at_epoch_ms: self.mock_now_ms(),
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_install_wasm_extension(
+        &self,
+        spec: WasmExtensionInstallSpec,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let src = spec.source_path.trim();
+        if src.is_empty() {
+            return Err(AppError::validation(
+                "WASM extension source_path must not be empty",
+            ));
+        }
+        if let Some(expected) = spec
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && (expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(AppError::validation(
+                "expected_sha256 must be a 64-character hexadecimal SHA-256 digest",
+            ));
+        }
+
+        let base_name = std::path::Path::new(src)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("custom-extension")
+            .trim_end_matches(".tar");
+        let candidate_id = slugify_id(base_name);
+        let id = validate_wasm_extension_id(&candidate_id)?.to_owned();
+        let digest = spec
+            .expected_sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| s.len() == 64)
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_else(|| sha256_hex(format!("mock-wasm:{id}:{src}").as_bytes()));
+
+        let summary = WasmExtensionSummary {
+            id: id.clone(),
+            name: format!("Mock Extension ({id})"),
+            version: "1.0.0".to_owned(),
+            abi_version: CLUSTIVO_WASM_ABI_VERSION,
+            description: format!("Installed locally from `{src}` (read-only ABI v1)"),
+            author: Some("Local Workspace".to_owned()),
+            capabilities: vec![
+                "read_resources".to_owned(),
+                "custom_column".to_owned(),
+                "sanitizer_rule".to_owned(),
+            ],
+            entrypoint_wasm: format!("{id}.wasm"),
+            wasm_bytes: 32_768,
+            valid: true,
+            error: None,
+            sha256_hex: digest,
+            enabled: spec.enable_after_install,
+            signature_verified: false,
+            has_abi_v1_descriptor: true,
+        };
+
+        {
+            let mut guard = self
+                .wasm_extensions
+                .write()
+                .map_err(|_| AppError::internal("mock wasm extensions lock poisoned"))?;
+            if let Some(existing) = guard.iter_mut().find(|e| e.id == id) {
+                *existing = summary;
+            } else {
+                guard.push(summary);
+            }
+        }
+        self.sync_enabled_wasm_extensions_to_config();
+
+        let extensions = self.mock_wasm_extensions_snapshot();
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_set_wasm_extension_enabled(
+        &self,
+        extension_id: String,
+        enabled: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let valid_id = validate_wasm_extension_id(&extension_id)?;
+        {
+            let mut guard = self
+                .wasm_extensions
+                .write()
+                .map_err(|_| AppError::internal("mock wasm extensions lock poisoned"))?;
+            let ext = guard.iter_mut().find(|e| e.id == valid_id).ok_or_else(|| {
+                AppError::not_found(format!("WASM extension `{valid_id}` not found"))
+            })?;
+            if enabled && !ext.valid {
+                return Err(AppError::validation(format!(
+                    "cannot enable invalid WASM extension `{valid_id}`"
+                )));
+            }
+            ext.enabled = enabled;
+        }
+        self.sync_enabled_wasm_extensions_to_config();
+        let extensions = self.mock_wasm_extensions_snapshot();
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_remove_wasm_extension(
+        &self,
+        extension_id: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let valid_id = validate_wasm_extension_id(&extension_id)?;
+        {
+            let mut guard = self
+                .wasm_extensions
+                .write()
+                .map_err(|_| AppError::internal("mock wasm extensions lock poisoned"))?;
+            let before_len = guard.len();
+            guard.retain(|e| e.id != valid_id);
+            if guard.len() == before_len {
+                return Err(AppError::not_found(format!(
+                    "WASM extension `{valid_id}` not found"
+                )));
+            }
+        }
+        self.sync_enabled_wasm_extensions_to_config();
+        let extensions = self.mock_wasm_extensions_snapshot();
+        drop(
+            events
+                .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_dispatch_wasm_extension_readonly(
+        &self,
+        req: WasmHostDispatchRequest,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let valid_id = validate_wasm_extension_id(&req.extension_id)?;
+        if req.input_json.len() > MAX_WASM_DISPATCH_INPUT_BYTES {
+            return Err(AppError::validation(format!(
+                "WASM dispatch input ({} bytes) exceeds limit ({MAX_WASM_DISPATCH_INPUT_BYTES} bytes)",
+                req.input_json.len()
+            )));
+        }
+        let capability = WasmCapability::parse(&req.capability)?;
+        let ext = self
+            .mock_wasm_extensions_snapshot()
+            .into_iter()
+            .find(|e| e.id == valid_id)
+            .ok_or_else(|| AppError::not_found(format!("WASM extension `{valid_id}` not found")))?;
+        if !ext.valid || !ext.enabled {
+            return Err(AppError::validation(format!(
+                "WASM extension `{valid_id}` must be valid and enabled before dispatch"
+            )));
+        }
+        if !ext
+            .capabilities
+            .iter()
+            .any(|c| c.eq_ignore_ascii_case(capability.as_str()))
+        {
+            return Err(AppError::validation(format!(
+                "WASM extension `{valid_id}` does not hold capability `{}`",
+                capability.as_str()
+            )));
+        }
+
+        // Unconditionally redact secrets from both input and output payloads (F-23.10).
+        let redacted_input = SafetyGuard::redact_text_secrets(&req.input_json);
+        let parsed_input = serde_json::from_str::<Value>(&redacted_input)
+            .map(|v| SafetyGuard::redact_json_secrets(&v))
+            .unwrap_or_else(|_| Value::String(redacted_input));
+
+        let raw_output = json!({
+            "abi_version": CLUSTIVO_WASM_ABI_VERSION,
+            "extension_id": valid_id,
+            "capability": capability.as_str(),
+            "cluster_id": req.cluster_id.as_ref().map(ClusterId::as_str),
+            "read_only": true,
+            "result": match capability {
+                WasmCapability::CustomColumn => json!({
+                    "columns": [
+                        { "header": "SLO BURN", "value": "1.2x (healthy)" }
+                    ]
+                }),
+                WasmCapability::SanitizerRule => json!({
+                    "findings": [
+                        {
+                            "rule_id": "WASM-FINOPS-01",
+                            "severity": "warn",
+                            "message": "Detected overprovisioned container memory request"
+                        }
+                    ]
+                }),
+                _ => json!({
+                    "status": "ok",
+                    "echo_redacted": parsed_input
+                }),
+            }
+        });
+        let output_json = SafetyGuard::redact_text_secrets(&raw_output.to_string());
+
+        drop(
+            events
+                .send(CoreEvent::WasmHostDispatchReady(WasmHostDispatchResult {
+                    extension_id: valid_id.to_owned(),
+                    capability: capability.as_str().to_owned(),
+                    ok: true,
+                    output_json,
+                    duration_ms: 2,
+                    error: None,
+                }))
+                .await,
+        );
+        Ok(())
+    }
+
+    fn sync_enabled_wasm_extensions_to_config(&self) {
+        let enabled_ids: Vec<String> = self
+            .wasm_extensions
+            .read()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .filter(|e| e.enabled && e.valid)
+                    .map(|e| e.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut cfg) = self.config.write() {
+            cfg.enabled_wasm_extensions = enabled_ids;
+        }
+    }
+}
+
+struct MockPodResizeComputation {
+    preview: PodResizePreview,
+    after_json: Value,
+    allocated_resources: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+fn is_valid_dns_subdomain(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    name.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+            && (bytes[bytes.len() - 1].is_ascii_lowercase()
+                || bytes[bytes.len() - 1].is_ascii_digit())
+            && bytes
+                .iter()
+                .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
+fn slugify_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "custom-item".to_owned()
+    } else {
+        trimmed.to_owned()
     }
 }
 

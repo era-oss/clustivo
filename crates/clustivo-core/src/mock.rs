@@ -15,15 +15,16 @@ use clustivo_platform::{
 use clustivo_types::{
     AppConfig, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSeverity,
     AppErrorSource, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent,
-    DiagnosticBundleSummary, DiagnosticExportFormat, ErrorKind, ExportFormat, HealthLevel,
-    HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
-    HelmRevisionDiff, InstallOrigin, LogChunk, LogLine, LogSeverity, LogSpan, LogStreamId,
-    LogStreamSpec, LogTarget, ObjectKey, OsKind, PlatformProfile, PortForwardId, PortForwardState,
-    PortForwardStatus, PortForwardTarget, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge, TopologyGraph,
-    TopologyGroupBox, TopologyLayoutKind, TopologyNode, TopologyRelationKind, UpdateReleaseInfo,
-    UpdateState, UpdateStatusSnapshot, VtCell, VtCellFlags, VtColor, VtCursor, VtGridSnapshot,
-    XRayTreeNode,
+    DiagnosticBundleSummary, DiagnosticExportFormat, ErrorKind, ExportFormat,
+    FalcoWebhookReceiverState, HealthLevel, HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail,
+    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, InstallOrigin, LogChunk, LogLine,
+    LogSeverity, LogSpan, LogStreamId, LogStreamSpec, LogTarget, ObjectKey, OptimizationPlan,
+    OsKind, PlatformProfile, PortForwardId, PortForwardState, PortForwardStatus, PortForwardTarget,
+    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, TeamSyncSpaceSummary,
+    TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge, TopologyGraph, TopologyGroupBox,
+    TopologyLayoutKind, TopologyNode, TopologyRelationKind, UpdateReleaseInfo, UpdateState,
+    UpdateStatusSnapshot, VtCell, VtCellFlags, VtColor, VtCursor, VtGridSnapshot,
+    WasmExtensionSummary, WebAuthMode, WebServerState, XRayTreeNode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -38,10 +39,12 @@ use crate::diagnostics::{
 use crate::mcp::LocalMcpServer;
 use crate::mock_seed::{
     MockClusterState, MockWorld, PROD_CLUSTER_ID, STAGING_CLUSTER_ID, b64_decode, build_mock_world,
-    default_mock_config, mock_triage_for_pod,
+    default_mock_config, mock_triage_for_pod, seed_mock_runtime_alerts, seed_mock_team_sync_spaces,
+    seed_mock_wasm_extensions,
 };
 use crate::real_helpers::redact_helm_release_detail;
-use crate::safety::SafetyGuard;
+use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, RuntimeAlertRing};
+use crate::safety::{BreakGlassStore, SafetyGuard};
 
 #[derive(Clone, Debug)]
 struct MockTerminalState {
@@ -252,12 +255,12 @@ impl MockTerminalState {
 /// Deterministic zero-network [`CoreBackend`] seeded with 3 realistic clusters
 /// (`prod-us-east-eks`, `staging-eu-west-gke`, `local-k3d-dev`).
 pub struct MockCoreBackend {
-    paths: StandardPaths,
+    pub(crate) paths: StandardPaths,
     profile: PlatformProfile,
     pub(crate) config: RwLock<AppConfig>,
     pub(crate) world: RwLock<MockWorld>,
     store: Arc<LocalStore>,
-    keychain: Arc<dyn KeychainBackend>,
+    pub(crate) keychain: Arc<dyn KeychainBackend>,
     terminals: RwLock<BTreeMap<TerminalSessionId, MockTerminalState>>,
     log_cancels: RwLock<BTreeMap<LogStreamId, CancellationToken>>,
     port_forwards: RwLock<BTreeMap<PortForwardId, PortForwardStatus>>,
@@ -274,11 +277,19 @@ pub struct MockCoreBackend {
     next_update_check_ms: RwLock<Option<i64>>,
     update_origin: RwLock<InstallOrigin>,
     update_signing_warning: RwLock<Option<String>>,
+    pub(crate) break_glass: Arc<BreakGlassStore>,
+    pub(crate) web_server_state: RwLock<WebServerState>,
+    pub(crate) falco_webhook_state: RwLock<FalcoWebhookReceiverState>,
+    pub(crate) runtime_alerts: Arc<RuntimeAlertRing>,
+    pub(crate) team_sync_spaces: RwLock<Vec<TeamSyncSpaceSummary>>,
+    pub(crate) wasm_extensions: RwLock<Vec<WasmExtensionSummary>>,
+    pub(crate) last_opt_plans: RwLock<BTreeMap<ClusterId, OptimizationPlan>>,
 }
 
 impl Drop for MockCoreBackend {
     fn drop(&mut self) {
         let _ = self.mcp_server.stop();
+        self.break_glass.clear();
     }
 }
 
@@ -318,6 +329,10 @@ impl MockCoreBackend {
 
     fn new_inner(now_epoch_ms: i64, config: AppConfig, store: Arc<LocalStore>) -> Self {
         seed_mock_error_logs(&store, now_epoch_ms);
+        let runtime_alerts = Arc::new(RuntimeAlertRing::new());
+        for (cid, alerts) in seed_mock_runtime_alerts(now_epoch_ms) {
+            runtime_alerts.push_alerts(&cid, alerts);
+        }
         Self {
             paths: StandardPaths::for_home(std::env::temp_dir().join("clustivo-mock")),
             profile: PlatformProfile {
@@ -359,7 +374,63 @@ impl MockCoreBackend {
                 exe_path: "/usr/local/bin/clustivo".to_owned(),
             }),
             update_signing_warning: RwLock::new(None),
+            break_glass: Arc::new(BreakGlassStore::new()),
+            web_server_state: RwLock::new(WebServerState {
+                running: false,
+                bind_address: "127.0.0.1:8787".to_owned(),
+                tls_enabled: false,
+                allow_remote: false,
+                read_only: true,
+                auth_mode: WebAuthMode::BearerToken,
+                active_connections: 0,
+                request_count: 0,
+                listen_url: None,
+                last_error: None,
+            }),
+            falco_webhook_state: RwLock::new(FalcoWebhookReceiverState {
+                running: false,
+                bind_address: FALCO_WEBHOOK_BIND_ADDR.to_owned(),
+                port: 2801,
+                received_events: 0,
+                last_error: None,
+            }),
+            runtime_alerts,
+            team_sync_spaces: RwLock::new(seed_mock_team_sync_spaces(now_epoch_ms)),
+            wasm_extensions: RwLock::new(seed_mock_wasm_extensions()),
+            last_opt_plans: RwLock::new(BTreeMap::new()),
         }
+    }
+
+    /// Exposes the Break-Glass unlock store for deterministic expiry/audit assertions in tests.
+    #[must_use]
+    pub fn break_glass(&self) -> &Arc<BreakGlassStore> {
+        &self.break_glass
+    }
+
+    pub(crate) fn open_mock_intercept_terminal(
+        &self,
+        session_id: &TerminalSessionId,
+        title: String,
+        cluster_id: ClusterId,
+        namespace: String,
+        banner_lines: Vec<String>,
+        size: TerminalSize,
+    ) -> VtGridSnapshot {
+        let prompt = format!("clustivo:{cluster_id}/{namespace}$ ");
+        let state = MockTerminalState {
+            size,
+            title,
+            lines: banner_lines,
+            current_input: String::new(),
+            prompt,
+            namespace,
+            cluster_id,
+        };
+        let snapshot = state.snapshot();
+        if let Ok(mut guard) = self.terminals.write() {
+            guard.insert(session_id.clone(), state);
+        }
+        snapshot
     }
 
     /// Overrides the hermetic [`StandardPaths`] used by this mock backend (ideal for tests).
@@ -527,6 +598,7 @@ impl MockCoreBackend {
     #[must_use]
     pub fn catalog_entries(&self) -> Vec<clustivo_types::ClusterCatalogEntry> {
         let cfg = self.config();
+        let now_ms = current_epoch_ms();
         let Ok(world) = self.world.read() else {
             return Vec::new();
         };
@@ -535,7 +607,12 @@ impl MockCoreBackend {
             .values()
             .map(|c| {
                 let mut entry = c.catalog.clone();
-                entry.read_only = SafetyGuard::is_effective_read_only(&entry.cluster_id, &cfg);
+                entry.read_only = SafetyGuard::is_effective_read_only_with_break_glass(
+                    &entry.cluster_id,
+                    &cfg,
+                    &self.break_glass,
+                    now_ms,
+                );
                 entry
             })
             .collect()
@@ -564,7 +641,7 @@ impl MockCoreBackend {
         ));
     }
 
-    fn find_resource(&self, key: &ObjectKey) -> Option<ResourceRecord> {
+    pub(crate) fn find_resource(&self, key: &ObjectKey) -> Option<ResourceRecord> {
         let world = self.world.read().ok()?;
         let cluster = world.clusters.get(&key.cluster_id)?;
         let list = cluster.resources.get(&key.kind.canonical_key())?;
@@ -624,7 +701,7 @@ impl MockCoreBackend {
         refs
     }
 
-    fn build_resource_full_payload(
+    pub(crate) fn build_resource_full_payload(
         &self,
         key: &ObjectKey,
         strip_managed_fields: bool,
@@ -820,7 +897,7 @@ impl MockCoreBackend {
         }
     }
 
-    fn build_topology_graph(
+    pub(crate) fn build_topology_graph(
         cluster: &MockClusterState,
         namespace: Option<&str>,
         layout: TopologyLayoutKind,
@@ -1296,8 +1373,32 @@ impl CoreBackend for MockCoreBackend {
         if cancel.is_cancelled() {
             return Err(AppError::cancelled());
         }
+        let now_ms = current_epoch_ms();
+        let expired = self.break_glass.prune_expired(now_ms);
+        if !expired.is_empty() {
+            for st in &expired {
+                drop(SafetyGuard::record_break_glass_audit(
+                    &self.store,
+                    &st.cluster_id,
+                    "break_glass_relock",
+                    &format!(
+                        "Break-Glass unlock expired for `{}` (duration={})",
+                        st.cluster_name,
+                        st.duration.label()
+                    ),
+                    now_ms,
+                ));
+            }
+            drop(
+                events
+                    .send(CoreEvent::BreakGlassStateUpdated(
+                        self.break_glass.active_states(now_ms),
+                    ))
+                    .await,
+            );
+        }
         let current_cfg = self.config();
-        SafetyGuard::check_command(&cmd, &current_cfg)?;
+        SafetyGuard::check_command_with_break_glass(&cmd, &current_cfg, &self.break_glass, now_ms)?;
 
         match cmd {
             CoreCommand::ReloadKubeconfigs => {
@@ -1362,6 +1463,15 @@ impl CoreBackend for MockCoreBackend {
             }
             CoreCommand::DisconnectCluster { cluster_id } => {
                 self.set_cluster_state(&cluster_id, ClusterConnectionState::Disconnected);
+                if self.break_glass.revoke(&cluster_id).is_some() {
+                    drop(
+                        events
+                            .send(CoreEvent::BreakGlassStateUpdated(
+                                self.break_glass.active_states(now_ms),
+                            ))
+                            .await,
+                    );
+                }
                 drop(
                     events
                         .send(CoreEvent::ClusterStateChanged {
@@ -3394,59 +3504,248 @@ impl CoreBackend for MockCoreBackend {
                 );
                 Ok(())
             }
-            // --- F-20 Global P0 Stubs (implemented in Wave 3) ---
-            CoreCommand::ComputeYamlBlame { .. }
-            | CoreCommand::ScanOrphanedResources { .. }
-            | CoreCommand::DeleteOrphanedResources { .. }
-            | CoreCommand::InspectPolicyReports { .. }
-            | CoreCommand::AnalyzeAttackPaths { .. }
-            | CoreCommand::PreviewResizePodInPlace { .. }
-            | CoreCommand::ResizePodInPlace { .. }
-            | CoreCommand::UpdatePvcVolumeAttributesClass { .. }
-            | CoreCommand::ComputePodStartupWaterfall { .. }
-            | CoreCommand::BuildIncidents { .. }
-            | CoreCommand::ComputePvcDiskUsage { .. }
-            | CoreCommand::SaveClusterWorkspace(_)
-            | CoreCommand::DeleteClusterWorkspace { .. }
-            | CoreCommand::GlobalSearchAcrossClusters(_)
-            | CoreCommand::UnlockClusterTemporarily { .. }
-            | CoreCommand::RelockCluster { .. } => Err(AppError::unsupported(
-                "mock command handler is scheduled for Wave 2/3 implementation",
-            )),
-            // --- F-23 Pillar 3.21 Stubs (implemented in Wave B) ---
-            CoreCommand::ConfigureTeamSync { .. }
-            | CoreCommand::ListTeamSyncSpaces
-            | CoreCommand::PreviewTeamSyncDiff { .. }
-            | CoreCommand::PullTeamSyncSpace { .. }
-            | CoreCommand::PushTeamSyncSpace { .. }
-            | CoreCommand::ResolveTeamSyncConflict { .. }
-            | CoreCommand::StartWebServer(_)
-            | CoreCommand::StopWebServer
-            | CoreCommand::GetWebServerStatus
-            | CoreCommand::FetchHubbleL7Flows(_)
-            | CoreCommand::StartHubbleFlowStream(_)
-            | CoreCommand::StopHubbleFlowStream { .. }
-            | CoreCommand::BuildOptimizationPlan { .. }
-            | CoreCommand::CreateGitOpsPr(_)
-            | CoreCommand::ProbeLocalClusterProviders
-            | CoreCommand::RunLocalClusterAction(_)
-            | CoreCommand::InspectClusterApi { .. }
-            | CoreCommand::ProbeTrafficInterceptTools
-            | CoreCommand::PreviewTrafficIntercept(_)
-            | CoreCommand::LaunchTrafficIntercept { .. }
-            | CoreCommand::InspectPipelines { .. }
-            | CoreCommand::InspectRuntimeSecurity { .. }
-            | CoreCommand::StartRuntimeSecurityStream { .. }
-            | CoreCommand::StopRuntimeSecurityStream { .. }
-            | CoreCommand::StartFalcoWebhookReceiver { .. }
-            | CoreCommand::StopFalcoWebhookReceiver
-            | CoreCommand::InspectFederation { .. }
-            | CoreCommand::RenderTemplatePreview(_)
-            | CoreCommand::InstallWasmExtension(_)
-            | CoreCommand::SetWasmExtensionEnabled { .. }
-            | CoreCommand::RemoveWasmExtension { .. }
-            | CoreCommand::DispatchWasmExtensionReadOnly(_) => {
-                Err(AppError::unsupported("F-23 handler pending Wave B"))
+            // --- F-20 Global P0 Handlers (F-20.1 through F-20.8) ---
+            CoreCommand::ComputeYamlBlame { key } => {
+                self.mock_compute_yaml_blame(key, &events).await
+            }
+            CoreCommand::ScanOrphanedResources {
+                cluster_id,
+                namespace,
+                include_kinds,
+            } => {
+                self.mock_scan_orphaned_resources(cluster_id, namespace, include_kinds, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::DeleteOrphanedResources {
+                ref cluster_id,
+                ref keys,
+                ..
+            } => {
+                self.mock_delete_orphaned_resources(cmd_ref, cluster_id, keys, &events)
+                    .await
+            }
+            CoreCommand::InspectPolicyReports {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_inspect_policy_reports(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::AnalyzeAttackPaths {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_analyze_attack_paths(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::PreviewResizePodInPlace {
+                key,
+                container_resizes,
+            } => {
+                self.mock_preview_resize_pod_in_place(key, container_resizes, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::ResizePodInPlace {
+                ref key,
+                ref container_resizes,
+                ..
+            } => {
+                self.mock_resize_pod_in_place(cmd_ref, key, container_resizes, &events)
+                    .await
+            }
+            ref cmd_ref @ CoreCommand::UpdatePvcVolumeAttributesClass {
+                ref key,
+                ref class_name,
+                ..
+            } => {
+                self.mock_update_pvc_volume_attributes_class(cmd_ref, key, class_name, &events)
+                    .await
+            }
+            CoreCommand::ComputePodStartupWaterfall { key } => {
+                self.mock_compute_pod_startup_waterfall(key, &events).await
+            }
+            CoreCommand::BuildIncidents {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_build_incidents(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::ComputePvcDiskUsage {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_compute_pvc_disk_usage(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::SaveClusterWorkspace(ws) => {
+                self.mock_save_cluster_workspace(ws, &events).await
+            }
+            CoreCommand::DeleteClusterWorkspace { workspace_id } => {
+                self.mock_delete_cluster_workspace(workspace_id, &events)
+                    .await
+            }
+            CoreCommand::GlobalSearchAcrossClusters(query) => {
+                self.mock_global_search_across_clusters(query, &events)
+                    .await
+            }
+            CoreCommand::UnlockClusterTemporarily {
+                cluster_id,
+                confirmation_name,
+                duration,
+                reason,
+            } => {
+                self.mock_unlock_cluster_temporarily(
+                    cluster_id,
+                    confirmation_name,
+                    duration,
+                    reason,
+                    now_ms,
+                    &events,
+                )
+                .await
+            }
+            CoreCommand::RelockCluster { cluster_id } => {
+                self.mock_relock_cluster(cluster_id, now_ms, &events).await
+            }
+
+            // --- F-23 Pillar 3.21 Handlers (F-23.1 through F-23.10) ---
+            CoreCommand::ConfigureTeamSync {
+                config,
+                passphrase,
+                backend_secret,
+            } => {
+                self.mock_configure_team_sync(config, passphrase, backend_secret, &events)
+                    .await
+            }
+            CoreCommand::ListTeamSyncSpaces => self.mock_list_team_sync_spaces(&events).await,
+            CoreCommand::PreviewTeamSyncDiff { space_id } => {
+                self.mock_preview_team_sync_diff(space_id, &events).await
+            }
+            CoreCommand::PullTeamSyncSpace {
+                space_id,
+                allow_import_plugins,
+            } => {
+                self.mock_pull_team_sync_space(space_id, allow_import_plugins, &events)
+                    .await
+            }
+            CoreCommand::PushTeamSyncSpace { space_id, force } => {
+                self.mock_push_team_sync_space(space_id, force, &events)
+                    .await
+            }
+            CoreCommand::ResolveTeamSyncConflict {
+                space_id,
+                resolution,
+            } => {
+                self.mock_resolve_team_sync_conflict(space_id, resolution, &events)
+                    .await
+            }
+            CoreCommand::StartWebServer(cfg) => self.mock_start_web_server(cfg, &events).await,
+            CoreCommand::StopWebServer => self.mock_stop_web_server(&events).await,
+            CoreCommand::GetWebServerStatus => self.mock_get_web_server_status(&events).await,
+            CoreCommand::FetchHubbleL7Flows(filter) => {
+                self.mock_fetch_hubble_l7_flows(filter, &events).await
+            }
+            CoreCommand::StartHubbleFlowStream(filter) => {
+                self.mock_fetch_hubble_l7_flows(filter, &events).await
+            }
+            CoreCommand::StopHubbleFlowStream { cluster_id } => {
+                self.mock_stop_hubble_flow_stream(cluster_id, &events).await
+            }
+            CoreCommand::BuildOptimizationPlan {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_build_optimization_plan(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::CreateGitOpsPr(req) => self.mock_create_gitops_pr(req, &events).await,
+            CoreCommand::ProbeLocalClusterProviders => {
+                self.mock_probe_local_cluster_providers(&events).await
+            }
+            ref cmd_ref @ CoreCommand::RunLocalClusterAction(ref spec) => {
+                self.mock_run_local_cluster_action(cmd_ref, spec, &events)
+                    .await
+            }
+            CoreCommand::InspectClusterApi {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_inspect_cluster_api(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::ProbeTrafficInterceptTools => {
+                self.mock_probe_traffic_intercept_tools(&events).await
+            }
+            CoreCommand::PreviewTrafficIntercept(spec) => {
+                self.mock_preview_traffic_intercept(spec, &events).await
+            }
+            ref cmd_ref @ CoreCommand::LaunchTrafficIntercept {
+                ref session_id,
+                ref spec,
+                size,
+            } => {
+                self.mock_launch_traffic_intercept(cmd_ref, session_id, spec, size, &events)
+                    .await
+            }
+            CoreCommand::InspectPipelines {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_inspect_pipelines(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::InspectRuntimeSecurity {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_inspect_runtime_security(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::StartRuntimeSecurityStream {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_start_runtime_security_stream(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::StopRuntimeSecurityStream { cluster_id } => {
+                self.mock_stop_runtime_security_stream(cluster_id, &events)
+                    .await
+            }
+            CoreCommand::StartFalcoWebhookReceiver { port, auth_token } => {
+                self.mock_start_falco_webhook_receiver(port, auth_token, &events)
+                    .await
+            }
+            CoreCommand::StopFalcoWebhookReceiver => {
+                self.mock_stop_falco_webhook_receiver(&events).await
+            }
+            CoreCommand::InspectFederation {
+                cluster_id,
+                namespace,
+            } => {
+                self.mock_inspect_federation(cluster_id, namespace, &events)
+                    .await
+            }
+            CoreCommand::RenderTemplatePreview(req) => {
+                self.mock_render_template_preview(req, &events).await
+            }
+            CoreCommand::InstallWasmExtension(spec) => {
+                self.mock_install_wasm_extension(spec, &events).await
+            }
+            CoreCommand::SetWasmExtensionEnabled {
+                extension_id,
+                enabled,
+            } => {
+                self.mock_set_wasm_extension_enabled(extension_id, enabled, &events)
+                    .await
+            }
+            CoreCommand::RemoveWasmExtension { extension_id } => {
+                self.mock_remove_wasm_extension(extension_id, &events).await
+            }
+            CoreCommand::DispatchWasmExtensionReadOnly(req) => {
+                self.mock_dispatch_wasm_extension_readonly(req, &events)
+                    .await
             }
         }
     }
@@ -3587,7 +3886,7 @@ fn seed_mock_error_logs(store: &LocalStore, now_epoch_ms: i64) {
     }
 }
 
-fn current_epoch_ms() -> i64 {
+pub(crate) fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
@@ -3612,7 +3911,7 @@ fn strip_simple_ansi(input: &str) -> String {
     out
 }
 
-fn json_to_simple_yaml(value: &Value) -> String {
+pub(crate) fn json_to_simple_yaml(value: &Value) -> String {
     let mut out = String::new();
     write_yaml_value(value, 0, &mut out);
     out

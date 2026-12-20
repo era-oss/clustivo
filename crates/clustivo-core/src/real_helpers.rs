@@ -2,7 +2,7 @@
 //! supporting [`crate::real::RealCoreBackend`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,11 +16,12 @@ use clustivo_k8s::codec::{
 };
 use clustivo_k8s::{ClusterPool, KubeconfigCatalog, WatchBatch};
 use clustivo_platform::{LocalStore, upsert_keymap_binding};
-use clustivo_terminal::LogEngine;
+use clustivo_terminal::{EphemeralKubeconfigAuth, EphemeralKubeconfigExec, LogEngine};
 use clustivo_types::{
     AppConfig, AppError, ClusterId, ClusterSnapshot, ExportFormat, GitOpsAppSummary, GitOpsTool,
-    HelmReleaseDetail, KeymapBinding, MetricsSeries, ObjectKey, ResourceCategory, ResourceKindRef,
-    ResourceRecord, ResourceUid, SecretPatchEntry,
+    HelmReleaseDetail, KeymapBinding, KubeBinaryOverride, MetricsSeries, NetworkProfile,
+    NetworkTransport, ObjectKey, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    SecretPatchEntry,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -37,14 +38,26 @@ pub fn current_epoch_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Builds a [`KubeconfigCatalog`] honoring `config.kubeconfig_paths` when non-empty.
+/// Formats `epoch_ms` as an RFC 3339 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) (`T3-20`).
+#[must_use]
+pub fn format_rfc3339_utc(epoch_ms: i64) -> String {
+    let base = crate::diagnostics::format_utc_timestamp(epoch_ms);
+    if let Some(stripped) = base.strip_suffix(" UTC") {
+        format!("{}Z", stripped.replace(' ', "T"))
+    } else {
+        base
+    }
+}
+
+/// Builds a [`KubeconfigCatalog`] combining `$KUBECONFIG` and `~/.kube/` with any configured
+/// Settings extra paths (`config.kubeconfig_paths`) (`T3-08`).
 #[must_use]
 pub fn catalog_for_config(config: &AppConfig) -> KubeconfigCatalog {
     if config.kubeconfig_paths.is_empty() {
         KubeconfigCatalog::new()
     } else {
         let paths: Vec<PathBuf> = config.kubeconfig_paths.iter().map(PathBuf::from).collect();
-        KubeconfigCatalog::from_paths(paths)
+        KubeconfigCatalog::with_extra_paths(paths)
     }
 }
 
@@ -348,54 +361,717 @@ pub async fn load_helm_releases_for_cluster(
     Ok(releases)
 }
 
-/// Computes reverse `"used by"` references (Pods mounting a ConfigMap, Secret, or PVC)
-/// from the cached [`ClusterSnapshot`].
+/// Computes reverse `"used by"` references for ConfigMaps, Secrets, PVCs, and ServiceAccounts
+/// across Pods (`volumes`, `projected`, `envFrom`, `env.valueFrom`, `containers`, `initContainers`,
+/// `ephemeralContainers`, `imagePullSecrets`, `serviceAccountName`), Ingress TLS secrets, and
+/// `RoleBinding`/`ClusterRoleBinding` subjects (`T3-13`, `F-05.4`).
 #[must_use]
 pub fn compute_used_by_refs(snapshot: &ClusterSnapshot, key: &ObjectKey) -> Vec<ObjectKey> {
+    let target_kind = key.kind.kind.as_str();
     if !matches!(
-        key.kind.kind.as_str(),
-        "ConfigMap" | "Secret" | "PersistentVolumeClaim"
+        target_kind,
+        "ConfigMap" | "Secret" | "PersistentVolumeClaim" | "ServiceAccount"
     ) {
         return Vec::new();
     }
-    let Some(pods) = snapshot
+
+    let mut out: Vec<ObjectKey> = Vec::new();
+    let mut seen: HashSet<(String, Option<String>, String)> = HashSet::new();
+    let mut push_unique = |candidate: &ObjectKey| {
+        let dedup = (
+            candidate.kind.canonical_key(),
+            candidate.namespace.clone(),
+            candidate.name.clone(),
+        );
+        if seen.insert(dedup) {
+            out.push(candidate.clone());
+        }
+    };
+
+    if let Some(pods) = snapshot
         .resources_by_kind
         .get(&ResourceKindRef::pod().canonical_key())
-    else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for pod in pods {
-        if pod.key.namespace != key.namespace {
+    {
+        for pod in pods {
+            if pod.key.namespace != key.namespace {
+                continue;
+            }
+            let Some(spec) = pod.summary_json.as_ref().and_then(|j| j.get("spec")) else {
+                continue;
+            };
+            let referenced = match target_kind {
+                "ServiceAccount" => {
+                    let sa = spec
+                        .get("serviceAccountName")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            spec.get("serviceAccount")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                        })
+                        .unwrap_or("default");
+                    sa == key.name.as_str()
+                }
+                "ConfigMap" => pod_spec_references_configmap(spec, &key.name),
+                "Secret" => pod_spec_references_secret(spec, &key.name),
+                "PersistentVolumeClaim" => spec
+                    .get("volumes")
+                    .and_then(Value::as_array)
+                    .is_some_and(|vols| {
+                        vols.iter().any(|vol| {
+                            vol.pointer("/persistentVolumeClaim/claimName")
+                                .and_then(Value::as_str)
+                                == Some(key.name.as_str())
+                        })
+                    }),
+                _ => false,
+            };
+            if referenced {
+                push_unique(&pod.key);
+            }
+        }
+    }
+
+    if target_kind == "Secret" {
+        for (kind_key, records) in &snapshot.resources_by_kind {
+            if !kind_key.ends_with("/Ingress") {
+                continue;
+            }
+            for ing in records {
+                if ing.key.namespace != key.namespace {
+                    continue;
+                }
+                let tls_uses = ing
+                    .summary_json
+                    .as_ref()
+                    .and_then(|j| j.pointer("/spec/tls"))
+                    .and_then(Value::as_array)
+                    .is_some_and(|tls_entries| {
+                        tls_entries.iter().any(|entry| {
+                            entry.get("secretName").and_then(Value::as_str)
+                                == Some(key.name.as_str())
+                        })
+                    });
+                if tls_uses {
+                    push_unique(&ing.key);
+                }
+            }
+        }
+    }
+
+    if target_kind == "ServiceAccount" {
+        for (kind_key, records) in &snapshot.resources_by_kind {
+            let is_rb = kind_key.ends_with("/RoleBinding");
+            let is_crb = kind_key.ends_with("/ClusterRoleBinding");
+            if !is_rb && !is_crb {
+                continue;
+            }
+            for binding in records {
+                let Some(subjects) = binding
+                    .summary_json
+                    .as_ref()
+                    .and_then(|j| j.get("subjects"))
+                    .and_then(Value::as_array)
+                else {
+                    continue;
+                };
+                let matches_sa = subjects.iter().any(|subj| {
+                    let subj_kind = subj.get("kind").and_then(Value::as_str);
+                    let subj_name = subj.get("name").and_then(Value::as_str);
+                    if subj_kind != Some("ServiceAccount") || subj_name != Some(key.name.as_str()) {
+                        return false;
+                    }
+                    let fallback_ns = if is_rb {
+                        binding.key.namespace.as_deref()
+                    } else {
+                        None
+                    };
+                    let subj_ns = subj
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .or(fallback_ns);
+                    subj_ns == key.namespace.as_deref()
+                });
+                if matches_sa {
+                    push_unique(&binding.key);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn pod_spec_containers_iter(spec: &Value) -> impl Iterator<Item = &Value> {
+    ["containers", "initContainers", "ephemeralContainers"]
+        .into_iter()
+        .filter_map(|field| spec.get(field).and_then(Value::as_array))
+        .flat_map(|arr| arr.iter())
+}
+
+fn pod_spec_references_configmap(spec: &Value, cm_name: &str) -> bool {
+    let in_volumes = spec
+        .get("volumes")
+        .and_then(Value::as_array)
+        .is_some_and(|vols| {
+            vols.iter().any(|vol| {
+                if vol.pointer("/configMap/name").and_then(Value::as_str) == Some(cm_name) {
+                    return true;
+                }
+                vol.pointer("/projected/sources")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sources| {
+                        sources.iter().any(|src| {
+                            src.pointer("/configMap/name").and_then(Value::as_str) == Some(cm_name)
+                        })
+                    })
+            })
+        });
+    if in_volumes {
+        return true;
+    }
+
+    pod_spec_containers_iter(spec).any(|container| {
+        let in_env_from = container
+            .get("envFrom")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.pointer("/configMapRef/name").and_then(Value::as_str) == Some(cm_name)
+                })
+            });
+        if in_env_from {
+            return true;
+        }
+        container
+            .get("env")
+            .and_then(Value::as_array)
+            .is_some_and(|vars| {
+                vars.iter().any(|var| {
+                    var.pointer("/valueFrom/configMapKeyRef/name")
+                        .and_then(Value::as_str)
+                        == Some(cm_name)
+                })
+            })
+    })
+}
+
+fn pod_spec_references_secret(spec: &Value, secret_name: &str) -> bool {
+    let in_volumes = spec
+        .get("volumes")
+        .and_then(Value::as_array)
+        .is_some_and(|vols| {
+            vols.iter().any(|vol| {
+                if vol.pointer("/secret/secretName").and_then(Value::as_str) == Some(secret_name) {
+                    return true;
+                }
+                vol.pointer("/projected/sources")
+                    .and_then(Value::as_array)
+                    .is_some_and(|sources| {
+                        sources.iter().any(|src| {
+                            src.pointer("/secret/name").and_then(Value::as_str) == Some(secret_name)
+                        })
+                    })
+            })
+        });
+    if in_volumes {
+        return true;
+    }
+
+    let in_pull_secrets = spec
+        .get("imagePullSecrets")
+        .and_then(Value::as_array)
+        .is_some_and(|secrets| {
+            secrets
+                .iter()
+                .any(|s| s.get("name").and_then(Value::as_str) == Some(secret_name))
+        });
+    if in_pull_secrets {
+        return true;
+    }
+
+    pod_spec_containers_iter(spec).any(|container| {
+        let in_env_from = container
+            .get("envFrom")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|item| {
+                    item.pointer("/secretRef/name").and_then(Value::as_str) == Some(secret_name)
+                })
+            });
+        if in_env_from {
+            return true;
+        }
+        container
+            .get("env")
+            .and_then(Value::as_array)
+            .is_some_and(|vars| {
+                vars.iter().any(|var| {
+                    var.pointer("/valueFrom/secretKeyRef/name")
+                        .and_then(Value::as_str)
+                        == Some(secret_name)
+                })
+            })
+    })
+}
+
+/// Cross-indexes cached `EndpointSlice` (preferred, with `Endpoints` fallback) into cached
+/// `Service` records' `ready_ratio` (`T3-12`, `F-05.1`). Leaves `ready_ratio` untouched (`None`)
+/// when neither `EndpointSlice` nor `Endpoints` has been watched yet.
+pub(crate) fn refresh_service_ready_ratios(snapshot: &mut ClusterSnapshot, batch_kind_key: &str) {
+    let is_relevant = batch_kind_key.ends_with("/Service")
+        || batch_kind_key.ends_with("/EndpointSlice")
+        || batch_kind_key.ends_with("/Endpoints");
+    if !is_relevant {
+        return;
+    }
+
+    let has_slices = snapshot
+        .resources_by_kind
+        .keys()
+        .any(|k| k.ends_with("/EndpointSlice"));
+    let has_endpoints = snapshot
+        .resources_by_kind
+        .keys()
+        .any(|k| k.ends_with("/Endpoints"));
+    if !has_slices && !has_endpoints {
+        return;
+    }
+
+    // Map `(namespace, service_name) -> (ready_count, total_count)`.
+    let mut from_slices: HashMap<(Option<String>, String), (u32, u32)> = HashMap::new();
+    for (kind_key, records) in &snapshot.resources_by_kind {
+        if !kind_key.ends_with("/EndpointSlice") {
             continue;
         }
-        let Some(volumes) = pod
-            .summary_json
-            .as_ref()
-            .and_then(|j| j.pointer("/spec/volumes"))
-            .and_then(Value::as_array)
+        for rec in records {
+            let svc_name = rec
+                .labels
+                .get("kubernetes.io/service-name")
+                .map(String::as_str)
+                .or_else(|| {
+                    rec.summary_json
+                        .as_ref()
+                        .and_then(|j| j.pointer("/metadata/labels/kubernetes.io~1service-name"))
+                        .and_then(Value::as_str)
+                });
+            let Some(svc_name) = svc_name.filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let entry = from_slices
+                .entry((rec.key.namespace.clone(), svc_name.to_owned()))
+                .or_insert((0, 0));
+            if let Some(endpoints) = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| j.get("endpoints"))
+                .and_then(Value::as_array)
+            {
+                for ep in endpoints {
+                    let count = ep
+                        .get("addresses")
+                        .and_then(Value::as_array)
+                        .map(|a| u32::try_from(a.len()).unwrap_or(u32::MAX).max(1))
+                        .unwrap_or(1);
+                    let ready = ep
+                        .pointer("/conditions/ready")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    entry.1 = entry.1.saturating_add(count);
+                    if ready {
+                        entry.0 = entry.0.saturating_add(count);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut from_endpoints: HashMap<(Option<String>, String), (u32, u32)> = HashMap::new();
+    for (kind_key, records) in &snapshot.resources_by_kind {
+        if !kind_key.ends_with("/Endpoints") {
+            continue;
+        }
+        for rec in records {
+            let mut ready: u32 = 0;
+            let mut total: u32 = 0;
+            if let Some(subsets) = rec
+                .summary_json
+                .as_ref()
+                .and_then(|j| j.get("subsets"))
+                .and_then(Value::as_array)
+            {
+                for subset in subsets {
+                    let ready_addrs = subset
+                        .get("addresses")
+                        .and_then(Value::as_array)
+                        .map(|a| u32::try_from(a.len()).unwrap_or(u32::MAX))
+                        .unwrap_or(0);
+                    let not_ready_addrs = subset
+                        .get("notReadyAddresses")
+                        .and_then(Value::as_array)
+                        .map(|a| u32::try_from(a.len()).unwrap_or(u32::MAX))
+                        .unwrap_or(0);
+                    ready = ready.saturating_add(ready_addrs);
+                    total = total
+                        .saturating_add(ready_addrs)
+                        .saturating_add(not_ready_addrs);
+                }
+            }
+            from_endpoints.insert(
+                (rec.key.namespace.clone(), rec.key.name.clone()),
+                (ready, total),
+            );
+        }
+    }
+
+    for (kind_key, records) in &mut snapshot.resources_by_kind {
+        if !kind_key.ends_with("/Service") {
+            continue;
+        }
+        for svc in records.iter_mut() {
+            let lookup = (svc.key.namespace.clone(), svc.key.name.clone());
+            if let Some(&ratio) = from_slices.get(&lookup) {
+                svc.ready_ratio = Some(ratio);
+            } else if let Some(&ratio) = from_endpoints.get(&lookup) {
+                svc.ready_ratio = Some(ratio);
+            } else {
+                // EndpointSlices/Endpoints are watched for this cluster, and this Service has 0 endpoints.
+                svc.ready_ratio = Some((0, 0));
+            }
+        }
+    }
+}
+
+/// Hydrates latest CPU (millicores) and memory (bytes) metrics from `series` onto cached `Node`
+/// and `Pod` records inside `snapshot` (`T3-17`, `F-10.4`).
+pub(crate) fn hydrate_metrics_onto_snapshot(
+    snapshot: &mut ClusterSnapshot,
+    series: &[MetricsSeries],
+) {
+    if series.is_empty() {
+        return;
+    }
+    let mut node_cpu: HashMap<String, u64> = HashMap::new();
+    let mut node_mem: HashMap<String, u64> = HashMap::new();
+    let mut pod_cpu: HashMap<(String, String), u64> = HashMap::new();
+    let mut pod_mem: HashMap<(String, String), u64> = HashMap::new();
+
+    for s in series {
+        let Some(latest) = s
+            .points
+            .last()
+            .map(|p| p.value)
+            .filter(|v| v.is_finite() && *v >= 0.0)
         else {
             continue;
         };
-        let referenced = volumes.iter().any(|vol| match key.kind.kind.as_str() {
-            "ConfigMap" => {
-                vol.pointer("/configMap/name").and_then(Value::as_str) == Some(key.name.as_str())
+        let rounded = latest.round() as u64;
+        if let Some(rest) = s.id.strip_prefix("node:") {
+            if let Some(name) = rest.strip_suffix(":cpu") {
+                node_cpu.insert(name.to_owned(), rounded);
+            } else if let Some(name) = rest.strip_suffix(":memory") {
+                node_mem.insert(name.to_owned(), rounded);
             }
-            "Secret" => {
-                vol.pointer("/secret/secretName").and_then(Value::as_str) == Some(key.name.as_str())
+        } else if let Some(rest) = s.id.strip_prefix("pod:") {
+            if let Some(ns_pod) = rest.strip_suffix(":cpu")
+                && let Some((ns, pod)) = ns_pod.split_once('/')
+            {
+                pod_cpu.insert((ns.to_owned(), pod.to_owned()), rounded);
+            } else if let Some(ns_pod) = rest.strip_suffix(":memory")
+                && let Some((ns, pod)) = ns_pod.split_once('/')
+            {
+                pod_mem.insert((ns.to_owned(), pod.to_owned()), rounded);
             }
-            "PersistentVolumeClaim" => {
-                vol.pointer("/persistentVolumeClaim/claimName")
-                    .and_then(Value::as_str)
-                    == Some(key.name.as_str())
-            }
-            _ => false,
-        });
-        if referenced {
-            out.push(pod.key.clone());
         }
     }
-    out
+
+    if node_cpu.is_empty() && node_mem.is_empty() && pod_cpu.is_empty() && pod_mem.is_empty() {
+        return;
+    }
+
+    for (kind_key, records) in &mut snapshot.resources_by_kind {
+        if kind_key.ends_with("/Node") {
+            for node in records.iter_mut() {
+                if let Some(&cpu) = node_cpu.get(&node.key.name) {
+                    node.cpu_usage_m = Some(cpu);
+                }
+                if let Some(&mem) = node_mem.get(&node.key.name) {
+                    node.mem_usage_bytes = Some(mem);
+                }
+            }
+        } else if kind_key.ends_with("/Pod") {
+            for pod in records.iter_mut() {
+                let ns = pod.key.namespace.as_deref().unwrap_or("default");
+                let key = (ns.to_owned(), pod.key.name.clone());
+                if let Some(&cpu) = pod_cpu.get(&key) {
+                    pod.cpu_usage_m = Some(cpu);
+                }
+                if let Some(&mem) = pod_mem.get(&key) {
+                    pod.mem_usage_bytes = Some(mem);
+                }
+            }
+        }
+    }
+}
+
+/// Extracts full authentication credentials (`token`, `tokenFile`, client cert/key data & files,
+/// CA data/file, `insecure-skip-tls-verify`, basic auth, and `exec` plugin block) for
+/// `context_name` from a kubeconfig file on disk (`T3-05`, `F-08.3`).
+#[must_use]
+pub(crate) fn extract_ephemeral_kubeconfig_auth(
+    kubeconfig_path: &Path,
+    context_name: &str,
+) -> (Option<String>, bool, EphemeralKubeconfigAuth) {
+    let Ok(raw) = std::fs::read_to_string(kubeconfig_path) else {
+        return (None, false, EphemeralKubeconfigAuth::default());
+    };
+    let Ok(docs) = parse_yaml_documents(&raw) else {
+        return (None, false, EphemeralKubeconfigAuth::default());
+    };
+    let Some(doc) = docs.first() else {
+        return (None, false, EphemeralKubeconfigAuth::default());
+    };
+    let base_dir = kubeconfig_path.parent().unwrap_or_else(|| Path::new("."));
+    let resolve_path = |raw_path: &str| -> String {
+        let p = Path::new(raw_path);
+        if p.is_absolute() {
+            raw_path.to_owned()
+        } else {
+            base_dir.join(p).to_string_lossy().into_owned()
+        }
+    };
+
+    let ctx_entry = doc
+        .get("contexts")
+        .and_then(Value::as_array)
+        .and_then(|arr| {
+            arr.iter()
+                .find(|c| c.get("name").and_then(Value::as_str) == Some(context_name))
+        })
+        .and_then(|c| c.get("context"));
+    let cluster_name = ctx_entry
+        .and_then(|c| c.get("cluster"))
+        .and_then(Value::as_str);
+    let user_name = ctx_entry
+        .and_then(|c| c.get("user"))
+        .and_then(Value::as_str);
+
+    let cluster_obj = cluster_name.and_then(|cname| {
+        doc.get("clusters")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|c| c.get("name").and_then(Value::as_str) == Some(cname))
+            })
+            .and_then(|c| c.get("cluster"))
+    });
+    let user_obj = user_name.and_then(|uname| {
+        doc.get("users")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|u| u.get("name").and_then(Value::as_str) == Some(uname))
+            })
+            .and_then(|u| u.get("user"))
+    });
+
+    let ca_data_b64 = cluster_obj
+        .and_then(|c| c.get("certificate-authority-data"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let insecure_skip_tls_verify = cluster_obj
+        .and_then(|c| c.get("insecure-skip-tls-verify"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let mut auth = EphemeralKubeconfigAuth::default();
+    if let Some(ca_file) = cluster_obj
+        .and_then(|c| c.get("certificate-authority"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        auth.certificate_authority = Some(resolve_path(ca_file));
+    }
+
+    if let Some(user) = user_obj {
+        auth.client_certificate_data = user
+            .get("client-certificate-data")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        auth.client_key_data = user
+            .get("client-key-data")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        auth.client_certificate = user
+            .get("client-certificate")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(resolve_path);
+        auth.client_key = user
+            .get("client-key")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(resolve_path);
+        auth.token = user
+            .get("token")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        auth.token_file = user
+            .get("tokenFile")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(resolve_path);
+        auth.username = user
+            .get("username")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        auth.password = user
+            .get("password")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        if let Some(exec_val) = user.get("exec").and_then(Value::as_object)
+            && let Some(cmd) = exec_val
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            let api_version = exec_val
+                .get("apiVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("client.authentication.k8s.io/v1beta1");
+            let mut exec = EphemeralKubeconfigExec::new(api_version, cmd);
+            if let Some(args) = exec_val.get("args").and_then(Value::as_array) {
+                exec.args = args
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+            }
+            if let Some(env_arr) = exec_val.get("env").and_then(Value::as_array) {
+                for item in env_arr {
+                    if let (Some(k), Some(v)) = (
+                        item.get("name").and_then(Value::as_str),
+                        item.get("value").and_then(Value::as_str),
+                    ) {
+                        exec.env.insert(k.to_owned(), v.to_owned());
+                    }
+                }
+            }
+            exec.interactive_mode = exec_val
+                .get("interactiveMode")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            exec.provide_cluster_info = exec_val.get("provideClusterInfo").and_then(Value::as_bool);
+            auth.exec = Some(exec);
+        }
+    }
+
+    (ca_data_b64, insecure_skip_tls_verify, auth)
+}
+
+/// Builds proxy environment variables (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`) and `PATH`
+/// prefixing for configured `kubectl_path`/`helm_path` parent directories (`T3-05`, `F-08.3`, `F-08.5`).
+#[must_use]
+pub(crate) fn build_local_pty_env_and_path(
+    profile: Option<&NetworkProfile>,
+    proxy_secret: Option<&str>,
+    binary_override: Option<&KubeBinaryOverride>,
+    base_login_path: Option<String>,
+) -> (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Option<String>,
+) {
+    let mut env = BTreeMap::new();
+    let mut secret_env = BTreeMap::new();
+
+    if let Some(prof) = profile {
+        let proxy_url = match &prof.transport {
+            NetworkTransport::Direct => None,
+            NetworkTransport::HttpProxy { url, username }
+            | NetworkTransport::Socks5 { url, username } => {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    None
+                } else if let (Some(user), Some(pass)) =
+                    (username.as_deref().filter(|u| !u.is_empty()), proxy_secret)
+                    && let Some((scheme, rest)) = trimmed.split_once("://")
+                    && !rest.contains('@')
+                {
+                    Some((format!("{scheme}://{user}:{pass}@{rest}"), true))
+                } else {
+                    Some((trimmed.to_owned(), false))
+                }
+            }
+            NetworkTransport::SshBastion {
+                dynamic_socks_port, ..
+            } if *dynamic_socks_port > 0 => {
+                Some((format!("socks5h://127.0.0.1:{dynamic_socks_port}"), false))
+            }
+            NetworkTransport::SshBastion { .. } => None,
+        };
+
+        if let Some((url, is_secret)) = proxy_url {
+            let target = if is_secret { &mut secret_env } else { &mut env };
+            target.insert("HTTP_PROXY".to_owned(), url.clone());
+            target.insert("http_proxy".to_owned(), url.clone());
+            target.insert("HTTPS_PROXY".to_owned(), url.clone());
+            target.insert("https_proxy".to_owned(), url);
+        }
+
+        if !prof.no_proxy.is_empty() {
+            let joined = prof.no_proxy.join(",");
+            env.insert("NO_PROXY".to_owned(), joined.clone());
+            env.insert("no_proxy".to_owned(), joined);
+        }
+    }
+
+    let mut extra_path_dirs: Vec<String> = Vec::new();
+    if let Some(ov) = binary_override {
+        for raw_bin in [&ov.kubectl_path, &ov.helm_path].into_iter().flatten() {
+            let trimmed = raw_bin.trim();
+            if !trimmed.is_empty()
+                && let Some(parent) = Path::new(trimmed).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let parent_str = parent.to_string_lossy().into_owned();
+                if !extra_path_dirs.contains(&parent_str) {
+                    extra_path_dirs.push(parent_str);
+                }
+            }
+        }
+    }
+
+    let final_login_path = if extra_path_dirs.is_empty() {
+        base_login_path
+    } else {
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        let prefix = extra_path_dirs.join(sep);
+        match base_login_path.filter(|s| !s.is_empty()) {
+            Some(existing) => Some(format!("{prefix}{sep}{existing}")),
+            None => Some(prefix),
+        }
+    };
+
+    (env, secret_env, final_login_path)
 }
 
 /// Collects cached Kubernetes Event records targeting `pod_name` in `namespace`.

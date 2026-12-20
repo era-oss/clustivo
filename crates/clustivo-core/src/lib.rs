@@ -95,7 +95,8 @@ pub use presets::{
 };
 pub use real::RealCoreBackend;
 pub use real_helpers::{
-    apply_watch_batch_to_snapshot, format_resource_export, redact_helm_release_detail,
+    apply_watch_batch_to_snapshot, catalog_for_config, compute_used_by_refs,
+    format_resource_export, format_rfc3339_utc, redact_helm_release_detail,
     redact_snapshot_for_storage,
 };
 pub use runtime_sec::{
@@ -103,7 +104,9 @@ pub use runtime_sec::{
     MAX_FALCO_WEBHOOK_BODY_BYTES, MAX_FALCO_WEBHOOK_CONNECTIONS, RuntimeAlertRing,
     build_runtime_security_report,
 };
-pub use safety::{ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard};
+pub use safety::{
+    BreakGlassStore, ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard,
+};
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,
     parse_trivy_cli_json, parse_trivy_operator_crd, run_trivy_cli_scan,
