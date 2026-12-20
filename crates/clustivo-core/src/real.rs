@@ -4578,98 +4578,131 @@ impl RealCoreBackend {
                 Ok(())
             }
 
+            // --- F-20 & F-23 boxed dispatcher (keeps `execute_inner` stack frame compact on 2 MiB debug threads) ---
+            other => self.execute_f20_f23_command(other, events, cancel).await,
+        }
+    }
+
+    #[inline(never)]
+    fn execute_f20_f23_command<'a>(
+        &'a self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
+    {
+        match cmd {
             // --- F-20 Global P0 Features (`F-20.1` through `F-20.8`) ---
             CoreCommand::ComputeYamlBlame { key } => {
-                self.handle_compute_yaml_blame(key, &events).await
+                Box::pin(async move { self.handle_compute_yaml_blame(key, &events).await })
             }
             CoreCommand::ScanOrphanedResources {
                 cluster_id,
                 namespace,
                 include_kinds,
-            } => {
+            } => Box::pin(async move {
                 self.handle_scan_orphaned_resources(cluster_id, namespace, include_kinds, &events)
                     .await
-            }
-            ref cmd_ref @ CoreCommand::DeleteOrphanedResources {
-                ref cluster_id,
-                ref keys,
-                ..
-            } => {
-                self.handle_delete_orphaned_resources(cmd_ref, cluster_id, keys, &events)
-                    .await
-            }
+            }),
+            cmd_ref @ CoreCommand::DeleteOrphanedResources { .. } => Box::pin(async move {
+                if let CoreCommand::DeleteOrphanedResources {
+                    ref cluster_id,
+                    ref keys,
+                    ..
+                } = cmd_ref
+                {
+                    self.handle_delete_orphaned_resources(&cmd_ref, cluster_id, keys, &events)
+                        .await
+                } else {
+                    Ok(())
+                }
+            }),
             CoreCommand::InspectPolicyReports {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_inspect_policy_reports(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::AnalyzeAttackPaths {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_analyze_attack_paths(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::PreviewResizePodInPlace {
                 key,
                 container_resizes,
-            } => {
+            } => Box::pin(async move {
                 self.handle_preview_resize_pod_in_place(key, container_resizes, &events)
                     .await
-            }
-            ref cmd_ref @ CoreCommand::ResizePodInPlace {
-                ref key,
-                ref container_resizes,
-                ..
-            } => {
-                self.handle_resize_pod_in_place(cmd_ref, key, container_resizes, &events)
+            }),
+            cmd_ref @ CoreCommand::ResizePodInPlace { .. } => Box::pin(async move {
+                if let CoreCommand::ResizePodInPlace {
+                    ref key,
+                    ref container_resizes,
+                    ..
+                } = cmd_ref
+                {
+                    self.handle_resize_pod_in_place(&cmd_ref, key, container_resizes, &events)
+                        .await
+                } else {
+                    Ok(())
+                }
+            }),
+            cmd_ref @ CoreCommand::UpdatePvcVolumeAttributesClass { .. } => Box::pin(async move {
+                if let CoreCommand::UpdatePvcVolumeAttributesClass {
+                    ref key,
+                    ref class_name,
+                    ..
+                } = cmd_ref
+                {
+                    self.handle_update_pvc_volume_attributes_class(
+                        &cmd_ref, key, class_name, &events,
+                    )
                     .await
-            }
-            ref cmd_ref @ CoreCommand::UpdatePvcVolumeAttributesClass {
-                ref key,
-                ref class_name,
-                ..
-            } => {
-                self.handle_update_pvc_volume_attributes_class(cmd_ref, key, class_name, &events)
-                    .await
-            }
-            CoreCommand::ComputePodStartupWaterfall { key } => {
+                } else {
+                    Ok(())
+                }
+            }),
+            CoreCommand::ComputePodStartupWaterfall { key } => Box::pin(async move {
                 self.handle_compute_pod_startup_waterfall(key, &events)
                     .await
-            }
+            }),
             CoreCommand::BuildIncidents {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_build_incidents(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::ComputePvcDiskUsage {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_compute_pvc_disk_usage(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::SaveClusterWorkspace(workspace) => {
-                self.handle_save_cluster_workspace(workspace, &events).await
+                Box::pin(
+                    async move { self.handle_save_cluster_workspace(workspace, &events).await },
+                )
             }
-            CoreCommand::DeleteClusterWorkspace { workspace_id } => {
+            CoreCommand::DeleteClusterWorkspace { workspace_id } => Box::pin(async move {
                 self.handle_delete_cluster_workspace(workspace_id, &events)
                     .await
-            }
-            CoreCommand::GlobalSearchAcrossClusters(query) => {
+            }),
+            CoreCommand::GlobalSearchAcrossClusters(query) => Box::pin(async move {
                 self.handle_global_search_across_clusters(query, &events)
                     .await
-            }
+            }),
             CoreCommand::UnlockClusterTemporarily {
                 cluster_id,
                 confirmation_name,
                 duration,
                 reason,
-            } => {
+            } => Box::pin(async move {
                 self.handle_unlock_cluster_temporarily(
                     cluster_id,
                     confirmation_name,
@@ -4678,9 +4711,9 @@ impl RealCoreBackend {
                     &events,
                 )
                 .await
-            }
+            }),
             CoreCommand::RelockCluster { cluster_id } => {
-                self.handle_relock_cluster(cluster_id, &events).await
+                Box::pin(async move { self.handle_relock_cluster(cluster_id, &events).await })
             }
 
             // --- F-23 Pillar 3.21 Opt-In Expansion (`F-23.1` through `F-23.10`) ---
@@ -4688,151 +4721,173 @@ impl RealCoreBackend {
                 config,
                 passphrase,
                 backend_secret,
-            } => {
+            } => Box::pin(async move {
                 self.handle_configure_team_sync(config, passphrase, backend_secret, &events)
                     .await
+            }),
+            CoreCommand::ListTeamSyncSpaces => {
+                Box::pin(async move { self.handle_list_team_sync_spaces(&events).await })
             }
-            CoreCommand::ListTeamSyncSpaces => self.handle_list_team_sync_spaces(&events).await,
             CoreCommand::PreviewTeamSyncDiff { space_id } => {
-                self.handle_preview_team_sync_diff(space_id, &events).await
+                Box::pin(async move { self.handle_preview_team_sync_diff(space_id, &events).await })
             }
             CoreCommand::PullTeamSyncSpace {
                 space_id,
                 allow_import_plugins,
-            } => {
+            } => Box::pin(async move {
                 self.handle_pull_team_sync_space(space_id, allow_import_plugins, &events)
                     .await
-            }
-            CoreCommand::PushTeamSyncSpace { space_id, force } => {
+            }),
+            CoreCommand::PushTeamSyncSpace { space_id, force } => Box::pin(async move {
                 self.handle_push_team_sync_space(space_id, force, &events)
                     .await
-            }
+            }),
             CoreCommand::ResolveTeamSyncConflict {
                 space_id,
                 resolution,
-            } => {
+            } => Box::pin(async move {
                 self.handle_resolve_team_sync_conflict(space_id, resolution, &events)
                     .await
-            }
+            }),
             CoreCommand::StartWebServer(web_cfg) => {
-                self.handle_start_web_server(web_cfg, &events).await
+                Box::pin(async move { self.handle_start_web_server(web_cfg, &events).await })
             }
-            CoreCommand::StopWebServer => self.handle_stop_web_server(&events).await,
-            CoreCommand::GetWebServerStatus => self.handle_get_web_server_status(&events).await,
+            CoreCommand::StopWebServer => {
+                Box::pin(async move { self.handle_stop_web_server(&events).await })
+            }
+            CoreCommand::GetWebServerStatus => {
+                Box::pin(async move { self.handle_get_web_server_status(&events).await })
+            }
             CoreCommand::FetchHubbleL7Flows(filter) => {
-                self.handle_fetch_hubble_l7_flows(filter, &events).await
+                Box::pin(async move { self.handle_fetch_hubble_l7_flows(filter, &events).await })
             }
-            CoreCommand::StartHubbleFlowStream(filter) => {
+            CoreCommand::StartHubbleFlowStream(filter) => Box::pin(async move {
                 self.handle_start_hubble_flow_stream(filter, &events, &cancel)
                     .await
-            }
-            CoreCommand::StopHubbleFlowStream { cluster_id } => {
+            }),
+            CoreCommand::StopHubbleFlowStream { cluster_id } => Box::pin(async move {
                 self.handle_stop_hubble_flow_stream(cluster_id, &events)
                     .await
-            }
+            }),
             CoreCommand::BuildOptimizationPlan {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_build_optimization_plan(cluster_id, namespace, &events)
                     .await
+            }),
+            CoreCommand::CreateGitOpsPr(req) => {
+                Box::pin(async move { self.handle_create_gitops_pr(req, &events).await })
             }
-            CoreCommand::CreateGitOpsPr(req) => self.handle_create_gitops_pr(req, &events).await,
             CoreCommand::ProbeLocalClusterProviders => {
-                self.handle_probe_local_cluster_providers(&events).await
+                Box::pin(async move { self.handle_probe_local_cluster_providers(&events).await })
             }
-            ref cmd_ref @ CoreCommand::RunLocalClusterAction(ref spec) => {
-                self.handle_run_local_cluster_action(cmd_ref, spec, &events)
-                    .await
-            }
+            cmd_ref @ CoreCommand::RunLocalClusterAction(_) => Box::pin(async move {
+                if let CoreCommand::RunLocalClusterAction(ref spec) = cmd_ref {
+                    self.handle_run_local_cluster_action(&cmd_ref, spec, &events)
+                        .await
+                } else {
+                    Ok(())
+                }
+            }),
             CoreCommand::InspectClusterApi {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_inspect_cluster_api(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::ProbeTrafficInterceptTools => {
-                self.handle_probe_traffic_intercept_tools(&events).await
+                Box::pin(async move { self.handle_probe_traffic_intercept_tools(&events).await })
             }
             CoreCommand::PreviewTrafficIntercept(spec) => {
-                self.handle_preview_traffic_intercept(spec, &events).await
+                Box::pin(async move { self.handle_preview_traffic_intercept(spec, &events).await })
             }
-            ref cmd_ref @ CoreCommand::LaunchTrafficIntercept {
-                ref session_id,
-                ref spec,
-                size,
-            } => {
-                self.handle_launch_traffic_intercept(
-                    cmd_ref,
-                    session_id.clone(),
-                    spec.clone(),
+            cmd_ref @ CoreCommand::LaunchTrafficIntercept { .. } => Box::pin(async move {
+                if let CoreCommand::LaunchTrafficIntercept {
+                    ref session_id,
+                    ref spec,
                     size,
-                    &events,
-                    &cancel,
-                )
-                .await
-            }
+                } = cmd_ref
+                {
+                    self.handle_launch_traffic_intercept(
+                        &cmd_ref,
+                        session_id.clone(),
+                        spec.clone(),
+                        size,
+                        &events,
+                        &cancel,
+                    )
+                    .await
+                } else {
+                    Ok(())
+                }
+            }),
             CoreCommand::InspectPipelines {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_inspect_pipelines(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::InspectRuntimeSecurity {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_inspect_runtime_security(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::StartRuntimeSecurityStream {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_start_runtime_security_stream(cluster_id, namespace, &events, &cancel)
                     .await
-            }
-            CoreCommand::StopRuntimeSecurityStream { cluster_id } => {
+            }),
+            CoreCommand::StopRuntimeSecurityStream { cluster_id } => Box::pin(async move {
                 self.handle_stop_runtime_security_stream(cluster_id, &events)
                     .await
-            }
-            CoreCommand::StartFalcoWebhookReceiver { port, auth_token } => {
+            }),
+            CoreCommand::StartFalcoWebhookReceiver { port, auth_token } => Box::pin(async move {
                 self.handle_start_falco_webhook_receiver(port, auth_token, &events)
                     .await
-            }
+            }),
             CoreCommand::StopFalcoWebhookReceiver => {
-                self.handle_stop_falco_webhook_receiver(&events).await
+                Box::pin(async move { self.handle_stop_falco_webhook_receiver(&events).await })
             }
             CoreCommand::InspectFederation {
                 cluster_id,
                 namespace,
-            } => {
+            } => Box::pin(async move {
                 self.handle_inspect_federation(cluster_id, namespace, &events)
                     .await
-            }
+            }),
             CoreCommand::RenderTemplatePreview(req) => {
-                self.handle_render_template_preview(req, &events).await
+                Box::pin(async move { self.handle_render_template_preview(req, &events).await })
             }
             CoreCommand::InstallWasmExtension(spec) => {
-                self.handle_install_wasm_extension(spec, &events).await
+                Box::pin(async move { self.handle_install_wasm_extension(spec, &events).await })
             }
             CoreCommand::SetWasmExtensionEnabled {
                 extension_id,
                 enabled,
-            } => {
+            } => Box::pin(async move {
                 self.handle_set_wasm_extension_enabled(extension_id, enabled, &events)
                     .await
-            }
-            CoreCommand::RemoveWasmExtension { extension_id } => {
+            }),
+            CoreCommand::RemoveWasmExtension { extension_id } => Box::pin(async move {
                 self.handle_remove_wasm_extension(extension_id, &events)
                     .await
-            }
-            CoreCommand::DispatchWasmExtensionReadOnly(req) => {
+            }),
+            CoreCommand::DispatchWasmExtensionReadOnly(req) => Box::pin(async move {
                 self.handle_dispatch_wasm_extension_readonly(req, &events)
                     .await
-            }
+            }),
+            _ => Box::pin(async {
+                Err(AppError::internal(
+                    "command unexpectedly routed to execute_f20_f23_command",
+                ))
+            }),
         }
     }
 

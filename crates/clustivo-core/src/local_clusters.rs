@@ -31,7 +31,8 @@ use crate::safety::SafetyGuard;
 /// Maximum worker node count permitted when provisioning local Kubernetes clusters (`F-23.5`).
 pub const MAX_LOCAL_CLUSTER_WORKERS: u8 = 8;
 
-const PROBE_CLI_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_VERSION_TIMEOUT: Duration = Duration::from_secs(5);
+const PROBE_LIST_TIMEOUT: Duration = Duration::from_secs(20);
 const ACTION_CLI_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_CLI_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CLI_STDERR_BYTES: usize = 256 * 1024;
@@ -632,8 +633,8 @@ async fn probe_single_provider(
     let list_args_owned: Vec<String> = list_args.iter().map(|s| (*s).to_owned()).collect();
 
     let (ver_res, list_res) = tokio::join!(
-        run_cli_bounded(&bin_path, &version_args_owned, None, PROBE_CLI_TIMEOUT),
-        run_cli_bounded(&bin_path, &list_args_owned, None, PROBE_CLI_TIMEOUT),
+        run_cli_bounded(&bin_path, &version_args_owned, None, PROBE_VERSION_TIMEOUT),
+        run_cli_bounded(&bin_path, &list_args_owned, None, PROBE_LIST_TIMEOUT),
     );
 
     let version = ver_res

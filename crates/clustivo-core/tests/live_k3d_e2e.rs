@@ -14,24 +14,55 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use clustivo_core::daemon::{
+    DaemonClientKind, DaemonEndpoint, DaemonServer, DaemonServerConfig, connect_existing,
+};
 use clustivo_core::{CoreBackend, RealCoreBackend};
-use clustivo_platform::{MockKeychainBackend, StandardPaths, save_config_atomic};
+use clustivo_platform::{
+    LATEST_SCHEMA_VERSION, LocalStore, MockKeychainBackend, StandardPaths, save_config_atomic,
+};
 use clustivo_types::{
-    AppConfig, ClusterConnectionState, ClusterEnvironment, ClusterId, ClusterUserSettings,
-    CoreCommand, CoreEvent, DrainOptions, ErrorKind, ExportFormat, LocalDevClusterKind,
-    LogStreamId, LogStreamSpec, LogTarget, ObjectKey, PortForwardId, PortForwardSpec,
-    PortForwardState, PortForwardTarget, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, SecretPatchEntry, SweepAllFilter, TerminalSessionId, TerminalSize, TerminalTarget,
+    AppConfig, AppErrorLogFilter, BreakGlassDuration, ClusterConnectionState, ClusterEnvironment,
+    ClusterId, ClusterUserSettings, ContainerResizePolicy, CoreCommand, CoreEvent, DrainOptions,
+    ErrorKind, ExportFormat, GlobalSearchQuery, LocalClusterProvider, LocalDevClusterKind,
+    LocalManifestSourceKind, LogStreamId, LogStreamSpec, LogTarget, ObjectKey,
+    PodContainerResizeSpec, PortForwardId, PortForwardSpec, PortForwardState, PortForwardTarget,
+    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, SecretPatchEntry,
+    SweepAllFilter, TemplatePreviewRequest, TerminalSessionId, TerminalSize, TerminalTarget,
     TopologyLayoutKind, VtGridSnapshot,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 const TEST_NS: &str = "clustivo-e2e";
-const AGENT_NODE: &str = "k3d-clustivo-e2e-agent-0";
-const SERVER_NODE: &str = "k3d-clustivo-e2e-server-0";
+
+/// Serializes live-cluster integration tests when invoked with `-- --ignored` so cluster-level
+/// mutations (drain, read-only locks, break-glass) never interleave.
+static LIVE_CLUSTER_LOCK: Mutex<()> = Mutex::const_new(());
+
+fn live_cluster_name() -> String {
+    std::env::var("CLUSTIVO_LIVE_K3D_CLUSTER")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "clustivo-e2e".to_owned())
+}
+
+fn live_server_node() -> String {
+    format!("k3d-{}-server-0", live_cluster_name())
+}
+
+fn live_agent_node() -> String {
+    format!("k3d-{}-agent-0", live_cluster_name())
+}
+
+fn live_busybox_image() -> String {
+    std::env::var("CLUSTIVO_LIVE_K3D_IMAGE")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "busybox:1.36".to_owned())
+}
 
 fn kind_ref(
     group: &str,
@@ -196,9 +227,32 @@ async fn wait_for_deployment_replicas(
     }
 }
 
-#[tokio::test]
+#[test]
 #[ignore = "requires live 2-node k3d cluster; set CLUSTIVO_LIVE_K3D_KUBECONFIG and run with -- --ignored"]
-async fn live_k3d_full_stack_e2e() {
+fn live_k3d_full_stack_e2e() {
+    let handle = std::thread::Builder::new()
+        .name("live_k3d_full_stack_e2e".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(16 * 1024 * 1024)
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(run_live_k3d_full_stack_e2e());
+        })
+        .expect("spawn live_k3d_full_stack_e2e thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn run_live_k3d_full_stack_e2e() {
+    let _guard = LIVE_CLUSTER_LOCK.lock().await;
+    let server_node = live_server_node();
+    let agent_node = live_agent_node();
+    let busybox_image = live_busybox_image();
+
     let kubeconfig_path = std::env::var("CLUSTIVO_LIVE_K3D_KUBECONFIG")
         .expect("CLUSTIVO_LIVE_K3D_KUBECONFIG must point to the isolated k3d kubeconfig");
     let kubeconfig_pb = PathBuf::from(&kubeconfig_path);
@@ -345,9 +399,9 @@ async fn live_k3d_full_stack_e2e() {
     let nodes = watch_initial_batch(&backend, &cid, ResourceKindRef::node(), None).await;
     assert_eq!(nodes.len(), 2, "expected 2 k3d nodes, got {}", nodes.len());
     assert!(
-        nodes.iter().any(|n| n.key.name == SERVER_NODE)
-            && nodes.iter().any(|n| n.key.name == AGENT_NODE),
-        "expected both {SERVER_NODE} and {AGENT_NODE}, got {:?}",
+        nodes.iter().any(|n| n.key.name == server_node)
+            && nodes.iter().any(|n| n.key.name == agent_node),
+        "expected both {server_node} and {agent_node}, got {:?}",
         nodes.iter().map(|n| &n.key.name).collect::<Vec<_>>()
     );
     eprintln!("[2] Verified 2 live k3d nodes ready");
@@ -1251,7 +1305,7 @@ async fn live_k3d_full_stack_e2e() {
 
     // Create a disposable pod via ApplyYaml and delete it via DeleteResource (keeps test repeatable)
     let disposable_pod_yaml = format!(
-        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: e2e-delete-target\n  namespace: {TEST_NS}\nspec:\n  nodeName: {SERVER_NODE}\n  containers:\n    - name: sleeper\n      image: busybox:1.36\n      command: [\"/bin/sh\", \"-c\", \"exec sleep 300\"]\n"
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: e2e-delete-target\n  namespace: {TEST_NS}\nspec:\n  nodeName: {server_node}\n  containers:\n    - name: sleeper\n      image: {busybox_image}\n      command: [\"/bin/sh\", \"-c\", \"exec sleep 300\"]\n"
     );
     exec_collect(
         &backend,
@@ -1281,18 +1335,18 @@ async fn live_k3d_full_stack_e2e() {
     .await
     .expect("DeleteResource e2e-delete-target pod");
 
-    // Cordon -> Drain -> Uncordon on the AGENT node (k3d-clustivo-e2e-agent-0)
+    // Cordon -> Drain -> Uncordon on the AGENT node
     exec_collect(
         &backend,
         CoreCommand::CordonNode {
             cluster_id: cid.clone(),
-            node_name: AGENT_NODE.to_owned(),
+            node_name: agent_node.clone(),
         },
     )
     .await
     .expect("CordonNode agent");
 
-    let agent_key = object_key(&cid, ResourceKindRef::node(), None, AGENT_NODE);
+    let agent_key = object_key(&cid, ResourceKindRef::node(), None, &agent_node);
     let cordoned_node = exec_collect(
         &backend,
         CoreCommand::FetchResourceFull {
@@ -1311,14 +1365,14 @@ async fn live_k3d_full_stack_e2e() {
     });
     assert!(
         is_unsched,
-        "expected {AGENT_NODE} spec.unschedulable=true after cordon"
+        "expected {agent_node} spec.unschedulable=true after cordon"
     );
 
     let drain_events = exec_collect(
         &backend,
         CoreCommand::DrainNode {
             cluster_id: cid.clone(),
-            node_name: AGENT_NODE.to_owned(),
+            node_name: agent_node.clone(),
             options: DrainOptions {
                 grace_period_seconds: Some(5),
                 ignore_daemonsets: true,
@@ -1326,7 +1380,7 @@ async fn live_k3d_full_stack_e2e() {
                 cordon_first: true,
                 dry_run: false,
             },
-            confirmation_name: Some(AGENT_NODE.to_owned()),
+            confirmation_name: Some(agent_node.clone()),
         },
     )
     .await
@@ -1345,7 +1399,7 @@ async fn live_k3d_full_stack_e2e() {
         &backend,
         CoreCommand::UncordonNode {
             cluster_id: cid.clone(),
-            node_name: AGENT_NODE.to_owned(),
+            node_name: agent_node.clone(),
         },
     )
     .await
@@ -1369,7 +1423,7 @@ async fn live_k3d_full_stack_e2e() {
     });
     assert!(
         !still_unsched,
-        "expected {AGENT_NODE} schedulable after uncordon"
+        "expected {agent_node} schedulable after uncordon"
     );
     eprintln!("[9] Verified Scale (1->2->1), RolloutRestart, Pod Delete, Cordon->Drain->Uncordon");
 
@@ -1857,4 +1911,1290 @@ async fn live_k3d_full_stack_e2e() {
     // -------------------------------------------------------------------------
     backend.shutdown().await;
     eprintln!("[13] Clean RealCoreBackend::shutdown() completed — 100% PASS!");
+}
+
+async fn http_get_localhost(port: u16, path: &str) -> String {
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect to local port-forward");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .expect("write HTTP request");
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .await
+        .expect("read HTTP response");
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Extended Live 2-Node `k3d` (`v1.35.5+k3s1`) E2E test covering `F-18`, `F-19`, `F-20.1`–`F-20.8`,
+/// and `F-23` capabilities against a real Kubernetes 1.35 cluster.
+#[test]
+#[ignore = "requires live 2-node k3d cluster; set CLUSTIVO_LIVE_K3D_KUBECONFIG and run with -- --ignored"]
+fn live_k3d_f18_f19_f20_f23_e2e() {
+    let handle = std::thread::Builder::new()
+        .name("live_k3d_f18_f19_f20_f23_e2e".to_owned())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .thread_stack_size(16 * 1024 * 1024)
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(run_live_k3d_f18_f19_f20_f23_e2e());
+        })
+        .expect("spawn live_k3d_f18_f19_f20_f23_e2e thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn run_live_k3d_f18_f19_f20_f23_e2e() {
+    let _guard = LIVE_CLUSTER_LOCK.lock().await;
+    let cluster_name = live_cluster_name();
+    let server_node = live_server_node();
+    let busybox_image = live_busybox_image();
+
+    let kubeconfig_path = std::env::var("CLUSTIVO_LIVE_K3D_KUBECONFIG")
+        .expect("CLUSTIVO_LIVE_K3D_KUBECONFIG must point to the isolated k3d kubeconfig");
+    let kubeconfig_pb = PathBuf::from(&kubeconfig_path);
+    assert!(
+        kubeconfig_pb.exists(),
+        "kubeconfig file does not exist: {}",
+        kubeconfig_pb.display()
+    );
+
+    let tmp_home = tempfile::tempdir().expect("create temp CLUSTIVO_HOME");
+    let paths = StandardPaths::for_home(tmp_home.path().to_path_buf());
+    let mut cfg = AppConfig {
+        kubeconfig_paths: vec![kubeconfig_path.clone()],
+        ..AppConfig::default()
+    };
+    save_config_atomic(&paths, &cfg).expect("save initial hermetic config");
+
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::default()))
+            .expect("construct RealCoreBackend"),
+    );
+
+    let reload_events = exec_collect(&backend, CoreCommand::ReloadKubeconfigs)
+        .await
+        .expect("ReloadKubeconfigs");
+    let entries = reload_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::CatalogUpdated(entries) => Some(entries),
+            _ => None,
+        })
+        .expect("expected CatalogUpdated");
+    let k3d_entry = entries
+        .iter()
+        .find(|e| e.context_name.contains("k3d"))
+        .unwrap_or(&entries[0])
+        .clone();
+    let cid = k3d_entry.cluster_id.clone();
+
+    cfg.cluster_overrides.insert(
+        cid.clone(),
+        ClusterUserSettings {
+            environment: ClusterEnvironment::Development,
+            read_only: false,
+            display_name: Some(k3d_entry.display_name.clone()),
+            ..ClusterUserSettings::default()
+        },
+    );
+    exec_collect(&backend, CoreCommand::SaveConfig(cfg.clone()))
+        .await
+        .expect("SaveConfig writable dev");
+
+    exec_collect(
+        &backend,
+        CoreCommand::ConnectCluster {
+            cluster_id: cid.clone(),
+        },
+    )
+    .await
+    .expect("ConnectCluster");
+
+    let cm_kind = kind_ref(
+        "",
+        "v1",
+        "ConfigMap",
+        "configmaps",
+        true,
+        ResourceCategory::Config,
+    );
+    let secret_kind = kind_ref(
+        "",
+        "v1",
+        "Secret",
+        "secrets",
+        true,
+        ResourceCategory::Config,
+    );
+    let pvc_kind = kind_ref(
+        "",
+        "v1",
+        "PersistentVolumeClaim",
+        "persistentvolumeclaims",
+        true,
+        ResourceCategory::Storage,
+    );
+    let event_kind = kind_ref("", "v1", "Event", "events", true, ResourceCategory::Cluster);
+    let rs_kind = kind_ref(
+        "apps",
+        "v1",
+        "ReplicaSet",
+        "replicasets",
+        true,
+        ResourceCategory::Workloads,
+    );
+
+    let dep_key = object_key(
+        &cid,
+        ResourceKindRef::deployment(),
+        Some(TEST_NS),
+        "e2e-http",
+    );
+    // Ensure e2e-http has a Ready pod (in case `live_k3d_full_stack_e2e` just drained agent-0).
+    wait_for_deployment_replicas(&backend, &dep_key, 1, Some(1), Duration::from_secs(60)).await;
+
+    let _nodes = watch_initial_batch(&backend, &cid, ResourceKindRef::node(), None).await;
+    let pods = watch_initial_batch(
+        &backend,
+        &cid,
+        ResourceKindRef::pod(),
+        Some(TEST_NS.to_owned()),
+    )
+    .await;
+    let _deps = watch_initial_batch(
+        &backend,
+        &cid,
+        ResourceKindRef::deployment(),
+        Some(TEST_NS.to_owned()),
+    )
+    .await;
+    let _svcs = watch_initial_batch(
+        &backend,
+        &cid,
+        ResourceKindRef::service(),
+        Some(TEST_NS.to_owned()),
+    )
+    .await;
+    let _cms = watch_initial_batch(&backend, &cid, cm_kind.clone(), Some(TEST_NS.to_owned())).await;
+    let _secrets = watch_initial_batch(
+        &backend,
+        &cid,
+        secret_kind.clone(),
+        Some(TEST_NS.to_owned()),
+    )
+    .await;
+    let _pvcs =
+        watch_initial_batch(&backend, &cid, pvc_kind.clone(), Some(TEST_NS.to_owned())).await;
+    let _events =
+        watch_initial_batch(&backend, &cid, event_kind.clone(), Some(TEST_NS.to_owned())).await;
+    let _rs = watch_initial_batch(&backend, &cid, rs_kind.clone(), Some(TEST_NS.to_owned())).await;
+
+    let http_pod = pods
+        .iter()
+        .find(|p| p.key.name.starts_with("e2e-http-") && p.status_phase == "Running")
+        .expect("healthy running e2e-http pod must be present")
+        .clone();
+
+    Box::pin(verify_f20_yaml_blame(&backend, &dep_key, &http_pod.key)).await;
+    Box::pin(verify_f20_orphan_sweep_and_delete(&backend, &cid, &cm_kind)).await;
+    Box::pin(verify_f20_live_pod_resize(
+        &backend,
+        &cid,
+        &server_node,
+        &busybox_image,
+    ))
+    .await;
+    Box::pin(verify_f20_waterfall_and_incidents(
+        &backend,
+        &cid,
+        &http_pod.key,
+        &event_kind,
+    ))
+    .await;
+    Box::pin(verify_f20_pvc_disk_usage(
+        &backend,
+        &cid,
+        &server_node,
+        &busybox_image,
+        &pvc_kind,
+    ))
+    .await;
+    Box::pin(verify_f20_search_and_break_glass(
+        &backend,
+        &paths,
+        &cid,
+        &k3d_entry.display_name,
+        &mut cfg,
+        &cm_kind,
+    ))
+    .await;
+    Box::pin(verify_f18_sqlite_error_logs(&backend)).await;
+    Box::pin(verify_f19_daemon_pf_survival(
+        &backend,
+        &paths,
+        tmp_home.path(),
+        &cid,
+    ))
+    .await;
+    Box::pin(verify_f23_providers_and_template_preview(
+        &backend,
+        tmp_home.path(),
+        &cid,
+        &cluster_name,
+    ))
+    .await;
+
+    backend.shutdown().await;
+    eprintln!("[F-18/19/20/23] Live k3d E2E v2 suite completed — 100% PASS!");
+}
+
+async fn verify_f20_yaml_blame(
+    backend: &RealCoreBackend,
+    dep_key: &ObjectKey,
+    pod_key: &ObjectKey,
+) {
+    for target_key in [dep_key, pod_key] {
+        let blame_events = exec_collect(
+            backend,
+            CoreCommand::ComputeYamlBlame {
+                key: target_key.clone(),
+            },
+        )
+        .await
+        .expect("ComputeYamlBlame");
+        let report = blame_events
+            .into_iter()
+            .find_map(|e| match e {
+                CoreEvent::YamlBlameReady(r) => Some(r),
+                _ => None,
+            })
+            .expect("expected YamlBlameReady");
+        assert!(
+            !report.lines.is_empty(),
+            "expected non-empty blame lines for {}",
+            target_key.display_qualified()
+        );
+        assert!(
+            !report.managers.is_empty(),
+            "expected real K8s managedFields managers for {}, got empty",
+            target_key.display_qualified()
+        );
+        eprintln!(
+            "[F-20.1] ComputeYamlBlame {} -> {} lines, {} managers ({:?})",
+            target_key.display_qualified(),
+            report.lines.len(),
+            report.managers.len(),
+            report
+                .managers
+                .iter()
+                .map(|m| m.manager.as_str())
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+async fn verify_f20_orphan_sweep_and_delete(
+    backend: &Arc<RealCoreBackend>,
+    cid: &ClusterId,
+    cm_kind: &ResourceKindRef,
+) {
+    let orphan_cm_name = "orphan-cm-e2e";
+    let orphan_cm_yaml = format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: {orphan_cm_name}\n  namespace: {TEST_NS}\ndata:\n  marker: orphan-backup-check-v2\n  owner: k3d-e2e-v2\n"
+    );
+    exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: orphan_cm_yaml,
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("ApplyYaml orphan-cm-e2e");
+    let _ = watch_initial_batch(backend, cid, cm_kind.clone(), Some(TEST_NS.to_owned())).await;
+
+    let scan_events = exec_collect(
+        backend,
+        CoreCommand::ScanOrphanedResources {
+            cluster_id: cid.clone(),
+            namespace: Some(TEST_NS.to_owned()),
+            include_kinds: vec!["ConfigMap".to_owned()],
+        },
+    )
+    .await
+    .expect("ScanOrphanedResources");
+    let orphan_report = scan_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::OrphanedResourcesReady(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected OrphanedResourcesReady");
+    let orphan_entry = orphan_report
+        .entries
+        .iter()
+        .find(|e| e.key.name == orphan_cm_name && e.key.kind.kind == "ConfigMap")
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!(
+                "expected `{orphan_cm_name}` to be detected as orphan; got: {:?}",
+                orphan_report
+                    .entries
+                    .iter()
+                    .map(|e| e.key.display_qualified())
+                    .collect::<Vec<_>>()
+            )
+        });
+
+    let del_events = exec_collect(
+        backend,
+        CoreCommand::DeleteOrphanedResources {
+            cluster_id: cid.clone(),
+            keys: vec![orphan_entry.key.clone()],
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("DeleteOrphanedResources");
+    let del_res = del_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::OrphanedResourcesDeleted(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected OrphanedResourcesDeleted");
+    assert!(
+        del_res.failed.is_empty() && del_res.deleted_keys.len() == 1,
+        "expected clean single deletion, got {del_res:?}"
+    );
+    let backup_pb = PathBuf::from(&del_res.backup_bundle_path);
+    assert!(
+        backup_pb.is_file(),
+        "orphan YAML backup bundle missing: {}",
+        backup_pb.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&backup_pb)
+            .expect("stat orphan backup")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o600,
+            "orphan YAML backup bundle must have 0o600 permissions, got {mode:o}"
+        );
+    }
+    let backup_text = std::fs::read_to_string(&backup_pb).expect("read orphan backup bundle");
+    assert!(
+        backup_text.contains(orphan_cm_name) && backup_text.contains("orphan-backup-check-v2"),
+        "orphan backup YAML must contain full live ConfigMap data, got:\n{backup_text}"
+    );
+    let post_del_err = exec_collect(
+        backend,
+        CoreCommand::FetchResourceFull {
+            key: orphan_entry.key.clone(),
+            strip_managed_fields: true,
+        },
+    )
+    .await
+    .expect_err("orphan-cm-e2e must be deleted from live k3d");
+    assert_eq!(post_del_err.kind, ErrorKind::NotFound);
+    eprintln!(
+        "[F-20.2] Verified orphan scan + 0o600 YAML backup ({}) + live deletion",
+        backup_pb.display()
+    );
+}
+
+async fn verify_f20_live_pod_resize(
+    backend: &RealCoreBackend,
+    cid: &ClusterId,
+    server_node: &str,
+    busybox_image: &str,
+) {
+    let resize_pod_name = "e2e-resize-pod";
+    let resize_pod_key = object_key(cid, ResourceKindRef::pod(), Some(TEST_NS), resize_pod_name);
+    drop(
+        exec_collect(
+            backend,
+            CoreCommand::DeleteResource {
+                key: resize_pod_key.clone(),
+                force: true,
+                confirmation_name: None,
+            },
+        )
+        .await,
+    );
+    let resize_pod_yaml = format!(
+        r#"apiVersion: v1
+kind: Pod
+metadata:
+  name: {resize_pod_name}
+  namespace: {TEST_NS}
+  labels:
+    app: e2e-resize
+spec:
+  nodeName: {server_node}
+  restartPolicy: Always
+  containers:
+    - name: resizer
+      image: {busybox_image}
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c", "exec sleep 3600"]
+      resizePolicy:
+        - resourceName: cpu
+          restartPolicy: NotRequired
+        - resourceName: memory
+          restartPolicy: NotRequired
+      resources:
+        requests:
+          cpu: "50m"
+          memory: "32Mi"
+        limits:
+          cpu: "100m"
+          memory: "64Mi"
+"#
+    );
+    exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: resize_pod_yaml,
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("ApplyYaml e2e-resize-pod");
+
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let evs = exec_collect(
+            backend,
+            CoreCommand::FetchResourceFull {
+                key: resize_pod_key.clone(),
+                strip_managed_fields: true,
+            },
+        )
+        .await
+        .expect("FetchResourceFull e2e-resize-pod");
+        if let Some(CoreEvent::ResourceFullLoaded { raw_json, .. }) = evs
+            .into_iter()
+            .find(|e| matches!(e, CoreEvent::ResourceFullLoaded { .. }))
+        {
+            let phase = raw_json
+                .pointer("/status/phase")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let started = raw_json
+                .pointer("/status/containerStatuses/0/started")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            if phase == "Running" && started {
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "timed out waiting for e2e-resize-pod to become Running"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let resize_specs = vec![PodContainerResizeSpec {
+        container_name: "resizer".to_owned(),
+        cpu_request: Some("75m".to_owned()),
+        cpu_limit: Some("150m".to_owned()),
+        memory_request: Some("32Mi".to_owned()),
+        memory_limit: Some("64Mi".to_owned()),
+        cpu_restart_policy: ContainerResizePolicy::NotRequired,
+        memory_restart_policy: ContainerResizePolicy::NotRequired,
+    }];
+
+    let preview_events = exec_collect(
+        backend,
+        CoreCommand::PreviewResizePodInPlace {
+            key: resize_pod_key.clone(),
+            container_resizes: resize_specs.clone(),
+        },
+    )
+    .await
+    .expect("PreviewResizePodInPlace on K8s 1.35");
+    let preview = preview_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::PodResizePreviewReady(p) => Some(p),
+            _ => None,
+        })
+        .expect("expected PodResizePreviewReady");
+    assert!(
+        preview.supported,
+        "K8s 1.35 must support live pods/resize; unsupported_reason={:?}",
+        preview.unsupported_reason
+    );
+    assert!(
+        preview.will_restart_containers.is_empty()
+            && preview.no_restart_containers.iter().any(|c| c == "resizer"),
+        "expected NotRequired restart impact, got restart={:?} no_restart={:?}",
+        preview.will_restart_containers,
+        preview.no_restart_containers
+    );
+    assert_ne!(
+        preview.before_yaml, preview.after_yaml,
+        "expected dry-run=server diff between before_yaml and after_yaml"
+    );
+    assert!(
+        preview.after_yaml.contains("75m") && preview.after_yaml.contains("150m"),
+        "expected 75m/150m in after_yaml"
+    );
+
+    let apply_resize_events = exec_collect(
+        backend,
+        CoreCommand::ResizePodInPlace {
+            key: resize_pod_key.clone(),
+            container_resizes: resize_specs,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("ResizePodInPlace on K8s 1.35");
+    let resize_status = apply_resize_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::PodResizeApplied(s) => Some(s),
+            _ => None,
+        })
+        .expect("expected PodResizeApplied");
+    eprintln!("[F-20.5] PodResizeApplied response: {resize_status:?}");
+
+    let resize_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let mut final_spec_cpu_req = String::new();
+    let mut final_spec_cpu_lim = String::new();
+    let mut final_restarts: i64 = -1;
+    let mut observed_status_cpu = None;
+    loop {
+        let evs = exec_collect(
+            backend,
+            CoreCommand::FetchResourceFull {
+                key: resize_pod_key.clone(),
+                strip_managed_fields: true,
+            },
+        )
+        .await
+        .expect("FetchResourceFull resized pod");
+        if let Some(CoreEvent::ResourceFullLoaded { raw_json, .. }) = evs
+            .into_iter()
+            .find(|e| matches!(e, CoreEvent::ResourceFullLoaded { .. }))
+        {
+            final_spec_cpu_req = raw_json
+                .pointer("/spec/containers/0/resources/requests/cpu")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            final_spec_cpu_lim = raw_json
+                .pointer("/spec/containers/0/resources/limits/cpu")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            final_restarts = raw_json
+                .pointer("/status/containerStatuses/0/restartCount")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(-1);
+            observed_status_cpu = raw_json
+                .pointer("/status/containerStatuses/0/resources/requests/cpu")
+                .or_else(|| raw_json.pointer("/status/containerStatuses/0/allocatedResources/cpu"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            if final_spec_cpu_req == "75m"
+                && final_spec_cpu_lim == "150m"
+                && observed_status_cpu.as_deref() == Some("75m")
+            {
+                break;
+            }
+        }
+        if tokio::time::Instant::now() >= resize_deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(final_spec_cpu_req, "75m", "spec cpu request must be 75m");
+    assert_eq!(final_spec_cpu_lim, "150m", "spec cpu limit must be 150m");
+    assert_eq!(
+        final_restarts, 0,
+        "in-place CPU resize with NotRequired policy must have restartCount == 0"
+    );
+    eprintln!(
+        "[F-20.5] Verified LIVE K8s 1.35 pods/resize: spec=({final_spec_cpu_req}/{final_spec_cpu_lim}), status_cpu={observed_status_cpu:?}, restartCount={final_restarts}"
+    );
+
+    drop(
+        exec_collect(
+            backend,
+            CoreCommand::DeleteResource {
+                key: resize_pod_key,
+                force: false,
+                confirmation_name: None,
+            },
+        )
+        .await,
+    );
+}
+
+async fn verify_f20_waterfall_and_incidents(
+    backend: &Arc<RealCoreBackend>,
+    cid: &ClusterId,
+    http_pod_key: &ObjectKey,
+    event_kind: &ResourceKindRef,
+) {
+    let _ = watch_initial_batch(backend, cid, event_kind.clone(), Some(TEST_NS.to_owned())).await;
+    let wf_events = exec_collect(
+        backend,
+        CoreCommand::ComputePodStartupWaterfall {
+            key: http_pod_key.clone(),
+        },
+    )
+    .await
+    .expect("ComputePodStartupWaterfall");
+    let wf = wf_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::PodStartupWaterfallReady(w) => Some(w),
+            _ => None,
+        })
+        .expect("expected PodStartupWaterfallReady");
+    assert!(
+        !wf.phases.is_empty(),
+        "expected non-empty startup waterfall phases for {}",
+        http_pod_key.display_qualified()
+    );
+
+    let inc_events = exec_collect(
+        backend,
+        CoreCommand::BuildIncidents {
+            cluster_id: cid.clone(),
+            namespace: Some(TEST_NS.to_owned()),
+        },
+    )
+    .await
+    .expect("BuildIncidents");
+    let incidents = inc_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::IncidentsReady(list) => Some(list),
+            _ => None,
+        })
+        .expect("expected IncidentsReady");
+    eprintln!(
+        "[F-20.6] Startup waterfall phases={} (total={}ms, ready={}); correlated incidents={}",
+        wf.phases.len(),
+        wf.total_duration_ms,
+        wf.is_ready,
+        incidents.len()
+    );
+}
+
+async fn verify_f20_pvc_disk_usage(
+    backend: &Arc<RealCoreBackend>,
+    cid: &ClusterId,
+    server_node: &str,
+    busybox_image: &str,
+    pvc_kind: &ResourceKindRef,
+) {
+    let disk_pvc_yaml = format!(
+        r#"apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: e2e-disk-pvc
+  namespace: {TEST_NS}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 32Mi
+"#
+    );
+    let disk_pod_yaml = format!(
+        r#"apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-pvc-consumer
+  namespace: {TEST_NS}
+spec:
+  nodeName: {server_node}
+  containers:
+    - name: writer
+      image: {busybox_image}
+      imagePullPolicy: IfNotPresent
+      command: ["/bin/sh", "-c", "echo clustivo-pvc-data > /data/test.txt && exec sleep 3600"]
+      volumeMounts:
+        - name: vol
+          mountPath: /data
+  volumes:
+    - name: vol
+      persistentVolumeClaim:
+        claimName: e2e-disk-pvc
+"#
+    );
+    exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: disk_pvc_yaml,
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("ApplyYaml e2e-disk-pvc");
+    exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: disk_pod_yaml,
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("ApplyYaml e2e-pvc-consumer");
+
+    let pvc_pod_key = object_key(
+        cid,
+        ResourceKindRef::pod(),
+        Some(TEST_NS),
+        "e2e-pvc-consumer",
+    );
+    let pvc_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while tokio::time::Instant::now() < pvc_deadline {
+        if let Ok(evs) = exec_collect(
+            backend,
+            CoreCommand::FetchResourceFull {
+                key: pvc_pod_key.clone(),
+                strip_managed_fields: true,
+            },
+        )
+        .await
+            && evs.iter().any(|e| {
+                matches!(
+                    e,
+                    CoreEvent::ResourceFullLoaded { raw_json, .. }
+                        if raw_json.pointer("/status/phase").and_then(serde_json::Value::as_str) == Some("Running")
+                )
+            })
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    let _ = watch_initial_batch(backend, cid, pvc_kind.clone(), Some(TEST_NS.to_owned())).await;
+    let _ = watch_initial_batch(
+        backend,
+        cid,
+        ResourceKindRef::pod(),
+        Some(TEST_NS.to_owned()),
+    )
+    .await;
+
+    let pvc_usage_events = exec_collect(
+        backend,
+        CoreCommand::ComputePvcDiskUsage {
+            cluster_id: cid.clone(),
+            namespace: Some(TEST_NS.to_owned()),
+        },
+    )
+    .await
+    .expect("ComputePvcDiskUsage");
+    let pvc_rows = pvc_usage_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::PvcDiskUsageReady(rows) => Some(rows),
+            _ => None,
+        })
+        .expect("expected PvcDiskUsageReady");
+    assert!(
+        pvc_rows
+            .iter()
+            .any(|r| r.pvc_key.name == "e2e-disk-pvc" || r.pvc_key.name == "e2e-pvc"),
+        "expected at least one live PVC row in ComputePvcDiskUsage, got {pvc_rows:?}"
+    );
+    eprintln!(
+        "[F-20.7] ComputePvcDiskUsage returned {} row(s): {:?}",
+        pvc_rows.len(),
+        pvc_rows
+            .iter()
+            .map(|r| (&r.pvc_key.name, r.capacity_bytes, r.used_bytes))
+            .collect::<Vec<_>>()
+    );
+
+    drop(
+        exec_collect(
+            backend,
+            CoreCommand::DeleteResource {
+                key: pvc_pod_key,
+                force: false,
+                confirmation_name: None,
+            },
+        )
+        .await,
+    );
+    drop(
+        exec_collect(
+            backend,
+            CoreCommand::DeleteResource {
+                key: object_key(cid, pvc_kind.clone(), Some(TEST_NS), "e2e-disk-pvc"),
+                force: false,
+                confirmation_name: None,
+            },
+        )
+        .await,
+    );
+}
+
+async fn verify_f20_search_and_break_glass(
+    backend: &RealCoreBackend,
+    paths: &StandardPaths,
+    cid: &ClusterId,
+    display_name: &str,
+    cfg: &mut AppConfig,
+    cm_kind: &ResourceKindRef,
+) {
+    let img_search = exec_collect(
+        backend,
+        CoreCommand::GlobalSearchAcrossClusters(GlobalSearchQuery {
+            expr: "image:busybox".to_owned(),
+            cluster_ids: vec![cid.clone()],
+            limit: 50,
+        }),
+    )
+    .await
+    .expect("GlobalSearchAcrossClusters image:busybox");
+    let img_hits = img_search
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::GlobalSearchResults(h) => Some(h),
+            _ => None,
+        })
+        .expect("expected GlobalSearchResults for image:busybox");
+    assert!(
+        img_hits.iter().any(|h| h.key.kind.kind == "Pod"),
+        "expected image:busybox to match live pods, got {img_hits:?}"
+    );
+
+    let lbl_search = exec_collect(
+        backend,
+        CoreCommand::GlobalSearchAcrossClusters(GlobalSearchQuery {
+            expr: "label.app=e2e-http".to_owned(),
+            cluster_ids: vec![cid.clone()],
+            limit: 50,
+        }),
+    )
+    .await
+    .expect("GlobalSearchAcrossClusters label.app=e2e-http");
+    let lbl_hits = lbl_search
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::GlobalSearchResults(h) => Some(h),
+            _ => None,
+        })
+        .expect("expected GlobalSearchResults for label.app=e2e-http");
+    assert!(
+        lbl_hits.iter().any(|h| h.key.name.contains("e2e-http")),
+        "expected label.app=e2e-http to match e2e-http resources, got {lbl_hits:?}"
+    );
+    eprintln!(
+        "[F-20.8] GlobalSearchAcrossClusters matched {} image hits & {} label hits",
+        img_hits.len(),
+        lbl_hits.len()
+    );
+
+    cfg.global_read_only = false;
+    cfg.cluster_overrides.get_mut(cid).unwrap().read_only = true;
+    exec_collect(backend, CoreCommand::SaveConfig(cfg.clone()))
+        .await
+        .expect("SaveConfig per-cluster read_only=true");
+
+    let bg_cm_yaml = format!(
+        "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: e2e-breakglass-cm\n  namespace: {TEST_NS}\ndata:\n  mode: break-glass-unlocked\n"
+    );
+    let ro_err = exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: bg_cm_yaml.clone(),
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect_err("per-cluster read_only must block ApplyYaml");
+    assert_eq!(ro_err.kind, ErrorKind::ReadOnlyBlocked);
+
+    let unlock_events = exec_collect(
+        backend,
+        CoreCommand::UnlockClusterTemporarily {
+            cluster_id: cid.clone(),
+            confirmation_name: display_name.to_owned(),
+            duration: BreakGlassDuration::Minutes15,
+            reason: Some("live k3d e2e break-glass drill".to_owned()),
+        },
+    )
+    .await
+    .expect("UnlockClusterTemporarily");
+    assert!(
+        unlock_events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::BreakGlassStateUpdated(s) if s.len() == 1)),
+        "expected active break-glass state after unlock, got {unlock_events:?}"
+    );
+
+    exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: bg_cm_yaml.clone(),
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect("ApplyYaml must succeed during Break-Glass unlock");
+
+    let relock_events = exec_collect(
+        backend,
+        CoreCommand::RelockCluster {
+            cluster_id: cid.clone(),
+        },
+    )
+    .await
+    .expect("RelockCluster");
+    assert!(
+        relock_events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::BreakGlassStateUpdated(s) if s.is_empty())),
+        "expected empty break-glass state after relock"
+    );
+
+    let relocked_err = exec_collect(
+        backend,
+        CoreCommand::ApplyYaml {
+            cluster_id: cid.clone(),
+            yaml: bg_cm_yaml,
+            force_conflicts: true,
+            confirmation_name: None,
+        },
+    )
+    .await
+    .expect_err("RelockCluster must re-block ApplyYaml");
+    assert_eq!(relocked_err.kind, ErrorKind::ReadOnlyBlocked);
+
+    let store = LocalStore::open(paths).expect("open LocalStore for audit verification");
+    let audit_rows = store
+        .list_audit_entries(Some(cid), 100)
+        .expect("list_audit_entries");
+    assert!(
+        audit_rows.iter().any(|a| a.action == "break_glass_unlock"),
+        "expected break_glass_unlock in SQLite audit_log: {audit_rows:?}"
+    );
+    assert!(
+        audit_rows.iter().any(|a| a.action == "break_glass_revoke"),
+        "expected break_glass_revoke in SQLite audit_log: {audit_rows:?}"
+    );
+
+    cfg.global_read_only = true;
+    exec_collect(backend, CoreCommand::SaveConfig(cfg.clone()))
+        .await
+        .expect("SaveConfig global_read_only=true");
+    let global_ro_err = exec_collect(
+        backend,
+        CoreCommand::UnlockClusterTemporarily {
+            cluster_id: cid.clone(),
+            confirmation_name: display_name.to_owned(),
+            duration: BreakGlassDuration::Minutes15,
+            reason: Some("must fail under global_read_only".to_owned()),
+        },
+    )
+    .await
+    .expect_err("global_read_only must NEVER be bypassed by UnlockClusterTemporarily");
+    assert_eq!(global_ro_err.kind, ErrorKind::ReadOnlyBlocked);
+
+    cfg.global_read_only = false;
+    cfg.cluster_overrides.get_mut(cid).unwrap().read_only = false;
+    exec_collect(backend, CoreCommand::SaveConfig(cfg.clone()))
+        .await
+        .expect("restore writable dev config");
+    drop(
+        exec_collect(
+            backend,
+            CoreCommand::DeleteResource {
+                key: object_key(cid, cm_kind.clone(), Some(TEST_NS), "e2e-breakglass-cm"),
+                force: false,
+                confirmation_name: None,
+            },
+        )
+        .await,
+    );
+    eprintln!(
+        "[F-20.8] Verified Break-Glass unlock/relock + dual SQLite audit_log + global_read_only invariant"
+    );
+}
+
+async fn verify_f18_sqlite_error_logs(backend: &RealCoreBackend) {
+    assert_eq!(LATEST_SCHEMA_VERSION, 3, "SQLite schema must be v3");
+    let err_log_events = exec_collect(
+        backend,
+        CoreCommand::ListAppErrorLogs {
+            filter: AppErrorLogFilter::default(),
+        },
+    )
+    .await
+    .expect("ListAppErrorLogs");
+    assert!(
+        err_log_events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::AppErrorLogsLoaded { .. })),
+        "expected AppErrorLogsLoaded event"
+    );
+    eprintln!("[F-18] Verified SQLite app_error_logs schema v3 and ListAppErrorLogs");
+}
+
+#[cfg(unix)]
+async fn verify_f19_daemon_pf_survival(
+    backend: &Arc<RealCoreBackend>,
+    paths: &StandardPaths,
+    tmp_dir: &std::path::Path,
+    cid: &ClusterId,
+) {
+    let sock_dir = tmp_dir.join("daemon-run");
+    std::fs::create_dir_all(&sock_dir).expect("create daemon socket dir");
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod 0o700 daemon socket dir");
+    }
+    let sock_path = sock_dir.join("live-pf-daemon.sock");
+    let endpoint =
+        DaemonEndpoint::from_override(&sock_path.to_string_lossy()).expect("daemon endpoint");
+    let server_cfg =
+        DaemonServerConfig::new(endpoint.clone()).with_pid_path(paths.daemon_pid_path());
+    let server = DaemonServer::bind(server_cfg, Arc::clone(backend))
+        .await
+        .expect("bind live DaemonServer");
+    let daemon_shutdown = server.shutdown_token();
+    let server_task = tokio::spawn(async move { server.serve().await });
+
+    let client1 = connect_existing(&endpoint, DaemonClientKind::Gui)
+        .await
+        .expect("connect client1 to live DaemonServer");
+    let pf_id = PortForwardId::new("live-daemon-pf-survival");
+    let (pf_tx, mut pf_rx) = mpsc::channel(64);
+    client1
+        .execute(
+            CoreCommand::StartPortForward(PortForwardSpec {
+                id: pf_id.clone(),
+                cluster_id: cid.clone(),
+                namespace: TEST_NS.to_owned(),
+                target: PortForwardTarget::Service {
+                    name: "e2e-http".to_owned(),
+                    service_port: 80,
+                },
+                local_host: "127.0.0.1".to_owned(),
+                local_port: 0,
+                allow_non_loopback: false,
+                friendly_alias: Some("daemon-survival".to_owned()),
+                auto_reconnect: false,
+            }),
+            pf_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("client1 StartPortForward");
+
+    let mut bound_port = None;
+    let pf_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while tokio::time::Instant::now() < pf_deadline {
+        if let Ok(Some(CoreEvent::PortForwardUpdated(status))) =
+            tokio::time::timeout(Duration::from_secs(3), pf_rx.recv()).await
+            && status.spec.id == pf_id
+            && matches!(status.state, PortForwardState::Active)
+            && status.bound_local_port > 0
+        {
+            bound_port = Some(status.bound_local_port);
+            break;
+        }
+    }
+    let local_port = bound_port.expect("daemon port-forward must become Active");
+    let resp_before = http_get_localhost(local_port, "/").await;
+    assert!(
+        resp_before.contains("200 OK") && resp_before.contains("CLUSTIVO_K3D_HTTP_OK"),
+        "expected 200 OK before client1 disconnect, got:\n{resp_before}"
+    );
+
+    client1.shutdown().await;
+    drop(client1);
+
+    let resp_after_disconnect = http_get_localhost(local_port, "/").await;
+    assert!(
+        resp_after_disconnect.contains("200 OK")
+            && resp_after_disconnect.contains("CLUSTIVO_K3D_HTTP_OK"),
+        "port-forward must survive client1 disconnect, got:\n{resp_after_disconnect}"
+    );
+
+    let client2 = connect_existing(&endpoint, DaemonClientKind::Cli)
+        .await
+        .expect("connect client2 after client1 disconnect");
+    let dstatus = client2
+        .daemon_status()
+        .await
+        .expect("client2 daemon_status");
+    assert!(
+        dstatus.active_port_forwards >= 1,
+        "daemon must still track active port-forward after client1 disconnect: {dstatus:?}"
+    );
+
+    let (stop_tx, _stop_rx) = mpsc::channel(16);
+    client2
+        .execute(
+            CoreCommand::StopPortForward { id: pf_id },
+            stop_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("client2 StopPortForward");
+    client2.shutdown().await;
+    daemon_shutdown.cancel();
+    drop(tokio::time::timeout(Duration::from_secs(10), server_task).await);
+    eprintln!(
+        "[F-19] Verified live DaemonServer port-forward survival (127.0.0.1:{local_port}) across client disconnect & reconnect!"
+    );
+}
+
+#[cfg(not(unix))]
+async fn verify_f19_daemon_pf_survival(
+    _backend: &Arc<RealCoreBackend>,
+    _paths: &StandardPaths,
+    _tmp_dir: &std::path::Path,
+    _cid: &ClusterId,
+) {
+}
+
+async fn verify_f23_providers_and_template_preview(
+    backend: &RealCoreBackend,
+    tmp_dir: &std::path::Path,
+    cid: &ClusterId,
+    cluster_name: &str,
+) {
+    let probe_events = exec_collect(backend, CoreCommand::ProbeLocalClusterProviders)
+        .await
+        .expect("ProbeLocalClusterProviders");
+    let providers = probe_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::LocalClusterProvidersReady(p) => Some(p),
+            _ => None,
+        })
+        .expect("expected LocalClusterProvidersReady");
+    let k3d_provider = providers
+        .iter()
+        .find(|p| p.provider == LocalClusterProvider::K3d)
+        .expect("k3d provider entry present");
+    assert!(
+        k3d_provider.available,
+        "k3d CLI must be detected as available: {k3d_provider:?}"
+    );
+    assert!(
+        k3d_provider
+            .existing_clusters
+            .iter()
+            .any(|name| name == cluster_name),
+        "expected k3d provider to list live cluster `{cluster_name}`, got {:?}",
+        k3d_provider.existing_clusters
+    );
+    eprintln!(
+        "[F-23.5] ProbeLocalClusterProviders detected k3d {:?} with clusters {:?}",
+        k3d_provider.version, k3d_provider.existing_clusters
+    );
+
+    let chart_dir = tmp_dir.join("preview-helm-chart");
+    std::fs::create_dir_all(chart_dir.join("templates")).expect("create chart templates dir");
+    std::fs::write(
+        chart_dir.join("Chart.yaml"),
+        "apiVersion: v2\nname: preview-demo\nversion: 0.1.0\ntype: application\n",
+    )
+    .expect("write Chart.yaml");
+    std::fs::write(
+        chart_dir.join("values.yaml"),
+        "imageTag: latest\nreplicas: 1\n",
+    )
+    .expect("write values.yaml");
+    std::fs::write(
+        chart_dir.join("templates/deployment.yaml"),
+        r#"apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-web
+  namespace: {{ .Release.Namespace }}
+spec:
+  replicas: {{ .Values.replicas }}
+  selector:
+    matchLabels:
+      app: preview-web
+  template:
+    metadata:
+      labels:
+        app: preview-web
+    spec:
+      containers:
+        - name: web
+          image: nginx:{{ .Values.imageTag }}
+"#,
+    )
+    .expect("write templates/deployment.yaml");
+
+    let preview_events = exec_collect(
+        backend,
+        CoreCommand::RenderTemplatePreview(TemplatePreviewRequest {
+            local_path: chart_dir.to_string_lossy().into_owned(),
+            cluster_id: Some(cid.clone()),
+            namespace: Some(TEST_NS.to_owned()),
+            release_name: Some("preview-e2e".to_owned()),
+            diff_against_live: true,
+            ..TemplatePreviewRequest::default()
+        }),
+    )
+    .await
+    .expect("RenderTemplatePreview live helm template");
+    let tpl_report = preview_events
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::TemplatePreviewReady(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected TemplatePreviewReady");
+    assert_eq!(tpl_report.source_kind, LocalManifestSourceKind::HelmChart);
+    assert!(
+        !tpl_report.documents.is_empty(),
+        "expected rendered Helm manifests, got empty"
+    );
+    assert!(
+        !tpl_report.diagnostics.is_empty(),
+        "expected static lint_rendered_manifests diagnostics (e.g. :latest tag / missing limits), got empty"
+    );
+    eprintln!(
+        "[F-23.10] RenderTemplatePreview rendered {} doc(s) with {} lint diagnostic(s)",
+        tpl_report.documents.len(),
+        tpl_report.diagnostics.len()
+    );
 }

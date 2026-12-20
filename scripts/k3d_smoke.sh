@@ -177,6 +177,7 @@ spec:
       containers:
         - name: httpd
           image: busybox:1.36
+          imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
             - -c
@@ -223,6 +224,7 @@ spec:
       containers:
         - name: client
           image: busybox:1.36
+          imagePullPolicy: IfNotPresent
           command: ["/bin/sh", "-c", "echo CLUSTIVO_CLIENT_READY; exec sleep 3600"]
           resources:
             requests:
@@ -245,6 +247,7 @@ spec:
   containers:
     - name: crasher
       image: busybox:1.36
+      imagePullPolicy: IfNotPresent
       command: ["/bin/sh", "-c", "echo CLUSTIVO_K3D_CRASH_LOG; exit 1"]
       resources:
         requests:
@@ -448,6 +451,7 @@ YAML
 
   echo "== Running live_k3d_e2e integration suite =="
   CLUSTIVO_LIVE_K3D_KUBECONFIG="$TMP_KUBECONFIG" \
+  CLUSTIVO_LIVE_K3D_CLUSTER="$CLUSTER_NAME" \
     run_cargo test -p clustivo-core --test live_k3d_e2e -- --ignored --nocapture
 
   echo "== Building & verifying compiled clustivo CLI against live k3d =="

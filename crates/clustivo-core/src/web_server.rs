@@ -18,7 +18,7 @@
 //! - Backed directly by `Arc<dyn CoreBackend>` (works identically on `RealCoreBackend`,
 //!   `MockCoreBackend`, and `DaemonCoreBackend` in both GUI and `--no-default-features` headless builds).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
@@ -39,7 +39,7 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
@@ -700,6 +700,8 @@ impl WebConsoleServer {
             trusted_cidrs,
             backend,
             request_count: Arc::clone(&self.request_count),
+            catalog_loaded: Arc::new(AtomicBool::new(false)),
+            connected_clusters: Arc::new(AsyncMutex::new(HashSet::new())),
         });
         let active_conns = Arc::clone(&self.active_connections);
         let conn_semaphore = Arc::new(Semaphore::new(MAX_WEB_CONCURRENT_CONNECTIONS));
@@ -857,6 +859,8 @@ struct WebRequestContext {
     trusted_cidrs: Vec<CidrNet>,
     backend: Arc<dyn CoreBackend>,
     request_count: Arc<AtomicU64>,
+    catalog_loaded: Arc<AtomicBool>,
+    connected_clusters: Arc<AsyncMutex<HashSet<ClusterId>>>,
 }
 
 #[derive(Debug)]
@@ -1512,7 +1516,14 @@ async fn run_backend_collect_events(
     cmd: CoreCommand,
     cancel: &CancellationToken,
 ) -> Result<Vec<CoreEvent>, AppError> {
-    let (tx, mut rx) = mpsc::channel(64);
+    let (tx, mut rx) = mpsc::channel(128);
+    let collector = tokio::spawn(async move {
+        let mut events = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            events.push(ev);
+        }
+        events
+    });
     let child_cancel = cancel.child_token();
     let exec_res = tokio::time::timeout(
         WEB_BACKEND_CMD_TIMEOUT,
@@ -1520,12 +1531,53 @@ async fn run_backend_collect_events(
     )
     .await
     .map_err(|_| AppError::internal("web backend command timed out"))?;
+    let events = collector
+        .await
+        .map_err(|e| AppError::internal(format!("web backend event collector failed: {e}")))?;
     exec_res?;
-    let mut events = Vec::new();
-    while let Ok(ev) = rx.try_recv() {
-        events.push(ev);
-    }
     Ok(events)
+}
+
+/// Ensures the requested cluster has an active session in `ctx.backend` before live cluster
+/// endpoints execute (`SweepAllResources`, `FetchResourceFull`, `ProbeControlPlane`, logs, or
+/// actions). Lazily reloads kubeconfigs once if needed and deduplicates concurrent connects.
+async fn ensure_cluster_connected(
+    ctx: &WebRequestContext,
+    cid: &ClusterId,
+    cancel: &CancellationToken,
+) -> Result<(), AppError> {
+    let mut guard = ctx.connected_clusters.lock().await;
+    if guard.contains(cid) {
+        return Ok(());
+    }
+    if !ctx.catalog_loaded.load(Ordering::Acquire) {
+        let _ = run_backend_collect_events(&ctx.backend, CoreCommand::ReloadKubeconfigs, cancel)
+            .await?;
+        ctx.catalog_loaded.store(true, Ordering::Release);
+    }
+    run_backend_collect_events(
+        &ctx.backend,
+        CoreCommand::ConnectCluster {
+            cluster_id: cid.clone(),
+        },
+        cancel,
+    )
+    .await?;
+    guard.insert(cid.clone());
+    Ok(())
+}
+
+fn map_connect_error_status(err: &AppError) -> (&'static str, Value) {
+    let status = match err.kind {
+        ErrorKind::NotFound => "404 Not Found",
+        ErrorKind::Forbidden => "403 Forbidden",
+        ErrorKind::Auth | ErrorKind::SignInNeeded => "401 Unauthorized",
+        _ => "502 Bad Gateway",
+    };
+    (
+        status,
+        json!({ "error": SafetyGuard::redact_text_secrets(&err.message) }),
+    )
 }
 
 async fn route_api_json(
@@ -1543,7 +1595,10 @@ async fn route_api_json(
             match run_backend_collect_events(&ctx.backend, CoreCommand::ReloadKubeconfigs, cancel)
                 .await
             {
-                Ok(evs) => evs,
+                Ok(evs) => {
+                    ctx.catalog_loaded.store(true, Ordering::Release);
+                    evs
+                }
                 Err(err) => {
                     return (
                         "500 Internal Server Error",
@@ -1666,6 +1721,10 @@ async fn route_api_json(
             );
         }
 
+        if let Err(err) = ensure_cluster_connected(ctx, &cid, cancel).await {
+            return map_connect_error_status(&err);
+        }
+
         let events = match run_backend_collect_events(
             &ctx.backend,
             CoreCommand::SweepAllResources {
@@ -1768,6 +1827,10 @@ async fn route_api_json(
             Some(ns_seg.to_owned())
         };
 
+        if let Err(err) = ensure_cluster_connected(ctx, &cid, cancel).await {
+            return map_connect_error_status(&err);
+        }
+
         let key = ObjectKey {
             cluster_id: cid.clone(),
             kind: kind_ref_for_name(kind_name),
@@ -1838,6 +1901,9 @@ async fn route_api_json(
                 "403 Forbidden",
                 json!({ "error": "cluster is not permitted by allowed_clusters" }),
             );
+        }
+        if let Err(err) = ensure_cluster_connected(ctx, &cid, cancel).await {
+            return map_connect_error_status(&err);
         }
         let cp_evs = run_backend_collect_events(
             &ctx.backend,
@@ -2027,6 +2093,9 @@ async fn route_api_json(
                 json!({ "error": SafetyGuard::redact_text_secrets(&err.message) }),
             );
         }
+        if let Err(err) = ensure_cluster_connected(ctx, &cid, cancel).await {
+            return map_connect_error_status(&err);
+        }
         return match run_backend_collect_events(&ctx.backend, cmd, cancel).await {
             Ok(_) => (
                 "200 OK",
@@ -2071,6 +2140,10 @@ async fn handle_sse_pod_logs(
             cancel,
         )
         .await;
+    }
+    if let Err(err) = ensure_cluster_connected(ctx, &cid, cancel).await {
+        let (status, payload) = map_connect_error_status(&err);
+        return write_json_response(stream, status, &payload, io_timeout, cancel).await;
     }
 
     let sse_head = format!(
@@ -2733,6 +2806,154 @@ mod tests {
             neg_resp.starts_with("HTTP/1.1 400 Bad Request"),
             "negative replicas must return 400: {neg_resp}"
         );
+
+        server.stop_async().await;
+    }
+
+    #[tokio::test]
+    async fn web_server_auto_connects_disconnected_cluster_before_resource_and_yaml_queries() {
+        use std::collections::HashSet;
+        use std::sync::RwLock;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use async_trait::async_trait;
+        use clustivo_platform::StandardPaths;
+        use clustivo_types::{
+            AppConfig, AppError, ClusterId, CoreCommand, CoreEvent, ErrorKind, PlatformProfile,
+        };
+        use tokio::sync::mpsc;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::CoreBackend;
+
+        struct RequireConnectBackend {
+            inner: MockCoreBackend,
+            connected: RwLock<HashSet<ClusterId>>,
+            connect_calls: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl CoreBackend for RequireConnectBackend {
+            async fn execute(
+                &self,
+                cmd: CoreCommand,
+                events: mpsc::Sender<CoreEvent>,
+                cancel: CancellationToken,
+            ) -> Result<(), AppError> {
+                match &cmd {
+                    CoreCommand::ConnectCluster { cluster_id } => {
+                        let cid = cluster_id.clone();
+                        self.connect_calls.fetch_add(1, Ordering::SeqCst);
+                        self.inner.execute(cmd, events, cancel).await?;
+                        if let Ok(mut guard) = self.connected.write() {
+                            guard.insert(cid);
+                        }
+                        Ok(())
+                    }
+                    CoreCommand::SweepAllResources { filter } => {
+                        for cid in &filter.cluster_ids {
+                            let is_conn = self
+                                .connected
+                                .read()
+                                .map(|g| g.contains(cid))
+                                .unwrap_or(false);
+                            if !is_conn {
+                                return Err(AppError::new(
+                                    ErrorKind::Network,
+                                    format!("cluster `{cid}` is not connected"),
+                                ));
+                            }
+                        }
+                        self.inner.execute(cmd, events, cancel).await
+                    }
+                    CoreCommand::FetchResourceFull { key, .. } => {
+                        let is_conn = self
+                            .connected
+                            .read()
+                            .map(|g| g.contains(&key.cluster_id))
+                            .unwrap_or(false);
+                        if !is_conn {
+                            return Err(AppError::new(
+                                ErrorKind::Network,
+                                format!("cluster `{}` is not connected", key.cluster_id),
+                            ));
+                        }
+                        self.inner.execute(cmd, events, cancel).await
+                    }
+                    _ => self.inner.execute(cmd, events, cancel).await,
+                }
+            }
+
+            fn profile(&self) -> PlatformProfile {
+                self.inner.profile()
+            }
+
+            fn config(&self) -> AppConfig {
+                self.inner.config()
+            }
+
+            fn paths(&self) -> StandardPaths {
+                self.inner.paths()
+            }
+        }
+
+        let backend = Arc::new(RequireConnectBackend {
+            inner: MockCoreBackend::new(),
+            connected: RwLock::new(HashSet::new()),
+            connect_calls: AtomicUsize::new(0),
+        });
+
+        let server = WebConsoleServer::new();
+        let state = server
+            .start(
+                WebServerConfig {
+                    enabled: true,
+                    bind_address: "127.0.0.1:0".to_owned(),
+                    allow_remote: false,
+                    read_only: true,
+                    auth_mode: WebAuthMode::BearerToken,
+                    ..WebServerConfig::default()
+                },
+                backend.clone(),
+            )
+            .await
+            .unwrap();
+        let addr = state.bind_address.clone();
+        let token = server.active_auth_token().unwrap();
+
+        async fn send_http(addr: &str, raw: &str) -> String {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw.as_bytes()).await.unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).await.unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        }
+
+        // Direct query to /resources/Pod on a freshly started backend MUST auto-connect once!
+        let cid = crate::DEV_CLUSTER_ID;
+        let pods_resp = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters/{cid}/resources/Pod HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(
+            pods_resp.starts_with("HTTP/1.1 200 OK"),
+            "expected 200 OK after auto-connect: {pods_resp}"
+        );
+        assert_eq!(backend.connect_calls.load(Ordering::SeqCst), 1);
+
+        // Subsequent query must reuse the connected session without re-connecting.
+        let pods_resp2 = send_http(
+            &addr,
+            &format!(
+                "GET /api/v1/clusters/{cid}/resources/Pod HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert!(pods_resp2.starts_with("HTTP/1.1 200 OK"), "{pods_resp2}");
+        assert_eq!(backend.connect_calls.load(Ordering::SeqCst), 1);
 
         server.stop_async().await;
     }
