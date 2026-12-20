@@ -843,6 +843,7 @@ dependencies = [
 name = "clustivo-gui"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "clustivo-core",
  "clustivo-i18n",
  "clustivo-platform",

@@ -3,7 +3,7 @@
 //! Compiles cleanly both with the default `rune-ui` feature and with `--no-default-features`
 //! for fast headless state/logic unit testing.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clustivo_core::{ConfirmationLevel, MutationAction, SafetyGuard};
@@ -22,9 +22,9 @@ use clustivo_types::{
     NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation,
     OperatorKind, OperatorMicroViewSummary, PlatformProfile, PluginActionDef,
     PluginExecutionResult, PodTriageCard, PolicyEvaluationReport, PortForwardId, PortForwardSpec,
-    PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary, RbacSubjectTree,
-    ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
-    RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
+    PortForwardState, PortForwardStatus, PromQlQueryResult, PrometheusAlert, RbacEffectiveSummary,
+    RbacSubjectTree, ReachabilityMatrix, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, RightsizingRecommendation, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
     SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, TerminalSessionId,
     TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
     TrafficEdgeMetric, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot,
@@ -50,7 +50,37 @@ pub use crate::state_models::export_topology_png;
 
 pub const FONT_SCALE_DEFAULT: f32 = 1.0;
 pub const MAX_LOG_RING_LINES: usize = 5_000;
+pub const MAX_LOG_RING_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_TIMELINE_ENTRIES: usize = 2_000;
+pub const MAX_AI_MESSAGES: usize = 200;
+pub const MAX_AI_TOOL_NOTICES: usize = 100;
+pub const MAX_AI_PENDING_PROPOSALS: usize = 50;
+pub const MAX_MINIMIZED_DRAWERS: usize = 12;
+pub const MAX_WORKSPACE_TABS: usize = 20;
+pub const MAX_STOPPED_PORT_FORWARDS: usize = 50;
+pub const MAX_COLLAPSED_UI_IDS: usize = 1_000;
 pub const DEFAULT_TOAST_TTL_MS: u64 = 4_500;
+
+fn zeroize_string(buf: &mut String) {
+    #[cfg(feature = "rune-ui")]
+    {
+        use zeroize::Zeroize;
+        buf.zeroize();
+    }
+    #[cfg(not(feature = "rune-ui"))]
+    {
+        buf.clear();
+    }
+}
+
+fn log_line_byte_size(line: &LogLine) -> usize {
+    line.raw_text.len()
+        + line.plain_text.len()
+        + line.pod_name.len()
+        + line.container_name.len()
+        + line.timestamp_rfc3339.as_ref().map_or(0, String::len)
+        + line.spans.len() * std::mem::size_of::<clustivo_types::LogSpan>()
+}
 
 /// Clamps UI font scale to the supported `0.9..=1.3` range.
 #[must_use]
@@ -414,6 +444,13 @@ pub enum ConfirmActionKind {
         key: ObjectKey,
         spec: EphemeralContainerSpec,
     },
+    RunPluginAction {
+        plugin_id: String,
+        cluster_id: ClusterId,
+        target: Option<ObjectKey>,
+        container: Option<String>,
+        requires_confirm: bool,
+    },
 }
 
 impl ConfirmActionKind {
@@ -562,6 +599,19 @@ impl ConfirmActionKind {
                 key: key.clone(),
                 spec: spec.clone(),
             },
+            Self::RunPluginAction {
+                plugin_id,
+                cluster_id,
+                target,
+                container,
+                ..
+            } => CoreCommand::RunPluginAction {
+                plugin_id: plugin_id.clone(),
+                cluster_id: Some(cluster_id.clone()),
+                target: target.clone(),
+                container: container.clone(),
+                confirmation_name,
+            },
         }
     }
 
@@ -595,6 +645,12 @@ impl ConfirmActionKind {
             Self::HelmRollback { release_name, .. } | Self::HelmUninstall { release_name, .. } => {
                 release_name.clone()
             }
+            Self::RunPluginAction {
+                plugin_id, target, ..
+            } => target
+                .as_ref()
+                .map(|k| k.name.clone())
+                .unwrap_or_else(|| plugin_id.clone()),
         }
     }
 
@@ -626,7 +682,8 @@ impl ConfirmActionKind {
             | Self::PatchNodeTaintsLabels { cluster_id, .. }
             | Self::OpenNodeDebugShell { cluster_id, .. }
             | Self::HelmRollback { cluster_id, .. }
-            | Self::HelmUninstall { cluster_id, .. } => cluster_id,
+            | Self::HelmUninstall { cluster_id, .. }
+            | Self::RunPluginAction { cluster_id, .. } => cluster_id,
         }
     }
 }
@@ -690,6 +747,7 @@ pub enum TaskSlot {
     GitOpsFleet,
     SanitizerScan,
     TopologyBuild,
+    EgoMapBuild,
     NodeTopologyBuild,
     TimelineBuild,
     Snapshots,
@@ -786,6 +844,66 @@ pub struct ClusterRuntimeState {
     pub operator_summaries: Vec<OperatorMicroViewSummary>,
     pub local_drift_entries: Vec<LocalDriftEntry>,
     pub traffic_edges: Vec<TrafficEdgeMetric>,
+}
+
+impl ClusterRuntimeState {
+    /// Clears heavy cached tables and derived analysis graphs when a cluster disconnects (`GUI-08`, `GUI-09`).
+    pub fn clear_heavy_caches(&mut self) {
+        self.resources_by_kind.clear();
+        self.resource_uid_index.clear();
+        self.timeline_entries.clear();
+        self.timeline_uid_index.clear();
+        self.control_plane = None;
+        self.rbac_summary = None;
+        self.helm_releases.clear();
+        self.helm_detail = None;
+        self.helm_diff = None;
+        self.sanitizer_report = None;
+        self.topology = None;
+        self.node_topology = None;
+        self.xray_roots.clear();
+        self.reachability = None;
+        self.rbac_tree = None;
+        self.metrics.clear();
+        self.tls_certs.clear();
+        self.promql_result = None;
+        self.prometheus_alerts.clear();
+        self.upgrade_report = None;
+        self.security_reports.clear();
+        self.cloud_iam = None;
+        self.rightsizing.clear();
+        self.last_sarif_json = None;
+        if let Some((_, ref mut kc)) = self.last_sa_kubeconfig {
+            zeroize_string(kc);
+        }
+        self.last_sa_kubeconfig = None;
+        self.kubelet_stats.clear();
+        self.policy_report = None;
+        self.opencost_allocations.clear();
+        self.config_snapshot_diff = None;
+        self.webhook_report = None;
+        self.operator_summaries.clear();
+        self.local_drift_entries.clear();
+        self.traffic_edges.clear();
+    }
+
+    /// Rebuilds `timeline_uid_index` from `timeline_entries` after replacement or eviction (`GUI-09`).
+    pub fn rebuild_timeline_index(&mut self) {
+        self.timeline_uid_index.clear();
+        self.timeline_uid_index.reserve(self.timeline_entries.len());
+        for (pos, entry) in self.timeline_entries.iter().enumerate() {
+            self.timeline_uid_index.insert(entry.id.clone(), pos);
+        }
+    }
+
+    /// Enforces `MAX_TIMELINE_ENTRIES` keeping the most recent entries and rebuilding the UID index (`GUI-09`).
+    pub fn trim_timeline_entries(&mut self) {
+        if self.timeline_entries.len() > MAX_TIMELINE_ENTRIES {
+            let overflow = self.timeline_entries.len() - MAX_TIMELINE_ENTRIES;
+            self.timeline_entries.drain(..overflow);
+            self.rebuild_timeline_index();
+        }
+    }
 }
 
 /// Right Inspector Drawer state.
@@ -904,6 +1022,66 @@ impl Default for InspectorState {
     }
 }
 
+impl InspectorState {
+    /// Clears and zeroizes all in-memory plaintext Secret values and ServiceAccount kubeconfigs (`GUI-06`, `SEC-16`).
+    pub fn zeroize_sensitive(&mut self) {
+        let mut drained = std::mem::take(&mut self.decoded_secrets);
+        for val in drained.values_mut() {
+            zeroize_string(val);
+        }
+        drained.clear();
+        for row in &mut self.secret_rows {
+            zeroize_string(&mut row.value);
+            zeroize_string(&mut row.original_value);
+        }
+        self.secret_rows.clear();
+        if let Some(ref mut kc) = self.sa_kubeconfig_yaml {
+            zeroize_string(kc);
+        }
+        self.sa_kubeconfig_yaml = None;
+        self.secrets_revealed = false;
+        self.secret_edit_mode = false;
+    }
+
+    /// Resets all object-scoped payload, triage, diff, form, file-browser, ego-graph, and secret
+    /// state before loading a new target resource (`GUI-06`).
+    pub fn reset_for_key(&mut self, key: ObjectKey, tab: InspectorTab, scale_default: i32) {
+        self.zeroize_sensitive();
+        self.open = true;
+        self.key = Some(key);
+        self.tab = tab;
+        self.yaml.clear();
+        self.yaml_draft.clear();
+        self.yaml_editing = false;
+        self.ego_graph = None;
+        self.triage = None;
+        self.used_by.clear();
+        self.raw_json = None;
+        self.file_browser.container.clear();
+        self.file_browser.entries.clear();
+        self.file_browser.preview = None;
+        self.file_browser.loading = false;
+        self.file_browser.path = "/".to_owned();
+        self.drain_dialog.open = false;
+        self.drain_dialog.preview_report = None;
+        self.diff_compare_target = None;
+        self.diff_title.clear();
+        self.diff_left.clear();
+        self.diff_right.clear();
+        self.dry_run_ok = None;
+        self.dry_run_warnings.clear();
+        self.dry_run_error = None;
+        self.scale_replicas_draft = scale_default;
+        self.yaml_validation_error = None;
+        self.yaml_validation_deferred = false;
+        self.yaml_last_edit_instant = None;
+        self.conflict_merge = None;
+        self.diff_sub_mode = DiffSubMode::ManifestDiff;
+        self.local_drift_selected_idx = None;
+        self.resource_form = StructuredResourceForm::default();
+    }
+}
+
 /// Search matching mode inside the Stern Multi-Pod Logs dock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LogSearchMode {
@@ -995,6 +1173,7 @@ pub struct LogDockState {
     pub target_label: String,
     pub last_stream_key: Option<ObjectKey>,
     pub lines: VecDeque<LogLine>,
+    pub total_bytes: usize,
     pub active_pod_count: usize,
     pub total_matching_pods: usize,
     pub notices: Vec<String>,
@@ -1021,6 +1200,7 @@ impl Default for LogDockState {
             target_label: String::new(),
             last_stream_key: None,
             lines: VecDeque::new(),
+            total_bytes: 0,
             active_pod_count: 0,
             total_matching_pods: 0,
             notices: Vec::new(),
@@ -1357,6 +1537,7 @@ pub enum GuiAction {
         value: String,
     },
     OpenArgoSyncDialog,
+    OpenArgoSyncDialogFor(ObjectKey),
     CloseArgoSyncDialog,
     ToggleArgoSyncOption(&'static str),
     SubmitArgoSync(ObjectKey),
@@ -1659,7 +1840,16 @@ pub struct GuiState {
     pub helm_schema_values: BTreeMap<String, String>,
     pub gitops_fleet_matrix: Option<GitOpsFleetMatrix>,
     pub argo_sync_dialog_open: bool,
+    pub argo_sync_target: Option<ObjectKey>,
     pub argo_sync_options: ArgoSyncOptions,
+    pub pending_promql_cluster: Option<ClusterId>,
+    pub pending_ego_map_key: Option<ObjectKey>,
+    pub pending_apply_yaml_key: Option<ObjectKey>,
+    pub pending_conflict_refetch: Option<ObjectKey>,
+    pub pending_mutation_audit: VecDeque<(ClusterId, String)>,
+    pub next_tab_id: u64,
+    pub next_proxy_profile_id: u64,
+    pub next_external_link_id: u64,
     pub pulse_events_warnings_only: bool,
     pub pulse_chart_table_view: bool,
     pub promql_sub_tab: PromQlSubTab,
@@ -1707,6 +1897,22 @@ impl GuiState {
             cluster_id: None,
         };
         let app_projects = config.app_projects.clone();
+        let next_proxy_profile_id = config
+            .network_profiles
+            .iter()
+            .filter_map(|p| p.id.strip_prefix("proxy-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
+        let next_external_link_id = config
+            .external_links
+            .iter()
+            .filter_map(|l| l.id.strip_prefix("link-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1)
+            .max(1);
         Self {
             profile,
             config,
@@ -1830,7 +2036,16 @@ impl GuiState {
             helm_schema_values: BTreeMap::new(),
             gitops_fleet_matrix: None,
             argo_sync_dialog_open: false,
+            argo_sync_target: None,
             argo_sync_options: ArgoSyncOptions::default(),
+            pending_promql_cluster: None,
+            pending_ego_map_key: None,
+            pending_apply_yaml_key: None,
+            pending_conflict_refetch: None,
+            pending_mutation_audit: VecDeque::new(),
+            next_tab_id: 2,
+            next_proxy_profile_id,
+            next_external_link_id,
             pulse_events_warnings_only: false,
             pulse_chart_table_view: false,
             promql_sub_tab: PromQlSubTab::Explorer,
@@ -1967,6 +2182,33 @@ impl GuiState {
             || self.argo_sync_dialog_open
     }
 
+    /// Returns `true` when ANY modal or blocking picker overlay is open (`GUI-04`).
+    #[must_use]
+    pub fn has_any_modal_open(&self) -> bool {
+        self.has_other_modal_open() || self.update_modal_open || self.ns_picker_open
+    }
+
+    /// Allocates a collision-free monotonic workspace tab ID (`GUI-17`).
+    pub fn alloc_tab_id(&mut self) -> String {
+        let id = format!("tab-{}", self.next_tab_id);
+        self.next_tab_id = self.next_tab_id.saturating_add(1);
+        id
+    }
+
+    /// Allocates a collision-free monotonic network proxy profile ID (`GUI-17`).
+    pub fn alloc_proxy_profile_id(&mut self) -> String {
+        let id = format!("proxy-{}", self.next_proxy_profile_id);
+        self.next_proxy_profile_id = self.next_proxy_profile_id.saturating_add(1);
+        id
+    }
+
+    /// Allocates a collision-free monotonic external link ID (`GUI-17`).
+    pub fn alloc_external_link_id(&mut self) -> String {
+        let id = format!("link-{}", self.next_external_link_id);
+        self.next_external_link_id = self.next_external_link_id.saturating_add(1);
+        id
+    }
+
     /// Opens a deferred F-17 Update modal once all other modals have closed (`F-17.6`).
     pub fn maybe_flush_pending_update_modal(&mut self) {
         if self.update_modal_pending && !self.has_other_modal_open() {
@@ -2018,6 +2260,19 @@ impl GuiState {
             return false;
         };
         if !parsed.tabs.is_empty() {
+            let max_restored = parsed
+                .tabs
+                .iter()
+                .filter_map(|t| {
+                    t.id.strip_prefix("tab-")?
+                        .split('-')
+                        .next()?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .max()
+                .unwrap_or(1);
+            self.next_tab_id = self.next_tab_id.max(max_restored.saturating_add(1));
             self.workspace_tabs = parsed.tabs;
             if self
                 .workspace_tabs
@@ -2089,11 +2344,13 @@ impl GuiState {
             StructuredResourceForm::Ingress {
                 host,
                 path,
+                service_name,
                 service_port,
                 ..
             } => {
                 self.widgets.form_host_edit = rune::TextEdit::new(host.clone());
                 self.widgets.form_path_edit = rune::TextEdit::new(path.clone());
+                self.widgets.form_service_name_edit = rune::TextEdit::new(service_name.clone());
                 self.widgets.form_port_edit = rune::TextEdit::new(service_port.clone());
             }
             StructuredResourceForm::ConfigMap { .. }
@@ -2159,8 +2416,7 @@ impl GuiState {
 
     /// Opens a new workspace tab duplicating the current view/kind and focuses it.
     pub fn open_new_workspace_tab(&mut self) {
-        let next_num = self.workspace_tabs.len() + 1;
-        let id = format!("tab-{}-{}", next_num, self.state_revision);
+        let id = self.alloc_tab_id();
         let tab = WorkspaceTab {
             id: id.clone(),
             title: if self.active_view == ActiveView::Workloads {
@@ -2174,23 +2430,40 @@ impl GuiState {
         };
         self.workspace_tabs.push(tab);
         self.active_tab_id = id;
+        self.enforce_workspace_tab_cap();
         self.bump_revision();
     }
 
-    /// Selects an existing workspace tab by ID.
+    /// Enforces [`MAX_WORKSPACE_TABS`] by evicting oldest non-active tabs (`GUI-09`).
+    pub fn enforce_workspace_tab_cap(&mut self) {
+        while self.workspace_tabs.len() > MAX_WORKSPACE_TABS {
+            if let Some(pos) = self
+                .workspace_tabs
+                .iter()
+                .position(|t| t.id != self.active_tab_id)
+            {
+                self.workspace_tabs.remove(pos);
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Selects an existing workspace tab by ID, keeping `selected_clusters` synchronized (`GUI-08`).
     pub fn select_workspace_tab(&mut self, id: &str) {
         if let Some(tab) = self.workspace_tabs.iter().find(|t| t.id == id).cloned() {
             self.active_tab_id = tab.id;
             self.active_view = tab.view;
             self.active_kind = tab.kind;
             if let Some(cid) = tab.cluster_id {
-                self.active_cluster = Some(cid);
+                self.select_cluster_local(cid);
+            } else {
+                self.bump_revision();
             }
-            self.bump_revision();
         }
     }
 
-    /// Closes a workspace tab (keeping at least 1 tab open).
+    /// Closes a workspace tab (keeping at least 1 tab open) and syncs active/selected cluster (`GUI-08`).
     pub fn close_workspace_tab(&mut self, id: &str) {
         if self.workspace_tabs.len() <= 1 {
             return;
@@ -2202,6 +2475,10 @@ impl GuiState {
             self.active_tab_id = first.id;
             self.active_view = first.view;
             self.active_kind = first.kind;
+            if let Some(cid) = first.cluster_id {
+                self.select_cluster_local(cid);
+                return;
+            }
         }
         self.bump_revision();
     }
@@ -2395,6 +2672,7 @@ impl GuiState {
     }
 
     /// Returns resource count for a given kind across active table clusters & namespace filter.
+    /// Cluster-scoped kinds (`!kind.namespaced`) are never zeroed by a namespace filter (`GUI-15`).
     #[must_use]
     pub fn count_for_kind(&self, kind: &ResourceKindRef) -> usize {
         let canonical = kind.canonical_key();
@@ -2405,7 +2683,9 @@ impl GuiState {
             {
                 count += rows
                     .iter()
-                    .filter(|r| self.namespace_scope.matches(r.key.namespace.as_deref()))
+                    .filter(|r| {
+                        !kind.namespaced || self.namespace_scope.matches(r.key.namespace.as_deref())
+                    })
                     .count();
             }
         }
@@ -2529,6 +2809,7 @@ impl GuiState {
         let desc = self.sort_dir == TableSortDir::Descending;
         out.sort_by(|a, b| {
             let ord = match col {
+                "kind" => a.record.key.kind.kind.cmp(&b.record.key.kind.kind),
                 "namespace" => a.record.key.namespace.cmp(&b.record.key.namespace),
                 "cluster" => a.record.key.cluster_id.cmp(&b.record.key.cluster_id),
                 "status" => {
@@ -2545,11 +2826,53 @@ impl GuiState {
                     .cpu_usage_m
                     .unwrap_or(0)
                     .cmp(&b.record.cpu_usage_m.unwrap_or(0)),
+                "node_cpu_bar" => {
+                    let a_used = u128::from(a.record.cpu_usage_m.unwrap_or(0));
+                    let a_alloc = u128::from(
+                        a.record
+                            .cpu_limit_m
+                            .or(a.record.cpu_request_m)
+                            .unwrap_or(4000)
+                            .max(1),
+                    );
+                    let b_used = u128::from(b.record.cpu_usage_m.unwrap_or(0));
+                    let b_alloc = u128::from(
+                        b.record
+                            .cpu_limit_m
+                            .or(b.record.cpu_request_m)
+                            .unwrap_or(4000)
+                            .max(1),
+                    );
+                    (a_used * b_alloc)
+                        .cmp(&(b_used * a_alloc))
+                        .then_with(|| a_used.cmp(&b_used))
+                }
                 "memory" => a
                     .record
                     .mem_usage_bytes
                     .unwrap_or(0)
                     .cmp(&b.record.mem_usage_bytes.unwrap_or(0)),
+                "node_mem_bar" => {
+                    let a_used = u128::from(a.record.mem_usage_bytes.unwrap_or(0));
+                    let a_alloc = u128::from(
+                        a.record
+                            .mem_limit_bytes
+                            .or(a.record.mem_request_bytes)
+                            .unwrap_or(8 * 1024 * 1024 * 1024)
+                            .max(1),
+                    );
+                    let b_used = u128::from(b.record.mem_usage_bytes.unwrap_or(0));
+                    let b_alloc = u128::from(
+                        b.record
+                            .mem_limit_bytes
+                            .or(b.record.mem_request_bytes)
+                            .unwrap_or(8 * 1024 * 1024 * 1024)
+                            .max(1),
+                    );
+                    (a_used * b_alloc)
+                        .cmp(&(b_used * a_alloc))
+                        .then_with(|| a_used.cmp(&b_used))
+                }
                 "age" => a
                     .record
                     .created_at_epoch_ms
@@ -2573,7 +2896,8 @@ impl GuiState {
         })
     }
 
-    /// Opens the Inspector Drawer for `key`, saving previous key into `back_stack`.
+    /// Opens the Inspector Drawer for `key`, saving previous key into `back_stack` and resetting
+    /// all stale object-scoped state + zeroizing secrets (`GUI-06`).
     pub fn open_inspector_local(&mut self, key: ObjectKey, tab: InspectorTab) {
         if let Some(prev) = self.inspector.key.clone()
             && prev != key
@@ -2589,33 +2913,19 @@ impl GuiState {
             .unwrap_or(1);
 
         self.selected_key = Some(key.clone());
-        self.inspector.open = true;
-        self.inspector.key = Some(key);
-        self.inspector.tab = tab;
-        self.inspector.yaml_editing = false;
-        self.inspector.secrets_revealed = false;
-        self.inspector.decoded_secrets.clear();
-        self.inspector.dry_run_ok = None;
-        self.inspector.dry_run_warnings.clear();
-        self.inspector.dry_run_error = None;
-        self.inspector.scale_replicas_draft = scale_default;
-        self.inspector.secret_edit_mode = false;
-        self.inspector.secret_rows.clear();
-        self.inspector.drain_dialog.open = false;
-        self.inspector.drain_dialog.preview_report = None;
-        self.inspector.file_browser.entries.clear();
-        self.inspector.file_browser.preview = None;
-        self.inspector.file_browser.path = "/".to_owned();
-        self.inspector.ego_graph = None;
-        self.inspector.sa_kubeconfig_yaml = None;
-        self.inspector.conflict_merge = None;
-        self.inspector.yaml_validation_error = None;
-        self.inspector.yaml_validation_deferred = false;
-        self.inspector.diff_sub_mode = DiffSubMode::ManifestDiff;
-        self.sync_form_from_inspector_yaml();
-
+        self.pending_apply_yaml_key = None;
+        self.pending_ego_map_key = None;
+        self.inspector.reset_for_key(key, tab, scale_default);
         #[cfg(feature = "rune-ui")]
-        self.widgets.inspector_pane.set_open(true);
+        {
+            use zeroize::Zeroize;
+            self.widgets.yaml_editor_edit = rune::TextEdit::new("");
+            self.widgets.secret_edit_scratch.zeroize();
+            self.widgets.secret_new_val_edit.text.zeroize();
+            self.widgets.secret_new_val_edit = rune::TextEdit::new("");
+            self.widgets.inspector_pane.set_open(true);
+        }
+        self.sync_form_from_inspector_yaml();
         self.bump_revision();
     }
 
@@ -2632,8 +2942,8 @@ impl GuiState {
         );
         let title = format!("{}: {}", key.kind.kind, key.name);
         // Never retain plaintext decoded Kubernetes Secret values in memory when minimizing
-        // an inspector tab (`SEC-16`).
-        self.inspector.decoded_secrets.clear();
+        // an inspector tab (`SEC-16`, `GUI-06`).
+        self.inspector.zeroize_sensitive();
         let entry = MinimizedDrawerTab {
             id: id.clone(),
             key,
@@ -2648,6 +2958,9 @@ impl GuiState {
             *existing = entry;
         } else {
             self.minimized_drawers.push(entry);
+            while self.minimized_drawers.len() > MAX_MINIMIZED_DRAWERS {
+                self.minimized_drawers.remove(0);
+            }
         }
         self.inspector.open = false;
         #[cfg(feature = "rune-ui")]
@@ -2659,21 +2972,27 @@ impl GuiState {
         true
     }
 
-    /// Restores a minimized bottom-dock drawer tab back into the Right Inspector Drawer.
+    /// Restores a minimized bottom-dock drawer tab back into the Right Inspector Drawer,
+    /// clearing all stale state via [`InspectorState::reset_for_key`] first (`GUI-06`).
     pub fn restore_minimized_drawer(&mut self, id: &str) -> bool {
         let Some(pos) = self.minimized_drawers.iter().position(|d| d.id == id) else {
             return false;
         };
         let tab = self.minimized_drawers.remove(pos);
-        self.inspector.open = true;
-        self.inspector.key = Some(tab.key.clone());
-        self.inspector.tab = tab.tab;
+        let scale_default = self
+            .find_record(&tab.key)
+            .and_then(|r| r.ready_ratio.map(|(_, desired)| desired as i32))
+            .unwrap_or(1);
+        self.pending_apply_yaml_key = None;
+        self.pending_ego_map_key = None;
+        self.inspector
+            .reset_for_key(tab.key.clone(), tab.tab, scale_default);
         self.inspector.yaml = tab.yaml.clone();
         self.inspector.yaml_draft = tab.yaml;
         self.inspector.triage = tab.triage;
         self.inspector.used_by = tab.used_by;
-        self.inspector.decoded_secrets = tab.decoded_secrets;
         self.selected_key = Some(tab.key);
+        self.sync_form_from_inspector_yaml();
 
         #[cfg(feature = "rune-ui")]
         {
@@ -2727,30 +3046,48 @@ impl GuiState {
         let is_prod = self.is_production(Some(&cid));
         let target_name = action.target_name();
 
-        let requires_typed_name = match level {
-            ConfirmationLevel::HighRiskConfirmationRequired => Some(target_name.clone()),
-            ConfirmationLevel::StandardMutation => None,
-            ConfirmationLevel::SafeRead => return Ok(Some(probe_cmd)),
+        let (requires_typed_name, needs_modal) = if let ConfirmActionKind::RunPluginAction {
+            requires_confirm,
+            ..
+        } = &action
+        {
+            if is_prod {
+                (Some(target_name.clone()), true)
+            } else {
+                (None, *requires_confirm)
+            }
+        } else {
+            let typed = match level {
+                ConfirmationLevel::HighRiskConfirmationRequired => Some(target_name.clone()),
+                ConfirmationLevel::StandardMutation => None,
+                ConfirmationLevel::SafeRead => {
+                    self.record_pending_mutation_context(&action);
+                    return Ok(Some(probe_cmd));
+                }
+            };
+            let modal = typed.is_some()
+                || matches!(
+                    action,
+                    ConfirmActionKind::DeleteResource { .. }
+                        | ConfirmActionKind::ForceFinalize { .. }
+                        | ConfirmActionKind::ApplyYaml { .. }
+                        | ConfirmActionKind::HelmInstall(_)
+                        | ConfirmActionKind::HelmUpgrade(_)
+                        | ConfirmActionKind::HelmRollback { .. }
+                        | ConfirmActionKind::HelmUninstall { .. }
+                        | ConfirmActionKind::GitOpsSync { .. }
+                        | ConfirmActionKind::OpenNodeDebugShell { .. }
+                        | ConfirmActionKind::AttachEphemeralContainer { .. }
+                );
+            (typed, modal)
         };
 
-        let needs_modal = requires_typed_name.is_some()
-            || matches!(
-                action,
-                ConfirmActionKind::DeleteResource { .. }
-                    | ConfirmActionKind::ForceFinalize { .. }
-                    | ConfirmActionKind::ApplyYaml { .. }
-                    | ConfirmActionKind::HelmInstall(_)
-                    | ConfirmActionKind::HelmUpgrade(_)
-                    | ConfirmActionKind::HelmRollback { .. }
-                    | ConfirmActionKind::HelmUninstall { .. }
-                    | ConfirmActionKind::GitOpsSync { .. }
-                    | ConfirmActionKind::OpenNodeDebugShell { .. }
-                    | ConfirmActionKind::AttachEphemeralContainer { .. }
-            );
-
         if needs_modal {
-            let action_label =
-                MutationAction::from_command(&probe_cmd).map_or("mutate", MutationAction::as_str);
+            let action_label = match &action {
+                ConfirmActionKind::RunPluginAction { plugin_id, .. } => plugin_id.as_str(),
+                _ => MutationAction::from_command(&probe_cmd)
+                    .map_or("mutate", MutationAction::as_str),
+            };
             let title = if is_prod {
                 format!("Production Confirmation: {action_label}")
             } else {
@@ -2783,7 +3120,20 @@ impl GuiState {
             return Ok(None);
         }
 
+        self.record_pending_mutation_context(&action);
         Ok(Some(probe_cmd))
+    }
+
+    fn record_pending_mutation_context(&mut self, action: &ConfirmActionKind) {
+        let cid = action.target_cluster_id().clone();
+        let target = action.target_name();
+        self.pending_mutation_audit.push_back((cid, target));
+        while self.pending_mutation_audit.len() > 32 {
+            self.pending_mutation_audit.pop_front();
+        }
+        if matches!(action, ConfirmActionKind::ApplyYaml { .. }) {
+            self.pending_apply_yaml_key = self.inspector.key.clone();
+        }
     }
 
     /// Validates and submits the currently open confirmation modal, returning the `CoreCommand`.
@@ -2814,6 +3164,7 @@ impl GuiState {
             return Err(msg);
         }
 
+        self.record_pending_mutation_context(&modal.action);
         self.confirm_modal = None;
         self.bump_revision();
         Ok(Some(cmd))
@@ -2995,13 +3346,18 @@ impl GuiState {
             "map" | "topo" | "topology" => {
                 self.active_view = ActiveView::Topology;
                 if let Some(cid) = active_cid {
+                    let hidden_kinds = if self.topology_kind_bridging {
+                        vec!["ReplicaSet".to_owned()]
+                    } else {
+                        Vec::new()
+                    };
                     cmds.push(CoreCommand::BuildTopology {
                         cluster_id: cid,
                         namespace: self.selected_single_namespace(),
                         layout: self.topology_layout,
-                        hidden_kinds: Vec::new(),
-                        ego_center: None,
-                        ego_hops: 1,
+                        hidden_kinds,
+                        ego_center: self.topology_ego_center.clone(),
+                        ego_hops: self.topology_ego_hops,
                     });
                 }
             }
@@ -3095,7 +3451,7 @@ impl GuiState {
                 if let Some(cid) = active_cid {
                     cmds.push(CoreCommand::RunUpgradeReadinessScan {
                         cluster_id: cid,
-                        target_version: "1.34".to_owned(),
+                        target_version: self.upgrade_target_version.clone(),
                     });
                 }
             }
@@ -3169,8 +3525,44 @@ impl GuiState {
                                 });
                             }
                         }
+                        let already_connected = self.clusters.get(&cid).is_some_and(|c| {
+                            matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                        });
+                        let needs_hydration = self
+                            .clusters
+                            .get(&cid)
+                            .is_none_or(|c| c.rbac_summary.is_none() || c.control_plane.is_none());
+                        let ns = self.selected_single_namespace();
                         self.select_cluster_local(cid.clone());
-                        cmds.push(CoreCommand::ConnectCluster { cluster_id: cid });
+                        if !already_connected {
+                            cmds.push(CoreCommand::ConnectCluster {
+                                cluster_id: cid.clone(),
+                            });
+                        }
+                        if !already_connected || needs_hydration {
+                            cmds.push(CoreCommand::ProbeControlPlane {
+                                cluster_id: cid.clone(),
+                            });
+                            cmds.push(CoreCommand::EvaluateRbac {
+                                cluster_id: cid.clone(),
+                                namespace: ns.clone(),
+                            });
+                            cmds.push(CoreCommand::InspectTlsCerts {
+                                cluster_id: cid.clone(),
+                                namespace: ns.clone(),
+                            });
+                            cmds.push(CoreCommand::PollMetrics {
+                                cluster_id: cid.clone(),
+                                namespace: ns.clone(),
+                            });
+                        }
+                        if already_connected {
+                            cmds.push(CoreCommand::WatchResourceKind {
+                                cluster_ids: vec![cid],
+                                kind: self.active_kind.clone(),
+                                namespace: ns,
+                            });
+                        }
                     } else {
                         return Err(format!("No cluster matching `{target}`"));
                     }
@@ -3257,10 +3649,20 @@ impl GuiState {
         }
     }
 
-    /// Selects a single active cluster and resets single-cluster selection list.
+    /// Selects a single active cluster, resets single-cluster selection list, and clears stale
+    /// cluster-scoped transient overlays/selections (`GUI-03`, `GUI-08`).
     pub fn select_cluster_local(&mut self, cluster_id: ClusterId) {
+        let changed = self.active_cluster.as_ref() != Some(&cluster_id);
         self.active_cluster = Some(cluster_id.clone());
         self.selected_clusters = vec![cluster_id];
+        if changed {
+            self.confirm_modal = None;
+            self.selected_key = None;
+            self.argo_sync_dialog_open = false;
+            self.argo_sync_target = None;
+            self.hover_workload_uid = None;
+            self.hover_node_uid = None;
+        }
         self.bump_revision();
     }
 
@@ -3576,6 +3978,15 @@ impl GuiState {
             .collect()
     }
 
+    fn prune_toast_heights(&mut self) {
+        #[cfg(feature = "rune-ui")]
+        {
+            self.widgets
+                .toast_heights
+                .retain(|id, _| self.toasts.iter().any(|t| t.id == *id));
+        }
+    }
+
     pub fn push_toast(
         &mut self,
         level: GuiToastLevel,
@@ -3598,6 +4009,7 @@ impl GuiState {
         if self.toasts.len() > 6 {
             let overflow = self.toasts.len() - 6;
             self.toasts.drain(..overflow);
+            self.prune_toast_heights();
         }
         self.bump_revision();
     }
@@ -3606,6 +4018,7 @@ impl GuiState {
         let before = self.toasts.len();
         self.toasts.retain(|t| t.id != id);
         if self.toasts.len() != before {
+            self.prune_toast_heights();
             self.bump_revision();
         }
     }
@@ -3616,6 +4029,7 @@ impl GuiState {
             .retain(|t| now_ms.saturating_sub(t.created_at_ms) < t.ttl_ms as i64);
         let changed = self.toasts.len() != before;
         if changed {
+            self.prune_toast_heights();
             self.bump_revision();
         }
         changed
@@ -3630,6 +4044,7 @@ impl GuiState {
         });
         let changed = self.toasts.len() != before;
         if changed {
+            self.prune_toast_heights();
             self.bump_revision();
         }
         changed
@@ -3657,6 +4072,55 @@ impl GuiState {
         self.bump_revision();
     }
 
+    /// Applies an Inspector EgoMap topology result without clobbering the main cluster topology (`GUI-07`).
+    pub fn apply_ego_map_ready(&mut self, graph: TopologyGraph) -> bool {
+        let matches_inspector = self.inspector.open
+            && self
+                .inspector
+                .key
+                .as_ref()
+                .is_some_and(|k| k.cluster_id == graph.cluster_id);
+        self.pending_ego_map_key = None;
+        if matches_inspector {
+            self.inspector.ego_graph = Some(graph);
+            self.bump_revision();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Appends a message to `ai_messages` while enforcing [`MAX_AI_MESSAGES`] (`GUI-09`).
+    pub fn push_ai_message(&mut self, role: impl Into<String>, text: impl Into<String>) {
+        self.ai_messages.push((role.into(), text.into()));
+        if self.ai_messages.len() > MAX_AI_MESSAGES {
+            let overflow = self.ai_messages.len() - MAX_AI_MESSAGES;
+            self.ai_messages.drain(..overflow);
+        }
+    }
+
+    /// Enforces [`MAX_STOPPED_PORT_FORWARDS`] by evicting oldest Stopped/Error tunnels (`GUI-09`).
+    fn prune_stopped_port_forwards(&mut self) {
+        let mut stopped: Vec<(i64, PortForwardId)> = self
+            .port_forwards
+            .iter()
+            .filter(|(_, st)| {
+                matches!(
+                    st.state,
+                    PortForwardState::Stopped | PortForwardState::Error(_)
+                )
+            })
+            .map(|(id, st)| (st.started_at_epoch_ms, id.clone()))
+            .collect();
+        if stopped.len() > MAX_STOPPED_PORT_FORWARDS {
+            stopped.sort_by_key(|(ts, _)| *ts);
+            let remove_count = stopped.len() - MAX_STOPPED_PORT_FORWARDS;
+            for (_, id) in stopped.into_iter().take(remove_count) {
+                self.port_forwards.remove(&id);
+            }
+        }
+    }
+
     /// Applies a single [`CoreEvent`] streamed from `CoreBackend` into UI state.
     /// Returns `true` if visible state changed.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> bool {
@@ -3666,7 +4130,18 @@ impl GuiState {
                     .iter()
                     .find(|e| e.is_current_context)
                     .map(|e| e.cluster_id.clone());
+                let valid_ids: HashSet<ClusterId> =
+                    entries.iter().map(|e| e.cluster_id.clone()).collect();
                 self.cluster_order = entries.iter().map(|e| e.cluster_id.clone()).collect();
+                self.clusters.retain(|cid, _| valid_ids.contains(cid));
+                self.selected_clusters.retain(|cid| valid_ids.contains(cid));
+                if self
+                    .active_cluster
+                    .as_ref()
+                    .is_some_and(|cid| !valid_ids.contains(cid))
+                {
+                    self.active_cluster = None;
+                }
                 for entry in entries {
                     let cid = entry.cluster_id.clone();
                     let cs = self.clusters.entry(cid).or_default();
@@ -3686,6 +4161,10 @@ impl GuiState {
                         self.active_cluster = Some(first.clone());
                         self.selected_clusters = vec![first];
                     }
+                } else if self.selected_clusters.is_empty()
+                    && let Some(active) = self.active_cluster.clone()
+                {
+                    self.selected_clusters.push(active);
                 }
             }
             CoreEvent::ClusterStateChanged {
@@ -3698,6 +4177,9 @@ impl GuiState {
                 cs.entry.connection_state = state.clone();
                 if let Some(v) = version {
                     cs.entry.server_version = Some(v);
+                }
+                if matches!(state, ClusterConnectionState::Disconnected) {
+                    cs.clear_heavy_caches();
                 }
                 if let ClusterConnectionState::SignInNeeded(reason) = state {
                     self.push_toast(
@@ -3785,9 +4267,12 @@ impl GuiState {
                     if is_event_kind {
                         cs.timeline_entries.clear();
                         cs.timeline_uid_index.clear();
-                        cs.timeline_entries.reserve(bucket.len());
-                        cs.timeline_uid_index.reserve(bucket.len());
-                        for r in bucket.iter() {
+                        let skip = bucket.len().saturating_sub(MAX_TIMELINE_ENTRIES);
+                        cs.timeline_entries
+                            .reserve(bucket.len().saturating_sub(skip));
+                        cs.timeline_uid_index
+                            .reserve(bucket.len().saturating_sub(skip));
+                        for r in bucket.iter().skip(skip) {
                             let pos = cs.timeline_entries.len();
                             cs.timeline_uid_index.insert(r.key.uid.0.clone(), pos);
                             cs.timeline_entries.push(make_timeline_entry(r));
@@ -3796,6 +4281,7 @@ impl GuiState {
                 } else {
                     if is_event_kind && cs.timeline_uid_index.len() != cs.timeline_entries.len() {
                         cs.timeline_uid_index.clear();
+                        cs.timeline_uid_index.reserve(cs.timeline_entries.len());
                         for (pos, entry) in cs.timeline_entries.iter().enumerate() {
                             cs.timeline_uid_index.insert(entry.id.clone(), pos);
                         }
@@ -3833,6 +4319,15 @@ impl GuiState {
                             let pos = bucket.len();
                             idx_map.insert(rec.key.uid.clone(), pos);
                             bucket.push(rec);
+                        }
+                    }
+                    if is_event_kind && cs.timeline_entries.len() > MAX_TIMELINE_ENTRIES {
+                        let overflow = cs.timeline_entries.len() - MAX_TIMELINE_ENTRIES;
+                        cs.timeline_entries.drain(..overflow);
+                        cs.timeline_uid_index.clear();
+                        cs.timeline_uid_index.reserve(cs.timeline_entries.len());
+                        for (pos, entry) in cs.timeline_entries.iter().enumerate() {
+                            cs.timeline_uid_index.insert(entry.id.clone(), pos);
                         }
                     }
                 }
@@ -3955,11 +4450,18 @@ impl GuiState {
                 }
             }
             CoreEvent::MutationCompleted { action, summary } => {
-                let cid = self
-                    .active_cluster
-                    .clone()
-                    .unwrap_or_else(|| ClusterId::from("cluster"));
-                self.record_audit(&cid, &action, &action, &summary, true);
+                let (cid, target) = self.pending_mutation_audit.pop_front().unwrap_or_else(|| {
+                    (
+                        self.active_cluster
+                            .clone()
+                            .unwrap_or_else(|| ClusterId::from("cluster")),
+                        summary.clone(),
+                    )
+                });
+                if action.to_ascii_lowercase().contains("apply") {
+                    self.pending_apply_yaml_key = None;
+                }
+                self.record_audit(&cid, &action, &target, &summary, true);
                 self.push_toast(GuiToastLevel::Success, action, summary);
             }
             CoreEvent::LogChunkReceived(chunk) => {
@@ -4019,6 +4521,7 @@ impl GuiState {
             }
             CoreEvent::PortForwardUpdated(status) => {
                 self.port_forwards.insert(status.spec.id.clone(), status);
+                self.prune_stopped_port_forwards();
             }
             CoreEvent::HelmReleasesUpdated {
                 cluster_id,
@@ -4078,18 +4581,47 @@ impl GuiState {
                 cs.sanitizer_report = Some(report);
             }
             CoreEvent::TopologyReady(graph) => {
-                if self.inspector.open && self.inspector.tab == InspectorTab::EgoMap {
-                    self.inspector.ego_graph = Some(graph.clone());
+                if let Some(pending_key) = self.pending_ego_map_key.as_ref()
+                    && pending_key.cluster_id == graph.cluster_id
+                    && self.inspector.open
+                    && self.inspector.tab == InspectorTab::EgoMap
+                    && self.inspector.key.as_ref() == Some(pending_key)
+                {
+                    // Route EgoMap subgraph exclusively to the Inspector without clobbering
+                    // the full cluster topology (`GUI-07`).
+                    self.pending_ego_map_key = None;
+                    self.inspector.ego_graph = Some(graph);
+                } else {
+                    let cid = graph.cluster_id.clone();
+                    let cs = self.clusters.entry(cid).or_default();
+                    cs.topology = Some(graph);
                 }
-                let cid = graph.cluster_id.clone();
-                let cs = self.clusters.entry(cid).or_default();
-                cs.topology = Some(graph);
             }
             CoreEvent::XRayTreeReady { cluster_id, roots } => {
+                fn collect_xray_ids(nodes: &[XRayTreeNode], out: &mut HashSet<String>) {
+                    for n in nodes {
+                        out.insert(n.id.clone());
+                        collect_xray_ids(&n.children, out);
+                    }
+                }
+                let mut valid = HashSet::new();
+                collect_xray_ids(&roots, &mut valid);
+                if self.active_cluster.as_ref() == Some(&cluster_id) {
+                    self.xray_collapsed.retain(|id| valid.contains(id));
+                }
+                while self.xray_collapsed.len() > MAX_COLLAPSED_UI_IDS {
+                    let _ = self.xray_collapsed.pop_first();
+                }
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.xray_roots = roots;
             }
             CoreEvent::CapacityMatrixReady { rows } => {
+                let valid: HashSet<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+                self.capacity_collapsed_ids
+                    .retain(|id| valid.contains(id.as_str()));
+                while self.capacity_collapsed_ids.len() > MAX_COLLAPSED_UI_IDS {
+                    let _ = self.capacity_collapsed_ids.pop_first();
+                }
                 self.capacity_rows = rows;
             }
             CoreEvent::ReachabilityReady(matrix) => {
@@ -4115,10 +4647,15 @@ impl GuiState {
             }
             CoreEvent::TimelineReady {
                 cluster_id,
-                entries,
+                mut entries,
             } => {
+                if entries.len() > MAX_TIMELINE_ENTRIES {
+                    let overflow = entries.len() - MAX_TIMELINE_ENTRIES;
+                    entries.drain(..overflow);
+                }
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.timeline_entries = entries;
+                cs.rebuild_timeline_index();
             }
             CoreEvent::NodeTopologyReady(topo) => {
                 let cid = topo.cluster_id.clone();
@@ -4245,7 +4782,17 @@ impl GuiState {
                 cs.last_sarif_json = Some(sarif_json);
             }
             CoreEvent::PromQlQueryReady(res) => {
-                if let Some(cid) = self.active_cluster.clone() {
+                let target_cid = if !res.cluster_id.0.is_empty() {
+                    if self.pending_promql_cluster.as_ref() == Some(&res.cluster_id) {
+                        self.pending_promql_cluster = None;
+                    }
+                    Some(res.cluster_id.clone())
+                } else {
+                    self.pending_promql_cluster
+                        .take()
+                        .or_else(|| self.active_cluster.clone())
+                };
+                if let Some(cid) = target_cid {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.promql_result = Some(res);
                 }
@@ -4287,19 +4834,33 @@ impl GuiState {
             }
             CoreEvent::AiEvent(ev) => match ev {
                 AiEvent::TextDelta { text, .. } => {
-                    self.ai_messages.push(("assistant".to_owned(), text));
+                    if let Some((role, body)) = self.ai_messages.last_mut()
+                        && role == "assistant"
+                    {
+                        body.push_str(&text);
+                    } else {
+                        self.push_ai_message("assistant", text);
+                    }
                 }
                 AiEvent::ToolCallNotice {
                     tool_name, summary, ..
                 } => {
                     self.ai_tool_notices.push((tool_name, summary));
+                    if self.ai_tool_notices.len() > MAX_AI_TOOL_NOTICES {
+                        let overflow = self.ai_tool_notices.len() - MAX_AI_TOOL_NOTICES;
+                        self.ai_tool_notices.drain(..overflow);
+                    }
                 }
                 AiEvent::ApprovalRequired(prop) => {
                     let msg = format!("[Ask First] {}: {}", prop.title, prop.description);
                     self.ai_pending_proposals
                         .retain(|p| p.proposal_id != prop.proposal_id);
                     self.ai_pending_proposals.push(prop);
-                    self.ai_messages.push(("proposal".to_owned(), msg));
+                    if self.ai_pending_proposals.len() > MAX_AI_PENDING_PROPOSALS {
+                        let overflow = self.ai_pending_proposals.len() - MAX_AI_PENDING_PROPOSALS;
+                        self.ai_pending_proposals.drain(..overflow);
+                    }
+                    self.push_ai_message("proposal", msg);
                 }
                 AiEvent::ActionApproved {
                     proposal_id,
@@ -4307,19 +4868,15 @@ impl GuiState {
                 } => {
                     self.ai_pending_proposals
                         .retain(|p| p.proposal_id != proposal_id);
-                    self.ai_messages
-                        .push(("approved".to_owned(), result_summary));
+                    self.push_ai_message("approved", result_summary);
                 }
                 AiEvent::ActionDenied { proposal_id } => {
                     self.ai_pending_proposals
                         .retain(|p| p.proposal_id != proposal_id);
-                    self.ai_messages.push((
-                        "denied".to_owned(),
-                        format!("Denied proposal {proposal_id}"),
-                    ));
+                    self.push_ai_message("denied", format!("Denied proposal {proposal_id}"));
                 }
                 AiEvent::Error { message, .. } => {
-                    self.ai_messages.push(("error".to_owned(), message));
+                    self.push_ai_message("error", message);
                 }
                 AiEvent::Completed { .. } => {}
             },
@@ -4529,13 +5086,17 @@ impl GuiState {
                     self.quitting_for_update = false;
                     self.update_restart_confirm_armed = false;
                 }
-                // F-06.4: Trigger 3-way conflict merge diff on 409 Conflict / resourceVersion mismatch.
+                // F-06.4 / GUI-07: Scope 409 conflict-merge trigger strictly to a pending `ApplyYaml`
+                // on the currently open Inspector matching the same key, and schedule `FetchResourceFull`
+                // to populate true `latest_live_yaml`.
                 let is_conflict = err.kind == ErrorKind::Conflict
                     || err.message.contains("409")
                     || err.message.contains("resourceVersion")
                     || err.message.to_ascii_lowercase().contains("conflict");
                 if is_conflict
-                    && self.inspector.key.is_some()
+                    && self.inspector.open
+                    && let Some(pending_key) = self.pending_apply_yaml_key.take()
+                    && self.inspector.key.as_ref() == Some(&pending_key)
                     && !self.inspector.yaml_draft.is_empty()
                 {
                     let base = self.inspector.yaml.clone();
@@ -4547,6 +5108,7 @@ impl GuiState {
                         latest_live_yaml: live.clone(),
                         error_message: err.message.clone(),
                     });
+                    self.pending_conflict_refetch = Some(pending_key);
                     self.inspector.tab = InspectorTab::Diff;
                     self.inspector.diff_sub_mode = DiffSubMode::ManifestDiff;
                     self.inspector.diff_title = "3-Way Conflict Merge (409)".to_owned();
@@ -4580,10 +5142,23 @@ impl GuiState {
             self.logs.notices = chunk.notices;
         }
         for line in chunk.lines {
+            self.logs.total_bytes = self
+                .logs
+                .total_bytes
+                .saturating_add(log_line_byte_size(&line));
             self.logs.lines.push_back(line);
         }
-        while self.logs.lines.len() > MAX_LOG_RING_LINES {
-            self.logs.lines.pop_front();
+        while self.logs.lines.len() > MAX_LOG_RING_LINES
+            || (self.logs.total_bytes > MAX_LOG_RING_BYTES && self.logs.lines.len() > 1)
+        {
+            if let Some(evicted) = self.logs.lines.pop_front() {
+                self.logs.total_bytes = self
+                    .logs
+                    .total_bytes
+                    .saturating_sub(log_line_byte_size(&evicted));
+            } else {
+                break;
+            }
         }
     }
 
@@ -5361,11 +5936,13 @@ status:
         state.inspector.key = Some(key.clone());
         state.inspector.yaml = deploy_yaml.to_owned();
         state.inspector.yaml_draft = synced.clone();
+        state.pending_apply_yaml_key = Some(key.clone());
         state.apply_core_event(CoreEvent::Error(AppError::new(
             ErrorKind::Conflict,
             "409 Conflict: resourceVersion mismatch",
         )));
         assert!(state.inspector.conflict_merge.is_some());
+        assert_eq!(state.pending_conflict_refetch.as_ref(), Some(&key));
         assert_eq!(state.inspector.tab, InspectorTab::Diff);
 
         state.apply_core_event(CoreEvent::ResourceFullLoaded {

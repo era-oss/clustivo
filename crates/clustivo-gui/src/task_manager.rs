@@ -28,6 +28,9 @@ pub const EVENT_BATCH_INTERVAL: Duration = Duration::from_millis(60);
 /// Grace timeout waiting for a cancelled producer task to exit before calling `.abort()` (`CONC-03`).
 const PRODUCER_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum workspace preset TOML file size accepted for off-UI-thread import (`GUI-18`).
+pub const MAX_PRESET_FILE_BYTES: u64 = 1024 * 1024;
+
 /// Deduplication / replacement policy for spawning into a [`TaskSlot`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpawnPolicy {
@@ -216,6 +219,53 @@ impl GuiTaskManager {
             && let Some(queue) = self.terminal_input_queues.remove(session_id)
         {
             queue.cancel.cancel();
+        }
+    }
+
+    /// Cancels all in-flight slots associated with `cluster_id` (used on `DisconnectCluster`, `GUI-08`).
+    pub fn cancel_cluster_slots(
+        &mut self,
+        cluster_id: &ClusterId,
+        cancel_active_table_watches: bool,
+        cancel_metrics: bool,
+    ) {
+        let mid_token = format!(":{}:", cluster_id.0);
+        let end_token = format!(":{}", cluster_id.0);
+        let to_cancel: Vec<TaskSlot> = self
+            .slots
+            .keys()
+            .filter(|slot| match slot {
+                TaskSlot::ClusterConnect(cid) | TaskSlot::ResourceWatch(cid, _) => {
+                    cid == cluster_id
+                }
+                TaskSlot::ActiveTableWatch(_) => cancel_active_table_watches,
+                TaskSlot::MetricsPoll => cancel_metrics,
+                TaskSlot::LogStream(sid) => {
+                    sid.0.contains(&mid_token) || sid.0.ends_with(&end_token)
+                }
+                TaskSlot::Terminal(sid) => {
+                    sid.0.contains(&mid_token) || sid.0.ends_with(&end_token)
+                }
+                TaskSlot::PortForward(pfid) => {
+                    pfid.0.contains(&mid_token) || pfid.0.ends_with(&end_token)
+                }
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        for slot in to_cancel {
+            self.cancel_slot(&slot);
+        }
+        let queues_to_cancel: Vec<TerminalSessionId> = self
+            .terminal_input_queues
+            .keys()
+            .filter(|sid| sid.0.contains(&mid_token) || sid.0.ends_with(&end_token))
+            .cloned()
+            .collect();
+        for sid in queues_to_cancel {
+            if let Some(queue) = self.terminal_input_queues.remove(&sid) {
+                queue.cancel.cancel();
+            }
         }
     }
 
@@ -426,6 +476,63 @@ impl GuiTaskManager {
                                     GuiToastLevel::Error,
                                     source,
                                     format!("Export task failed: {err}"),
+                                );
+                            }
+                        }
+                        true
+                    });
+                }
+                PendingOsIo::ImportPresetFile { path } => {
+                    let path_bg = path.clone();
+                    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
+                        use std::io::Read as _;
+                        let meta = std::fs::metadata(&path_bg).map_err(|e| e.to_string())?;
+                        if !meta.is_file() {
+                            return Err("target path is not a regular file".to_owned());
+                        }
+                        if meta.len() > MAX_PRESET_FILE_BYTES {
+                            return Err(format!(
+                                "preset file exceeds {} KiB size limit",
+                                MAX_PRESET_FILE_BYTES / 1024
+                            ));
+                        }
+                        let file = std::fs::File::open(&path_bg).map_err(|e| e.to_string())?;
+                        let mut buf = Vec::new();
+                        file.take(MAX_PRESET_FILE_BYTES + 1)
+                            .read_to_end(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        if buf.len() as u64 > MAX_PRESET_FILE_BYTES {
+                            return Err(format!(
+                                "preset file exceeds {} KiB size limit",
+                                MAX_PRESET_FILE_BYTES / 1024
+                            ));
+                        }
+                        String::from_utf8(buf)
+                            .map_err(|_| "preset file is not valid UTF-8".to_owned())
+                    })
+                    .await;
+                    handle.update_state(move |state| {
+                        match res {
+                            Ok(Ok(toml_content)) => {
+                                state.tasks.spawn_commands(
+                                    TaskSlot::Presets,
+                                    SpawnPolicy::ReplacePrevious,
+                                    vec![CoreCommand::ImportWorkspacePreset { toml_content }],
+                                );
+                                state.gui.active_task_count = state.tasks.active_count();
+                            }
+                            Ok(Err(err)) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    "Preset Import",
+                                    format!("Failed to read `{}`: {err}", path.display()),
+                                );
+                            }
+                            Err(err) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    "Preset Import",
+                                    format!("Preset import task failed: {err}"),
                                 );
                             }
                         }
@@ -687,9 +794,29 @@ fn flush_batch(
             {
                 newly_connected.push(cluster_id.clone());
             }
+            if slot_owned == TaskSlot::EgoMapBuild
+                && let CoreEvent::TopologyReady(graph) = ev
+            {
+                if state.gui.apply_ego_map_ready(graph) {
+                    changed = true;
+                }
+                continue;
+            }
             if state.gui.apply_core_event(ev) {
                 changed = true;
             }
+        }
+        if let Some(refetch_key) = state.gui.pending_conflict_refetch.take() {
+            let strip = state.gui.inspector.strip_managed_fields;
+            state.tasks.spawn_commands(
+                TaskSlot::ResourceInspect,
+                SpawnPolicy::ReplacePrevious,
+                vec![CoreCommand::FetchResourceFull {
+                    key: refetch_key,
+                    strip_managed_fields: strip,
+                }],
+            );
+            changed = true;
         }
         for cid in newly_connected {
             state.on_cluster_connected(&cid);

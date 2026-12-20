@@ -17,9 +17,10 @@ path = "src/main.rs"
 
 [features]
 default = ["rune-ui"]
-rune-ui = ["dep:rune", "dep:rune-kit", "dep:zeroize", "dep:image"]
+rune-ui = ["dep:base64", "dep:image", "dep:rune", "dep:rune-kit", "dep:zeroize"]
 
 [dependencies]
+base64 = { workspace = true, optional = true }
 clustivo-core = { workspace = true }
 clustivo-i18n = { workspace = true }
 clustivo-platform = { workspace = true }

@@ -1,0 +1,1448 @@
+//! Round 4 Track A regression test suite covering every Track A finding
+//! (`GUI-01`..`GUI-11`, `GUI-13`, `GUI-15`..`GUI-19`, `GUI-24`, `GUI-26`, `GUI-27`).
+//!
+//! Compiles and passes both with default features (`rune-ui`) and with `--no-default-features`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use clustivo_core::CoreBackend;
+use clustivo_gui::cli::{
+    CliArgs, execute_headless_cli, run_headless_sanitize_with_backend,
+    run_headless_snapshot_with_backend_timeout, validate_explicit_kubeconfig,
+};
+use clustivo_gui::state::{
+    GuiState, InspectorTab, MAX_AI_MESSAGES, MAX_AI_PENDING_PROPOSALS, MAX_AI_TOOL_NOTICES,
+    MAX_LOG_RING_BYTES, MAX_MINIMIZED_DRAWERS, MAX_STOPPED_PORT_FORWARDS, MAX_TIMELINE_ENTRIES,
+    MAX_WORKSPACE_TABS, TableSortDir,
+};
+use clustivo_gui::state_models::{
+    HeatmapColorBy, HeatmapGroupBy, SettingsSubTab, StructuredResourceForm, apply_form_to_yaml,
+    parse_log_timestamp_epoch_ms, parse_yaml_to_form,
+};
+use clustivo_i18n::{Language, tr};
+use clustivo_types::{
+    AiActionProposal, AiEvent, AppConfig, AppError, ChangeTimelineEntry, ChangeTimelineKind,
+    ClusterCatalogEntry, ClusterConnectionState, ClusterId, ControlPlaneHealth, CoreCommand,
+    CoreEvent, ErrorKind, HealthLevel, LogChunk, LogLine, LogSeverity, LogStreamId, NamespaceScope,
+    ObjectKey, PlatformProfile, PortForwardId, PortForwardSpec, PortForwardState,
+    PortForwardStatus, PortForwardTarget, PromQlQueryResult, ResourceKindRef, ResourceRecord,
+    ResourceUid, TopologyGraph, TopologyLayoutKind, TopologyNode,
+};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+type ExecFuture<'a> = Pin<Box<dyn Future<Output = Result<(), AppError>> + Send + 'a>>;
+
+/// Mock backend whose `WatchResourceKind` stays open indefinitely until `cancel.cancelled()`,
+/// and emits >600 events to verify concurrent `rx` draining never deadlocks (`GUI-01`).
+struct StreamingWatchMockBackend {
+    watches_cancelled: Arc<AtomicUsize>,
+    burst_events: usize,
+}
+
+impl CoreBackend for StreamingWatchMockBackend {
+    fn profile(&self) -> PlatformProfile {
+        PlatformProfile::default()
+    }
+
+    fn config(&self) -> AppConfig {
+        AppConfig::default()
+    }
+
+    fn paths(&self) -> clustivo_platform::StandardPaths {
+        clustivo_platform::StandardPaths::for_home(std::env::temp_dir().join("clustivo-test-home"))
+    }
+
+    fn execute<'life0, 'async_trait>(
+        &'life0 self,
+        cmd: CoreCommand,
+        tx: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> ExecFuture<'async_trait>
+    where
+        'life0: 'async_trait,
+        Self: 'async_trait,
+    {
+        let watches_cancelled = Arc::clone(&self.watches_cancelled);
+        let burst_events = self.burst_events;
+        Box::pin(async move {
+            match cmd {
+                CoreCommand::ConnectCluster { cluster_id } => {
+                    drop(
+                        tx.send(CoreEvent::ClusterStateChanged {
+                            cluster_id: cluster_id.clone(),
+                            state: ClusterConnectionState::Connected,
+                            version: Some("v1.34.1".to_owned()),
+                        })
+                        .await,
+                    );
+                    drop(
+                        tx.send(CoreEvent::NamespacesUpdated {
+                            cluster_id,
+                            namespaces: vec!["default".to_owned(), "payments".to_owned()],
+                        })
+                        .await,
+                    );
+                }
+                CoreCommand::ProbeControlPlane { cluster_id } => {
+                    drop(
+                        tx.send(CoreEvent::ControlPlaneUpdated {
+                            cluster_id,
+                            health: ControlPlaneHealth::default(),
+                        })
+                        .await,
+                    );
+                }
+                CoreCommand::WatchResourceKind {
+                    cluster_ids, kind, ..
+                } => {
+                    let cid = cluster_ids
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(|| ClusterId::from("live-1"));
+                    let rec = ResourceRecord {
+                        key: ObjectKey {
+                            cluster_id: cid.clone(),
+                            kind: kind.clone(),
+                            namespace: kind.namespaced.then(|| "default".to_owned()),
+                            name: format!("sample-{}", kind.plural),
+                            uid: ResourceUid::from(format!("uid-{}", kind.plural)),
+                        },
+                        status_phase: "Running".to_owned(),
+                        health: HealthLevel::Healthy,
+                        ..Default::default()
+                    };
+                    drop(
+                        tx.send(CoreEvent::ResourceBatch {
+                            cluster_id: cid,
+                            kind,
+                            is_reset: true,
+                            upserts: vec![rec],
+                            deletes: Vec::new(),
+                        })
+                        .await,
+                    );
+                    // Stay open until child cancellation token fires (simulating real k8s watch).
+                    cancel.cancelled().await;
+                    watches_cancelled.fetch_add(1, Ordering::SeqCst);
+                }
+                CoreCommand::RunSanitizer { cluster_id } => {
+                    // Emit >512 warning toasts before the sanitizer report to verify concurrent rx drain.
+                    for i in 0..burst_events {
+                        drop(tx.send(CoreEvent::WarningToast(format!("burst-{i}"))).await);
+                    }
+                    drop(
+                        tx.send(CoreEvent::SanitizerCompleted(
+                            clustivo_types::SanitizerReport {
+                                cluster_id,
+                                score: 94,
+                                findings: Vec::new(),
+                                scanned_at_epoch_ms: 1_735_000_000_000,
+                                ..Default::default()
+                            },
+                        ))
+                        .await,
+                    );
+                }
+                _ => {}
+            }
+            Ok(())
+        })
+    }
+}
+
+fn make_key(cluster: &str, kind: ResourceKindRef, ns: Option<&str>, name: &str) -> ObjectKey {
+    ObjectKey {
+        cluster_id: ClusterId::from(cluster),
+        kind,
+        namespace: ns.map(ToOwned::to_owned),
+        name: name.to_owned(),
+        uid: ResourceUid::from(format!("uid-{cluster}-{name}")),
+    }
+}
+
+fn make_topo_node(id: &str, key: ObjectKey) -> TopologyNode {
+    TopologyNode {
+        id: id.to_owned(),
+        key,
+        x: 0.0,
+        y: 0.0,
+        w: 160.0,
+        h: 56.0,
+        group_id: None,
+        health: HealthLevel::Healthy,
+        badges: Vec::new(),
+        in_blast_radius: false,
+    }
+}
+
+// =========================================================================
+// GUI-01: Headless --snapshot & --sanitize concurrent drain & child cancel
+// =========================================================================
+
+#[tokio::test]
+async fn gui01_headless_snapshot_cancels_live_streaming_watches_and_completes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("live-snapshot.json");
+    let cancelled = Arc::new(AtomicUsize::new(0));
+    let backend = StreamingWatchMockBackend {
+        watches_cancelled: Arc::clone(&cancelled),
+        burst_events: 0,
+    };
+
+    let count = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_headless_snapshot_with_backend_timeout(
+            &backend,
+            ClusterId::from("live-1"),
+            &out_path,
+            Duration::from_secs(2),
+        ),
+    )
+    .await
+    .expect("snapshot must not hang against streaming watches")
+    .expect("snapshot succeeds");
+
+    assert_eq!(count, 4, "should collect all 4 watched kinds");
+    assert_eq!(
+        cancelled.load(Ordering::SeqCst),
+        4,
+        "all 4 streaming watches must be cancelled upon initial reset batch"
+    );
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).expect("read snapshot"))
+            .expect("valid json");
+    assert_eq!(json["schema"], "clustivo.snapshot.v1");
+    assert_eq!(json["total_resources"], 4);
+}
+
+#[tokio::test]
+async fn gui01_headless_sanitize_does_not_deadlock_on_more_than_512_events() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let out_path = dir.path().join("sanitize.json");
+    let backend = StreamingWatchMockBackend {
+        watches_cancelled: Arc::new(AtomicUsize::new(0)),
+        burst_events: 700,
+    };
+
+    let (score, findings) = tokio::time::timeout(
+        Duration::from_secs(5),
+        run_headless_sanitize_with_backend(&backend, ClusterId::from("live-1"), &out_path),
+    )
+    .await
+    .expect("sanitize must not deadlock on >512 events")
+    .expect("sanitize succeeds");
+
+    assert_eq!(score, 94);
+    assert_eq!(findings, 0);
+    assert!(out_path.exists());
+}
+
+// =========================================================================
+// GUI-02: Strict CLI parser + fail-closed explicit --kubeconfig
+// =========================================================================
+
+#[test]
+fn gui02_cli_parser_rejects_unknown_flags_missing_values_and_invalid_enums() {
+    assert!(CliArgs::parse_from(["--snpshot", "out.json"]).is_err());
+    assert!(CliArgs::parse_from(["--snapshot"]).is_err());
+    assert!(CliArgs::parse_from(["--sanitize"]).is_err());
+    assert!(CliArgs::parse_from(["--diff", "only-one.yaml"]).is_err());
+    assert!(CliArgs::parse_from(["--theme", "neon-purple"]).is_err());
+    assert!(CliArgs::parse_from(["--lang", "fr"]).is_err());
+    assert!(CliArgs::parse_from(["--screenshot", "pulse"]).is_err());
+
+    let help = CliArgs::parse_from(["--help"]).expect("--help succeeds");
+    assert!(help.show_help);
+    let help_short = CliArgs::parse_from(["-h"]).expect("-h succeeds");
+    assert!(help_short.show_help);
+    assert!(CliArgs::usage().contains("--kubeconfig"));
+}
+
+#[test]
+fn gui02_explicit_missing_kubeconfig_fails_closed_without_demo() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let missing_kc = dir.path().join("does-not-exist.kubeconfig");
+    let snap_out = dir.path().join("snap.json");
+
+    let cli = CliArgs {
+        kubeconfig: Some(missing_kc.clone()),
+        snapshot_out: Some(snap_out.clone()),
+        demo: false,
+        ..Default::default()
+    };
+    assert!(validate_explicit_kubeconfig(&cli).is_err());
+    let err = execute_headless_cli(&cli).expect_err("must fail closed on missing --kubeconfig");
+    assert!(
+        err.to_string().contains("not found") || err.to_string().contains("kubeconfig"),
+        "unexpected error: {err}"
+    );
+    assert!(!snap_out.exists(), "must not export fake mock snapshot");
+
+    // Passing --demo explicitly still allows mock execution.
+    let cli_demo = CliArgs {
+        kubeconfig: Some(missing_kc),
+        snapshot_out: Some(snap_out.clone()),
+        demo: true,
+        ..Default::default()
+    };
+    assert!(validate_explicit_kubeconfig(&cli_demo).is_ok());
+    execute_headless_cli(&cli_demo).expect("--demo explicitly overrides missing kubeconfig");
+    assert!(snap_out.exists());
+}
+
+// =========================================================================
+// GUI-06: InspectorState::reset_for_key & secret zeroization
+// =========================================================================
+
+#[test]
+fn gui06_inspector_reset_for_key_clears_stale_payloads_and_secrets() {
+    let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    let secret_key = make_key("dev", ResourceKindRef::pod(), Some("default"), "secret-a");
+    gui.open_inspector_local(secret_key.clone(), InspectorTab::Secrets);
+    gui.inspector.yaml = "kind: Secret\ndata:\n  token: abc\n".to_owned();
+    gui.inspector.yaml_draft = "edited".to_owned();
+    gui.inspector.yaml_editing = true;
+    gui.inspector.raw_json = Some(serde_json::json!({"kind": "Secret"}));
+    gui.inspector
+        .decoded_secrets
+        .insert("token".to_owned(), "super-secret-value".to_owned());
+    gui.inspector.secrets_revealed = true;
+    gui.inspector.sa_kubeconfig_yaml = Some("apiVersion: v1\nkind: Config".to_owned());
+    gui.inspector.used_by.push(secret_key);
+
+    // Switch to Deployment B: every stale field must be cleared before fetch completes.
+    let deploy_key = make_key(
+        "dev",
+        ResourceKindRef::deployment(),
+        Some("default"),
+        "payments-api",
+    );
+    gui.open_inspector_local(deploy_key.clone(), InspectorTab::Form);
+
+    assert_eq!(gui.inspector.key.as_ref(), Some(&deploy_key));
+    assert!(gui.inspector.yaml.is_empty());
+    assert!(gui.inspector.yaml_draft.is_empty());
+    assert!(!gui.inspector.yaml_editing);
+    assert!(gui.inspector.raw_json.is_none());
+    assert!(gui.inspector.decoded_secrets.is_empty());
+    assert!(gui.inspector.secret_rows.is_empty());
+    assert!(!gui.inspector.secrets_revealed);
+    assert!(gui.inspector.sa_kubeconfig_yaml.is_none());
+    assert!(gui.inspector.used_by.is_empty());
+}
+
+// =========================================================================
+// GUI-07: Cross-cluster & EgoMap isolation, PromQL cluster routing, 409 scope
+// =========================================================================
+
+#[test]
+fn gui07_egomap_promql_audit_and_409_conflict_scoping() {
+    let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    let c_a = ClusterId::from("cluster-a");
+    let c_b = ClusterId::from("cluster-b");
+    gui.select_cluster_local(c_a.clone());
+
+    // Seed full cluster topology on cluster-a
+    let full_graph = TopologyGraph {
+        cluster_id: c_a.clone(),
+        layout: TopologyLayoutKind::Architecture,
+        effective_layout: TopologyLayoutKind::Architecture,
+        nodes: vec![
+            make_topo_node(
+                "n1",
+                make_key(
+                    "cluster-a",
+                    ResourceKindRef::deployment(),
+                    Some("default"),
+                    "a",
+                ),
+            ),
+            make_topo_node(
+                "n2",
+                make_key(
+                    "cluster-a",
+                    ResourceKindRef::service(),
+                    Some("default"),
+                    "b",
+                ),
+            ),
+        ],
+        ..Default::default()
+    };
+    gui.apply_core_event(CoreEvent::TopologyReady(full_graph));
+    assert_eq!(gui.clusters[&c_a].topology.as_ref().unwrap().nodes.len(), 2);
+
+    // EgoMap result for Inspector must NOT overwrite cs.topology!
+    let key_a = make_key(
+        "cluster-a",
+        ResourceKindRef::pod(),
+        Some("default"),
+        "pod-1",
+    );
+    gui.open_inspector_local(key_a.clone(), InspectorTab::EgoMap);
+    gui.pending_ego_map_key = Some(key_a.clone());
+    let ego_graph = TopologyGraph {
+        cluster_id: c_a.clone(),
+        nodes: vec![make_topo_node("ego", key_a.clone())],
+        ..Default::default()
+    };
+    gui.apply_core_event(CoreEvent::TopologyReady(ego_graph));
+    assert_eq!(
+        gui.clusters[&c_a].topology.as_ref().unwrap().nodes.len(),
+        2,
+        "full cluster topology must remain intact"
+    );
+    assert_eq!(
+        gui.inspector.ego_graph.as_ref().unwrap().nodes.len(),
+        1,
+        "inspector ego_graph must receive the ego subgraph"
+    );
+
+    // PromQlQueryReady routes to originating cluster even after switching to cluster-b
+    gui.pending_promql_cluster = Some(c_a.clone());
+    gui.select_cluster_local(c_b.clone());
+    gui.apply_core_event(CoreEvent::PromQlQueryReady(PromQlQueryResult {
+        cluster_id: c_a.clone(),
+        query: "up".to_owned(),
+        ..Default::default()
+    }));
+    assert!(
+        gui.clusters
+            .get(&c_a)
+            .and_then(|c| c.promql_result.as_ref())
+            .is_some()
+    );
+    assert!(
+        gui.clusters
+            .get(&c_b)
+            .and_then(|c| c.promql_result.as_ref())
+            .is_none(),
+        "PromQL result for cluster-a must not contaminate cluster-b"
+    );
+
+    // Unrelated 409 error when no ApplyYaml is pending must NOT hijack Inspector into Diff
+    gui.inspector.open = true;
+    gui.inspector.key = Some(key_a.clone());
+    gui.inspector.tab = InspectorTab::Overview;
+    gui.inspector.yaml_draft = "kind: Pod\n".to_owned();
+    gui.pending_apply_yaml_key = None;
+    gui.apply_core_event(CoreEvent::Error(AppError::new(
+        ErrorKind::Conflict,
+        "409 conflict from unrelated helm call",
+    )));
+    assert!(gui.inspector.conflict_merge.is_none());
+    assert_eq!(gui.inspector.tab, InspectorTab::Overview);
+
+    // Scoped ApplyYaml 409 error triggers conflict_merge AND schedules pending_conflict_refetch
+    gui.pending_apply_yaml_key = Some(key_a.clone());
+    gui.apply_core_event(CoreEvent::Error(AppError::new(
+        ErrorKind::Conflict,
+        "409 Conflict: resourceVersion mismatch",
+    )));
+    assert!(gui.inspector.conflict_merge.is_some());
+    assert_eq!(gui.pending_conflict_refetch, Some(key_a));
+    assert_eq!(gui.inspector.tab, InspectorTab::Diff);
+}
+
+// =========================================================================
+// GUI-08 & GUI-09: Memory caps, cluster pruning, log 64 MiB budget, AI coalescing
+// =========================================================================
+
+#[test]
+fn gui08_workspace_tabs_sync_selected_clusters_and_monotonic_ids() {
+    let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    let c1 = ClusterId::from("dev-1");
+    let c2 = ClusterId::from("staging-2");
+    gui.select_cluster_local(c1.clone());
+    gui.sync_active_tab();
+
+    gui.open_new_workspace_tab();
+    let tab2_id = gui.active_tab_id.clone();
+    gui.select_cluster_local(c2.clone());
+    gui.sync_active_tab();
+
+    // Selecting tab 1 must update BOTH active_cluster AND selected_clusters
+    gui.select_workspace_tab("tab-1");
+    assert_eq!(gui.active_cluster, Some(c1.clone()));
+    assert_eq!(gui.selected_clusters, vec![c1.clone()]);
+
+    // Selecting tab 2 and closing it must restore tab 1's active_cluster AND selected_clusters
+    gui.select_workspace_tab(&tab2_id);
+    assert_eq!(gui.selected_clusters, vec![c2]);
+    gui.close_workspace_tab(&tab2_id);
+    assert_eq!(gui.active_cluster, Some(c1.clone()));
+    assert_eq!(gui.selected_clusters, vec![c1]);
+
+    // Deleting tab 2 and opening a new tab must NEVER reuse tab2_id (`GUI-17`)
+    gui.open_new_workspace_tab();
+    assert_ne!(gui.active_tab_id, tab2_id);
+
+    // Workspace tabs stay bounded at MAX_WORKSPACE_TABS (`GUI-09`)
+    for _ in 0..(MAX_WORKSPACE_TABS + 10) {
+        gui.open_new_workspace_tab();
+    }
+    assert_eq!(gui.workspace_tabs.len(), MAX_WORKSPACE_TABS);
+}
+
+#[test]
+fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps() {
+    let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    let c1 = ClusterId::from("dev-1");
+    let c2 = ClusterId::from("old-2");
+    gui.apply_core_event(CoreEvent::CatalogUpdated(vec![
+        ClusterCatalogEntry {
+            cluster_id: c1.clone(),
+            context_name: "dev-1".to_owned(),
+            is_current_context: true,
+            ..Default::default()
+        },
+        ClusterCatalogEntry {
+            cluster_id: c2.clone(),
+            context_name: "old-2".to_owned(),
+            ..Default::default()
+        },
+    ]));
+    assert!(gui.clusters.contains_key(&c2));
+
+    // Seed heavy cache on c1 then disconnect -> caches cleared
+    gui.apply_core_event(CoreEvent::ResourceBatch {
+        cluster_id: c1.clone(),
+        kind: ResourceKindRef::pod(),
+        is_reset: true,
+        upserts: vec![ResourceRecord {
+            key: make_key("dev-1", ResourceKindRef::pod(), Some("default"), "p1"),
+            ..Default::default()
+        }],
+        deletes: Vec::new(),
+    });
+    assert!(!gui.clusters[&c1].resources_by_kind.is_empty());
+    gui.apply_core_event(CoreEvent::ClusterStateChanged {
+        cluster_id: c1.clone(),
+        state: ClusterConnectionState::Disconnected,
+        version: None,
+    });
+    assert!(gui.clusters[&c1].resources_by_kind.is_empty());
+
+    // Prune removed cluster old-2 on CatalogUpdated
+    gui.apply_core_event(CoreEvent::CatalogUpdated(vec![ClusterCatalogEntry {
+        cluster_id: c1.clone(),
+        context_name: "dev-1".to_owned(),
+        is_current_context: true,
+        ..Default::default()
+    }]));
+    assert!(!gui.clusters.contains_key(&c2));
+
+    // Timeline cap & index rebuild
+    let many_entries: Vec<ChangeTimelineEntry> = (0..(MAX_TIMELINE_ENTRIES + 250))
+        .map(|i| ChangeTimelineEntry {
+            id: format!("ev-{i}"),
+            cluster_id: c1.clone(),
+            namespace: Some("default".to_owned()),
+            target_uid: None,
+            target_name: format!("pod-{i}"),
+            kind: ChangeTimelineKind::KubernetesEvent,
+            timestamp_epoch_ms: 1_735_000_000_000 + i as i64,
+            summary: "ok".to_owned(),
+            detail: None,
+            health: HealthLevel::Healthy,
+        })
+        .collect();
+    gui.apply_core_event(CoreEvent::TimelineReady {
+        cluster_id: c1.clone(),
+        entries: many_entries,
+    });
+    assert_eq!(
+        gui.clusters[&c1].timeline_entries.len(),
+        MAX_TIMELINE_ENTRIES
+    );
+    assert_eq!(
+        gui.clusters[&c1].timeline_uid_index.len(),
+        MAX_TIMELINE_ENTRIES
+    );
+
+    // Log 64 MiB byte cap: push 20 lines of 4 MiB each (= 80 MiB raw + 80 MiB plain = 160 MiB)
+    let big_payload = "x".repeat(4 * 1024 * 1024);
+    for seq in 0..20u64 {
+        gui.apply_core_event(CoreEvent::LogChunkReceived(LogChunk {
+            stream_id: LogStreamId::new("logs:dev-1:big"),
+            active_pod_count: 1,
+            total_matching_pods: 1,
+            notices: Vec::new(),
+            lines: vec![LogLine {
+                seq,
+                timestamp_rfc3339: None,
+                pod_name: "big".to_owned(),
+                container_name: "app".to_owned(),
+                pod_color_index: 0,
+                raw_text: big_payload.clone(),
+                plain_text: big_payload.clone(),
+                severity: LogSeverity::Info,
+                is_json: false,
+                pod_terminated: false,
+                spans: Vec::new(),
+            }],
+        }));
+    }
+    assert!(
+        gui.logs.total_bytes <= MAX_LOG_RING_BYTES,
+        "log ring total_bytes {} exceeded 64 MiB cap",
+        gui.logs.total_bytes
+    );
+    assert!(gui.logs.lines.len() < 20);
+
+    // AI TextDelta coalescing & caps
+    for token in ["Hello", " ", "world", "!"] {
+        gui.apply_core_event(CoreEvent::AiEvent(AiEvent::TextDelta {
+            session_id: clustivo_types::AiSessionId::new("s1"),
+            text: token.to_owned(),
+        }));
+    }
+    assert_eq!(gui.ai_messages.len(), 1);
+    assert_eq!(
+        gui.ai_messages[0],
+        ("assistant".to_owned(), "Hello world!".to_owned())
+    );
+
+    for i in 0..(MAX_AI_MESSAGES + 30) {
+        gui.push_ai_message("user", format!("msg-{i}"));
+    }
+    assert_eq!(gui.ai_messages.len(), MAX_AI_MESSAGES);
+
+    for i in 0..(MAX_AI_TOOL_NOTICES + 20) {
+        gui.apply_core_event(CoreEvent::AiEvent(AiEvent::ToolCallNotice {
+            session_id: clustivo_types::AiSessionId::new("s1"),
+            tool_name: "get_pod".to_owned(),
+            summary: format!("call-{i}"),
+        }));
+    }
+    assert_eq!(gui.ai_tool_notices.len(), MAX_AI_TOOL_NOTICES);
+
+    for i in 0..(MAX_AI_PENDING_PROPOSALS + 15) {
+        gui.apply_core_event(CoreEvent::AiEvent(AiEvent::ApprovalRequired(
+            AiActionProposal {
+                proposal_id: format!("prop-{i}"),
+                title: "Scale".to_owned(),
+                description: "Scale up".to_owned(),
+                ..Default::default()
+            },
+        )));
+    }
+    assert_eq!(gui.ai_pending_proposals.len(), MAX_AI_PENDING_PROPOSALS);
+
+    // Stopped port-forwards capped at MAX_STOPPED_PORT_FORWARDS
+    for i in 0..(MAX_STOPPED_PORT_FORWARDS + 15) {
+        let id = PortForwardId::new(format!("pf:dev-1:default:svc-{i}"));
+        gui.apply_core_event(CoreEvent::PortForwardUpdated(PortForwardStatus {
+            spec: PortForwardSpec {
+                id,
+                cluster_id: c1.clone(),
+                namespace: "default".to_owned(),
+                target: PortForwardTarget::Pod {
+                    name: format!("pod-{i}"),
+                    remote_port: 8080,
+                },
+                local_host: "127.0.0.1".to_owned(),
+                local_port: 8080,
+                friendly_alias: None,
+                auto_reconnect: false,
+                allow_non_loopback: false,
+            },
+            bound_local_port: 8080,
+            resolved_pod_name: None,
+            state: PortForwardState::Stopped,
+            active_connections: 0,
+            bytes_in: 0,
+            bytes_out: 0,
+            started_at_epoch_ms: 1_000 + i as i64,
+        }));
+    }
+    assert_eq!(gui.port_forwards.len(), MAX_STOPPED_PORT_FORWARDS);
+
+    // Minimized drawers capped at MAX_MINIMIZED_DRAWERS
+    for i in 0..(MAX_MINIMIZED_DRAWERS + 5) {
+        let k = make_key(
+            "dev-1",
+            ResourceKindRef::pod(),
+            Some("default"),
+            &format!("p-{i}"),
+        );
+        gui.open_inspector_local(k, InspectorTab::Overview);
+        assert!(gui.minimize_inspector_to_dock());
+    }
+    assert_eq!(gui.minimized_drawers.len(), MAX_MINIMIZED_DRAWERS);
+}
+
+// =========================================================================
+// GUI-13 & GUI-27: Localized sub-tabs / heatmap selectors & ellipsis parity
+// =========================================================================
+
+#[test]
+fn gui13_and_gui27_localized_enum_labels_and_ellipsis_consistency() {
+    for tab in SettingsSubTab::ALL {
+        assert!(!tab.label_for(Language::En).is_empty());
+        assert!(!tab.label_for(Language::Vi).is_empty());
+    }
+    assert_ne!(
+        SettingsSubTab::Safety.label_for(Language::En),
+        SettingsSubTab::Safety.label_for(Language::Vi)
+    );
+    for g in HeatmapGroupBy::ALL {
+        assert!(!g.label_for(Language::En).is_empty());
+        assert!(!g.label_for(Language::Vi).is_empty());
+    }
+    for c in HeatmapColorBy::ALL {
+        assert!(!c.label_for(Language::En).is_empty());
+        assert!(!c.label_for(Language::Vi).is_empty());
+    }
+    assert!(!tr(Language::En, "update.checking").contains("..."));
+    assert!(tr(Language::En, "update.checking").contains('…'));
+    assert!(tr(Language::Vi, "update.checking").contains('…'));
+    assert_ne!(
+        tr(Language::En, "update.updater_title"),
+        tr(Language::Vi, "update.updater_title")
+    );
+}
+
+// =========================================================================
+// GUI-15: Cluster-scoped count_for_kind & node_cpu_bar / node_mem_bar / kind sort
+// =========================================================================
+
+#[test]
+fn gui15_count_for_kind_preserves_cluster_scoped_and_node_bar_sorting() {
+    let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+    let cid = ClusterId::from("dev");
+    gui.select_cluster_local(cid.clone());
+    gui.set_namespace_scope(NamespaceScope::Named("payments".to_owned()));
+
+    let node_low = ResourceRecord {
+        key: make_key("dev", ResourceKindRef::node(), None, "node-a"),
+        cpu_usage_m: Some(500),
+        cpu_limit_m: Some(4000),
+        mem_usage_bytes: Some(2 * 1024 * 1024 * 1024),
+        mem_limit_bytes: Some(8 * 1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    let node_high = ResourceRecord {
+        key: make_key("dev", ResourceKindRef::node(), None, "node-b"),
+        cpu_usage_m: Some(3600),
+        cpu_limit_m: Some(4000),
+        mem_usage_bytes: Some(7 * 1024 * 1024 * 1024),
+        mem_limit_bytes: Some(8 * 1024 * 1024 * 1024),
+        ..Default::default()
+    };
+    gui.apply_core_event(CoreEvent::ResourceBatch {
+        cluster_id: cid,
+        kind: ResourceKindRef::node(),
+        is_reset: true,
+        upserts: vec![node_low, node_high],
+        deletes: Vec::new(),
+    });
+
+    // Cluster-scoped Node count must NOT be 0 under NamespaceScope::Named("payments")
+    assert_eq!(gui.count_for_kind(&ResourceKindRef::node()), 2);
+
+    // Sort descending by node_cpu_bar puts node-b (90%) before node-a (12.5%)
+    gui.active_kind = ResourceKindRef::node();
+    gui.sort_column = "node_cpu_bar".to_owned();
+    gui.sort_dir = TableSortDir::Descending;
+    let rows = gui.filtered_resources(1_735_000_000_000);
+    assert_eq!(rows[0].record.key.name, "node-b");
+    assert_eq!(rows[1].record.key.name, "node-a");
+
+    // Sort ascending by node_mem_bar puts node-a (25%) before node-b (87.5%)
+    gui.sort_column = "node_mem_bar".to_owned();
+    gui.sort_dir = TableSortDir::Ascending;
+    let rows_mem = gui.filtered_resources(1_735_000_000_000);
+    assert_eq!(rows_mem[0].record.key.name, "node-a");
+    assert_eq!(rows_mem[1].record.key.name, "node-b");
+
+    // Sort by "kind" in :all sweep mode
+    gui.sweep_all.active = true;
+    gui.sweep_all.result = Some(clustivo_types::SweepAllResult {
+        records: vec![
+            ResourceRecord {
+                key: make_key("dev", ResourceKindRef::service(), Some("payments"), "z-svc"),
+                ..Default::default()
+            },
+            ResourceRecord {
+                key: make_key(
+                    "dev",
+                    ResourceKindRef::deployment(),
+                    Some("payments"),
+                    "a-dep",
+                ),
+                ..Default::default()
+            },
+        ],
+        scanned_kinds: 2,
+        truncated: false,
+    });
+    gui.sort_column = "kind".to_owned();
+    gui.sort_dir = TableSortDir::Ascending;
+    let sweep_rows = gui.filtered_resources(1_735_000_000_000);
+    assert_eq!(sweep_rows[0].record.key.kind.kind, "Deployment");
+    assert_eq!(sweep_rows[1].record.key.kind.kind, "Service");
+}
+
+// =========================================================================
+// GUI-19: Form <-> YAML empty deletion, Ingress service_name & YAML escaping
+// =========================================================================
+
+#[test]
+fn gui19_form_to_yaml_deletes_last_env_selector_persists_ingress_svc_and_escapes() {
+    // 1. Removing last env var from Deployment rewrites `env: []`
+    let deploy_yaml = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\nspec:\n  replicas: 2\n  template:\n    spec:\n      containers:\n        - name: app\n          image: nginx:1.25\n          env:\n            - name: OLD_VAR\n              value: \"123\"\n";
+    let form_empty_env = StructuredResourceForm::Deployment {
+        replicas: 2,
+        container_name: "app".to_owned(),
+        image: "nginx:1.25".to_owned(),
+        container_port: "80".to_owned(),
+        env_pairs: Vec::new(),
+    };
+    let updated_deploy = apply_form_to_yaml(deploy_yaml, &form_empty_env);
+    assert!(!updated_deploy.contains("OLD_VAR"));
+    assert!(updated_deploy.contains("env: []"));
+
+    // 2. Removing last selector from Service rewrites `selector: {}`
+    let svc_yaml = "apiVersion: v1\nkind: Service\nmetadata:\n  name: api\nspec:\n  type: ClusterIP\n  selector:\n    app: old\n  ports:\n    - port: 80\n      targetPort: 8080\n";
+    let form_empty_sel = StructuredResourceForm::Service {
+        service_type: "ClusterIP".to_owned(),
+        port: "80".to_owned(),
+        target_port: "8080".to_owned(),
+        selector_pairs: Vec::new(),
+    };
+    let updated_svc = apply_form_to_yaml(svc_yaml, &form_empty_sel);
+    assert!(!updated_svc.contains("app: old"));
+    assert!(updated_svc.contains("selector: {}"));
+
+    // 3. Ingress persists `service_name` into backend.service.name without clobbering metadata.name
+    let ing_yaml = "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  name: main-ing\nspec:\n  ingressClassName: nginx\n  rules:\n    - host: old.example.com\n      http:\n        paths:\n          - path: /\n            backend:\n              service:\n                name: old-svc\n                port:\n                  number: 80\n";
+    let ing_form = StructuredResourceForm::Ingress {
+        ingress_class: "traefik".to_owned(),
+        host: "api.example.com".to_owned(),
+        path: "/v2".to_owned(),
+        service_name: "payments-v2".to_owned(),
+        service_port: "8080".to_owned(),
+    };
+    let updated_ing = apply_form_to_yaml(ing_yaml, &ing_form);
+    assert!(updated_ing.contains("name: main-ing"));
+    assert!(updated_ing.contains("name: payments-v2"));
+    assert!(!updated_ing.contains("old-svc"));
+    let reparsed = parse_yaml_to_form(&updated_ing, "Ingress", None);
+    if let StructuredResourceForm::Ingress { service_name, .. } = reparsed {
+        assert_eq!(service_name, "payments-v2");
+    } else {
+        panic!("expected Ingress form");
+    }
+
+    // 4. Special characters (\, \n, #, {, [) are safely double-quoted without YAML injection
+    let cm_form = StructuredResourceForm::ConfigMap {
+        data_entries: vec![(
+            "DANGEROUS".to_owned(),
+            "line1\ninjected: true # comment \\ [a, b]".to_owned(),
+        )],
+    };
+    let updated_cm = apply_form_to_yaml("", &cm_form);
+    assert!(
+        !updated_cm.contains("\ninjected: true"),
+        "newline must be escaped inside quotes, never creating a new YAML key"
+    );
+    assert!(updated_cm.contains("\\n"));
+    assert!(updated_cm.contains("\\\\"));
+}
+
+// =========================================================================
+// GUI-24: RFC 3339 timezone offsets & checked arithmetic
+// =========================================================================
+
+#[test]
+fn gui24_parse_log_timestamp_applies_rfc3339_offsets_and_rejects_overflow() {
+    let utc = parse_log_timestamp_epoch_ms("2026-12-19T12:00:00.250Z").expect("UTC");
+    let plus_7 = parse_log_timestamp_epoch_ms("2026-12-19T19:00:00.250+07:00").expect("+07:00");
+    let minus_5 = parse_log_timestamp_epoch_ms("2026-12-19T07:00:00.250-05:00").expect("-05:00");
+    assert_eq!(utc, plus_7, "+07:00 offset must convert accurately to UTC");
+    assert_eq!(utc, minus_5, "-05:00 offset must convert accurately to UTC");
+
+    // Overflowing / invalid timestamps must return None (never panic or wrap)
+    assert!(parse_log_timestamp_epoch_ms("99999999999999-01-01T00:00:00Z").is_none());
+    assert!(parse_log_timestamp_epoch_ms("2026-12-19T12:00:00+25:00").is_none());
+    assert!(parse_log_timestamp_epoch_ms("2026-12-19T12:00:00+07:99").is_none());
+}
+
+// =========================================================================
+// `rune-ui` feature tests: Host, Keyboard Capture, RBAC, Base64, Preview
+// =========================================================================
+
+#[cfg(feature = "rune-ui")]
+mod rune_ui_tests {
+    use super::*;
+    use clustivo_gui::host::{
+        apply_action_local, apply_action_local_with_io, encode_key_event_to_tty, handle_key_capture,
+    };
+    use clustivo_gui::preview::{build_mock_preview_state, validate_preview_scene};
+    use clustivo_gui::state::{
+        ActiveView, BottomDockTab, ConfirmActionKind, GuiAction, GuiToastLevel, TaskSlot,
+    };
+    use clustivo_gui::task_manager::SpawnPolicy;
+    use clustivo_types::{
+        ContainerFileContent, RbacEffectiveSummary, ResourceCategory, TerminalSessionId,
+    };
+    use rune::{Key, KeyEvent, Runtime};
+
+    fn with_tx<F: FnOnce(&mut GuiState, &mut rune::Tx)>(state: GuiState, f: F) -> GuiState {
+        let mut rt = Runtime::new(
+            state,
+            clustivo_gui::view_gui,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let mut cell = Some(f);
+        rt.update(move |st, tx| {
+            if let Some(cb) = cell.take() {
+                cb(st, tx);
+            }
+        });
+        let mut extracted = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        rt.update(|st, _| {
+            std::mem::swap(st, &mut extracted);
+        });
+        extracted
+    }
+
+    #[test]
+    fn gui03_argo_sync_dialog_tracks_exact_clicked_object_key() {
+        let mut state = build_mock_preview_state("helm_diff");
+        let app2 = make_key(
+            "prod-us-east",
+            ResourceKindRef {
+                group: "argoproj.io".to_owned(),
+                version: "v1alpha1".to_owned(),
+                kind: "Application".to_owned(),
+                plural: "applications".to_owned(),
+                namespaced: true,
+                short_names: Vec::new(),
+                category: ResourceCategory::Custom,
+            },
+            Some("argocd"),
+            "checkout-app",
+        );
+
+        let app2_clone = app2.clone();
+        state = with_tx(state, move |gui, tx| {
+            let _ = apply_action_local(gui, tx, GuiAction::OpenArgoSyncDialogFor(app2_clone));
+        });
+        assert!(state.argo_sync_dialog_open);
+        assert_eq!(state.argo_sync_target.as_ref(), Some(&app2));
+
+        // Closing clears argo_sync_target
+        state = with_tx(state, |gui, tx| {
+            let _ = apply_action_local(gui, tx, GuiAction::CloseArgoSyncDialog);
+        });
+        assert!(!state.argo_sync_dialog_open);
+        assert!(state.argo_sync_target.is_none());
+
+        // Switching clusters clears argo_sync_target
+        let app2_again = app2.clone();
+        state = with_tx(state, move |gui, tx| {
+            let _ = apply_action_local(gui, tx, GuiAction::OpenArgoSyncDialogFor(app2_again));
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::SelectCluster(ClusterId::from("staging-eu-west")),
+            );
+        });
+        assert!(!state.argo_sync_dialog_open);
+        assert!(state.argo_sync_target.is_none());
+    }
+
+    #[test]
+    fn gui04_keyboard_capture_modal_guards_tty_esc_and_ctrl_shift_d() {
+        let mut state = build_mock_preview_state("workloads");
+        let key = make_key(
+            "prod-us-east",
+            ResourceKindRef::pod(),
+            Some("default"),
+            "web-1",
+        );
+        state.selected_key = Some(key.clone());
+        state.inspector.open = false;
+
+        // 1. Standard confirm_modal (no text input focused) still blocks bare single-key shortcuts ('y')
+        state.confirm_modal = Some(clustivo_gui::state::ConfirmModalState {
+            title: "Confirm".to_owned(),
+            message: "Delete web-1?".to_owned(),
+            action: ConfirmActionKind::DeleteResource {
+                key: key.clone(),
+                force: false,
+            },
+            requires_typed_name: None,
+            typed_input: String::new(),
+            is_production: false,
+        });
+        assert!(state.has_any_modal_open());
+
+        let mut rt = Runtime::new(
+            state,
+            clustivo_gui::view_gui,
+            (1280.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+
+        // 2. With no text input focused, confirm_modal blocks single-key 'y', and Esc dismisses it;
+        // then Ctrl+Shift+D triggers Force Delete (force: true) and auto-focuses confirm-typed-name-input.
+        rt.update(|gui, tx| {
+            assert!(!tx.text_focused());
+            let y_ev = KeyEvent::from(Key::Text("y".to_owned()));
+            assert!(
+                !handle_key_capture(gui, &y_ev, tx),
+                "single-key 'y' must be blocked while confirm_modal is open"
+            );
+            assert!(!gui.inspector.open);
+
+            let esc_ev = KeyEvent::from(Key::Escape);
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(gui.confirm_modal.is_none());
+
+            // Ctrl+Shift+D triggers Force Delete (force: true)
+            let mut force_del = KeyEvent::from(Key::Command('d'));
+            force_del.mods.ctrl = true;
+            force_del.mods.shift = true;
+            gui.config.global_read_only = false;
+            gui.config.cluster_overrides.clear();
+            let dev_key = make_key(
+                "dev-local",
+                ResourceKindRef::pod(),
+                Some("default"),
+                "web-1",
+            );
+            gui.selected_key = Some(dev_key);
+            assert!(handle_key_capture(gui, &force_del, tx));
+            let modal = gui
+                .confirm_modal
+                .as_ref()
+                .expect("force delete opens confirm modal");
+            assert!(matches!(
+                modal.action,
+                ConfirmActionKind::DeleteResource { force: true, .. }
+            ));
+        });
+        // Advance a frame so auto-focus on "confirm-typed-name-input" takes effect!
+        rt.frame(0.0);
+
+        // 3. While confirm-typed-name-input is auto-focused (`text_focused == true`),
+        // Ctrl+Z (Undo) and Ctrl+B must NOT be hijacked (`GUI-04`).
+        rt.update(|gui, tx| {
+            assert!(
+                tx.text_focused(),
+                "opening typed confirm_modal must auto-focus confirm-typed-name-input"
+            );
+            let mut ctrl_z = KeyEvent::from(Key::Command('z'));
+            ctrl_z.mods.ctrl = true;
+            assert!(
+                !handle_key_capture(gui, &ctrl_z, tx),
+                "Ctrl+Z must pass through to focused text input for Undo"
+            );
+            assert!(!gui.error_zoom);
+
+            let mut ctrl_b = KeyEvent::from(Key::Command('b'));
+            ctrl_b.mods.ctrl = true;
+            assert!(
+                !handle_key_capture(gui, &ctrl_b, tx),
+                "Ctrl+B must not hijack while text input is focused"
+            );
+
+            // Esc dismisses confirm_modal and blurs text focus
+            let esc_ev = KeyEvent::from(Key::Escape);
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(gui.confirm_modal.is_none());
+        });
+        rt.frame(0.0);
+
+        // 4. Esc cascade covers argo_sync_dialog_open, sidebar_flyout_group, filter_suggest_open,
+        // and forwards Esc to active Terminal TTY instead of closing Inspector.
+        rt.update(|gui, tx| {
+            assert!(!tx.text_focused());
+            let esc_ev = KeyEvent::from(Key::Escape);
+
+            gui.argo_sync_dialog_open = true;
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(!gui.argo_sync_dialog_open);
+
+            gui.sidebar_flyout_group = Some("workloads".to_owned());
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(gui.sidebar_flyout_group.is_none());
+
+            gui.filter_suggest_open = true;
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(!gui.filter_suggest_open);
+
+            // When Terminal is active & no modal/popover open, Esc forwards to TTY (does NOT close inspector!)
+            gui.inspector.open = true;
+            gui.bottom_dock_open = true;
+            gui.bottom_dock_tab = BottomDockTab::Terminal;
+            gui.terminal.raw_tty_mode = true;
+            gui.terminal.active_session_id = Some(TerminalSessionId::new("exec:dev:web-1:app"));
+            assert!(handle_key_capture(gui, &esc_ev, tx));
+            assert!(
+                gui.inspector.open,
+                "Esc must pass to active TTY instead of closing inspector"
+            );
+        });
+        assert!(rt.state.bottom_dock_open);
+    }
+
+    #[test]
+    fn gui05_encode_key_event_to_tty_vietnamese_single_char_vs_paste() {
+        for ch in ["ế", "đ", "ă", "ơ", "ư"] {
+            let ev = KeyEvent::from(Key::Text(ch.to_owned()));
+            let bytes = encode_key_event_to_tty(&ev).expect("encoded");
+            assert_eq!(
+                bytes,
+                ch.as_bytes(),
+                "single multi-byte Vietnamese char `{ch}` must NOT be wrapped in bracketed paste"
+            );
+        }
+
+        let paste_ev = KeyEvent::from(Key::Text("ls -la".to_owned()));
+        let paste_bytes = encode_key_event_to_tty(&paste_ev).expect("encoded paste");
+        assert_eq!(paste_bytes, b"\x1b[200~ls -la\x1b[201~");
+    }
+
+    #[test]
+    fn gui08_k9s_commands_use_proper_task_slots_and_select_cluster_hydrates() {
+        let state = build_mock_preview_state("workloads");
+        let _ = with_tx(state, |gui, tx| {
+            // 1. k9s `:deploy` must use ActiveTableWatch + ReplacePrevious (NOT CatalogWatch + AlwaysRun)
+            let cmds = apply_action_local(gui, tx, GuiAction::ExecuteK9sCommand(":deploy".into()));
+            let watch = cmds
+                .iter()
+                .find(|(_, _, c)| matches!(c, CoreCommand::WatchResourceKind { .. }))
+                .expect("watch cmd");
+            assert!(matches!(watch.0, TaskSlot::ActiveTableWatch(_)));
+            assert_eq!(watch.1, SpawnPolicy::ReplacePrevious);
+
+            // 2. SelectCluster on unconnected cluster queues full hydration (Connect + ControlPlane + RBAC + TLS + Metrics)
+            let new_cid = ClusterId::from("unconnected-cluster");
+            let hydrate_cmds = apply_action_local(gui, tx, GuiAction::SelectCluster(new_cid));
+            assert!(
+                hydrate_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::ConnectCluster { .. }))
+            );
+            assert!(
+                hydrate_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::ProbeControlPlane { .. }))
+            );
+            assert!(
+                hydrate_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::EvaluateRbac { .. }))
+            );
+            assert!(
+                hydrate_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::InspectTlsCerts { .. }))
+            );
+            assert!(
+                hydrate_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::PollMetrics { .. }))
+            );
+        });
+    }
+
+    #[test]
+    fn gui10_rbac_and_safety_guard_gates_on_host_actions() {
+        let mut state = build_mock_preview_state("workloads");
+        let cid = ClusterId::from("dev-restricted");
+        state.select_cluster_local(cid.clone());
+        state.config.global_read_only = false;
+        state.apply_core_event(CoreEvent::RbacPermissionsUpdated {
+            cluster_id: cid.clone(),
+            summary: RbacEffectiveSummary {
+                is_cluster_admin: false,
+                can_exec_pods: false,
+                can_port_forward: false,
+                can_read_secrets: true,
+                can_mutate_workloads: false,
+                ..Default::default()
+            },
+        });
+
+        let key = make_key(
+            "dev-restricted",
+            ResourceKindRef::pod(),
+            Some("default"),
+            "p1",
+        );
+        state.open_inspector_local(key.clone(), InspectorTab::Overview);
+
+        let _ = with_tx(state, move |gui, tx| {
+            // StartQuickPortForward denied by RbacPerm::PortForward
+            gui.widgets.pf_target_edit = rune::TextEdit::new("default/p1");
+            let cmds = apply_action_local(gui, tx, GuiAction::StartQuickPortForward);
+            assert!(cmds.is_empty());
+
+            // LaunchSavedPortForward denied by RbacPerm::PortForward
+            let pf_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::LaunchSavedPortForward(PortForwardSpec {
+                    id: PortForwardId::new("pf:1"),
+                    cluster_id: cid.clone(),
+                    namespace: "default".to_owned(),
+                    target: PortForwardTarget::Pod {
+                        name: "p1".to_owned(),
+                        remote_port: 8080,
+                    },
+                    local_host: "127.0.0.1".to_owned(),
+                    local_port: 0,
+                    friendly_alias: None,
+                    auto_reconnect: false,
+                    allow_non_loopback: false,
+                }),
+            );
+            assert!(pf_cmds.is_empty());
+
+            // ReadContainerFile denied by RbacPerm::ExecPods
+            let file_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::ReadContainerFile {
+                    path: "/etc/hosts".to_owned(),
+                },
+            );
+            assert!(file_cmds.is_empty());
+
+            // ToggleSecretEditMode denied when MutateWorkloads is false (even if ReadSecrets is true)
+            let _ = apply_action_local(gui, tx, GuiAction::ToggleSecretEditMode);
+            assert!(!gui.inspector.secret_edit_mode);
+
+            // InsertYamlTemplate blocked in Read-Only mode
+            gui.config.global_read_only = true;
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::InsertYamlTemplate("apiVersion: v1\nkind: Pod\n".to_owned()),
+            );
+            assert!(!gui.inspector.yaml_editing);
+
+            // RunPluginAction & LaunchKubeshark blocked in Read-Only mode
+            let plugin_cmds =
+                apply_action_local(gui, tx, GuiAction::RunPluginAction("kubectl-neat".into()));
+            assert!(plugin_cmds.is_empty());
+            let ks_cmds = apply_action_local(gui, tx, GuiAction::LaunchKubeshark);
+            assert!(ks_cmds.is_empty());
+        });
+    }
+
+    #[test]
+    fn gui11_toggle_log_prev_topology_ego_base64_download_and_namespace_refresh() {
+        let mut state = build_mock_preview_state("topology");
+        let pod_key = make_key(
+            "prod-us-east",
+            ResourceKindRef::pod(),
+            Some("default"),
+            "web-1",
+        );
+        state.logs.last_stream_key = Some(pod_key.clone());
+
+        let _ = with_tx(state, move |gui, tx| {
+            // 1. ToggleLogPrevious restarts StartLogStream with previous = true
+            let log_cmds = apply_action_local(gui, tx, GuiAction::ToggleLogPrevious);
+            assert!(gui.logs.previous);
+            assert!(log_cmds.iter().any(|(_, _, c)| matches!(
+                c,
+                CoreCommand::StartLogStream(spec) if spec.previous
+            )));
+
+            // 2. SetTopologyEgoHops & SelectTopologyEgoCenter dispatch BuildTopology
+            let ego_cmds = apply_action_local(gui, tx, GuiAction::SetTopologyEgoHops(2));
+            assert!(
+                ego_cmds
+                    .iter()
+                    .any(|(_, _, c)| matches!(c, CoreCommand::BuildTopology { ego_hops: 2, .. }))
+            );
+            let center_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::SelectTopologyEgoCenter(Some(pod_key.clone())),
+            );
+            assert!(center_cmds.iter().any(|(_, _, c)| matches!(
+                c,
+                CoreCommand::BuildTopology {
+                    ego_center: Some(_),
+                    ..
+                }
+            )));
+
+            // 3. SelectNamespace while viewing Topology refreshes Topology with live bridging/ego settings
+            gui.active_view = ActiveView::Topology;
+            gui.topology_kind_bridging = true;
+            let ns_cmds = apply_action_local(
+                gui,
+                tx,
+                GuiAction::SelectNamespace(NamespaceScope::Named("payments".to_owned())),
+            );
+            assert!(ns_cmds.iter().any(|(_, _, c)| matches!(
+                c,
+                CoreCommand::BuildTopology {
+                    namespace: Some(ns),
+                    hidden_kinds,
+                    ..
+                } if ns == "payments" && hidden_kinds.iter().any(|k| k == "ReplicaSet")
+            )));
+
+            // 4. DownloadContainerFile Base64-decodes binary payloads instead of exporting raw ASCII base64
+            use base64::Engine as _;
+            let binary_payload: Vec<u8> = vec![0x89, 0x50, 0x4e, 0x47, 0x00, 0xff, 0x01];
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&binary_payload);
+            gui.inspector.file_browser.preview = Some(ContainerFileContent {
+                path: "/tmp/image.png".to_owned(),
+                total_bytes: binary_payload.len() as u64,
+                truncated: false,
+                utf8_preview: None,
+                bytes_base64: encoded,
+            });
+            let _ = apply_action_local(gui, tx, GuiAction::DownloadContainerFile);
+            let last_toast = gui.toasts.last().expect("download toast");
+            assert_eq!(last_toast.level, GuiToastLevel::Success);
+            assert!(
+                last_toast.message.contains("7 bytes"),
+                "expected decoded 7-byte payload, got: {}",
+                last_toast.message
+            );
+        });
+    }
+
+    #[test]
+    fn gui16_ask_ai_uses_active_draft_and_fail_closed_redaction() {
+        let mut state = build_mock_preview_state("workloads");
+        let key = make_key("dev", ResourceKindRef::pod(), Some("default"), "my-secret");
+        state.open_inspector_local(key, InspectorTab::Yaml);
+        state.inspector.raw_json = Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "stale-json-should-be-ignored" }
+        }));
+        state.inspector.yaml_editing = true;
+        // Intentionally malformed YAML with a Secret password so format_resource_export errors
+        // and MUST fall back to SafetyGuard::redact_yaml_secrets instead of unredacted raw_yaml.
+        let malformed_secret_yaml = "apiVersion: v1\nkind: Secret\ndata:\n  password: SUPER_SECRET_PLAINTEXT_123\n  broken: [unclosed\n";
+        state.widgets.yaml_editor_edit = rune::TextEdit::new(malformed_secret_yaml);
+
+        let _ = with_tx(state, |gui, tx| {
+            let _ = apply_action_local(gui, tx, GuiAction::AskAiAboutResource);
+            let prompt = &gui.widgets.ai_prompt_edit.text;
+            assert!(!prompt.contains("stale-json-should-be-ignored"));
+            assert!(
+                !prompt.contains("SUPER_SECRET_PLAINTEXT_123"),
+                "AskAiAboutResource must NEVER leak unredacted secret values on parse error"
+            );
+            assert!(prompt.contains("[REDACTED]"));
+        });
+    }
+
+    #[test]
+    fn gui17_and_gui18_monotonic_proxy_ids_and_pricing_validation() {
+        let state = build_mock_preview_state("settings_full");
+        let _ = with_tx(state, |gui, tx| {
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::AddNetworkProxyProfile {
+                    name: "p1".to_owned(),
+                    url: "http://proxy1:8080".to_owned(),
+                },
+            );
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::AddNetworkProxyProfile {
+                    name: "p2".to_owned(),
+                    url: "http://proxy2:8080".to_owned(),
+                },
+            );
+            let second_id = gui.config.network_profiles.last().unwrap().id.clone();
+            // Delete the first profile and add a third — ID must never collide with second_id!
+            gui.config.network_profiles.remove(0);
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::AddNetworkProxyProfile {
+                    name: "p3".to_owned(),
+                    url: "http://proxy3:8080".to_owned(),
+                },
+            );
+            let third_id = gui.config.network_profiles.last().unwrap().id.clone();
+            assert_ne!(third_id, second_id);
+
+            // SavePricingSheet rejects negative, NaN, and infinity
+            let orig_cpu = gui.config.pricing.cpu_per_core_hour_usd;
+            for bad in ["-1.0", "NaN", "inf", "not-a-number"] {
+                let _ = apply_action_local(
+                    gui,
+                    tx,
+                    GuiAction::SavePricingSheet {
+                        cpu: bad.to_owned(),
+                        memory: "0.01".to_owned(),
+                        gpu: "1.0".to_owned(),
+                    },
+                );
+                assert_eq!(gui.config.pricing.cpu_per_core_hour_usd, orig_cpu);
+                assert_eq!(gui.toasts.last().unwrap().level, GuiToastLevel::Error);
+            }
+
+            // Valid non-negative finite pricing succeeds
+            let _ = apply_action_local(
+                gui,
+                tx,
+                GuiAction::SavePricingSheet {
+                    cpu: "0.05".to_owned(),
+                    memory: "0.008".to_owned(),
+                    gpu: "1.50".to_owned(),
+                },
+            );
+            assert!((gui.config.pricing.cpu_per_core_hour_usd - 0.05).abs() < 1e-9);
+
+            // Toast heights are evicted when toasts are dismissed (`GUI-09`)
+            let tid = gui.toasts.last().unwrap().id;
+            gui.widgets.toast_heights.insert(tid, 44.0);
+            gui.dismiss_toast(tid);
+            assert!(!gui.widgets.toast_heights.contains_key(&tid));
+
+            // ImportWorkspacePreset with a .toml path offloads via PendingOsIo (never sync read on UI thread)
+            let cmds = apply_action_local_with_io(
+                gui,
+                tx,
+                GuiAction::ImportWorkspacePreset("/nonexistent/should-not-block.toml".to_owned()),
+                true,
+            );
+            assert!(
+                cmds.is_empty(),
+                "path-based preset import should offload to PendingOsIo instead of reading synchronously"
+            );
+        });
+    }
+
+    #[test]
+    fn gui26_validate_preview_scene_rejects_unknown_and_lists_valid_scenes() {
+        assert!(validate_preview_scene("pulse").is_ok());
+        assert!(validate_preview_scene("workloads").is_ok());
+        assert!(validate_preview_scene("workloads-inspector").is_ok());
+        let err = validate_preview_scene("worklods").expect_err("typo must be rejected");
+        assert!(err.contains("unknown screenshot scene"));
+        assert!(err.contains("Valid scenes:"));
+        assert!(err.contains("workloads"));
+    }
+}

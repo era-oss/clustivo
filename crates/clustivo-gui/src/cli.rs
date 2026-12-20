@@ -3,9 +3,10 @@
 //!
 //! Compiles cleanly both with `rune-ui` enabled and with `--no-default-features`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use clustivo_core::{CoreBackend, MockCoreBackend, PROD_CLUSTER_ID, RealCoreBackend};
 use clustivo_platform::updater::trampoline::{
@@ -23,9 +24,13 @@ use tokio_util::sync::CancellationToken;
 /// Filename inside `state_dir` recording the `updated_at_ms` of the last acknowledged rollback.
 const ROLLBACK_ACK_FILENAME: &str = "update_rollback_ack.txt";
 
+/// Default per-kind timeout waiting for initial `ResourceBatch { is_reset: true }` in `--snapshot`.
+const SNAPSHOT_KIND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Parsed command-line options for the `clustivo` binary.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CliArgs {
+    pub show_help: bool,
     pub show_version: bool,
     pub apply_staged_update: bool,
     pub manifest: Option<PathBuf>,
@@ -44,15 +49,38 @@ pub struct CliArgs {
 }
 
 impl CliArgs {
-    /// Parses CLI arguments from `std::env::args().skip(1)`.
+    /// Human-readable CLI usage summary for `--help` and argument parse errors.
     #[must_use]
-    pub fn parse_env() -> Self {
+    pub const fn usage() -> &'static str {
+        "Usage: clustivo [OPTIONS]\n\
+\n\
+Options:\n\
+  -h, --help                          Print this help message and exit\n\
+  -V, --version                       Print version and exit\n\
+      --demo                          Launch or run CLI commands against built-in mock clusters\n\
+      --read-only, --readonly         Enable global Read-Only lock\n\
+      --kubeconfig <PATH>             Use explicit kubeconfig file (fails closed if missing)\n\
+      --context <NAME>                Select target Kubernetes context\n\
+      --theme <THEME>                 UI theme: dark|adaptive, light|studio-light, high-contrast|aaa, k9s-dense|k9s\n\
+      --lang <LANG>                   UI language: en, vi\n\
+      --snapshot <OUT.JSON>           Headless cluster snapshot export\n\
+      --sanitize <OUT.JSON|.SARIF>    Headless Popeye sanitizer export (JSON or SARIF 2.1.0)\n\
+      --diff <LEFT.YAML> <RIGHT.YAML> Semantic unified YAML diff (volatile fields stripped)\n\
+  -o, --output <PATH>                 Output path for --diff\n\
+      --screenshot <SCENE> <OUT.PNG>  Pure-CPU headless preview scene PNG export\n\
+      --apply-staged-update           Run F-17 staged-update trampoline (requires --manifest)\n\
+      --manifest <PATH>               Handoff manifest path for --apply-staged-update\n\
+      --post-update-handoff           Extend single-instance lock retry window after update"
+    }
+
+    /// Parses CLI arguments from `std::env::args().skip(1)`.
+    pub fn parse_env() -> Result<Self, String> {
         Self::parse_from(std::env::args().skip(1))
     }
 
     /// Parses CLI arguments from any iterator (used directly in unit tests).
-    #[must_use]
-    pub fn parse_from<I, S>(iter: I) -> Self
+    /// Rejects unknown flags, missing flag values, and invalid `--theme`/`--lang` values.
+    pub fn parse_from<I, S>(iter: I) -> Result<Self, String>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
@@ -60,81 +88,83 @@ impl CliArgs {
         let mut parsed = Self::default();
         let mut args = iter.into_iter();
 
+        let next_value = |args: &mut I::IntoIter, flag: &str| -> Result<String, String> {
+            args.next()
+                .map(|v| v.as_ref().to_owned())
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("missing value for {flag}"))
+        };
+
         while let Some(raw) = args.next() {
             let arg = raw.as_ref();
             match arg {
+                "--help" | "-h" => parsed.show_help = true,
                 "--version" | "-V" => parsed.show_version = true,
                 "--apply-staged-update" => parsed.apply_staged_update = true,
                 "--manifest" => {
-                    if let Some(p) = args.next() {
-                        parsed.manifest = Some(PathBuf::from(p.as_ref()));
-                    }
+                    parsed.manifest = Some(PathBuf::from(next_value(&mut args, "--manifest")?));
                 }
                 "--post-update-handoff" => parsed.post_update_handoff = true,
                 "--snapshot" => {
-                    if let Some(p) = args.next() {
-                        parsed.snapshot_out = Some(PathBuf::from(p.as_ref()));
-                    }
+                    parsed.snapshot_out = Some(PathBuf::from(next_value(&mut args, "--snapshot")?));
                 }
                 "--sanitize" => {
-                    if let Some(p) = args.next() {
-                        parsed.sanitize_out = Some(PathBuf::from(p.as_ref()));
-                    }
+                    parsed.sanitize_out = Some(PathBuf::from(next_value(&mut args, "--sanitize")?));
                 }
                 "--diff" => {
-                    if let (Some(a), Some(b)) = (args.next(), args.next()) {
-                        parsed.diff_files =
-                            Some((PathBuf::from(a.as_ref()), PathBuf::from(b.as_ref())));
-                    }
+                    let a = next_value(&mut args, "--diff <left.yaml>")?;
+                    let b = next_value(&mut args, "--diff <right.yaml>")?;
+                    parsed.diff_files = Some((PathBuf::from(a), PathBuf::from(b)));
                 }
                 "--output" | "-o" => {
-                    if let Some(p) = args.next() {
-                        parsed.diff_out = Some(PathBuf::from(p.as_ref()));
-                    }
+                    parsed.diff_out = Some(PathBuf::from(next_value(&mut args, arg)?));
                 }
                 "--demo" => parsed.demo = true,
                 "--read-only" | "--readonly" => parsed.read_only = true,
                 "--kubeconfig" => {
-                    if let Some(p) = args.next() {
-                        parsed.kubeconfig = Some(PathBuf::from(p.as_ref()));
-                    }
+                    parsed.kubeconfig = Some(PathBuf::from(next_value(&mut args, "--kubeconfig")?));
                 }
                 "--context" => {
-                    if let Some(c) = args.next() {
-                        parsed.context = Some(c.as_ref().to_owned());
-                    }
+                    parsed.context = Some(next_value(&mut args, "--context")?);
                 }
                 "--theme" => {
-                    if let Some(t) = args.next() {
-                        parsed.theme = match t.as_ref().to_ascii_lowercase().as_str() {
-                            "dark" | "adaptive" => Some(ThemeKind::Adaptive),
-                            "light" | "studio-light" => Some(ThemeKind::StudioLight),
-                            "high-contrast" | "aaa" => Some(ThemeKind::HighContrast),
-                            "k9s-dense" | "k9s" => Some(ThemeKind::K9sDense),
-                            _ => None,
-                        };
-                    }
+                    let t = next_value(&mut args, "--theme")?;
+                    parsed.theme = match t.to_ascii_lowercase().as_str() {
+                        "dark" | "adaptive" => Some(ThemeKind::Adaptive),
+                        "light" | "studio-light" => Some(ThemeKind::StudioLight),
+                        "high-contrast" | "aaa" => Some(ThemeKind::HighContrast),
+                        "k9s-dense" | "k9s" => Some(ThemeKind::K9sDense),
+                        _ => {
+                            return Err(format!(
+                                "invalid value `{t}` for --theme (expected: dark, light, high-contrast, k9s-dense)"
+                            ));
+                        }
+                    };
                 }
                 "--lang" => {
-                    if let Some(l) = args.next() {
-                        parsed.lang = match l.as_ref().to_ascii_lowercase().as_str() {
-                            "en" => Some(Language::En),
-                            "vi" => Some(Language::Vi),
-                            _ => None,
-                        };
-                    }
+                    let l = next_value(&mut args, "--lang")?;
+                    parsed.lang = match l.to_ascii_lowercase().as_str() {
+                        "en" => Some(Language::En),
+                        "vi" => Some(Language::Vi),
+                        _ => {
+                            return Err(format!(
+                                "invalid value `{l}` for --lang (expected: en, vi)"
+                            ));
+                        }
+                    };
                 }
                 "--screenshot" => {
-                    if let (Some(scene), Some(out)) = (args.next(), args.next()) {
-                        parsed.screenshot =
-                            Some((scene.as_ref().to_owned(), PathBuf::from(out.as_ref())));
-                    }
+                    let scene = next_value(&mut args, "--screenshot <scene>")?;
+                    let out = next_value(&mut args, "--screenshot <out.png>")?;
+                    parsed.screenshot = Some((scene, PathBuf::from(out)));
                 }
-                _ => {}
+                other => {
+                    return Err(format!("unknown argument `{other}`"));
+                }
             }
         }
 
-        parsed
+        Ok(parsed)
     }
 
     /// Returns `true` when any headless CLI companion flag (`--snapshot`, `--sanitize`, `--diff`)
@@ -143,6 +173,21 @@ impl CliArgs {
     pub fn has_headless_cli_command(&self) -> bool {
         self.snapshot_out.is_some() || self.sanitize_out.is_some() || self.diff_files.is_some()
     }
+}
+
+/// Validates an explicitly passed `--kubeconfig <path>` so missing paths fail closed instead
+/// of silently falling back to mock demo data (`GUI-02`).
+pub fn validate_explicit_kubeconfig(cli: &CliArgs) -> Result<(), AppError> {
+    if !cli.demo
+        && let Some(path) = cli.kubeconfig.as_deref()
+        && !path.exists()
+    {
+        return Err(AppError::not_found(format!(
+            "kubeconfig file not found: `{}` (pass --demo to run with mock cluster data)",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Outcome detected during startup post-update verification (`F-17`).
@@ -375,7 +420,8 @@ pub fn run_headless_diff(
 }
 
 fn build_headless_backend(cli: &CliArgs) -> Result<(Arc<dyn CoreBackend>, bool), AppError> {
-    if cli.demo || !has_available_kubeconfig(cli.kubeconfig.as_ref()) {
+    validate_explicit_kubeconfig(cli)?;
+    if cli.demo || (cli.kubeconfig.is_none() && !has_available_kubeconfig(None)) {
         Ok((Arc::new(MockCoreBackend::new()), true))
     } else {
         let real = RealCoreBackend::new()?;
@@ -391,15 +437,24 @@ async fn resolve_target_cluster(
 ) -> Result<ClusterId, AppError> {
     let (tx, mut rx) = mpsc::channel(128);
     let cancel = CancellationToken::new();
-    backend
-        .execute(CoreCommand::ReloadKubeconfigs, tx, cancel)
-        .await?;
-    let mut catalog = Vec::new();
-    while let Some(ev) = rx.recv().await {
-        if let CoreEvent::CatalogUpdated(entries) = ev {
-            catalog = entries;
+    // Drain `rx` concurrently so backends emitting >128 events never deadlock on `tx.send().await` (`GUI-01`).
+    let collector = tokio::spawn(async move {
+        let mut catalog = Vec::new();
+        while let Some(ev) = rx.recv().await {
+            if let CoreEvent::CatalogUpdated(entries) = ev {
+                catalog = entries;
+            }
         }
-    }
+        catalog
+    });
+
+    let exec_res = backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, cancel)
+        .await;
+    let catalog = collector
+        .await
+        .map_err(|e| AppError::internal(format!("catalog collector task failed: {e}")))?;
+    exec_res?;
 
     if let Some(ctx) = requested_context {
         if let Some(hit) = catalog
@@ -432,70 +487,130 @@ pub async fn run_headless_snapshot_with_backend(
     cluster_id: ClusterId,
     out_path: &Path,
 ) -> Result<usize, AppError> {
+    run_headless_snapshot_with_backend_timeout(backend, cluster_id, out_path, SNAPSHOT_KIND_TIMEOUT)
+        .await
+}
+
+/// Runs headless `--snapshot <out.json>` with an explicit per-kind watch timeout.
+///
+/// Spawns a concurrent `rx` collector task so bounded `mpsc::channel` backpressure never
+/// deadlocks, and cancels each per-kind child `CancellationToken` as soon as its initial
+/// `CoreEvent::ResourceBatch { is_reset: true, .. }` arrives so live streaming watches terminate
+/// immediately instead of hanging forever (`GUI-01`).
+pub async fn run_headless_snapshot_with_backend_timeout(
+    backend: &dyn CoreBackend,
+    cluster_id: ClusterId,
+    out_path: &Path,
+    per_kind_timeout: Duration,
+) -> Result<usize, AppError> {
     let (tx, mut rx) = mpsc::channel(512);
-    let cancel = CancellationToken::new();
-    let cmds = vec![
+    let root_cancel = CancellationToken::new();
+    let active_watch_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let collector_cancels = Arc::clone(&active_watch_cancels);
+
+    let collector = tokio::spawn(async move {
+        let mut version: Option<String> = None;
+        let mut namespaces: Vec<String> = Vec::new();
+        let mut control_plane = None;
+        let mut resources: BTreeMap<String, Vec<ResourceRecord>> = BTreeMap::new();
+
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                CoreEvent::ClusterStateChanged {
+                    version: Some(v), ..
+                } => version = Some(v),
+                CoreEvent::NamespacesUpdated { namespaces: ns, .. } => namespaces = ns,
+                CoreEvent::ControlPlaneUpdated { health, .. } => control_plane = Some(health),
+                CoreEvent::ResourceBatch {
+                    kind,
+                    is_reset,
+                    upserts,
+                    ..
+                } => {
+                    let canonical = kind.canonical_key();
+                    let entry = resources.entry(canonical.clone()).or_default();
+                    if is_reset {
+                        *entry = upserts;
+                        if let Ok(mut map) = collector_cancels.lock()
+                            && let Some(tok) = map.remove(&canonical)
+                        {
+                            tok.cancel();
+                        }
+                    } else {
+                        entry.extend(upserts);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        (version, namespaces, control_plane, resources)
+    });
+
+    let init_cmds = [
         CoreCommand::ConnectCluster {
             cluster_id: cluster_id.clone(),
         },
         CoreCommand::ProbeControlPlane {
             cluster_id: cluster_id.clone(),
         },
-        CoreCommand::WatchResourceKind {
-            cluster_ids: vec![cluster_id.clone()],
-            kind: ResourceKindRef::node(),
-            namespace: None,
-        },
-        CoreCommand::WatchResourceKind {
-            cluster_ids: vec![cluster_id.clone()],
-            kind: ResourceKindRef::deployment(),
-            namespace: None,
-        },
-        CoreCommand::WatchResourceKind {
-            cluster_ids: vec![cluster_id.clone()],
-            kind: ResourceKindRef::pod(),
-            namespace: None,
-        },
-        CoreCommand::WatchResourceKind {
-            cluster_ids: vec![cluster_id.clone()],
-            kind: ResourceKindRef::service(),
-            namespace: None,
-        },
     ];
-
-    for cmd in cmds {
-        backend.execute(cmd, tx.clone(), cancel.clone()).await?;
-    }
-    drop(tx);
-
-    let mut version: Option<String> = None;
-    let mut namespaces: Vec<String> = Vec::new();
-    let mut control_plane = None;
-    let mut resources: BTreeMap<String, Vec<ResourceRecord>> = BTreeMap::new();
-
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            CoreEvent::ClusterStateChanged {
-                version: Some(v), ..
-            } => version = Some(v),
-            CoreEvent::NamespacesUpdated { namespaces: ns, .. } => namespaces = ns,
-            CoreEvent::ControlPlaneUpdated { health, .. } => control_plane = Some(health),
-            CoreEvent::ResourceBatch {
-                kind,
-                is_reset,
-                upserts,
-                ..
-            } => {
-                let entry = resources.entry(kind.canonical_key()).or_default();
-                if is_reset {
-                    *entry = upserts;
-                } else {
-                    entry.extend(upserts);
-                }
-            }
-            _ => {}
+    for cmd in init_cmds {
+        if let Err(err) = backend.execute(cmd, tx.clone(), root_cancel.clone()).await {
+            drop(tx);
+            drop(collector.await);
+            return Err(err);
         }
     }
+
+    let watch_kinds = [
+        ResourceKindRef::node(),
+        ResourceKindRef::deployment(),
+        ResourceKindRef::pod(),
+        ResourceKindRef::service(),
+    ];
+    for kind in watch_kinds {
+        let canonical = kind.canonical_key();
+        let kind_cancel = root_cancel.child_token();
+        if let Ok(mut map) = active_watch_cancels.lock() {
+            map.insert(canonical.clone(), kind_cancel.clone());
+        }
+
+        let cmd = CoreCommand::WatchResourceKind {
+            cluster_ids: vec![cluster_id.clone()],
+            kind,
+            namespace: None,
+        };
+        let timed = tokio::time::timeout(
+            per_kind_timeout,
+            backend.execute(cmd, tx.clone(), kind_cancel.clone()),
+        )
+        .await;
+
+        if let Ok(mut map) = active_watch_cancels.lock() {
+            map.remove(&canonical);
+        }
+
+        match timed {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if !kind_cancel.is_cancelled() {
+                    drop(tx);
+                    drop(collector.await);
+                    return Err(err);
+                }
+            }
+            Err(_elapsed) => {
+                kind_cancel.cancel();
+            }
+        }
+    }
+
+    drop(tx);
+    let (version, namespaces, control_plane, resources) = collector
+        .await
+        .map_err(|e| AppError::internal(format!("snapshot collector task failed: {e}")))?;
 
     let total_resources: usize = resources.values().map(Vec::len).sum();
     let payload = serde_json::json!({
@@ -530,47 +645,47 @@ pub async fn run_headless_sanitize_with_backend(
     let (tx, mut rx) = mpsc::channel(256);
     let cancel = CancellationToken::new();
 
-    backend
-        .execute(
-            CoreCommand::ConnectCluster {
-                cluster_id: cluster_id.clone(),
-            },
-            tx.clone(),
-            cancel.clone(),
-        )
-        .await?;
-    backend
-        .execute(
-            CoreCommand::RunSanitizer {
-                cluster_id: cluster_id.clone(),
-            },
-            tx.clone(),
-            cancel.clone(),
-        )
-        .await?;
+    // Drain `rx` concurrently so large event bursts never deadlock bounded channel senders (`GUI-01`).
+    let collector = tokio::spawn(async move {
+        let mut report = None;
+        let mut sarif_json = None;
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                CoreEvent::SanitizerCompleted(r) => report = Some(r),
+                CoreEvent::SarifExportReady { sarif_json: s, .. } => sarif_json = Some(s),
+                _ => {}
+            }
+        }
+        (report, sarif_json)
+    });
+
+    let mut cmds = vec![
+        CoreCommand::ConnectCluster {
+            cluster_id: cluster_id.clone(),
+        },
+        CoreCommand::RunSanitizer {
+            cluster_id: cluster_id.clone(),
+        },
+    ];
     if is_sarif {
-        backend
-            .execute(
-                CoreCommand::ExportSarif {
-                    cluster_id: cluster_id.clone(),
-                    pack_id: None,
-                },
-                tx.clone(),
-                cancel,
-            )
-            .await?;
+        cmds.push(CoreCommand::ExportSarif {
+            cluster_id: cluster_id.clone(),
+            pack_id: None,
+        });
+    }
+
+    for cmd in cmds {
+        if let Err(err) = backend.execute(cmd, tx.clone(), cancel.clone()).await {
+            drop(tx);
+            drop(collector.await);
+            return Err(err);
+        }
     }
     drop(tx);
 
-    let mut report = None;
-    let mut sarif_json = None;
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            CoreEvent::SanitizerCompleted(r) => report = Some(r),
-            CoreEvent::SarifExportReady { sarif_json: s, .. } => sarif_json = Some(s),
-            _ => {}
-        }
-    }
+    let (report, sarif_json) = collector
+        .await
+        .map_err(|e| AppError::internal(format!("sanitizer collector task failed: {e}")))?;
 
     let report = report.ok_or_else(|| AppError::internal("sanitizer did not produce a report"))?;
     let score = report.score;
@@ -681,7 +796,8 @@ mod tests {
             "/tmp/b.yaml",
             "-o",
             "/tmp/out.diff",
-        ]);
+        ])
+        .expect("parse valid cli flags");
         assert!(args.apply_staged_update);
         assert_eq!(
             args.manifest,

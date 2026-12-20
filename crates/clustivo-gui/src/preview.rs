@@ -746,6 +746,28 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
 }
 
 /// Builds a hydrated mock preview state and applies `scene_id`.
+/// Returns `true` if `scene_id` matches a registered scene in [`PREVIEW_SCENES`] or a known alias.
+#[must_use]
+pub fn is_known_preview_scene(scene_id: &str) -> bool {
+    PREVIEW_SCENES.iter().any(|s| s.id == scene_id)
+        || matches!(
+            scene_id,
+            "pulse-dark" | "workloads-inspector" | "default" | "command-palette" | "reachability"
+        )
+}
+
+/// Validates a `--screenshot <scene>` identifier against [`PREVIEW_SCENES`] (`GUI-26`).
+pub fn validate_preview_scene(scene_id: &str) -> Result<(), String> {
+    if is_known_preview_scene(scene_id) {
+        return Ok(());
+    }
+    let valid: Vec<&str> = PREVIEW_SCENES.iter().map(|s| s.id).collect();
+    Err(format!(
+        "unknown screenshot scene `{scene_id}`.\nValid scenes: {}",
+        valid.join(", ")
+    ))
+}
+
 #[must_use]
 pub fn build_mock_preview_state(scene_id: &str) -> GuiState {
     let backend = MockCoreBackend::with_now(PREVIEW_NOW_MS);

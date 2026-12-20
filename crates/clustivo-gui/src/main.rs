@@ -13,9 +13,26 @@
 
 use clustivo_gui::cli::{CliArgs, execute_headless_cli, run_trampoline_from_manifest};
 #[cfg(feature = "rune-ui")]
-use clustivo_gui::cli::{has_available_kubeconfig, process_post_update_startup};
+use clustivo_gui::cli::{
+    has_available_kubeconfig, process_post_update_startup, validate_explicit_kubeconfig,
+};
+
+fn parse_cli_or_exit() -> CliArgs {
+    match CliArgs::parse_env() {
+        Ok(cli) => cli,
+        Err(err) => {
+            eprintln!("clustivo: {err}\n\n{}", CliArgs::usage());
+            std::process::exit(2);
+        }
+    }
+}
 
 fn handle_early_cli_modes(cli: &CliArgs) {
+    if cli.show_help {
+        println!("{}", CliArgs::usage());
+        std::process::exit(0);
+    }
+
     if cli.show_version {
         println!("clustivo {}", env!("CARGO_PKG_VERSION"));
         std::process::exit(0);
@@ -62,7 +79,7 @@ fn main() {
     use clustivo_gui::{
         GuiState, GuiToastLevel, preview, run_gui_headless_preview, run_gui_with_handle,
     };
-    use clustivo_i18n::tr_fmt;
+    use clustivo_i18n::{tr, tr_fmt};
     use clustivo_platform::StandardPaths;
     use clustivo_platform::updater::trampoline::{
         NORMAL_LAUNCH_LOCK_RETRY_MAX, POST_UPDATE_LOCK_RETRY_MAX,
@@ -82,11 +99,15 @@ fn main() {
             .try_init(),
     );
 
-    let cli = CliArgs::parse_env();
+    let cli = parse_cli_or_exit();
     handle_early_cli_modes(&cli);
 
     // Pure-CPU headless screenshot export (`--screenshot <scene> <out.png>`)
     if let Some((scene, out_path)) = &cli.screenshot {
+        if let Err(err) = preview::validate_preview_scene(scene) {
+            eprintln!("clustivo: {err}");
+            std::process::exit(2);
+        }
         let mut state = preview::build_mock_preview_state(scene);
         if let Some(t) = cli.theme {
             state.config.theme = t;
@@ -164,7 +185,12 @@ fn main() {
         }
     };
 
-    let use_demo = cli.demo || !has_available_kubeconfig(cli.kubeconfig.as_ref());
+    if let Err(err) = validate_explicit_kubeconfig(&cli) {
+        eprintln!("clustivo: {err}");
+        std::process::exit(1);
+    }
+
+    let use_demo = cli.demo || (cli.kubeconfig.is_none() && !has_available_kubeconfig(None));
     let (backend, mut initial_gui): (Arc<dyn CoreBackend>, GuiState) = if use_demo {
         let mock = MockCoreBackend::new();
         let gui = preview::hydrate_gui_from_mock(&mock);
@@ -177,6 +203,10 @@ fn main() {
                 (Arc::new(b), gui)
             }
             Err(err) => {
+                if cli.kubeconfig.is_some() {
+                    eprintln!("clustivo failed to initialize RealCoreBackend: {err}");
+                    std::process::exit(1);
+                }
                 eprintln!(
                     "clustivo failed to initialize RealCoreBackend ({err}), falling back to --demo"
                 );
@@ -207,21 +237,23 @@ fn main() {
     }
 
     if let Some(ver) = startup_update.confirmed_version {
-        let msg = tr_fmt(
-            initial_gui.config.language,
-            "update.confirmed_toast",
-            &[("ver", &ver)],
+        let lang = initial_gui.config.language;
+        let msg = tr_fmt(lang, "update.confirmed_toast", &[("ver", &ver)]);
+        initial_gui.push_toast(
+            GuiToastLevel::Success,
+            tr(lang, "update.updater_title"),
+            msg,
         );
-        initial_gui.push_toast(GuiToastLevel::Success, "Clustivo Updater", msg);
     }
     if let Some((ver, reason)) = startup_update.rollback_notice {
+        let lang = initial_gui.config.language;
         initial_gui.update_rollback_notice = Some((ver.clone(), reason.clone()));
         let msg = tr_fmt(
-            initial_gui.config.language,
+            lang,
             "update.rollback_body",
             &[("ver", &ver), ("reason", &reason)],
         );
-        initial_gui.push_toast(GuiToastLevel::Warn, "Clustivo Updater", msg);
+        initial_gui.push_toast(GuiToastLevel::Warn, tr(lang, "update.updater_title"), msg);
     }
 
     let handle = rt.handle().clone();
@@ -240,7 +272,7 @@ fn main() {
             )
             .try_init(),
     );
-    let cli = CliArgs::parse_env();
+    let cli = parse_cli_or_exit();
     handle_early_cli_modes(&cli);
     eprintln!(
         "clustivo requires the `rune-ui` feature to launch the desktop UI (or pass --snapshot / --sanitize / --diff / --apply-staged-update)."

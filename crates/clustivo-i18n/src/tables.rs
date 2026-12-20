@@ -587,7 +587,8 @@ define_i18n_catalog! {
 
     // Auto-Updater (F-17)
     UpdateTitle => ("update.title", "Software Updates", "Cập Nhật Phần Mềm"),
-    UpdateChecking => ("update.checking", "Checking for updates...", "Đang kiểm tra cập nhật..."),
+    UpdateChecking => ("update.checking", "Checking for updates…", "Đang kiểm tra cập nhật…"),
+    UpdateUpdaterTitle => ("update.updater_title", "Clustivo Updater", "Trình Cập Nhật Clustivo"),
     UpdateUpToDate => ("update.up_to_date", "Clustivo is up to date", "Clustivo đang ở phiên bản mới nhất"),
     UpdateAvailable => ("update.available", "Update available: v{ver}", "Có bản cập nhật mới: v{ver}"),
     UpdateUnavailable => ("update.unavailable", "Update check unavailable (offline or rate-limited)", "Không thể kiểm tra cập nhật (ngoại tuyến hoặc bị giới hạn tốc độ)"),
@@ -793,6 +794,161 @@ define_i18n_catalog! {
         "Invalid manifest or binary",
         "Manifest hoặc tệp nhị phân không hợp lệ"
     ),
+
+    // Settings sub-tabs & section labels (GUI-13)
+    SettingsTabGeneral => ("settings.tab.general", "General", "Chung"),
+    SettingsTabSafety => ("settings.tab.safety", "Safety & Audit", "An Toàn & Kiểm Toán"),
+    SettingsTabNetwork => ("settings.tab.network", "Network & SSH", "Mạng & SSH"),
+    SettingsTabCloud => ("settings.tab.cloud", "Cloud Wizards", "Trợ Lý Đám Mây"),
+    SettingsTabKeymaps => ("settings.tab.keymaps", "Keymaps & Links", "Phím Tắt & Liên Kết"),
+    SettingsTabEcosystem => ("settings.tab.ecosystem", "Plugins & MCP", "Tiện Ích & MCP"),
+    SettingsTabUpdates => ("settings.tab.updates", "Updates", "Cập Nhật"),
+    SettingsSectionAppearance => ("settings.section.appearance", "Appearance", "Giao Diện"),
+    SettingsSectionBehavior => ("settings.section.behavior", "Behavior", "Hành Vi"),
+    SettingsSectionSafetyLocks => (
+        "settings.section.safety_locks",
+        "Read-Only & Production Safety Locks",
+        "Khóa Chỉ Đọc & Bảo Vệ Sản Xuất"
+    ),
+    SettingsSectionAuditTrail => (
+        "settings.section.audit_trail",
+        "Local Write-Audit Trail",
+        "Nhật Ký Kiểm Toán Cục Bộ"
+    ),
+    SettingsSectionPrometheus => (
+        "settings.section.prometheus",
+        "External Prometheus / Mimir",
+        "Prometheus / Mimir Bên Ngoài"
+    ),
+    SettingsSectionProxies => (
+        "settings.section.proxies",
+        "Network Proxies & Bastions",
+        "Proxy Mạng & Bastion"
+    ),
+    SettingsSectionCaBundle => (
+        "settings.section.ca_bundle",
+        "Custom CA Bundle Override",
+        "Ghi Đè Gói CA Tùy Chỉnh"
+    ),
+    SettingsSectionCliOverrides => (
+        "settings.section.cli_overrides",
+        "CLI Binary Overrides",
+        "Ghi Đè Đường Dẫn CLI"
+    ),
+    SettingsSectionUpdatesPrefs => (
+        "settings.section.updates_prefs",
+        "Update Preferences",
+        "Tùy Chọn Cập Nhật"
+    ),
+    SettingsNeverChecked => ("settings.never_checked", "Never checked", "Chưa từng kiểm tra"),
+    SettingsEmptyList => ("settings.empty_list", "None configured", "Chưa cấu hình"),
+
+    // Heatmap group/color selectors (GUI-13)
+    HeatmapGroupNode => ("heatmap.group.node", "Node", "Node"),
+    HeatmapGroupNamespace => ("heatmap.group.namespace", "Namespace", "Namespace"),
+    HeatmapGroupZone => ("heatmap.group.zone", "Zone", "Vùng (Zone)"),
+    HeatmapGroupLabel => ("heatmap.group.label", "Label (app)", "Nhãn (app)"),
+    HeatmapColorStatus => ("heatmap.color.status", "Status", "Trạng Thái"),
+    HeatmapColorCpuPct => ("heatmap.color.cpu_pct", "CPU %", "CPU %"),
+    HeatmapColorMemoryPct => ("heatmap.color.memory_pct", "Memory %", "Bộ Nhớ %"),
+    HeatmapColorRestarts => ("heatmap.color.restarts", "Restarts", "Khởi Động Lại"),
+
+    // Timeline & Snapshot Time-Machine view (GUI-13)
+    TimelineTitle => ("timeline.title", "Change & Event Timeline", "Dòng Thời Gian Biến Động & Sự Kiện"),
+    TimelineLiveTab => ("timeline.live_tab", "Live Timeline", "Dòng Thời Gian Trực Tiếp"),
+    TimelineSnapshotsTab => ("timeline.snapshots_tab", "Config Snapshots", "Ảnh Chụp Cấu Hình"),
+    TimelineFilterAll => ("timeline.filter_all", "All", "Tất cả"),
+    TimelineFilterK8sEvent => ("timeline.filter_k8s_event", "K8s Events", "Sự kiện K8s"),
+    TimelineFilterHelm => ("timeline.filter_helm", "Helm", "Helm"),
+    TimelineFilterRollout => ("timeline.filter_rollout", "Rollouts", "Rollout"),
+    TimelineFilterAudit => ("timeline.filter_audit", "Audit", "Kiểm toán"),
+    TimelineEmpty => (
+        "timeline.empty",
+        "No timeline events match the active filter.",
+        "Không có sự kiện dòng thời gian nào khớp bộ lọc hiện tại."
+    ),
+    TimelineNoSnapshots => (
+        "timeline.no_snapshots",
+        "No snapshots captured yet. Enter a label and click Capture Snapshot.",
+        "Chưa có ảnh chụp nào. Nhập nhãn và nhấn Lưu Ảnh Chụp."
+    ),
+    TimelineCapturePlaceholder => (
+        "timeline.capture_placeholder",
+        "Snapshot label (e.g. pre-deploy)…",
+        "Nhãn ảnh chụp (vd: pre-deploy)…"
+    ),
+    TimelineCompareLeft => ("timeline.compare_left", "Baseline (Left)", "Mốc Gốc (Trái)"),
+    TimelineCompareRight => ("timeline.compare_right", "Target (Right)", "Đích So Sánh (Phải)"),
+    TimelineSelectTwoSnapshots => (
+        "timeline.select_two_snapshots",
+        "Select two snapshots to compute a structural diff.",
+        "Chọn hai ảnh chụp để so sánh biến đổi cấu trúc."
+    ),
+    TimelineSyncCursor => ("timeline.sync_cursor", "Sync Time Cursor", "Đồng Bộ Mốc Thời Gian"),
+    TimelineClearCursor => ("timeline.clear_cursor", "Clear Cursor", "Xóa Mốc Thời Gian"),
+
+    // Inspector additional tabs & labels (GUI-13)
+    InspectorFiles => ("inspector.files", "Files", "Tệp"),
+    InspectorSecrets => ("inspector.secrets", "Secrets", "Secrets"),
+    InspectorActions => ("inspector.actions", "Actions", "Thao Tác"),
+    InspectorPinDrawer => ("inspector.pin_drawer", "Pin Drawer", "Ghim Ngăn Kéo"),
+    InspectorUnpinDrawer => ("inspector.unpin_drawer", "Unpin Drawer", "Bỏ Ghim Ngăn Kéo"),
+    InspectorAskAi => ("inspector.ask_ai", "Ask AI", "Hỏi AI"),
+    InspectorValidateYaml => ("inspector.validate_yaml", "Validate YAML", "Kiểm Tra YAML"),
+    InspectorNoEvents => ("inspector.no_events", "No related events found", "Không có sự kiện liên quan"),
+    InspectorNoUsedBy => ("inspector.no_used_by", "No referencing resources found", "Không có tài nguyên liên kết"),
+    InspectorUnsavedDiscarded => (
+        "inspector.unsaved_discarded",
+        "Unsaved YAML edits were discarded when closing the inspector.",
+        "Các chỉnh sửa YAML chưa lưu đã bị hủy khi đóng ngăn kiểm tra."
+    ),
+
+    // AccessKit accessible labels for glyph-only & interactive controls (GUI-21)
+    A11yMinimizeInspector => ("a11y.minimize_inspector", "Minimize inspector to bottom dock", "Thu gọn ngăn kiểm tra xuống khay dưới"),
+    A11yCloseInspector => ("a11y.close_inspector", "Close inspector drawer", "Đóng ngăn kiểm tra"),
+    A11yZoomIn => ("a11y.zoom_in", "Zoom in", "Phóng to"),
+    A11yZoomOut => ("a11y.zoom_out", "Zoom out", "Thu nhỏ"),
+    A11yZoomReset => ("a11y.zoom_reset", "Reset zoom", "Đặt lại tỷ lệ thu phóng"),
+    A11yCollapseSidebar => ("a11y.collapse_sidebar", "Collapse sidebar", "Thu gọn thanh bên"),
+    A11yExpandSidebar => ("a11y.expand_sidebar", "Expand sidebar", "Mở rộng thanh bên"),
+    A11yCloseTab => ("a11y.close_tab", "Close tab", "Đóng thẻ"),
+    A11yNewTab => ("a11y.new_tab", "New workspace tab", "Mở thẻ làm việc mới"),
+    A11yCloseDialog => ("a11y.close_dialog", "Close dialog", "Đóng hộp thoại"),
+    A11yDismissToast => ("a11y.dismiss_toast", "Dismiss notification", "Đóng thông báo"),
+    A11yClusterMenu => ("a11y.cluster_menu", "Cluster quick menu", "Menu nhanh cụm"),
+    A11yHotbarBrand => ("a11y.hotbar_brand", "Open Cluster Catalog", "Mở Danh Mục Cụm"),
+    A11yReachabilityCell => ("a11y.reachability_cell", "Inspect reachability cell", "Kiểm tra ô kết nối mạng"),
+    A11yRbacSubject => ("a11y.rbac_subject", "Inspect RBAC subject", "Kiểm tra chủ thể RBAC"),
+    A11yTopologyNode => ("a11y.topology_node", "Inspect topology node", "Kiểm tra nút sơ đồ"),
+    A11yXrayNode => ("a11y.xray_node", "Toggle XRay node", "Đóng/mở nút XRay"),
+    A11yCloseDock => ("a11y.close_dock", "Close bottom dock", "Đóng khay dưới"),
+
+    // Localized enum badge labels replacing raw Debug `{:?}` formatting (GUI-27)
+    EnumCloudEks => ("enum.cloud.aws_eks", "AWS EKS", "AWS EKS"),
+    EnumCloudAks => ("enum.cloud.azure_aks", "Azure AKS", "Azure AKS"),
+    EnumCloudGke => ("enum.cloud.gcp_gke", "GCP GKE", "GCP GKE"),
+    EnumIamAwsIrsa => ("enum.iam.aws_irsa", "AWS IRSA", "AWS IRSA"),
+    EnumIamAwsPodIdentity => ("enum.iam.aws_pod_identity", "AWS Pod Identity", "AWS Pod Identity"),
+    EnumIamAwsAuthConfigMap => ("enum.iam.aws_auth_configmap", "aws-auth ConfigMap", "aws-auth ConfigMap"),
+    EnumIamGcpWorkloadIdentity => ("enum.iam.gcp_workload_identity", "GCP Workload Identity", "GCP Workload Identity"),
+    EnumIamAzureWorkloadIdentity => ("enum.iam.azure_workload_identity", "Azure Workload Identity", "Azure Workload Identity"),
+    EnumAlertFiring => ("enum.alert.firing", "Firing", "Đang Cảnh Báo"),
+    EnumAlertPending => ("enum.alert.pending", "Pending", "Đang Chờ"),
+    EnumAlertInactive => ("enum.alert.inactive", "Inactive", "Không Hoạt Động"),
+    EnumCapacityCluster => ("enum.capacity.cluster", "Cluster", "Cụm"),
+    EnumCapacityNodePool => ("enum.capacity.node_pool", "Node Pool", "Nhóm Node"),
+    EnumCapacityNode => ("enum.capacity.node", "Node", "Node"),
+    EnumCapacityPod => ("enum.capacity.pod", "Pod", "Pod"),
+    EnumCapacityContainer => ("enum.capacity.container", "Container", "Container"),
+    EnumRightsizingIdle => ("enum.rightsizing.idle", "Idle", "Nhàn Rỗi"),
+    EnumRightsizingOverprovisioned => ("enum.rightsizing.overprovisioned", "Overprovisioned", "Cấp Dư Tài Nguyên"),
+    EnumRightsizingOomRisk => ("enum.rightsizing.oom_risk", "OOM Risk", "Nguy Cơ Hết Bộ Nhớ"),
+    EnumRightsizingMissingRequests => ("enum.rightsizing.missing_requests", "Missing Requests", "Thiếu Yêu Cầu Tài Nguyên"),
+    EnumSshUserConfig => ("enum.ssh.user_config", "~/.ssh/config", "~/.ssh/config"),
+    EnumSshIncludedConfig => ("enum.ssh.included_config", "SSH Include", "SSH Include"),
+    EnumSshVsCodeRemote => ("enum.ssh.vscode_remote", "VS Code Remote-SSH", "VS Code Remote-SSH"),
+    EnumSshCoder => ("enum.ssh.coder", "Coder", "Coder"),
+    EnumTimeAgo => ("enum.time.ago", "{age} ago", "{age} trước"),
 }
 
 /// Looks up a static localized string by key.
