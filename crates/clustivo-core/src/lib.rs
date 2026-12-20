@@ -5,6 +5,7 @@
 
 pub mod ai_acp;
 pub mod cloud_wizards;
+pub mod daemon;
 pub mod diagnostics;
 pub mod http_local;
 pub mod mcp;
@@ -22,10 +23,14 @@ pub mod security;
 pub mod updater;
 pub mod wasm_abi;
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use clustivo_platform::StandardPaths;
-use clustivo_types::{AppConfig, AppError, CoreCommand, CoreEvent, PlatformProfile};
-use tokio::sync::mpsc;
+use clustivo_types::{
+    AppConfig, AppError, CoreCommand, CoreEvent, DaemonStatusInfo, PlatformProfile,
+};
+use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use ai_acp::{
@@ -86,7 +91,31 @@ pub use wasm_abi::{
     loaded_extension_to_summary, parse_extension_manifest_toml, verify_wasm_binary_header,
 };
 
-/// UI-agnostic async execution contract implemented by [`RealCoreBackend`] and [`MockCoreBackend`].
+/// Runtime execution mode of a [`CoreBackend`] instance (`F-19`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BackendMode {
+    /// Local in-process backend (standalone mode, `--no-daemon`, or `--demo`).
+    Standalone,
+    /// Multiplexed IPC client connected to a shared local background daemon.
+    Daemon { pid: u32, endpoint: String },
+}
+
+/// Control & Pub/Sub subscription interface exposed by daemon-backed [`CoreBackend`] instances.
+#[async_trait]
+pub trait DaemonControl: Send + Sync {
+    async fn daemon_status(&self) -> Result<DaemonStatusInfo, AppError>;
+    async fn request_shutdown(&self, force: bool) -> Result<(bool, String), AppError>;
+    async fn restart_daemon(&self) -> Result<DaemonStatusInfo, AppError>;
+    async fn subscribe_events(
+        &self,
+        topics: daemon::DaemonTopicSet,
+    ) -> Result<broadcast::Receiver<daemon::DaemonPushEvent>, AppError>;
+    fn daemon_endpoint(&self) -> clustivo_platform::DaemonEndpoint;
+    fn daemon_pid(&self) -> Option<u32>;
+}
+
+/// UI-agnostic async execution contract implemented by [`RealCoreBackend`], [`MockCoreBackend`],
+/// and [`daemon::DaemonCoreBackend`].
 #[async_trait]
 pub trait CoreBackend: Send + Sync {
     async fn execute(
@@ -113,4 +142,14 @@ pub trait CoreBackend: Send + Sync {
     fn profile(&self) -> PlatformProfile;
     fn config(&self) -> AppConfig;
     fn paths(&self) -> StandardPaths;
+
+    /// Returns whether this backend executes locally or against a shared background daemon.
+    fn backend_mode(&self) -> BackendMode {
+        BackendMode::Standalone
+    }
+
+    /// Returns the [`DaemonControl`] handle when connected to a shared background daemon.
+    fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
+        None
+    }
 }

@@ -3,7 +3,7 @@
 //! [`SafetyGuard`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -35,11 +35,11 @@ use clustivo_terminal::{
 };
 use clustivo_types::{
     AppConfig, AppError, AppErrorSource, ChangeTimelineEntry, ClusterCatalogEntry,
-    ClusterConnectionState, ClusterId, ClusterSnapshot, CoreCommand, CoreEvent, ExportFormat,
-    GitOpsAppSummary, HelmReleaseDetail, HelmReleaseSummary, LogChunk, LogStreamId, LogTarget,
-    MetricUnit, MetricsSeries, ObjectKey, PlatformProfile, PortForwardId, PortForwardSpec,
-    PortForwardState, PortForwardStatus, PortForwardTarget, ResourceKindRef, ResourceRecord,
-    SecurityReportSummary, TerminalSessionId, TerminalSize, TerminalTarget,
+    ClusterConnectionState, ClusterId, ClusterSnapshot, CoreCommand, CoreEvent, DaemonStatusInfo,
+    ExportFormat, GitOpsAppSummary, HelmReleaseDetail, HelmReleaseSummary, LogChunk, LogStreamId,
+    LogTarget, MetricUnit, MetricsSeries, ObjectKey, PlatformProfile, PortForwardId,
+    PortForwardSpec, PortForwardState, PortForwardStatus, PortForwardTarget, ResourceKindRef,
+    ResourceRecord, SecurityReportSummary, TerminalSessionId, TerminalSize, TerminalTarget,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -61,6 +61,7 @@ use crate::updater::UpdateEngine;
 
 type HelmCacheKey = (String, String, u32);
 type ScopedCancelEntry = (u64, Option<ClusterId>, CancellationToken);
+type EventObserverCallback = Arc<dyn Fn(&CoreEvent) + Send + Sync>;
 
 struct DebugPodCleanup {
     gen_id: u64,
@@ -104,6 +105,9 @@ pub struct RealCoreBackend {
     pf_gen_seq: AtomicU64,
     pf_cancels: Arc<RwLock<BTreeMap<PortForwardId, ActivePortForwardEntry>>>,
     pf_statuses: Arc<RwLock<BTreeMap<PortForwardId, PortForwardStatus>>>,
+    pf_root_cancel: CancellationToken,
+    daemon_mode: AtomicBool,
+    event_observer: Arc<RwLock<Option<EventObserverCallback>>>,
     term_gen_seq: AtomicU64,
     term_cancels: RwLock<BTreeMap<TerminalSessionId, ScopedCancelEntry>>,
     debug_pods: RwLock<BTreeMap<TerminalSessionId, DebugPodCleanup>>,
@@ -112,6 +116,7 @@ pub struct RealCoreBackend {
 
 impl Drop for RealCoreBackend {
     fn drop(&mut self) {
+        self.pf_root_cancel.cancel();
         if let Ok(mut guard) = self.kubeconfig_watcher.write()
             && let Some((_, tok)) = guard.take()
         {
@@ -146,6 +151,38 @@ impl RealCoreBackend {
     pub fn new() -> Result<Self, AppError> {
         let paths = StandardPaths::resolve()?;
         Self::new_with_paths(paths, Arc::new(OsKeychainBackend))
+    }
+
+    /// Creates a live backend pre-configured for User-Space Daemon mode (`F-19`), decoupling
+    /// port-forward lifetimes onto daemon shutdown instead of per-client RPC channels.
+    pub fn new_for_daemon() -> Result<Self, AppError> {
+        Ok(Self::new()?.with_daemon_mode(true))
+    }
+
+    /// Enables or disables User-Space Daemon lifetime semantics on this backend.
+    #[must_use]
+    pub fn with_daemon_mode(self, enabled: bool) -> Self {
+        self.daemon_mode.store(enabled, Ordering::SeqCst);
+        self
+    }
+
+    /// Toggles User-Space Daemon lifetime semantics (detached port-forward ownership).
+    pub fn set_daemon_mode(&self, enabled: bool) {
+        self.daemon_mode.store(enabled, Ordering::SeqCst);
+    }
+
+    /// Returns `true` when running inside a shared User-Space Daemon (`F-19`).
+    #[must_use]
+    pub fn is_daemon_mode(&self) -> bool {
+        self.daemon_mode.load(Ordering::SeqCst)
+    }
+
+    /// Installs or clears a background event observer hook (used by `DaemonServer` to bridge
+    /// detached port-forward lifecycle updates into `DaemonEventBus`).
+    pub fn set_event_observer(&self, observer: Option<EventObserverCallback>) {
+        if let Ok(mut guard) = self.event_observer.write() {
+            *guard = observer;
+        }
     }
 
     /// Creates a live backend bound to explicit hermetic `paths` and a custom [`KeychainBackend`].
@@ -187,6 +224,9 @@ impl RealCoreBackend {
             pf_gen_seq: AtomicU64::new(0),
             pf_cancels: Arc::new(RwLock::new(BTreeMap::new())),
             pf_statuses: Arc::new(RwLock::new(BTreeMap::new())),
+            pf_root_cancel: CancellationToken::new(),
+            daemon_mode: AtomicBool::new(false),
+            event_observer: Arc::new(RwLock::new(None)),
             term_gen_seq: AtomicU64::new(0),
             term_cancels: RwLock::new(BTreeMap::new()),
             debug_pods: RwLock::new(BTreeMap::new()),
@@ -210,8 +250,95 @@ impl RealCoreBackend {
             .unwrap_or_default()
     }
 
-    pub(crate) fn connected_cluster_count(&self) -> usize {
+    /// Returns the number of currently connected clusters tracked in this backend.
+    #[must_use]
+    pub fn connected_cluster_count(&self) -> usize {
         self.connected_clusters.read().ok().map_or(0, |g| g.len())
+    }
+
+    /// Returns the number of active local Port-Forward tunnels hosted by this backend.
+    #[must_use]
+    pub fn active_port_forward_count(&self) -> usize {
+        self.pf_cancels.read().ok().map_or(0, |g| g.len())
+    }
+
+    /// Returns a snapshot of all active Port-Forward status records.
+    #[must_use]
+    pub fn active_port_forwards(&self) -> Vec<PortForwardStatus> {
+        self.pf_statuses
+            .read()
+            .ok()
+            .map(|g| g.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Returns the number of connected cluster sessions currently running an SSH bastion tunnel.
+    #[must_use]
+    pub fn active_ssh_tunnel_count(&self) -> usize {
+        let cids: Vec<ClusterId> = self
+            .connected_clusters
+            .read()
+            .ok()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        cids.iter()
+            .filter(|cid| {
+                self.pool
+                    .session(cid)
+                    .is_ok_and(|sess| sess.has_active_ssh_tunnel())
+            })
+            .count()
+    }
+
+    /// Returns the number of currently active terminal sessions hosted by this backend.
+    #[must_use]
+    pub fn active_terminal_count(&self) -> usize {
+        self.term_cancels.read().ok().map_or(0, |g| g.len())
+    }
+
+    /// Returns `true` when the opt-in localhost read-only MCP server is currently listening.
+    #[must_use]
+    pub fn is_mcp_running(&self) -> bool {
+        self.mcp_server.status().running
+    }
+
+    /// Returns `(connected_clusters, active_port_forwards, active_ssh_tunnels, mcp_running)`
+    /// for lightweight O(1) `DaemonStatusInfo` telemetry snapshots (`F-19`).
+    #[must_use]
+    pub fn daemon_runtime_metrics(&self) -> (usize, usize, usize, bool) {
+        (
+            self.connected_cluster_count(),
+            self.active_port_forward_count(),
+            self.active_ssh_tunnel_count(),
+            self.is_mcp_running(),
+        )
+    }
+
+    fn standalone_daemon_status(&self) -> DaemonStatusInfo {
+        let (connected_clusters, active_port_forwards, active_ssh_tunnels, mcp_running) =
+            self.daemon_runtime_metrics();
+        let cfg = self.config();
+        DaemonStatusInfo {
+            running: false,
+            pid: None,
+            protocol_version: crate::daemon::DAEMON_PROTOCOL_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_id: crate::daemon::build_id().to_owned(),
+            endpoint: self
+                .paths
+                .daemon_socket_path()
+                .to_string_lossy()
+                .into_owned(),
+            uptime_secs: 0,
+            connected_clients: 0,
+            connected_clusters,
+            active_port_forwards,
+            active_ssh_tunnels,
+            mcp_running,
+            keep_alive_on_gui_close: cfg.daemon_keep_alive_on_close,
+            active_commands: 0,
+            active_terminals: self.active_terminal_count(),
+        }
     }
 
     pub(crate) fn snapshot_shard(
@@ -2538,7 +2665,12 @@ impl RealCoreBackend {
             CoreCommand::StartPortForward(spec) => {
                 let pf_id = spec.id.clone();
                 let pf_gen = self.pf_gen_seq.fetch_add(1, Ordering::AcqRel) + 1;
-                let pf_cancel = cancel.child_token();
+                let daemon_detached = self.is_daemon_mode();
+                let pf_cancel = if daemon_detached {
+                    self.pf_root_cancel.child_token()
+                } else {
+                    cancel.child_token()
+                };
                 if let Ok(mut guard) = self.pf_cancels.write()
                     && let Some(prev) = guard.insert(
                         pf_id.clone(),
@@ -2565,9 +2697,26 @@ impl RealCoreBackend {
                     }
                     return Err(err);
                 }
+                // In daemon mode, emit the initial bound PortForwardStatus synchronously onto
+                // `events` before `StartPortForward` completes `CommandDone`, then keep the
+                // background monitor alive across client disconnect/reconnect via `event_observer`.
+                if daemon_detached
+                    && let Ok(Some(initial_status)) =
+                        tokio::time::timeout(Duration::from_millis(50), pf_rx.recv()).await
+                {
+                    if let Ok(mut g) = self.pf_statuses.write() {
+                        g.insert(pf_id.clone(), initial_status.clone());
+                    }
+                    drop(
+                        events
+                            .send(CoreEvent::PortForwardUpdated(initial_status))
+                            .await,
+                    );
+                }
                 let ev_tx = events.clone();
                 let pf_cancels_bg = Arc::clone(&self.pf_cancels);
                 let pf_statuses_bg = Arc::clone(&self.pf_statuses);
+                let observer_bg = Arc::clone(&self.event_observer);
                 let pf_id_bg = pf_id.clone();
                 tokio::spawn(async move {
                     loop {
@@ -2579,13 +2728,22 @@ impl RealCoreBackend {
                                 if let Ok(mut g) = pf_statuses_bg.write() {
                                     g.insert(pf_id_bg.clone(), status.clone());
                                 }
-                                let sent = tokio::select! {
-                                    biased;
-                                    () = pf_cancel.cancelled() => false,
-                                    res = ev_tx.send(CoreEvent::PortForwardUpdated(status)) => res.is_ok(),
-                                };
-                                if !sent {
-                                    break;
+                                let ev = CoreEvent::PortForwardUpdated(status);
+                                if daemon_detached {
+                                    if let Ok(obs_guard) = observer_bg.read()
+                                        && let Some(obs) = obs_guard.as_ref()
+                                    {
+                                        obs(&ev);
+                                    }
+                                } else {
+                                    let sent = tokio::select! {
+                                        biased;
+                                        () = pf_cancel.cancelled() => false,
+                                        res = ev_tx.send(ev) => res.is_ok(),
+                                    };
+                                    if !sent {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -3571,11 +3729,55 @@ impl RealCoreBackend {
             }
             CoreCommand::OpenAppLogFile => self.handle_open_app_log_file().await,
 
-            // --- F-19 User-Space Daemon & F-20 Global P0 Stubs (implemented in Wave 2/3) ---
-            CoreCommand::GetDaemonStatus
-            | CoreCommand::StopDaemon
-            | CoreCommand::RestartDaemon
-            | CoreCommand::ComputeYamlBlame { .. }
+            // --- F-19 User-Space Daemon Local Fallback Handlers ---
+            CoreCommand::GetDaemonStatus => {
+                drop(
+                    events
+                        .send(CoreEvent::DaemonStatusUpdated(
+                            self.standalone_daemon_status(),
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::StopDaemon => {
+                drop(
+                    events
+                        .send(CoreEvent::DaemonStatusUpdated(
+                            self.standalone_daemon_status(),
+                        ))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::WarningToast(
+                            "Running in standalone mode; no background daemon to stop.".to_owned(),
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::RestartDaemon => {
+                drop(
+                    events
+                        .send(CoreEvent::DaemonStatusUpdated(
+                            self.standalone_daemon_status(),
+                        ))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::WarningToast(
+                            "Running in standalone mode; daemon restart requires daemon mode."
+                                .to_owned(),
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+
+            // --- F-20 Global P0 Stubs (implemented in Wave 3) ---
+            CoreCommand::ComputeYamlBlame { .. }
             | CoreCommand::ScanOrphanedResources { .. }
             | CoreCommand::DeleteOrphanedResources { .. }
             | CoreCommand::InspectPolicyReports { .. }
@@ -3651,6 +3853,7 @@ impl CoreBackend for RealCoreBackend {
         for sid in &log_ids {
             self.logs.remove_stream(sid);
         }
+        self.pf_root_cancel.cancel();
         if let Ok(mut guard) = self.pf_cancels.write() {
             for (_, entry) in std::mem::take(&mut *guard) {
                 entry.cancel.cancel();

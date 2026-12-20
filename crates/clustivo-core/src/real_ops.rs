@@ -2643,6 +2643,9 @@ impl RealCoreBackend {
             CoreCommand::StartMcpServer
             | CoreCommand::StopMcpServer
             | CoreCommand::McpServerStatus => (AppErrorSource::Mcp, "clustivo_core::mcp"),
+            CoreCommand::GetDaemonStatus | CoreCommand::StopDaemon | CoreCommand::RestartDaemon => {
+                (AppErrorSource::Core, "clustivo_core::daemon")
+            }
             CoreCommand::ListAiAgents
             | CoreCommand::SendAiPrompt { .. }
             | CoreCommand::ApproveAiAction { .. }

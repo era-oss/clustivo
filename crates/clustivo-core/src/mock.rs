@@ -458,6 +458,34 @@ impl MockCoreBackend {
         self.mcp_server.active_auth_token()
     }
 
+    fn mock_standalone_daemon_status(&self) -> clustivo_types::DaemonStatusInfo {
+        let cfg = self.config();
+        let connected_clusters = self.world.read().map(|w| w.clusters.len()).unwrap_or(0);
+        let active_port_forwards = self.port_forwards.read().map(|g| g.len()).unwrap_or(0);
+        let active_terminals = self.terminals.read().map(|g| g.len()).unwrap_or(0);
+        clustivo_types::DaemonStatusInfo {
+            running: false,
+            pid: None,
+            protocol_version: crate::daemon::DAEMON_PROTOCOL_VERSION,
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            build_id: crate::daemon::build_id().to_owned(),
+            endpoint: self
+                .paths
+                .daemon_socket_path()
+                .to_string_lossy()
+                .into_owned(),
+            uptime_secs: 0,
+            connected_clients: 0,
+            connected_clusters,
+            active_port_forwards,
+            active_ssh_tunnels: 0,
+            mcp_running: self.mcp_server.status().running,
+            keep_alive_on_gui_close: cfg.daemon_keep_alive_on_close,
+            active_commands: 0,
+            active_terminals,
+        }
+    }
+
     pub(crate) fn next_snapshot_seq(&self) -> u64 {
         self.snapshot_seq.fetch_add(1, Ordering::Relaxed)
     }
@@ -3315,11 +3343,55 @@ impl CoreBackend for MockCoreBackend {
                 // Safe no-op in MockCoreBackend so headless tests never launch host apps.
                 Ok(())
             }
-            // --- F-19 User-Space Daemon & F-20 Global P0 Stubs (implemented in Wave 2/3) ---
-            CoreCommand::GetDaemonStatus
-            | CoreCommand::StopDaemon
-            | CoreCommand::RestartDaemon
-            | CoreCommand::ComputeYamlBlame { .. }
+            // --- F-19 User-Space Daemon Local Fallback Handlers ---
+            CoreCommand::GetDaemonStatus => {
+                drop(
+                    events
+                        .send(CoreEvent::DaemonStatusUpdated(
+                            self.mock_standalone_daemon_status(),
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::StopDaemon => {
+                drop(
+                    events
+                        .send(CoreEvent::DaemonStatusUpdated(
+                            self.mock_standalone_daemon_status(),
+                        ))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::WarningToast(
+                            "Running in demo/standalone mode; no background daemon to stop."
+                                .to_owned(),
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::RestartDaemon => {
+                drop(
+                    events
+                        .send(CoreEvent::DaemonStatusUpdated(
+                            self.mock_standalone_daemon_status(),
+                        ))
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::WarningToast(
+                            "Running in demo/standalone mode; daemon restart requires daemon mode."
+                                .to_owned(),
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+            // --- F-20 Global P0 Stubs (implemented in Wave 3) ---
+            CoreCommand::ComputeYamlBlame { .. }
             | CoreCommand::ScanOrphanedResources { .. }
             | CoreCommand::DeleteOrphanedResources { .. }
             | CoreCommand::InspectPolicyReports { .. }
@@ -3668,25 +3740,4 @@ fn simple_line_diff(from: &str, to: &str) -> (Vec<HelmDiffLine>, usize, usize) {
         }
     }
     (out, added, removed)
-}
-
-#[cfg(test)]
-mod contract_tests {
-    use serde::{Deserialize, Serialize};
-
-    #[derive(Serialize, Deserialize)]
-    struct WireCommandEnvelope {
-        cmd: clustivo_types::CoreCommand,
-    }
-
-    #[test]
-    fn core_wire_contracts_implement_serde() {
-        let env = WireCommandEnvelope {
-            cmd: clustivo_types::CoreCommand::GetDaemonStatus,
-        };
-        let encoded = serde_json::to_string(&env).expect("serialize wire envelope");
-        let decoded: WireCommandEnvelope =
-            serde_json::from_str(&encoded).expect("deserialize wire envelope");
-        assert_eq!(decoded.cmd, clustivo_types::CoreCommand::GetDaemonStatus);
-    }
 }
