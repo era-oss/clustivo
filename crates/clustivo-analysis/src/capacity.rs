@@ -2,15 +2,16 @@
 //! namespace rollups, and local-first rightsizing recommendations with VPA correlation,
 //! PDB/single-replica guardrails, PR-ready strategic-merge patches, and configurable pricing.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use clustivo_types::{
-    CapacityRow, CapacityRowLevel, ClusterSnapshot, CpuMillicores, MemoryBytes, ResourceRecord,
+    CapacityRow, CapacityRowLevel, ClusterSnapshot, CpuMillicores, KubeletNodeStats,
+    KubeletVolumeStat, MemoryBytes, MetricsSourceKind, PvcDiskUsageRow, ResourceRecord,
 };
 pub use clustivo_types::{LocalPricingConfig, RightsizingKind, RightsizingRecommendation};
 use serde_json::Value;
 
-use crate::helpers::{json_at, resources_of_kind};
+use crate::helpers::{json_at, json_bool, json_str, resources_of_kind};
 use crate::node_topology::{detect_node_pool, extract_node_allocatable, extract_pod_gpu_request};
 use crate::rightsizing::{
     assess_workload_reliability, generate_rightsizing_patch_yaml, index_vpas,
@@ -804,4 +805,283 @@ fn parse_res_mem(val: &Value, path: &[&str]) -> u64 {
         .and_then(Value::as_str)
         .and_then(|s| MemoryBytes::parse_k8s(s).ok())
         .map_or(0, MemoryBytes::as_bytes)
+}
+
+/// Joins PersistentVolumeClaims, PersistentVolumes, StorageClasses (`allowVolumeExpansion`,
+/// `volumeAttributesClassName`), mounted Pods, Nodes, kubelet `stats/summary` volume metrics,
+/// and Prometheus `kubelet_volume_stats_*` fallback metrics into a `df-pv` utilization table
+/// sorted by `used_percent DESC` (unknown last) (`F-20.7`).
+///
+/// Each tuple in `prom_volume_bytes` is
+/// `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)` where
+/// `inodes_used_percent` is `0.0..=100.0`.
+#[must_use]
+pub fn compute_pvc_disk_usage(
+    snapshot: &ClusterSnapshot,
+    kubelet_stats: &[KubeletNodeStats],
+    prom_volume_bytes: &[(String, String, u64, u64, Option<f64>)],
+) -> Vec<PvcDiskUsageRow> {
+    // 1. Index StorageClasses by name -> allowVolumeExpansion
+    let mut sc_allow_expansion: HashMap<String, bool> = HashMap::new();
+    for sc in resources_of_kind(snapshot, "StorageClass") {
+        let allow = sc
+            .summary_json
+            .as_ref()
+            .and_then(|j| json_bool(j, &["allowVolumeExpansion"]))
+            .unwrap_or(false);
+        sc_allow_expansion.insert(sc.key.name.clone(), allow);
+    }
+
+    // 2. Index PersistentVolumes by PV name AND by claimRef (ns, pvc_name)
+    let mut pv_by_name: HashMap<String, &ResourceRecord> = HashMap::new();
+    let mut pv_by_claim: HashMap<(String, String), &ResourceRecord> = HashMap::new();
+    for pv in resources_of_kind(snapshot, "PersistentVolume") {
+        pv_by_name.insert(pv.key.name.clone(), pv);
+        if let Some(j) = pv.summary_json.as_ref()
+            && let Some(c_ns) = json_str(j, &["spec", "claimRef", "namespace"])
+            && let Some(c_name) = json_str(j, &["spec", "claimRef", "name"])
+        {
+            pv_by_claim.insert((c_ns.to_owned(), c_name.to_owned()), pv);
+        }
+    }
+
+    // 3. Index mounted Pods by (ns, pvc_name) -> (pod_name, node_name)
+    // Prefer Running pods over completed/pending pods when multiple pods reference a RWX PVC.
+    let mut mount_by_pvc: HashMap<(String, String), (String, Option<String>, bool)> =
+        HashMap::new();
+    for pod in resources_of_kind(snapshot, "Pod") {
+        let ns = pod
+            .key
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let Some(volumes) = pod
+            .summary_json
+            .as_ref()
+            .and_then(|j| json_at(j, &["spec", "volumes"]))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        let node_name = pod.node_name.clone().or_else(|| {
+            pod.summary_json
+                .as_ref()
+                .and_then(|j| json_str(j, &["spec", "nodeName"]))
+                .map(str::to_owned)
+        });
+        let is_running = pod.status_phase.eq_ignore_ascii_case("Running");
+
+        for vol in volumes {
+            if let Some(claim) = json_str(vol, &["persistentVolumeClaim", "claimName"]) {
+                let key = (ns.clone(), claim.to_owned());
+                let replace = mount_by_pvc
+                    .get(&key)
+                    .is_none_or(|(_, _, prev_running)| is_running && !*prev_running);
+                if replace {
+                    mount_by_pvc.insert(key, (pod.key.name.clone(), node_name.clone(), is_running));
+                }
+            }
+        }
+    }
+
+    // 4. Index kubelet volume stats by (ns, pvc_name) -> (node_name, &KubeletVolumeStat)
+    let mut kubelet_by_pvc: HashMap<(String, String), (&str, &KubeletVolumeStat)> = HashMap::new();
+    for node_stat in kubelet_stats {
+        for vol in &node_stat.volumes {
+            kubelet_by_pvc
+                .entry((vol.namespace.clone(), vol.pvc_name.clone()))
+                .or_insert((node_stat.node_name.as_str(), vol));
+        }
+    }
+
+    // 5. Index Prometheus fallback stats by (ns, pvc_name)
+    let mut prom_by_pvc: HashMap<(String, String), (u64, u64, Option<f64>)> = HashMap::new();
+    for (ns, pvc_name, cap_bytes, used_bytes, inodes_pct) in prom_volume_bytes {
+        prom_by_pvc.insert(
+            (ns.clone(), pvc_name.clone()),
+            (*cap_bytes, *used_bytes, *inodes_pct),
+        );
+    }
+
+    let mut rows: Vec<PvcDiskUsageRow> = Vec::new();
+    for pvc in resources_of_kind(snapshot, "PersistentVolumeClaim") {
+        let ns = pvc
+            .key
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "default".to_owned());
+        let lookup_key = (ns.clone(), pvc.key.name.clone());
+        let pvc_json = pvc.summary_json.as_ref();
+
+        let volume_name = pvc_json
+            .and_then(|j| json_str(j, &["spec", "volumeName"]))
+            .map(str::to_owned);
+        let pv = volume_name
+            .as_deref()
+            .and_then(|vn| pv_by_name.get(vn).copied())
+            .or_else(|| pv_by_claim.get(&lookup_key).copied());
+
+        let storage_class = pvc_json
+            .and_then(|j| json_str(j, &["spec", "storageClassName"]))
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                pv.and_then(|r| r.summary_json.as_ref())
+                    .and_then(|j| json_str(j, &["spec", "storageClassName"]))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+
+        let volume_attributes_class = pvc_json
+            .and_then(|j| {
+                json_str(j, &["status", "currentVolumeAttributesClassName"])
+                    .or_else(|| json_str(j, &["spec", "volumeAttributesClassName"]))
+            })
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                pv.and_then(|r| r.summary_json.as_ref())
+                    .and_then(|j| json_str(j, &["spec", "volumeAttributesClassName"]))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+
+        let allow_expansion = storage_class
+            .as_deref()
+            .and_then(|sc| sc_allow_expansion.get(sc).copied())
+            .unwrap_or(false);
+
+        let spec_capacity_bytes = pvc_json
+            .and_then(|j| {
+                json_str(j, &["status", "capacity", "storage"])
+                    .or_else(|| json_str(j, &["spec", "resources", "requests", "storage"]))
+            })
+            .and_then(|s| MemoryBytes::parse_k8s(s).ok())
+            .map(MemoryBytes::as_bytes)
+            .or_else(|| {
+                pv.and_then(|r| r.summary_json.as_ref())
+                    .and_then(|j| json_str(j, &["spec", "capacity", "storage"]))
+                    .and_then(|s| MemoryBytes::parse_k8s(s).ok())
+                    .map(MemoryBytes::as_bytes)
+            })
+            .unwrap_or(0);
+
+        let (mut pod_name, mut node_name) = mount_by_pvc
+            .get(&lookup_key)
+            .map(|(p, n, _)| (Some(p.clone()), n.clone()))
+            .unwrap_or((None, None));
+
+        let (
+            capacity_bytes,
+            used_bytes,
+            available_bytes,
+            used_percent,
+            inodes_used_percent,
+            source,
+            note,
+        ) = if let Some((k_node, k_vol)) = kubelet_by_pvc.get(&lookup_key) {
+            if pod_name.is_none() && !k_vol.pod_name.is_empty() {
+                pod_name = Some(k_vol.pod_name.clone());
+            }
+            if node_name.is_none() && !k_node.is_empty() {
+                node_name = Some((*k_node).to_owned());
+            }
+            let cap = if k_vol.capacity_bytes > 0 {
+                k_vol.capacity_bytes
+            } else {
+                spec_capacity_bytes
+            };
+            let avail = if k_vol.available_bytes > 0 || k_vol.used_bytes >= cap {
+                k_vol.available_bytes
+            } else {
+                cap.saturating_sub(k_vol.used_bytes)
+            };
+            let pct = (cap > 0)
+                .then(|| ((k_vol.used_bytes as f64 / cap as f64) * 100.0).clamp(0.0, 100.0));
+            let inodes_pct = match (k_vol.inodes_used, k_vol.inodes_total) {
+                (Some(u), Some(t)) if t > 0 => {
+                    Some(((u as f64 / t as f64) * 100.0).clamp(0.0, 100.0))
+                }
+                _ => None,
+            };
+            (
+                cap,
+                Some(k_vol.used_bytes),
+                Some(avail),
+                pct,
+                inodes_pct,
+                MetricsSourceKind::MetricsServer,
+                None,
+            )
+        } else if let Some(&(p_cap, p_used, p_inodes)) = prom_by_pvc.get(&lookup_key) {
+            let cap = if p_cap > 0 {
+                p_cap
+            } else {
+                spec_capacity_bytes
+            };
+            let avail = cap.saturating_sub(p_used);
+            let pct = (cap > 0).then(|| ((p_used as f64 / cap as f64) * 100.0).clamp(0.0, 100.0));
+            let inodes_pct = p_inodes
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(0.0, 100.0));
+            (
+                cap,
+                Some(p_used),
+                Some(avail),
+                pct,
+                inodes_pct,
+                MetricsSourceKind::PrometheusProxy,
+                None,
+            )
+        } else {
+            let note_msg = if pod_name.is_none() {
+                "PVC is not mounted by any Pod".to_owned()
+            } else {
+                "Volume usage metrics unavailable (requires kubelet nodes/proxy RBAC or Prometheus)"
+                    .to_owned()
+            };
+            (
+                spec_capacity_bytes,
+                None,
+                None,
+                None,
+                None,
+                MetricsSourceKind::RequestsLimits,
+                Some(note_msg),
+            )
+        };
+
+        rows.push(PvcDiskUsageRow {
+            pvc_key: pvc.key.clone(),
+            pod_name,
+            node_name,
+            storage_class,
+            volume_attributes_class,
+            allow_expansion,
+            capacity_bytes,
+            used_bytes,
+            available_bytes,
+            used_percent,
+            inodes_used_percent,
+            source,
+            note,
+        });
+    }
+
+    // Sort by used_percent DESC (unknown/NaN last), then capacity_bytes DESC, then ns/name ASC.
+    rows.sort_by(|a, b| {
+        let pa = a.used_percent.filter(|v| v.is_finite());
+        let pb = b.used_percent.filter(|v| v.is_finite());
+        match (pa, pb) {
+            (Some(va), Some(vb)) => vb.partial_cmp(&va).unwrap_or(std::cmp::Ordering::Equal),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => std::cmp::Ordering::Equal,
+        }
+        .then_with(|| b.capacity_bytes.cmp(&a.capacity_bytes))
+        .then_with(|| a.pvc_key.namespace.cmp(&b.pvc_key.namespace))
+        .then_with(|| a.pvc_key.name.cmp(&b.pvc_key.name))
+    });
+
+    rows
 }

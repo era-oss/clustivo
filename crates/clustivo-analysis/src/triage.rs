@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, HashSet};
 
 use clustivo_types::{
-    DerivedPodHealth, HealthLevel, PodStateBreakdown, PodTriageCard, PodTriageCause,
-    ResourceRecord, WorkloadDerivedStatus,
+    ContainerRoleKind, DerivedPodHealth, HealthLevel, PodStateBreakdown, PodTriageCard,
+    PodTriageCause, ResourceRecord, WorkloadDerivedStatus,
 };
 use serde_json::Value;
 
@@ -24,6 +24,29 @@ pub struct RestartAnomaly {
     pub summary: String,
 }
 
+/// Classifies a container's lifecycle role within a Pod (`F-20.5`).
+///
+/// Kubernetes 1.33+ GA native sidecars are declared in `spec.initContainers` with
+/// `restartPolicy: "Always"`.
+#[must_use]
+pub fn classify_container_role(
+    is_init: bool,
+    restart_policy: Option<&str>,
+    is_ephemeral: bool,
+) -> ContainerRoleKind {
+    if is_ephemeral {
+        ContainerRoleKind::Ephemeral
+    } else if is_init {
+        if restart_policy.is_some_and(|p| p.eq_ignore_ascii_case("Always")) {
+            ContainerRoleKind::Sidecar
+        } else {
+            ContainerRoleKind::Init
+        }
+    } else {
+        ContainerRoleKind::Main
+    }
+}
+
 /// Computes severity rank for pod/container state strings (higher = worse).
 fn state_severity_rank(state: &str) -> (u8, HealthLevel) {
     match state {
@@ -35,12 +58,15 @@ fn state_severity_rank(state: &str) -> (u8, HealthLevel) {
         }
         "Evicted" => (82, HealthLevel::Error),
         "Error" | "Failed" | "Segfault" => (80, HealthLevel::Error),
+        "ResizeInfeasible" => (74, HealthLevel::Warning),
         "Unschedulable" => (70, HealthLevel::Pending),
         "Terminating" => (60, HealthLevel::Warning),
+        "ResizeDeferred" => (55, HealthLevel::Warning),
         "Init:Error" | "Init:CrashLoopBackOff" => (88, HealthLevel::Error),
         "Pending" => (50, HealthLevel::Pending),
         "ContainerCreating" | "PodInitializing" => (40, HealthLevel::Pending),
         "Unknown" => (35, HealthLevel::Unknown),
+        "ResizeInProgress" | "ResizeProposed" => (30, HealthLevel::Pending),
         "Running" => (10, HealthLevel::Healthy),
         "Completed" | "Succeeded" => (5, HealthLevel::Healthy),
         _ => (25, HealthLevel::Warning),
@@ -78,18 +104,53 @@ pub fn classify_pod_state(pod: &ResourceRecord) -> (String, HealthLevel) {
             }
         }
 
-        // Check PodScheduled condition for Unschedulable
+        // Check PodScheduled condition for Unschedulable and K8s 1.33-1.35 PodResize* conditions.
         if let Some(conds) = json_at(json, &["status", "conditions"]).and_then(Value::as_array) {
             for cond in conds {
-                if cond.get("type").and_then(Value::as_str) == Some("PodScheduled")
-                    && cond.get("status").and_then(Value::as_str) == Some("False")
-                    && cond.get("reason").and_then(Value::as_str) == Some("Unschedulable")
-                {
+                let c_type = cond.get("type").and_then(Value::as_str).unwrap_or("");
+                let c_status = cond.get("status").and_then(Value::as_str).unwrap_or("");
+                let c_reason = cond.get("reason").and_then(Value::as_str).unwrap_or("");
+                if c_type == "PodScheduled" && c_status == "False" && c_reason == "Unschedulable" {
                     let cand = state_severity_rank("Unschedulable");
                     if cand.0 > best_rank.0 {
                         best_state = "Unschedulable".to_owned();
                         best_rank = cand;
                     }
+                } else if c_type == "PodResizePending" && c_status == "True" {
+                    let resize_state = if c_reason.eq_ignore_ascii_case("Infeasible") {
+                        "ResizeInfeasible"
+                    } else {
+                        "ResizeDeferred"
+                    };
+                    let cand = state_severity_rank(resize_state);
+                    if cand.0 > best_rank.0 {
+                        best_state = resize_state.to_owned();
+                        best_rank = cand;
+                    }
+                } else if c_type == "PodResizeInProgress" && c_status == "True" {
+                    let cand = state_severity_rank("ResizeInProgress");
+                    if cand.0 > best_rank.0 {
+                        best_state = "ResizeInProgress".to_owned();
+                        best_rank = cand;
+                    }
+                }
+            }
+        }
+
+        // Check K8s 1.33-1.35 legacy/direct `status.resize` field.
+        if let Some(resize_val) = json_str(json, &["status", "resize"]) {
+            let mapped = match resize_val {
+                "Infeasible" => Some("ResizeInfeasible"),
+                "Deferred" => Some("ResizeDeferred"),
+                "InProgress" => Some("ResizeInProgress"),
+                "Proposed" => Some("ResizeProposed"),
+                _ => None,
+            };
+            if let Some(state_label) = mapped {
+                let cand = state_severity_rank(state_label);
+                if cand.0 > best_rank.0 {
+                    best_state = state_label.to_owned();
+                    best_rank = cand;
                 }
             }
         }
@@ -527,6 +588,11 @@ pub fn triage_pod_with_events(
                 }
             }
         }
+
+        // 3b. Kubernetes 1.33-1.35 In-Place Pod Vertical Resize diagnostics (`F-20.5`).
+        if let Some(card) = detect_pod_resize_triage(j) {
+            return Some(card);
+        }
     }
 
     // 4. Probe failure events
@@ -749,4 +815,108 @@ fn scheduling_suggestions(msg: &str) -> Vec<String> {
         suggestions.push("Inspect node allocatable capacity, taints, and Pod events".to_owned());
     }
     suggestions
+}
+
+/// Detects Kubernetes 1.33–1.35 in-place Pod vertical resize states (`status.resize` and
+/// `PodResizePending` / `PodResizeInProgress` conditions) and emits an actionable triage card
+/// (`F-20.5`).
+fn detect_pod_resize_triage(pod_json: &Value) -> Option<PodTriageCard> {
+    let mut resize_state: Option<String> = json_str(pod_json, &["status", "resize"])
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let mut condition_detail: Option<String> = None;
+
+    if let Some(conds) = json_at(pod_json, &["status", "conditions"]).and_then(Value::as_array) {
+        for cond in conds {
+            let c_type = cond.get("type").and_then(Value::as_str).unwrap_or("");
+            let c_status = cond.get("status").and_then(Value::as_str).unwrap_or("");
+            if c_status != "True" {
+                continue;
+            }
+            let c_reason = cond.get("reason").and_then(Value::as_str).unwrap_or("");
+            let c_msg = cond.get("message").and_then(Value::as_str).unwrap_or("");
+
+            if c_type == "PodResizePending" {
+                let effective = if c_reason.eq_ignore_ascii_case("Infeasible") {
+                    "Infeasible"
+                } else if c_reason.eq_ignore_ascii_case("Deferred") {
+                    "Deferred"
+                } else {
+                    resize_state.as_deref().unwrap_or("Deferred")
+                };
+                resize_state = Some(effective.to_owned());
+                if !c_msg.is_empty() {
+                    condition_detail = Some(c_msg.to_owned());
+                }
+            } else if c_type == "PodResizeInProgress" && resize_state.is_none() {
+                resize_state = Some("InProgress".to_owned());
+                if !c_msg.is_empty() {
+                    condition_detail = Some(c_msg.to_owned());
+                }
+            }
+        }
+    }
+
+    let state = resize_state?;
+    match state.as_str() {
+        "Infeasible" => Some(PodTriageCard {
+            cause: PodTriageCause::Unschedulable,
+            headline: "In-place Pod resize Infeasible".to_owned(),
+            explanation: condition_detail.unwrap_or_else(|| {
+                "Kubelet rejected the requested in-place vertical resize as infeasible on the current node (requested CPU/memory exceeds node capacity or QoS constraints).".to_owned()
+            }),
+            exit_code: None,
+            container_name: None,
+            suggested_actions: vec![
+                "Lower target CPU/memory requests to fit within the node's allocatable capacity"
+                    .to_owned(),
+                "Check PodResizePending condition message and node allocatable resources"
+                    .to_owned(),
+                "Recreate the Pod so the scheduler can place it onto a larger node".to_owned(),
+            ],
+        }),
+        "Deferred" => Some(PodTriageCard {
+            cause: PodTriageCause::Unschedulable,
+            headline: "In-place Pod resize Deferred".to_owned(),
+            explanation: condition_detail.unwrap_or_else(|| {
+                "In-place vertical resize is temporarily deferred because the node lacks free headroom right now; kubelet will retry automatically.".to_owned()
+            }),
+            exit_code: None,
+            container_name: None,
+            suggested_actions: vec![
+                "Monitor node free CPU/memory until headroom becomes available".to_owned(),
+                "Evict lower-priority Pods or reduce requested target if resize stays Deferred"
+                    .to_owned(),
+            ],
+        }),
+        "InProgress" => Some(PodTriageCard {
+            cause: PodTriageCause::Healthy,
+            headline: "In-place Pod resize InProgress".to_owned(),
+            explanation: condition_detail.unwrap_or_else(|| {
+                "Kubelet is actively applying the new container CPU/memory allocations in place."
+                    .to_owned()
+            }),
+            exit_code: None,
+            container_name: None,
+            suggested_actions: vec![
+                "Watch status.containerStatuses[].resources and PodResizeInProgress condition"
+                    .to_owned(),
+            ],
+        }),
+        "Proposed" => Some(PodTriageCard {
+            cause: PodTriageCause::Healthy,
+            headline: "In-place Pod resize Proposed".to_owned(),
+            explanation: condition_detail.unwrap_or_else(|| {
+                "API server recorded a proposed in-place resource resize awaiting kubelet admission."
+                    .to_owned()
+            }),
+            exit_code: None,
+            container_name: None,
+            suggested_actions: vec![
+                "Wait for kubelet to transition status.resize to InProgress or inspect node health"
+                    .to_owned(),
+            ],
+        }),
+        _ => None,
+    }
 }

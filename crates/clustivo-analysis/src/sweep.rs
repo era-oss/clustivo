@@ -5,15 +5,19 @@ use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use clustivo_types::{
-    ClusterSnapshot, JsonPathQueryResult, JsonPathQueryRow, ResourceRecord, SweepAllFilter,
-    SweepAllResult,
+    ClusterSnapshot, ColumnFilterExpr, GlobalSearchHit, GlobalSearchQuery, JsonPathQueryResult,
+    JsonPathQueryRow, ResourceRecord, SweepAllFilter, SweepAllResult,
 };
 use serde_json::{Map, Value, json};
 
-use crate::helpers::{all_resources, json_str, parse_rfc3339_epoch_ms, resources_of_kind};
+use crate::helpers::{
+    all_resources, extract_pod_spec, json_at, json_str, parse_rfc3339_epoch_ms, resources_of_kind,
+};
 
 /// Default record ceiling for `:all` exhaustive sweeps when caller does not specify a cap.
 pub const DEFAULT_SWEEP_MAX_RECORDS: usize = 50_000;
+/// Default maximum hit count for cross-cluster global search (`F-20.8`).
+pub const DEFAULT_GLOBAL_SEARCH_LIMIT: usize = 200;
 
 // =========================================================================
 // 1. Exhaustive `:all` (`ketall`) Cross-Kind Resource Sweep (F-03.6)
@@ -1181,4 +1185,299 @@ pub fn event_histogram_to_json(hist: &EventBurstHistogram) -> Value {
             "top_reasons": b.top_reasons,
         })).collect::<Vec<_>>(),
     })
+}
+
+// =========================================================================
+// 4. Cross-Cluster Global Search (F-20.8)
+// =========================================================================
+
+/// Searches across all provided [`ClusterSnapshot`]s and all cached resource kinds using
+/// [`ColumnFilterExpr`] + fast case-insensitive substring matching across name, namespace, kind,
+/// labels, annotations, container images, IPs, node, and status (`F-20.8`).
+///
+/// Results are deterministically ranked and bounded by `query.limit` (defaults to `200`).
+#[must_use]
+pub fn global_search_snapshots(
+    snapshots: &[&ClusterSnapshot],
+    query: &GlobalSearchQuery,
+) -> Vec<GlobalSearchHit> {
+    let trimmed = query.expr.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    let limit = if query.limit == 0 {
+        DEFAULT_GLOBAL_SEARCH_LIMIT
+    } else {
+        query.limit
+    };
+
+    let parsed = ColumnFilterExpr::parse(trimmed);
+    let mut scored_hits: Vec<(u8, GlobalSearchHit)> = Vec::new();
+
+    for snap in snapshots {
+        if !query.cluster_ids.is_empty() && !query.cluster_ids.iter().any(|c| c == &snap.cluster_id)
+        {
+            continue;
+        }
+        let now_ms = snap.captured_at_epoch_ms;
+
+        for rec in all_resources(snap) {
+            let matched_fields = match &parsed {
+                Ok(ColumnFilterExpr::MatchAll) => continue,
+                Ok(ColumnFilterExpr::FreeText {
+                    pattern,
+                    negated: false,
+                }) => match_record_substring(rec, pattern),
+                Ok(ColumnFilterExpr::Predicate { column, .. })
+                    if !is_known_filter_column(column) =>
+                {
+                    // Image tags (e.g. `acme/checkout:v4.2`) or `host:port` tokens parse as a
+                    // colon predicate against an unknown column; treat as fast substring search.
+                    match_record_substring(rec, trimmed)
+                }
+                Ok(expr) => {
+                    if let Some(chips) = expr.evaluate(rec, &[], now_ms) {
+                        let mut fields: Vec<String> =
+                            chips.into_iter().map(|(col, _)| col).collect();
+                        if fields.is_empty() {
+                            fields.push("expr".to_owned());
+                        }
+                        dedup_preserve_order(&mut fields);
+                        fields
+                    } else {
+                        Vec::new()
+                    }
+                }
+                Err(_) => {
+                    // Graceful fallback while typing partial filter/regex expressions.
+                    match_record_substring(rec, trimmed)
+                }
+            };
+
+            if matched_fields.is_empty() {
+                continue;
+            }
+
+            let rank = compute_hit_rank(rec, trimmed, &matched_fields);
+            scored_hits.push((
+                rank,
+                GlobalSearchHit {
+                    cluster_id: snap.cluster_id.clone(),
+                    key: rec.key.clone(),
+                    status: rec.status_phase.clone(),
+                    health: rec.health,
+                    matched_fields,
+                },
+            ));
+        }
+    }
+
+    // Sort best match rank first, then deterministically by cluster, kind, namespace, name.
+    scored_hits.sort_by(|(ra, ha), (rb, hb)| {
+        ra.cmp(rb)
+            .then_with(|| ha.cluster_id.cmp(&hb.cluster_id))
+            .then_with(|| ha.key.kind.kind.cmp(&hb.key.kind.kind))
+            .then_with(|| ha.key.namespace.cmp(&hb.key.namespace))
+            .then_with(|| ha.key.name.cmp(&hb.key.name))
+    });
+
+    scored_hits
+        .into_iter()
+        .take(limit)
+        .map(|(_, hit)| hit)
+        .collect()
+}
+
+fn match_record_substring(rec: &ResourceRecord, pattern: &str) -> Vec<String> {
+    let needle = pattern.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+
+    let mut fields = Vec::new();
+
+    if rec.key.name.to_ascii_lowercase().contains(&needle) {
+        fields.push("name".to_owned());
+    }
+    if rec
+        .key
+        .namespace
+        .as_deref()
+        .is_some_and(|ns| ns.to_ascii_lowercase().contains(&needle))
+    {
+        fields.push("namespace".to_owned());
+    }
+    if rec.key.kind.kind.to_ascii_lowercase().contains(&needle)
+        || rec.key.kind.plural.to_ascii_lowercase().contains(&needle)
+        || rec
+            .key
+            .kind
+            .short_names
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(&needle))
+    {
+        fields.push("kind".to_owned());
+    }
+    if rec.status_phase.to_ascii_lowercase().contains(&needle) {
+        fields.push("status".to_owned());
+    }
+    if rec
+        .node_name
+        .as_deref()
+        .is_some_and(|n| n.to_ascii_lowercase().contains(&needle))
+    {
+        fields.push("node".to_owned());
+    }
+    if record_matches_ip(rec, &needle) {
+        fields.push("ip".to_owned());
+    }
+    if rec.labels.iter().any(|(k, v)| {
+        k.to_ascii_lowercase().contains(&needle)
+            || v.to_ascii_lowercase().contains(&needle)
+            || format!("{k}={v}").to_ascii_lowercase().contains(&needle)
+    }) {
+        fields.push("labels".to_owned());
+    }
+    if rec.annotations.iter().any(|(k, v)| {
+        k.to_ascii_lowercase().contains(&needle) || v.to_ascii_lowercase().contains(&needle)
+    }) {
+        fields.push("annotations".to_owned());
+    }
+    if record_matches_image(rec, &needle) {
+        fields.push("image".to_owned());
+    }
+    if rec.extra_columns.iter().any(|(k, v)| {
+        k.to_ascii_lowercase().contains(&needle) || v.to_ascii_lowercase().contains(&needle)
+    }) {
+        fields.push("extra".to_owned());
+    }
+
+    fields
+}
+
+fn record_matches_ip(rec: &ResourceRecord, needle_lower: &str) -> bool {
+    if rec
+        .pod_ip
+        .as_deref()
+        .is_some_and(|ip| ip.to_ascii_lowercase().contains(needle_lower))
+    {
+        return true;
+    }
+    let Some(j) = rec.summary_json.as_ref() else {
+        return false;
+    };
+    for path in [
+        &["status", "podIP"][..],
+        &["status", "hostIP"][..],
+        &["spec", "clusterIP"][..],
+    ] {
+        if json_str(j, path).is_some_and(|s| s.to_ascii_lowercase().contains(needle_lower)) {
+            return true;
+        }
+    }
+    if let Some(arr) = json_at(j, &["spec", "externalIPs"]).and_then(Value::as_array)
+        && arr.iter().any(|v| {
+            v.as_str()
+                .is_some_and(|s| s.to_ascii_lowercase().contains(needle_lower))
+        })
+    {
+        return true;
+    }
+    if let Some(arr) = json_at(j, &["status", "loadBalancer", "ingress"]).and_then(Value::as_array)
+        && arr.iter().any(|v| {
+            v.get("ip")
+                .or_else(|| v.get("hostname"))
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.to_ascii_lowercase().contains(needle_lower))
+        })
+    {
+        return true;
+    }
+    if let Some(arr) = json_at(j, &["status", "addresses"]).and_then(Value::as_array)
+        && arr.iter().any(|v| {
+            v.get("address")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.to_ascii_lowercase().contains(needle_lower))
+        })
+    {
+        return true;
+    }
+    false
+}
+
+fn record_matches_image(rec: &ResourceRecord, needle_lower: &str) -> bool {
+    let Some(spec) = extract_pod_spec(rec) else {
+        return false;
+    };
+    for field in ["containers", "initContainers", "ephemeralContainers"] {
+        if let Some(arr) = spec.get(field).and_then(Value::as_array)
+            && arr.iter().any(|c| {
+                c.get("image")
+                    .and_then(Value::as_str)
+                    .is_some_and(|img| img.to_ascii_lowercase().contains(needle_lower))
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn compute_hit_rank(rec: &ResourceRecord, query: &str, matched_fields: &[String]) -> u8 {
+    let q = query.trim().to_ascii_lowercase();
+    if rec.key.name.eq_ignore_ascii_case(&q) {
+        return 0;
+    }
+    if matched_fields.iter().any(|f| f == "name") {
+        return 1;
+    }
+    if matched_fields.iter().any(|f| f == "image" || f == "ip") {
+        return 2;
+    }
+    if matched_fields.iter().any(|f| f == "labels" || f == "kind") {
+        return 3;
+    }
+    4
+}
+
+fn dedup_preserve_order(items: &mut Vec<String>) {
+    let mut seen: HashSet<String> = HashSet::new();
+    items.retain(|item| seen.insert(item.clone()));
+}
+
+fn is_known_filter_column(col: &str) -> bool {
+    matches!(
+        col.trim().to_ascii_lowercase().as_str(),
+        "name"
+            | "ns"
+            | "namespace"
+            | "phase"
+            | "status"
+            | "state"
+            | "restart"
+            | "restarts"
+            | "node"
+            | "nodename"
+            | "node_name"
+            | "ip"
+            | "podip"
+            | "pod_ip"
+            | "cpu"
+            | "cpu_usage"
+            | "mem"
+            | "memory"
+            | "mem_usage"
+            | "age"
+            | "created"
+            | "kind"
+            | "cluster"
+            | "health"
+            | "label"
+            | "labels"
+            | "annotation"
+            | "annotations"
+            | "image"
+            | "ready"
+    )
 }

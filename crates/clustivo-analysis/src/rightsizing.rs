@@ -3,8 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use clustivo_types::{ClusterSnapshot, CpuMillicores, DrainPdbRisk, MemoryBytes, ResourceRecord};
+use clustivo_types::{
+    ClusterSnapshot, ContainerRoleKind, CpuMillicores, DrainPdbRisk, MemoryBytes, PodResizeStatus,
+    ResourceRecord,
+};
 use serde_json::Value;
+
+pub use crate::triage::classify_container_role;
 
 use crate::helpers::{
     extract_workload_selector, is_platform_namespace, json_at, json_i64, json_str,
@@ -539,4 +544,112 @@ fn format_k8s_memory(bytes: u64) -> String {
     }
     let mib = bytes.div_ceil(MIB).max(1);
     format!("{mib}Mi")
+}
+
+/// Classifies every container (`initContainers`, `containers`, `ephemeralContainers`) on a Pod
+/// JSON object into `(container_name, ContainerRoleKind)`, distinguishing Kubernetes 1.33+ GA
+/// native sidecars (`initContainers` with `restartPolicy: "Always"`) (`F-20.5`).
+#[must_use]
+pub fn classify_pod_containers(pod_json: &Value) -> Vec<(String, ContainerRoleKind)> {
+    let mut out = Vec::new();
+    let Some(spec) = pod_json.get("spec") else {
+        return out;
+    };
+
+    if let Some(inits) = spec.get("initContainers").and_then(Value::as_array) {
+        for c in inits {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("init")
+                .to_owned();
+            let restart_policy = c.get("restartPolicy").and_then(Value::as_str);
+            out.push((name, classify_container_role(true, restart_policy, false)));
+        }
+    }
+    if let Some(containers) = spec.get("containers").and_then(Value::as_array) {
+        for c in containers {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("app")
+                .to_owned();
+            out.push((name, classify_container_role(false, None, false)));
+        }
+    }
+    if let Some(ephemerals) = spec.get("ephemeralContainers").and_then(Value::as_array) {
+        for c in ephemerals {
+            let name = c
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("debug")
+                .to_owned();
+            out.push((name, classify_container_role(false, None, true)));
+        }
+    }
+
+    out
+}
+
+/// Extracts Kubernetes 1.33–1.35 in-place Pod vertical resize status (`status.resize`,
+/// `allocatedResources`, and `PodResize*` conditions) from a Pod [`ResourceRecord`] (`F-20.5`).
+#[must_use]
+pub fn extract_pod_resize_status(pod: &ResourceRecord) -> Option<PodResizeStatus> {
+    let json = pod.summary_json.as_ref()?;
+    let status_resize = json_str(json, &["status", "resize"])
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let mut conditions = Vec::new();
+    if let Some(conds) = json_at(json, &["status", "conditions"]).and_then(Value::as_array) {
+        for cond in conds {
+            let c_type = cond.get("type").and_then(Value::as_str).unwrap_or("");
+            if c_type == "PodResizePending" || c_type == "PodResizeInProgress" {
+                let c_status = cond.get("status").and_then(Value::as_str).unwrap_or("");
+                let c_reason = cond.get("reason").and_then(Value::as_str).unwrap_or("");
+                let c_msg = cond.get("message").and_then(Value::as_str).unwrap_or("");
+                let mut entry = format!("{c_type}={c_status}");
+                if !c_reason.is_empty() {
+                    entry.push_str(&format!(" ({c_reason})"));
+                }
+                if !c_msg.is_empty() {
+                    entry.push_str(&format!(": {c_msg}"));
+                }
+                conditions.push(entry);
+            }
+        }
+    }
+
+    let mut allocated_resources: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    if let Some(statuses) =
+        json_at(json, &["status", "containerStatuses"]).and_then(Value::as_array)
+    {
+        for cs in statuses {
+            let Some(cname) = cs.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(alloc) = cs.get("allocatedResources").and_then(Value::as_object) {
+                let mut res_map = BTreeMap::new();
+                for (k, v) in alloc {
+                    if let Some(s) = v.as_str() {
+                        res_map.insert(k.clone(), s.to_owned());
+                    }
+                }
+                if !res_map.is_empty() {
+                    allocated_resources.insert(cname.to_owned(), res_map);
+                }
+            }
+        }
+    }
+
+    if status_resize.is_none() && conditions.is_empty() && allocated_resources.is_empty() {
+        return None;
+    }
+
+    Some(PodResizeStatus {
+        key: pod.key.clone(),
+        status_resize,
+        allocated_resources,
+        conditions,
+    })
 }

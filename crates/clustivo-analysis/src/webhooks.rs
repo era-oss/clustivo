@@ -1,12 +1,15 @@
-//! Pure-Rust Admission Webhooks & `ValidatingAdmissionPolicy` Inspector (`F-05.8`).
+//! Pure-Rust Admission Webhooks, `ValidatingAdmissionPolicy`, and `MutatingAdmissionPolicy`
+//! Inspector (`F-05.8`, `F-20.3`).
 //!
-//! Analyzes `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`, and
-//! `ValidatingAdmissionPolicy` objects alongside cluster `Service`, `EndpointSlice`, and
-//! `Endpoints` records to highlight cluster-bricking risks such as:
+//! Analyzes `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`,
+//! `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, and `MutatingAdmissionPolicyBinding`
+//! objects alongside cluster `Service`, `EndpointSlice`, and `Endpoints` records to highlight
+//! cluster-bricking risks such as:
 //! - `failurePolicy: Fail` backed by a missing `Service` or a `Service` with 0 ready endpoints
 //! - Wildcard `*/*` interception rules
 //! - Interception of `kube-system` without an explicit `namespaceSelector` exclusion
 //! - Webhook `timeoutSeconds` exceeding the recommended 10-second limit
+//! - CEL mutation/matchCondition expressions, `reinvocationPolicy`, and dangling policy bindings
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -38,6 +41,8 @@ pub fn analyze_webhooks(snapshot: &ClusterSnapshot, now_epoch_ms: i64) -> Webhoo
         "MutatingWebhookConfiguration",
         "ValidatingWebhookConfiguration",
         "ValidatingAdmissionPolicy",
+        "MutatingAdmissionPolicy",
+        "MutatingAdmissionPolicyBinding",
     ] {
         for rec in resources_of_kind(snapshot, kind) {
             if let Some(json) = &rec.summary_json {
@@ -113,6 +118,11 @@ pub fn analyze_webhook_objects(
     now_epoch_ms: i64,
 ) -> WebhookAuditReport {
     let svc_index = build_service_index(services, endpoint_slices, endpoints);
+    let mutating_policy_names: HashSet<String> = webhook_configs
+        .iter()
+        .filter(|obj| json_str(obj, &["kind"]) == Some("MutatingAdmissionPolicy"))
+        .filter_map(|obj| json_str(obj, &["metadata", "name"]).map(str::to_owned))
+        .collect();
     let mut entries = Vec::new();
 
     for obj in webhook_configs {
@@ -133,8 +143,11 @@ pub fn analyze_webhook_objects(
             WebhookKind::ValidatingAdmissionPolicy => {
                 audit_validating_admission_policy(obj, &mut entries);
             }
-            WebhookKind::MutatingAdmissionPolicy | WebhookKind::MutatingAdmissionPolicyBinding => {
-                // Full MutatingAdmissionPolicy audit implemented in Wave 2 (F-20.3).
+            WebhookKind::MutatingAdmissionPolicy => {
+                audit_mutating_admission_policy(obj, &mut entries);
+            }
+            WebhookKind::MutatingAdmissionPolicyBinding => {
+                audit_mutating_admission_policy_binding(obj, &mutating_policy_names, &mut entries);
             }
         }
     }
@@ -514,6 +527,264 @@ fn audit_validating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAudit
         finding,
         remediation: remediations.join("; "),
     });
+}
+
+fn audit_mutating_admission_policy(obj: &Value, entries: &mut Vec<WebhookAuditEntry>) {
+    let config_name = json_str(obj, &["metadata", "name"])
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let failure_policy = json_str(obj, &["spec", "failurePolicy"])
+        .unwrap_or("Fail")
+        .to_owned();
+    let reinvocation_policy = json_str(obj, &["spec", "reinvocationPolicy"]).unwrap_or("Never");
+    let raw_rules =
+        json_at(obj, &["spec", "matchConstraints", "resourceRules"]).and_then(Value::as_array);
+    let rules = parse_webhook_rules(raw_rules);
+    let ns_selector = json_at(obj, &["spec", "matchConstraints", "namespaceSelector"]);
+
+    let mut risk = WebhookRiskLevel::Healthy;
+    let mut findings = Vec::new();
+    let mut remediations = Vec::new();
+
+    if has_wildcard_rule(&rules) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push("Wildcard */* resourceRule mutates all API groups and resources".to_owned());
+        remediations.push(
+            "Restrict spec.matchConstraints.resourceRules to explicit groups and resources"
+                .to_owned(),
+        );
+    }
+
+    if intercepts_kube_system(
+        ns_selector,
+        &rules,
+        json_at(obj, &["spec", "matchConstraints", "resourceRules"]),
+    ) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(
+            "May mutate kube-system resources without explicit namespaceSelector exclusion"
+                .to_owned(),
+        );
+        remediations.push(
+            "Add matchConstraints.namespaceSelector excluding kubernetes.io/metadata.name NotIn [\"kube-system\"]"
+                .to_owned(),
+        );
+    }
+
+    let mutations = json_at(obj, &["spec", "mutations"]).and_then(Value::as_array);
+    let mut cel_summaries: Vec<String> = Vec::new();
+    let mut empty_mutation_expr = false;
+    match mutations {
+        Some(arr) if !arr.is_empty() => {
+            for m in arr {
+                let patch_type = m
+                    .get("patchType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ApplyConfiguration");
+                let expr = json_str(m, &["applyConfiguration", "expression"])
+                    .or_else(|| json_str(m, &["jsonPatch", "expression"]))
+                    .unwrap_or("")
+                    .trim();
+                if expr.is_empty() {
+                    empty_mutation_expr = true;
+                } else {
+                    cel_summaries.push(format!("{patch_type}({})", truncate_cel_preview(expr, 64)));
+                }
+            }
+        }
+        _ => {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+            findings.push("MutatingAdmissionPolicy defines no CEL mutations".to_owned());
+            remediations.push("Add at least one mutation under spec.mutations".to_owned());
+        }
+    }
+
+    if empty_mutation_expr {
+        if failure_policy.eq_ignore_ascii_case("Fail") {
+            escalate(&mut risk, WebhookRiskLevel::Critical);
+        } else {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+        }
+        findings.push(
+            "MutatingAdmissionPolicy contains a mutation with an empty CEL expression".to_owned(),
+        );
+        remediations.push(
+            "Populate applyConfiguration.expression or jsonPatch.expression for every mutation"
+                .to_owned(),
+        );
+    }
+
+    let match_conditions = json_at(obj, &["spec", "matchConditions"]).and_then(Value::as_array);
+    let match_cond_count = match_conditions.map_or(0, Vec::len);
+    if let Some(conds) = match_conditions {
+        let has_empty_cond = conds.iter().any(|c| {
+            c.get("expression")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        });
+        if has_empty_cond {
+            escalate(&mut risk, WebhookRiskLevel::Warning);
+            findings.push("matchConditions contains an empty CEL expression".to_owned());
+            remediations.push("Provide valid CEL expressions in spec.matchConditions".to_owned());
+        }
+    }
+
+    if reinvocation_policy.eq_ignore_ascii_case("IfNeeded") && has_wildcard_rule(&rules) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(
+            "reinvocationPolicy: IfNeeded combined with wildcard rules increases admission latency"
+                .to_owned(),
+        );
+        remediations.push(
+            "Narrow matchConstraints or set reinvocationPolicy: Never unless chaining mutations"
+                .to_owned(),
+        );
+    }
+
+    let mut summary_parts = Vec::new();
+    if !cel_summaries.is_empty() {
+        summary_parts.push(format!("CEL: {}", cel_summaries.join(", ")));
+    }
+    summary_parts.push(format!("reinvocationPolicy: {reinvocation_policy}"));
+    if match_cond_count > 0 {
+        summary_parts.push(format!("{match_cond_count} matchCondition(s)"));
+    }
+
+    let finding = if findings.is_empty() {
+        format!(
+            "Healthy in-process MutatingAdmissionPolicy ({})",
+            summary_parts.join("; ")
+        )
+    } else {
+        format!("{}; {}", findings.join("; "), summary_parts.join("; "))
+    };
+
+    entries.push(WebhookAuditEntry {
+        config_name: config_name.clone(),
+        webhook_name: config_name,
+        kind: WebhookKind::MutatingAdmissionPolicy,
+        failure_policy,
+        timeout_seconds: None,
+        service_namespace: None,
+        service_name: None,
+        service_port: None,
+        service_exists: false,
+        ready_endpoints: 0,
+        rules,
+        risk,
+        finding,
+        remediation: remediations.join("; "),
+    });
+}
+
+fn audit_mutating_admission_policy_binding(
+    obj: &Value,
+    known_policies: &HashSet<String>,
+    entries: &mut Vec<WebhookAuditEntry>,
+) {
+    let config_name = json_str(obj, &["metadata", "name"])
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let policy_name = json_str(obj, &["spec", "policyName"])
+        .unwrap_or("")
+        .to_owned();
+    let param_not_found = json_str(obj, &["spec", "paramRef", "parameterNotFoundAction"])
+        .unwrap_or("Allow")
+        .to_owned();
+    let raw_rules =
+        json_at(obj, &["spec", "matchResources", "resourceRules"]).and_then(Value::as_array);
+    let rules = parse_webhook_rules(raw_rules);
+    let ns_selector = json_at(obj, &["spec", "matchResources", "namespaceSelector"]);
+
+    let mut risk = WebhookRiskLevel::Healthy;
+    let mut findings = Vec::new();
+    let mut remediations = Vec::new();
+
+    if policy_name.is_empty() {
+        escalate(&mut risk, WebhookRiskLevel::Critical);
+        findings.push("MutatingAdmissionPolicyBinding has empty spec.policyName".to_owned());
+        remediations.push("Set spec.policyName to a valid MutatingAdmissionPolicy".to_owned());
+    } else if !known_policies.is_empty() && !known_policies.contains(&policy_name) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(format!(
+            "Binding references missing MutatingAdmissionPolicy '{policy_name}'"
+        ));
+        remediations.push(format!(
+            "Create MutatingAdmissionPolicy '{policy_name}' or remove stale binding '{config_name}'"
+        ));
+    }
+
+    if has_wildcard_rule(&rules) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push("Binding matchResources uses wildcard */* rules".to_owned());
+        remediations
+            .push("Scope spec.matchResources.resourceRules to explicit resources".to_owned());
+    }
+
+    if intercepts_kube_system(
+        ns_selector,
+        &rules,
+        json_at(obj, &["spec", "matchResources", "resourceRules"]),
+    ) {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(
+            "Binding may target kube-system without explicit namespaceSelector exclusion"
+                .to_owned(),
+        );
+        remediations
+            .push("Exclude kube-system in spec.matchResources.namespaceSelector".to_owned());
+    }
+
+    if param_not_found.eq_ignore_ascii_case("Deny") {
+        escalate(&mut risk, WebhookRiskLevel::Warning);
+        findings.push(
+            "spec.paramRef.parameterNotFoundAction is Deny (missing param CR blocks admissions)"
+                .to_owned(),
+        );
+        remediations.push(
+            "Verify parameter resource exists or switch parameterNotFoundAction to Allow"
+                .to_owned(),
+        );
+    }
+
+    let webhook_name = if policy_name.is_empty() {
+        config_name.clone()
+    } else {
+        format!("{config_name} -> {policy_name}")
+    };
+    let finding = if findings.is_empty() {
+        format!("Healthy MutatingAdmissionPolicyBinding targeting '{policy_name}'")
+    } else {
+        findings.join("; ")
+    };
+
+    entries.push(WebhookAuditEntry {
+        config_name,
+        webhook_name,
+        kind: WebhookKind::MutatingAdmissionPolicyBinding,
+        failure_policy: param_not_found,
+        timeout_seconds: None,
+        service_namespace: None,
+        service_name: None,
+        service_port: None,
+        service_exists: false,
+        ready_endpoints: 0,
+        rules,
+        risk,
+        finding,
+        remediation: remediations.join("; "),
+    });
+}
+
+fn truncate_cel_preview(s: &str, max_chars: usize) -> String {
+    let single_line: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}...")
+    } else {
+        preview
+    }
 }
 
 fn parse_webhook_rules(raw_rules: Option<&Vec<Value>>) -> Vec<WebhookRuleSummary> {

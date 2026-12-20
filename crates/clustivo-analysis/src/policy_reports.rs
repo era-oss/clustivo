@@ -1,0 +1,507 @@
+//! Pure-Rust Policy Reports Parser (`F-20.3`).
+//!
+//! Parses `wgpolicyk8s.io/v1alpha2` (and `v1beta1`) `PolicyReport` / `ClusterPolicyReport`
+//! objects (Kyverno, Trivy Operator, Kubescape, Falco, kube-bench) AND OPA Gatekeeper
+//! `Constraint` `status.violations`, correlating findings to target [`ObjectKey`]s inside a
+//! [`ClusterSnapshot`].
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use clustivo_types::{
+    ClusterId, ClusterSnapshot, ObjectKey, PolicyReportFinding, PolicyReportResult,
+    PolicyReportSummary, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    SecuritySeverity,
+};
+use serde_json::Value;
+
+use crate::helpers::{all_resources, json_at, json_i64, json_str, parse_rfc3339_epoch_ms};
+
+/// Parses raw `wgpolicyk8s.io` `PolicyReport` / `ClusterPolicyReport` objects and Gatekeeper
+/// `Constraint` objects into a unified [`PolicyReportSummary`] correlated against `snapshot`
+/// (`F-20.3`).
+#[must_use]
+pub fn parse_policy_reports(
+    snapshot: &ClusterSnapshot,
+    raw_reports: &[Value],
+    now_ms: i64,
+) -> PolicyReportSummary {
+    let lookup = SnapshotObjectLookup::build(snapshot);
+    let mut findings: Vec<PolicyReportFinding> = Vec::new();
+    let mut detected_sources: BTreeSet<String> = BTreeSet::new();
+
+    let mut summary_pass = 0usize;
+    let mut summary_fail = 0usize;
+    let mut summary_warn = 0usize;
+    let mut summary_error = 0usize;
+    let mut summary_skip = 0usize;
+
+    // If caller passed empty raw_reports, opportunistically inspect cached PolicyReport objects
+    // already stored in `snapshot`.
+    let fallback_storage: Vec<Value> = if raw_reports.is_empty() {
+        all_resources(snapshot)
+            .into_iter()
+            .filter(|r| {
+                matches!(
+                    r.key.kind.kind.as_str(),
+                    "PolicyReport" | "ClusterPolicyReport"
+                ) || r
+                    .key
+                    .kind
+                    .group
+                    .eq_ignore_ascii_case("constraints.gatekeeper.sh")
+            })
+            .filter_map(|r| r.summary_json.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let reports_slice: &[Value] = if raw_reports.is_empty() {
+        &fallback_storage
+    } else {
+        raw_reports
+    };
+
+    for raw in reports_slice {
+        if !raw.is_object() {
+            continue;
+        }
+        let api_version = json_str(raw, &["apiVersion"]).unwrap_or("");
+        let kind = json_str(raw, &["kind"]).unwrap_or("");
+
+        let is_gatekeeper = api_version
+            .to_ascii_lowercase()
+            .starts_with("constraints.gatekeeper.sh/")
+            || (json_at(raw, &["status", "violations"]).is_some()
+                && !matches!(kind, "PolicyReport" | "ClusterPolicyReport"));
+
+        if is_gatekeeper {
+            parse_gatekeeper_constraint(
+                &snapshot.cluster_id,
+                raw,
+                &lookup,
+                &mut findings,
+                &mut detected_sources,
+            );
+        } else {
+            let extra_counts = parse_wgpolicy_report(
+                &snapshot.cluster_id,
+                raw,
+                &lookup,
+                &mut findings,
+                &mut detected_sources,
+            );
+            summary_pass = summary_pass.saturating_add(extra_counts.0);
+            summary_fail = summary_fail.saturating_add(extra_counts.1);
+            summary_warn = summary_warn.saturating_add(extra_counts.2);
+            summary_error = summary_error.saturating_add(extra_counts.3);
+            summary_skip = summary_skip.saturating_add(extra_counts.4);
+        }
+    }
+
+    // Tally counts from parsed findings + summary-only reports.
+    let mut pass_count = summary_pass;
+    let mut fail_count = summary_fail;
+    let mut warn_count = summary_warn;
+    let mut error_count = summary_error;
+    let mut skip_count = summary_skip;
+
+    for f in &findings {
+        match f.result {
+            PolicyReportResult::Pass => pass_count = pass_count.saturating_add(1),
+            PolicyReportResult::Fail => fail_count = fail_count.saturating_add(1),
+            PolicyReportResult::Warn => warn_count = warn_count.saturating_add(1),
+            PolicyReportResult::Error => error_count = error_count.saturating_add(1),
+            PolicyReportResult::Skip => skip_count = skip_count.saturating_add(1),
+        }
+    }
+
+    // Deterministic sort: Fail/Error first, then Warn, then Pass/Skip; highest severity first.
+    findings.sort_by(|a, b| {
+        result_sort_rank(a.result)
+            .cmp(&result_sort_rank(b.result))
+            .then_with(|| a.severity.cmp(&b.severity))
+            .then_with(|| a.source.cmp(&b.source))
+            .then_with(|| a.policy.cmp(&b.policy))
+            .then_with(|| a.rule.cmp(&b.rule))
+            .then_with(|| a.report_name.cmp(&b.report_name))
+            .then_with(|| {
+                let ta = a.target.as_ref().map(ObjectKey::display_qualified);
+                let tb = b.target.as_ref().map(ObjectKey::display_qualified);
+                ta.cmp(&tb)
+            })
+    });
+
+    PolicyReportSummary {
+        cluster_id: snapshot.cluster_id.clone(),
+        pass_count,
+        fail_count,
+        warn_count,
+        error_count,
+        skip_count,
+        findings,
+        detected_sources: detected_sources.into_iter().collect(),
+        scanned_at_epoch_ms: now_ms,
+    }
+}
+
+/// Indexes parsed policy findings by canonical target object key (`kind/namespace/name`)
+/// for instant Inspector Drawer lookups (`F-20.3`).
+#[must_use]
+pub fn index_policy_findings_by_target(
+    summary: &PolicyReportSummary,
+) -> BTreeMap<String, Vec<&PolicyReportFinding>> {
+    let mut map: BTreeMap<String, Vec<&PolicyReportFinding>> = BTreeMap::new();
+    for finding in &summary.findings {
+        if let Some(ref target) = finding.target {
+            let ns = target.namespace.as_deref().unwrap_or("_cluster");
+            let key = format!("{}/{}/{}", target.kind.kind, ns, target.name);
+            map.entry(key).or_default().push(finding);
+        }
+    }
+    map
+}
+
+fn result_sort_rank(r: PolicyReportResult) -> u8 {
+    match r {
+        PolicyReportResult::Fail => 0,
+        PolicyReportResult::Error => 1,
+        PolicyReportResult::Warn => 2,
+        PolicyReportResult::Skip => 3,
+        PolicyReportResult::Pass => 4,
+    }
+}
+
+struct SnapshotObjectLookup<'a> {
+    by_uid: HashMap<&'a str, &'a ResourceRecord>,
+    by_kind_ns_name: HashMap<(String, Option<String>, String), &'a ResourceRecord>,
+}
+
+impl<'a> SnapshotObjectLookup<'a> {
+    fn build(snapshot: &'a ClusterSnapshot) -> Self {
+        let mut by_uid = HashMap::new();
+        let mut by_kind_ns_name = HashMap::new();
+        for rec in all_resources(snapshot) {
+            if !rec.key.uid.as_str().is_empty() {
+                by_uid.insert(rec.key.uid.as_str(), rec);
+            }
+            by_kind_ns_name.insert(
+                (
+                    rec.key.kind.kind.to_ascii_lowercase(),
+                    rec.key.namespace.clone(),
+                    rec.key.name.clone(),
+                ),
+                rec,
+            );
+        }
+        Self {
+            by_uid,
+            by_kind_ns_name,
+        }
+    }
+
+    fn resolve(
+        &self,
+        cluster_id: &ClusterId,
+        api_version: Option<&str>,
+        kind: &str,
+        namespace: Option<&str>,
+        name: &str,
+        uid: Option<&str>,
+    ) -> ObjectKey {
+        if let Some(u) = uid.filter(|s| !s.is_empty())
+            && let Some(rec) = self.by_uid.get(u)
+        {
+            return rec.key.clone();
+        }
+        let ns_opt = namespace.filter(|s| !s.is_empty()).map(str::to_owned);
+        if let Some(rec) =
+            self.by_kind_ns_name
+                .get(&(kind.to_ascii_lowercase(), ns_opt.clone(), name.to_owned()))
+        {
+            return rec.key.clone();
+        }
+
+        let (group, version) = split_api_version(api_version.unwrap_or("v1"));
+        ObjectKey {
+            cluster_id: cluster_id.clone(),
+            kind: ResourceKindRef {
+                group,
+                version,
+                kind: kind.to_owned(),
+                plural: format!("{}s", kind.to_ascii_lowercase()),
+                namespaced: ns_opt.is_some(),
+                short_names: Vec::new(),
+                category: ResourceCategory::Workloads,
+            },
+            namespace: ns_opt,
+            name: name.to_owned(),
+            uid: ResourceUid::new(uid.unwrap_or("")),
+        }
+    }
+}
+
+/// Parses a single `wgpolicyk8s.io/v1alpha2` `PolicyReport` or `ClusterPolicyReport`.
+/// Returns `(pass, fail, warn, error, skip)` fallback summary counts ONLY when `results` is empty.
+fn parse_wgpolicy_report(
+    cluster_id: &ClusterId,
+    raw: &Value,
+    lookup: &SnapshotObjectLookup<'_>,
+    findings: &mut Vec<PolicyReportFinding>,
+    detected_sources: &mut BTreeSet<String>,
+) -> (usize, usize, usize, usize, usize) {
+    let report_name = json_str(raw, &["metadata", "name"])
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let report_ns = json_str(raw, &["metadata", "namespace"]);
+    let default_source = json_str(raw, &["metadata", "labels", "app.kubernetes.io/managed-by"])
+        .or_else(|| json_str(raw, &["source"]))
+        .map(normalize_source);
+
+    let report_scope_target = raw.get("scope").and_then(|s| {
+        let kind = s.get("kind").and_then(Value::as_str)?;
+        let name = s.get("name").and_then(Value::as_str)?;
+        let ns = s.get("namespace").and_then(Value::as_str).or(report_ns);
+        let api_version = s.get("apiVersion").and_then(Value::as_str);
+        let uid = s.get("uid").and_then(Value::as_str);
+        Some(lookup.resolve(cluster_id, api_version, kind, ns, name, uid))
+    });
+
+    let results = raw.get("results").and_then(Value::as_array);
+    let Some(items) = results.filter(|arr| !arr.is_empty()) else {
+        // Report carries summary counters without individual result entries.
+        if let Some(src) = default_source {
+            detected_sources.insert(src);
+        }
+        let pass = json_i64(raw, &["summary", "pass"])
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let fail = json_i64(raw, &["summary", "fail"])
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let warn = json_i64(raw, &["summary", "warn"])
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let error = json_i64(raw, &["summary", "error"])
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        let skip = json_i64(raw, &["summary", "skip"])
+            .and_then(|v| usize::try_from(v).ok())
+            .unwrap_or(0);
+        return (pass, fail, warn, error, skip);
+    };
+
+    for item in items {
+        let policy = item
+            .get("policy")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let rule = item
+            .get("rule")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .map(normalize_source)
+            .or_else(|| default_source.clone())
+            .unwrap_or_else(|| "wgpolicy".to_owned());
+        detected_sources.insert(source.clone());
+
+        let category = item
+            .get("category")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("General")
+            .to_owned();
+        let result = parse_result(item.get("result").and_then(Value::as_str));
+        let severity = parse_severity(item.get("severity").and_then(Value::as_str));
+        let message = item
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let timestamp_epoch_ms = item.get("timestamp").and_then(parse_wgpolicy_timestamp);
+
+        let resources = item.get("resources").and_then(Value::as_array);
+        if let Some(res_arr) = resources.filter(|a| !a.is_empty()) {
+            for r in res_arr {
+                let target = r.get("kind").and_then(Value::as_str).and_then(|kind| {
+                    let name = r.get("name").and_then(Value::as_str)?;
+                    let ns = r.get("namespace").and_then(Value::as_str).or(report_ns);
+                    let api_version = r.get("apiVersion").and_then(Value::as_str);
+                    let uid = r.get("uid").and_then(Value::as_str);
+                    Some(lookup.resolve(cluster_id, api_version, kind, ns, name, uid))
+                });
+                findings.push(PolicyReportFinding {
+                    report_name: report_name.clone(),
+                    policy: policy.clone(),
+                    rule: rule.clone(),
+                    source: source.clone(),
+                    category: category.clone(),
+                    severity,
+                    result,
+                    message: message.clone(),
+                    target: target.or_else(|| report_scope_target.clone()),
+                    timestamp_epoch_ms,
+                });
+            }
+        } else {
+            findings.push(PolicyReportFinding {
+                report_name: report_name.clone(),
+                policy,
+                rule,
+                source,
+                category,
+                severity,
+                result,
+                message,
+                target: report_scope_target.clone(),
+                timestamp_epoch_ms,
+            });
+        }
+    }
+
+    (0, 0, 0, 0, 0)
+}
+
+fn parse_gatekeeper_constraint(
+    cluster_id: &ClusterId,
+    raw: &Value,
+    lookup: &SnapshotObjectLookup<'_>,
+    findings: &mut Vec<PolicyReportFinding>,
+    detected_sources: &mut BTreeSet<String>,
+) {
+    let report_name = json_str(raw, &["metadata", "name"])
+        .unwrap_or("<unnamed>")
+        .to_owned();
+    let policy_kind = json_str(raw, &["kind"])
+        .unwrap_or("GatekeeperConstraint")
+        .to_owned();
+    let spec_enforcement = json_str(raw, &["spec", "enforcementAction"]).unwrap_or("deny");
+    let audit_ts = json_str(raw, &["status", "auditTimestamp"]).and_then(parse_rfc3339_epoch_ms);
+
+    detected_sources.insert("gatekeeper".to_owned());
+
+    let Some(violations) = json_at(raw, &["status", "violations"]).and_then(Value::as_array) else {
+        return;
+    };
+
+    for v in violations {
+        let enforcement = v
+            .get("enforcementAction")
+            .and_then(Value::as_str)
+            .unwrap_or(spec_enforcement);
+        let result = if enforcement.eq_ignore_ascii_case("warn")
+            || enforcement.eq_ignore_ascii_case("dryrun")
+        {
+            PolicyReportResult::Warn
+        } else {
+            PolicyReportResult::Fail
+        };
+        let severity = match result {
+            PolicyReportResult::Fail => SecuritySeverity::High,
+            _ => SecuritySeverity::Medium,
+        };
+        let message = v
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let target = v.get("kind").and_then(Value::as_str).and_then(|kind| {
+            let name = v.get("name").and_then(Value::as_str)?;
+            let ns = v.get("namespace").and_then(Value::as_str);
+            let group = v.get("group").and_then(Value::as_str).unwrap_or("");
+            let version = v.get("version").and_then(Value::as_str).unwrap_or("v1");
+            let api_version = if group.is_empty() {
+                version.to_owned()
+            } else {
+                format!("{group}/{version}")
+            };
+            Some(lookup.resolve(cluster_id, Some(&api_version), kind, ns, name, None))
+        });
+
+        findings.push(PolicyReportFinding {
+            report_name: report_name.clone(),
+            policy: policy_kind.clone(),
+            rule: report_name.clone(),
+            source: "gatekeeper".to_owned(),
+            category: enforcement.to_owned(),
+            severity,
+            result,
+            message,
+            target,
+            timestamp_epoch_ms: audit_ts,
+        });
+    }
+}
+
+fn normalize_source(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("kyverno") {
+        "kyverno".to_owned()
+    } else if lower.contains("trivy") {
+        "trivy".to_owned()
+    } else if lower.contains("kubescape") {
+        "kubescape".to_owned()
+    } else if lower.contains("falco") {
+        "falco".to_owned()
+    } else if lower.contains("gatekeeper") {
+        "gatekeeper".to_owned()
+    } else if lower.is_empty() {
+        "wgpolicy".to_owned()
+    } else {
+        lower
+    }
+}
+
+fn parse_result(raw: Option<&str>) -> PolicyReportResult {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("pass") => PolicyReportResult::Pass,
+        Some("fail") => PolicyReportResult::Fail,
+        Some("warn" | "warning") => PolicyReportResult::Warn,
+        Some("error") => PolicyReportResult::Error,
+        Some("skip" | "skipped") => PolicyReportResult::Skip,
+        _ => PolicyReportResult::Warn,
+    }
+}
+
+fn parse_severity(raw: Option<&str>) -> SecuritySeverity {
+    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("critical") => SecuritySeverity::Critical,
+        Some("high") => SecuritySeverity::High,
+        Some("medium" | "moderate") => SecuritySeverity::Medium,
+        Some("low" | "info") => SecuritySeverity::Low,
+        _ => SecuritySeverity::Unknown,
+    }
+}
+
+fn parse_wgpolicy_timestamp(val: &Value) -> Option<i64> {
+    if let Some(s) = val.as_str() {
+        return parse_rfc3339_epoch_ms(s);
+    }
+    if let Some(obj) = val.as_object() {
+        let secs = obj.get("seconds").and_then(Value::as_i64)?;
+        let nanos = obj.get("nanos").and_then(Value::as_i64).unwrap_or(0);
+        let millis = nanos / 1_000_000;
+        return secs.checked_mul(1_000)?.checked_add(millis);
+    }
+    if let Some(n) = val.as_i64() {
+        // Distinguish seconds (~1.7e9) from milliseconds (~1.7e12).
+        return if n.abs() < 100_000_000_000 {
+            n.checked_mul(1_000)
+        } else {
+            Some(n)
+        };
+    }
+    None
+}
+
+fn split_api_version(api_version: &str) -> (String, String) {
+    match api_version.split_once('/') {
+        Some((g, v)) => (g.to_owned(), v.to_owned()),
+        None => (String::new(), api_version.to_owned()),
+    }
+}
