@@ -71,11 +71,11 @@ pub use metrics::{
     TrafficEdgePromqlQueries, build_hubble_istio_promql, build_hubble_l7_promql,
     build_pvc_volume_stats_promql, fetch_kubelet_stats_summary, fetch_prometheus_volume_stats,
     inject_cluster_label_into_promql, kubelet_node_stats_to_volume_series,
-    parse_hubble_istio_traffic_edges, parse_hubble_l7_prometheus_metrics,
-    parse_kubelet_stats_summary, parse_prometheus_alerts_response, parse_prometheus_response,
-    parse_prometheus_volume_stats, promql_cpu_cfs_throttling, promql_dcgm_gpu_utilization,
-    promql_hubble_istio_edges, promql_node_psi, promql_oom_kills, promql_tetragon_policy_events,
-    query_hubble_l7_metrics,
+    normalize_prometheus_usage_series, parse_hubble_istio_traffic_edges,
+    parse_hubble_l7_prometheus_metrics, parse_kubelet_stats_summary,
+    parse_prometheus_alerts_response, parse_prometheus_response, parse_prometheus_volume_stats,
+    promql_cpu_cfs_throttling, promql_dcgm_gpu_utilization, promql_hubble_istio_edges,
+    promql_node_psi, promql_oom_kills, promql_tetragon_policy_events, query_hubble_l7_metrics,
 };
 pub use mutations::{
     ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES, SSA_FIELD_MANAGER,

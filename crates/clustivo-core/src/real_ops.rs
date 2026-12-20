@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, TopologyOptions,
-    analyze_attack_paths_with_runtime, analyze_cloud_iam, analyze_webhook_objects,
+    analyze_attack_paths_with_scope, analyze_cloud_iam, analyze_webhook_objects,
     assess_drain_pdb_risks, build_change_timeline, build_correlated_incidents, build_node_topology,
     build_rbac_subject_tree, build_topology, compute_pod_startup_waterfall, compute_pvc_disk_usage,
     compute_reachability, compute_rightsizing_recommendations, compute_yaml_blame,
@@ -38,12 +38,13 @@ use clustivo_k8s::{
 };
 use clustivo_platform::process::resolve_login_shell_path;
 use clustivo_platform::{
-    CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, LATEST_SCHEMA_VERSION, PromQlFile,
+    AliasesFile, CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, LATEST_SCHEMA_VERSION, PromQlFile,
     clear_persisted_log_file, current_build_target, current_git_sha, current_session_id,
-    global_breadcrumbs, global_diagnostic_ring, load_keymaps_or_default, load_logs_cleared_after,
-    load_policies_or_default, load_promql_snippets_or_default, open_local_file_in_os,
-    parse_ssh_config_hosts, read_recent_log_file_after, save_config_atomic, save_keymaps_atomic,
-    save_promql_snippets_atomic, validate_external_url, write_orphan_backup_bundle,
+    global_breadcrumbs, global_diagnostic_ring, load_aliases_or_default, load_keymaps_or_default,
+    load_logs_cleared_after, load_policies_or_default, load_promql_snippets_or_default,
+    open_local_file_in_os, parse_ssh_config_hosts, read_recent_log_files_after,
+    save_aliases_atomic, save_config_atomic, save_keymaps_atomic, save_promql_snippets_atomic,
+    validate_external_url, write_orphan_backup_bundle,
 };
 use clustivo_terminal::{LocalPtyConfig, strip_and_parse_ansi};
 use clustivo_types::{
@@ -57,12 +58,13 @@ use clustivo_types::{
     HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, LocalClusterActionKind,
     LocalClusterActionSpec, LocalClusterProvider, LocalManifestSourceKind, LogChunk, LogStreamId,
     LogStreamSpec, LogTarget, MetricUnit, NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult,
-    PodContainerResizeSpec, PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind, RedactedSecret,
-    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecurityAlert,
-    RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry, SweepAllFilter,
-    SyncConflictResolution, TeamSyncConfig, TeamSyncStatusReport, TemplatePreviewReport,
-    TemplatePreviewRequest, TerminalSessionId, TerminalSize, TrafficInterceptSpec,
-    WasmExtensionInstallSpec, WasmHostDispatchRequest, WebServerConfig,
+    PodContainerResizeSpec, PortForwardId, PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind,
+    RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
+    RuntimeSecurityAlert, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
+    SweepAllFilter, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
+    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
+    TerminalSize, TrafficInterceptSpec, WasmExtensionInstallSpec, WasmHostDispatchRequest,
+    WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -70,8 +72,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::{
-    create_scoped_agent_kubeconfig, discover_ai_agents, outcome_to_events,
-    run_ai_prompt_with_keychain_arc,
+    attach_confirmation_name, create_scoped_agent_kubeconfig, discover_ai_agents,
+    outcome_to_events, run_ai_prompt_with_keychain_arc,
 };
 use crate::cloud_wizards::{discover_cloud_clusters, import_cloud_cluster_non_destructive};
 use crate::diagnostics::{
@@ -80,7 +82,6 @@ use crate::diagnostics::{
     save_diagnostic_report_to_path,
 };
 use crate::gitops_pr::{execute_gitops_pr, orchestrate_optimization_plan};
-use crate::http_local::http_request;
 use crate::hubble_bridge::HubbleBridgeHandle;
 use crate::local_clusters::{
     probe_local_cluster_providers, run_local_cluster_action_with_host_kubeconfig,
@@ -97,14 +98,14 @@ use crate::real::RealCoreBackend;
 use crate::real_helpers::{
     RealMcpDataSource, build_helm_cli_scope, build_local_pty_env_and_path,
     collect_gitops_apps_from_snapshot, compute_node_cfs_throttled_percent, convert_node_topology,
-    current_epoch_ms, extract_all_snapshot_manifests, extract_ephemeral_kubeconfig_auth,
+    current_epoch_ms, decoded_secret_entries_to_event_fields, extract_all_snapshot_manifests,
     extract_snapshot_objects_of_kind, format_rfc3339_utc, label_prom_series,
     load_sanitizer_suppressions, normalize_keymap_bindings, redact_snapshot_for_storage,
-    resolve_user_home_dir, secret_entries_to_updates_and_removals,
+    resolve_user_home_dir, secret_entries_to_base64_updates_and_removals,
 };
 use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, build_runtime_security_report};
 use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
-use crate::security::{extract_trivy_operator_reports, run_trivy_cli_scan};
+use crate::security::{extract_trivy_operator_reports, run_trivy_cli_scan_with_mode};
 use crate::team_sync::{
     list_team_sync_spaces, preview_team_sync_diff, pull_team_sync_space, push_team_sync_space,
     resolve_team_sync_conflict, store_team_sync_secrets,
@@ -336,15 +337,17 @@ impl RealCoreBackend {
         entries: &[SecretPatchEntry],
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let (updates, remove_keys) = secret_entries_to_updates_and_removals(entries)?;
-        let decoded_keys = self
+        let (updates_b64, remove_keys) = secret_entries_to_base64_updates_and_removals(entries)?;
+        let decoded_entries = self
             .pool
-            .patch_secret_data(key, &updates, &remove_keys)
+            .patch_secret_data_raw(key, &updates_b64, &remove_keys)
             .await?;
+        let (decoded_keys, raw_base64, binary_keys) =
+            decoded_secret_entries_to_event_fields(&decoded_entries);
         let summary = format!(
             "Updated Secret {} ({} updated, {} removed)",
             key.display_qualified(),
-            updates.len(),
+            updates_b64.len(),
             remove_keys.len()
         );
         drop(self.audit_mutation(cmd, &summary));
@@ -353,6 +356,8 @@ impl RealCoreBackend {
                 .send(CoreEvent::SecretRevealed {
                     key: key.clone(),
                     decoded_keys,
+                    raw_base64,
+                    binary_keys,
                 })
                 .await,
         );
@@ -599,6 +604,22 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("save_port_forward task failed: {e}")))??;
+        drop(events.send(CoreEvent::SavedPortForwardsLoaded(saved)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_delete_port_forward_preset(
+        &self,
+        id: PortForwardId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let store = Arc::clone(self.store());
+        let saved = tokio::task::spawn_blocking(move || {
+            store.delete_port_forward(&id)?;
+            store.list_port_forwards()
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("delete_port_forward task failed: {e}")))??;
         drop(events.send(CoreEvent::SavedPortForwardsLoaded(saved)).await);
         Ok(())
     }
@@ -1205,8 +1226,9 @@ impl RealCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let patch = argocd_sync_patch(options, &[]);
-        self.apply_gitops_patch_object(key, patch, options.dry_run)
-            .await?;
+        // Submit `operation.sync.dryRun = true` with K8s `dry_run = false` so the Argo CD
+        // controller actually executes the dry-run sync and reports diff status (`BUG-08`).
+        self.apply_gitops_patch_object(key, patch, false).await?;
         let summary = format!(
             "{} Argo CD Application {}",
             if options.dry_run {
@@ -1268,7 +1290,14 @@ impl RealCoreBackend {
     ) -> Result<(), AppError> {
         let patch = match tool {
             GitOpsTool::ArgoCd => {
-                json!({ "spec": { "syncPolicy": if suspend { Value::Null } else { json!({ "automated": {} }) } } })
+                // Only toggle `spec.syncPolicy.automated` so `syncOptions` & `retry` survive (`BUG-08`).
+                json!({
+                    "spec": {
+                        "syncPolicy": {
+                            "automated": if suspend { Value::Null } else { json!({}) }
+                        }
+                    }
+                })
             }
             GitOpsTool::FluxKustomization | GitOpsTool::FluxHelmRelease => {
                 flux_suspend_patch(suspend)
@@ -1331,6 +1360,36 @@ impl RealCoreBackend {
     /// Saves PromQL snippets atomically to `promql.toml` (`T3-18`, `F-10.7`).
     pub fn save_promql_snippets(&self, snippets: Vec<SavedPromQlSnippet>) -> Result<(), AppError> {
         save_promql_snippets_atomic(&self.paths(), &PromQlFile { snippets })
+    }
+
+    pub(crate) async fn handle_load_promql_snippets(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let snippets = tokio::task::spawn_blocking(move || {
+            load_promql_snippets_or_default(&paths).map(|f| f.snippets)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("load_promql_snippets task failed: {e}")))??;
+        drop(events.send(CoreEvent::PromQlSnippetsLoaded(snippets)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_save_promql_snippets(
+        &self,
+        snippets: Vec<SavedPromQlSnippet>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let to_save = snippets.clone();
+        tokio::task::spawn_blocking(move || {
+            save_promql_snippets_atomic(&paths, &PromQlFile { snippets: to_save })
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("save_promql_snippets task failed: {e}")))??;
+        drop(events.send(CoreEvent::PromQlSnippetsLoaded(snippets)).await);
+        Ok(())
     }
 
     pub(crate) async fn handle_run_promql_query(
@@ -1671,13 +1730,15 @@ impl RealCoreBackend {
         target_image: Option<String>,
         manifest_yaml: Option<String>,
         include_sbom: bool,
+        skip_cve: bool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let report = run_trivy_cli_scan(
+        let report = run_trivy_cli_scan_with_mode(
             &cluster_id,
             target_image.as_deref(),
             manifest_yaml.as_deref(),
             include_sbom,
+            skip_cve,
             None,
             current_epoch_ms(),
         )
@@ -1901,30 +1962,11 @@ impl RealCoreBackend {
         window: &str,
         snap: &ClusterSnapshot,
     ) -> Option<Vec<clustivo_types::OpenCostAllocation>> {
-        let session = self.pool.session(cluster_id).ok()?;
-        let server_base = session.server_url.trim().trim_end_matches('/').to_owned();
-        if server_base.is_empty() {
+        // Verify cluster session exists before probing in-cluster OpenCost/Kubecost Services via
+        // authenticated `kube::Client` (`BUG-15`, inheriting CA/mTLS/exec-plugin/proxy auth).
+        if self.pool.session(cluster_id).is_err() {
             return None;
         }
-        // Extract bearer token (if any) from catalog kubeconfig so K8s API proxy auth succeeds.
-        let catalog_entry = self
-            .cached_catalog_entries()
-            .into_iter()
-            .find(|e| &e.cluster_id == cluster_id);
-        let bearer_token = if let Some(entry) = catalog_entry {
-            let kc_path = PathBuf::from(&entry.kubeconfig_path);
-            let ctx_name = entry.context_name;
-            tokio::task::spawn_blocking(move || {
-                let (_, _, auth) = extract_ephemeral_kubeconfig_auth(&kc_path, &ctx_name);
-                auth.token
-            })
-            .await
-            .ok()
-            .flatten()
-        } else {
-            None
-        };
-        let auth_header_val = bearer_token.map(|tok| format!("Bearer {tok}"));
 
         let svc_kind = ResourceKindRef::service();
         let cached_svcs: HashSet<(String, String)> =
@@ -1963,16 +2005,9 @@ impl RealCoreBackend {
             else {
                 continue;
             };
-            let full_url = format!("{server_base}{proxy_path}");
-            let mut hdrs: Vec<(&str, &str)> = vec![("Accept", "application/json")];
-            if let Some(ref auth_val) = auth_header_val {
-                hdrs.push(("Authorization", auth_val.as_str()));
-            }
-            if let Ok(resp) =
-                http_request("GET", &full_url, &hdrs, None, Duration::from_secs(5)).await
-                && (200..300).contains(&resp.status_code)
+            if let Ok(body) = self.pool.proxy_http_get(cluster_id, &proxy_path).await
                 && let Ok(parsed) =
-                    parse_k8s_proxy_opencost_response(cluster_id, window, resp.body.as_bytes())
+                    parse_k8s_proxy_opencost_response(cluster_id, window, body.as_bytes())
                 && !parsed.is_empty()
             {
                 return Some(parsed);
@@ -2273,21 +2308,39 @@ impl RealCoreBackend {
     pub(crate) async fn handle_approve_ai_action(
         &self,
         proposal_id: String,
+        confirmation_name: Option<String>,
         events: &mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
-        let pending = self.ai_approvals().take(&proposal_id).ok_or_else(|| {
+        // Peek first so failed SafetyGuard / Production confirmation never destroys the pending
+        // proposal before the operator can retry (`BUG-19`).
+        let mut pending = self.ai_approvals().get(&proposal_id).ok_or_else(|| {
             AppError::not_found(format!(
                 "AI proposal `{proposal_id}` not found or already handled"
             ))
         })?;
+        attach_confirmation_name(&mut pending, confirmation_name);
+
         let summary = if let Some(proposed_cmd) = pending.command {
-            // Re-enforce SafetyGuard (RO locks + Prod confirmation) on the approved command!
+            // Re-enforce SafetyGuard (RO locks + Break-Glass + Prod confirmation) BEFORE `take()`.
             let cfg = self.config();
-            SafetyGuard::check_command(&proposed_cmd, &cfg)?;
+            let aliases = proposed_cmd
+                .target_cluster_id()
+                .map(|cid| self.accepted_cluster_aliases(cid))
+                .unwrap_or_default();
+            let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+            SafetyGuard::check_command_with_break_glass_and_aliases(
+                &proposed_cmd,
+                &cfg,
+                self.break_glass(),
+                current_epoch_ms(),
+                &alias_refs,
+            )?;
+            let _ = self.ai_approvals().take(&proposal_id);
             self.execute(proposed_cmd, events.clone(), cancel).await?;
             format!("Approved and executed `{}`", pending.proposal.title)
         } else {
+            let _ = self.ai_approvals().take(&proposal_id);
             format!("Approved `{}`", pending.proposal.title)
         };
         drop(
@@ -2366,6 +2419,86 @@ impl RealCoreBackend {
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_get_ephemeral_auth_token(
+        &self,
+        service: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let normalized = service.trim().to_ascii_lowercase();
+        let token = match normalized.as_str() {
+            "mcp" => self
+                .mcp_server()
+                .active_auth_token()
+                .map(RedactedSecret::new),
+            "web" => self
+                .web_server()
+                .active_auth_token()
+                .map(RedactedSecret::new),
+            "falco" => self
+                .falco_webhook()
+                .active_auth_token()
+                .map(RedactedSecret::new),
+            _ => {
+                return Err(AppError::validation(format!(
+                    "unknown ephemeral auth token service `{service}` (expected `mcp`, `web`, or `falco`)"
+                )));
+            }
+        };
+        drop(
+            events
+                .send(CoreEvent::EphemeralAuthTokenReady {
+                    service: normalized,
+                    token,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_load_aliases(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let file = tokio::task::spawn_blocking(move || load_aliases_or_default(&paths))
+            .await
+            .map_err(|e| AppError::internal(format!("load_aliases task failed: {e}")))??;
+        drop(
+            events
+                .send(CoreEvent::AliasesLoaded {
+                    global: file.aliases,
+                    clusters: file.clusters,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_save_aliases(
+        &self,
+        aliases: BTreeMap<String, String>,
+        cluster_aliases: BTreeMap<String, BTreeMap<String, String>>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let paths = self.paths();
+        let file = AliasesFile {
+            aliases: aliases.clone(),
+            clusters: cluster_aliases.clone(),
+        };
+        tokio::task::spawn_blocking(move || save_aliases_atomic(&paths, &file))
+            .await
+            .map_err(|e| AppError::internal(format!("save_aliases task failed: {e}")))??;
+        drop(
+            events
+                .send(CoreEvent::AliasesLoaded {
+                    global: aliases,
+                    clusters: cluster_aliases,
+                })
                 .await,
         );
         Ok(())
@@ -2992,6 +3125,11 @@ impl RealCoreBackend {
             | CoreCommand::StoreNetworkProfileSecret { .. }
             | CoreCommand::SaveKeymaps { .. }
             | CoreCommand::LoadKeymaps
+            | CoreCommand::LoadAliases
+            | CoreCommand::SaveAliases { .. }
+            | CoreCommand::LoadPromQlSnippets
+            | CoreCommand::SavePromQlSnippets { .. }
+            | CoreCommand::DeletePortForwardPreset { .. }
             | CoreCommand::SaveUiWorkspaceState { .. }
             | CoreCommand::LoadUiWorkspaceState { .. }
             | CoreCommand::OpenAppLogFile => (AppErrorSource::Platform, "clustivo_platform"),
@@ -3001,7 +3139,8 @@ impl RealCoreBackend {
     }
 
     /// Redacts and persists `err` into SQLite `app_error_logs` and emits
-    /// `CoreEvent::AppErrorLogRecorded`, skipping `ErrorKind::Cancelled`.
+    /// `CoreEvent::AppErrorLogRecorded`, skipping `ErrorKind::Cancelled` and
+    /// `ErrorKind::UpdateCheckUnavailable` (`BUG-08` Part 4).
     pub(crate) async fn record_app_error(
         &self,
         events: &mpsc::Sender<CoreEvent>,
@@ -3010,14 +3149,13 @@ impl RealCoreBackend {
         cluster_id: Option<ClusterId>,
         err: &AppError,
     ) {
-        if err.kind == ErrorKind::Cancelled {
+        if matches!(
+            err.kind,
+            ErrorKind::Cancelled | ErrorKind::UpdateCheckUnavailable
+        ) {
             return;
         }
-        let severity = if err.kind == ErrorKind::UpdateCheckUnavailable {
-            AppErrorSeverity::Info
-        } else {
-            AppErrorSeverity::Error
-        };
+        let severity = AppErrorSeverity::Error;
         let (clean_msg, _) = redact_diagnostic_text(&err.message, false);
         let clean_detail = err
             .detail
@@ -3092,7 +3230,11 @@ impl RealCoreBackend {
                 )?;
                 let live_entries = global_diagnostic_ring().snapshot();
                 let log_path = paths.clustivo_log_file();
-                let file_entries = read_recent_log_file_after(&log_path, cleared_after, 500);
+                let daemon_log_path = paths.clustivo_daemon_log_file();
+                let file_entries = read_recent_log_files_after(
+                    &[log_path.clone(), daemon_log_path],
+                    cleared_after,
+                );
                 let merged = merge_error_log_sources(
                     db_entries,
                     live_entries,
@@ -3211,8 +3353,10 @@ impl RealCoreBackend {
                     current_sess,
                 )?;
                 let live_entries = global_diagnostic_ring().snapshot();
-                let file_entries =
-                    read_recent_log_file_after(&paths.clustivo_log_file(), cleared_after, 500);
+                let file_entries = read_recent_log_files_after(
+                    &[paths.clustivo_log_file(), paths.clustivo_daemon_log_file()],
+                    cleared_after,
+                );
                 let entries = merge_error_log_sources(
                     db_entries,
                     live_entries,
@@ -3621,7 +3765,7 @@ impl RealCoreBackend {
             let reachability = compute_reachability(&snap, reach_ns);
             let rbac = build_rbac_subject_tree(&snap);
             let cloud_iam = analyze_cloud_iam(&snap, now_ms);
-            analyze_attack_paths_with_runtime(
+            analyze_attack_paths_with_scope(
                 &snap,
                 &topology,
                 &reachability,
@@ -3629,6 +3773,7 @@ impl RealCoreBackend {
                 &cloud_iam,
                 &security,
                 &runtime_alerts,
+                namespace.as_deref(),
                 now_ms,
             )
         })
@@ -4133,6 +4278,14 @@ impl RealCoreBackend {
         let paths = self.paths();
         let mut app_cfg = self.config();
         let (updated_cfg, space_id, rev, sha) = tokio::task::spawn_blocking(move || {
+            // Preserve existing Keychain refs and sync cursor when incoming fields are `None` / 0
+            // for the same space/backend kind so unrelated UI toggles never wipe credentials (`BUG-P5-01`).
+            preserve_existing_team_sync_refs(
+                &app_cfg.team_sync,
+                &mut sync_cfg,
+                passphrase.is_some(),
+                backend_secret.is_some(),
+            );
             store_team_sync_secrets(
                 &mut sync_cfg,
                 passphrase.as_ref(),
@@ -4149,7 +4302,12 @@ impl RealCoreBackend {
         .await
         .map_err(|e| AppError::internal(format!("configure_team_sync task failed: {e}")))??;
 
-        self.replace_in_memory_config(updated_cfg);
+        self.replace_in_memory_config(updated_cfg.clone());
+        drop(
+            events
+                .send(CoreEvent::ConfigLoaded(Box::new(updated_cfg)))
+                .await,
+        );
         let report = TeamSyncStatusReport {
             space_id: space_id.clone(),
             revision: rev,
@@ -4209,7 +4367,8 @@ impl RealCoreBackend {
             current_epoch_ms(),
         )
         .await?;
-        self.replace_in_memory_config(cfg);
+        self.replace_in_memory_config(cfg.clone());
+        drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
         Ok(())
     }
@@ -4231,7 +4390,8 @@ impl RealCoreBackend {
             current_epoch_ms(),
         )
         .await?;
-        self.replace_in_memory_config(cfg);
+        self.replace_in_memory_config(cfg.clone());
+        drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
         Ok(())
     }
@@ -4253,7 +4413,8 @@ impl RealCoreBackend {
             current_epoch_ms(),
         )
         .await?;
-        self.replace_in_memory_config(cfg);
+        self.replace_in_memory_config(cfg.clone());
+        drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
         Ok(())
     }
@@ -4480,7 +4641,7 @@ impl RealCoreBackend {
                 compute_reachability(&snap, ns_owned.as_deref().unwrap_or("default"));
             let rbac = build_rbac_subject_tree(&snap);
             let cloud_iam = analyze_cloud_iam(&snap, now_ms);
-            let attack_paths = analyze_attack_paths_with_runtime(
+            let attack_paths = analyze_attack_paths_with_scope(
                 &snap,
                 &topology,
                 &reachability,
@@ -4488,6 +4649,7 @@ impl RealCoreBackend {
                 &cloud_iam,
                 &security,
                 &runtime_alerts,
+                ns_owned.as_deref(),
                 now_ms,
             );
             let mut plan = orchestrate_optimization_plan(
@@ -4890,6 +5052,17 @@ impl RealCoreBackend {
             {
                 guard.remove(&cluster_id);
             }
+            let reason =
+                format!("No Falco or Tetragon agent pods discovered in cluster `{cluster_id}`");
+            drop(
+                events
+                    .send(CoreEvent::RuntimeSecurityStreamStopped {
+                        cluster_id: cluster_id.clone(),
+                        reason: reason.clone(),
+                    })
+                    .await,
+            );
+            drop(events.send(CoreEvent::WarningToast(reason)).await);
             return self
                 .handle_inspect_runtime_security(cluster_id, namespace, events)
                 .await;
@@ -5032,13 +5205,17 @@ impl RealCoreBackend {
         &self,
         port: u16,
         auth_token: Option<RedactedSecret>,
+        cluster_id: Option<ClusterId>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let default_cid = self
-            .cached_catalog_entries()
-            .into_iter()
-            .next()
-            .map(|e| e.cluster_id)
+        let default_cid = cluster_id
+            .filter(|cid| !cid.as_str().trim().is_empty())
+            .or_else(|| {
+                self.cached_catalog_entries()
+                    .into_iter()
+                    .next()
+                    .map(|e| e.cluster_id)
+            })
             .unwrap_or_else(|| ClusterId::from("default"));
         let (notify_tx, mut notify_rx) =
             mpsc::channel::<(ClusterId, Vec<RuntimeSecurityAlert>)>(64);
@@ -5054,16 +5231,19 @@ impl RealCoreBackend {
             .await?;
 
         let observer_arc = self.event_observer_arc();
+        let webhook_arc = Arc::clone(self.falco_webhook());
         tokio::spawn(async move {
             while let Some((cid, alerts)) = notify_rx.recv().await {
                 let ev = CoreEvent::RuntimeSecurityAlertsBatch {
                     cluster_id: cid,
                     alerts,
                 };
+                let status_ev = CoreEvent::FalcoWebhookStatusUpdated(webhook_arc.status());
                 if let Ok(obs_guard) = observer_arc.read()
                     && let Some(obs) = obs_guard.as_ref()
                 {
                     obs(&ev);
+                    obs(&status_ev);
                 }
             }
         });
@@ -5241,7 +5421,8 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("install_wasm_extension task failed: {e}")))??;
-        self.replace_in_memory_config(cfg);
+        self.replace_in_memory_config(cfg.clone());
+        drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
@@ -5266,7 +5447,8 @@ impl RealCoreBackend {
         .map_err(|e| {
             AppError::internal(format!("set_wasm_extension_enabled task failed: {e}"))
         })??;
-        self.replace_in_memory_config(cfg);
+        self.replace_in_memory_config(cfg.clone());
+        drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
@@ -5288,7 +5470,8 @@ impl RealCoreBackend {
         })
         .await
         .map_err(|e| AppError::internal(format!("remove_wasm_extension task failed: {e}")))??;
-        self.replace_in_memory_config(cfg);
+        self.replace_in_memory_config(cfg.clone());
+        drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
@@ -5311,6 +5494,65 @@ impl RealCoreBackend {
         .map_err(|e| AppError::internal(format!("wasm dispatch task failed: {e}")))??;
         drop(events.send(CoreEvent::WasmHostDispatchReady(result)).await);
         Ok(())
+    }
+}
+
+fn preserve_existing_team_sync_refs(
+    prev: &TeamSyncConfig,
+    next: &mut TeamSyncConfig,
+    has_new_passphrase: bool,
+    has_new_backend_secret: bool,
+) {
+    let same_space =
+        !prev.space_id.trim().is_empty() && prev.space_id.trim() == next.space_id.trim();
+    if !has_new_passphrase && next.keychain_passphrase_ref.is_none() && same_space {
+        next.keychain_passphrase_ref = prev.keychain_passphrase_ref.clone();
+    }
+    if same_space {
+        if next.last_synced_revision == 0 && prev.last_synced_revision > 0 {
+            next.last_synced_revision = prev.last_synced_revision;
+        }
+        if next.last_synced_sha256.is_none() {
+            next.last_synced_sha256 = prev.last_synced_sha256.clone();
+        }
+    }
+    if !has_new_backend_secret {
+        match (&prev.backend, &mut next.backend) {
+            (
+                TeamSyncBackendKind::WebDav {
+                    keychain_secret_ref: prev_ref,
+                    ..
+                },
+                TeamSyncBackendKind::WebDav {
+                    keychain_secret_ref: next_ref,
+                    ..
+                },
+            ) => {
+                if next_ref.is_none() {
+                    *next_ref = prev_ref.clone();
+                }
+            }
+            (
+                TeamSyncBackendKind::S3Compatible {
+                    keychain_access_key_ref: prev_ak,
+                    keychain_secret_key_ref: prev_sk,
+                    ..
+                },
+                TeamSyncBackendKind::S3Compatible {
+                    keychain_access_key_ref: next_ak,
+                    keychain_secret_key_ref: next_sk,
+                    ..
+                },
+            ) => {
+                if next_ak.is_none() {
+                    *next_ak = prev_ak.clone();
+                }
+                if next_sk.is_none() {
+                    *next_sk = prev_sk.clone();
+                }
+            }
+            _ => {}
+        }
     }
 }
 

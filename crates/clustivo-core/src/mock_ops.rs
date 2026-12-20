@@ -9,12 +9,12 @@ use std::sync::Arc;
 
 use clustivo_analysis::template_lint::lint_rendered_manifests;
 use clustivo_analysis::{
-    DEFAULT_TLS_EXPIRY_WARN_DAYS, aggregate_hubble_l7_summaries, analyze_attack_paths_with_runtime,
+    DEFAULT_TLS_EXPIRY_WARN_DAYS, aggregate_hubble_l7_summaries, analyze_attack_paths_with_scope,
     analyze_cloud_iam, analyze_webhook_objects, assess_drain_pdb_risks, build_change_timeline,
     build_correlated_incidents, build_node_topology, compute_pvc_disk_usage,
     compute_rightsizing_recommendations, compute_yaml_blame, default_pod_security_policy_pack,
     detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
-    export_sarif_2_1_0_string, global_search_snapshots, hubble_summaries_to_traffic_edges,
+    export_sarif_2_1_0_string, global_search_snapshots, hubble_flows_to_traffic_edges,
     inspect_tls_certs, list_yaml_templates, run_jsonpath_query,
     scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness, sweep_all_resources,
 };
@@ -39,23 +39,24 @@ use clustivo_types::{
     LocalClusterProviderStatus, LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind,
     MemoryBytes, NodeTaintLabelPatch, ObjectKey, OpenApiFieldDoc, OpenApiSchemaDoc,
     OrphanDeleteResult, PluginExecutionResult, PodContainerResizeSpec, PodResizePreview,
-    PodResizeStatus, PodStartupPhase, PodStartupWaterfall, PortForwardSpec, PromQlQueryResult,
-    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, RbacSubjectTree, ReachabilityMatrix,
-    RedactedSecret, RenderedTemplateDoc, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, RuntimeSecuritySource, SecretPatchEntry, SecurityReportKind,
-    SecurityReportSummary, SecuritySeverity, SshConfigHost, SshConfigHostSource, SweepAllFilter,
-    SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport,
-    TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId, TerminalSize,
-    TopologyLayoutKind, TrafficEdgeMetric, TrafficInterceptSpec, TrafficInterceptTool,
-    TrafficInterceptToolStatus, TrafficOverlaySource, VulnerabilityItem, WasmExtensionInstallSpec,
-    WasmExtensionSummary, WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig,
+    PodResizeStatus, PodStartupPhase, PodStartupWaterfall, PortForwardId, PortForwardSpec,
+    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, RbacSubjectTree,
+    ReachabilityMatrix, RedactedSecret, RenderedTemplateDoc, ResourceCategory, ResourceKindRef,
+    ResourceRecord, ResourceUid, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
+    SecurityReportKind, SecurityReportSummary, SecuritySeverity, SshConfigHost,
+    SshConfigHostSource, SweepAllFilter, SyncConflictResolution, TeamSyncConfig,
+    TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest,
+    TerminalSessionId, TerminalSize, TopologyLayoutKind, TrafficEdgeMetric, TrafficInterceptSpec,
+    TrafficInterceptTool, TrafficInterceptToolStatus, TrafficOverlaySource, VulnerabilityItem,
+    WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
+    WasmHostDispatchResult, WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
-use crate::ai_acp::PendingAiProposal;
+use crate::ai_acp::{PendingAiProposal, attach_confirmation_name};
 use crate::gitops_pr::{orchestrate_optimization_plan, validate_gitops_branch_name};
 use crate::local_clusters::{managed_local_kubeconfig_path, validate_local_cluster_action};
 use crate::mcp::StaticMcpDataSource;
@@ -70,7 +71,8 @@ use crate::plugins::load_plugins;
 use crate::presets::{export_workspace_preset, import_workspace_preset};
 use crate::real_helpers::{
     collect_gitops_apps_from_snapshot, convert_node_topology, extract_all_snapshot_manifests,
-    normalize_keymap_bindings, redact_snapshot_for_storage, secret_entries_to_updates_and_removals,
+    normalize_keymap_bindings, redact_snapshot_for_storage,
+    secret_entries_to_base64_updates_and_removals,
 };
 use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, build_runtime_security_report};
 use crate::safety::{MutationAction, REDACTED_MARKER, SafetyGuard};
@@ -299,8 +301,8 @@ impl MockCoreBackend {
         entries: &[SecretPatchEntry],
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let (updates, remove_keys) = secret_entries_to_updates_and_removals(entries)?;
-        let decoded_keys = {
+        let (updates_b64, remove_keys) = secret_entries_to_base64_updates_and_removals(entries)?;
+        let (decoded_keys, raw_base64, binary_keys) = {
             let mut world = self
                 .world
                 .write()
@@ -323,23 +325,36 @@ impl MockCoreBackend {
             for rk in &remove_keys {
                 map.remove(rk);
             }
-            for (k, v) in &updates {
-                map.insert(k.clone(), b64_encode(v.as_bytes()));
+            for (k, v_b64) in &updates_b64 {
+                map.insert(k.clone(), v_b64.clone());
             }
             let mut decoded = BTreeMap::new();
+            let mut raw_b64 = BTreeMap::new();
+            let mut binary_keys = Vec::new();
             for (k, v) in map.iter() {
-                let text = b64_decode(v)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
-                    .unwrap_or_else(|| v.clone());
-                decoded.insert(k.clone(), text);
+                raw_b64.insert(k.clone(), v.clone());
+                match b64_decode(v) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(text) => {
+                            decoded.insert(k.clone(), text);
+                        }
+                        Err(err) => {
+                            let len = err.into_bytes().len();
+                            binary_keys.push(k.clone());
+                            decoded.insert(k.clone(), format!("<binary:{len} bytes>"));
+                        }
+                    },
+                    Err(_) => {
+                        decoded.insert(k.clone(), v.clone());
+                    }
+                }
             }
-            decoded
+            (decoded, raw_b64, binary_keys)
         };
         let summary = format!(
             "Patched Secret {} ({} updated, {} removed)",
             key.display_qualified(),
-            updates.len(),
+            updates_b64.len(),
             remove_keys.len()
         );
         self.audit(cmd, &summary);
@@ -348,6 +363,8 @@ impl MockCoreBackend {
                 .send(CoreEvent::SecretRevealed {
                     key: key.clone(),
                     decoded_keys,
+                    raw_base64,
+                    binary_keys,
                 })
                 .await,
         );
@@ -648,6 +665,17 @@ impl MockCoreBackend {
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         self.store().save_port_forward(&spec)?;
+        let saved = self.store().list_port_forwards()?;
+        drop(events.send(CoreEvent::SavedPortForwardsLoaded(saved)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_delete_port_forward_preset(
+        &self,
+        id: PortForwardId,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        self.store().delete_port_forward(&id)?;
         let saved = self.store().list_port_forwards()?;
         drop(events.send(CoreEvent::SavedPortForwardsLoaded(saved)).await);
         Ok(())
@@ -1313,6 +1341,31 @@ impl MockCoreBackend {
         Ok(())
     }
 
+    pub(crate) async fn mock_load_promql_snippets(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snippets = self
+            .store()
+            .get_kv_json("promql_snippets")?
+            .and_then(|raw| serde_json::from_str::<Vec<SavedPromQlSnippet>>(&raw).ok())
+            .unwrap_or_default();
+        drop(events.send(CoreEvent::PromQlSnippetsLoaded(snippets)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_save_promql_snippets(
+        &self,
+        snippets: Vec<SavedPromQlSnippet>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let payload = serde_json::to_string(&snippets)?;
+        self.store()
+            .set_kv_json("promql_snippets", &payload, self.mock_now_ms())?;
+        drop(events.send(CoreEvent::PromQlSnippetsLoaded(snippets)).await);
+        Ok(())
+    }
+
     pub(crate) async fn mock_fetch_kubelet_node_stats(
         &self,
         cluster_id: ClusterId,
@@ -1462,36 +1515,44 @@ impl MockCoreBackend {
         cluster_id: ClusterId,
         target_image: Option<String>,
         include_sbom: bool,
+        skip_cve: bool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let img =
             target_image.unwrap_or_else(|| "ghcr.io/clustivo/checkout-api:v1.12.0".to_owned());
+        let sbom_only = skip_cve;
         let reports = vec![SecurityReportSummary {
             id: format!("mock-trivy-{}", cluster_id.0),
             cluster_id: cluster_id.clone(),
             namespace: Some("payments".to_owned()),
             resource_name: "checkout-api".to_owned(),
             image: Some(img),
-            kind: if include_sbom {
+            kind: if sbom_only {
                 SecurityReportKind::SbomReport
+            } else if include_sbom {
+                SecurityReportKind::TrivyCliImage
             } else {
                 SecurityReportKind::VulnerabilityReport
             },
-            critical: 1,
-            high: 2,
-            medium: 4,
-            low: 1,
+            critical: if sbom_only { 0 } else { 1 },
+            high: if sbom_only { 0 } else { 2 },
+            medium: if sbom_only { 0 } else { 4 },
+            low: if sbom_only { 0 } else { 1 },
             unknown: 0,
-            items: vec![VulnerabilityItem {
-                vuln_id: "CVE-2026-0001".to_owned(),
-                pkg_name: "openssl".to_owned(),
-                installed_version: "3.0.11".to_owned(),
-                fixed_version: Some("3.0.15".to_owned()),
-                severity: SecuritySeverity::Critical,
-                title: "Mock TLS parser vulnerability".to_owned(),
-                primary_url: Some("https://avd.aquasec.com/nvd/cve-2026-0001".to_owned()),
-            }],
-            sbom_component_count: include_sbom.then_some(48),
+            items: if sbom_only {
+                Vec::new()
+            } else {
+                vec![VulnerabilityItem {
+                    vuln_id: "CVE-2026-0001".to_owned(),
+                    pkg_name: "openssl".to_owned(),
+                    installed_version: "3.0.11".to_owned(),
+                    fixed_version: Some("3.0.15".to_owned()),
+                    severity: SecuritySeverity::Critical,
+                    title: "Mock TLS parser vulnerability".to_owned(),
+                    primary_url: Some("https://avd.aquasec.com/nvd/cve-2026-0001".to_owned()),
+                }]
+            },
+            sbom_component_count: (include_sbom || sbom_only).then_some(48),
             scanned_at_epoch_ms: self.mock_now_ms(),
         }];
         drop(
@@ -1956,13 +2017,15 @@ impl MockCoreBackend {
     pub(crate) async fn mock_approve_ai_action(
         &self,
         proposal_id: String,
+        confirmation_name: Option<String>,
         events: &mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
-        let pending = self
+        let mut pending = self
             .ai_approvals()
-            .take(&proposal_id)
+            .get(&proposal_id)
             .ok_or_else(|| AppError::not_found(format!("AI proposal `{proposal_id}` not found")))?;
+        attach_confirmation_name(&mut pending, confirmation_name);
         let summary = if let Some(cmd) = pending.command {
             let cfg = self.config();
             SafetyGuard::check_command_with_break_glass(
@@ -1971,9 +2034,11 @@ impl MockCoreBackend {
                 &self.break_glass,
                 current_epoch_ms(),
             )?;
+            let _ = self.ai_approvals().take(&proposal_id);
             self.execute(cmd, events.clone(), cancel).await?;
             format!("Approved & executed `{}`", pending.proposal.title)
         } else {
+            let _ = self.ai_approvals().take(&proposal_id);
             format!("Approved `{}`", pending.proposal.title)
         };
         drop(
@@ -2060,6 +2125,93 @@ impl MockCoreBackend {
         drop(
             events
                 .send(CoreEvent::WasmExtensionsListed { extensions })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_get_ephemeral_auth_token(
+        &self,
+        service: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let normalized = service.trim().to_ascii_lowercase();
+        let token = match normalized.as_str() {
+            "mcp" => self
+                .mcp_server()
+                .active_auth_token()
+                .map(RedactedSecret::new),
+            "web" => {
+                let running = self
+                    .web_server_state
+                    .read()
+                    .map(|g| g.running)
+                    .unwrap_or(false);
+                running.then(|| RedactedSecret::new("mock-web-ephemeral-session-token"))
+            }
+            "falco" => {
+                let running = self
+                    .falco_webhook_state
+                    .read()
+                    .map(|g| g.running)
+                    .unwrap_or(false);
+                running.then(|| RedactedSecret::new("mock-falco-ephemeral-webhook-token"))
+            }
+            _ => {
+                return Err(AppError::validation(format!(
+                    "unknown ephemeral auth token service `{service}` (expected `mcp`, `web`, or `falco`)"
+                )));
+            }
+        };
+        drop(
+            events
+                .send(CoreEvent::EphemeralAuthTokenReady {
+                    service: normalized,
+                    token,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_load_aliases(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let (global, clusters) = self
+            .store()
+            .get_kv_json("aliases")?
+            .and_then(|raw| {
+                serde_json::from_str::<(
+                    BTreeMap<String, String>,
+                    BTreeMap<String, BTreeMap<String, String>>,
+                )>(&raw)
+                .ok()
+            })
+            .unwrap_or_default();
+        drop(
+            events
+                .send(CoreEvent::AliasesLoaded { global, clusters })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_save_aliases(
+        &self,
+        aliases: BTreeMap<String, String>,
+        cluster_aliases: BTreeMap<String, BTreeMap<String, String>>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let payload = serde_json::to_string(&(&aliases, &cluster_aliases))?;
+        self.store()
+            .set_kv_json("aliases", &payload, self.mock_now_ms())?;
+        drop(
+            events
+                .send(CoreEvent::AliasesLoaded {
+                    global: aliases,
+                    clusters: cluster_aliases,
+                })
                 .await,
         );
         Ok(())
@@ -2890,7 +3042,7 @@ impl MockCoreBackend {
             },
         ];
         let runtime_alerts = self.runtime_alerts.list_alerts(cluster_id, namespace);
-        let mut report = analyze_attack_paths_with_runtime(
+        let mut report = analyze_attack_paths_with_scope(
             &snap,
             &topology,
             &reachability,
@@ -2898,6 +3050,7 @@ impl MockCoreBackend {
             &cloud_iam,
             &security,
             &runtime_alerts,
+            namespace,
             now_ms,
         );
         if let Some(ns) = namespace.map(str::trim).filter(|s| !s.is_empty()) {
@@ -3788,8 +3941,14 @@ impl MockCoreBackend {
         let now_ms = self.mock_now_ms();
         let bundle_sha256 = sha256_hex(format!("mock-team-sync:{space_id}:{now_ms}").as_bytes());
 
-        if let Ok(mut cfg) = self.config.write() {
+        let updated_cfg = if let Ok(mut cfg) = self.config.write() {
             cfg.team_sync = config.clone();
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg) = updated_cfg {
+            drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         }
 
         let revision = if let Ok(mut spaces) = self.team_sync_spaces.write() {
@@ -3922,9 +4081,15 @@ impl MockCoreBackend {
                 (1, sha)
             }
         };
-        if let Ok(mut cfg) = self.config.write() {
+        let updated_cfg = if let Ok(mut cfg) = self.config.write() {
             cfg.team_sync.last_synced_revision = revision;
             cfg.team_sync.last_synced_sha256 = Some(bundle_sha256.clone());
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg) = updated_cfg {
+            drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         }
         let mut changed = vec!["aliases".to_owned(), "promql_snippets".to_owned()];
         if allow_import_plugins {
@@ -4029,11 +4194,17 @@ impl MockCoreBackend {
                 }
             }
         };
-        if !report.conflict_detected
+        let updated_cfg = if !report.conflict_detected
             && let Ok(mut cfg) = self.config.write()
         {
             cfg.team_sync.last_synced_revision = report.revision;
             cfg.team_sync.last_synced_sha256 = Some(report.bundle_sha256.clone());
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg) = updated_cfg {
+            drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
         }
         drop(events.send(CoreEvent::TeamSyncStatusUpdated(report)).await);
         Ok(())
@@ -4090,6 +4261,16 @@ impl MockCoreBackend {
                 ("pulled".to_owned(), 1, sha)
             }
         };
+        let updated_cfg = if let Ok(mut cfg) = self.config.write() {
+            cfg.team_sync.last_synced_revision = revision;
+            cfg.team_sync.last_synced_sha256 = Some(bundle_sha256.clone());
+            Some(cfg.clone())
+        } else {
+            None
+        };
+        if let Some(cfg) = updated_cfg {
+            drop(events.send(CoreEvent::ConfigLoaded(Box::new(cfg))).await);
+        }
         drop(
             events
                 .send(CoreEvent::TeamSyncStatusUpdated(TeamSyncStatusReport {
@@ -4220,7 +4401,7 @@ impl MockCoreBackend {
             flows.retain(|f| f.protocol == proto);
         }
         let service_summaries = aggregate_hubble_l7_summaries(&flows);
-        let topology_edges = hubble_summaries_to_traffic_edges(&service_summaries);
+        let topology_edges = hubble_flows_to_traffic_edges(&flows);
         drop(
             events
                 .send(CoreEvent::HubbleFlowBatchReady(HubbleFlowBatch {
@@ -4755,6 +4936,7 @@ impl MockCoreBackend {
         &self,
         port: u16,
         _auth_token: Option<RedactedSecret>,
+        _cluster_id: Option<ClusterId>,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
         let effective_port = if port == 0 { 2801 } else { port };
@@ -4980,6 +5162,11 @@ impl MockCoreBackend {
             }
         }
         self.sync_enabled_wasm_extensions_to_config();
+        drop(
+            events
+                .send(CoreEvent::ConfigLoaded(Box::new(self.config())))
+                .await,
+        );
 
         let extensions = self.mock_wasm_extensions_snapshot();
         drop(
@@ -5013,6 +5200,11 @@ impl MockCoreBackend {
             ext.enabled = enabled;
         }
         self.sync_enabled_wasm_extensions_to_config();
+        drop(
+            events
+                .send(CoreEvent::ConfigLoaded(Box::new(self.config())))
+                .await,
+        );
         let extensions = self.mock_wasm_extensions_snapshot();
         drop(
             events
@@ -5042,6 +5234,11 @@ impl MockCoreBackend {
             }
         }
         self.sync_enabled_wasm_extensions_to_config();
+        drop(
+            events
+                .send(CoreEvent::ConfigLoaded(Box::new(self.config())))
+                .await,
+        );
         let extensions = self.mock_wasm_extensions_snapshot();
         drop(
             events

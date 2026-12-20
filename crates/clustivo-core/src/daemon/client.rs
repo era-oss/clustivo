@@ -34,7 +34,7 @@ use crate::daemon::protocol::{
 };
 use crate::daemon::pubsub::DAEMON_EVENT_BUS_CAPACITY;
 use crate::real::RealCoreBackend;
-use crate::updater::{UpdateEngine, is_newer_version, strip_v_prefix};
+use crate::updater::{UpdateEngine, is_newer_version, resolve_updater_proxy_url, strip_v_prefix};
 use crate::{BackendMode, CoreBackend, DaemonControl};
 
 /// Maximum time a client waits for `CommandDone` after sending `ClientFrame::Cancel`.
@@ -102,7 +102,7 @@ impl DaemonClientConfig {
             auto_spawn: true,
             idle_timeout_secs: None,
             spawn_exe: None,
-            connect_timeout: Duration::from_secs(3),
+            connect_timeout: Duration::from_secs(6),
             allow_local_fallback: false,
             paths,
             timings: RecoveryTimings::default(),
@@ -124,7 +124,7 @@ impl DaemonClientConfig {
             auto_spawn: true,
             idle_timeout_secs: None,
             spawn_exe: None,
-            connect_timeout: Duration::from_secs(3),
+            connect_timeout: Duration::from_secs(6),
             allow_local_fallback: false,
             paths: Some(paths.clone()),
             timings: RecoveryTimings::default(),
@@ -194,6 +194,7 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::BuildRbacSubjectTree { .. }
         | CoreCommand::PollMetrics { .. }
         | CoreCommand::RunPromQlQuery(_)
+        | CoreCommand::LoadPromQlSnippets
         | CoreCommand::ListPrometheusAlerts { .. }
         | CoreCommand::FetchKubeletNodeStats { .. }
         | CoreCommand::RunUpgradeReadinessScan { .. }
@@ -213,9 +214,11 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::ExportWorkspacePreset { .. }
         | CoreCommand::ListAiAgents
         | CoreCommand::McpServerStatus
+        | CoreCommand::GetEphemeralAuthToken { .. }
         | CoreCommand::CheckForUpdates { .. }
         | CoreCommand::ListWasmExtensions
         | CoreCommand::LoadKeymaps
+        | CoreCommand::LoadAliases
         | CoreCommand::FetchTrafficOverlay { .. }
         | CoreCommand::DiffLocalManifests { .. }
         | CoreCommand::InspectWebhooks { .. }
@@ -284,6 +287,7 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::StartPortForward(_)
         | CoreCommand::StopPortForward { .. }
         | CoreCommand::SavePortForwardPreset(_)
+        | CoreCommand::DeletePortForwardPreset { .. }
         | CoreCommand::RunHttpBenchmark(_)
         | CoreCommand::SaveConfigSnapshot { .. }
         | CoreCommand::SaveAppProject(_)
@@ -313,6 +317,8 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::SkipUpdateVersion { .. }
         | CoreCommand::SetUpdateSettings { .. }
         | CoreCommand::SaveKeymaps { .. }
+        | CoreCommand::SaveAliases { .. }
+        | CoreCommand::SavePromQlSnippets { .. }
         | CoreCommand::SaveUiWorkspaceState { .. }
         | CoreCommand::RecordAppErrorLog { .. }
         | CoreCommand::ClearAppErrorLogs { .. }
@@ -1824,10 +1830,21 @@ impl DaemonCoreBackend {
                 let updater = Arc::clone(&self.local_updater);
                 let paths = self.session.paths.clone();
                 let profile = self.session.profile.clone();
-                let settings = self.config().update_settings;
+                let cfg = self.config();
+                let settings = cfg.update_settings.clone();
                 let cancel_bg = cancel.clone();
                 let state = tokio::task::spawn_blocking(move || {
-                    updater.check_for_updates(&paths, &profile, &settings, force, &cancel_bg)
+                    let keychain = OsKeychainBackend;
+                    let proxy_url =
+                        resolve_updater_proxy_url(&cfg, "https://api.github.com", Some(&keychain));
+                    updater.check_for_updates_with_proxy(
+                        &paths,
+                        &profile,
+                        &settings,
+                        force,
+                        proxy_url.as_deref(),
+                        &cancel_bg,
+                    )
                 })
                 .await
                 .map_err(|err| {
@@ -1850,17 +1867,22 @@ impl DaemonCoreBackend {
                 let updater = Arc::clone(&self.local_updater);
                 let paths = self.session.paths.clone();
                 let profile = self.session.profile.clone();
+                let cfg = self.config();
                 let (dl_token_id, dl_cancel) =
                     self.local_updater.begin_download_cancel_token(&cancel);
                 let dl_cancel_bg = dl_cancel.clone();
                 let events_bg = events.clone();
                 let res = tokio::task::spawn_blocking(move || {
+                    let keychain = OsKeychainBackend;
+                    let proxy_url =
+                        resolve_updater_proxy_url(&cfg, "https://github.com", Some(&keychain));
                     let mut on_progress = |progress: UpdateProgress| {
                         drop(events_bg.try_send(CoreEvent::UpdateDownloadProgress(progress)));
                     };
-                    let outcome = updater.download_and_stage(
+                    let outcome = updater.download_and_stage_with_proxy(
                         &paths,
                         &profile,
+                        proxy_url.as_deref(),
                         &dl_cancel_bg,
                         &mut on_progress,
                     );

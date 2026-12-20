@@ -44,7 +44,7 @@ use crate::logs::{LogChunk, LogStreamId, LogStreamSpec};
 use crate::metrics::{
     CapacityRow, ControlPlaneHealth, KubeletNodeStats, MetricsSeries, OpenCostAllocation,
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow,
-    RightsizingRecommendation,
+    RightsizingRecommendation, SavedPromQlSnippet,
 };
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
@@ -311,6 +311,9 @@ pub enum CoreCommand {
         id: PortForwardId,
     },
     SavePortForwardPreset(PortForwardSpec),
+    DeletePortForwardPreset {
+        id: PortForwardId,
+    },
     LoadSavedPortForwards,
     RunHttpBenchmark(HttpBenchmarkSpec),
 
@@ -446,6 +449,10 @@ pub enum CoreCommand {
         namespace: Option<String>,
     },
     RunPromQlQuery(PromQlQuerySpec),
+    LoadPromQlSnippets,
+    SavePromQlSnippets {
+        snippets: Vec<SavedPromQlSnippet>,
+    },
     ListPrometheusAlerts {
         cluster_id: ClusterId,
     },
@@ -481,6 +488,8 @@ pub enum CoreCommand {
         target_image: Option<String>,
         manifest_yaml: Option<String>,
         include_sbom: bool,
+        #[serde(default)]
+        skip_cve: bool,
     },
     ListSecurityReports {
         cluster_id: ClusterId,
@@ -545,6 +554,8 @@ pub enum CoreCommand {
     },
     ApproveAiAction {
         proposal_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
     },
     DenyAiAction {
         proposal_id: String,
@@ -552,6 +563,11 @@ pub enum CoreCommand {
     StartMcpServer,
     StopMcpServer,
     McpServerStatus,
+    /// Returns the live in-memory ephemeral Bearer auth token for `"mcp"`, `"web"`, or `"falco"`
+    /// strictly on explicit user request (never persisted to `config.toml`, never logged).
+    GetEphemeralAuthToken {
+        service: String,
+    },
 
     // Auto-Updater (F-17)
     CheckForUpdates {
@@ -574,6 +590,11 @@ pub enum CoreCommand {
         bindings: Vec<KeymapBinding>,
     },
     LoadKeymaps,
+    LoadAliases,
+    SaveAliases {
+        aliases: BTreeMap<String, String>,
+        cluster_aliases: BTreeMap<String, BTreeMap<String, String>>,
+    },
     FetchTrafficOverlay {
         cluster_id: ClusterId,
         namespace: Option<String>,
@@ -764,6 +785,8 @@ pub enum CoreCommand {
         port: u16,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         auth_token: Option<RedactedSecret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cluster_id: Option<ClusterId>,
     },
     StopFalcoWebhookReceiver,
     InspectFederation {
@@ -861,6 +884,7 @@ impl CoreCommand {
             | Self::StartPortForward(_)
             | Self::StopPortForward { .. }
             | Self::SavePortForwardPreset(_)
+            | Self::DeletePortForwardPreset { .. }
             | Self::LoadSavedPortForwards
             | Self::RunHttpBenchmark(_)
             | Self::BuildChangeTimeline { .. }
@@ -890,6 +914,8 @@ impl CoreCommand {
             | Self::BuildRbacSubjectTree { .. }
             | Self::PollMetrics { .. }
             | Self::RunPromQlQuery(_)
+            | Self::LoadPromQlSnippets
+            | Self::SavePromQlSnippets { .. }
             | Self::ListPrometheusAlerts { .. }
             | Self::FetchKubeletNodeStats { .. }
             | Self::ConfigureExternalPrometheus { .. }
@@ -917,6 +943,7 @@ impl CoreCommand {
             | Self::StartMcpServer
             | Self::StopMcpServer
             | Self::McpServerStatus
+            | Self::GetEphemeralAuthToken { .. }
             | Self::CheckForUpdates { .. }
             | Self::DownloadAndStageUpdate
             | Self::ApplyStagedUpdate
@@ -926,6 +953,8 @@ impl CoreCommand {
             | Self::ListWasmExtensions
             | Self::SaveKeymaps { .. }
             | Self::LoadKeymaps
+            | Self::LoadAliases
+            | Self::SaveAliases { .. }
             | Self::FetchTrafficOverlay { .. }
             | Self::DiffLocalManifests { .. }
             | Self::InspectWebhooks { .. }
@@ -1117,6 +1146,7 @@ impl CoreCommand {
                     Some(cluster_id)
                 }
             },
+            Self::StartFalcoWebhookReceiver { cluster_id, .. } => cluster_id.as_ref(),
             Self::ReloadKubeconfigs
             | Self::WatchResourceKind { .. }
             | Self::SweepAllResources { .. }
@@ -1125,6 +1155,7 @@ impl CoreCommand {
             | Self::TerminalResize { .. }
             | Self::CloseTerminal { .. }
             | Self::StopPortForward { .. }
+            | Self::DeletePortForwardPreset { .. }
             | Self::LoadSavedPortForwards
             | Self::RunHttpBenchmark(_)
             | Self::DiffConfigSnapshots { .. }
@@ -1139,6 +1170,8 @@ impl CoreCommand {
             | Self::HelmTemplateDryRun { .. }
             | Self::BuildGitOpsFleetMatrix { .. }
             | Self::ComputeCapacityMatrix { .. }
+            | Self::LoadPromQlSnippets
+            | Self::SavePromQlSnippets { .. }
             | Self::DiscoverCloudClusters { .. }
             | Self::ImportCloudCluster { .. }
             | Self::ListSshConfigHosts
@@ -1151,6 +1184,7 @@ impl CoreCommand {
             | Self::StartMcpServer
             | Self::StopMcpServer
             | Self::McpServerStatus
+            | Self::GetEphemeralAuthToken { .. }
             | Self::CheckForUpdates { .. }
             | Self::DownloadAndStageUpdate
             | Self::ApplyStagedUpdate
@@ -1160,6 +1194,8 @@ impl CoreCommand {
             | Self::ListWasmExtensions
             | Self::SaveKeymaps { .. }
             | Self::LoadKeymaps
+            | Self::LoadAliases
+            | Self::SaveAliases { .. }
             | Self::ListAppErrorLogs { .. }
             | Self::RecordAppErrorLog { .. }
             | Self::ClearAppErrorLogs { .. }
@@ -1182,7 +1218,6 @@ impl CoreCommand {
             | Self::GetWebServerStatus
             | Self::ProbeLocalClusterProviders
             | Self::ProbeTrafficInterceptTools
-            | Self::StartFalcoWebhookReceiver { .. }
             | Self::StopFalcoWebhookReceiver
             | Self::InstallWasmExtension(_)
             | Self::SetWasmExtensionEnabled { .. }
@@ -1240,6 +1275,10 @@ pub enum CoreEvent {
     SecretRevealed {
         key: ObjectKey,
         decoded_keys: BTreeMap<String, String>,
+        #[serde(default)]
+        raw_base64: BTreeMap<String, String>,
+        #[serde(default)]
+        binary_keys: Vec<String>,
     },
     YamlDiffReady {
         title: String,
@@ -1337,6 +1376,7 @@ pub enum CoreEvent {
         series: Vec<MetricsSeries>,
     },
     PromQlQueryReady(PromQlQueryResult),
+    PromQlSnippetsLoaded(Vec<SavedPromQlSnippet>),
     PrometheusAlertsReady {
         cluster_id: ClusterId,
         alerts: Vec<PrometheusAlert>,
@@ -1393,6 +1433,16 @@ pub enum CoreEvent {
     AiAgentsListed(Vec<AiAgentInfo>),
     AiEvent(AiEvent),
     McpServerStatus(McpServerState),
+    /// Returns the requested live ephemeral session Bearer token (`"mcp"`, `"web"`, `"falco"`).
+    /// Always redacted in `Debug` output and never persisted to `config.toml`.
+    EphemeralAuthTokenReady {
+        service: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        token: Option<RedactedSecret>,
+    },
+    /// Authoritative updated [`AppConfig`] emitted after backend-side config mutations
+    /// (Team Sync, WASM registry, etc.) so UI state stays synchronized (`BUG-P5-01`, `BUG-P5-28`).
+    ConfigLoaded(Box<AppConfig>),
 
     // Auto-Updater (F-17)
     UpdateStateChanged(Box<UpdateState>),
@@ -1410,6 +1460,10 @@ pub enum CoreEvent {
     },
     KeymapsLoaded {
         bindings: Vec<KeymapBinding>,
+    },
+    AliasesLoaded {
+        global: BTreeMap<String, String>,
+        clusters: BTreeMap<String, BTreeMap<String, String>>,
     },
     TrafficOverlayReady {
         cluster_id: ClusterId,
@@ -1480,6 +1534,12 @@ pub enum CoreEvent {
     RuntimeSecurityAlertsBatch {
         cluster_id: ClusterId,
         alerts: Vec<RuntimeSecurityAlert>,
+    },
+    /// Emitted when a runtime security pod-log stream ends early (e.g. zero Falco/Tetragon agent
+    /// pods exist in the cluster) so frontends reset streaming UI state cleanly (`BUG-P5-24`).
+    RuntimeSecurityStreamStopped {
+        cluster_id: ClusterId,
+        reason: String,
     },
     FalcoWebhookStatusUpdated(FalcoWebhookReceiverState),
     FederationReady(FederationReport),
@@ -1562,14 +1622,25 @@ impl std::fmt::Debug for CoreEvent {
                 f.debug_tuple("SweepAllResourcesReady").field(v).finish()
             }
             Self::JsonPathQueryReady(v) => f.debug_tuple("JsonPathQueryReady").field(v).finish(),
-            Self::SecretRevealed { key, decoded_keys } => {
-                let redacted: BTreeMap<&str, &str> = decoded_keys
+            Self::SecretRevealed {
+                key,
+                decoded_keys,
+                raw_base64,
+                binary_keys,
+            } => {
+                let redacted_decoded: BTreeMap<&str, &str> = decoded_keys
+                    .keys()
+                    .map(|k| (k.as_str(), "[REDACTED]"))
+                    .collect();
+                let redacted_b64: BTreeMap<&str, &str> = raw_base64
                     .keys()
                     .map(|k| (k.as_str(), "[REDACTED]"))
                     .collect();
                 f.debug_struct("SecretRevealed")
                     .field("key", key)
-                    .field("decoded_keys", &redacted)
+                    .field("decoded_keys", &redacted_decoded)
+                    .field("raw_base64", &redacted_b64)
+                    .field("binary_keys", binary_keys)
                     .finish()
             }
             Self::YamlDiffReady {
@@ -1730,6 +1801,9 @@ impl std::fmt::Debug for CoreEvent {
                 .field("series", series)
                 .finish(),
             Self::PromQlQueryReady(v) => f.debug_tuple("PromQlQueryReady").field(v).finish(),
+            Self::PromQlSnippetsLoaded(v) => {
+                f.debug_tuple("PromQlSnippetsLoaded").field(v).finish()
+            }
             Self::PrometheusAlertsReady { cluster_id, alerts } => f
                 .debug_struct("PrometheusAlertsReady")
                 .field("cluster_id", cluster_id)
@@ -1823,6 +1897,12 @@ impl std::fmt::Debug for CoreEvent {
             Self::AiAgentsListed(v) => f.debug_tuple("AiAgentsListed").field(v).finish(),
             Self::AiEvent(v) => f.debug_tuple("AiEvent").field(v).finish(),
             Self::McpServerStatus(v) => f.debug_tuple("McpServerStatus").field(v).finish(),
+            Self::EphemeralAuthTokenReady { service, token } => f
+                .debug_struct("EphemeralAuthTokenReady")
+                .field("service", service)
+                .field("token", token)
+                .finish(),
+            Self::ConfigLoaded(v) => f.debug_tuple("ConfigLoaded").field(v).finish(),
             Self::UpdateStateChanged(v) => f.debug_tuple("UpdateStateChanged").field(v).finish(),
             Self::UpdateStatusSnapshot(v) => {
                 f.debug_tuple("UpdateStatusSnapshot").field(v).finish()
@@ -1845,6 +1925,11 @@ impl std::fmt::Debug for CoreEvent {
             Self::KeymapsLoaded { bindings } => f
                 .debug_struct("KeymapsLoaded")
                 .field("bindings", bindings)
+                .finish(),
+            Self::AliasesLoaded { global, clusters } => f
+                .debug_struct("AliasesLoaded")
+                .field("global", global)
+                .field("clusters", clusters)
                 .finish(),
             Self::TrafficOverlayReady { cluster_id, edges } => f
                 .debug_struct("TrafficOverlayReady")
@@ -1969,6 +2054,11 @@ impl std::fmt::Debug for CoreEvent {
                 .debug_struct("RuntimeSecurityAlertsBatch")
                 .field("cluster_id", cluster_id)
                 .field("alerts", alerts)
+                .finish(),
+            Self::RuntimeSecurityStreamStopped { cluster_id, reason } => f
+                .debug_struct("RuntimeSecurityStreamStopped")
+                .field("cluster_id", cluster_id)
+                .field("reason", reason)
                 .finish(),
             Self::FalcoWebhookStatusUpdated(v) => {
                 f.debug_tuple("FalcoWebhookStatusUpdated").field(v).finish()

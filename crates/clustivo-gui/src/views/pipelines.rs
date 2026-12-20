@@ -387,19 +387,33 @@ fn render_step_row<S: GuiHost>(
             name: pod_name.clone(),
             uid: clustivo_types::ResourceUid::new(format!("pipeline-pod-{pod_name}")),
         };
+        let step_container = step.container_name.clone();
         meta_row = meta_row.child(
             Button::new(tr(lang, "pipelines.open_step_logs"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::StartLogsForKey {
-                            key: pod_key.clone(),
-                            previous: false,
-                        },
-                    );
+                    if let Some(container) = step_container.clone().filter(|c| !c.trim().is_empty())
+                    {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartContainerLogs {
+                                key: pod_key.clone(),
+                                container: Some(container),
+                                previous: false,
+                            },
+                        );
+                    } else {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: pod_key.clone(),
+                                previous: false,
+                            },
+                        );
+                    }
                 })
                 .build(k)
                 .key(format!("pipeline-step-logs-btn-{step_idx}")),

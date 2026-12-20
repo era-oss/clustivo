@@ -112,6 +112,11 @@ pub struct GuiWidgets {
     pub intercept_path_edit: TextEdit,
     pub intercept_bpf_edit: TextEdit,
     pub intercept_confirm_edit: TextEdit,
+    pub intercept_local_command_edit: TextEdit,
+    pub intercept_container_edit: TextEdit,
+    pub intercept_queue_split_edit: TextEdit,
+    pub intercept_exclude_env_edit: TextEdit,
+    pub intercept_pcap_edit: TextEdit,
     pub promql_snippet_name_edit: TextEdit,
     pub team_sync_space_edit: TextEdit,
     pub team_sync_passphrase_edit: TextEdit,
@@ -119,6 +124,7 @@ pub struct GuiWidgets {
     pub team_sync_extra_edit: TextEdit,
     pub team_sync_backend_secret_edit: TextEdit,
     pub falco_webhook_token_edit: TextEdit,
+    pub falco_webhook_port_edit: TextEdit,
     pub templates_preview_path_edit: TextEdit,
     pub templates_preview_values_file_edit: TextEdit,
     pub templates_preview_set_edit: TextEdit,
@@ -127,6 +133,9 @@ pub struct GuiWidgets {
     pub local_cluster_name_edit: TextEdit,
     pub wasm_install_path_edit: TextEdit,
     pub crd_search_edit: TextEdit,
+    pub sidebar_filter_edit: TextEdit,
+    pub helm_upgrade_chart_ref_edit: TextEdit,
+    pub ai_api_key_edit: TextEdit,
     /// Secret scratch buffer zeroized on drop.
     pub secret_edit_scratch: String,
     pub toast_stack: ToastStack<u64>,
@@ -136,8 +145,8 @@ pub struct GuiWidgets {
 impl Default for GuiWidgets {
     fn default() -> Self {
         Self {
-            sidebar_pane: PaneState::new(220.0).range(176.0, 320.0),
-            inspector_pane: PaneState::new(396.0).range(300.0, 620.0).collapsed(),
+            sidebar_pane: PaneState::new(236.0).range(188.0, 320.0),
+            inspector_pane: PaneState::new(440.0).range(360.0, 720.0).collapsed(),
             resources_table: TableState::new().key("resources-table"),
             capacity_table: TableState::new().key("capacity-table"),
             helm_table: TableState::new().key("helm-table"),
@@ -238,6 +247,11 @@ impl Default for GuiWidgets {
             intercept_path_edit: TextEdit::new(""),
             intercept_bpf_edit: TextEdit::new(""),
             intercept_confirm_edit: TextEdit::new(""),
+            intercept_local_command_edit: TextEdit::new(""),
+            intercept_container_edit: TextEdit::new(""),
+            intercept_queue_split_edit: TextEdit::new(""),
+            intercept_exclude_env_edit: TextEdit::new(""),
+            intercept_pcap_edit: TextEdit::new(""),
             promql_snippet_name_edit: TextEdit::new(""),
             team_sync_space_edit: TextEdit::new("team-default"),
             team_sync_passphrase_edit: TextEdit::new(""),
@@ -245,6 +259,7 @@ impl Default for GuiWidgets {
             team_sync_extra_edit: TextEdit::new(""),
             team_sync_backend_secret_edit: TextEdit::new(""),
             falco_webhook_token_edit: TextEdit::new(""),
+            falco_webhook_port_edit: TextEdit::new("8765"),
             templates_preview_path_edit: TextEdit::new("./k8s"),
             templates_preview_values_file_edit: TextEdit::new(""),
             templates_preview_set_edit: TextEdit::new(""),
@@ -253,6 +268,9 @@ impl Default for GuiWidgets {
             local_cluster_name_edit: TextEdit::new("dev-local"),
             wasm_install_path_edit: TextEdit::new(""),
             crd_search_edit: TextEdit::new(""),
+            sidebar_filter_edit: TextEdit::new(""),
+            helm_upgrade_chart_ref_edit: TextEdit::new(""),
+            ai_api_key_edit: TextEdit::new(""),
             secret_edit_scratch: String::new(),
             toast_stack: ToastStack::default(),
             toast_heights: HashMap::new(),
@@ -268,5 +286,6 @@ impl Drop for GuiWidgets {
         self.team_sync_passphrase_edit.text.zeroize();
         self.team_sync_backend_secret_edit.text.zeroize();
         self.falco_webhook_token_edit.text.zeroize();
+        self.ai_api_key_edit.text.zeroize();
     }
 }

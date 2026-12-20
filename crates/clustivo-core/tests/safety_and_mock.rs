@@ -1783,6 +1783,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
             target_image: Some("nginx:1.27".to_owned()),
             manifest_yaml: None,
             include_sbom: true,
+            skip_cve: false,
         },
     )
     .await;
@@ -1957,6 +1958,7 @@ async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
         &backend,
         CoreCommand::ApproveAiAction {
             proposal_id: prop_id,
+            confirmation_name: None,
         },
     )
     .await;

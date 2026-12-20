@@ -246,6 +246,16 @@ pub struct NodeTopologyCard {
     pub key: ObjectKey,
     pub node_name: String,
     pub node_pool: String,
+    #[serde(default)]
+    pub zone: String,
+    #[serde(default)]
+    pub arch: Option<String>,
+    #[serde(default)]
+    pub is_spot: bool,
+    #[serde(default)]
+    pub kubelet_version: Option<String>,
+    #[serde(default)]
+    pub kubelet_version_skew: bool,
     pub health: HealthLevel,
     pub status: String,
     pub schedulable: bool,

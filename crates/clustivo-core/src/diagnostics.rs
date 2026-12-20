@@ -231,7 +231,7 @@ pub fn format_single_error_markdown(
             format_utc_timestamp(entry.last_seen_epoch_ms.unwrap_or(entry.timestamp_epoch_ms));
         let _ = writeln!(
             raw,
-            "- **Occurrences:** `{}x ({first} — {last})`",
+            "- **Occurrences:** `{}x ({first} - {last})`",
             entry.occurrence_count
         )
         .ok();

@@ -469,7 +469,31 @@ impl SafetyGuard {
     /// - Enforces typed `confirmation_name` matching resource/cluster name for high-risk mutations
     ///   in Production-tagged clusters (and force/steal operations everywhere).
     pub fn check_command(cmd: &CoreCommand, config: &AppConfig) -> Result<(), AppError> {
-        Self::check_command_inner(cmd, config, None, 0)
+        Self::check_command_inner(cmd, config, false, &[])
+    }
+
+    /// Validates `cmd` against `config` while honoring an active Break-Glass unlock flag
+    /// (for GUI confirmation modals such as `submit_confirm_modal`, `BUG-P1-02`).
+    ///
+    /// **CRITICAL INVARIANT:** `config.global_read_only == true` and Production typed-confirmation
+    /// gates are ALWAYS enforced even when `is_break_glass_unlocked == true`.
+    pub fn check_command_with_unlock_flag(
+        cmd: &CoreCommand,
+        config: &AppConfig,
+        is_break_glass_unlocked: bool,
+    ) -> Result<(), AppError> {
+        Self::check_command_inner(cmd, config, is_break_glass_unlocked, &[])
+    }
+
+    /// Validates `cmd` against `config`, Break-Glass unlock flag, and accepted cluster display /
+    /// context name aliases (`BUG-P1-02`, `BUG-12`).
+    pub fn check_command_with_unlock_flag_and_aliases(
+        cmd: &CoreCommand,
+        config: &AppConfig,
+        is_break_glass_unlocked: bool,
+        accepted_cluster_names: &[&str],
+    ) -> Result<(), AppError> {
+        Self::check_command_inner(cmd, config, is_break_glass_unlocked, accepted_cluster_names)
     }
 
     /// Validates `cmd` against `config` and active time-boxed Break-Glass unlocks (`F-20.8`).
@@ -482,14 +506,35 @@ impl SafetyGuard {
         break_glass: &BreakGlassStore,
         now_epoch_ms: i64,
     ) -> Result<(), AppError> {
-        Self::check_command_inner(cmd, config, Some(break_glass), now_epoch_ms)
+        Self::check_command_with_break_glass_and_aliases(
+            cmd,
+            config,
+            break_glass,
+            now_epoch_ms,
+            &[],
+        )
+    }
+
+    /// Validates `cmd` against `config`, active Break-Glass unlocks, and accepted cluster display /
+    /// context name aliases from the live kubeconfig catalog (`BUG-12`).
+    pub fn check_command_with_break_glass_and_aliases(
+        cmd: &CoreCommand,
+        config: &AppConfig,
+        break_glass: &BreakGlassStore,
+        now_epoch_ms: i64,
+        accepted_cluster_names: &[&str],
+    ) -> Result<(), AppError> {
+        let unlocked = cmd
+            .target_cluster_id()
+            .is_some_and(|cid| break_glass.is_unlocked_at(cid, now_epoch_ms));
+        Self::check_command_inner(cmd, config, unlocked, accepted_cluster_names)
     }
 
     fn check_command_inner(
         cmd: &CoreCommand,
         config: &AppConfig,
-        break_glass: Option<&BreakGlassStore>,
-        now_epoch_ms: i64,
+        is_break_glass_unlocked: bool,
+        accepted_cluster_names: &[&str],
     ) -> Result<(), AppError> {
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(());
@@ -555,10 +600,27 @@ impl SafetyGuard {
                     .and_then(|ov| ov.display_name.as_deref())
                     .map(str::trim)
                     .filter(|s| !s.is_empty());
-                let expected = if confirmation_name.as_deref() == Some(cluster_id.as_str()) {
-                    Some(cluster_id.as_str())
+                let matches_accepted = confirmation_name.as_deref().is_some_and(|typed| {
+                    !typed.is_empty()
+                        && (typed == cluster_id.as_str()
+                            || display_name == Some(typed)
+                            || accepted_cluster_names
+                                .iter()
+                                .map(|s| s.trim())
+                                .any(|alias| !alias.is_empty() && alias == typed))
+                });
+                let expected = if matches_accepted {
+                    confirmation_name.as_deref()
                 } else {
-                    display_name.or(Some(cluster_id.as_str()))
+                    display_name
+                        .or_else(|| {
+                            accepted_cluster_names
+                                .iter()
+                                .copied()
+                                .map(str::trim)
+                                .find(|s| !s.is_empty())
+                        })
+                        .or(Some(cluster_id.as_str()))
                 };
                 (expected, confirmation_name.as_deref())
             }
@@ -588,8 +650,23 @@ impl SafetyGuard {
                 ..
             } => {
                 yaml_name_owned = extract_yaml_object_name(yaml);
-                let expected = if confirmation_name.as_deref() == Some(cluster_id.as_str()) {
-                    Some(cluster_id.as_str())
+                let display_name = config
+                    .cluster_overrides
+                    .get(cluster_id)
+                    .and_then(|ov| ov.display_name.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let matches_cluster_alias = confirmation_name.as_deref().is_some_and(|typed| {
+                    !typed.is_empty()
+                        && (typed == cluster_id.as_str()
+                            || display_name == Some(typed)
+                            || accepted_cluster_names
+                                .iter()
+                                .map(|s| s.trim())
+                                .any(|alias| !alias.is_empty() && alias == typed))
+                });
+                let expected = if matches_cluster_alias {
+                    confirmation_name.as_deref()
                 } else {
                     yaml_name_owned.as_deref().or(Some(cluster_id.as_str()))
                 };
@@ -617,20 +694,51 @@ impl SafetyGuard {
             _ => (None, None),
         };
 
-        match break_glass {
-            Some(bg) => Self::check_mutation_action_with_break_glass(
-                action,
-                cid,
-                resource_name,
-                confirmation_name,
-                config,
-                bg,
-                now_epoch_ms,
-            ),
-            None => {
-                Self::check_mutation_action(action, cid, resource_name, confirmation_name, config)
+        Self::check_mutation_action_with_unlock_flag(
+            action,
+            cid,
+            resource_name,
+            confirmation_name,
+            config,
+            is_break_glass_unlocked,
+        )
+    }
+
+    /// Validates any [`MutationAction`] while honoring an explicit Break-Glass unlock flag.
+    ///
+    /// **CRITICAL INVARIANT:** NEVER bypasses `config.global_read_only` or Production typed
+    /// confirmation gates.
+    pub fn check_mutation_action_with_unlock_flag(
+        action: MutationAction,
+        cluster_id: &ClusterId,
+        resource_name: Option<&str>,
+        confirmation_name: Option<&str>,
+        config: &AppConfig,
+        is_break_glass_unlocked: bool,
+    ) -> Result<(), AppError> {
+        if config.global_read_only {
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: global read-only mode is enabled",
+                action.as_str()
+            )));
+        }
+        if !is_break_glass_unlocked && Self::is_effective_read_only(cluster_id, config) {
+            return Err(AppError::read_only_blocked(format!(
+                "mutation `{}` blocked: cluster `{cluster_id}` is in read-only mode",
+                action.as_str()
+            )));
+        }
+        let is_prod = Self::is_effective_production(cluster_id, config);
+        if action.is_high_risk_in(is_prod) {
+            let expected = resource_name.unwrap_or(cluster_id.as_str());
+            if confirmation_name != Some(expected) {
+                return Err(AppError::confirmation_required(format!(
+                    "type `{expected}` to confirm `{}` in cluster `{cluster_id}`",
+                    action.as_str()
+                )));
             }
         }
+        Ok(())
     }
 
     /// Validates any [`MutationAction`] against Read-Only locks and Production confirmation rules.

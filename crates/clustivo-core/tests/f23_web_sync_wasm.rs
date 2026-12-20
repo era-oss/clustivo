@@ -724,11 +724,11 @@ async fn f23_2_web_server_fail_closed_security_headers_oidc_secret_redaction_and
     .await;
     assert!(ro_resp.starts_with("HTTP/1.1 403 Forbidden"), "{ro_resp}");
 
-    // 8. SSE Logs endpoint streams `text/event-stream` cleanly.
+    // 8. SSE Logs endpoint streams `text/event-stream` cleanly (`?follow=false` snapshot mode).
     let sse_resp = send_raw_tcp(
         &addr,
         format!(
-            "GET /api/v1/clusters/{DEV_CLUSTER_ID}/logs/payments/checkout-api HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+            "GET /api/v1/clusters/{DEV_CLUSTER_ID}/logs/payments/checkout-api?follow=false HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
         )
         .as_bytes(),
     )

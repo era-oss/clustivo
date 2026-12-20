@@ -8,8 +8,8 @@ use clustivo_types::{
     BreakGlassDuration, ClusterId, ContainerFileContent, ContainerFileEntry, DrainOptions,
     DrainReport, ExternalLinkTemplate, GlobalSearchHit, JsonPathQueryResult, Language,
     NamespaceScope, NodeTaintSpec, ObjectKey, PodContainerResizeSpec, PodResizePreview,
-    PodResizeStatus, ResourceKindRef, ResourceRecord, SweepAllResult,
-    TrafficInterceptLaunchPreview, TrafficInterceptMode, TrafficInterceptTool,
+    PodResizeStatus, ResourceCategory, ResourceKindRef, ResourceRecord, SidebarPersona,
+    SweepAllResult, TrafficInterceptLaunchPreview, TrafficInterceptMode, TrafficInterceptTool,
 };
 
 use crate::state::{ActiveView, InspectorTab};
@@ -33,7 +33,7 @@ pub struct WorkspaceTab {
     pub cluster_id: Option<ClusterId>,
 }
 
-/// Single editable key row inside the in-place Secret Editor (`F-05.3`).
+/// Single editable key row inside the in-place Secret Editor (`F-05.3`, `BUG-P1-01`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretEditRow {
     pub key: String,
@@ -41,6 +41,214 @@ pub struct SecretEditRow {
     pub base64_mode: bool,
     pub deleted: bool,
     pub original_value: String,
+    /// `true` when the key contains non-UTF-8 binary bytes and must remain in Base64 mode.
+    pub is_binary: bool,
+    /// Raw Base64 payload received from `CoreEvent::SecretRevealed` (never UTF-8 coerced).
+    pub raw_base64: String,
+    /// Original Base64 payload for diff-only change detection so untouched binary keys stay intact.
+    pub original_base64: String,
+}
+
+impl SecretEditRow {
+    /// Returns `true` when this row was edited relative to the originally revealed Secret data.
+    #[must_use]
+    pub fn is_modified(&self) -> bool {
+        if self.deleted {
+            return true;
+        }
+        if self.is_binary || self.base64_mode {
+            if self.original_base64.is_empty() && self.original_value.is_empty() {
+                !self.value.is_empty()
+            } else {
+                self.value != self.original_base64
+            }
+        } else if self.original_value.is_empty() && self.original_base64.is_empty() {
+            !self.value.is_empty()
+        } else {
+            self.value != self.original_value
+        }
+    }
+}
+
+/// Collapsible sidebar section identifiers (`sidebar-ux-redesign.md` §4.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SidebarSectionId {
+    Pinned,
+    K8sWorkloads,
+    K8sNetworking,
+    K8sCluster,
+    K8sConfig,
+    K8sStorage,
+    K8sRbac,
+    K8sDra,
+    K8sCrds,
+    DomainObserve,
+    DomainDelivery,
+    DomainSecurity,
+    DomainCapacity,
+    DomainPlatform,
+}
+
+impl SidebarSectionId {
+    /// Returns the default expanded state for a given [`SidebarPersona`].
+    #[must_use]
+    pub const fn default_expanded(self, persona: SidebarPersona) -> bool {
+        matches!(
+            (self, persona),
+            (
+                Self::Pinned | Self::K8sWorkloads | Self::K8sNetworking | Self::K8sCluster,
+                _
+            ) | (
+                Self::K8sConfig | Self::DomainDelivery,
+                SidebarPersona::Developer
+            )
+        )
+    }
+
+    /// Stable Rune element key for deterministic tests & accessibility.
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Pinned => "sidebar-section-pinned",
+            Self::K8sWorkloads => "sidebar-section-workloads",
+            Self::K8sNetworking => "sidebar-section-networking",
+            Self::K8sCluster => "sidebar-section-cluster",
+            Self::K8sConfig => "sidebar-section-config",
+            Self::K8sStorage => "sidebar-section-storage",
+            Self::K8sRbac => "sidebar-section-rbac",
+            Self::K8sDra => "sidebar-section-dra",
+            Self::K8sCrds => "sidebar-crds-header",
+            Self::DomainObserve => "sidebar-section-observe",
+            Self::DomainDelivery => "sidebar-section-delivery",
+            Self::DomainSecurity => "sidebar-section-security",
+            Self::DomainCapacity => "sidebar-section-capacity",
+            Self::DomainPlatform => "sidebar-section-platform",
+        }
+    }
+
+    /// Stable string slug used by `ToggleSidebarDomain(String)` and persisted workspace overrides.
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Pinned => "pinned",
+            Self::K8sWorkloads => "k8s_workloads",
+            Self::K8sNetworking => "k8s_networking",
+            Self::K8sCluster => "k8s_cluster",
+            Self::K8sConfig => "k8s_config",
+            Self::K8sStorage => "k8s_storage",
+            Self::K8sRbac => "k8s_rbac",
+            Self::K8sDra => "k8s_dra",
+            Self::K8sCrds => "k8s_crds",
+            Self::DomainObserve => "domain_observe",
+            Self::DomainDelivery => "domain_delivery",
+            Self::DomainSecurity => "domain_security",
+            Self::DomainCapacity => "domain_capacity",
+            Self::DomainPlatform => "domain_platform",
+        }
+    }
+
+    /// Parses a persisted slug back into a [`SidebarSectionId`].
+    #[must_use]
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        Some(match slug {
+            "pinned" => Self::Pinned,
+            "k8s_workloads" => Self::K8sWorkloads,
+            "k8s_networking" => Self::K8sNetworking,
+            "k8s_cluster" => Self::K8sCluster,
+            "k8s_config" => Self::K8sConfig,
+            "k8s_storage" => Self::K8sStorage,
+            "k8s_rbac" => Self::K8sRbac,
+            "k8s_dra" => Self::K8sDra,
+            "k8s_crds" => Self::K8sCrds,
+            "domain_observe" => Self::DomainObserve,
+            "domain_delivery" => Self::DomainDelivery,
+            "domain_security" => Self::DomainSecurity,
+            "domain_capacity" => Self::DomainCapacity,
+            "domain_platform" => Self::DomainPlatform,
+            _ => return None,
+        })
+    }
+
+    /// Maps a core [`ResourceCategory`] to its [`SidebarSectionId`].
+    #[must_use]
+    pub const fn from_category(cat: ResourceCategory) -> Self {
+        match cat {
+            ResourceCategory::Workloads => Self::K8sWorkloads,
+            ResourceCategory::Networking => Self::K8sNetworking,
+            ResourceCategory::Cluster => Self::K8sCluster,
+            ResourceCategory::Config => Self::K8sConfig,
+            ResourceCategory::Storage => Self::K8sStorage,
+            ResourceCategory::Rbac => Self::K8sRbac,
+            ResourceCategory::Dra => Self::K8sDra,
+            ResourceCategory::Custom => Self::K8sCrds,
+        }
+    }
+}
+
+/// User-pinned sidebar shortcut (view or concrete K8s/CRD resource kind).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SidebarPinnedItem {
+    View {
+        slug: String,
+    },
+    ResourceKind {
+        canonical_key: String,
+        label: String,
+    },
+}
+
+impl SidebarPinnedItem {
+    /// Canonical string identifier stored in `PersistedUiWorkspaceState::pinned_sidebar_items`.
+    #[must_use]
+    pub fn pin_id(&self) -> String {
+        match self {
+            Self::View { slug } => format!("view:{slug}"),
+            Self::ResourceKind { canonical_key, .. } => format!("kind:{canonical_key}"),
+        }
+    }
+}
+
+/// Presentation mode for the Resource Inspector (`inspector-and-logs-ux-redesign.md` §2.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InspectorPresentationMode {
+    #[default]
+    SideDrawer,
+    WideModal,
+}
+
+/// Consolidated sub-modes inside the `YAML` Inspector tab (`inspector-and-logs-ux-redesign.md` §2.2).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum InspectorYamlSubMode {
+    #[default]
+    Manifest,
+    Form,
+    Diff,
+    Blame,
+}
+
+/// Presentation mode for the Pod / Workload Log Viewer (`inspector-and-logs-ux-redesign.md` §3.3).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LogsPresentationMode {
+    #[default]
+    Docked,
+    Modal,
+}
+
+/// Quick height presets for the Bottom Dock (`inspector-and-logs-ux-redesign.md` §3.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BottomDockPreset {
+    Small,
+    Medium,
+    Large,
+    Maximized,
+}
+
+/// Container option extracted from a Pod spec for the Logs toolbar selector (`§3.4`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogContainerOption {
+    pub name: String,
+    pub is_init: bool,
+    pub is_sidecar: bool,
 }
 
 /// Opt-in container file browser state inside Inspector (`F-05.7`).
@@ -154,6 +362,161 @@ pub fn parse_sign_in_hint(detail: &str) -> SignInHint {
         url,
         device_code,
     }
+}
+
+/// Extracts container options (regular, native sidecar, and init containers) from a Pod's
+/// `raw_json` or `summary_json` for the Logs container picker (`inspector-and-logs-ux-redesign.md`).
+#[must_use]
+pub fn extract_pod_log_containers(
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
+) -> Vec<LogContainerOption> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for source in [raw_json, record.and_then(|r| r.summary_json.as_ref())]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(arr) = source
+            .get("spec")
+            .and_then(|s| s.get("containers"))
+            .and_then(|v| v.as_array())
+        {
+            for c in arr {
+                if let Some(name) = c.get("name").and_then(|n| n.as_str()).map(str::trim)
+                    && !name.is_empty()
+                    && seen.insert(name.to_owned())
+                {
+                    out.push(LogContainerOption {
+                        name: name.to_owned(),
+                        is_init: false,
+                        is_sidecar: false,
+                    });
+                }
+            }
+        }
+        if let Some(arr) = source
+            .get("spec")
+            .and_then(|s| s.get("initContainers"))
+            .and_then(|v| v.as_array())
+        {
+            for c in arr {
+                if let Some(name) = c.get("name").and_then(|n| n.as_str()).map(str::trim)
+                    && !name.is_empty()
+                    && seen.insert(name.to_owned())
+                {
+                    let is_sidecar = c
+                        .get("restartPolicy")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|p| p.eq_ignore_ascii_case("Always"));
+                    out.push(LogContainerOption {
+                        name: name.to_owned(),
+                        is_init: !is_sidecar,
+                        is_sidecar,
+                    });
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        for name in extract_pod_containers(record, raw_json) {
+            if seen.insert(name.clone()) {
+                out.push(LogContainerOption {
+                    name,
+                    is_init: false,
+                    is_sidecar: false,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Extracts all in-place resizable containers (regular containers + native sidecars with
+/// `restartPolicy: Always`) together with their live `requests`/`limits` (`BUG-13`).
+#[must_use]
+pub fn extract_pod_resizable_containers(
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
+) -> Vec<PodContainerResizeSpec> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    let parse_container = |c: &serde_json::Value| -> Option<PodContainerResizeSpec> {
+        let name = c.get("name")?.as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let get_res = |section: &str, key: &str| -> Option<String> {
+            c.get("resources")?
+                .get(section)?
+                .get(key)?
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+        };
+        Some(PodContainerResizeSpec {
+            container_name: name.to_owned(),
+            cpu_request: get_res("requests", "cpu"),
+            cpu_limit: get_res("limits", "cpu"),
+            memory_request: get_res("requests", "memory"),
+            memory_limit: get_res("limits", "memory"),
+            ..Default::default()
+        })
+    };
+
+    for source in [raw_json, record.and_then(|r| r.summary_json.as_ref())]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(arr) = source
+            .get("spec")
+            .and_then(|s| s.get("containers"))
+            .and_then(|v| v.as_array())
+        {
+            for c in arr {
+                if let Some(spec) = parse_container(c)
+                    && seen.insert(spec.container_name.clone())
+                {
+                    out.push(spec);
+                }
+            }
+        }
+        if let Some(arr) = source
+            .get("spec")
+            .and_then(|s| s.get("initContainers"))
+            .and_then(|v| v.as_array())
+        {
+            for c in arr {
+                let is_sidecar = c
+                    .get("restartPolicy")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|p| p.eq_ignore_ascii_case("Always"));
+                if is_sidecar
+                    && let Some(spec) = parse_container(c)
+                    && seen.insert(spec.container_name.clone())
+                {
+                    out.push(spec);
+                }
+            }
+        }
+    }
+
+    if out.is_empty() {
+        for name in extract_pod_containers(record, raw_json) {
+            if seen.insert(name.clone()) {
+                out.push(PodContainerResizeSpec {
+                    container_name: name,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    out
 }
 
 /// Extracts container names from a Pod's `raw_json` or `summary_json` (`spec.containers` +
@@ -296,11 +659,15 @@ pub struct BreakGlassModalState {
     pub error: Option<String>,
 }
 
-/// In-Place Pod Vertical Resize dry-run & apply modal state (`F-20.5`).
+/// In-Place Pod Vertical Resize dry-run & apply modal state (`F-20.5`, `BUG-13`).
 #[derive(Clone, Debug, Default)]
 pub struct PodResizeModalState {
     pub open: bool,
     pub key: Option<ObjectKey>,
+    /// All resizable containers on the target Pod with their live current requests/limits.
+    pub available_containers: Vec<PodContainerResizeSpec>,
+    /// Active container index into `available_containers`.
+    pub selected_container_idx: usize,
     pub container_resizes: Vec<PodContainerResizeSpec>,
     pub preview: Option<PodResizePreview>,
     pub status: Option<PodResizeStatus>,
@@ -308,7 +675,7 @@ pub struct PodResizeModalState {
     pub loading: bool,
 }
 
-/// Staging Traffic Intercept launcher modal state (`F-23.6`).
+/// Staging Traffic Intercept launcher modal state (`F-23.6`, `BUG-P5-18`, `BUG-P5-19`).
 #[derive(Clone, Debug)]
 pub struct TrafficInterceptModalState {
     pub open: bool,
@@ -321,7 +688,12 @@ pub struct TrafficInterceptModalState {
     pub header_filter: String,
     pub path_filter: String,
     pub bpf_filter: String,
+    pub local_command: String,
+    pub queue_split: String,
+    pub exclude_env_vars: String,
+    pub pcap_output_filename: String,
     pub confirmation_input: String,
+    pub validation_error: Option<String>,
     pub preview: Option<TrafficInterceptLaunchPreview>,
 }
 
@@ -338,7 +710,12 @@ impl Default for TrafficInterceptModalState {
             header_filter: String::new(),
             path_filter: String::new(),
             bpf_filter: String::new(),
+            local_command: String::new(),
+            queue_split: String::new(),
+            exclude_env_vars: String::new(),
+            pcap_output_filename: String::new(),
             confirmation_input: String::new(),
+            validation_error: None,
             preview: None,
         }
     }
@@ -355,10 +732,12 @@ pub fn format_utc_hms(epoch_ms: i64) -> String {
     format!("{h:02}:{m:02}:{s:02} UTC")
 }
 
-/// RFC 4180 CSV cell encoder neutralizing spreadsheet formula injection (`T4-45`).
+/// RFC 4180 CSV cell encoder neutralizing spreadsheet formula injection (`T4-45`, `BUG-14`).
 #[must_use]
 pub fn csv_escape_cell(raw: &str) -> String {
-    let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+    let neutralized = if raw.starts_with(['=', '+', '-', '@', '\t', '\r'])
+        || raw.trim_start().starts_with(['=', '+', '-', '@'])
+    {
         format!("'{raw}")
     } else {
         raw.to_owned()
@@ -2836,7 +3215,7 @@ pub fn apply_form_to_json_value(
     doc
 }
 
-/// Serializable per-cluster UI workspace state persisted to SQLite (`F-02.6`, `F-03.5`, `T4-49`).
+/// Serializable per-cluster UI workspace state persisted to SQLite (`F-02.6`, `F-03.5`, `T4-49`, v3).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PersistedUiWorkspaceState {
     pub tabs: Vec<WorkspaceTab>,
@@ -2849,11 +3228,17 @@ pub struct PersistedUiWorkspaceState {
     pub split_secondary_view: Option<ActiveView>,
     pub bottom_dock_open: bool,
     pub bottom_dock_height: Option<f32>,
+    pub bottom_dock_maximized: bool,
+    pub inspector_width: Option<f32>,
+    pub pinned_sidebar_items: Vec<String>,
+    pub sidebar_domain_overrides: BTreeMap<String, bool>,
+    pub sidebar_more_kinds_expanded: Vec<String>,
+    pub sidebar_icon_rail: bool,
 }
 
 impl PersistedUiWorkspaceState {
     /// Serializes workspace tabs, filter query, column widths, collapsed cards, namespace scope,
-    /// split pane, and bottom dock layout to JSON (`T4-49`).
+    /// split pane, bottom dock, inspector width, and sidebar pins/overrides to JSON (`schema_version: 3`).
     #[must_use]
     pub fn to_json_string(&self) -> String {
         let tabs_json: Vec<serde_json::Value> = self
@@ -2874,8 +3259,13 @@ impl PersistedUiWorkspaceState {
             .iter()
             .map(|(k, v)| (k.clone(), serde_json::json!(v)))
             .collect();
+        let domain_obj: serde_json::Map<String, serde_json::Value> = self
+            .sidebar_domain_overrides
+            .iter()
+            .map(|(k, v)| (k.clone(), serde_json::json!(v)))
+            .collect();
         serde_json::json!({
-            "schema_version": 2,
+            "schema_version": 3,
             "tabs": tabs_json,
             "active_tab_id": self.active_tab_id,
             "filter_query": self.filter_query,
@@ -2886,11 +3276,17 @@ impl PersistedUiWorkspaceState {
             "split_secondary_view": self.split_secondary_view.map(active_view_to_slug),
             "bottom_dock_open": self.bottom_dock_open,
             "bottom_dock_height": self.bottom_dock_height,
+            "bottom_dock_maximized": self.bottom_dock_maximized,
+            "inspector_width": self.inspector_width,
+            "pinned_sidebar_items": self.pinned_sidebar_items,
+            "sidebar_domain_overrides": domain_obj,
+            "sidebar_more_kinds_expanded": self.sidebar_more_kinds_expanded,
+            "sidebar_icon_rail": self.sidebar_icon_rail,
         })
         .to_string()
     }
 
-    /// Parses a persisted SQLite workspace JSON payload back into structured state.
+    /// Parses a persisted SQLite workspace JSON payload (v2 or v3) back into structured state.
     #[must_use]
     pub fn from_json_str(raw: &str) -> Option<Self> {
         let val: serde_json::Value = serde_json::from_str(raw).ok()?;
@@ -2973,8 +3369,51 @@ impl PersistedUiWorkspaceState {
         let bottom_dock_height = val
             .get("bottom_dock_height")
             .and_then(|v| v.as_f64())
-            .filter(|h| h.is_finite() && (120.0..=800.0).contains(h))
+            .filter(|h| h.is_finite() && (120.0..=1400.0).contains(h))
             .map(|h| h as f32);
+        let bottom_dock_maximized = val
+            .get("bottom_dock_maximized")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let inspector_width = val
+            .get("inspector_width")
+            .and_then(|v| v.as_f64())
+            .filter(|w| w.is_finite() && (320.0..=800.0).contains(w))
+            .map(|w| w as f32);
+        let pinned_sidebar_items = val
+            .get("pinned_sidebar_items")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .take(12)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut sidebar_domain_overrides = BTreeMap::new();
+        if let Some(obj) = val
+            .get("sidebar_domain_overrides")
+            .and_then(|v| v.as_object())
+        {
+            for (k, v) in obj {
+                if let Some(b) = v.as_bool() {
+                    sidebar_domain_overrides.insert(k.clone(), b);
+                }
+            }
+        }
+        let sidebar_more_kinds_expanded = val
+            .get("sidebar_more_kinds_expanded")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let sidebar_icon_rail = val
+            .get("sidebar_icon_rail")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
         Some(Self {
             tabs,
@@ -2987,6 +3426,12 @@ impl PersistedUiWorkspaceState {
             split_secondary_view,
             bottom_dock_open,
             bottom_dock_height,
+            bottom_dock_maximized,
+            inspector_width,
+            pinned_sidebar_items,
+            sidebar_domain_overrides,
+            sidebar_more_kinds_expanded,
+            sidebar_icon_rail,
         })
     }
 }

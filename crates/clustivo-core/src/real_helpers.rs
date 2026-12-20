@@ -11,8 +11,8 @@ use clustivo_helm::{
     parse_argocd_application_set, parse_gitops_object, parse_helm_storage_name,
 };
 use clustivo_k8s::codec::{
-    base64_decode, json_to_yaml, parse_yaml_documents, strip_neat_gitops_fields_in_place,
-    strip_neat_gitops_yaml,
+    DecodedSecretEntry, base64_decode, base64_encode, json_to_yaml, parse_yaml_documents,
+    strip_neat_gitops_fields_in_place, strip_neat_gitops_yaml,
 };
 use clustivo_k8s::{ClusterPool, KubeconfigCatalog, WatchBatch};
 use clustivo_platform::{LocalStore, upsert_keymap_binding};
@@ -1137,7 +1137,109 @@ pub fn strip_volatile_yaml_fields(yaml: &str) -> String {
         .join("\n")
 }
 
+/// Strips a leading Kubernetes RFC3339 timestamp prefix (plus one space separator) from `raw`
+/// before ANSI SGR parsing so `LogLine.plain_text` never duplicates timestamps (`BUG-P2-01`).
+#[must_use]
+pub fn strip_leading_rfc3339_timestamp<'a>(raw: &'a str, known_timestamp: Option<&str>) -> &'a str {
+    if let Some(ts) = known_timestamp.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(rest) = raw.strip_prefix(ts)
+    {
+        if let Some(after_space) = rest.strip_prefix(' ') {
+            return after_space;
+        }
+        if rest.is_empty() {
+            return "";
+        }
+    }
+    if let Some((first, rest)) = raw.split_once(' ')
+        && looks_like_rfc3339_timestamp(first)
+    {
+        return rest;
+    }
+    raw
+}
+
+fn looks_like_rfc3339_timestamp(tok: &str) -> bool {
+    let bytes = tok.as_bytes();
+    // Minimum RFC3339: `YYYY-MM-DDTHH:MM:SSZ` (20 bytes)
+    if bytes.len() < 20 {
+        return false;
+    }
+    bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[4] == b'-'
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[7] == b'-'
+        && (bytes[8..10].iter().all(u8::is_ascii_digit))
+        && (bytes[10] == b'T' || bytes[10] == b't')
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[13] == b':'
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[16] == b':'
+        && bytes[17..19].iter().all(u8::is_ascii_digit)
+        && (bytes.ends_with(b"Z")
+            || bytes.ends_with(b"z")
+            || (bytes.len() >= 25
+                && matches!(bytes[bytes.len() - 6], b'+' | b'-')
+                && bytes[bytes.len() - 3] == b':'))
+}
+
+/// Converts binary-safe [`DecodedSecretEntry`] records into the `(decoded_keys, raw_base64,
+/// binary_keys)` fields emitted on `CoreEvent::SecretRevealed` (`BUG-P1-01`).
+#[must_use]
+pub fn decoded_secret_entries_to_event_fields(
+    entries: &[DecodedSecretEntry],
+) -> (
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+    Vec<String>,
+) {
+    let mut decoded_keys = BTreeMap::new();
+    let mut raw_base64 = BTreeMap::new();
+    let mut binary_keys = Vec::new();
+    for entry in entries {
+        raw_base64.insert(entry.key.clone(), entry.raw_base64.clone());
+        if entry.is_binary {
+            binary_keys.push(entry.key.clone());
+            decoded_keys.insert(
+                entry.key.clone(),
+                format!("<binary:{} bytes>", entry.byte_len),
+            );
+        } else {
+            decoded_keys.insert(
+                entry.key.clone(),
+                entry.utf8_text.clone().unwrap_or_default(),
+            );
+        }
+    }
+    (decoded_keys, raw_base64, binary_keys)
+}
+
+/// Converts [`SecretPatchEntry`] items into `(base64_updates, remove_keys)` for binary-safe
+/// `patch_secret_data_raw` without forcing `String::from_utf8` on `value_base64` (`BUG-P1-01`).
+pub fn secret_entries_to_base64_updates_and_removals(
+    entries: &[SecretPatchEntry],
+) -> Result<(BTreeMap<String, String>, Vec<String>), AppError> {
+    let mut updates_b64 = BTreeMap::new();
+    let mut remove_keys = Vec::new();
+    for entry in entries {
+        let key = entry.key.trim();
+        if key.is_empty() {
+            return Err(AppError::validation("secret patch key must not be empty"));
+        }
+        if entry.delete {
+            remove_keys.push(key.to_owned());
+        } else if let Some(ref utf8) = entry.value_utf8 {
+            updates_b64.insert(key.to_owned(), base64_encode(utf8.as_bytes()));
+        } else if let Some(ref b64) = entry.value_base64 {
+            let decoded = base64_decode(b64)?;
+            updates_b64.insert(key.to_owned(), base64_encode(&decoded));
+        }
+    }
+    Ok((updates_b64, remove_keys))
+}
+
 /// Converts [`SecretPatchEntry`] items into `(utf8_updates, remove_keys)` for `patch_secret_data`.
+#[allow(dead_code)]
 pub fn secret_entries_to_updates_and_removals(
     entries: &[SecretPatchEntry],
 ) -> Result<(BTreeMap<String, String>, Vec<String>), AppError> {
@@ -1325,6 +1427,11 @@ pub fn convert_node_topology(src: clustivo_analysis::NodeTopology) -> clustivo_t
                                 key: nc.key,
                                 node_name: nc.node_name,
                                 node_pool: nc.node_pool,
+                                zone: nc.zone,
+                                arch: nc.arch,
+                                is_spot: nc.is_spot,
+                                kubelet_version: nc.kubelet_version,
+                                kubelet_version_skew: nc.kubelet_version_skew,
                                 health: nc.health,
                                 status: nc.status,
                                 schedulable: nc.schedulable,

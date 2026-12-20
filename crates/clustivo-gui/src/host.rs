@@ -38,10 +38,13 @@ use rune::{
 use crate::shell::render_shell;
 #[cfg(feature = "rune-ui")]
 use crate::state::{
-    ActiveView, BottomDockTab, ConfirmActionKind, DiffSubMode, DirtyYamlGuardAction, GuiAction,
-    GuiState, GuiToastLevel, InspectorTab, PaletteMode, PromQlWindowMode, RbacPerm, SecretEditRow,
-    StructuredResourceForm, TableSortDir, TaskSlot, TrivyScanMode, apply_form_to_yaml,
-    csv_escape_cell, export_jsonpath_csv_safe, extract_pod_containers,
+    ActiveView, BottomDockPreset, BottomDockTab, ConfirmActionKind, DiffSubMode,
+    DirtyYamlGuardAction, GuiAction, GuiState, GuiToastLevel, InspectorPresentationMode,
+    InspectorTab, InspectorYamlSubMode, LogsPresentationMode, PaletteMode, PromQlWindowMode,
+    RbacPerm, SecretEditRow, SidebarSectionId, StructuredResourceForm, TableSortDir, TaskSlot,
+    TrivyScanMode, ViewScope, apply_form_to_yaml, csv_escape_cell,
+    derive_workload_name_from_raw_json, export_jsonpath_csv_safe, extract_pod_containers,
+    extract_pod_log_containers, extract_pod_resizable_containers,
     merge_helm_schema_field_into_yaml, now_epoch_ms, remove_filter_chip,
 };
 #[cfg(feature = "rune-ui")]
@@ -58,9 +61,13 @@ pub(crate) const WAKE_UPDATE_CHECK: WakeKey = WakeKey::new(3);
 #[cfg(feature = "rune-ui")]
 pub(crate) const WAKE_YAML_VALIDATE: WakeKey = WakeKey::new(4);
 #[cfg(feature = "rune-ui")]
+pub(crate) const WAKE_METRICS_POLL: WakeKey = WakeKey::new(5);
+#[cfg(feature = "rune-ui")]
 pub(crate) const UPDATE_CHECK_INTERVAL_SECS: u64 = 12 * 60 * 60;
 #[cfg(feature = "rune-ui")]
 const UPDATE_CHECK_INTERVAL: Duration = Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS);
+#[cfg(feature = "rune-ui")]
+const METRICS_POLL_INTERVAL: Duration = Duration::from_secs(20);
 #[cfg(feature = "rune-ui")]
 const YAML_VALIDATE_DEBOUNCE: Duration = Duration::from_millis(500);
 
@@ -271,6 +278,7 @@ pub struct RuneAppState {
     pub visible: bool,
     pub(crate) pending_hydration_watches: HashSet<ClusterId>,
     pub(crate) pending_table_watches: HashSet<ClusterId>,
+    pub(crate) last_metrics_poll_instant: Option<Instant>,
     pub(crate) shutdown_done: bool,
 }
 
@@ -294,6 +302,7 @@ impl RuneAppState {
             visible: true,
             pending_hydration_watches: HashSet::new(),
             pending_table_watches: HashSet::new(),
+            last_metrics_poll_instant: None,
             shutdown_done: false,
         }
     }
@@ -310,8 +319,67 @@ impl RuneAppState {
             visible: true,
             pending_hydration_watches: HashSet::new(),
             pending_table_watches: HashSet::new(),
+            last_metrics_poll_instant: None,
             shutdown_done: false,
         }
+    }
+
+    /// Triggers instant warm-daemon snapshot replay (`hydrate_cluster`) for any cluster reported
+    /// `Connected` by a warm daemon whose local `resources_by_kind` is still empty.
+    pub fn drain_warm_daemon_hydrations(&mut self) -> bool {
+        if !matches!(
+            self.tasks.backend().backend_mode(),
+            BackendMode::Daemon { .. }
+        ) {
+            self.gui.warm_daemon_hydrate_queue.clear();
+            return false;
+        }
+        let queued = std::mem::take(&mut self.gui.warm_daemon_hydrate_queue);
+        let mut hydrated_any = false;
+        for cid in queued {
+            let needs_replay = self.gui.clusters.get(&cid).is_some_and(|cs| {
+                matches!(cs.entry.connection_state, ClusterConnectionState::Connected)
+                    && cs.resources_by_kind.is_empty()
+            });
+            if needs_replay
+                && !self
+                    .tasks
+                    .is_slot_active(&TaskSlot::ClusterConnect(cid.clone()))
+            {
+                self.hydrate_cluster(cid);
+                hydrated_any = true;
+            }
+        }
+        hydrated_any
+    }
+
+    /// Completes any pending sensitive clipboard copy once `EphemeralAuthTokenReady` populates
+    /// the in-memory ephemeral token (`BUG-21`, `BUG-P5-05`, `BUG-P5-24`).
+    pub fn fulfill_pending_ephemeral_copy(&mut self) -> bool {
+        let Some((service, as_mcp_json)) = self.gui.pending_ephemeral_token_copy.clone() else {
+            return false;
+        };
+        let Some(secret) = self.gui.ephemeral_auth_tokens.get(&service).cloned() else {
+            return false;
+        };
+        self.gui.pending_ephemeral_token_copy = None;
+        let payload = format_ephemeral_token_clipboard(
+            &self.gui,
+            &service,
+            secret.expose_secret(),
+            as_mcp_json,
+        );
+        let label = if as_mcp_json {
+            "MCP JSON Config".to_owned()
+        } else {
+            format!("{} Bearer Token", service.to_ascii_uppercase())
+        };
+        self.tasks.spawn_os_io(PendingOsIo::ClipboardCopy {
+            label,
+            content: payload,
+            sensitive: true,
+        });
+        true
     }
 
     #[must_use]
@@ -526,7 +594,8 @@ impl RuneAppState {
     }
 
     pub fn spawn_initial_hydration(&mut self) {
-        // F-19: Populate daemon mode, subscribe to `DaemonTopicSet::all()`, and query live status.
+        // F-19: Populate daemon mode, subscribe to `DaemonTopicSet::all()`, or register standalone
+        // background event observer so live Falco webhook alerts push directly into the UI (`BUG-P5-23`).
         if let BackendMode::Daemon { pid, endpoint } = self.tasks.backend().backend_mode() {
             self.gui.daemon_status.running = true;
             self.gui.daemon_status.pid = Some(pid);
@@ -534,6 +603,8 @@ impl RuneAppState {
             self.gui.daemon_status.keep_alive_on_gui_close =
                 self.gui.config.daemon_keep_alive_on_close;
             self.tasks.spawn_daemon_pubsub_listener();
+        } else {
+            self.tasks.register_standalone_background_observer();
         }
         self.tasks.spawn_commands(
             TaskSlot::CatalogMeta,
@@ -574,7 +645,11 @@ impl RuneAppState {
         self.tasks.spawn_commands(
             TaskSlot::Keymaps,
             SpawnPolicy::ReplacePrevious,
-            vec![CoreCommand::LoadKeymaps],
+            vec![
+                CoreCommand::LoadKeymaps,
+                CoreCommand::LoadAliases,
+                CoreCommand::LoadPromQlSnippets,
+            ],
         );
         self.tasks.spawn_commands(
             TaskSlot::ErrorLogs,
@@ -598,6 +673,30 @@ impl RuneAppState {
             self.gui.select_cluster_local(first.clone());
             self.hydrate_cluster(first);
         }
+        // Warm daemon reconnect: immediately replay snapshots for any already-connected cluster
+        // whose local `resources_by_kind` cache is still empty.
+        if matches!(
+            self.tasks.backend().backend_mode(),
+            BackendMode::Daemon { .. }
+        ) {
+            let warm_cids: Vec<ClusterId> = self
+                .gui
+                .clusters
+                .iter()
+                .filter(|(cid, cs)| {
+                    matches!(cs.entry.connection_state, ClusterConnectionState::Connected)
+                        && cs.resources_by_kind.is_empty()
+                        && !self
+                            .tasks
+                            .is_slot_active(&TaskSlot::ClusterConnect((*cid).clone()))
+                })
+                .map(|(cid, _)| cid.clone())
+                .collect();
+            for cid in warm_cids {
+                self.hydrate_cluster(cid);
+            }
+        }
+        self.last_metrics_poll_instant = Some(Instant::now());
         self.gui.active_task_count = self.tasks.active_count();
         self.sync_tray_overlay();
     }
@@ -645,7 +744,7 @@ impl RuneAppState {
                 },
                 CoreCommand::PollMetrics {
                     cluster_id: cid,
-                    namespace: ns,
+                    namespace: None,
                 },
             ],
         );
@@ -1029,7 +1128,7 @@ fn enqueue_cluster_hydration_cmds(
         SpawnPolicy::ReplacePrevious,
         CoreCommand::PollMetrics {
             cluster_id: cid.clone(),
-            namespace: ns.clone(),
+            namespace: None,
         },
     ));
 }
@@ -1060,14 +1159,31 @@ fn apply_action_local_inner(
                     ));
                 }
             }
+            // Global-vs-Per-Cluster Separation (`lens-2026` §1.4): clicking ANY cluster tile
+            // while on a Global view IMMEDIATELY enters Cluster Scope at `ActiveView::Pulse`
+            // (Cluster Overview) or that cluster's remembered view — never staying stuck on Catalog!
+            if gui.active_view.scope() == ViewScope::Global {
+                gui.last_global_view = gui.active_view;
+                gui.active_view = gui
+                    .last_cluster_view
+                    .get(&cid)
+                    .copied()
+                    .unwrap_or(ActiveView::Pulse);
+            } else if let Some(prev_cid) = gui.active_cluster.clone()
+                && prev_cid != cid
+            {
+                gui.last_cluster_view.insert(prev_cid, gui.active_view);
+            }
             let already_connected = gui.clusters.get(&cid).is_some_and(|c| {
                 matches!(c.entry.connection_state, ClusterConnectionState::Connected)
             });
-            let needs_hydration = gui
-                .clusters
-                .get(&cid)
-                .is_none_or(|c| c.rbac_summary.is_none() || c.control_plane.is_none());
+            let needs_hydration = gui.clusters.get(&cid).is_none_or(|c| {
+                c.rbac_summary.is_none()
+                    || c.control_plane.is_none()
+                    || c.resources_by_kind.is_empty()
+            });
             gui.select_cluster_local(cid.clone());
+            gui.sync_active_tab();
             gui.watched_kinds = vec![(cid.clone(), gui.active_kind.clone())];
             let ns = gui.selected_single_namespace();
             if already_connected {
@@ -1100,8 +1216,21 @@ fn apply_action_local_inner(
                     cmds.push((
                         TaskSlot::OperatorsInspect,
                         SpawnPolicy::IgnoreIfRunning,
-                        CoreCommand::InspectOperators { cluster_id: cid },
+                        CoreCommand::InspectOperators {
+                            cluster_id: cid.clone(),
+                        },
                     ));
+                    cmds.push((
+                        TaskSlot::MetricsPoll,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::PollMetrics {
+                            cluster_id: cid,
+                            namespace: None,
+                        },
+                    ));
+                }
+                if gui.active_view != ActiveView::Workloads {
+                    enqueue_view_refresh(gui, &mut cmds);
                 }
             } else {
                 // Full cluster hydration in `TaskSlot::ClusterConnect(cid)` (`GUI-08`),
@@ -1200,6 +1329,16 @@ fn apply_action_local_inner(
         }
         GuiAction::SetActiveView(view) => {
             record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("view:{view:?}"));
+            if view.scope() == ViewScope::Global {
+                if gui.active_view.scope() == ViewScope::Cluster
+                    && let Some(cid) = gui.active_cluster.clone()
+                {
+                    gui.last_cluster_view.insert(cid, gui.active_view);
+                }
+                gui.last_global_view = view;
+            } else if let Some(cid) = gui.active_cluster.clone() {
+                gui.last_cluster_view.insert(cid, view);
+            }
             gui.active_view = view;
             if view == ActiveView::ErrorLogs {
                 gui.mark_app_errors_read();
@@ -1373,6 +1512,7 @@ fn apply_action_local_inner(
             } else {
                 reset_inspector_transient_fields(gui);
                 gui.inspector.open = false;
+                gui.inspector.presentation = InspectorPresentationMode::SideDrawer;
                 gui.widgets.inspector_pane.set_open(false);
                 gui.bump_revision();
             }
@@ -1398,17 +1538,7 @@ fn apply_action_local_inner(
                         ));
                     }
                     InspectorTab::Files => {
-                        let rec = gui.find_record(&key);
-                        let containers =
-                            extract_pod_containers(rec, gui.inspector.raw_json.as_ref());
-                        let container = if !gui.inspector.file_browser.container.is_empty() {
-                            gui.inspector.file_browser.container.clone()
-                        } else {
-                            containers
-                                .first()
-                                .cloned()
-                                .unwrap_or_else(|| "main".to_owned())
-                        };
+                        let container = resolve_pod_file_browser_container(gui, &key);
                         let path = if gui.inspector.file_browser.path.is_empty() {
                             "/".to_owned()
                         } else {
@@ -1650,65 +1780,14 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::ResizeBottomDock(height) => {
-            gui.bottom_dock_height = height.clamp(140.0, 520.0);
+            let clamped = height.clamp(160.0, 1200.0);
+            gui.bottom_dock_height = clamped;
+            gui.bottom_dock_restore_height = clamped;
+            gui.bottom_dock_maximized = false;
             gui.bump_revision();
         }
         GuiAction::StartLogsForKey { key, previous } => {
-            let ns = key
-                .namespace
-                .clone()
-                .unwrap_or_else(|| "default".to_owned());
-            let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
-            if let Some(prev_sid) = gui.logs.active_stream_id.take()
-                && prev_sid != stream_id
-            {
-                cmds.push((
-                    TaskSlot::Mutation,
-                    SpawnPolicy::AlwaysRun,
-                    CoreCommand::StopLogStream {
-                        stream_id: prev_sid,
-                    },
-                ));
-            }
-            let target = if key.kind.kind == "Pod" {
-                LogTarget::Pod {
-                    name: key.name.clone(),
-                    container: None,
-                }
-            } else {
-                LogTarget::Workload {
-                    kind: key.kind.kind.clone(),
-                    name: key.name.clone(),
-                }
-            };
-            gui.logs.active_stream_id = Some(stream_id.clone());
-            gui.logs.target_label = format!("{}/{}", ns, key.name);
-            gui.logs.last_stream_key = Some(key.clone());
-            gui.logs.follow = true;
-            gui.logs.previous = previous;
-            gui.logs.lines.clear();
-            gui.logs.total_bytes = 0;
-            gui.bottom_dock_open = true;
-            gui.bottom_dock_tab = BottomDockTab::Logs;
-            gui.bump_revision();
-            cmds.push((
-                TaskSlot::LogStream(stream_id.clone()),
-                SpawnPolicy::ReplacePrevious,
-                CoreCommand::StartLogStream(LogStreamSpec {
-                    stream_id,
-                    cluster_id: key.cluster_id,
-                    namespace: ns,
-                    target,
-                    follow: gui.logs.follow,
-                    previous,
-                    timestamps: gui.logs.timestamps,
-                    tail_lines: Some(200),
-                    since_seconds: gui.logs.since_seconds,
-                    max_concurrent_streams: 20,
-                    include_init_containers: false,
-                    watch_rollout: gui.logs.watch_rollout,
-                }),
-            ));
+            start_log_stream_for_key(gui, key, None, previous, &mut cmds);
         }
         GuiAction::ToggleLogFollow => {
             // T4-25: Decouple autoscroll lock (`follow`) from `StopLogStream` so un-following
@@ -1719,54 +1798,12 @@ fn apply_action_local_inner(
         GuiAction::ToggleLogPrevious => {
             gui.logs.previous = !gui.logs.previous;
             if let Some(key) = gui.logs.last_stream_key.clone() {
-                let ns = key
-                    .namespace
-                    .clone()
-                    .unwrap_or_else(|| "default".to_owned());
-                let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
-                if let Some(prev_sid) = gui.logs.active_stream_id.take() {
-                    cmds.push((
-                        TaskSlot::Mutation,
-                        SpawnPolicy::AlwaysRun,
-                        CoreCommand::StopLogStream {
-                            stream_id: prev_sid,
-                        },
-                    ));
-                }
-                let target = if key.kind.kind == "Pod" {
-                    LogTarget::Pod {
-                        name: key.name.clone(),
-                        container: None,
-                    }
-                } else {
-                    LogTarget::Workload {
-                        kind: key.kind.kind.clone(),
-                        name: key.name.clone(),
-                    }
-                };
-                gui.logs.lines.clear();
-                gui.logs.total_bytes = 0;
-                gui.logs.active_stream_id = Some(stream_id.clone());
-                cmds.push((
-                    TaskSlot::LogStream(stream_id.clone()),
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::StartLogStream(LogStreamSpec {
-                        stream_id,
-                        cluster_id: key.cluster_id,
-                        namespace: ns,
-                        target,
-                        follow: gui.logs.follow,
-                        previous: gui.logs.previous,
-                        timestamps: gui.logs.timestamps,
-                        tail_lines: Some(200),
-                        since_seconds: gui.logs.since_seconds,
-                        max_concurrent_streams: 20,
-                        include_init_containers: false,
-                        watch_rollout: gui.logs.watch_rollout,
-                    }),
-                ));
+                let selected_container = gui.logs.selected_container.clone();
+                let prev = gui.logs.previous;
+                start_log_stream_for_key(gui, key, selected_container, prev, &mut cmds);
+            } else {
+                gui.bump_revision();
             }
-            gui.bump_revision();
         }
         GuiAction::ToggleLogTimestamps => {
             gui.logs.timestamps = !gui.logs.timestamps;
@@ -1905,7 +1942,10 @@ fn apply_action_local_inner(
                             namespace: gui.selected_single_namespace(),
                             shell: None,
                         },
-                        size: TerminalSize::default(),
+                        size: TerminalSize {
+                            cols: gui.terminal.cols,
+                            rows: gui.terminal.rows,
+                        },
                     },
                 ));
             }
@@ -2009,36 +2049,40 @@ fn apply_action_local_inner(
                     .namespace
                     .clone()
                     .unwrap_or_else(|| "default".to_owned());
-                let id = PortForwardId::new(format!("pf:{}:{ns}:{}", key.cluster_id, key.name));
-                let target = if key.kind.kind == "Service" {
-                    PortForwardTarget::Service {
-                        name: key.name.clone(),
-                        service_port: 8080,
-                    }
-                } else {
-                    PortForwardTarget::Pod {
-                        name: key.name.clone(),
-                        remote_port: 8080,
-                    }
-                };
                 gui.bottom_dock_open = true;
                 gui.bottom_dock_tab = BottomDockTab::PortForwards;
-                gui.bump_revision();
-                cmds.push((
-                    TaskSlot::PortForward(id.clone()),
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::StartPortForward(PortForwardSpec {
-                        id,
-                        cluster_id: key.cluster_id,
-                        namespace: ns,
-                        target,
-                        local_host: "127.0.0.1".to_owned(),
-                        local_port: 0,
-                        friendly_alias: Some(key.name),
-                        auto_reconnect: true,
-                        allow_non_loopback: false,
-                    }),
-                ));
+                match resolve_port_forward_target(gui, &key) {
+                    Ok((target, port_hint)) => {
+                        let id = PortForwardId::new(format!(
+                            "pf:{}:{ns}:{}:{port_hint}",
+                            key.cluster_id, key.name
+                        ));
+                        gui.bump_revision();
+                        cmds.push((
+                            TaskSlot::PortForward(id.clone()),
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::StartPortForward(PortForwardSpec {
+                                id,
+                                cluster_id: key.cluster_id,
+                                namespace: ns,
+                                target,
+                                local_host: "127.0.0.1".to_owned(),
+                                local_port: 0,
+                                friendly_alias: None,
+                                auto_reconnect: true,
+                                allow_non_loopback: false,
+                            }),
+                        ));
+                    }
+                    Err(hint) => {
+                        gui.pf_draft_is_service = true;
+                        gui.widgets.pf_target_edit =
+                            rune::TextEdit::new(format!("{ns}/{}", key.name));
+                        gui.widgets.pf_remote_port_edit = rune::TextEdit::new("0");
+                        gui.push_toast(GuiToastLevel::Warn, "Port-Forward", hint);
+                        gui.bump_revision();
+                    }
+                }
             }
         }
         GuiAction::StartQuickPortForward => {
@@ -2071,7 +2115,7 @@ fn apply_action_local_inner(
                             .text
                             .trim()
                             .parse::<u16>()
-                            .unwrap_or(8080);
+                            .unwrap_or(0);
                         let local_port = gui
                             .widgets
                             .pf_local_port_edit
@@ -2082,14 +2126,11 @@ fn apply_action_local_inner(
                         let id = PortForwardId::new(format!("pf:{cid}:{ns}:{name}:{remote_port}"));
                         let target = if gui.pf_draft_is_service {
                             PortForwardTarget::Service {
-                                name: name.clone(),
+                                name,
                                 service_port: remote_port,
                             }
                         } else {
-                            PortForwardTarget::Pod {
-                                name: name.clone(),
-                                remote_port,
-                            }
+                            PortForwardTarget::Pod { name, remote_port }
                         };
                         gui.widgets.pf_target_edit = rune::TextEdit::new("");
                         cmds.push((
@@ -2102,7 +2143,7 @@ fn apply_action_local_inner(
                                 target,
                                 local_host: "127.0.0.1".to_owned(),
                                 local_port,
-                                friendly_alias: Some(name),
+                                friendly_alias: None,
                                 auto_reconnect: true,
                                 allow_non_loopback: false,
                             }),
@@ -2563,9 +2604,17 @@ fn apply_action_local_inner(
             gui.dismiss_toast(id);
         }
         GuiAction::ToggleSidebar => {
-            gui.sidebar_collapsed = !gui.sidebar_collapsed;
-            gui.widgets.sidebar_pane.toggle();
+            if gui.sidebar_icon_rail {
+                gui.sidebar_icon_rail = false;
+                gui.sidebar_flyout_group = None;
+                gui.sidebar_collapsed = false;
+                gui.widgets.sidebar_pane.set_open(true);
+            } else {
+                gui.sidebar_collapsed = !gui.sidebar_collapsed;
+                gui.widgets.sidebar_pane.toggle();
+            }
             gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::SetTheme(theme) => {
             gui.config.theme = theme;
@@ -2646,9 +2695,12 @@ fn apply_action_local_inner(
             gui.sidebar_icon_rail = !gui.sidebar_icon_rail;
             if gui.sidebar_icon_rail {
                 gui.sidebar_collapsed = false;
+            } else {
+                gui.widgets.sidebar_pane.set_open(true);
             }
             gui.sidebar_flyout_group = None;
             gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::SetSidebarFlyout(group) => {
             if gui.sidebar_flyout_group == group {
@@ -2671,13 +2723,18 @@ fn apply_action_local_inner(
         }
         GuiAction::SetCrdSearchQuery(query) => {
             gui.crd_search_query = query.clone();
+            gui.sidebar_filter_query = query.clone();
             if gui.widgets.crd_search_edit.text != query {
-                gui.widgets.crd_search_edit = rune::TextEdit::new(query);
+                gui.widgets.crd_search_edit = rune::TextEdit::new(query.clone());
+            }
+            if gui.widgets.sidebar_filter_edit.text != query {
+                gui.widgets.sidebar_filter_edit = rune::TextEdit::new(query);
             }
             gui.bump_revision();
         }
         GuiAction::SetSidebarPersona(persona) => {
             gui.config.persona = persona;
+            gui.sidebar_domain_overrides.clear();
             gui.settings_dirty = true;
             gui.bump_revision();
             cmds.push((
@@ -3091,18 +3148,36 @@ fn apply_action_local_inner(
         GuiAction::ToggleOpenApiDocs => {
             gui.inspector.openapi_open = !gui.inspector.openapi_open;
             gui.bump_revision();
-            if gui.inspector.openapi_open
-                && let Some(key) = gui.inspector.key.clone()
-            {
-                cmds.push((
-                    TaskSlot::OpenApiFetch,
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::FetchOpenApiSchema {
-                        cluster_id: key.cluster_id,
-                        api_version: key.kind.api_version(),
-                        kind: key.kind.kind,
-                    },
-                ));
+            if gui.inspector.openapi_open {
+                if let Some(key) = gui.inspector.key.clone() {
+                    cmds.push((
+                        TaskSlot::OpenApiFetch,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::FetchOpenApiSchema {
+                            cluster_id: key.cluster_id,
+                            api_version: key.kind.api_version(),
+                            kind: key.kind.kind,
+                        },
+                    ));
+                } else if let Some(cid) = gui.active_cluster.clone() {
+                    // BUG-P2-08: In Draft-Manifest mode (`key == None`), infer `apiVersion` and
+                    // `kind` directly from `yaml_draft` / `yaml_editor_edit` instead of stalling.
+                    let draft_src = if !gui.widgets.yaml_editor_edit.text.trim().is_empty() {
+                        gui.widgets.yaml_editor_edit.text.as_str()
+                    } else {
+                        gui.inspector.yaml_draft.as_str()
+                    };
+                    let (api_version, kind) = parse_draft_yaml_gvk(draft_src);
+                    cmds.push((
+                        TaskSlot::OpenApiFetch,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::FetchOpenApiSchema {
+                            cluster_id: cid,
+                            api_version,
+                            kind,
+                        },
+                    ));
+                }
             }
         }
         GuiAction::SetOpenApiSearch(q) => {
@@ -3169,16 +3244,41 @@ fn apply_action_local_inner(
             } else {
                 gui.inspector.secret_edit_mode = !gui.inspector.secret_edit_mode;
                 if gui.inspector.secret_edit_mode && gui.inspector.secret_rows.is_empty() {
-                    gui.inspector.secret_rows = gui
-                        .inspector
-                        .decoded_secrets
-                        .iter()
-                        .map(|(k, v)| SecretEditRow {
-                            key: k.clone(),
-                            value: v.clone(),
-                            base64_mode: gui.inspector.secret_base64_mode,
-                            deleted: false,
-                            original_value: v.clone(),
+                    let mut all_keys: std::collections::BTreeSet<String> =
+                        gui.inspector.decoded_secrets.keys().cloned().collect();
+                    all_keys.extend(gui.inspector.raw_secret_base64.keys().cloned());
+                    gui.inspector.secret_rows = all_keys
+                        .into_iter()
+                        .map(|k| {
+                            let is_binary = gui.inspector.binary_secret_keys.contains(&k);
+                            let raw_b64 = gui
+                                .inspector
+                                .raw_secret_base64
+                                .get(&k)
+                                .cloned()
+                                .unwrap_or_default();
+                            let decoded = gui
+                                .inspector
+                                .decoded_secrets
+                                .get(&k)
+                                .cloned()
+                                .unwrap_or_default();
+                            let use_b64 = is_binary || gui.inspector.secret_base64_mode;
+                            let val = if use_b64 && !raw_b64.is_empty() {
+                                raw_b64.clone()
+                            } else {
+                                decoded.clone()
+                            };
+                            SecretEditRow {
+                                key: k,
+                                value: val,
+                                base64_mode: use_b64,
+                                deleted: false,
+                                original_value: if is_binary { raw_b64.clone() } else { decoded },
+                                is_binary,
+                                raw_base64: raw_b64.clone(),
+                                original_base64: raw_b64,
+                            }
                         })
                         .collect();
                 }
@@ -3186,9 +3286,27 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::ToggleSecretBase64Mode => {
+            use base64::Engine as _;
             gui.inspector.secret_base64_mode = !gui.inspector.secret_base64_mode;
+            let want_b64 = gui.inspector.secret_base64_mode;
             for r in &mut gui.inspector.secret_rows {
-                r.base64_mode = gui.inspector.secret_base64_mode;
+                // BUG-P1-01: Binary keys ALWAYS stay in Base64 mode so raw bytes are never corrupted.
+                if r.is_binary {
+                    r.base64_mode = true;
+                    continue;
+                }
+                if want_b64 && !r.base64_mode {
+                    r.value = base64::engine::general_purpose::STANDARD.encode(r.value.as_bytes());
+                    r.base64_mode = true;
+                } else if !want_b64
+                    && r.base64_mode
+                    && let Ok(bytes) =
+                        base64::engine::general_purpose::STANDARD.decode(r.value.trim())
+                    && let Ok(utf8) = String::from_utf8(bytes)
+                {
+                    r.value = utf8;
+                    r.base64_mode = false;
+                }
             }
             gui.bump_revision();
         }
@@ -3205,14 +3323,18 @@ fn apply_action_local_inner(
                 if let Some(existing) = gui.inspector.secret_rows.iter_mut().find(|r| r.key == k) {
                     existing.value = v;
                     existing.deleted = false;
-                    existing.base64_mode = gui.inspector.secret_base64_mode;
+                    existing.base64_mode = existing.is_binary || gui.inspector.secret_base64_mode;
                 } else {
+                    let b64_mode = gui.inspector.secret_base64_mode;
                     gui.inspector.secret_rows.push(SecretEditRow {
                         key: k,
                         value: v,
-                        base64_mode: gui.inspector.secret_base64_mode,
+                        base64_mode: b64_mode,
                         deleted: false,
                         original_value: String::new(),
+                        is_binary: false,
+                        raw_base64: String::new(),
+                        original_base64: String::new(),
                     });
                 }
                 gui.widgets.secret_new_key_edit = rune::TextEdit::new("");
@@ -3228,10 +3350,12 @@ fn apply_action_local_inner(
         }
         GuiAction::SaveSecretEdits => {
             if let Some(key) = gui.inspector.key.clone() {
+                // BUG-P1-01: Send diff-only entries so untouched binary keys are never overwritten.
                 let entries: Vec<SecretPatchEntry> = gui
                     .inspector
                     .secret_rows
                     .iter()
+                    .filter(|r| r.is_modified())
                     .map(|r| {
                         if r.deleted {
                             SecretPatchEntry {
@@ -3240,7 +3364,7 @@ fn apply_action_local_inner(
                                 value_base64: None,
                                 delete: true,
                             }
-                        } else if r.base64_mode {
+                        } else if r.is_binary || r.base64_mode {
                             SecretPatchEntry {
                                 key: r.key.clone(),
                                 value_utf8: None,
@@ -3257,7 +3381,15 @@ fn apply_action_local_inner(
                         }
                     })
                     .collect();
-                if let Ok(Some(cmd)) =
+                if entries.is_empty() {
+                    gui.inspector.secret_edit_mode = false;
+                    gui.push_toast(
+                        GuiToastLevel::Info,
+                        "Secret Editor",
+                        "No modified Secret keys to save",
+                    );
+                    gui.bump_revision();
+                } else if let Ok(Some(cmd)) =
                     gui.request_mutation(ConfirmActionKind::PatchSecretData { key, entries })
                 {
                     gui.inspector.secret_edit_mode = false;
@@ -3284,17 +3416,10 @@ fn apply_action_local_inner(
                 {
                     gui.push_toast(GuiToastLevel::Warn, "RBAC", reason);
                 } else {
-                    let container = if gui.inspector.file_browser.container.is_empty() {
-                        extract_pod_containers(
-                            gui.find_record(&key),
-                            gui.inspector.raw_json.as_ref(),
-                        )
-                        .into_iter()
-                        .next()
-                        .unwrap_or_else(|| "main".to_owned())
-                    } else {
-                        gui.inspector.file_browser.container.clone()
-                    };
+                    // BUG-P1-05: Persist resolved running container so subsequent ReadContainerFile
+                    // previews target the same container instead of falling back to `"main"`.
+                    let container = resolve_pod_file_browser_container(gui, &key);
+                    gui.inspector.file_browser.container = container.clone();
                     gui.inspector.file_browser.path = path.clone();
                     gui.inspector.file_browser.loading = true;
                     gui.widgets.file_browser_path_edit = rune::TextEdit::new(path.clone());
@@ -3318,11 +3443,8 @@ fn apply_action_local_inner(
                 {
                     gui.push_toast(GuiToastLevel::Warn, "RBAC", reason);
                 } else {
-                    let container = if gui.inspector.file_browser.container.is_empty() {
-                        "main".to_owned()
-                    } else {
-                        gui.inspector.file_browser.container.clone()
-                    };
+                    let container = resolve_pod_file_browser_container(gui, &key);
+                    gui.inspector.file_browser.container = container.clone();
                     gui.inspector.file_browser.loading = true;
                     gui.bump_revision();
                     cmds.push((
@@ -3489,37 +3611,9 @@ fn apply_action_local_inner(
             gui.logs.total_bytes = 0;
             gui.bump_revision();
             if let Some(key) = gui.logs.last_stream_key.clone() {
-                let ns = key.namespace.unwrap_or_else(|| "default".to_owned());
-                let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
-                let target = if key.kind.kind == "Pod" {
-                    LogTarget::Pod {
-                        name: key.name,
-                        container: None,
-                    }
-                } else {
-                    LogTarget::Workload {
-                        kind: key.kind.kind,
-                        name: key.name,
-                    }
-                };
-                cmds.push((
-                    TaskSlot::LogStream(stream_id.clone()),
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::StartLogStream(LogStreamSpec {
-                        stream_id,
-                        cluster_id: key.cluster_id,
-                        namespace: ns,
-                        target,
-                        follow: gui.logs.follow,
-                        previous: gui.logs.previous,
-                        timestamps: gui.logs.timestamps,
-                        tail_lines: Some(200),
-                        since_seconds: secs,
-                        max_concurrent_streams: 20,
-                        include_init_containers: false,
-                        watch_rollout: gui.logs.watch_rollout,
-                    }),
-                ));
+                let container = gui.logs.selected_container.clone();
+                let prev = gui.logs.previous;
+                start_log_stream_for_key(gui, key, container, prev, &mut cmds);
             }
         }
         GuiAction::ToggleLogWatchRollout => {
@@ -3529,37 +3623,9 @@ fn apply_action_local_inner(
             if let Some(key) = gui.logs.last_stream_key.clone()
                 && gui.logs.active_stream_id.is_some()
             {
-                let ns = key.namespace.unwrap_or_else(|| "default".to_owned());
-                let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
-                let target = if key.kind.kind == "Pod" {
-                    LogTarget::Pod {
-                        name: key.name,
-                        container: None,
-                    }
-                } else {
-                    LogTarget::Workload {
-                        kind: key.kind.kind,
-                        name: key.name,
-                    }
-                };
-                cmds.push((
-                    TaskSlot::LogStream(stream_id.clone()),
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::StartLogStream(LogStreamSpec {
-                        stream_id,
-                        cluster_id: key.cluster_id,
-                        namespace: ns,
-                        target,
-                        follow: gui.logs.follow,
-                        previous: gui.logs.previous,
-                        timestamps: gui.logs.timestamps,
-                        tail_lines: Some(200),
-                        since_seconds: gui.logs.since_seconds,
-                        max_concurrent_streams: 20,
-                        include_init_containers: false,
-                        watch_rollout: gui.logs.watch_rollout,
-                    }),
-                ));
+                let container = gui.logs.selected_container.clone();
+                let prev = gui.logs.previous;
+                start_log_stream_for_key(gui, key, container, prev, &mut cmds);
             }
         }
         GuiAction::SelectLogJsonLine(json_opt) => {
@@ -3866,30 +3932,11 @@ fn apply_action_local_inner(
             if let Some(cid) = gui.active_cluster.clone()
                 && !query.trim().is_empty()
             {
-                // T4-32: Honor PromQL Instant vs Range mode, range window, and step seconds.
-                let now_ms = gui.reference_now_ms.unwrap_or_else(now_epoch_ms);
-                let (kind, start_epoch_ms, end_epoch_ms) = match gui.promql_window_mode {
-                    PromQlWindowMode::Instant => {
-                        (clustivo_types::PromQlQueryKind::Instant, None, None)
-                    }
-                    PromQlWindowMode::Range => (
-                        clustivo_types::PromQlQueryKind::Range,
-                        Some(now_ms.saturating_sub((gui.promql_range_secs as i64) * 1_000)),
-                        Some(now_ms),
-                    ),
-                };
                 gui.pending_promql_cluster = Some(cid.clone());
                 cmds.push((
                     TaskSlot::PromQl,
                     SpawnPolicy::ReplacePrevious,
-                    CoreCommand::RunPromQlQuery(PromQlQuerySpec {
-                        cluster_id: cid,
-                        query,
-                        kind,
-                        start_epoch_ms,
-                        end_epoch_ms,
-                        step_secs: Some(gui.promql_step_secs.max(15)),
-                    }),
+                    CoreCommand::RunPromQlQuery(build_promql_query_spec(gui, cid, query)),
                 ));
             }
         }
@@ -3935,11 +3982,12 @@ fn apply_action_local_inner(
                 } else {
                     None
                 };
-                // T4-03: Default Trivy scan to `include_sbom: false` (CVE JSON) honoring mode toggle.
+                // T4-03 / BUG-13: Honor `CveOnly`, `SbomOnly` (`skip_cve = true`), and `Both`.
                 let include_sbom = matches!(
                     gui.trivy_scan_mode,
                     TrivyScanMode::SbomOnly | TrivyScanMode::Both
                 );
+                let skip_cve = matches!(gui.trivy_scan_mode, TrivyScanMode::SbomOnly);
                 cmds.push((
                     TaskSlot::SecurityScan,
                     SpawnPolicy::ReplacePrevious,
@@ -3948,6 +3996,7 @@ fn apply_action_local_inner(
                         target_image: cleaned_image,
                         manifest_yaml,
                         include_sbom,
+                        skip_cve,
                     },
                 ));
                 gui.push_toast(
@@ -4226,14 +4275,7 @@ fn apply_action_local_inner(
                 cmds.push((
                     TaskSlot::PromQl,
                     SpawnPolicy::ReplacePrevious,
-                    CoreCommand::RunPromQlQuery(PromQlQuerySpec {
-                        cluster_id: cid,
-                        query,
-                        kind: clustivo_types::PromQlQueryKind::Range,
-                        start_epoch_ms: None,
-                        end_epoch_ms: None,
-                        step_secs: Some(60),
-                    }),
+                    CoreCommand::RunPromQlQuery(build_promql_query_spec(gui, cid, query)),
                 ));
             }
             gui.bump_revision();
@@ -5087,10 +5129,17 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::ApproveAiAction(proposal_id) => {
+            let confirm = {
+                let t = gui.widgets.confirm_input_edit.text.trim();
+                (!t.is_empty()).then(|| t.to_owned())
+            };
             cmds.push((
                 TaskSlot::AiSession,
                 SpawnPolicy::AlwaysRun,
-                CoreCommand::ApproveAiAction { proposal_id },
+                CoreCommand::ApproveAiAction {
+                    proposal_id,
+                    confirmation_name: confirm,
+                },
             ));
         }
         GuiAction::DenyAiAction(proposal_id) => {
@@ -5106,8 +5155,16 @@ fn apply_action_local_inner(
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::StartMcpServer,
             ));
+            cmds.push((
+                TaskSlot::McpServer,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetEphemeralAuthToken {
+                    service: "mcp".to_owned(),
+                },
+            ));
         }
         GuiAction::StopMcpServer => {
+            gui.ephemeral_auth_tokens.remove("mcp");
             cmds.push((
                 TaskSlot::McpServer,
                 SpawnPolicy::ReplacePrevious,
@@ -5387,12 +5444,13 @@ fn apply_action_local_inner(
                     *target_port = gui.widgets.form_target_port_edit.text.trim().to_owned();
                 }
                 StructuredResourceForm::Ingress {
+                    ingress_class,
                     host,
                     path,
                     service_name,
                     service_port,
-                    ..
                 } => {
+                    *ingress_class = gui.widgets.form_service_type_edit.text.trim().to_owned();
                     *host = gui.widgets.form_host_edit.text.trim().to_owned();
                     *path = gui.widgets.form_path_edit.text.trim().to_owned();
                     let svc_name_input = gui.widgets.form_service_name_edit.text.trim();
@@ -5704,7 +5762,8 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::RunOperatorQuickAction { key, action } => {
-            // T4-19: Real CRD-specific operator quick actions instead of broken RolloutRestart fallback.
+            // BUG-P1-04: Handle inspect/yaml locally and dispatch operator-group-specific mutations
+            // cleanly (KubeVirt vs KEDA vs CNPG vs OLM vs Flux/Argo vs cert-manager vs ESO).
             let act_lower = action.to_ascii_lowercase();
             let group_lower = key.kind.group.to_ascii_lowercase();
             let ns = key
@@ -5712,6 +5771,28 @@ fn apply_action_local_inner(
                 .clone()
                 .unwrap_or_else(|| "default".to_owned());
             let ts = now_epoch_ms();
+            match act_lower.as_str() {
+                "inspect" | "yaml" => {
+                    let target_tab = if act_lower == "yaml" {
+                        InspectorTab::Yaml
+                    } else {
+                        InspectorTab::Overview
+                    };
+                    let strip = gui.inspector.strip_managed_fields;
+                    gui.open_inspector_local(key.clone(), target_tab);
+                    cmds.push((
+                        TaskSlot::ResourceInspect,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::FetchResourceFull {
+                            key,
+                            strip_managed_fields: strip,
+                        },
+                    ));
+                    gui.bump_revision();
+                    return cmds;
+                }
+                _ => {}
+            }
             let confirm_kind: Option<ConfirmActionKind> = match act_lower.as_str() {
                 "start" | "stop" => {
                     let running = act_lower == "start";
@@ -5757,14 +5838,73 @@ fn apply_action_local_inner(
                         force_conflicts: false,
                     })
                 }
-                "pause" | "resume" | "unpause" => {
-                    let paused_val = if act_lower == "pause" {
-                        "true"
+                "pause" | "resume" | "unpause" | "suspend" => {
+                    let suspend = matches!(act_lower.as_str(), "pause" | "suspend");
+                    if group_lower.contains("keda") {
+                        let paused_val = if suspend { "true" } else { "false" };
+                        let yaml = format!(
+                            "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    autoscaling.keda.sh/paused: \"{paused_val}\"\n",
+                            key.kind.api_version(),
+                            key.kind.kind,
+                            key.name,
+                            ns
+                        );
+                        Some(ConfirmActionKind::ApplyYaml {
+                            cluster_id: key.cluster_id.clone(),
+                            yaml,
+                            force_conflicts: false,
+                        })
+                    } else if group_lower.contains("kubevirt") {
+                        let strategy = if suspend { "Halted" } else { "Always" };
+                        let yaml = format!(
+                            "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  runStrategy: {strategy}\n",
+                            key.kind.api_version(),
+                            key.kind.kind,
+                            key.name,
+                            ns
+                        );
+                        Some(ConfirmActionKind::ApplyYaml {
+                            cluster_id: key.cluster_id.clone(),
+                            yaml,
+                            force_conflicts: false,
+                        })
+                    } else if group_lower.contains("fluxcd.io") {
+                        let tool = if key.kind.kind == "HelmRelease" {
+                            clustivo_types::GitOpsTool::FluxHelmRelease
+                        } else {
+                            clustivo_types::GitOpsTool::FluxKustomization
+                        };
+                        Some(ConfirmActionKind::GitOpsSuspend {
+                            key: key.clone(),
+                            tool,
+                            suspend,
+                        })
+                    } else if group_lower.contains("argoproj.io") {
+                        Some(ConfirmActionKind::GitOpsSuspend {
+                            key: key.clone(),
+                            tool: clustivo_types::GitOpsTool::ArgoCd,
+                            suspend,
+                        })
                     } else {
-                        "false"
-                    };
+                        let yaml = format!(
+                            "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  suspend: {suspend}\n",
+                            key.kind.api_version(),
+                            key.kind.kind,
+                            key.name,
+                            ns
+                        );
+                        Some(ConfirmActionKind::ApplyYaml {
+                            cluster_id: key.cluster_id.clone(),
+                            yaml,
+                            force_conflicts: false,
+                        })
+                    }
+                }
+                "approve"
+                    if group_lower.contains("coreos.com") || key.kind.kind == "InstallPlan" =>
+                {
                     let yaml = format!(
-                        "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    autoscaling.keda.sh/paused: \"{paused_val}\"\n",
+                        "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\nspec:\n  approved: true\n",
                         key.kind.api_version(),
                         key.kind.kind,
                         key.name,
@@ -5776,9 +5916,21 @@ fn apply_action_local_inner(
                         force_conflicts: false,
                     })
                 }
-                "sync" | "force-sync" | "refresh" => {
+                "backup" if group_lower.contains("cnpg.io") => {
+                    let backup_name = format!("{}-manual-{ts}", key.name);
                     let yaml = format!(
-                        "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    force-sync: \"{ts}\"\n",
+                        "apiVersion: postgresql.cnpg.io/v1\nkind: Backup\nmetadata:\n  name: {backup_name}\n  namespace: {ns}\nspec:\n  cluster:\n    name: {}\n",
+                        key.name
+                    );
+                    Some(ConfirmActionKind::ApplyYaml {
+                        cluster_id: key.cluster_id.clone(),
+                        yaml,
+                        force_conflicts: false,
+                    })
+                }
+                "switchover" if group_lower.contains("cnpg.io") => {
+                    let yaml = format!(
+                        "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    cnpg.io/reloadedAt: \"{ts}\"\n",
                         key.kind.api_version(),
                         key.kind.kind,
                         key.name,
@@ -5789,6 +5941,37 @@ fn apply_action_local_inner(
                         yaml,
                         force_conflicts: false,
                     })
+                }
+                "sync" | "force-sync" | "refresh" | "reconcile" => {
+                    if group_lower.contains("fluxcd.io") {
+                        let tool = if key.kind.kind == "HelmRelease" {
+                            clustivo_types::GitOpsTool::FluxHelmRelease
+                        } else {
+                            clustivo_types::GitOpsTool::FluxKustomization
+                        };
+                        Some(ConfirmActionKind::GitOpsReconcile {
+                            key: key.clone(),
+                            tool,
+                        })
+                    } else if group_lower.contains("argoproj.io") {
+                        Some(ConfirmActionKind::GitOpsReconcile {
+                            key: key.clone(),
+                            tool: clustivo_types::GitOpsTool::ArgoCd,
+                        })
+                    } else {
+                        let yaml = format!(
+                            "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    force-sync: \"{ts}\"\n",
+                            key.kind.api_version(),
+                            key.kind.kind,
+                            key.name,
+                            ns
+                        );
+                        Some(ConfirmActionKind::ApplyYaml {
+                            cluster_id: key.cluster_id.clone(),
+                            yaml,
+                            force_conflicts: false,
+                        })
+                    }
                 }
                 _ => {
                     gui.push_toast(
@@ -6301,28 +6484,39 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::OpenPodResizeModal(key) => {
+            // BUG-13: Populate all resizable containers (regular + native sidecars) with their
+            // live current requests/limits instead of hardcoded dummy `"100m"/"500m"` values.
             let rec = gui.find_record(&key);
-            let containers = extract_pod_containers(rec, gui.inspector.raw_json.as_ref());
-            let first_container = containers
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "main".to_owned());
+            let raw_opt = (gui.inspector.key.as_ref() == Some(&key))
+                .then_some(gui.inspector.raw_json.as_ref())
+                .flatten();
+            let mut available = extract_pod_resizable_containers(rec, raw_opt);
+            if available.is_empty() {
+                available.push(PodContainerResizeSpec {
+                    container_name: "main".to_owned(),
+                    ..Default::default()
+                });
+            }
+            let first = available[0].clone();
             gui.pod_resize_modal = crate::state::PodResizeModalState {
                 open: true,
                 key: Some(key),
-                container_resizes: vec![PodContainerResizeSpec {
-                    container_name: first_container,
-                    ..Default::default()
-                }],
+                available_containers: available.clone(),
+                selected_container_idx: 0,
+                container_resizes: available,
                 preview: None,
                 status: None,
                 confirmation_input: String::new(),
                 loading: false,
             };
-            gui.widgets.pod_resize_cpu_req_edit = rune::TextEdit::new("100m");
-            gui.widgets.pod_resize_cpu_lim_edit = rune::TextEdit::new("500m");
-            gui.widgets.pod_resize_mem_req_edit = rune::TextEdit::new("128Mi");
-            gui.widgets.pod_resize_mem_lim_edit = rune::TextEdit::new("512Mi");
+            gui.widgets.pod_resize_cpu_req_edit =
+                rune::TextEdit::new(first.cpu_request.unwrap_or_default());
+            gui.widgets.pod_resize_cpu_lim_edit =
+                rune::TextEdit::new(first.cpu_limit.unwrap_or_default());
+            gui.widgets.pod_resize_mem_req_edit =
+                rune::TextEdit::new(first.memory_request.unwrap_or_default());
+            gui.widgets.pod_resize_mem_lim_edit =
+                rune::TextEdit::new(first.memory_limit.unwrap_or_default());
             gui.widgets.pod_resize_confirm_edit = rune::TextEdit::new("");
             gui.bump_revision();
         }
@@ -6332,6 +6526,7 @@ fn apply_action_local_inner(
         }
         GuiAction::PreviewPodResize => {
             if let Some(key) = gui.pod_resize_modal.key.clone() {
+                sync_active_pod_resize_edits(gui);
                 let specs = parse_pod_resize_specs(gui);
                 gui.pod_resize_modal.container_resizes = specs.clone();
                 gui.pod_resize_modal.loading = true;
@@ -6354,19 +6549,28 @@ fn apply_action_local_inner(
                         "SafetyGuard",
                         tr(gui.config.language, "safety.read_only_blocked"),
                     );
-                } else if gui
+                } else if !gui
                     .pod_resize_modal
                     .preview
                     .as_ref()
-                    .is_some_and(|p| !p.supported)
+                    .is_some_and(|p| p.supported)
                 {
+                    let msg = gui
+                        .pod_resize_modal
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.unsupported_reason.clone())
+                        .unwrap_or_else(|| {
+                            "Run Dry-Run Preview first to verify restart impact before applying."
+                                .to_owned()
+                        });
                     gui.push_toast(
                         GuiToastLevel::Warn,
                         tr(gui.config.language, "resize.dialog_title"),
-                        tr(gui.config.language, "resize.unsupported"),
+                        msg,
                     );
                 } else {
-                    // DR-19: Always parse current widget edits via shared helper.
+                    sync_active_pod_resize_edits(gui);
                     let specs = parse_pod_resize_specs(gui);
                     gui.pod_resize_modal.container_resizes = specs.clone();
                     let confirm = {
@@ -6672,9 +6876,17 @@ fn apply_action_local_inner(
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::StartWebServer(cfg),
             ));
+            cmds.push((
+                TaskSlot::WebServer,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetEphemeralAuthToken {
+                    service: "web".to_owned(),
+                },
+            ));
             gui.bump_revision();
         }
         GuiAction::StopWebServer => {
+            gui.ephemeral_auth_tokens.remove("web");
             cmds.push((
                 TaskSlot::WebServer,
                 SpawnPolicy::ReplacePrevious,
@@ -6775,6 +6987,7 @@ fn apply_action_local_inner(
             gui.traffic_intercept_modal.open = true;
             gui.traffic_intercept_modal.target = Some(target);
             gui.traffic_intercept_modal.preview = None;
+            gui.traffic_intercept_modal.validation_error = None;
             gui.widgets.intercept_confirm_edit = rune::TextEdit::new("");
             cmds.push((
                 TaskSlot::TrafficIntercept,
@@ -6785,14 +6998,17 @@ fn apply_action_local_inner(
         }
         GuiAction::CloseTrafficInterceptModal => {
             gui.traffic_intercept_modal.open = false;
+            gui.traffic_intercept_modal.validation_error = None;
             gui.bump_revision();
         }
         GuiAction::SetTrafficInterceptTool(tool) => {
             gui.traffic_intercept_modal.tool = tool;
+            gui.traffic_intercept_modal.validation_error = None;
             gui.bump_revision();
         }
         GuiAction::SetTrafficInterceptMode(mode) => {
             gui.traffic_intercept_modal.mode = mode;
+            gui.traffic_intercept_modal.validation_error = None;
             gui.bump_revision();
         }
         GuiAction::ProbeTrafficInterceptTools => {
@@ -6805,11 +7021,18 @@ fn apply_action_local_inner(
         GuiAction::PreviewTrafficIntercept => {
             if let Some(target) = gui.traffic_intercept_modal.target.clone() {
                 let spec = build_traffic_intercept_spec(gui, target);
+                gui.traffic_intercept_modal.validation_error = None;
                 cmds.push((
                     TaskSlot::TrafficIntercept,
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::PreviewTrafficIntercept(spec),
                 ));
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "Traffic Intercept",
+                    "Select a Pod, Deployment, or Service before previewing traffic intercept.",
+                );
             }
         }
         GuiAction::LaunchTrafficIntercept => {
@@ -6822,6 +7045,37 @@ fn apply_action_local_inner(
                     );
                 } else {
                     let spec = build_traffic_intercept_spec(gui, target.clone());
+                    // BUG-P5-18: MirrorD `exec` requires a local command (`-- <binary> [args...]`).
+                    if spec.tool == clustivo_types::TrafficInterceptTool::MirrorD
+                        && spec.local_command.is_empty()
+                    {
+                        let msg = "MirrorD requires a local command (e.g. `cargo run` or `node server.js`).".to_owned();
+                        gui.traffic_intercept_modal.validation_error = Some(msg.clone());
+                        gui.push_toast(GuiToastLevel::Warn, "MirrorD", msg);
+                        gui.bump_revision();
+                        return cmds;
+                    }
+                    // BUG-P5-19: Validate Steal / Production confirmation BEFORE closing modal & opening terminal.
+                    let needs_confirm = spec.mode == clustivo_types::TrafficInterceptMode::Steal
+                        || gui.is_production(Some(&target.cluster_id));
+                    if needs_confirm
+                        && spec.confirmation_name.as_deref() != Some(target.name.as_str())
+                    {
+                        let msg = format!(
+                            "Type `{}` in confirmation field before launching {} intercept.",
+                            target.name,
+                            if spec.mode == clustivo_types::TrafficInterceptMode::Steal {
+                                "Steal"
+                            } else {
+                                "Production"
+                            }
+                        );
+                        gui.traffic_intercept_modal.validation_error = Some(msg.clone());
+                        gui.push_toast(GuiToastLevel::Warn, "SafetyGuard", msg);
+                        gui.bump_revision();
+                        return cmds;
+                    }
+                    gui.traffic_intercept_modal.validation_error = None;
                     let seq = gui.next_local_shell_seq;
                     gui.next_local_shell_seq = gui.next_local_shell_seq.saturating_add(1).max(1);
                     let session_id = TerminalSessionId::new(format!(
@@ -6847,6 +7101,12 @@ fn apply_action_local_inner(
                     ));
                     gui.bump_revision();
                 }
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "Traffic Intercept",
+                    "Select a Pod, Deployment, or Service before launching traffic intercept.",
+                );
             }
         }
         GuiAction::InspectPipelines => {
@@ -6907,10 +7167,22 @@ fn apply_action_local_inner(
             cmds.push((
                 TaskSlot::FalcoWebhook,
                 SpawnPolicy::ReplacePrevious,
-                CoreCommand::StartFalcoWebhookReceiver { port, auth_token },
+                CoreCommand::StartFalcoWebhookReceiver {
+                    port,
+                    auth_token,
+                    cluster_id: gui.active_cluster.clone(),
+                },
+            ));
+            cmds.push((
+                TaskSlot::FalcoWebhook,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetEphemeralAuthToken {
+                    service: "falco".to_owned(),
+                },
             ));
         }
         GuiAction::StopFalcoWebhookReceiver => {
+            gui.ephemeral_auth_tokens.remove("falco");
             cmds.push((
                 TaskSlot::FalcoWebhook,
                 SpawnPolicy::ReplacePrevious,
@@ -7026,6 +7298,7 @@ fn apply_action_local_inner(
                     DirtyYamlGuardAction::CloseInspector => {
                         reset_inspector_transient_fields(gui);
                         gui.inspector.open = false;
+                        gui.inspector.presentation = InspectorPresentationMode::SideDrawer;
                         gui.widgets.inspector_pane.set_open(false);
                     }
                     DirtyYamlGuardAction::SwitchKey { key, tab } => {
@@ -7103,11 +7376,25 @@ fn apply_action_local_inner(
                     format!("Saved snippet `{trimmed_name}`"),
                 );
                 gui.bump_revision();
+                cmds.push((
+                    TaskSlot::PromQl,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SavePromQlSnippets {
+                        snippets: gui.promql_snippets.clone(),
+                    },
+                ));
             }
         }
         GuiAction::DeletePromQlSnippet(id) => {
             gui.promql_snippets.retain(|s| s.id != id);
             gui.bump_revision();
+            cmds.push((
+                TaskSlot::PromQl,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SavePromQlSnippets {
+                    snippets: gui.promql_snippets.clone(),
+                },
+            ));
         }
         GuiAction::SaveAiSettings {
             enabled,
@@ -7223,6 +7510,406 @@ fn apply_action_local_inner(
             ));
             gui.bump_revision();
         }
+
+        // Wave 1B: Global-vs-Cluster Scope & Sidebar Redesign
+        GuiAction::EnterGlobalScope(view) => {
+            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("global:{view:?}"));
+            if gui.active_view.scope() == ViewScope::Cluster
+                && let Some(cid) = gui.active_cluster.clone()
+            {
+                gui.last_cluster_view.insert(cid, gui.active_view);
+            }
+            let target = if view.scope() == ViewScope::Global {
+                view
+            } else {
+                gui.last_global_view
+            };
+            gui.last_global_view = target;
+            gui.active_view = target;
+            if target == ActiveView::ErrorLogs {
+                gui.mark_app_errors_read();
+                let _ = gui.drain_global_live_diagnostics();
+            }
+            gui.sync_active_tab();
+            gui.bump_revision();
+            enqueue_view_refresh(gui, &mut cmds);
+        }
+        GuiAction::SetSidebarFilterQuery(query) => {
+            gui.sidebar_filter_query = query.clone();
+            gui.crd_search_query = query.clone();
+            if gui.widgets.sidebar_filter_edit.text != query {
+                gui.widgets.sidebar_filter_edit = rune::TextEdit::new(query.clone());
+            }
+            if gui.widgets.crd_search_edit.text != query {
+                gui.widgets.crd_search_edit = rune::TextEdit::new(query);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ClearSidebarFilter => {
+            gui.sidebar_filter_query.clear();
+            gui.crd_search_query.clear();
+            gui.widgets.sidebar_filter_edit = rune::TextEdit::new("");
+            gui.widgets.crd_search_edit = rune::TextEdit::new("");
+            gui.bump_revision();
+        }
+        GuiAction::TogglePinSidebarItem(pin_id) => {
+            if let Some(pos) = gui.pinned_sidebar_items.iter().position(|p| p == &pin_id) {
+                gui.pinned_sidebar_items.remove(pos);
+            } else if gui.pinned_sidebar_items.len() < 12 {
+                gui.pinned_sidebar_items.push(pin_id);
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "Pinned Items",
+                    "Maximum of 12 pinned sidebar items reached.",
+                );
+            }
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::ToggleSidebarDomain(slug) => {
+            if slug == SidebarSectionId::K8sCrds.slug() {
+                gui.crds_section_expanded = !gui.crds_section_expanded;
+            } else {
+                let currently_open = SidebarSectionId::from_slug(&slug)
+                    .map(|sec| gui.sidebar_section_expanded(sec))
+                    .unwrap_or_else(|| {
+                        gui.sidebar_domain_overrides
+                            .get(&slug)
+                            .copied()
+                            .unwrap_or(false)
+                    });
+                gui.sidebar_domain_overrides.insert(slug, !currently_open);
+            }
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::ToggleSidebarMoreKinds(cat_slug) => {
+            if !gui.sidebar_more_kinds_expanded.remove(&cat_slug) {
+                gui.sidebar_more_kinds_expanded.insert(cat_slug);
+            }
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+
+        // Wave 1B: Resizable Bottom Dock & Multi-Mode Pop-Out Logs
+        GuiAction::ResizeBottomDockViewport {
+            height,
+            viewport_height,
+        } => {
+            let max_h = (viewport_height * 0.82).max(260.0);
+            let clamped = height.clamp(160.0, max_h);
+            gui.bottom_dock_height = clamped;
+            gui.bottom_dock_restore_height = clamped;
+            gui.bottom_dock_maximized = false;
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::ResetBottomDockHeight => {
+            gui.bottom_dock_height = 300.0;
+            gui.bottom_dock_restore_height = 300.0;
+            gui.bottom_dock_maximized = false;
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::SetBottomDockPreset {
+            preset,
+            viewport_height,
+        } => {
+            let max_h = (viewport_height * 0.82).max(260.0);
+            match preset {
+                BottomDockPreset::Small => {
+                    gui.bottom_dock_maximized = false;
+                    gui.bottom_dock_height = 200.0_f32.clamp(160.0, max_h);
+                    gui.bottom_dock_restore_height = gui.bottom_dock_height;
+                }
+                BottomDockPreset::Medium => {
+                    gui.bottom_dock_maximized = false;
+                    gui.bottom_dock_height = 320.0_f32.clamp(160.0, max_h);
+                    gui.bottom_dock_restore_height = gui.bottom_dock_height;
+                }
+                BottomDockPreset::Large => {
+                    gui.bottom_dock_maximized = false;
+                    gui.bottom_dock_height = (viewport_height * 0.55).clamp(240.0, max_h);
+                    gui.bottom_dock_restore_height = gui.bottom_dock_height;
+                }
+                BottomDockPreset::Maximized => {
+                    if !gui.bottom_dock_maximized {
+                        gui.bottom_dock_restore_height = gui.bottom_dock_height;
+                        gui.bottom_dock_maximized = true;
+                    } else {
+                        gui.bottom_dock_maximized = false;
+                        gui.bottom_dock_height = gui.bottom_dock_restore_height.clamp(160.0, max_h);
+                    }
+                }
+            }
+            gui.bottom_dock_open = true;
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::ToggleBottomDockMaximize => {
+            if gui.bottom_dock_maximized {
+                gui.bottom_dock_maximized = false;
+                gui.bottom_dock_height = gui.bottom_dock_restore_height.clamp(160.0, 1200.0);
+            } else {
+                gui.bottom_dock_restore_height = gui.bottom_dock_height;
+                gui.bottom_dock_maximized = true;
+                gui.bottom_dock_open = true;
+            }
+            gui.bump_revision();
+            enqueue_save_workspace_state(gui, &mut cmds);
+        }
+        GuiAction::SetLogsPresentation(mode) => {
+            gui.logs.presentation = mode;
+            if mode == LogsPresentationMode::Docked {
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Logs;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleLogsModal => {
+            if gui.logs.presentation == LogsPresentationMode::Modal {
+                gui.logs.presentation = LogsPresentationMode::Docked;
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Logs;
+            } else {
+                gui.logs.presentation = LogsPresentationMode::Modal;
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetLogContainer(container) => {
+            gui.logs.selected_container = container.clone();
+            if let Some(key) = gui.logs.last_stream_key.clone() {
+                let prev = gui.logs.previous;
+                start_log_stream_for_key(gui, key, container, prev, &mut cmds);
+            } else {
+                gui.bump_revision();
+            }
+        }
+        GuiAction::ToggleLogInitContainers => {
+            gui.logs.include_init_containers = !gui.logs.include_init_containers;
+            if let Some(key) = gui.logs.last_stream_key.clone() {
+                let container = gui.logs.selected_container.clone();
+                let prev = gui.logs.previous;
+                start_log_stream_for_key(gui, key, container, prev, &mut cmds);
+            } else {
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SetLogTailLimit(limit) => {
+            let clamped = limit.clamp(50, 5_000);
+            let grew = clamped > gui.logs.tail_limit;
+            gui.logs.tail_limit = clamped;
+            if grew && let Some(key) = gui.logs.last_stream_key.clone() {
+                let container = gui.logs.selected_container.clone();
+                let prev = gui.logs.previous;
+                start_log_stream_for_key(gui, key, container, prev, &mut cmds);
+            } else {
+                gui.bump_revision();
+            }
+        }
+        GuiAction::ToggleLogExcludeBar => {
+            gui.logs.exclude_bar_open = !gui.logs.exclude_bar_open;
+            gui.bump_revision();
+        }
+        GuiAction::ClearLogBuffer => {
+            gui.logs.lines.clear();
+            gui.logs.total_bytes = 0;
+            gui.logs.selected_json_line = None;
+            gui.logs.json_drawer_open = false;
+            gui.bump_revision();
+        }
+        GuiAction::StartContainerLogs {
+            key,
+            container,
+            previous,
+        } => {
+            start_log_stream_for_key(gui, key, container, previous, &mut cmds);
+        }
+
+        // Wave 1B: Smart Inspector Presentation & Sub-Modes
+        GuiAction::SetInspectorPresentation(mode) => {
+            gui.inspector.presentation = mode;
+            if gui.inspector.open {
+                gui.widgets
+                    .inspector_pane
+                    .set_open(mode == InspectorPresentationMode::SideDrawer);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleInspectorWideModal => {
+            if gui.inspector.open {
+                let next = match gui.inspector.presentation {
+                    InspectorPresentationMode::SideDrawer => InspectorPresentationMode::WideModal,
+                    InspectorPresentationMode::WideModal => InspectorPresentationMode::SideDrawer,
+                };
+                gui.inspector.presentation = next;
+                gui.widgets
+                    .inspector_pane
+                    .set_open(next == InspectorPresentationMode::SideDrawer);
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SetInspectorYamlSubMode(sub) => {
+            gui.inspector.yaml_sub_mode = sub;
+            match sub {
+                InspectorYamlSubMode::Form => {
+                    gui.inspector.tab = InspectorTab::Form;
+                    gui.sync_form_from_inspector_yaml();
+                }
+                InspectorYamlSubMode::Diff => {
+                    gui.inspector.tab = InspectorTab::Diff;
+                }
+                InspectorYamlSubMode::Blame => {
+                    gui.inspector.tab = InspectorTab::Yaml;
+                    gui.inspector.blame_enabled = true;
+                    if let Some(key) = gui.inspector.key.clone() {
+                        cmds.push((
+                            TaskSlot::YamlBlame,
+                            SpawnPolicy::ReplacePrevious,
+                            CoreCommand::ComputeYamlBlame { key },
+                        ));
+                    }
+                }
+                InspectorYamlSubMode::Manifest => {
+                    gui.inspector.tab = InspectorTab::Yaml;
+                    gui.inspector.blame_enabled = false;
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ToggleInspectorContainerRow(name) => {
+            if !gui.inspector.expanded_containers.remove(&name) {
+                gui.inspector.expanded_containers.insert(name);
+            }
+            gui.bump_revision();
+        }
+
+        // Wave 1B: Port-Forward Lifecycle & Persisted Preset Deletion (`BUG-P2-14`)
+        GuiAction::DismissPortForward(id) => {
+            let needs_stop = gui.port_forwards.get(&id).is_some_and(|st| {
+                !matches!(
+                    st.state,
+                    clustivo_types::PortForwardState::Stopped
+                        | clustivo_types::PortForwardState::Error(_)
+                )
+            });
+            gui.port_forwards.remove(&id);
+            if needs_stop {
+                cmds.push((
+                    TaskSlot::PortForward(id.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::StopPortForward { id },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ClearStoppedPortForwards => {
+            gui.port_forwards.retain(|_, st| {
+                !matches!(
+                    st.state,
+                    clustivo_types::PortForwardState::Stopped
+                        | clustivo_types::PortForwardState::Error(_)
+                )
+            });
+            gui.bump_revision();
+        }
+        GuiAction::DeletePortForwardPreset(id) => {
+            gui.saved_port_forwards.retain(|p| p.id != id);
+            gui.bump_revision();
+            cmds.push((
+                TaskSlot::AuditLoad,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::DeletePortForwardPreset { id },
+            ));
+        }
+
+        // Wave 1B: Aliases, Ephemeral Tokens, AI Prod Confirm & Pod Resize Container Picker
+        GuiAction::LoadAliases => {
+            cmds.push((
+                TaskSlot::Keymaps,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::LoadAliases,
+            ));
+        }
+        GuiAction::SaveAliases { global, clusters } => {
+            gui.global_aliases = global.clone();
+            gui.cluster_aliases = clusters.clone();
+            gui.push_toast(GuiToastLevel::Success, "Aliases", "Saved aliases.toml");
+            gui.bump_revision();
+            cmds.push((
+                TaskSlot::Keymaps,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveAliases {
+                    aliases: global,
+                    cluster_aliases: clusters,
+                },
+            ));
+        }
+        GuiAction::FetchEphemeralAuthToken(service) => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::GetEphemeralAuthToken { service },
+            ));
+        }
+        GuiAction::CopyEphemeralAuthToken {
+            service,
+            as_mcp_json,
+        } => {
+            let svc_key = service.trim().to_ascii_lowercase();
+            if let Some(secret) = gui.ephemeral_auth_tokens.get(&svc_key).cloned() {
+                let payload = format_ephemeral_token_clipboard(
+                    gui,
+                    &svc_key,
+                    secret.expose_secret(),
+                    as_mcp_json,
+                );
+                let label = if as_mcp_json {
+                    "MCP JSON Config".to_owned()
+                } else {
+                    format!("{} Bearer Token", svc_key.to_ascii_uppercase())
+                };
+                perform_clipboard_copy(gui, &label, &payload, true, os_io);
+            } else {
+                gui.pending_ephemeral_token_copy = Some((svc_key.clone(), as_mcp_json));
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::GetEphemeralAuthToken { service: svc_key },
+                ));
+            }
+        }
+        GuiAction::ApproveAiActionWithConfirm {
+            proposal_id,
+            confirmation_name,
+        } => {
+            cmds.push((
+                TaskSlot::AiSession,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ApproveAiAction {
+                    proposal_id,
+                    confirmation_name,
+                },
+            ));
+        }
+        GuiAction::SelectPodResizeContainer(idx) => {
+            if idx < gui.pod_resize_modal.available_containers.len() {
+                sync_active_pod_resize_edits(gui);
+                gui.pod_resize_modal.selected_container_idx = idx;
+                let chosen = gui.pod_resize_modal.available_containers[idx].clone();
+                gui.widgets.pod_resize_cpu_req_edit =
+                    rune::TextEdit::new(chosen.cpu_request.unwrap_or_default());
+                gui.widgets.pod_resize_cpu_lim_edit =
+                    rune::TextEdit::new(chosen.cpu_limit.unwrap_or_default());
+                gui.widgets.pod_resize_mem_req_edit =
+                    rune::TextEdit::new(chosen.memory_request.unwrap_or_default());
+                gui.widgets.pod_resize_mem_lim_edit =
+                    rune::TextEdit::new(chosen.memory_limit.unwrap_or_default());
+                gui.pod_resize_modal.preview = None;
+                gui.bump_revision();
+            }
+        }
     }
     if !had_confirm_modal && gui.confirm_modal.is_some() {
         tx.focus("confirm-typed-name-input", true);
@@ -7284,17 +7971,34 @@ fn reset_inspector_transient_fields(gui: &mut GuiState) {
 }
 
 #[cfg(feature = "rune-ui")]
-fn parse_pod_resize_specs(gui: &GuiState) -> Vec<PodContainerResizeSpec> {
-    let container_name = gui
-        .pod_resize_modal
-        .container_resizes
-        .first()
-        .map(|c| c.container_name.clone())
-        .unwrap_or_else(|| "main".to_owned());
+fn sync_active_pod_resize_edits(gui: &mut GuiState) {
     let opt = |s: &str| {
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_owned())
     };
+    let idx = gui.pod_resize_modal.selected_container_idx;
+    if let Some(slot) = gui.pod_resize_modal.available_containers.get_mut(idx) {
+        slot.cpu_request = opt(&gui.widgets.pod_resize_cpu_req_edit.text);
+        slot.cpu_limit = opt(&gui.widgets.pod_resize_cpu_lim_edit.text);
+        slot.memory_request = opt(&gui.widgets.pod_resize_mem_req_edit.text);
+        slot.memory_limit = opt(&gui.widgets.pod_resize_mem_lim_edit.text);
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn parse_pod_resize_specs(gui: &GuiState) -> Vec<PodContainerResizeSpec> {
+    let opt = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    };
+    let idx = gui.pod_resize_modal.selected_container_idx;
+    let container_name = gui
+        .pod_resize_modal
+        .available_containers
+        .get(idx)
+        .or_else(|| gui.pod_resize_modal.container_resizes.first())
+        .map(|c| c.container_name.clone())
+        .unwrap_or_else(|| "main".to_owned());
     vec![PodContainerResizeSpec {
         container_name,
         cpu_request: opt(&gui.widgets.pod_resize_cpu_req_edit.text),
@@ -7303,6 +8007,407 @@ fn parse_pod_resize_specs(gui: &GuiState) -> Vec<PodContainerResizeSpec> {
         memory_limit: opt(&gui.widgets.pod_resize_mem_lim_edit.text),
         ..Default::default()
     }]
+}
+
+#[cfg(feature = "rune-ui")]
+fn build_promql_query_spec(
+    gui: &GuiState,
+    cluster_id: ClusterId,
+    query: String,
+) -> PromQlQuerySpec {
+    let now_ms = gui.reference_now_ms.unwrap_or_else(now_epoch_ms);
+    let (kind, start_epoch_ms, end_epoch_ms) = match gui.promql_window_mode {
+        PromQlWindowMode::Instant => (clustivo_types::PromQlQueryKind::Instant, None, None),
+        PromQlWindowMode::Range => (
+            clustivo_types::PromQlQueryKind::Range,
+            Some(now_ms.saturating_sub((gui.promql_range_secs as i64) * 1_000)),
+            Some(now_ms),
+        ),
+    };
+    PromQlQuerySpec {
+        cluster_id,
+        query,
+        kind,
+        start_epoch_ms,
+        end_epoch_ms,
+        step_secs: Some(gui.promql_step_secs.max(15)),
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn format_ephemeral_token_clipboard(
+    gui: &GuiState,
+    service: &str,
+    token: &str,
+    as_mcp_json: bool,
+) -> String {
+    if as_mcp_json && service == "mcp" {
+        let port = gui
+            .mcp_status
+            .as_ref()
+            .map(|st| st.port)
+            .unwrap_or(gui.config.mcp_config.port);
+        serde_json::json!({
+            "mcpServers": {
+                "clustivo": {
+                    "url": format!("http://127.0.0.1:{port}"),
+                    "headers": {
+                        "Authorization": format!("Bearer {token}")
+                    }
+                }
+            }
+        })
+        .to_string()
+    } else {
+        token.to_owned()
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+fn parse_draft_yaml_gvk(yaml: &str) -> (String, String) {
+    let mut api_version = String::new();
+    let mut kind = String::new();
+    for line in yaml.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if api_version.is_empty()
+            && let Some(rest) = trimmed.strip_prefix("apiVersion:")
+        {
+            api_version = rest.trim().trim_matches(['"', '\'']).to_owned();
+        } else if kind.is_empty()
+            && let Some(rest) = trimmed.strip_prefix("kind:")
+        {
+            kind = rest.trim().trim_matches(['"', '\'']).to_owned();
+        }
+        if !api_version.is_empty() && !kind.is_empty() {
+            break;
+        }
+    }
+    if api_version.is_empty() {
+        api_version = "v1".to_owned();
+    }
+    if kind.is_empty() {
+        kind = "ConfigMap".to_owned();
+    }
+    (api_version, kind)
+}
+
+#[cfg(feature = "rune-ui")]
+fn resolve_pod_file_browser_container(gui: &GuiState, key: &clustivo_types::ObjectKey) -> String {
+    if !gui.inspector.file_browser.container.trim().is_empty() {
+        return gui.inspector.file_browser.container.clone();
+    }
+    let rec = gui.find_record(key);
+    let raw_opt = (gui.inspector.key.as_ref() == Some(key))
+        .then_some(gui.inspector.raw_json.as_ref())
+        .flatten();
+    // BUG-P1-05: Prefer first container currently in `state.running`.
+    for source in [raw_opt, rec.and_then(|r| r.summary_json.as_ref())]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(statuses) = source
+            .pointer("/status/containerStatuses")
+            .and_then(|v| v.as_array())
+        {
+            for st in statuses {
+                if st.pointer("/state/running").is_some()
+                    && let Some(name) = st.get("name").and_then(|v| v.as_str()).map(str::trim)
+                    && !name.is_empty()
+                {
+                    return name.to_owned();
+                }
+            }
+        }
+    }
+    extract_pod_containers(rec, raw_opt)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "main".to_owned())
+}
+
+#[cfg(feature = "rune-ui")]
+fn start_log_stream_for_key(
+    gui: &mut GuiState,
+    key: clustivo_types::ObjectKey,
+    container: Option<String>,
+    previous: bool,
+    cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>,
+) {
+    let ns = key
+        .namespace
+        .clone()
+        .unwrap_or_else(|| "default".to_owned());
+    let stream_id = LogStreamId::new(format!("logs:{}:{}", key.cluster_id, key.name));
+    if let Some(prev_sid) = gui.logs.active_stream_id.take()
+        && prev_sid != stream_id
+    {
+        cmds.push((
+            TaskSlot::Mutation,
+            SpawnPolicy::AlwaysRun,
+            CoreCommand::StopLogStream {
+                stream_id: prev_sid,
+            },
+        ));
+    }
+    let is_pod = key.kind.kind == "Pod";
+    if is_pod {
+        let rec = gui.find_record(&key);
+        let raw_opt = (gui.inspector.key.as_ref() == Some(&key))
+            .then_some(gui.inspector.raw_json.as_ref())
+            .flatten();
+        gui.logs.available_containers = extract_pod_log_containers(rec, raw_opt);
+    } else {
+        gui.logs.available_containers.clear();
+    }
+    gui.logs.selected_container = if is_pod { container.clone() } else { None };
+    let target = if is_pod {
+        LogTarget::Pod {
+            name: key.name.clone(),
+            container: container.clone(),
+        }
+    } else {
+        LogTarget::Workload {
+            kind: key.kind.kind.clone(),
+            name: key.name.clone(),
+        }
+    };
+    gui.logs.active_stream_id = Some(stream_id.clone());
+    gui.logs.target_label = if let Some(ref c) = container {
+        format!("{ns}/{}/{c}", key.name)
+    } else {
+        format!("{ns}/{}", key.name)
+    };
+    gui.logs.last_stream_key = Some(key.clone());
+    gui.logs.follow = true;
+    gui.logs.previous = previous;
+    gui.logs.lines.clear();
+    gui.logs.total_bytes = 0;
+    if gui.logs.presentation == LogsPresentationMode::Docked {
+        gui.bottom_dock_open = true;
+        gui.bottom_dock_tab = BottomDockTab::Logs;
+    }
+    gui.bump_revision();
+    cmds.push((
+        TaskSlot::LogStream(stream_id.clone()),
+        SpawnPolicy::ReplacePrevious,
+        CoreCommand::StartLogStream(LogStreamSpec {
+            stream_id,
+            cluster_id: key.cluster_id,
+            namespace: ns,
+            target,
+            follow: gui.logs.follow,
+            previous,
+            timestamps: gui.logs.timestamps,
+            tail_lines: Some(gui.logs.tail_limit.clamp(50, 5_000) as i64),
+            since_seconds: gui.logs.since_seconds,
+            max_concurrent_streams: 20,
+            include_init_containers: gui.logs.include_init_containers,
+            watch_rollout: gui.logs.watch_rollout,
+        }),
+    ));
+}
+
+#[cfg(feature = "rune-ui")]
+fn preferred_tcp_port_from_service(json: &serde_json::Value) -> u16 {
+    let Some(ports) = json.pointer("/spec/ports").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let mut first_tcp: Option<u16> = None;
+    for p in ports {
+        let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
+        if !proto.eq_ignore_ascii_case("TCP") {
+            continue;
+        }
+        let Some(port_u64) = p.get("port").and_then(|v| v.as_u64()) else {
+            continue;
+        };
+        let Ok(port) = u16::try_from(port_u64) else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        if first_tcp.is_none() {
+            first_tcp = Some(port);
+        }
+        let name = p
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "http" | "http-web" | "web" | "app" | "api" | "https" | "ui"
+        ) || matches!(port, 80 | 443 | 3000 | 8000 | 8080 | 8443)
+        {
+            return port;
+        }
+    }
+    first_tcp.unwrap_or(0)
+}
+
+#[cfg(feature = "rune-ui")]
+fn preferred_tcp_port_from_pod(json: &serde_json::Value) -> u16 {
+    let Some(containers) = json.pointer("/spec/containers").and_then(|v| v.as_array()) else {
+        return 0;
+    };
+    let mut first_tcp: Option<u16> = None;
+    for c in containers {
+        let Some(ports) = c.get("ports").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for p in ports {
+            let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
+            if !proto.eq_ignore_ascii_case("TCP") {
+                continue;
+            }
+            let Some(port_u64) = p.get("containerPort").and_then(|v| v.as_u64()) else {
+                continue;
+            };
+            let Ok(port) = u16::try_from(port_u64) else {
+                continue;
+            };
+            if port == 0 {
+                continue;
+            }
+            if first_tcp.is_none() {
+                first_tcp = Some(port);
+            }
+            let name = p
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if matches!(
+                name.as_str(),
+                "http" | "http-web" | "web" | "app" | "api" | "https" | "ui"
+            ) || matches!(port, 80 | 443 | 3000 | 8000 | 8080 | 8443)
+            {
+                return port;
+            }
+        }
+    }
+    first_tcp.unwrap_or(0)
+}
+
+#[cfg(feature = "rune-ui")]
+fn resolve_port_forward_target(
+    gui: &GuiState,
+    key: &clustivo_types::ObjectKey,
+) -> Result<(PortForwardTarget, u16), String> {
+    let raw_for_key = (gui.inspector.key.as_ref() == Some(key))
+        .then_some(gui.inspector.raw_json.as_ref())
+        .flatten();
+    let rec_json = gui.find_record(key).and_then(|r| r.summary_json.as_ref());
+
+    match key.kind.kind.as_str() {
+        "Service" => {
+            let port = raw_for_key
+                .map(preferred_tcp_port_from_service)
+                .filter(|&p| p > 0)
+                .or_else(|| {
+                    rec_json
+                        .map(preferred_tcp_port_from_service)
+                        .filter(|&p| p > 0)
+                })
+                .unwrap_or(0);
+            Ok((
+                PortForwardTarget::Service {
+                    name: key.name.clone(),
+                    service_port: port,
+                },
+                port,
+            ))
+        }
+        "Pod" => {
+            let port = raw_for_key
+                .map(preferred_tcp_port_from_pod)
+                .filter(|&p| p > 0)
+                .or_else(|| rec_json.map(preferred_tcp_port_from_pod).filter(|&p| p > 0))
+                .unwrap_or(0);
+            Ok((
+                PortForwardTarget::Pod {
+                    name: key.name.clone(),
+                    remote_port: port,
+                },
+                port,
+            ))
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
+            let ns = key.namespace.as_deref().unwrap_or("default");
+            if let Some(cs) = gui.clusters.get(&key.cluster_id) {
+                // 1. Prefer a matching Service (same name & namespace)
+                if let Some(services) = cs.resources_by_kind.get("/v1/Service")
+                    && let Some(svc) = services.iter().find(|s| {
+                        s.key.name == key.name
+                            && s.key.namespace.as_deref().unwrap_or("default") == ns
+                    })
+                {
+                    let port = svc
+                        .summary_json
+                        .as_ref()
+                        .map(preferred_tcp_port_from_service)
+                        .unwrap_or(0);
+                    return Ok((
+                        PortForwardTarget::Service {
+                            name: svc.key.name.clone(),
+                            service_port: port,
+                        },
+                        port,
+                    ));
+                }
+                // 2. Otherwise pick a Running+Ready owned Pod
+                if let Some(pods) = cs.resources_by_kind.get("/v1/Pod") {
+                    let prefix = format!("{}-", key.name);
+                    let mut owned_pods: Vec<&clustivo_types::ResourceRecord> = pods
+                        .iter()
+                        .filter(|p| {
+                            if p.key.namespace.as_deref().unwrap_or("default") != ns {
+                                return false;
+                            }
+                            let owner =
+                                derive_workload_name_from_raw_json(&p.key, p.summary_json.as_ref());
+                            owner == key.name || p.key.name.starts_with(&prefix)
+                        })
+                        .collect();
+                    owned_pods.sort_by_key(|p| {
+                        let running = p.status_phase.eq_ignore_ascii_case("Running");
+                        let ready = p.ready_ratio.is_some_and(|(r, d)| d > 0 && r >= d);
+                        match (running, ready) {
+                            (true, true) => 0u8,
+                            (true, false) => 1u8,
+                            _ => 2u8,
+                        }
+                    });
+                    if let Some(pod) = owned_pods.first() {
+                        let port = pod
+                            .summary_json
+                            .as_ref()
+                            .map(preferred_tcp_port_from_pod)
+                            .unwrap_or(0);
+                        return Ok((
+                            PortForwardTarget::Pod {
+                                name: pod.key.name.clone(),
+                                remote_port: port,
+                            },
+                            port,
+                        ));
+                    }
+                }
+            }
+            Err(format!(
+                "No cached Service or Running Pod found for {}/{}; enter a Pod/Service and port in Quick Create.",
+                key.kind.kind, key.name
+            ))
+        }
+        other => Err(format!(
+            "Port-forward target `{other}/{}` is not a Pod or Service; pick a Pod or Service in Quick Create.",
+            key.name
+        )),
+    }
 }
 
 #[cfg(feature = "rune-ui")]
@@ -7424,7 +8529,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 SpawnPolicy::IgnoreIfRunning,
                 CoreCommand::PollMetrics {
                     cluster_id: cid,
-                    namespace: ns,
+                    namespace: None,
                 },
             ));
         }
@@ -7688,7 +8793,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
     }
 }
 
-/// Builds a [`TrafficInterceptSpec`] from the current modal widgets and target (`F-23.6`).
+/// Builds a [`TrafficInterceptSpec`] from the current modal widgets and target (`F-23.6`, `BUG-P5-18`).
 #[cfg(feature = "rune-ui")]
 fn build_traffic_intercept_spec(
     gui: &GuiState,
@@ -7698,11 +8803,39 @@ fn build_traffic_intercept_spec(
         let t = s.trim();
         (!t.is_empty()).then(|| t.to_owned())
     };
+    let local_command: Vec<String> = gui
+        .widgets
+        .intercept_local_command_edit
+        .text
+        .split_whitespace()
+        .map(ToOwned::to_owned)
+        .collect();
+    let container = opt(&gui.widgets.intercept_container_edit.text)
+        .or_else(|| opt(&gui.traffic_intercept_modal.container));
+    let mut queue_split_filters = std::collections::BTreeMap::new();
+    for part in gui.widgets.intercept_queue_split_edit.text.split(',') {
+        if let Some((q, f)) = part.trim().split_once('=') {
+            let qk = q.trim();
+            let fv = f.trim();
+            if !qk.is_empty() && !fv.is_empty() {
+                queue_split_filters.insert(qk.to_owned(), fv.to_owned());
+            }
+        }
+    }
+    let exclude_env_vars: Vec<String> = gui
+        .widgets
+        .intercept_exclude_env_edit
+        .text
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
     TrafficInterceptSpec {
         tool: gui.traffic_intercept_modal.tool,
         mode: gui.traffic_intercept_modal.mode,
         target,
-        container: opt(&gui.traffic_intercept_modal.container),
+        container,
         local_port: gui
             .widgets
             .intercept_local_port_edit
@@ -7719,11 +8852,11 @@ fn build_traffic_intercept_spec(
             .ok(),
         http_header_filter: opt(&gui.widgets.intercept_header_edit.text),
         http_path_filter: opt(&gui.widgets.intercept_path_edit.text),
-        queue_split_filters: std::collections::BTreeMap::new(),
-        exclude_env_vars: Vec::new(),
-        local_command: Vec::new(),
+        queue_split_filters,
+        exclude_env_vars,
+        local_command,
         bpf_filter: opt(&gui.widgets.intercept_bpf_edit.text),
-        pcap_output_filename: None,
+        pcap_output_filename: opt(&gui.widgets.intercept_pcap_edit.text),
         confirmation_name: opt(&gui.widgets.intercept_confirm_edit.text),
     }
 }
@@ -8066,6 +9199,22 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
             host.dispatch_action(tx, GuiAction::CancelDirtyYamlGuard);
             return true;
         }
+        if host.gui().logs.presentation == LogsPresentationMode::Modal {
+            host.dispatch_action(
+                tx,
+                GuiAction::SetLogsPresentation(LogsPresentationMode::Docked),
+            );
+            return true;
+        }
+        if host.gui().inspector.open
+            && host.gui().inspector.presentation == InspectorPresentationMode::WideModal
+        {
+            host.dispatch_action(
+                tx,
+                GuiAction::SetInspectorPresentation(InspectorPresentationMode::SideDrawer),
+            );
+            return true;
+        }
         if host.gui().update_modal_open {
             host.dispatch_action(tx, GuiAction::CloseUpdateModal);
             return true;
@@ -8187,6 +9336,23 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     if Chord::parse("mod+j").is_ok_and(|c| c.matches_tx(ev, tx)) {
         host.dispatch_action(tx, GuiAction::ToggleBottomDock);
         return true;
+    }
+
+    if !tx.text_focused() {
+        if Chord::parse("mod+shift+l").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            host.dispatch_action(tx, GuiAction::ToggleLogsModal);
+            return true;
+        }
+        if Chord::parse("mod+shift+m").is_ok_and(|c| c.matches_tx(ev, tx)) {
+            host.dispatch_action(tx, GuiAction::ToggleBottomDockMaximize);
+            return true;
+        }
+        if Chord::parse("mod+shift+e").is_ok_and(|c| c.matches_tx(ev, tx))
+            && host.gui().inspector.open
+        {
+            host.dispatch_action(tx, GuiAction::ToggleInspectorWideModal);
+            return true;
+        }
     }
 
     if Chord::parse("mod+f").is_ok_and(|c| c.matches_tx(ev, tx)) {
@@ -8469,8 +9635,10 @@ pub fn apply_visibility_transition(
         tx.cancel_wake(WAKE_TOAST_PRUNE);
         tx.cancel_wake(WAKE_YAML_VALIDATE);
         tx.cancel_wake(WAKE_UPDATE_CHECK);
+        tx.cancel_wake(WAKE_METRICS_POLL);
     } else {
         tx.wake_after_key(WAKE_AGE_TICK, Duration::from_secs(1));
+        tx.wake_after_key(WAKE_METRICS_POLL, Duration::from_secs(2));
         if gui.inspector.yaml_validation_deferred {
             tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(100));
         }
@@ -8582,6 +9750,33 @@ pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &
     }
     if !state.gui.toasts.is_empty() {
         tx.wake_after_key(WAKE_TOAST_PRUNE, Duration::from_millis(500));
+    }
+    // Periodic 20s Pod/Node CPU & Memory metrics poll for the active connected cluster.
+    if let Some(cid) = state.gui.active_cluster.clone()
+        && state.gui.is_cluster_connected(&cid)
+    {
+        let due = state.last_metrics_poll_instant.is_none_or(|last| {
+            now_instant.saturating_duration_since(last) >= METRICS_POLL_INTERVAL
+        });
+        if due {
+            state.last_metrics_poll_instant = Some(now_instant);
+            state.tasks.spawn_commands(
+                TaskSlot::MetricsPoll,
+                SpawnPolicy::IgnoreIfRunning,
+                vec![CoreCommand::PollMetrics {
+                    cluster_id: cid,
+                    namespace: None,
+                }],
+            );
+            state.gui.active_task_count = state.tasks.active_count();
+            changed = true;
+            tx.wake_after_key(WAKE_METRICS_POLL, METRICS_POLL_INTERVAL);
+        } else if let Some(last) = state.last_metrics_poll_instant {
+            let remaining = METRICS_POLL_INTERVAL
+                .saturating_sub(now_instant.saturating_duration_since(last))
+                .max(Duration::from_secs(1));
+            tx.wake_after_key(WAKE_METRICS_POLL, remaining);
+        }
     }
     tx.wake_after_key(WAKE_AGE_TICK, Duration::from_secs(5));
     changed
@@ -8730,6 +9925,7 @@ pub fn run_gui_with_handle(
                         Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS),
                     );
                 }
+                tx.wake_after_key(WAKE_METRICS_POLL, METRICS_POLL_INTERVAL);
                 tx.instant();
             });
         });

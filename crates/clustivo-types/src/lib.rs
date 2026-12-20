@@ -592,14 +592,32 @@ mod tests {
         let mut decoded_keys = std::collections::BTreeMap::new();
         decoded_keys.insert("password".to_owned(), "hunter2-plaintext-secret".to_owned());
         decoded_keys.insert("tls.key".to_owned(), "PRIVATE_KEY_MATERIAL_ABC".to_owned());
+        let mut raw_base64 = std::collections::BTreeMap::new();
+        raw_base64.insert(
+            "password".to_owned(),
+            "aHVudGVyMi1wbGFpbnRleHQtc2VjcmV0".to_owned(),
+        );
+        raw_base64.insert("keystore.p12".to_owned(), "MIIC/wIBADANBg==".to_owned());
         let revealed_evt = CoreEvent::SecretRevealed {
             key: key.clone(),
             decoded_keys,
+            raw_base64,
+            binary_keys: vec!["keystore.p12".to_owned()],
         };
         let revealed_dbg = format!("{revealed_evt:?}");
         assert!(!revealed_dbg.contains("hunter2-plaintext-secret"));
         assert!(!revealed_dbg.contains("PRIVATE_KEY_MATERIAL_ABC"));
+        assert!(!revealed_dbg.contains("aHVudGVyMi1wbGFpbnRleHQtc2VjcmV0"));
+        assert!(!revealed_dbg.contains("MIIC/wIBADANBg=="));
         assert!(revealed_dbg.contains("[REDACTED]"));
+
+        let eph_evt = CoreEvent::EphemeralAuthTokenReady {
+            service: "mcp".to_owned(),
+            token: Some(RedactedSecret::new("super-secret-ephemeral-token-xyz")),
+        };
+        let eph_dbg = format!("{eph_evt:?}");
+        assert!(!eph_dbg.contains("super-secret-ephemeral-token-xyz"));
+        assert!(eph_dbg.contains("[REDACTED]"));
 
         let sa_token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.sa-secret-payload";
         let sa_evt = CoreEvent::ServiceAccountKubeconfigExported {
@@ -1415,6 +1433,7 @@ mod tests {
         let falco_cmd = CoreCommand::StartFalcoWebhookReceiver {
             port: 9099,
             auth_token: Some(RedactedSecret::new(falco_bearer)),
+            cluster_id: None,
         };
         let falco_dbg = format!("{falco_cmd:?}");
         assert!(!falco_dbg.contains(falco_bearer));
@@ -1730,6 +1749,125 @@ mod tests {
             let back: CoreEvent = serde_json::from_str(&json).expect("deserialize f23 event");
             assert_eq!(evt, &back);
             assert!(!format!("{evt:?}").is_empty());
+        }
+    }
+
+    #[test]
+    fn post_v010_new_commands_events_and_serde_defaults() {
+        use std::collections::BTreeMap;
+
+        let cid = ClusterId::from("prod-east");
+        let cmds = [
+            CoreCommand::LoadAliases,
+            CoreCommand::SaveAliases {
+                aliases: BTreeMap::from([("pp".to_owned(), "pods".to_owned())]),
+                cluster_aliases: BTreeMap::from([(
+                    "prod-east".to_owned(),
+                    BTreeMap::from([("gw".to_owned(), "gateways".to_owned())]),
+                )]),
+            },
+            CoreCommand::LoadPromQlSnippets,
+            CoreCommand::SavePromQlSnippets {
+                snippets: vec![SavedPromQlSnippet {
+                    id: "cpu-1".to_owned(),
+                    name: "CPU".to_owned(),
+                    category: "compute".to_owned(),
+                    query: "sum(rate(container_cpu_usage_seconds_total[5m]))".to_owned(),
+                    description: "Cluster CPU rate".to_owned(),
+                    unit: MetricUnit::Millicores,
+                }],
+            },
+            CoreCommand::DeletePortForwardPreset {
+                id: PortForwardId::new("pf-1"),
+            },
+            CoreCommand::GetEphemeralAuthToken {
+                service: "mcp".to_owned(),
+            },
+            CoreCommand::ApproveAiAction {
+                proposal_id: "prop-1".to_owned(),
+                confirmation_name: Some("web-0".to_owned()),
+            },
+            CoreCommand::RunTrivyScan {
+                cluster_id: cid.clone(),
+                target_image: Some("nginx:1.27".to_owned()),
+                manifest_yaml: None,
+                include_sbom: true,
+                skip_cve: true,
+            },
+            CoreCommand::StartFalcoWebhookReceiver {
+                port: 8765,
+                auth_token: None,
+                cluster_id: Some(cid.clone()),
+            },
+        ];
+
+        for cmd in &cmds {
+            assert!(!cmd.is_cluster_mutation());
+            let json = serde_json::to_string(cmd).expect("serialize new command");
+            let back: CoreCommand = serde_json::from_str(&json).expect("deserialize new command");
+            assert_eq!(cmd, &back);
+        }
+
+        // Legacy JSON missing new #[serde(default)] fields must still deserialize cleanly.
+        let legacy_approve: CoreCommand = serde_json::from_str(
+            r#"{"cmd":"approve_ai_action","data":{"proposal_id":"p-legacy"}}"#,
+        )
+        .expect("legacy ApproveAiAction");
+        assert_eq!(
+            legacy_approve,
+            CoreCommand::ApproveAiAction {
+                proposal_id: "p-legacy".to_owned(),
+                confirmation_name: None,
+            }
+        );
+
+        let legacy_trivy: CoreCommand = serde_json::from_str(
+            r#"{"cmd":"run_trivy_scan","data":{"cluster_id":"c1","target_image":"alpine","manifest_yaml":null,"include_sbom":false}}"#,
+        )
+        .expect("legacy RunTrivyScan");
+        assert!(matches!(
+            legacy_trivy,
+            CoreCommand::RunTrivyScan {
+                skip_cve: false,
+                ..
+            }
+        ));
+
+        let legacy_secret_ev: CoreEvent = serde_json::from_str(
+            r#"{"event":"secret_revealed","data":{"key":{"cluster_id":"c1","kind":{"group":"","version":"v1","kind":"Secret","plural":"secrets","namespaced":true,"short_names":[],"category":"config"},"namespace":"default","name":"tls","uid":"u1"},"decoded_keys":{"a":"b"}}}"#,
+        )
+        .expect("legacy SecretRevealed");
+        assert!(matches!(
+            legacy_secret_ev,
+            CoreEvent::SecretRevealed {
+                raw_base64,
+                binary_keys,
+                ..
+            } if raw_base64.is_empty() && binary_keys.is_empty()
+        ));
+
+        let new_events = [
+            CoreEvent::AliasesLoaded {
+                global: BTreeMap::from([("pp".to_owned(), "pods".to_owned())]),
+                clusters: BTreeMap::new(),
+            },
+            CoreEvent::PromQlSnippetsLoaded(Vec::new()),
+            CoreEvent::EphemeralAuthTokenReady {
+                service: "web".to_owned(),
+                token: Some(RedactedSecret::new("tok-secret-999")),
+            },
+            CoreEvent::ConfigLoaded(Box::default()),
+            CoreEvent::RuntimeSecurityStreamStopped {
+                cluster_id: cid,
+                reason: "no Falco or Tetragon agent pods discovered".to_owned(),
+            },
+        ];
+        for ev in &new_events {
+            let json = serde_json::to_string(ev).expect("serialize new event");
+            let back: CoreEvent = serde_json::from_str(&json).expect("deserialize new event");
+            assert_eq!(ev, &back);
+            let dbg = format!("{ev:?}");
+            assert!(!dbg.contains("tok-secret-999"));
         }
     }
 }

@@ -2097,6 +2097,206 @@ define_i18n_catalog! {
     SettingsAiModelLabel => ("settings.ai_model_label", "AI Model", "Mô Hình AI"),
     SettingsAiApiKeyLabel => ("settings.ai_api_key_label", "AI API Key", "Khóa API AI"),
     SettingsSaveAiBtn => ("settings.save_ai_btn", "Save AI", "Lưu Cấu Hình AI"),
+
+    // Wave 1B: Sidebar Phase 1 + Phase 2 redesign
+    NavDra => ("nav.dra", "DRA & Accelerators", "DRA & Bộ Tăng Tốc"),
+    SidebarFilterPlaceholder => (
+        "sidebar.filter_placeholder",
+        "Filter nav & CRDs...",
+        "Lọc mục & CRD..."
+    ),
+    SidebarPinned => ("sidebar.pinned", "Pinned", "Đã Ghim"),
+    SidebarPinAction => ("sidebar.pin", "Pin to sidebar", "Ghim lên thanh bên"),
+    SidebarUnpinAction => (
+        "sidebar.unpin",
+        "Unpin from sidebar",
+        "Bỏ ghim khỏi thanh bên"
+    ),
+    SidebarWorkspaceTools => (
+        "sidebar.workspace_tools",
+        "Workspace Tools",
+        "Công Cụ Phân Tích"
+    ),
+    SidebarGroupObserve => (
+        "sidebar.group.observe",
+        "Observe & Maps",
+        "Quan Sát & Bản Đồ"
+    ),
+    SidebarGroupDelivery => (
+        "sidebar.group.delivery",
+        "Delivery & GitOps",
+        "Triển Khai & GitOps"
+    ),
+    SidebarGroupSecurity => (
+        "sidebar.group.security",
+        "Security & Audit",
+        "Bảo Mật & Kiểm Toán"
+    ),
+    SidebarGroupCapacity => (
+        "sidebar.group.capacity",
+        "Capacity & FinOps",
+        "Tài Nguyên & FinOps"
+    ),
+    SidebarGroupPlatform => (
+        "sidebar.group.platform",
+        "Fleet & Platform",
+        "Đội Cụm & Nền Tảng"
+    ),
+    SidebarMoreKinds => ("sidebar.more_kinds", "More ({count})", "Thêm ({count})"),
+    SidebarLessKinds => ("sidebar.less_kinds", "Show less", "Thu gọn"),
+    SidebarNoMatches => (
+        "sidebar.no_matches",
+        "No matching navigation items",
+        "Không có mục điều hướng phù hợp"
+    ),
+    SidebarPersonaOpsShort => ("sidebar.persona.ops_short", "Ops", "Vận Hành"),
+    SidebarPersonaDevShort => ("sidebar.persona.dev_short", "Dev", "Dev"),
+
+    // Wave 1B: Global-vs-Per-Cluster & Lens-Style Cluster Overview
+    ShellAllClusters => ("shell.all_clusters", "All Clusters", "Tất Cả Cụm"),
+    ShellBackAllClusters => ("shell.back_all_clusters", "All Clusters", "Tất Cả Cụm"),
+    ShellGlobalTools => (
+        "shell.global_tools",
+        "Tools & Preferences",
+        "Công Cụ & Cài Đặt"
+    ),
+    NavClusterOverview => (
+        "nav.cluster_overview",
+        "Cluster Overview",
+        "Tổng Quan Cụm"
+    ),
+    OverviewCpu => ("overview.cpu", "CPU", "CPU"),
+    OverviewMemory => ("overview.memory", "Memory", "Bộ Nhớ"),
+    OverviewPods => ("overview.pods", "Pods", "Pods"),
+    OverviewUsage => ("overview.usage", "Usage", "Đang Dùng"),
+    OverviewRequests => ("overview.requests", "Requests", "Yêu Cầu"),
+    OverviewLimits => ("overview.limits", "Limits", "Giới Hạn"),
+    OverviewAllocatable => ("overview.allocatable", "Allocatable", "Cấp Phát Được"),
+    OverviewCapacity => ("overview.capacity", "Capacity", "Tổng Dung Lượng"),
+    OverviewEventsTitle => ("overview.events_title", "Cluster Events", "Sự Kiện Cụm"),
+    OverviewEventsWarningsOnly => (
+        "overview.events_warnings_only",
+        "Warnings & Errors",
+        "Cảnh Báo & Lỗi"
+    ),
+    OverviewEventsAll => ("overview.events_all", "All Events", "Tất Cả Sự Kiện"),
+
+    // Wave 1B: Dock / Logs Modal / Updater
+    DockPopoutLogs => ("dock.popout_logs", "Pop Out Modal", "Mở Cửa Sổ Lớn"),
+    DockReturnToDock => (
+        "dock.return_to_dock",
+        "Dock to Bottom",
+        "Thu Về Thanh Dưới"
+    ),
+    DockMaximize => ("dock.maximize", "Maximize", "Phóng To"),
+    DockRestore => ("dock.restore", "Restore", "Thu Nhỏ"),
+    DockDragResizeHint => (
+        "dock.drag_resize_hint",
+        "Drag edge to resize dock",
+        "Kéo viền trên để đổi kích thước"
+    ),
+    LogsInitContainers => (
+        "logs.init_containers",
+        "Init Containers",
+        "Init Containers"
+    ),
+    UpdateConfirmRestartAnyway => (
+        "update.confirm_restart_anyway",
+        "Confirm Restart Anyway",
+        "Xác Nhận Khởi Động Lại"
+    ),
+    UpdateSmokeProbePassed => (
+        "update.smoke_probe_passed",
+        "Smoke probe passed",
+        "Kiểm tra khởi chạy đạt"
+    ),
+
+    // Wave 1B: Inspector Declutter, Resizable Dock, Multi-Mode Logs & Port-Forward UX
+    InspectorExpandModal => (
+        "inspector.expand_modal",
+        "Expand to Wide View",
+        "Mở rộng toàn khung"
+    ),
+    InspectorDockSide => (
+        "inspector.dock_side",
+        "Dock to Side",
+        "Thu về ngăn bên"
+    ),
+    InspectorConditions => (
+        "inspector.conditions",
+        "Conditions",
+        "Trạng thái điều kiện"
+    ),
+    InspectorContainers => (
+        "inspector.containers",
+        "Containers",
+        "Các Container"
+    ),
+    InspectorLabelsAnnotations => (
+        "inspector.labels_annotations",
+        "Labels & Annotations",
+        "Nhãn & Chú thích"
+    ),
+    InspectorRelationships => (
+        "inspector.relationships",
+        "Relationships",
+        "Quan hệ tài nguyên"
+    ),
+    InspectorOpenObjectMap => (
+        "inspector.open_object_map",
+        "Open Object Map",
+        "Mở sơ đồ quan hệ"
+    ),
+    InspectorTabData => ("inspector.data", "Data", "Dữ liệu"),
+    InspectorYamlModeManifest => (
+        "inspector.yaml_mode_manifest",
+        "Manifest",
+        "Manifest"
+    ),
+    InspectorYamlModeBlame => (
+        "inspector.yaml_mode_blame",
+        "Blame",
+        "Nguồn sửa"
+    ),
+    InspectorConfigureLinks => (
+        "inspector.configure_links",
+        "Configure deep links in Settings…",
+        "Cấu hình liên kết ngoài trong Cài đặt…"
+    ),
+    DockResizeHandleLabel => (
+        "dock.resize_handle_label",
+        "Resize bottom dock",
+        "Kéo đổi chiều cao khung dưới"
+    ),
+    DockResizeHandleHelp => (
+        "dock.resize_handle_help",
+        "Drag to resize · Double-click to reset",
+        "Kéo để đổi cỡ · Nhấp đúp để đặt lại"
+    ),
+    LogsPopOutModal => (
+        "logs.pop_out_modal",
+        "Pop Out Modal",
+        "Mở dạng cửa sổ nổi"
+    ),
+    LogsDockToBottom => (
+        "logs.dock_to_bottom",
+        "Dock to Bottom",
+        "Gắn xuống khung dưới"
+    ),
+    LogsAllContainers => (
+        "logs.all_containers",
+        "All containers",
+        "Tất cả container"
+    ),
+    LogsClear => ("logs.clear", "Clear", "Xóa"),
+    LogsExcludeToggle => ("logs.exclude_toggle", "Exclude", "Loại trừ"),
+    LogsPoppedOutNotice => (
+        "logs.popped_out_notice",
+        "Logs are open in Pop-Out Modal",
+        "Nhật ký đang mở ở cửa sổ nổi"
+    ),
+    PortForwardRemove => ("pf.remove", "Remove", "Xóa"),
+    PortForwardClearStopped => ("pf.clear_stopped", "Clear Stopped", "Xóa Mục Đã Dừng"),
 }
 
 /// Looks up a static localized string by key.

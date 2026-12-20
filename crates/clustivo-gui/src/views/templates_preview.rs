@@ -181,6 +181,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let Some(report) = gui
         .active_cluster_state()
         .and_then(|cs| cs.template_preview.as_ref())
+        .or(gui.last_template_preview.as_ref())
     else {
         return root.child(empty_state(
             tr(lang, "templates_preview.title"),

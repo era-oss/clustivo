@@ -650,6 +650,29 @@ async fn handle_connection(
         return Ok(());
     }
 
+    // Authenticated HTTP `GET` returns clean server capability metadata instead of JSON-RPC
+    // `-32700 Parse error` on an empty request body (`BUG-21`).
+    if buf.starts_with(b"GET ") {
+        request_count.fetch_add(1, Ordering::SeqCst);
+        let meta = json!({
+            "server": "clustivo-mcp",
+            "version": env!("CARGO_PKG_VERSION"),
+            "protocolVersion": "2024-11-05",
+            "transport": "http-jsonrpc",
+            "readOnly": true,
+            "methods": [
+                "initialize",
+                "tools/list",
+                "tools/call",
+                "resources/list",
+                "resources/read"
+            ]
+        })
+        .to_string();
+        write_http_status_cancellable(&mut stream, "200 OK", &meta, io_timeout, &cancel).await;
+        return Ok(());
+    }
+
     let body_str = String::from_utf8_lossy(&buf[header_end + 4..]).into_owned();
 
     request_count.fetch_add(1, Ordering::SeqCst);

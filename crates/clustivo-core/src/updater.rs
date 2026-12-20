@@ -13,11 +13,13 @@ use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clustivo_k8s::resolve_network_endpoint;
 use clustivo_platform::updater::crypto::{
     MAX_SELF_UPDATE_DOWNLOAD_BYTES, MinisignPublicKey, Sha256Hasher,
-    compiled_release_minisign_pubkey, extract_binary_from_archive_file_to_path, is_elf_payload,
-    is_msi_payload, parse_sha256_checksum, read_file_head, verify_download,
-    verify_sha256sums_minisig,
+    compiled_release_minisign_public_keys, extract_binary_from_archive_file_to_path,
+    is_elf_payload, is_msi_payload, parse_sha256_checksum, read_file_head,
+    verify_checksum_manifest_minisig_with_keys, verify_checksum_manifest_minisig_with_tag,
+    verify_download,
 };
 use clustivo_platform::updater::http::{
     HttpClientError, HttpRequestOptions, execute as http_execute,
@@ -32,11 +34,15 @@ use clustivo_platform::updater::trampoline::{
     StageUpdateRequest, handoff_manifest_path, read_handoff_manifest,
     spawn_staged_update_trampoline, stage_and_verify_update,
 };
-use clustivo_platform::{StandardPaths, ensure_private_dir, write_export_file_atomic};
+use clustivo_platform::{
+    CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, StandardPaths, ensure_private_dir,
+    write_export_file_atomic,
+};
 use clustivo_types::{
-    AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin, OsKind,
-    PlatformProfile, ReleaseAsset, UpdateChannel, UpdateProgress, UpdateReleaseInfo,
-    UpdateSettings, UpdateStage, UpdateState, UpdateStatusSnapshot,
+    AppConfig, AppError, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_REPO, InstallOrigin,
+    NetworkProfile, NetworkTransport, OsKind, PlatformProfile, ReleaseAsset, UpdateChannel,
+    UpdateProgress, UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
+    UpdateStatusSnapshot,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -902,12 +908,87 @@ fn map_http_err(err: HttpClientError) -> AppError {
     }
 }
 
+/// Extracts the validated filename basename from a release asset / checksum URL, stripping any
+/// `?query` or `#fragment` suffix (`BUG-03`).
+pub fn extract_url_basename(url: &str) -> Result<String, AppError> {
+    let trimmed = url.trim();
+    let without_frag = trimmed.split('#').next().unwrap_or("");
+    let without_query = without_frag.split('?').next().unwrap_or("");
+    let cleaned = without_query.trim_end_matches('/');
+    let base = cleaned.rsplit('/').next().unwrap_or("").trim();
+    if base.is_empty()
+        || base == "."
+        || base == ".."
+        || base.contains('\\')
+        || base.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(AppError::validation(format!(
+            "invalid checksum manifest URL basename in `{url}`"
+        )));
+    }
+    Ok(base.to_owned())
+}
+
+/// Resolves an active HTTP/HTTPS/SOCKS5 proxy URL from `config.network_profiles` for outbound
+/// auto-updater requests to `target_url`, honoring `no_proxy` rules and optional Keychain proxy
+/// credentials (`BUG-05`).
+#[must_use]
+pub fn resolve_updater_proxy_url(
+    config: &AppConfig,
+    target_url: &str,
+    keychain: Option<&dyn KeychainBackend>,
+) -> Option<String> {
+    if config.network_profiles.is_empty() {
+        return None;
+    }
+
+    // Prefer profiles actively referenced by cluster overrides, then remaining configured profiles.
+    let mut ordered: Vec<&NetworkProfile> = Vec::with_capacity(config.network_profiles.len());
+    let mut seen_ids = std::collections::HashSet::new();
+    for ov in config.cluster_overrides.values() {
+        if let Some(pid) = ov.network_profile_id.as_deref()
+            && seen_ids.insert(pid)
+            && let Some(prof) = config.network_profiles.iter().find(|p| p.id == pid)
+        {
+            ordered.push(prof);
+        }
+    }
+    for prof in &config.network_profiles {
+        if seen_ids.insert(prof.id.as_str()) {
+            ordered.push(prof);
+        }
+    }
+
+    for prof in ordered {
+        if !matches!(
+            prof.transport,
+            NetworkTransport::HttpProxy { .. } | NetworkTransport::Socks5 { .. }
+        ) {
+            continue;
+        }
+        let secret_pw = prof.keychain_secret_ref.as_deref().and_then(|key| {
+            keychain.and_then(|kc| kc.get_secret(CLUSTIVO_KEYCHAIN_SERVICE, key).ok().flatten())
+        });
+        if let Ok(resolved) = resolve_network_endpoint(target_url, prof, secret_pw.as_deref(), None)
+        {
+            if resolved.bypassed_by_no_proxy {
+                return None;
+            }
+            if let Some(uri) = resolved.proxy_uri {
+                return Some(uri.to_string().trim_end_matches('/').to_owned());
+            }
+        }
+    }
+    None
+}
+
 fn fetch_live_github_release(
     repo: &str,
     current_version: &str,
     profile: &PlatformProfile,
     channel: UpdateChannel,
     if_none_match: Option<&str>,
+    proxy_url: Option<&str>,
     cancel: &CancellationToken,
 ) -> Result<ConditionalReleaseFetch, AppError> {
     let url = match channel {
@@ -921,7 +1002,8 @@ fn fetch_live_github_release(
             profile.arch
         ))
     })?;
-    let mut opts = HttpRequestOptions::updater_get(url, GITHUB_API_MAX_BYTES);
+    let mut opts = HttpRequestOptions::updater_get(url, GITHUB_API_MAX_BYTES)
+        .with_proxy_url(proxy_url.map(str::to_owned));
     opts.timeout = Duration::from_secs(15);
     opts.headers = vec![
         (
@@ -1083,13 +1165,16 @@ impl UpdateEngine {
         }
     }
 
-    fn effective_minisign_pubkey(&self) -> Result<Option<MinisignPublicKey>, AppError> {
+    fn effective_minisign_pubkeys(
+        &self,
+    ) -> Result<(Option<MinisignPublicKey>, Vec<MinisignPublicKey>), AppError> {
         if let Ok(guard) = self.inner.read()
             && let Some(pk) = guard.override_minisign_pubkey.clone()
         {
-            return Ok(Some(pk));
+            return Ok((Some(pk), Vec::new()));
         }
-        compiled_release_minisign_pubkey()
+        let compiled = compiled_release_minisign_public_keys()?;
+        Ok((None, compiled))
     }
     /// Creates an updater engine targeting `era-oss/clustivo` and detecting the current install origin.
     #[must_use]
@@ -1253,6 +1338,20 @@ impl UpdateEngine {
         force: bool,
         cancel: &CancellationToken,
     ) -> Result<UpdateState, AppError> {
+        self.check_for_updates_with_proxy(paths, profile, settings, force, None, cancel)
+    }
+
+    /// Runs a rate-limited, ETag-cached GitHub Releases check routing through an optional
+    /// corporate `NetworkProfile` proxy URL (`BUG-05`).
+    pub fn check_for_updates_with_proxy(
+        &self,
+        paths: &StandardPaths,
+        profile: &PlatformProfile,
+        settings: &UpdateSettings,
+        force: bool,
+        proxy_url: Option<&str>,
+        cancel: &CancellationToken,
+    ) -> Result<UpdateState, AppError> {
         let current_ver = env!("CARGO_PKG_VERSION");
 
         // Throttle automatic offline retries cleanly (T3-30)
@@ -1296,6 +1395,7 @@ impl UpdateEngine {
                     profile,
                     settings.channel,
                     prior_etag,
+                    proxy_url,
                     cancel,
                 )
             },
@@ -1354,6 +1454,20 @@ impl UpdateEngine {
         &self,
         paths: &StandardPaths,
         profile: &PlatformProfile,
+        cancel: &CancellationToken,
+        on_progress: &mut dyn FnMut(UpdateProgress),
+    ) -> Result<UpdateState, AppError> {
+        self.download_and_stage_with_proxy(paths, profile, None, cancel, on_progress)
+    }
+
+    /// Downloads, cryptographically verifies, extracts, smoke-probes, and stages the update,
+    /// routing outbound HTTP requests through an optional corporate `NetworkProfile` proxy URL
+    /// (`BUG-03`, `BUG-04`, `BUG-05`).
+    pub fn download_and_stage_with_proxy(
+        &self,
+        paths: &StandardPaths,
+        profile: &PlatformProfile,
+        proxy_url: Option<&str>,
         cancel: &CancellationToken,
         on_progress: &mut dyn FnMut(UpdateProgress),
     ) -> Result<UpdateState, AppError> {
@@ -1442,19 +1556,23 @@ impl UpdateEngine {
         }
 
         // Fail closed when no release Minisign public key is compiled into this build (`SEC-04`).
-        let compiled_pk = self.effective_minisign_pubkey()?;
-        let pubkey = compiled_pk.ok_or_else(|| {
-            AppError::validation(
+        let (override_pk, compiled_pks) = self.effective_minisign_pubkeys()?;
+        if override_pk.is_none() && compiled_pks.is_empty() {
+            return Err(AppError::validation(
                 "This build has no compiled release signing key; download updates manually from GitHub Releases",
-            )
-        })?;
+            ));
+        }
 
         on_progress(UpdateProgress::stage(
             UpdateStage::Verifying,
             format!("Fetching checksum manifest for {}", plan.asset_name),
         ));
 
-        let sha_opts = HttpRequestOptions::updater_get(&plan.sha256_url, CHECKSUM_DOC_MAX_BYTES);
+        let checksum_filename = extract_url_basename(&plan.sha256_url)?;
+        let expected_tag = format!("v{}", strip_v_prefix(&info.latest_version));
+
+        let sha_opts = HttpRequestOptions::updater_get(&plan.sha256_url, CHECKSUM_DOC_MAX_BYTES)
+            .with_proxy_url(proxy_url.map(str::to_owned));
         let sha_resp = http_execute(&sha_opts, cancel).map_err(map_http_err)?;
         if !(200..300).contains(&sha_resp.status) {
             return Err(AppError::internal(format!(
@@ -1470,14 +1588,16 @@ impl UpdateEngine {
             ))
         })?;
 
-        // Fail-closed Minisign verification over SHA256SUMS manifest.
+        // Fail-closed Minisign verification over dynamic checksum manifest with release-tag binding
+        // (`BUG-03`, `BUG-04`).
         let sig_url = plan.minisig_url.as_deref().ok_or_else(|| {
             AppError::validation(format!(
                 "release v{} publishes no paired `.minisig` signature for `{}`; refusing unverified update",
                 info.latest_version, plan.asset_name
             ))
         })?;
-        let sig_opts = HttpRequestOptions::updater_get(sig_url, MINISIG_DOC_MAX_BYTES);
+        let sig_opts = HttpRequestOptions::updater_get(sig_url, MINISIG_DOC_MAX_BYTES)
+            .with_proxy_url(proxy_url.map(str::to_owned));
         let sig_resp = http_execute(&sig_opts, cancel).map_err(map_http_err)?;
         if !(200..300).contains(&sig_resp.status) {
             return Err(AppError::validation(format!(
@@ -1487,7 +1607,23 @@ impl UpdateEngine {
         }
         let sig_text = String::from_utf8(sig_resp.body)
             .map_err(|e| AppError::validation(format!("invalid UTF-8 in .minisig: {e}")))?;
-        verify_sha256sums_minisig(&sha_resp.body, &sig_text, Some(&pubkey))?;
+        if let Some(pk) = override_pk {
+            verify_checksum_manifest_minisig_with_keys(
+                &sha_resp.body,
+                &sig_text,
+                &checksum_filename,
+                Some(&expected_tag),
+                &[pk],
+            )?;
+        } else {
+            verify_checksum_manifest_minisig_with_tag(
+                &sha_resp.body,
+                &sig_text,
+                &checksum_filename,
+                Some(&expected_tag),
+                None,
+            )?;
+        }
 
         if plan.asset_name.is_empty()
             || plan.asset_name.contains('/')
@@ -1514,7 +1650,8 @@ impl UpdateEngine {
         });
 
         let mut dl_opts =
-            HttpRequestOptions::updater_get(&plan.asset_url, MAX_SELF_UPDATE_DOWNLOAD_BYTES);
+            HttpRequestOptions::updater_get(&plan.asset_url, MAX_SELF_UPDATE_DOWNLOAD_BYTES)
+                .with_proxy_url(proxy_url.map(str::to_owned));
         dl_opts.timeout = DOWNLOAD_TIMEOUT;
         let mut dl_file = std::fs::OpenOptions::new()
             .write(true)

@@ -285,9 +285,21 @@ pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppErro
     }
 
     let mut section_ids = Vec::new();
-    let mut last_non_custom_id: Option<u8> = None;
+    let mut last_non_custom_rank: Option<(u8, u8)> = None;
     let mut abi_v1_descriptor_json: Option<String> = None;
     let mut pos = 8_usize;
+
+    // WebAssembly Binary Specification §5.5.2 canonical section order:
+    // Type(1)..Element(9) -> DataCount(12) -> Code(10) -> Data(11) (`BUG-22`).
+    let section_order_rank = |id: u8| -> u8 {
+        match id {
+            1..=9 => id,
+            12 => 10,
+            10 => 11,
+            11 => 12,
+            other => other,
+        }
+    };
 
     while pos < bytes.len() {
         let sec_id = bytes[pos];
@@ -298,14 +310,15 @@ pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppErro
             )));
         }
         if sec_id > 0 {
-            if let Some(prev) = last_non_custom_id
-                && sec_id <= prev
+            let rank = section_order_rank(sec_id);
+            if let Some((prev_id, prev_rank)) = last_non_custom_rank
+                && rank <= prev_rank
             {
                 return Err(AppError::validation(format!(
-                    "out-of-order or duplicate WASM section id {sec_id} after {prev}"
+                    "out-of-order or duplicate WASM section id {sec_id} after {prev_id}"
                 )));
             }
-            last_non_custom_id = Some(sec_id);
+            last_non_custom_rank = Some((sec_id, rank));
         }
 
         let (sec_len, consumed) = decode_leb128_u32(&bytes[pos..])?;

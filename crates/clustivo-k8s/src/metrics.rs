@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clustivo_types::{
-    AppError, ClusterId, ErrorKind, ExternalPrometheusConfig, HubbleL7Protocol,
-    HubbleServiceLatencySummary, KubeletNodeStats, KubeletVolumeStat, MetricPoint, MetricUnit,
-    MetricsSeries, MetricsSourceKind, NetworkProfile, PromQlQueryKind, PromQlQueryResult,
-    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PrometheusAuthKind, PrometheusConfig,
-    TrafficEdgeMetric, TrafficOverlaySource,
+    AppError, ClusterId, CpuMillicores, ErrorKind, ExternalPrometheusConfig, HubbleL7Protocol,
+    HubbleServiceLatencySummary, KubeletNodeStats, KubeletVolumeStat, MemoryBytes, MetricPoint,
+    MetricUnit, MetricsSeries, MetricsSourceKind, NetworkProfile, PromQlQueryKind,
+    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PrometheusAuthKind,
+    PrometheusConfig, TrafficEdgeMetric, TrafficOverlaySource,
 };
 use http::{HeaderName, HeaderValue, Request, Uri};
 use k8s_metrics::v1beta1::{NodeMetrics, PodMetrics};
@@ -153,7 +153,8 @@ impl MetricsClient {
             Ok(list) => {
                 for nm in list.items {
                     let name = nm.metadata.name.clone().unwrap_or_default();
-                    if let Ok(cpu_cores) = nm.cpu() {
+                    if let Some(cpu_m) = parse_usage_cpu_millicores(&nm.usage.cpu.0, nm.cpu().ok())
+                    {
                         series.push(MetricsSeries {
                             id: format!("node:{name}:cpu"),
                             label: format!("Node {name} CPU"),
@@ -161,11 +162,13 @@ impl MetricsClient {
                             source: MetricsSourceKind::MetricsServer,
                             points: vec![MetricPoint {
                                 timestamp_epoch_ms: ts,
-                                value: cpu_cores * 1000.0,
+                                value: cpu_m,
                             }],
                         });
                     }
-                    if let Ok(mem_bytes) = nm.memory() {
+                    if let Some(mem_bytes) =
+                        parse_usage_memory_bytes(&nm.usage.memory.0, nm.memory().ok())
+                    {
                         series.push(MetricsSeries {
                             id: format!("node:{name}:memory"),
                             label: format!("Node {name} Memory"),
@@ -173,13 +176,13 @@ impl MetricsClient {
                             source: MetricsSourceKind::MetricsServer,
                             points: vec![MetricPoint {
                                 timestamp_epoch_ms: ts,
-                                value: mem_bytes.max(0) as f64,
+                                value: mem_bytes as f64,
                             }],
                         });
                     }
                 }
             }
-            Err(kube::Error::Api(status)) if status.code == 404 || status.code == 403 => {}
+            Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {}
             Err(err) => return Err(map_kube_error("list NodeMetrics", &err)),
         }
 
@@ -196,7 +199,25 @@ impl MetricsClient {
                         .clone()
                         .unwrap_or_else(|| "default".to_owned());
                     let name = pm.metadata.name.clone().unwrap_or_default();
-                    if let Ok(cpu_cores) = pm.cpu() {
+                    let (cpu_sum, cpu_any, mem_sum, mem_any) = pm.containers.iter().fold(
+                        (0.0_f64, false, 0_u64, false),
+                        |(c_acc, c_ok, m_acc, m_ok), c| {
+                            let (nc, nok) =
+                                match parse_usage_cpu_millicores(&c.usage.cpu.0, c.cpu().ok()) {
+                                    Some(v) => (c_acc + v, true),
+                                    None => (c_acc, c_ok),
+                                };
+                            let (nm, mok) = match parse_usage_memory_bytes(
+                                &c.usage.memory.0,
+                                c.memory().ok(),
+                            ) {
+                                Some(v) => (m_acc.saturating_add(v), true),
+                                None => (m_acc, m_ok),
+                            };
+                            (nc, nok, nm, mok)
+                        },
+                    );
+                    if cpu_any {
                         series.push(MetricsSeries {
                             id: format!("pod:{ns}/{name}:cpu"),
                             label: format!("Pod {ns}/{name} CPU"),
@@ -204,11 +225,11 @@ impl MetricsClient {
                             source: MetricsSourceKind::MetricsServer,
                             points: vec![MetricPoint {
                                 timestamp_epoch_ms: ts,
-                                value: cpu_cores * 1000.0,
+                                value: cpu_sum,
                             }],
                         });
                     }
-                    if let Ok(mem_bytes) = pm.memory() {
+                    if mem_any {
                         series.push(MetricsSeries {
                             id: format!("pod:{ns}/{name}:memory"),
                             label: format!("Pod {ns}/{name} Memory"),
@@ -216,13 +237,13 @@ impl MetricsClient {
                             source: MetricsSourceKind::MetricsServer,
                             points: vec![MetricPoint {
                                 timestamp_epoch_ms: ts,
-                                value: mem_bytes.max(0) as f64,
+                                value: mem_sum as f64,
                             }],
                         });
                     }
                 }
             }
-            Err(kube::Error::Api(status)) if status.code == 404 || status.code == 403 => {}
+            Err(kube::Error::Api(status)) if matches!(status.code, 403 | 404 | 503) => {}
             Err(err) => return Err(map_kube_error("list PodMetrics", &err)),
         }
 
@@ -2719,6 +2740,72 @@ fn extract_metric_labels(val: Option<&Value>) -> BTreeMap<String, String> {
         }
     }
     map
+}
+
+fn parse_usage_cpu_millicores(raw: &str, k8s_metrics_cores: Option<f64>) -> Option<f64> {
+    if let Some(cores) = k8s_metrics_cores.filter(|v| v.is_finite() && *v >= 0.0) {
+        return Some(cores * 1000.0);
+    }
+    CpuMillicores::parse_k8s(raw.trim())
+        .ok()
+        .map(|m| m.as_millicores() as f64)
+}
+
+fn parse_usage_memory_bytes(raw: &str, k8s_metrics_bytes: Option<i64>) -> Option<u64> {
+    // Prefer `clustivo_types::MemoryBytes::parse_k8s` which handles ALL valid K8s units
+    // (`Ki`, `Mi`, `Gi`, `Ti`, `Pi`, `k`, `M`, `G`, `T`, scientific notation), falling back
+    // to `k8s-metrics`'s parser if ever needed.
+    if let Ok(mem) = MemoryBytes::parse_k8s(raw.trim()) {
+        return Some(mem.as_bytes());
+    }
+    k8s_metrics_bytes.map(|b| b.max(0) as u64)
+}
+
+/// Rewrites Prometheus per-Pod (`label = "{ns}/{pod}"`) or per-Node (`label = "{node}"`)
+/// series IDs into Clustivo's canonical `pod:{ns}/{pod}:cpu|memory` and
+/// `node:{node}:cpu|memory` format so both `clustivo-core` snapshots and `clustivo-gui`
+/// resource tables hydrate CPU & Memory identically from Metrics Server or Prometheus.
+#[must_use]
+pub fn normalize_prometheus_usage_series(
+    series: Vec<MetricsSeries>,
+    is_pod: bool,
+) -> Vec<MetricsSeries> {
+    let mut out = Vec::with_capacity(series.len());
+    for mut s in series {
+        let suffix = match s.unit {
+            MetricUnit::Millicores => "cpu",
+            MetricUnit::Bytes => "memory",
+            _ => {
+                out.push(s);
+                continue;
+            }
+        };
+        let label_trimmed = s.label.trim();
+        if is_pod {
+            if let Some((ns, pod)) = label_trimmed.split_once('/')
+                && !ns.is_empty()
+                && !pod.is_empty()
+            {
+                s.id = format!("pod:{ns}/{pod}:{suffix}");
+                s.label = format!(
+                    "Pod {ns}/{pod} {}",
+                    if suffix == "cpu" { "CPU" } else { "Memory" }
+                );
+            }
+        } else if !label_trimmed.is_empty()
+            && !label_trimmed.starts_with("series-")
+            && label_trimmed != "scalar"
+            && !label_trimmed.contains('/')
+        {
+            s.id = format!("node:{label_trimmed}:{suffix}");
+            s.label = format!(
+                "Node {label_trimmed} {}",
+                if suffix == "cpu" { "CPU" } else { "Memory" }
+            );
+        }
+        out.push(s);
+    }
+    out
 }
 
 fn format_metric_label(labels: &BTreeMap<String, String>, idx: usize) -> String {

@@ -762,6 +762,7 @@ mod rune_ui_coverage {
             rt.frame(0.0);
             let dev_keys: Vec<String> =
                 rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+            assert!(!dev_keys.iter().any(|k| k == "sidebar-section-security"));
             assert!(!dev_keys.iter().any(|k| k == "nav-view-Rbac"));
             assert!(!dev_keys.iter().any(|k| k == "nav-view-Sanitizer"));
 
@@ -788,7 +789,8 @@ mod rune_ui_coverage {
                     .any(|c| matches!(c, CoreCommand::InspectWebhooks { .. }))
             );
 
-            // Operator sidebar restores full operator insight links
+            // Operator sidebar restores the Security & Audit domain (collapsed by default per
+            // `sidebar-ux-redesign.md` §4.4; expanding it exposes RBAC & Sanitizer links).
             let op_cmds = apply_action_local(
                 &mut rt.state,
                 &mut tx,
@@ -800,6 +802,22 @@ mod rune_ui_coverage {
                 CoreCommand::SaveConfig(cfg) if cfg.persona == SidebarPersona::Operator
             )));
 
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let op_collapsed_keys: Vec<String> =
+                rt.elements().iter().filter_map(|e| e.key.clone()).collect();
+            assert!(
+                op_collapsed_keys
+                    .iter()
+                    .any(|k| k == "sidebar-section-security")
+            );
+
+            let _ = apply_action_local(
+                &mut rt.state,
+                &mut tx,
+                GuiAction::ToggleSidebarDomain("domain_security".to_owned()),
+            );
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);

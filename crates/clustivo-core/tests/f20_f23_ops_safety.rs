@@ -636,6 +636,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             target_image: Some("nginx:latest".to_owned()),
             manifest_yaml: None,
             include_sbom: false,
+            skip_cve: false,
         },
         CoreCommand::ListSecurityReports {
             cluster_id: dev.clone(),
@@ -833,6 +834,7 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
         CoreCommand::StartFalcoWebhookReceiver {
             port: 0,
             auth_token: None,
+            cluster_id: None,
         },
         CoreCommand::StopFalcoWebhookReceiver,
         CoreCommand::InspectFederation {
@@ -1839,6 +1841,7 @@ async fn mock_core_backend_executes_all_f20_and_f23_commands_offline() {
         CoreCommand::StartFalcoWebhookReceiver {
             port: 0,
             auth_token: None,
+            cluster_id: None,
         },
     )
     .await;
@@ -2231,6 +2234,7 @@ async fn real_core_backend_f20_f23_live_e2e_with_fakekube() {
         CoreCommand::StartFalcoWebhookReceiver {
             port: 0,
             auth_token: Some(RedactedSecret::new("falco-secret-token-1234567890abcdef")),
+            cluster_id: None,
         },
     )
     .await;

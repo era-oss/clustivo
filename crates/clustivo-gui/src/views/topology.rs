@@ -1118,21 +1118,7 @@ fn banner_strip(msg: &str, colors: rune_kit::StateColors, theme: &ClustivoTheme)
 }
 
 fn compute_blast_radius_nodes(graph: &TopologyGraph, anchor: &str) -> BTreeSet<String> {
-    let mut visited = BTreeSet::new();
-    let mut queue = VecDeque::new();
-    visited.insert(anchor.to_owned());
-    queue.push_back(anchor.to_owned());
-    while let Some(cur) = queue.pop_front() {
-        for edge in &graph.edges {
-            if edge.from == cur && visited.insert(edge.to.clone()) {
-                queue.push_back(edge.to.clone());
-            }
-            if edge.to == cur && visited.insert(edge.from.clone()) {
-                queue.push_back(edge.from.clone());
-            }
-        }
-    }
-    visited
+    crate::state::reachable_downstream_nodes(graph, anchor)
 }
 
 fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {

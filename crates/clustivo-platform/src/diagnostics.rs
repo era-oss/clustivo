@@ -1030,7 +1030,17 @@ pub fn is_benign_upstream_warning(target: &str, level: &Level, message: &str) ->
     // on EVERY non-2xx response — including optional discovery/Prometheus probes that Clustivo
     // degrades gracefully on, and real K8s failures that Clustivo already records via
     // `clustivo_k8s` with cluster_id, error_code, and full context.
-    target == "kube_client::client::builder" && message.starts_with("failed with status ")
+    if target == "kube_client::client::builder" && message.starts_with("failed with status ") {
+        return true;
+    }
+    // Kubernetes API servers / ingress proxies routinely close long-lived watch connections
+    // without a TLS `close_notify` frame; `kube-runtime::watcher` transparently reconnects
+    // from the last `resourceVersion`, so `kube_client::client`'s `eof in poll` WARN is benign.
+    *level == Level::WARN
+        && target == "kube_client::client"
+        && message.starts_with("eof in poll:")
+        && (message.contains("UnexpectedEof")
+            || message.contains("peer closed connection without sending TLS close_notify"))
 }
 
 /// Bounded, thread-safe live diagnostic ring buffer with 60-second burst deduplication.
@@ -1861,7 +1871,8 @@ where
         let meta = event.metadata();
         let target = meta.target();
         let maybe_benign = (*meta.level() == Level::WARN
-            && target.starts_with("winit::platform_impl::macos::window_delegate"))
+            && (target.starts_with("winit::platform_impl::macos::window_delegate")
+                || target == "kube_client::client"))
             || target == "kube_client::client::builder";
         if maybe_benign {
             let mut visitor = MessageOnlyVisitor { message: None };
@@ -2961,6 +2972,11 @@ data:
             "kube_client::client::builder",
             &Level::ERROR,
             "failed with status 404 Not Found"
+        ));
+        assert!(is_benign_upstream_warning(
+            "kube_client::client",
+            &Level::WARN,
+            r#"eof in poll: Custom { kind: UnexpectedEof, error: "peer closed connection without sending TLS close_notify" }"#
         ));
         assert!(!is_benign_upstream_warning(
             "clustivo_k8s",

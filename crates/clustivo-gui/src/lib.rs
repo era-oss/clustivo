@@ -9,6 +9,8 @@ pub mod host;
 pub mod preview;
 #[cfg(feature = "rune-ui")]
 pub mod shell;
+#[cfg(feature = "rune-ui")]
+pub mod sidebar_icons;
 pub mod state;
 pub mod state_models;
 #[cfg(feature = "rune-ui")]
@@ -21,8 +23,10 @@ pub mod views;
 pub mod widgets;
 
 pub use state::{
-    ActiveView, BottomDockTab, ConfirmActionKind, ConfirmModalState, GuiAction, GuiState, GuiToast,
-    GuiToastLevel, InspectorTab, PaletteMode, TaskSlot,
+    ActiveView, BottomDockPreset, BottomDockTab, ConfirmActionKind, ConfirmModalState, GuiAction,
+    GuiState, GuiToast, GuiToastLevel, InspectorPresentationMode, InspectorTab,
+    InspectorYamlSubMode, LogContainerOption, LogsPresentationMode, PaletteMode, SidebarPinnedItem,
+    SidebarSectionId, TaskSlot, ViewScope,
 };
 
 #[cfg(feature = "rune-ui")]

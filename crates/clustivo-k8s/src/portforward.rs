@@ -140,12 +140,13 @@ impl PortForwardManager {
         }
         let mut early_exit = EarlyExitGuard(on_exit_cancel);
 
+        let mut spec = spec;
         let host = if spec.local_host.trim().is_empty() {
-            "127.0.0.1"
+            "127.0.0.1".to_owned()
         } else {
-            spec.local_host.trim()
+            spec.local_host.trim().to_owned()
         };
-        if !spec.allow_non_loopback && !is_loopback_bind_host(host) {
+        if !spec.allow_non_loopback && !is_loopback_bind_host(&host) {
             return Err(AppError::validation(format!(
                 "refusing to bind port-forward to non-loopback host `{host}` without explicit allow_non_loopback opt-in"
             )));
@@ -184,11 +185,20 @@ impl PortForwardManager {
         })?;
         let bound_port = listener.local_addr().map_err(AppError::from)?.port();
 
-        let (resolved_pod, remote_port) = tokio::select! {
+        let (resolved_pod, remote_port, effective_spec_port) = tokio::select! {
             biased;
             () = parent_cancel.cancelled() => return Err(AppError::cancelled()),
-            res = resolve_target_pod(&client, &spec) => res?,
+            res = resolve_target_pod_inner(&client, &spec) => res?,
         };
+        match &mut spec.target {
+            PortForwardTarget::Pod { remote_port, .. } if *remote_port == 0 => {
+                *remote_port = effective_spec_port;
+            }
+            PortForwardTarget::Service { service_port, .. } if *service_port == 0 => {
+                *service_port = effective_spec_port;
+            }
+            _ => {}
+        }
 
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
         let cancel = parent_cancel.child_token();
@@ -199,7 +209,7 @@ impl PortForwardManager {
             ActiveForward {
                 generation,
                 cancel: cancel.clone(),
-                local_host: host.to_owned(),
+                local_host: host,
                 bound_local_port: bound_port,
                 listener_dropped_rx,
             },
@@ -427,6 +437,8 @@ async fn run_accept_loop(
                 pf.abort();
                 return;
             };
+            let err_task = pf.take_error(remote_port).map(tokio::spawn);
+            let bytes_in_before = conn_stats.bytes_in.load(Ordering::Relaxed);
 
             conn_stats
                 .active_connections
@@ -452,19 +464,55 @@ async fn run_accept_loop(
                 conn_cancel.clone(),
             )
             .await;
+
+            // Capture any kubelet pod-side dial error (e.g. `connect: connection refused`
+            // on the wrong container port) before aborting `pf` so users see why a browser
+            // request failed instead of a silent disconnect. Zero delay on normal responses
+            // that delivered data (`bytes_in > bytes_in_before`).
+            let bytes_in_after = conn_stats.bytes_in.load(Ordering::Relaxed);
+            let pod_err = if let Some(mut handle) = err_task {
+                if handle.is_finished() {
+                    handle
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                } else if bytes_in_after == bytes_in_before && !conn_cancel.is_cancelled() {
+                    match tokio::time::timeout(Duration::from_millis(50), &mut handle).await {
+                        Ok(Ok(Some(msg))) if !msg.trim().is_empty() => Some(msg.trim().to_owned()),
+                        _ => {
+                            handle.abort();
+                            None
+                        }
+                    }
+                } else {
+                    handle.abort();
+                    None
+                }
+            } else {
+                None
+            };
             pf.abort();
 
             conn_stats
                 .active_connections
                 .fetch_sub(1, Ordering::Relaxed);
             if !conn_cancel.is_cancelled() {
+                let next_state = match pod_err {
+                    Some(msg) => PortForwardState::Error(format!(
+                        "{}/{pod_name}:{remote_port}: {msg}",
+                        conn_spec.namespace
+                    )),
+                    None => PortForwardState::Active,
+                };
                 let _ = send_status_cancellable(
                     &conn_updates,
                     snapshot_status(
                         &conn_spec,
                         bound_local_port,
                         Some(pod_name),
-                        PortForwardState::Active,
+                        next_state,
                         &conn_stats,
                         started_at_epoch_ms,
                     ),
@@ -591,12 +639,93 @@ fn snapshot_status(
 /// Resolves a [`PortForwardTarget`] into a concrete `(pod_name, pod_target_port)`.
 /// For `Service` targets, inspects `EndpointSlice`s labeled `kubernetes.io/service-name=<svc>`
 /// and falls back to matching the Service selector against Ready Pods.
+/// Passing port `0` auto-detects the preferred TCP port from the live `Service` or `Pod` spec.
 pub async fn resolve_target_pod(
     client: &Client,
     spec: &PortForwardSpec,
 ) -> Result<(String, u16), AppError> {
+    let (pod_name, pod_port, _spec_port) = resolve_target_pod_inner(client, spec).await?;
+    Ok((pod_name, pod_port))
+}
+
+fn port_preference_rank(name: Option<&str>, port: u16) -> u8 {
+    let lower = name.unwrap_or_default().to_ascii_lowercase();
+    if lower == "http" || lower.starts_with("http-") || lower == "web" || lower == "ui" {
+        return 0;
+    }
+    if matches!(port, 80 | 8080 | 8000 | 3000 | 5000 | 4000 | 8443 | 443) {
+        return 1;
+    }
+    if lower.contains("http") || lower.contains("api") || lower.contains("app") {
+        return 2;
+    }
+    3
+}
+
+fn pick_preferred_pod_port(pod: &Pod) -> Option<u16> {
+    let spec = pod.spec.as_ref()?;
+    spec.containers
+        .iter()
+        .flat_map(|c| c.ports.iter().flatten())
+        .filter(|cp| {
+            cp.protocol
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case("TCP"))
+        })
+        .filter_map(|cp| {
+            let port = u16::try_from(cp.container_port).ok().filter(|p| *p > 0)?;
+            Some((port_preference_rank(cp.name.as_deref(), port), port))
+        })
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, port)| port)
+}
+
+fn pick_preferred_service_port(
+    ports: &[k8s_openapi::api::core::v1::ServicePort],
+) -> Option<&k8s_openapi::api::core::v1::ServicePort> {
+    ports
+        .iter()
+        .filter(|sp| {
+            sp.protocol
+                .as_deref()
+                .is_none_or(|p| p.eq_ignore_ascii_case("TCP"))
+                && u16::try_from(sp.port).is_ok_and(|p| p > 0)
+        })
+        .min_by_key(|sp| {
+            let port = u16::try_from(sp.port).unwrap_or(0);
+            port_preference_rank(sp.name.as_deref(), port)
+        })
+}
+
+async fn resolve_target_pod_inner(
+    client: &Client,
+    spec: &PortForwardSpec,
+) -> Result<(String, u16, u16), AppError> {
     match &spec.target {
-        PortForwardTarget::Pod { name, remote_port } => Ok((name.clone(), *remote_port)),
+        PortForwardTarget::Pod { name, remote_port } => {
+            if *remote_port > 0 {
+                return Ok((name.clone(), *remote_port, *remote_port));
+            }
+            let pods: Api<Pod> = Api::namespaced(client.clone(), &spec.namespace);
+            let pod = pods.get(name).await.map_err(|err| {
+                map_kube_error(&format!("get pod {}/{name}", spec.namespace), &err)
+            })?;
+            if let Some(phase) = pod.status.as_ref().and_then(|s| s.phase.as_deref())
+                && phase != "Running"
+            {
+                return Err(AppError::validation(format!(
+                    "pod `{}/{name}` is in phase `{phase}` (must be Running to port-forward)",
+                    spec.namespace
+                )));
+            }
+            let chosen = pick_preferred_pod_port(&pod).ok_or_else(|| {
+                AppError::validation(format!(
+                    "pod `{}/{name}` declares no TCP containerPort; enter the target port in the Port-Forward bar",
+                    spec.namespace
+                ))
+            })?;
+            Ok((name.clone(), chosen, chosen))
+        }
         PortForwardTarget::Service { name, service_port } => {
             let svcs: Api<Service> = Api::namespaced(client.clone(), &spec.namespace);
             let svc = svcs.get(name).await.map_err(|err| {
@@ -604,31 +733,78 @@ pub async fn resolve_target_pod(
             })?;
 
             // Resolve ServicePort.name and numeric/named targetPort from Service.spec.ports.
+            let mut effective_service_port = *service_port;
             let mut service_port_name: Option<String> = None;
             let mut target_port_num: Option<u16> = None;
             let mut target_port_name: Option<String> = None;
             if let Some(ports) = svc.spec.as_ref().and_then(|s| s.ports.as_ref()) {
-                for sp in ports {
-                    if sp.port == i32::from(*service_port) {
-                        service_port_name = sp.name.clone();
-                        match &sp.target_port {
-                            Some(
-                                k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p),
-                            ) => {
-                                target_port_num = u16::try_from(*p).ok();
+                let matched_sp = if *service_port == 0 {
+                    pick_preferred_service_port(ports).ok_or_else(|| {
+                        AppError::validation(format!(
+                            "service `{}/{name}` exposes no TCP ports",
+                            spec.namespace
+                        ))
+                    })?
+                } else if let Some(sp) = ports
+                    .iter()
+                    .find(|sp| sp.port == i32::from(*service_port))
+                    .or_else(|| {
+                        // Also allow matching directly by numeric targetPort if the user typed the
+                        // container port instead of the Service's external port.
+                        ports.iter().find(|sp| {
+                            matches!(
+                                sp.target_port,
+                                Some(
+                                    k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(
+                                        tp
+                                    )
+                                ) if tp == i32::from(*service_port)
+                            )
+                        })
+                    })
+                {
+                    sp
+                } else if !ports.is_empty() {
+                    let available = ports
+                        .iter()
+                        .map(|sp| {
+                            let proto = sp.protocol.as_deref().unwrap_or("TCP");
+                            match &sp.name {
+                                Some(n) if !n.is_empty() => format!("{} ({n}/{proto})", sp.port),
+                                _ => format!("{}/{proto}", sp.port),
                             }
-                            Some(
-                                k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(
-                                    pname,
-                                ),
-                            ) => {
-                                target_port_name = Some(pname.clone());
-                            }
-                            None => target_port_num = Some(*service_port),
-                        }
-                        break;
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    return Err(AppError::validation(format!(
+                        "service `{}/{name}` does not expose port {service_port} (available: {available})",
+                        spec.namespace
+                    )));
+                } else {
+                    return Err(AppError::validation(format!(
+                        "service `{}/{name}` exposes no ports",
+                        spec.namespace
+                    )));
+                };
+
+                effective_service_port = u16::try_from(matched_sp.port).unwrap_or(*service_port);
+                service_port_name = matched_sp.name.clone();
+                match &matched_sp.target_port {
+                    Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p)) => {
+                        target_port_num = u16::try_from(*p).ok();
                     }
+                    Some(k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::String(
+                        pname,
+                    )) => {
+                        target_port_name = Some(pname.clone());
+                    }
+                    None => target_port_num = Some(effective_service_port),
                 }
+            } else if *service_port == 0 {
+                return Err(AppError::validation(format!(
+                    "service `{}/{name}` has no spec.ports; specify a port manually",
+                    spec.namespace
+                )));
             }
 
             // Prefer EndpointSlice ready Pod references.
@@ -662,7 +838,7 @@ pub async fn resolve_target_pod(
                                 .and_then(|p| u16::try_from(p).ok())
                         })
                         .or(target_port_num)
-                        .unwrap_or(*service_port);
+                        .unwrap_or(effective_service_port);
 
                     for ep in slice.endpoints {
                         let ready = ep.conditions.as_ref().and_then(|c| c.ready).unwrap_or(true);
@@ -673,7 +849,7 @@ pub async fn resolve_target_pod(
                             && target_ref.kind.as_deref() == Some("Pod")
                             && let Some(pod_name) = target_ref.name
                         {
-                            return Ok((pod_name, slice_port));
+                            return Ok((pod_name, slice_port, effective_service_port));
                         }
                     }
                 }
@@ -730,8 +906,8 @@ pub async fn resolve_target_pod(
                             })
                         })
                         .or(target_port_num)
-                        .unwrap_or(*service_port);
-                    return Ok((pod_name, resolved_port));
+                        .unwrap_or(effective_service_port);
+                    return Ok((pod_name, resolved_port, effective_service_port));
                 }
             }
 
@@ -878,6 +1054,143 @@ mod tests {
             resolved_port, 8080,
             "must match ServicePort.name (`http`) -> 8080, not fall back to ports[0] (`metrics`: 9090)"
         );
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn resolve_target_pod_auto_detects_service_port_zero_and_rejects_mismatched_port() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+
+        server.upsert_object(
+            "/api/v1/services",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "apprise-service", "namespace": "apps" },
+                "spec": {
+                    "selector": { "app": "apprise" },
+                    "ports": [
+                        { "name": "http", "port": 80, "targetPort": 8000, "protocol": "TCP" }
+                    ]
+                }
+            }),
+        );
+        server.upsert_object(
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            serde_json::json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "apprise-abc",
+                    "namespace": "apps",
+                    "labels": { "kubernetes.io/service-name": "apprise-service" }
+                },
+                "addressType": "IPv4",
+                "ports": [
+                    { "name": "http", "port": 8000, "protocol": "TCP" }
+                ],
+                "endpoints": [
+                    {
+                        "addresses": ["10.244.0.22"],
+                        "conditions": { "ready": true },
+                        "targetRef": { "kind": "Pod", "name": "apprise-service-0", "namespace": "apps" }
+                    }
+                ]
+            }),
+        );
+
+        let auto_spec = PortForwardSpec {
+            id: PortForwardId::new("pf-auto"),
+            cluster_id: ClusterId::from("test"),
+            namespace: "apps".to_owned(),
+            target: PortForwardTarget::Service {
+                name: "apprise-service".to_owned(),
+                service_port: 0,
+            },
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 0,
+            friendly_alias: None,
+            auto_reconnect: false,
+            allow_non_loopback: false,
+        };
+        let (pod, port, effective_svc_port) =
+            resolve_target_pod_inner(&client, &auto_spec).await.unwrap();
+        assert_eq!(pod, "apprise-service-0");
+        assert_eq!(port, 8000);
+        assert_eq!(effective_svc_port, 80);
+
+        // Wrong explicit port (e.g. hardcoded 8080) must fail cleanly listing actual ports!
+        let bad_spec = PortForwardSpec {
+            target: PortForwardTarget::Service {
+                name: "apprise-service".to_owned(),
+                service_port: 8080,
+            },
+            ..auto_spec
+        };
+        let err = resolve_target_pod_inner(&client, &bad_spec)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Validation);
+        assert!(
+            err.message.contains("80 (http/TCP)"),
+            "expected available ports in error, got: {}",
+            err.message
+        );
+
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn resolve_target_pod_auto_detects_pod_port_zero_and_validates_phase() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+
+        server.upsert_object(
+            "/api/v1/pods",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "apprise-0", "namespace": "apps" },
+                "spec": {
+                    "containers": [
+                        {
+                            "name": "apprise",
+                            "image": "caronc/apprise",
+                            "ports": [
+                                { "name": "metrics", "containerPort": 9090, "protocol": "TCP" },
+                                { "name": "http", "containerPort": 8000, "protocol": "TCP" }
+                            ]
+                        }
+                    ]
+                },
+                "status": { "phase": "Running" }
+            }),
+        );
+
+        let spec = PortForwardSpec {
+            id: PortForwardId::new("pf-pod-auto"),
+            cluster_id: ClusterId::from("test"),
+            namespace: "apps".to_owned(),
+            target: PortForwardTarget::Pod {
+                name: "apprise-0".to_owned(),
+                remote_port: 0,
+            },
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 0,
+            friendly_alias: None,
+            auto_reconnect: false,
+            allow_non_loopback: false,
+        };
+        let (pod, port, eff) = resolve_target_pod_inner(&client, &spec).await.unwrap();
+        assert_eq!(pod, "apprise-0");
+        assert_eq!(port, 8000);
+        assert_eq!(eff, 8000);
 
         server.shutdown();
     }

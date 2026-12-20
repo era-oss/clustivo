@@ -270,6 +270,7 @@ impl GuiTaskManager {
     }
 
     pub fn cancel_all(&mut self) {
+        self.backend.set_background_event_observer(None);
         for (_, active) in self.slots.drain() {
             active.cancel.cancel();
         }
@@ -279,6 +280,33 @@ impl GuiTaskManager {
         for (_, queue) in self.terminal_input_queues.drain() {
             queue.cancel.cancel();
         }
+    }
+
+    /// Registers a live background [`clustivo_core::BackgroundEventObserver`] on standalone
+    /// (non-daemon) backends so background producers such as the Falco loopback webhook receiver
+    /// push alerts directly into the Rune UI without manual Refresh (`BUG-P5-23`).
+    pub fn register_standalone_background_observer(&self) {
+        if matches!(
+            self.backend.backend_mode(),
+            clustivo_core::BackendMode::Daemon { .. }
+        ) {
+            return;
+        }
+        let handle = self.handle.clone();
+        let observer: clustivo_core::BackgroundEventObserver = Arc::new(move |ev: &CoreEvent| {
+            let owned = ev.clone();
+            handle.update_state(move |state| {
+                let mut changed = state.gui.apply_core_event(owned);
+                if state.fulfill_pending_ephemeral_copy() {
+                    changed = true;
+                }
+                if changed {
+                    state.sync_tray_overlay();
+                }
+                changed
+            });
+        });
+        self.backend.set_background_event_observer(Some(observer));
     }
 
     fn alloc_gen_id(&mut self) -> u64 {
@@ -634,7 +662,13 @@ impl GuiTaskManager {
                                     if !state.tasks.is_current(&slot_check, gen_id) {
                                         return false;
                                     }
-                                    let changed = state.gui.apply_daemon_push_payload(payload);
+                                    let mut changed = state.gui.apply_daemon_push_payload(payload);
+                                    if state.drain_warm_daemon_hydrations() {
+                                        changed = true;
+                                    }
+                                    if state.fulfill_pending_ephemeral_copy() {
+                                        changed = true;
+                                    }
                                     if changed {
                                         state.sync_tray_overlay();
                                     }
@@ -945,6 +979,12 @@ fn flush_batch(
         }
         for cid in newly_connected {
             state.on_cluster_connected(&cid);
+        }
+        if state.drain_warm_daemon_hydrations() {
+            changed = true;
+        }
+        if state.fulfill_pending_ephemeral_copy() {
+            changed = true;
         }
         if state.gui.drain_global_live_diagnostics() {
             changed = true;

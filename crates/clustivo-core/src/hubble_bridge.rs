@@ -13,7 +13,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use clustivo_analysis::hubble_flows::{
-    MAX_HUBBLE_FLOWS, aggregate_hubble_l7_summaries, hubble_summaries_to_traffic_edges,
+    MAX_HUBBLE_FLOWS, aggregate_hubble_l7_summaries, hubble_flows_to_traffic_edges,
     parse_hubble_flow_json_line,
 };
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
@@ -200,7 +200,7 @@ pub fn build_hubble_batch_from_records(
         records.drain(..drop_prefix);
     }
     let service_summaries = aggregate_hubble_l7_summaries(&records);
-    let topology_edges = hubble_summaries_to_traffic_edges(&service_summaries);
+    let topology_edges = hubble_flows_to_traffic_edges(&records);
     HubbleFlowBatch {
         cluster_id,
         flows: records,

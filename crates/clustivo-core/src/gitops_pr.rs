@@ -230,6 +230,18 @@ pub async fn execute_gitops_pr(
         let _ = run_git_checked(&prepared.canonical_repo, &commit_args).await?;
     }
 
+    // Push feature branch to remote before creating a PR/MR on remote forges (`BUG-P5-12`).
+    if req.forge_cli != GitForgeCliKind::GitLocalOnly {
+        let push_args = vec![
+            "push".to_owned(),
+            "--set-upstream".to_owned(),
+            "--".to_owned(),
+            "origin".to_owned(),
+            format!("HEAD:{}", prepared.branch_name),
+        ];
+        let _ = run_git_checked(&prepared.canonical_repo, &push_args).await?;
+    }
+
     // Optionally invoke GitHub (`gh`) or GitLab (`glab`) forge CLI to open a (draft) PR/MR.
     let pr_url = match req.forge_cli {
         GitForgeCliKind::GitLocalOnly => None,
@@ -408,12 +420,18 @@ fn prepare_gitops_pr(
     match req.forge_cli {
         GitForgeCliKind::GitLocalOnly => {}
         GitForgeCliKind::GitHubGh => {
+            command_preview.push(format!(
+                "git push --set-upstream -- origin HEAD:{branch_name}"
+            ));
             let draft_flag = if req.draft { " --draft" } else { "" };
             command_preview.push(format!(
                 "gh pr create{draft_flag} --base {base_branch} --head {branch_name} --title \"{pr_title}\""
             ));
         }
         GitForgeCliKind::GitLabGlab => {
+            command_preview.push(format!(
+                "git push --set-upstream -- origin HEAD:{branch_name}"
+            ));
             let draft_flag = if req.draft { " --draft" } else { "" };
             command_preview.push(format!(
                 "glab mr create{draft_flag} --target-branch {base_branch} --source-branch {branch_name} --title \"{pr_title}\""

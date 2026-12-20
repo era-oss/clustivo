@@ -104,6 +104,8 @@ impl ServerState {
             && active_pfs == 0
             && active_ssh == 0
             && !mcp_running
+            && !self.backend.is_web_server_running()
+            && !self.backend.is_falco_webhook_running()
             && self.backend.active_terminal_count() == 0
     }
 
@@ -1018,6 +1020,8 @@ async fn handle_client_connection(
                                 | CoreCommand::StopMcpServer
                                 | CoreCommand::StartWebServer(_)
                                 | CoreCommand::StopWebServer
+                                | CoreCommand::StartFalcoWebhookReceiver { .. }
+                                | CoreCommand::StopFalcoWebhookReceiver
                                 | CoreCommand::SaveConfig(_)
                         );
                         let active_guard = ActiveCommandDropGuard::acquire(

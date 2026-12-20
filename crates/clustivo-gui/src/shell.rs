@@ -7,23 +7,31 @@ use std::collections::BTreeMap;
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{
-    BreakGlassDuration, ClusterConnectionState, Language, NamespaceScope, ResourceCategory,
-    ResourceKindRef, SidebarPersona, ThemeKind, TrafficInterceptMode, TrafficInterceptTool,
-    UpdateStage, UpdateState,
+    BreakGlassDuration, ClusterConnectionState, HealthLevel, Language, NamespaceScope,
+    ResourceCategory, ResourceKindRef, SidebarPersona, ThemeKind, TrafficInterceptMode,
+    TrafficInterceptTool, UpdateStage, UpdateState,
 };
 use rune::{
-    Color, Cx, El, FieldMenuRequest, PopupMenuRequest, ScrollSpec, Spring, Tx, col, el, row,
-    spacer, text,
+    Color, Cx, El, FieldMenuRequest, Icon, PopupMenuRequest, ScrollSpec, Spring, Tx, col, el, icon,
+    row, spacer, text,
 };
-use rune_kit::shell::{PaneMotion, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, Placement, ScrollBar, TextInput, Tooltip};
+use rune_kit::shell::{
+    PaneMotion, Sidebar, SidebarPeek, SidebarRow, SidebarSection, SidebarToggle, SplitPane,
+    SplitView, Toolbar,
+};
+use rune_kit::{
+    Button, ButtonVariant, CodeView, ControlSize, Placement, ScrollBar, TextInput, Tooltip,
+};
 
 use crate::host::GuiHost;
+use crate::sidebar_icons;
 use crate::state::{
-    ActiveView, BottomDockTab, GuiAction, InspectorTab, PaletteMode, crd_domain_for_group,
-    format_utc_hms, parse_sign_in_hint, strip_distro_version,
+    ActiveView, BottomDockPreset, BottomDockTab, GuiAction, InspectorPresentationMode,
+    InspectorTab, LogsPresentationMode, PaletteMode, SidebarSectionId, ViewScope,
+    crd_domain_for_group, format_utc_hms, parse_sign_in_hint, strip_distro_version,
 };
 use crate::theme::{ClustivoTheme, resolve_cached_theme};
+use crate::views::logs::LogsRenderMode;
 use crate::views::palette::{OverlayMenuHooks, mount_overlays};
 use crate::views::{ViewRenderCtx, chip_pill, h_divider, status_pill};
 
@@ -76,7 +84,17 @@ pub fn render_shell<S: GuiHost>(
     let sidebar_el = render_sidebar(&ctx);
     let toolbar = build_toolbar(&ctx);
     let primary_view = crate::views::render_active_view(&ctx, &mut layer);
-    let inspector_el = crate::views::inspector::render(&ctx);
+    let inspector_is_wide_modal =
+        gui.inspector.open && gui.inspector.presentation == InspectorPresentationMode::WideModal;
+    let inspector_el = if inspector_is_wide_modal {
+        col()
+            .key("inspector-wide-side-placeholder")
+            .w_full()
+            .h_full()
+            .fill(k.c.bg_deep)
+    } else {
+        crate::views::inspector::render(&ctx)
+    };
 
     let main_view = if gui.split_pane_open {
         let secondary_view =
@@ -126,8 +144,8 @@ pub fn render_shell<S: GuiHost>(
         .min_h(0.0)
         .fill(k.c.bg_base);
 
-    // High-visibility 3px Production crimson strip along top of workspace
-    if gui.is_production(None) {
+    // High-visibility 3px Production crimson strip along top of cluster workspace
+    if gui.active_view.scope() == ViewScope::Cluster && gui.is_production(None) {
         center_col = center_col.child(
             el().key("prod-accent-strip")
                 .w_full()
@@ -174,12 +192,65 @@ pub fn render_shell<S: GuiHost>(
         });
     }
 
-    center_col = center_col.child(main_content_el);
+    let center_split_h = cx
+        .layout_size("clustivo-center-dock-split")
+        .map(|s| s[1])
+        .filter(|h| *h >= 240.0)
+        .unwrap_or((root_size[1] - 118.0).max(360.0));
 
     if gui.bottom_dock_open {
-        center_col = center_col
-            .child(h_divider(k.c.border_base))
-            .child(render_bottom_dock(&ctx));
+        let min_main_h = (center_split_h * 0.18).max(120.0);
+        let min_dock_h = 160.0;
+        let max_dock_h = (center_split_h - min_main_h).max(min_dock_h);
+        let effective_dock_h = if gui.bottom_dock_maximized {
+            (center_split_h * 0.82).clamp(min_dock_h, max_dock_h)
+        } else {
+            gui.bottom_dock_height.clamp(min_dock_h, max_dock_h)
+        };
+        let ratio = (1.0 - (effective_dock_h / center_split_h)).clamp(0.18, 0.85);
+        let span_for_cb = center_split_h;
+
+        let split_main_dock = SplitPane::vertical(
+            ratio,
+            main_content_el,
+            render_bottom_dock(&ctx, center_split_h),
+        )
+        .key("clustivo-center-dock-split")
+        .handle_key("bottom-dock-resize-handle")
+        .min_sizes(min_main_h, min_dock_h)
+        .divider_width(1.0)
+        .handle_size(6.0)
+        .divider_color(k.c.border_base)
+        .active_color(k.c.border_focus)
+        .label(tr(ctx.lang, "dock.resize_handle_label"))
+        .help(tr(ctx.lang, "dock.resize_handle_help"))
+        .tab_stop(true)
+        .on_change_tx(move |s: &mut S, new_ratio: f32, tx: &mut Tx| {
+            let new_h = ((1.0 - new_ratio) * span_for_cb).round();
+            dispatch(
+                s,
+                tx,
+                GuiAction::ResizeBottomDockViewport {
+                    height: new_h,
+                    viewport_height: span_for_cb,
+                },
+            );
+        })
+        .on_double_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ResetBottomDockHeight);
+        })
+        .build(k);
+
+        center_col = center_col.child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .child(split_main_dock),
+        );
+    } else {
+        center_col = center_col.child(main_content_el);
     }
 
     // Bottom status bar strip (always visible; shows dock toggle, active cluster, PF count, updater)
@@ -227,6 +298,7 @@ pub fn render_shell<S: GuiHost>(
                     .in_header()
                     .unread(gui.unread_error_count > 0),
             )
+            .sidebar_peek(SidebarPeek::new())
             .pane_motion(motion)
             .reduced_motion(reduced_motion)
             .build(k)
@@ -255,7 +327,7 @@ pub fn render_shell<S: GuiHost>(
     // Floating Shell Popovers: Searchable Namespace Picker & Hotbar Cluster Quick-Action Menu
     mount_namespace_picker_popover(&ctx, &mut layer);
     mount_hotbar_quick_menu(&ctx, &mut layer);
-    mount_f20_f23_and_t4_modals(&ctx, &mut layer);
+    mount_f20_f23_and_t4_modals(&ctx, root_size, &mut layer);
 
     mount_overlays(
         &ctx,
@@ -840,7 +912,7 @@ fn render_split_secondary_header<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     )
 }
 
-/// 64px Collapsed Icon Rail (`F-02.1`) with keyboard/mouse flyout sections.
+/// 52px Collapsed SVG Domain Icon Rail (`sidebar-ux-redesign.md` §3.5) with anchored domain flyouts.
 fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -848,26 +920,19 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let rail_items: &[(&str, &str, ActiveView)] = &[
-        ("CAT", tr(lang, "nav.catalog"), ActiveView::Catalog),
-        ("FLT", tr(lang, "nav.fleet"), ActiveView::Fleet),
-        ("PLS", tr(lang, "nav.pulse"), ActiveView::Pulse),
-        ("RES", tr(lang, "nav.workloads"), ActiveView::Workloads),
-        ("MAP", tr(lang, "nav.topology"), ActiveView::Topology),
-        ("HLM", tr(lang, "nav.helm"), ActiveView::Helm),
-        ("SAN", tr(lang, "nav.sanitizer"), ActiveView::Sanitizer),
-        ("CAP", tr(lang, "nav.capacity"), ActiveView::Capacity),
-        ("SEC", tr(lang, "nav.security"), ActiveView::Security),
-        ("ERR", tr(lang, "nav.error_logs"), ActiveView::ErrorLogs),
-    ];
+    let observe_health = sidebar_domain_health(gui, SidebarSectionId::DomainObserve);
+    let delivery_health = sidebar_domain_health(gui, SidebarSectionId::DomainDelivery);
+    let security_health = sidebar_domain_health(gui, SidebarSectionId::DomainSecurity);
+    let capacity_health = sidebar_domain_health(gui, SidebarSectionId::DomainCapacity);
+    let platform_health = sidebar_domain_health(gui, SidebarSectionId::DomainPlatform);
 
     let mut rail = col()
         .key("clustivo-icon-rail")
-        .w(64.0)
+        .w(52.0)
         .h_full()
-        .py(10.0)
-        .px(6.0)
-        .gap(6.0)
+        .py(8.0)
+        .px(5.0)
+        .gap(5.0)
         .items_center()
         .fill(k.c.bg_deep)
         .child(
@@ -884,107 +949,330 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
         )
         .child(h_divider(k.c.border_weak));
 
-    for (abbr, label, view) in rail_items {
-        let active = gui.active_view == *view;
-        let has_unread = *view == ActiveView::ErrorLogs && gui.unread_error_count > 0;
-        let v = *view;
-        let a11y_lbl = if has_unread {
-            format!("{} ({})", label, gui.unread_error_count)
-        } else {
-            (*label).to_owned()
-        };
-        rail = rail.child(
-            col()
-                .key(format!("icon-rail-{abbr}"))
-                .role("button")
-                .label(a11y_lbl)
-                .w(50.0)
-                .py(6.0)
-                .center()
-                .radius(6.0)
-                .fill(if active {
-                    k.c.layer_02
-                } else if has_unread {
-                    theme.k8s.failed.bg
-                } else {
-                    k.c.layer_01
-                })
-                .border(
-                    1.0,
-                    if active {
-                        k.c.text_accent
-                    } else if has_unread {
-                        theme.k8s.failed.border
-                    } else {
-                        k.c.border_weak
-                    },
-                )
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetActiveView(v));
-                    dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
-                })
-                .child(text(*abbr).font(theme.ty_mono_num).color(if active {
-                    k.c.text_accent
-                } else if has_unread {
-                    theme.k8s.failed.fg
-                } else {
-                    k.c.text_muted
-                })),
-        );
-    }
-
-    // Flyout trigger for K8s Resource Kinds
-    let flyout_open = gui.sidebar_flyout_group.as_deref() == Some("kinds");
-    rail = rail.child(
-        col()
-            .key("icon-rail-kinds-flyout-btn")
-            .role("button")
-            .label(tr(lang, "shell.resource_kinds_flyout"))
-            .w(50.0)
-            .py(6.0)
-            .center()
-            .radius(6.0)
-            .fill(if flyout_open {
-                k.c.layer_02
-            } else {
-                k.c.layer_01
-            })
-            .border(1.0, k.c.border_weak)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetSidebarFlyout(Some("kinds".to_owned())));
-            })
-            .child(text("K8S").font(theme.ty_mono_num).color(k.c.text_muted)),
+    type RailPressCb<H> = Box<dyn Fn(&mut H, &mut Tx) + 'static>;
+    type RailDomainSlot<'a> = (
+        &'static str,
+        &'static Icon,
+        &'a str,
+        Option<HealthLevel>,
+        &'static [ActiveView],
     );
 
-    if flyout_open {
-        // T4-49: Remove arbitrary `.take(16)` cap so all discovered resource kinds appear in scrollable flyout.
-        let mut flyout_list = col().w_full().min_w(0.0).gap(3.0).padding(8.0);
-        for rk in gui.available_kinds() {
-            let rk_click = rk.clone();
-            flyout_list = flyout_list.child(
-                Button::new(format!("{} ({})", rk.kind, gui.count_for_kind(&rk)))
+    let make_rail_btn = |key_id: String,
+                         svg: &'static Icon,
+                         tooltip: &str,
+                         active: bool,
+                         dot_color: Option<Color>,
+                         on_press: RailPressCb<S>|
+     -> El {
+        let icon_ink = if active {
+            if theme.high_contrast {
+                k.c.text_base
+            } else {
+                k.c.bg_accent
+            }
+        } else {
+            k.c.icon_muted
+        };
+        let mut btn = row()
+            .key(key_id)
+            .role("button")
+            .label(tooltip.to_owned())
+            .help(tooltip.to_owned())
+            .size(38.0, 34.0)
+            .center()
+            .radius(7.0)
+            .fill(if active {
+                k.c.pressed
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                if active && theme.high_contrast {
+                    1.5
+                } else {
+                    1.0
+                },
+                if active {
+                    if theme.high_contrast {
+                        k.c.border_strong
+                    } else {
+                        k.c.bg_accent.alpha(0.55)
+                    }
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| on_press(s, tx))
+            .child(icon(svg, 16.0).color(icon_ink).a11y_hidden());
+        if active {
+            btn = btn.child(
+                el().absolute(0.0, 9.0)
+                    .size(3.0, 16.0)
+                    .radius(1.5)
+                    .fill(k.c.bg_accent)
+                    .a11y_hidden(),
+            );
+        }
+        if let Some(dc) = dot_color {
+            btn = btn.child(
+                el().absolute(28.0, 5.0)
+                    .size(6.0, 6.0)
+                    .radius(3.0)
+                    .fill(dc)
+                    .a11y_hidden(),
+            );
+        }
+        k.interactive(btn)
+    };
+
+    let dot_for = |hl: Option<HealthLevel>| match hl {
+        Some(HealthLevel::Error) => Some(theme.k8s.failed.fg),
+        Some(HealthLevel::Warning | HealthLevel::Pending) => Some(theme.k8s.pending.fg),
+        _ => None,
+    };
+
+    // 1. Cluster Overview (`ActiveView::Pulse`)
+    rail = rail.child(make_rail_btn(
+        "icon-rail-PLS".to_owned(),
+        &sidebar_icons::ICON_PULSE,
+        tr(lang, "nav.cluster_overview"),
+        gui.active_view == ActiveView::Pulse,
+        dot_for(pulse_health_level(gui)),
+        Box::new(move |s, tx| {
+            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Pulse));
+            dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
+        }),
+    ));
+
+    // 2. Kubernetes Resources & CRDs flyout
+    let kinds_open = gui.sidebar_flyout_group.as_deref() == Some("kinds");
+    rail = rail.child(make_rail_btn(
+        "icon-rail-kinds-flyout-btn".to_owned(),
+        &sidebar_icons::ICON_POD,
+        tr(lang, "shell.resource_kinds_flyout"),
+        kinds_open || gui.active_view == ActiveView::Workloads,
+        None,
+        Box::new(move |s, tx| {
+            dispatch(s, tx, GuiAction::SetSidebarFlyout(Some("kinds".to_owned())));
+        }),
+    ));
+
+    // 3-7. Five Intelligence Domain flyouts
+    let domain_slots: &[RailDomainSlot<'_>] = &[
+        (
+            "observe",
+            &sidebar_icons::ICON_OBSERVE,
+            tr(lang, "sidebar.group.observe"),
+            observe_health,
+            &[
+                ActiveView::Topology,
+                ActiveView::NodeTopology,
+                ActiveView::Heatmap,
+                ActiveView::XRay,
+                ActiveView::PromQl,
+                ActiveView::Timeline,
+            ],
+        ),
+        (
+            "delivery",
+            &sidebar_icons::ICON_HELM,
+            tr(lang, "sidebar.group.delivery"),
+            delivery_health,
+            &[
+                ActiveView::Helm,
+                ActiveView::Pipelines,
+                ActiveView::TemplatesPreview,
+                ActiveView::GitOpsPr,
+            ],
+        ),
+        (
+            "security",
+            &sidebar_icons::ICON_SECURITY,
+            tr(lang, "sidebar.group.security"),
+            security_health,
+            &[
+                ActiveView::Sanitizer,
+                ActiveView::Security,
+                ActiveView::PolicyReports,
+                ActiveView::AttackPaths,
+                ActiveView::RuntimeSecurity,
+                ActiveView::Rbac,
+                ActiveView::Reachability,
+                ActiveView::Upgrade,
+            ],
+        ),
+        (
+            "capacity",
+            &sidebar_icons::ICON_CAPACITY,
+            tr(lang, "sidebar.group.capacity"),
+            capacity_health,
+            &[
+                ActiveView::Capacity,
+                ActiveView::Orphans,
+                ActiveView::PvcDisk,
+            ],
+        ),
+        (
+            "platform",
+            &sidebar_icons::ICON_FLEET,
+            tr(lang, "sidebar.group.platform"),
+            platform_health,
+            &[
+                ActiveView::Catalog,
+                ActiveView::Fleet,
+                ActiveView::Federation,
+                ActiveView::LocalClusters,
+                ActiveView::TeamSync,
+                ActiveView::AiPanel,
+            ],
+        ),
+    ];
+
+    for (slug, svg, label, hl, views) in domain_slots {
+        let open = gui.sidebar_flyout_group.as_deref() == Some(*slug);
+        let active = open || views.contains(&gui.active_view);
+        let slug_owned = (*slug).to_owned();
+        rail = rail.child(make_rail_btn(
+            format!("icon-rail-domain-{slug}"),
+            svg,
+            label,
+            active,
+            dot_for(*hl),
+            Box::new(move |s, tx| {
+                dispatch(s, tx, GuiAction::SetSidebarFlyout(Some(slug_owned.clone())));
+            }),
+        ));
+    }
+
+    // Bottom pinned Error Logs icon button
+    let has_unread = gui.unread_error_count > 0;
+    let err_label = if has_unread {
+        format!(
+            "{} ({})",
+            tr(lang, "nav.error_logs"),
+            gui.unread_error_count
+        )
+    } else {
+        tr(lang, "nav.error_logs").to_owned()
+    };
+    rail = rail.child(spacer()).child(make_rail_btn(
+        "icon-rail-ERR".to_owned(),
+        &sidebar_icons::ICON_ERRORS,
+        &err_label,
+        gui.active_view == ActiveView::ErrorLogs,
+        has_unread.then_some(theme.k8s.failed.fg),
+        Box::new(move |s, tx| {
+            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
+            dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
+        }),
+    ));
+
+    // Anchored flyout panel for selected Icon Rail domain or K8s Resource Kinds
+    if let Some(group) = gui.sidebar_flyout_group.as_deref() {
+        let (title, anchor_y, mut flyout_list) = match group {
+            "kinds" => {
+                let mut list = col().w_full().min_w(0.0).gap(3.0).padding(8.0);
+                for rk in gui.available_kinds() {
+                    let rk_click = rk.clone();
+                    list = list.child(
+                        Button::new(format!(
+                            "{} ({})",
+                            localized_kind_nav_label(lang, &rk),
+                            gui.count_for_kind(&rk)
+                        ))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectResourceKind(rk_click.clone()));
+                            dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
+                        })
+                        .build(k),
+                    );
+                }
+                (tr(lang, "shell.resource_kinds_flyout"), 84.0_f32, list)
+            }
+            other => {
+                let (idx, heading, views) = domain_slots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (s, _, _, _, _))| *s == other)
+                    .map(|(i, (_, _, l, _, v))| (i, *l, *v))
+                    .unwrap_or((0, tr(lang, "sidebar.workspace_tools"), &[]));
+                let mut list = col().w_full().min_w(0.0).gap(3.0).padding(8.0);
+                for &v in views {
+                    let is_cur = gui.active_view == v;
+                    list = list.child(
+                        Button::new(tr(lang, v.i18n_key()))
+                            .variant(if is_cur {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Ghost
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SetActiveView(v));
+                                dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
+                            })
+                            .build(k),
+                    );
+                }
+                (heading, (124.0 + idx as f32 * 39.0).min(300.0), list)
+            }
+        };
+
+        let header = row()
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(title.to_uppercase())
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                Button::new("×")
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SelectResourceKind(rk_click.clone()));
                         dispatch(s, tx, GuiAction::SetSidebarFlyout(None));
                     })
-                    .build(k),
+                    .build(k)
+                    .label(tr(lang, "a11y.close_dialog")),
             );
-        }
+        flyout_list = col()
+            .w_full()
+            .min_w(0.0)
+            .child(header)
+            .child(h_divider(k.c.border_weak))
+            .child(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(flyout_list)
+                    .scroll_bar(k),
+            );
+
         let flyout_card = k.elevate(
             col()
                 .key("icon-rail-flyout-card")
-                .w(210.0)
+                .w(232.0)
                 .max_h(420.0)
                 .radius(8.0)
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_strong)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(flyout_list)
-                .scroll_bar(k),
+                .child(flyout_list),
             &k.elevation.overlay,
         );
         layer.push(
@@ -997,7 +1285,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 })
                 .a11y_hidden(),
         );
-        layer.push(flyout_card.pin(Some(126.0), Some(72.0), None, None));
+        layer.push(flyout_card.pin(Some(114.0), Some(anchor_y), None, None));
     }
 
     rail
@@ -1015,10 +1303,13 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
     let hotbar_ids = gui.hotbar_clusters();
     let badges = gui.hotbar_cluster_badges(&hotbar_ids);
 
+    let in_global_scope = gui.active_view.scope() == ViewScope::Global;
+
     let mut clusters_col = col().w_full().min_w(0.0).gap(8.0).items_center();
 
     for (idx, cid) in hotbar_ids.iter().enumerate() {
-        let is_active = gui.active_cluster.as_ref() == Some(cid);
+        let is_active = !in_global_scope && gui.active_cluster.as_ref() == Some(cid);
+        let is_background_selected = in_global_scope && gui.active_cluster.as_ref() == Some(cid);
         let is_in_merged = gui.selected_clusters.contains(cid);
         let is_prod = gui.is_production(Some(cid));
         let is_ro = gui.is_read_only(Some(cid));
@@ -1052,10 +1343,12 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
             theme.k8s.prod_lock.fg
         } else if is_active {
             accent_col
+        } else if is_background_selected {
+            accent_col.alpha(0.55)
         } else if is_in_merged {
             theme.k8s.running.fg
         } else {
-            accent_col.alpha(0.35)
+            accent_col.alpha(0.30)
         };
 
         let click_cid = cid.clone();
@@ -1188,13 +1481,13 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                 .key("hotbar-brand")
                 .role("button")
                 .label(tr(lang, "a11y.hotbar_brand"))
-                .size(38.0, 38.0)
+                .size(38.0, 32.0)
                 .center()
-                .radius(10.0)
+                .radius(8.0)
                 .fill(k.c.text_accent.alpha(0.16))
                 .border(1.0, k.c.text_accent)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Fleet));
+                    dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Fleet));
                 })
                 .child(
                     text("CL")
@@ -1204,6 +1497,60 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                 ),
         )
         .text(k, tr(lang, "nav.fleet"))
+        .build(k, layer);
+
+    let global_hub_btn = Tooltip::new("tt-hotbar-global-hub")
+        .placement(Placement::Right)
+        .trigger(
+            row()
+                .key("hotbar-global-hub")
+                .role("button")
+                .label(tr(lang, "shell.all_clusters"))
+                .size(44.0, 38.0)
+                .center_y()
+                .radius(8.0)
+                .fill(if in_global_scope {
+                    k.c.bg_accent.alpha(0.18)
+                } else {
+                    k.c.layer_01
+                })
+                .border(
+                    if in_global_scope { 1.5 } else { 1.0 },
+                    if in_global_scope {
+                        k.c.bg_accent
+                    } else {
+                        k.c.border_weak
+                    },
+                )
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let target = s.gui().last_global_view;
+                    dispatch(s, tx, GuiAction::EnterGlobalScope(target));
+                })
+                .child(
+                    el().w(3.0)
+                        .h(22.0)
+                        .ml(2.0)
+                        .radius(2.0)
+                        .fill(if in_global_scope {
+                            k.c.bg_accent
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .a11y_hidden(),
+                )
+                .child(
+                    col().grow(1.0).min_w(0.0).center().child(
+                        icon(&sidebar_icons::ICON_GLOBE, 16.0)
+                            .color(if in_global_scope {
+                                k.c.bg_accent
+                            } else {
+                                k.c.icon_muted
+                            })
+                            .a11y_hidden(),
+                    ),
+                ),
+        )
+        .text(k, tr(lang, "shell.all_clusters"))
         .build(k, layer);
 
     let catalog_btn = Tooltip::new("tt-hotbar-catalog")
@@ -1223,7 +1570,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                 })
                 .border(1.0, k.c.border_weak)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Catalog));
+                    dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Catalog));
                 })
                 .child(
                     text("☰")
@@ -1311,6 +1658,7 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
         .items_center()
         .fill(k.c.bg_deep)
         .child(brand_btn)
+        .child(global_hub_btn)
         .child(h_divider(k.c.border_weak))
         .child(
             col()
@@ -1678,13 +2026,15 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
     layer.push(popover.pin(None, Some(44.0), Some(180.0), None));
 }
 
-/// Unified single Toolbar header inside `SplitView::toolbar`.
+/// Unified single Toolbar header inside `SplitView::toolbar`, adapting cleanly between
+/// Global Mode (`All Clusters`) and Per-Cluster Mode (`lens-2026` §1.3, `BUG-18`).
 fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
+    let in_global_scope = gui.active_view.scope() == ViewScope::Global;
 
     let cluster_label = gui
         .active_cluster
@@ -1692,7 +2042,13 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .map(|cid| gui.cluster_display_name(cid))
         .unwrap_or_else(|| "No Cluster".to_owned());
 
-    let view_title = if gui.active_view == ActiveView::Workloads {
+    let view_title = if in_global_scope {
+        format!(
+            "{} › {}",
+            tr(lang, "shell.all_clusters"),
+            tr(lang, gui.active_view.i18n_key())
+        )
+    } else if gui.active_view == ActiveView::Workloads {
         if gui.sweep_all.active {
             format!("{cluster_label} › :all Resources")
         } else {
@@ -1712,76 +2068,55 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             .min_w(0.0),
     );
 
-    if let Some(ver) = gui
-        .active_cluster_state()
-        .and_then(|cs| cs.entry.server_version.as_deref())
-    {
-        // T4-49: Attach full distro version hover tooltip on stripped version pill.
-        title_row =
-            title_row.child(chip_pill(&strip_distro_version(ver), theme).help(ver.to_owned()));
-    }
+    if !in_global_scope {
+        if let Some(ver) = gui
+            .active_cluster_state()
+            .and_then(|cs| cs.entry.server_version.as_deref())
+        {
+            // T4-49: Attach full distro version hover tooltip on stripped version pill.
+            title_row =
+                title_row.child(chip_pill(&strip_distro_version(ver), theme).help(ver.to_owned()));
+        }
 
-    if gui.is_production(None) {
-        title_row = title_row.child(status_pill(
-            tr(lang, "shell.prod_badge"),
-            theme.k8s.prod_lock,
-            theme,
-        ));
-    }
+        if gui.is_production(None) {
+            title_row = title_row.child(status_pill(
+                tr(lang, "shell.prod_badge"),
+                theme.k8s.prod_lock,
+                theme,
+            ));
+        }
 
-    // F-20.8: Live Break-Glass Countdown Pill in toolbar with 1-click Re-lock!
-    if let Some(bg) = gui.active_break_glass_states().first().copied() {
-        let rem_secs = ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
-        let time_str = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
-        let pill_label = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
-        let bg_cid = bg.cluster_id.clone();
-        title_row = title_row.child(
-            Button::new(pill_label)
-                .variant(ButtonVariant::Danger)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::RelockCluster(bg_cid.clone()));
-                })
-                .build(k)
-                .key("toolbar-break-glass-countdown-pill")
-                .max_w(180.0),
-        );
+        // F-20.8 / BUG-18: Active-cluster-aware Break-Glass Countdown Pill with cluster name + `+N` count & 1-click Re-lock!
+        let all_bg = gui.active_break_glass_states();
+        if let Some(bg) = gui.active_break_glass_preferred() {
+            let rem_secs = ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
+            let time_str = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
+            let bg_name = gui.cluster_display_name(&bg.cluster_id);
+            let extra = if all_bg.len() > 1 {
+                format!(" +{}", all_bg.len() - 1)
+            } else {
+                String::new()
+            };
+            let base_pill = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
+            let pill_label = format!("{bg_name}: {base_pill}{extra}");
+            let bg_cid = bg.cluster_id.clone();
+            title_row = title_row.child(
+                Button::new(pill_label)
+                    .variant(ButtonVariant::Danger)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RelockCluster(bg_cid.clone()));
+                    })
+                    .build(k)
+                    .key("toolbar-break-glass-countdown-pill")
+                    .max_w(240.0),
+            );
+        }
     }
-
-    // Searchable Namespace Picker trigger (`F-01.6`), truncated cleanly for narrow panes (`GUI-14`)
-    let ns_label = match &gui.namespace_scope {
-        NamespaceScope::All => "All NS ▾".to_owned(),
-        NamespaceScope::Named(n) => format!("ns: {n} ▾"),
-        NamespaceScope::Multiple(list) => format!("ns ({}) ▾", list.len()),
-    };
-    let ns_display = ns_label.clone();
-    let ns_btn = Button::new(ns_label)
-        .label_with(move |font, ink| {
-            text(ns_display)
-                .font(font)
-                .color(ink)
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .max_w(116.0)
-        })
-        .variant(if gui.ns_picker_open {
-            ButtonVariant::Submit
-        } else {
-            ButtonVariant::Outline
-        })
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleNamespacePicker);
-        })
-        .build(k)
-        .key("header-namespace-btn")
-        .shrink()
-        .min_w(0.0);
 
     // T4-46: Distinguish Global Read-Only vs Per-Cluster Read-Only on toolbar lock pill.
     let global_ro = gui.config.global_read_only;
-    let cluster_ro = gui.is_cluster_only_read_only(None);
+    let cluster_ro = !in_global_scope && gui.is_cluster_only_read_only(None);
     let ro_active = global_ro || cluster_ro;
     let ro_label = if global_ro {
         "🔒 Global RO"
@@ -1803,35 +2138,6 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .build(k)
         .key("header-ro-lock-btn")
         .label(tr(lang, "shell.read_only_badge"));
-
-    // T4-61: `+ New Manifest` launcher in toolbar (Blank YAML + 36 built-in templates).
-    let new_manifest_btn = Button::new("+ YAML")
-        .variant(ButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::OpenNewManifestLauncher);
-        })
-        .build(k)
-        .key("header-new-manifest-btn")
-        .label("New Manifest");
-
-    // Error Zoom Pill
-    let ez_btn = Button::new(if gui.error_zoom {
-        format!("{} ●", tr(lang, "shell.error_zoom"))
-    } else {
-        tr(lang, "shell.error_zoom").to_owned()
-    })
-    .variant(if gui.error_zoom {
-        ButtonVariant::Danger
-    } else {
-        ButtonVariant::Ghost
-    })
-    .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::ToggleErrorZoom);
-    })
-    .build(k)
-    .key("header-error-zoom-btn");
 
     // Command Palette (`:` / `Ctrl+K`) Trigger
     let palette_btn = Button::new("⌘K")
@@ -1880,14 +2186,73 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .key("header-lang-btn")
         .label(tr(lang, "settings.language"));
 
-    let trailing = row()
-        .gap(5.0)
-        .center_y()
-        .shrink()
-        .min_w(0.0)
-        .child(new_manifest_btn)
-        .child(ns_btn)
-        .child(ez_btn)
+    let mut trailing = row().gap(5.0).center_y().shrink().min_w(0.0);
+
+    if !in_global_scope {
+        // Searchable Namespace Picker trigger (`F-01.6`), truncated cleanly for narrow panes (`GUI-14`)
+        let ns_label = match &gui.namespace_scope {
+            NamespaceScope::All => "All NS ▾".to_owned(),
+            NamespaceScope::Named(n) => format!("ns: {n} ▾"),
+            NamespaceScope::Multiple(list) => format!("ns ({}) ▾", list.len()),
+        };
+        let ns_display = ns_label.clone();
+        let ns_btn = Button::new(ns_label)
+            .label_with(move |font, ink| {
+                text(ns_display)
+                    .font(font)
+                    .color(ink)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0)
+                    .max_w(116.0)
+            })
+            .variant(if gui.ns_picker_open {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleNamespacePicker);
+            })
+            .build(k)
+            .key("header-namespace-btn")
+            .shrink()
+            .min_w(0.0);
+
+        // T4-61: `+ New Manifest` launcher in toolbar (Blank YAML + 36 built-in templates).
+        let new_manifest_btn = Button::new("+ YAML")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::OpenNewManifestLauncher);
+            })
+            .build(k)
+            .key("header-new-manifest-btn")
+            .label("New Manifest");
+
+        // Error Zoom Pill
+        let ez_btn = Button::new(if gui.error_zoom {
+            format!("{} ●", tr(lang, "shell.error_zoom"))
+        } else {
+            tr(lang, "shell.error_zoom").to_owned()
+        })
+        .variant(if gui.error_zoom {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleErrorZoom);
+        })
+        .build(k)
+        .key("header-error-zoom-btn");
+
+        trailing = trailing.child(new_manifest_btn).child(ns_btn).child(ez_btn);
+    }
+
+    trailing = trailing
         .child(ro_btn)
         .child(palette_btn)
         .child(theme_btn)
@@ -1896,246 +2261,424 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
     Toolbar::new().leading(title_row).trailing(trailing)
 }
 
-/// Grouped Sidebar Navigation with Developer vs Operator persona toggle (`F-02.5`),
-/// 64px Icon Rail collapse trigger (`F-02.1`), live counts, and collapsible CRD `domain › api-group › Kind` tree (`F-05.5`).
+/// Full Phase 1 + Phase 2 Redesign Sidebar (`sidebar-ux-redesign.md` + `lens-2026` §1).
+///
+/// Renders either the Global Mode Sidebar (when `gui.active_view.scope() == ViewScope::Global`)
+/// or the Cluster Mode Sidebar built with native `rune_kit::shell::{Sidebar, SidebarSection, SidebarRow}`,
+/// 16×16 monochrome SVGs, 3px left accent indicator, Unified Quick Filter, Dynamic Pinned section,
+/// Cluster Overview, Core K8s Accordion with `More (N) ▸` progressive disclosure (above the fold
+/// at 1280×800 & 960×620), CRDs, 5 Collapsible Intelligence Domains with semantic health dots,
+/// single-line compact Persona footer (`Ops` / `Dev`), and fixed Error Logs / AI / Settings footer.
 fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
+    let row_h = if theme.dense { 22.0 } else { 26.0 };
+
+    if gui.active_view.scope() == ViewScope::Global {
+        return render_global_sidebar(ctx, row_h);
+    }
 
     let kinds = gui.available_kinds();
     let is_dev_persona = gui.config.persona == SidebarPersona::Developer;
 
-    // Persona toggle + 64px Icon Rail button
-    let persona_bar = row()
-        .key("sidebar-persona-bar")
+    // Effective unified filter query (synced between `sidebar_filter_query` & `crd_search_query`)
+    let raw_query = if !gui.sidebar_filter_query.trim().is_empty() {
+        gui.sidebar_filter_query.trim()
+    } else {
+        gui.crd_search_query.trim()
+    };
+    let query_lower = raw_query.to_ascii_lowercase();
+    let has_filter = !query_lower.is_empty();
+
+    // -------------------------------------------------------------------------
+    // Zone 0: Fixed Sidebar Header (`← All Clusters` + Unified Quick Filter)
+    // -------------------------------------------------------------------------
+    let cluster_name = gui
+        .active_cluster
+        .as_ref()
+        .map(|cid| gui.cluster_display_name(cid))
+        .unwrap_or_else(|| tr(lang, "shell.all_clusters").to_owned());
+
+    let back_all_row = row()
+        .key("sidebar-cluster-context-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            Button::new(format!("← {}", tr(lang, "shell.back_all_clusters")))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let target = s.gui().last_global_view;
+                    dispatch(s, tx, GuiAction::EnterGlobalScope(target));
+                })
+                .build(k)
+                .key("sidebar-back-all-clusters-btn")
+                .shrink_by(0.0),
+        )
+        .child(
+            text(cluster_name)
+                .font(theme.ty_overline)
+                .color(k.c.text_faint)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+
+    let filter_input = TextInput::new(&gui.widgets.sidebar_filter_edit)
+        .placeholder(tr(lang, "sidebar.filter_placeholder"))
+        .label(tr(lang, "sidebar.filter_placeholder"))
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.sidebar_filter_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let q = s.gui().widgets.sidebar_filter_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetSidebarFilterQuery(q));
+        })
+        .build(k)
+        .key("sidebar-crd-search")
+        .grow(1.0)
+        .min_w(0.0);
+
+    let mut filter_row = row()
+        .key("sidebar-filter-bar")
         .w_full()
         .min_w(0.0)
         .gap(4.0)
-        .flex_wrap()
-        .shrink()
         .center_y()
         .child(
-            Button::new(tr(lang, "settings.persona.operator"))
-                .variant(if !is_dev_persona {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetSidebarPersona(SidebarPersona::Operator),
-                    );
-                })
-                .build(k)
-                .key("persona-operator-btn"),
+            icon(&sidebar_icons::ICON_SEARCH, 14.0)
+                .color(k.c.icon_muted)
+                .shrink_by(0.0)
+                .a11y_hidden(),
         )
-        .child(
-            Button::new(tr(lang, "settings.persona.developer"))
-                .variant(if is_dev_persona {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetSidebarPersona(SidebarPersona::Developer),
-                    );
-                })
-                .build(k)
-                .key("persona-developer-btn"),
-        )
-        .child(spacer())
-        .child(
-            Button::new("«")
+        .child(filter_input);
+    if has_filter {
+        filter_row = filter_row.child(
+            Button::new("×")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .help(tr(lang, "shell.toggle_sidebar"))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
+                    dispatch(s, tx, GuiAction::ClearSidebarFilter);
                 })
                 .build(k)
-                .key("sidebar-collapse-rail-btn")
-                .label(tr(lang, "a11y.collapse_sidebar")),
+                .key("sidebar-crd-search-clear")
+                .label(tr(lang, "action.clear")),
         );
+    }
 
-    let mut nav = col()
-        .key("clustivo-sidebar")
-        .w_full()
-        .min_w(0.0)
-        .padding(10.0)
-        .gap(10.0)
-        .child(persona_bar);
+    let mut sb = Sidebar::new()
+        .label(tr(lang, "app.name"))
+        .inset(6.0)
+        .header_gap(5.0)
+        .header_padding(6.0, 4.0)
+        .row_gap(1.0)
+        .header(back_all_row)
+        .header(filter_row);
 
-    // Overview & Intelligence views ordered by Developer vs Operator persona (`F-02.5`)
-    nav = nav.child(sidebar_group_header(
-        &tr(lang, "shell.overview_insights").to_uppercase(),
-        theme,
-    ));
-    let insight_views: Vec<(ActiveView, &str)> = if is_dev_persona {
-        vec![
-            (ActiveView::Pulse, tr(lang, "nav.pulse")),
-            (ActiveView::Topology, tr(lang, "nav.topology")),
-            (ActiveView::Helm, tr(lang, "nav.helm")),
-            (ActiveView::Pipelines, tr(lang, "nav.pipelines")),
-            (
-                ActiveView::TemplatesPreview,
-                tr(lang, "nav.templates_preview"),
-            ),
-            (ActiveView::GitOpsPr, tr(lang, "nav.gitops_pr")),
-            (ActiveView::LocalClusters, tr(lang, "nav.local_clusters")),
-            (ActiveView::Timeline, tr(lang, "nav.timeline")),
-            (ActiveView::PromQl, tr(lang, "nav.promql")),
-            (ActiveView::XRay, tr(lang, "nav.xray")),
-            (ActiveView::PvcDisk, tr(lang, "nav.volume_usage")),
-            (ActiveView::Orphans, tr(lang, "nav.orphans")),
-            (ActiveView::TeamSync, tr(lang, "nav.team_sync")),
-            (ActiveView::Catalog, tr(lang, "nav.catalog")),
-            (ActiveView::Fleet, tr(lang, "nav.fleet")),
-            (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
-        ]
-    } else {
-        vec![
-            (ActiveView::Catalog, tr(lang, "nav.catalog")),
-            (ActiveView::Fleet, tr(lang, "nav.fleet")),
-            (ActiveView::Federation, tr(lang, "nav.federation")),
-            (ActiveView::Pulse, tr(lang, "nav.pulse")),
-            (ActiveView::Topology, tr(lang, "nav.topology")),
-            (ActiveView::NodeTopology, tr(lang, "nav.node_topology")),
-            (ActiveView::Heatmap, tr(lang, "nav.heatmap")),
-            (ActiveView::XRay, tr(lang, "nav.xray")),
-            (ActiveView::Helm, tr(lang, "nav.helm")),
-            (ActiveView::Pipelines, tr(lang, "nav.pipelines")),
-            (
-                ActiveView::TemplatesPreview,
-                tr(lang, "nav.templates_preview"),
-            ),
-            (ActiveView::PromQl, tr(lang, "nav.promql")),
-            (ActiveView::Sanitizer, tr(lang, "nav.sanitizer")),
-            (ActiveView::Orphans, tr(lang, "nav.orphans")),
-            (ActiveView::PolicyReports, tr(lang, "nav.policy_reports")),
-            (ActiveView::AttackPaths, tr(lang, "nav.attack_paths")),
-            (ActiveView::RuntimeSecurity, tr(lang, "nav.runtime_sec")),
-            (ActiveView::Upgrade, tr(lang, "nav.upgrade")),
-            (ActiveView::Security, tr(lang, "nav.security")),
-            (ActiveView::Capacity, tr(lang, "nav.capacity")),
-            (ActiveView::PvcDisk, tr(lang, "nav.volume_usage")),
-            (ActiveView::GitOpsPr, tr(lang, "nav.gitops_pr")),
-            (ActiveView::Rbac, tr(lang, "nav.rbac")),
-            (ActiveView::Reachability, tr(lang, "nav.reachability")),
-            (ActiveView::Timeline, tr(lang, "nav.timeline")),
-            (ActiveView::LocalClusters, tr(lang, "nav.local_clusters")),
-            (ActiveView::TeamSync, tr(lang, "nav.team_sync")),
-            (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
-        ]
-    };
-    let mut insight_col = col().w_full().min_w(0.0).gap(2.0);
-    for (view, label) in insight_views {
-        let active = gui.active_view == view;
-        let has_open_tab = gui.workspace_tabs.iter().any(|t| t.view == view);
-        let danger_unread = if view == ActiveView::ErrorLogs && gui.unread_error_count > 0 {
-            Some(gui.unread_error_count)
-        } else {
-            None
-        };
-        insight_col = insight_col.child(sidebar_nav_item_with_danger(
-            &format!("nav-view-{view:?}"),
-            label,
+    let mut total_filter_matches = 0usize;
+
+    // -------------------------------------------------------------------------
+    // Zone 1: Top Anchor (`Cluster Overview`) + Dynamic Star-to-Pin `Pinned`
+    // -------------------------------------------------------------------------
+    let pulse_label = tr(lang, "nav.cluster_overview");
+    let pulse_matches = !has_filter
+        || pulse_label.to_ascii_lowercase().contains(&query_lower)
+        || "pulse".contains(&query_lower)
+        || "overview".contains(&query_lower);
+    if pulse_matches {
+        if has_filter {
+            total_filter_matches += 1;
+        }
+        let pulse_pin = "view:pulse".to_owned();
+        let pulse_hl = pulse_health_level(gui);
+        sb = sb.child(sidebar_icon_row(
+            "nav-view-Pulse",
+            pulse_label,
+            &sidebar_icons::ICON_PULSE,
             None,
-            danger_unread,
-            active,
-            has_open_tab,
+            pulse_hl,
+            gui.active_view == ActiveView::Pulse,
+            Some(pulse_pin),
+            gui.is_sidebar_item_pinned("view:pulse"),
+            row_h,
+            lang,
             theme,
             move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetActiveView(view));
+                dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Pulse));
             },
+            dispatch,
         ));
     }
-    nav = nav.child(insight_col);
 
-    // Core K8s Resource Categories (non-CRD) with live item counts
-    let categories = if is_dev_persona {
-        [
+    // Dynamic Pinned section (zero height when empty — Linear pattern)
+    if !gui.pinned_sidebar_items.is_empty() && !has_filter {
+        let mut pinned_rows = Vec::new();
+        for pin_id in &gui.pinned_sidebar_items {
+            if let Some(slug) = pin_id.strip_prefix("view:")
+                && let Some(view) = ActiveView::from_slug(slug)
+            {
+                let lbl = tr(lang, view.i18n_key());
+                let active = gui.active_view == view;
+                pinned_rows.push(sidebar_icon_row(
+                    &format!("nav-pinned-view-{slug}"),
+                    lbl,
+                    icon_for_view(view),
+                    None,
+                    view_health_level(gui, view),
+                    active,
+                    Some(pin_id.clone()),
+                    true,
+                    row_h,
+                    lang,
+                    theme,
+                    move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetActiveView(view));
+                    },
+                    dispatch,
+                ));
+            } else if let Some(canonical) = pin_id.strip_prefix("kind:")
+                && let Some(rk) = kinds
+                    .iter()
+                    .find(|k_ref| k_ref.canonical_key() == canonical)
+            {
+                let count = gui.count_for_kind(rk);
+                let active = gui.active_view == ActiveView::Workloads
+                    && !gui.sweep_all.active
+                    && gui.active_kind.canonical_key() == rk.canonical_key();
+                let rk_cloned = rk.clone();
+                pinned_rows.push(sidebar_icon_row(
+                    &format!("nav-pinned-kind-{}-{}", rk.group, rk.plural),
+                    localized_kind_nav_label(lang, rk),
+                    icon_for_kind(rk),
+                    (count > 0).then(|| count.to_string()),
+                    kind_health_level(gui, rk),
+                    active,
+                    Some(pin_id.clone()),
+                    true,
+                    row_h,
+                    lang,
+                    theme,
+                    move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectResourceKind(rk_cloned.clone()));
+                    },
+                    dispatch,
+                ));
+            }
+        }
+        if !pinned_rows.is_empty() {
+            let pinned_sec = SidebarSectionId::Pinned;
+            let expanded = gui.sidebar_section_expanded(pinned_sec);
+            let slug = pinned_sec.slug().to_owned();
+            sb = sb.section(
+                SidebarSection::new(tr(lang, "sidebar.pinned").to_uppercase())
+                    .key(pinned_sec.key())
+                    .collapsed(!expanded)
+                    .count(pinned_rows.len())
+                    .on_toggle(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+                    })
+                    .rows(pinned_rows),
+            );
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Zone 2: Cluster-First Core Kubernetes Resource Accordion (Above the Fold!)
+    // -------------------------------------------------------------------------
+    let categories: &[(ResourceCategory, &str)] = if is_dev_persona {
+        &[
             (ResourceCategory::Workloads, tr(lang, "nav.workloads")),
             (ResourceCategory::Networking, tr(lang, "nav.networking")),
             (ResourceCategory::Config, tr(lang, "nav.config")),
-            (ResourceCategory::Storage, tr(lang, "nav.storage")),
             (ResourceCategory::Cluster, tr(lang, "nav.cluster")),
+            (ResourceCategory::Storage, tr(lang, "nav.storage")),
             (ResourceCategory::Rbac, tr(lang, "nav.rbac")),
-            (ResourceCategory::Dra, "DRA & Accelerators"),
+            (ResourceCategory::Dra, tr(lang, "nav.dra")),
         ]
     } else {
-        [
+        &[
             (ResourceCategory::Workloads, tr(lang, "nav.workloads")),
-            (ResourceCategory::Cluster, tr(lang, "nav.cluster")),
             (ResourceCategory::Networking, tr(lang, "nav.networking")),
-            (ResourceCategory::Storage, tr(lang, "nav.storage")),
+            (ResourceCategory::Cluster, tr(lang, "nav.cluster")),
             (ResourceCategory::Config, tr(lang, "nav.config")),
+            (ResourceCategory::Storage, tr(lang, "nav.storage")),
             (ResourceCategory::Rbac, tr(lang, "nav.rbac")),
-            (ResourceCategory::Dra, "DRA & Accelerators"),
+            (ResourceCategory::Dra, tr(lang, "nav.dra")),
         ]
     };
 
-    for (cat, heading) in categories {
-        let cat_kinds: Vec<&ResourceKindRef> =
-            kinds.iter().filter(|rk| rk.category == cat).collect();
+    for &(cat, heading) in categories {
+        let mut cat_kinds: Vec<&ResourceKindRef> = kinds
+            .iter()
+            .filter(|rk| rk.category == cat)
+            .filter(|rk| {
+                !has_filter
+                    || kind_matches_filter(rk, localized_kind_nav_label(lang, rk), &query_lower)
+            })
+            .collect();
         if cat_kinds.is_empty() {
             continue;
         }
-        nav = nav.child(sidebar_group_header(&heading.to_uppercase(), theme));
-        let mut group_col = col().w_full().min_w(0.0).gap(2.0);
-        for rk in cat_kinds {
+        if has_filter {
+            total_filter_matches += cat_kinds.len();
+        }
+        // Keep high-frequency primary kinds at the top so Pods, Deployments, Services, Nodes
+        // always render ABOVE THE FOLD at both 1280×800 and 960×620!
+        cat_kinds.sort_by_key(|rk| (!is_primary_kind(cat, &rk.kind, is_dev_persona), 0u8));
+
+        let sec_id = SidebarSectionId::from_category(cat);
+        let cat_slug = sec_id.slug().to_owned();
+        let active_in_cat = gui.active_view == ActiveView::Workloads
+            && !gui.sweep_all.active
+            && cat_kinds
+                .iter()
+                .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
+        let expanded = has_filter || active_in_cat || gui.sidebar_section_expanded(sec_id);
+
+        let (primary_list, secondary_list): (Vec<&ResourceKindRef>, Vec<&ResourceKindRef>) =
+            if has_filter {
+                (cat_kinds.clone(), Vec::new())
+            } else {
+                cat_kinds
+                    .iter()
+                    .copied()
+                    .partition(|rk| is_primary_kind(cat, &rk.kind, is_dev_persona))
+            };
+        let active_in_secondary = gui.active_view == ActiveView::Workloads
+            && !gui.sweep_all.active
+            && secondary_list
+                .iter()
+                .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
+        let more_expanded =
+            has_filter || active_in_secondary || gui.sidebar_more_kinds_is_expanded(&cat_slug);
+
+        let mut sec_rows: Vec<El> = Vec::new();
+        let mut worst_health: Option<HealthLevel> = None;
+        for rk in &cat_kinds {
+            worst_health = merge_health_level(worst_health, kind_health_level(gui, rk));
+        }
+
+        let build_kind_row = |rk: &ResourceKindRef| -> El {
             let count = gui.count_for_kind(rk);
             let active = gui.active_view == ActiveView::Workloads
                 && !gui.sweep_all.active
                 && gui.active_kind.canonical_key() == rk.canonical_key();
-            let has_tab = gui.workspace_tabs.iter().any(|t| {
-                t.view == ActiveView::Workloads && t.kind.canonical_key() == rk.canonical_key()
-            });
-            let rk_cloned = (*rk).clone();
+            let rk_cloned = rk.clone();
             let badge = (count > 0).then(|| count.to_string());
-            let kind_label = localized_kind_nav_label(lang, rk);
-            group_col = group_col.child(sidebar_nav_item(
+            let pin_id = format!("kind:{}", rk.canonical_key());
+            let pinned = gui.is_sidebar_item_pinned(&pin_id);
+            sidebar_icon_row(
                 &format!("nav-kind-{}-{}", rk.group, rk.plural),
-                kind_label,
+                localized_kind_nav_label(lang, rk),
+                icon_for_kind(rk),
                 badge,
+                kind_health_level(gui, rk),
                 active,
-                has_tab,
+                Some(pin_id),
+                pinned,
+                row_h,
+                lang,
                 theme,
                 move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::SelectResourceKind(rk_cloned.clone()));
                 },
-            ));
+                dispatch,
+            )
+        };
+
+        let visible_primary = if primary_list.is_empty() {
+            &secondary_list[..]
+        } else {
+            &primary_list[..]
+        };
+        let foldable_secondary = if primary_list.is_empty() {
+            &[][..]
+        } else {
+            &secondary_list[..]
+        };
+
+        for rk in visible_primary {
+            sec_rows.push(build_kind_row(rk));
         }
-        nav = nav.child(group_col);
+        if !foldable_secondary.is_empty() {
+            if more_expanded {
+                for rk in foldable_secondary {
+                    sec_rows.push(build_kind_row(rk));
+                }
+            }
+            let more_slug = cat_slug.clone();
+            let more_label = if more_expanded {
+                format!("▾ {}", tr(lang, "sidebar.less_kinds"))
+            } else {
+                let cnt = foldable_secondary.len().to_string();
+                format!(
+                    "{} ▸",
+                    tr_fmt(lang, "sidebar.more_kinds", &[("count", &cnt)])
+                )
+            };
+            sec_rows.push(
+                k.interactive(
+                    row()
+                        .key(format!("sidebar-more-kinds-{cat_slug}"))
+                        .role("button")
+                        .label(more_label.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .h(22.0)
+                        .pl(28.0)
+                        .pr(8.0)
+                        .center_y()
+                        .radius(k.radius.md)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleSidebarMoreKinds(more_slug.clone()));
+                        })
+                        .child(
+                            text(more_label)
+                                .font(k.ty.small)
+                                .color(k.c.text_faint)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                ),
+            );
+        }
+
+        let toggle_slug = cat_slug.clone();
+        let mut section = SidebarSection::new(heading.to_uppercase())
+            .key(sec_id.key())
+            .collapsed(!expanded)
+            .count(cat_kinds.len())
+            .on_toggle(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSidebarDomain(toggle_slug.clone()));
+            })
+            .rows(sec_rows);
+        if let Some(dot) = health_dot_el(worst_health, theme) {
+            section = section.action(dot);
+        }
+        sb = sb.section(section);
     }
 
-    // Collapsible CRD Tree: domain › api-group › Kind (`F-05.5`)
-    // Collapsed by default at both section and domain levels; expands only on explicit toggle
-    // or live CRD search match.
+    // -------------------------------------------------------------------------
+    // Zone 2B: Collapsible Custom Resources (CRDs) — preserves existing test keys!
+    // -------------------------------------------------------------------------
     let crd_kinds: Vec<&ResourceKindRef> = kinds
         .iter()
         .filter(|rk| rk.category == ResourceCategory::Custom)
         .collect();
     if !crd_kinds.is_empty() {
-        let crd_query = gui.crd_search_query.trim().to_ascii_lowercase();
-        let has_crd_query = !crd_query.is_empty();
-        let section_expanded = gui.crds_section_expanded || has_crd_query;
-
+        let crd_expanded = gui.crds_section_expanded || has_filter;
         let mut by_domain: BTreeMap<String, BTreeMap<String, Vec<&ResourceKindRef>>> =
             BTreeMap::new();
         let mut matched_crd_count = 0usize;
         for rk in &crd_kinds {
             let domain = crd_domain_for_group(&rk.group);
-            if has_crd_query && !crd_matches_search(rk, &domain, &crd_query) {
+            if has_filter && !crd_matches_search(rk, &domain, &query_lower) {
                 continue;
             }
             matched_crd_count += 1;
@@ -2146,132 +2689,53 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .or_default()
                 .push(*rk);
         }
-
-        let count_badge = if has_crd_query {
-            format!("{matched_crd_count}/{}", crd_kinds.len())
-        } else {
-            crd_kinds.len().to_string()
-        };
-
-        nav = nav.child(
-            row()
-                .key("sidebar-crds-header")
-                .role("button")
-                .label(tr(lang, "nav.crds"))
-                .w_full()
-                .min_w(0.0)
-                .px(6.0)
-                .py(4.0)
-                .gap(5.0)
-                .center_y()
-                .radius(5.0)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleCrdsSection);
-                })
-                .child(
-                    text(if section_expanded { "▾" } else { "▸" })
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_faint),
-                )
-                .child(
-                    text(tr(lang, "nav.crds").to_uppercase())
-                        .font(theme.ty_overline)
-                        .color(k.c.text_faint)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(chip_pill(&count_badge, theme)),
-        );
-
-        let crd_search_input = TextInput::new(&gui.widgets.crd_search_edit)
-            .placeholder(tr(lang, "nav.crds_filter_placeholder"))
-            .label(tr(lang, "nav.crds_filter_placeholder"))
-            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.crd_search_edit)
-            .on_change(move |s: &mut S, tx: &mut Tx| {
-                let q = s.gui().widgets.crd_search_edit.text.clone();
-                dispatch(s, tx, GuiAction::SetCrdSearchQuery(q));
-            })
-            .build(k)
-            .key("sidebar-crd-search")
-            .grow(1.0)
-            .min_w(0.0);
-        let mut crd_search_row = row()
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .center_y()
-            .child(crd_search_input);
-        if has_crd_query {
-            crd_search_row = crd_search_row.child(
-                row()
-                    .key("sidebar-crd-search-clear")
-                    .role("button")
-                    .label("Clear CRD filter")
-                    .px(6.0)
-                    .py(3.0)
-                    .radius(4.0)
-                    .fill(k.c.layer_01)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SetCrdSearchQuery(String::new()));
-                    })
-                    .child(text("×").font(k.ty.small_medium).color(k.c.text_muted)),
-            );
+        if has_filter {
+            total_filter_matches += matched_crd_count;
         }
-        nav = nav.child(crd_search_row);
-
-        if section_expanded {
-            let mut crd_tree = col().w_full().min_w(0.0).gap(4.0);
-            if by_domain.is_empty() {
-                crd_tree = crd_tree.child(
-                    text(tr(lang, "nav.crds_no_matches"))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .px(6.0)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                );
-            }
+        if !has_filter || matched_crd_count > 0 {
+            let mut crd_rows: Vec<El> = Vec::new();
             for (domain, groups) in by_domain {
-                let domain_expanded = has_crd_query || gui.expanded_crd_domains.contains(&domain);
+                let domain_expanded = has_filter || gui.expanded_crd_domains.contains(&domain);
                 let dom_click = domain.clone();
                 let total_in_dom: usize = groups.values().map(Vec::len).sum();
-                crd_tree = crd_tree.child(
-                    row()
-                        .key(format!("crd-domain-{domain}"))
-                        .role("button")
-                        .label(format!("CRD domain {domain}"))
-                        .w_full()
-                        .min_w(0.0)
-                        .px(6.0)
-                        .py(4.0)
-                        .gap(5.0)
-                        .center_y()
-                        .radius(5.0)
-                        .fill(k.c.layer_01)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleCrdDomain(dom_click.clone()));
-                        })
-                        .child(
-                            text(if domain_expanded { "▾" } else { "▸" })
-                                .font(theme.ty_mono_num)
-                                .color(k.c.text_faint),
-                        )
-                        .child(
-                            text(domain.clone())
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(chip_pill(&total_in_dom.to_string(), theme)),
+                crd_rows.push(
+                    k.interactive(
+                        row()
+                            .key(format!("crd-domain-{domain}"))
+                            .role("button")
+                            .label(format!("CRD domain {domain}"))
+                            .w_full()
+                            .min_w(0.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .gap(5.0)
+                            .center_y()
+                            .radius(5.0)
+                            .fill(k.c.layer_01)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ToggleCrdDomain(dom_click.clone()));
+                            })
+                            .child(
+                                text(if domain_expanded { "▾" } else { "▸" })
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_faint)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(domain.clone())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            )
+                            .child(chip_pill(&total_in_dom.to_string(), theme)),
+                    ),
                 );
-
                 if domain_expanded {
                     for (api_ver, list) in groups {
-                        crd_tree = crd_tree.child(
+                        crd_rows.push(
                             text(api_ver)
                                 .font(theme.ty_overline)
                                 .color(k.c.text_faint)
@@ -2287,75 +2751,1003 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 && gui.active_kind.canonical_key() == rk.canonical_key();
                             let rk_cloned = (*rk).clone();
                             let badge = (count > 0).then(|| count.to_string());
-                            crd_tree =
-                                crd_tree.child(col().w_full().pl(10.0).child(sidebar_nav_item(
-                                    &format!("nav-crd-{}-{}", rk.group, rk.plural),
-                                    &rk.kind,
-                                    badge,
-                                    active,
-                                    false,
-                                    theme,
-                                    move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(
-                                            s,
-                                            tx,
-                                            GuiAction::SelectResourceKind(rk_cloned.clone()),
-                                        );
-                                    },
-                                )));
+                            let pin_id = format!("kind:{}", rk.canonical_key());
+                            let pinned = gui.is_sidebar_item_pinned(&pin_id);
+                            crd_rows.push(sidebar_icon_row(
+                                &format!("nav-crd-{}-{}", rk.group, rk.plural),
+                                &rk.kind,
+                                &sidebar_icons::ICON_CRD,
+                                badge,
+                                kind_health_level(gui, rk),
+                                active,
+                                Some(pin_id),
+                                pinned,
+                                row_h,
+                                lang,
+                                theme,
+                                move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::SelectResourceKind(rk_cloned.clone()),
+                                    );
+                                },
+                                dispatch,
+                            ));
                         }
                     }
                 }
             }
-            nav = nav.child(crd_tree);
+            let badge_count = if has_filter {
+                matched_crd_count
+            } else {
+                crd_kinds.len()
+            };
+            sb = sb.section(
+                SidebarSection::new(tr(lang, "nav.crds").to_uppercase())
+                    .key("sidebar-crds-header")
+                    .collapsed(!crd_expanded)
+                    .count(badge_count)
+                    .on_toggle(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleCrdsSection);
+                    })
+                    .rows(crd_rows),
+            );
         }
     }
 
-    // DR-39: Pin Error Logs & Diagnostics in a compact fixed footer at the bottom of the sidebar
-    // so `nav-view-ErrorLogs` and its unread badge stay visible inside both `1280x800` and `960x620`
-    // viewports regardless of Operator/Developer sidebar list length.
-    let error_logs_footer = col()
-        .key("sidebar-error-logs-footer")
+    // -------------------------------------------------------------------------
+    // Zone 3: Hairline Divider + 5 Collapsible Intelligence Domains
+    // -------------------------------------------------------------------------
+    sb = sb.child(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .pt(6.0)
+            .pb(2.0)
+            .gap(4.0)
+            .child(h_divider(k.c.border_weak))
+            .child(
+                text(tr(lang, "sidebar.workspace_tools").to_uppercase())
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .px(8.0)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            ),
+    );
+
+    let domains: &[(SidebarSectionId, &str, &[ActiveView])] = &[
+        (
+            SidebarSectionId::DomainObserve,
+            tr(lang, "sidebar.group.observe"),
+            &[
+                ActiveView::Topology,
+                ActiveView::NodeTopology,
+                ActiveView::Heatmap,
+                ActiveView::XRay,
+                ActiveView::PromQl,
+                ActiveView::Timeline,
+            ],
+        ),
+        (
+            SidebarSectionId::DomainDelivery,
+            tr(lang, "sidebar.group.delivery"),
+            &[
+                ActiveView::Helm,
+                ActiveView::Pipelines,
+                ActiveView::TemplatesPreview,
+                ActiveView::GitOpsPr,
+            ],
+        ),
+        (
+            SidebarSectionId::DomainSecurity,
+            tr(lang, "sidebar.group.security"),
+            &[
+                ActiveView::Sanitizer,
+                ActiveView::Security,
+                ActiveView::PolicyReports,
+                ActiveView::AttackPaths,
+                ActiveView::RuntimeSecurity,
+                ActiveView::Rbac,
+                ActiveView::Reachability,
+                ActiveView::Upgrade,
+            ],
+        ),
+        (
+            SidebarSectionId::DomainCapacity,
+            tr(lang, "sidebar.group.capacity"),
+            &[
+                ActiveView::Capacity,
+                ActiveView::Orphans,
+                ActiveView::PvcDisk,
+            ],
+        ),
+        (
+            SidebarSectionId::DomainPlatform,
+            tr(lang, "sidebar.group.platform"),
+            &[
+                ActiveView::Catalog,
+                ActiveView::Fleet,
+                ActiveView::Federation,
+                ActiveView::LocalClusters,
+                ActiveView::TeamSync,
+                ActiveView::AiPanel,
+            ],
+        ),
+    ];
+
+    for &(sec_id, title, views) in domains {
+        // Developer persona hides Security & Audit from default tree (100% discoverable via filter & Cmd+K!)
+        if is_dev_persona && sec_id == SidebarSectionId::DomainSecurity && !has_filter {
+            continue;
+        }
+        let matching_views: Vec<ActiveView> = views
+            .iter()
+            .copied()
+            .filter(|&v| {
+                if is_dev_persona && !has_filter && is_ops_only_view(v) {
+                    return false;
+                }
+                if !has_filter {
+                    return true;
+                }
+                let lbl = tr(lang, v.i18n_key()).to_ascii_lowercase();
+                lbl.contains(&query_lower)
+                    || v.as_slug().to_ascii_lowercase().contains(&query_lower)
+                    || title.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+        if matching_views.is_empty() {
+            continue;
+        }
+        if has_filter {
+            total_filter_matches += matching_views.len();
+        }
+        let active_in_domain = matching_views.contains(&gui.active_view);
+        let expanded = has_filter || active_in_domain || gui.sidebar_section_expanded(sec_id);
+        let domain_rows: Vec<El> = matching_views
+            .iter()
+            .map(|&v| {
+                let lbl = tr(lang, v.i18n_key());
+                let active = gui.active_view == v;
+                let pin_id = format!("view:{}", v.as_slug());
+                let pinned = gui.is_sidebar_item_pinned(&pin_id);
+                sidebar_icon_row(
+                    &format!("nav-view-{v:?}"),
+                    lbl,
+                    icon_for_view(v),
+                    view_badge_text(gui, v),
+                    view_health_level(gui, v),
+                    active,
+                    Some(pin_id),
+                    pinned,
+                    row_h,
+                    lang,
+                    theme,
+                    move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetActiveView(v));
+                    },
+                    dispatch,
+                )
+            })
+            .collect();
+        let slug = sec_id.slug().to_owned();
+        let mut section = SidebarSection::new(title.to_uppercase())
+            .key(sec_id.key())
+            .collapsed(!expanded)
+            .count(matching_views.len())
+            .on_toggle(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+            })
+            .rows(domain_rows);
+        if let Some(dot) = health_dot_el(sidebar_domain_health(gui, sec_id), theme) {
+            section = section.action(dot);
+        }
+        sb = sb.section(section);
+    }
+
+    if has_filter && total_filter_matches == 0 {
+        sb = sb.child(
+            text(tr(lang, "sidebar.no_matches"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .px(8.0)
+                .py(8.0)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Zone 4: Compact Single-Line Persona Strip + Fixed Error Logs / AI / Settings Footer
+    // -------------------------------------------------------------------------
+    let persona_bar = row()
+        .key("sidebar-persona-bar")
         .w_full()
         .min_w(0.0)
-        .px(8.0)
-        .py(6.0)
         .gap(4.0)
-        .child(h_divider(k.c.border_weak))
-        .child(sidebar_nav_item_with_danger(
-            "nav-view-ErrorLogs",
-            tr(lang, "nav.error_logs"),
-            None,
-            (gui.unread_error_count > 0).then_some(gui.unread_error_count),
-            gui.active_view == ActiveView::ErrorLogs,
-            gui.workspace_tabs
-                .iter()
-                .any(|t| t.view == ActiveView::ErrorLogs),
-            theme,
-            move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
-            },
-        ));
+        .center_y()
+        .child(
+            Button::new(tr(lang, "sidebar.persona.ops_short"))
+                .variant(if !is_dev_persona {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSidebarPersona(SidebarPersona::Operator),
+                    );
+                })
+                .build(k)
+                .key("persona-operator-btn")
+                .label(tr(lang, "settings.persona.operator")),
+        )
+        .child(
+            Button::new(tr(lang, "sidebar.persona.dev_short"))
+                .variant(if is_dev_persona {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSidebarPersona(SidebarPersona::Developer),
+                    );
+                })
+                .build(k)
+                .key("persona-developer-btn")
+                .label(tr(lang, "settings.persona.developer")),
+        )
+        .child(spacer())
+        .child(
+            Button::new("«")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(tr(lang, "shell.icon_rail"))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
+                })
+                .build(k)
+                .key("sidebar-collapse-rail-btn")
+                .label(tr(lang, "a11y.collapse_sidebar")),
+        );
+
+    let footer_bar = render_sidebar_error_footer(ctx, row_h);
 
     col()
+        .key("clustivo-sidebar")
         .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_deep)
         .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(nav)
-                .scroll_bar(k),
+            sb.footer(h_divider(k.c.border_weak))
+                .footer(persona_bar)
+                .footer(footer_bar)
+                .build(k),
         )
-        .child(error_logs_footer)
+}
+
+/// Global Mode Sidebar rendered when `gui.active_view.scope() == ViewScope::Global` (`lens-2026` §1.3).
+fn render_global_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let connected_count = gui
+        .clusters
+        .values()
+        .filter(|cs| matches!(cs.entry.connection_state, ClusterConnectionState::Connected))
+        .count();
+    let total_clusters = gui.cluster_order.len().max(gui.clusters.len());
+
+    let global_header = row()
+        .key("sidebar-global-header")
+        .w_full()
+        .min_w(0.0)
+        .px(6.0)
+        .py(4.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            icon(&sidebar_icons::ICON_GLOBE, 15.0)
+                .color(k.c.bg_accent)
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(tr(lang, "shell.all_clusters").to_uppercase())
+                .font(theme.ty_overline)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(chip_pill(
+            &format!("{connected_count}/{total_clusters}"),
+            theme,
+        ));
+
+    let fleet_views: &[ActiveView] = &[
+        ActiveView::Catalog,
+        ActiveView::Fleet,
+        ActiveView::Federation,
+        ActiveView::LocalClusters,
+        ActiveView::TeamSync,
+    ];
+    let tool_views: &[ActiveView] = &[
+        ActiveView::TemplatesPreview,
+        ActiveView::AiPanel,
+        ActiveView::Settings,
+    ];
+
+    let mut sb = Sidebar::new()
+        .label(tr(lang, "shell.all_clusters"))
+        .inset(6.0)
+        .header_gap(4.0)
+        .header_padding(6.0, 4.0)
+        .row_gap(1.0)
+        .header(global_header);
+
+    for &v in fleet_views {
+        let lbl = tr(lang, v.i18n_key());
+        sb = sb.child(sidebar_icon_row(
+            &format!("nav-view-{v:?}"),
+            lbl,
+            icon_for_view(v),
+            (v == ActiveView::Catalog && total_clusters > 0).then(|| total_clusters.to_string()),
+            view_health_level(gui, v),
+            gui.active_view == v,
+            None,
+            false,
+            row_h,
+            lang,
+            theme,
+            move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::EnterGlobalScope(v));
+            },
+            dispatch,
+        ));
+    }
+
+    sb = sb.child(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .pt(6.0)
+            .pb(2.0)
+            .gap(4.0)
+            .child(h_divider(k.c.border_weak))
+            .child(
+                text(tr(lang, "shell.global_tools").to_uppercase())
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint)
+                    .px(8.0)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            ),
+    );
+
+    for &v in tool_views {
+        let lbl = tr(lang, v.i18n_key());
+        sb = sb.child(sidebar_icon_row(
+            &format!("nav-view-{v:?}"),
+            lbl,
+            icon_for_view(v),
+            view_badge_text(gui, v),
+            view_health_level(gui, v),
+            gui.active_view == v,
+            None,
+            false,
+            row_h,
+            lang,
+            theme,
+            move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::EnterGlobalScope(v));
+            },
+            dispatch,
+        ));
+    }
+
+    let footer_bar = render_sidebar_error_footer(ctx, row_h);
+
+    col()
+        .key("clustivo-sidebar")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(k.c.bg_deep)
+        .child(
+            sb.footer(h_divider(k.c.border_weak))
+                .footer(footer_bar)
+                .build(k),
+        )
+}
+
+/// Shared pinned Error Logs + AI + Settings compact sidebar footer (`DR-39`, `error_logs_view_audit.rs`).
+fn render_sidebar_error_footer<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let unread = gui.unread_error_count;
+    let err_active = gui.active_view == ActiveView::ErrorLogs;
+
+    let mut err_row = row()
+        .key("nav-view-ErrorLogs")
+        .role("button")
+        .label(if unread > 0 {
+            format!("{} ({unread})", tr(lang, "nav.error_logs"))
+        } else {
+            tr(lang, "nav.error_logs").to_owned()
+        })
+        .grow(1.0)
+        .min_w(0.0)
+        .h(row_h)
+        .px(6.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.md)
+        .fill(if err_active {
+            k.c.pressed
+        } else {
+            Color::TRANSPARENT
+        })
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::ErrorLogs));
+        })
+        .child(
+            icon(&sidebar_icons::ICON_ERRORS, 15.0)
+                .color(if unread > 0 {
+                    theme.k8s.failed.fg
+                } else if err_active {
+                    k.c.bg_accent
+                } else {
+                    k.c.icon_muted
+                })
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(tr(lang, "nav.error_logs"))
+                .font(if err_active {
+                    k.ty.small_medium
+                } else {
+                    k.ty.small
+                })
+                .color(if err_active {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if unread > 0 {
+        err_row = err_row.child(
+            row()
+                .key("sidebar-error-logs-unread-badge")
+                .shrink_by(0.0)
+                .center_y()
+                .px(5.0)
+                .py(1.0)
+                .radius(999.0)
+                .fill(theme.k8s.failed.bg)
+                .border(1.0, theme.k8s.failed.border)
+                .child(
+                    text(unread.to_string())
+                        .font(theme.ty_mono_num)
+                        .color(theme.k8s.failed.fg),
+                ),
+        );
+    }
+
+    let ai_btn = k.interactive(
+        row()
+            .key("sidebar-footer-ai-btn")
+            .role("button")
+            .label(tr(lang, "nav.ai_agent"))
+            .help(tr(lang, "nav.ai_agent"))
+            .size(26.0, 26.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(k.radius.md)
+            .fill(if gui.active_view == ActiveView::AiPanel {
+                k.c.pressed
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::AiPanel));
+            })
+            .child(
+                icon(&sidebar_icons::ICON_AI, 15.0)
+                    .color(if gui.active_view == ActiveView::AiPanel {
+                        k.c.bg_accent
+                    } else {
+                        k.c.icon_muted
+                    })
+                    .a11y_hidden(),
+            ),
+    );
+
+    let settings_btn = k.interactive(
+        row()
+            .key("sidebar-footer-settings-btn")
+            .role("button")
+            .label(tr(lang, "nav.settings"))
+            .help(tr(lang, "nav.settings"))
+            .size(26.0, 26.0)
+            .shrink_by(0.0)
+            .center()
+            .radius(k.radius.md)
+            .fill(if gui.active_view == ActiveView::Settings {
+                k.c.pressed
+            } else {
+                Color::TRANSPARENT
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Settings));
+            })
+            .child(
+                icon(&sidebar_icons::ICON_SETTINGS, 15.0)
+                    .color(if gui.active_view == ActiveView::Settings {
+                        k.c.bg_accent
+                    } else {
+                        k.c.icon_muted
+                    })
+                    .a11y_hidden(),
+            ),
+    );
+
+    row()
+        .key("sidebar-error-logs-footer")
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .center_y()
+        .child(k.interactive(err_row))
+        .child(ai_btn)
+        .child(settings_btn)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sidebar_icon_row<S: GuiHost>(
+    key_id: &str,
+    label: &str,
+    svg: &'static Icon,
+    badge: Option<String>,
+    health: Option<HealthLevel>,
+    active: bool,
+    pin_id: Option<String>,
+    is_pinned: bool,
+    row_h: f32,
+    lang: Language,
+    theme: &ClustivoTheme,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> El {
+    let k = &theme.kit;
+    let mut trail = row().gap(4.0).center_y().shrink_by(0.0);
+    let mut has_trail = false;
+
+    if let Some(dot) = health_dot_el(health, theme) {
+        trail = trail.child(dot);
+        has_trail = true;
+    }
+    if let Some(b) = badge {
+        trail = trail.child(chip_pill(&b, theme));
+        has_trail = true;
+    }
+    if let Some(pid) = pin_id {
+        let pin_icon = if is_pinned {
+            &sidebar_icons::ICON_PIN_FILLED
+        } else {
+            &sidebar_icons::ICON_PIN
+        };
+        let pin_lbl = tr(
+            lang,
+            if is_pinned {
+                "sidebar.unpin"
+            } else {
+                "sidebar.pin"
+            },
+        );
+        trail = trail.child(
+            row()
+                .key(format!("pin-{key_id}"))
+                .role("button")
+                .label(pin_lbl)
+                .help(pin_lbl)
+                .size(18.0, 18.0)
+                .center()
+                .radius(4.0)
+                .opacity(if is_pinned { 0.9 } else { 0.35 })
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::TogglePinSidebarItem(pid.clone()));
+                })
+                .child(
+                    icon(pin_icon, 11.0)
+                        .color(if is_pinned {
+                            k.c.bg_accent
+                        } else {
+                            k.c.icon_faint
+                        })
+                        .a11y_hidden(),
+                ),
+        );
+        has_trail = true;
+    }
+
+    let mut row_builder = SidebarRow::new(label)
+        .icon(svg)
+        .height(row_h)
+        .selected(active)
+        .on_select(on_press);
+    if has_trail {
+        row_builder = row_builder.trailing(trail);
+    }
+    let mut built = row_builder.build(k).key(key_id.to_owned());
+    if active {
+        built = built.child(
+            el().absolute(0.0, ((row_h - 16.0) * 0.5).max(2.0))
+                .size(3.0, 16.0)
+                .radius(1.5)
+                .fill(k.c.bg_accent)
+                .a11y_hidden(),
+        );
+        if theme.high_contrast {
+            built = built.border(1.5, k.c.border_strong);
+        }
+    }
+    built
+}
+
+fn health_dot_el(health: Option<HealthLevel>, theme: &ClustivoTheme) -> Option<El> {
+    let color = match health {
+        Some(HealthLevel::Error) => theme.k8s.failed.fg,
+        Some(HealthLevel::Warning | HealthLevel::Pending) => theme.k8s.pending.fg,
+        _ => return None,
+    };
+    Some(
+        el().size(6.0, 6.0)
+            .radius(3.0)
+            .shrink_by(0.0)
+            .fill(color)
+            .a11y_hidden(),
+    )
+}
+
+fn merge_health_level(a: Option<HealthLevel>, b: Option<HealthLevel>) -> Option<HealthLevel> {
+    match (a, b) {
+        (Some(HealthLevel::Error), _) | (_, Some(HealthLevel::Error)) => Some(HealthLevel::Error),
+        (Some(HealthLevel::Warning), _) | (_, Some(HealthLevel::Warning)) => {
+            Some(HealthLevel::Warning)
+        }
+        (Some(HealthLevel::Pending), _) | (_, Some(HealthLevel::Pending)) => {
+            Some(HealthLevel::Pending)
+        }
+        _ => None,
+    }
+}
+
+fn is_primary_kind(cat: ResourceCategory, kind: &str, is_dev: bool) -> bool {
+    match cat {
+        ResourceCategory::Workloads => {
+            if is_dev {
+                matches!(kind, "Pod" | "Deployment" | "Job")
+            } else {
+                matches!(kind, "Pod" | "Deployment" | "StatefulSet" | "DaemonSet")
+            }
+        }
+        ResourceCategory::Networking => matches!(kind, "Service" | "Ingress"),
+        ResourceCategory::Cluster => {
+            if is_dev {
+                matches!(kind, "Node")
+            } else {
+                matches!(kind, "Node" | "Namespace" | "Event")
+            }
+        }
+        ResourceCategory::Config => matches!(kind, "ConfigMap" | "Secret"),
+        ResourceCategory::Storage => matches!(kind, "PersistentVolumeClaim" | "StorageClass"),
+        ResourceCategory::Rbac => matches!(kind, "ServiceAccount" | "Role" | "ClusterRole"),
+        ResourceCategory::Dra => matches!(kind, "ResourceClaim" | "DeviceClass" | "ResourceSlice"),
+        ResourceCategory::Custom => true,
+    }
+}
+
+fn is_ops_only_view(view: ActiveView) -> bool {
+    matches!(
+        view,
+        ActiveView::Federation
+            | ActiveView::NodeTopology
+            | ActiveView::Heatmap
+            | ActiveView::Sanitizer
+            | ActiveView::PolicyReports
+            | ActiveView::AttackPaths
+            | ActiveView::RuntimeSecurity
+            | ActiveView::Upgrade
+            | ActiveView::Security
+            | ActiveView::Capacity
+            | ActiveView::Rbac
+            | ActiveView::Reachability
+    )
+}
+
+fn kind_matches_filter(rk: &ResourceKindRef, localized_label: &str, query_lower: &str) -> bool {
+    rk.kind.to_ascii_lowercase().contains(query_lower)
+        || rk.plural.to_ascii_lowercase().contains(query_lower)
+        || localized_label.to_ascii_lowercase().contains(query_lower)
+        || rk
+            .short_names
+            .iter()
+            .any(|s| s.to_ascii_lowercase().contains(query_lower))
+}
+
+fn icon_for_kind(rk: &ResourceKindRef) -> &'static Icon {
+    match rk.kind.as_str() {
+        "Pod" => &sidebar_icons::ICON_POD,
+        "Deployment" | "ReplicaSet" => &sidebar_icons::ICON_DEPLOY,
+        "StatefulSet" => &sidebar_icons::ICON_STATEFUL,
+        "DaemonSet" => &sidebar_icons::ICON_DAEMON,
+        "Job" | "CronJob" => &sidebar_icons::ICON_JOB,
+        "Service" | "Endpoints" | "EndpointSlice" => &sidebar_icons::ICON_SERVICE,
+        "Ingress" | "IngressClass" | "Gateway" | "HTTPRoute" => &sidebar_icons::ICON_INGRESS,
+        "Node" => &sidebar_icons::ICON_NODE,
+        "Namespace" => &sidebar_icons::ICON_NAMESPACE,
+        "Event" => &sidebar_icons::ICON_EVENTS,
+        "Secret" => &sidebar_icons::ICON_SECRET,
+        "ConfigMap" | "ResourceQuota" | "LimitRange" => &sidebar_icons::ICON_CONFIG,
+        _ => match rk.category {
+            ResourceCategory::Workloads => &sidebar_icons::ICON_POD,
+            ResourceCategory::Networking => &sidebar_icons::ICON_SERVICE,
+            ResourceCategory::Cluster => &sidebar_icons::ICON_NODE,
+            ResourceCategory::Config => &sidebar_icons::ICON_CONFIG,
+            ResourceCategory::Storage => &sidebar_icons::ICON_STORAGE,
+            ResourceCategory::Rbac => &sidebar_icons::ICON_RBAC,
+            ResourceCategory::Dra => &sidebar_icons::ICON_DRA,
+            ResourceCategory::Custom => &sidebar_icons::ICON_CRD,
+        },
+    }
+}
+
+fn icon_for_view(view: ActiveView) -> &'static Icon {
+    match view {
+        ActiveView::Pulse => &sidebar_icons::ICON_PULSE,
+        ActiveView::Workloads => &sidebar_icons::ICON_POD,
+        ActiveView::Topology
+        | ActiveView::NodeTopology
+        | ActiveView::Heatmap
+        | ActiveView::XRay
+        | ActiveView::PromQl
+        | ActiveView::Timeline => &sidebar_icons::ICON_OBSERVE,
+        ActiveView::Helm | ActiveView::Pipelines | ActiveView::GitOpsPr => {
+            &sidebar_icons::ICON_HELM
+        }
+        ActiveView::TemplatesPreview => &sidebar_icons::ICON_CONFIG,
+        ActiveView::Sanitizer
+        | ActiveView::Security
+        | ActiveView::PolicyReports
+        | ActiveView::AttackPaths
+        | ActiveView::RuntimeSecurity
+        | ActiveView::Reachability
+        | ActiveView::Upgrade => &sidebar_icons::ICON_SECURITY,
+        ActiveView::Rbac => &sidebar_icons::ICON_RBAC,
+        ActiveView::Capacity | ActiveView::Orphans | ActiveView::PvcDisk => {
+            &sidebar_icons::ICON_CAPACITY
+        }
+        ActiveView::Catalog | ActiveView::Fleet => &sidebar_icons::ICON_FLEET,
+        ActiveView::Federation => &sidebar_icons::ICON_GLOBE,
+        ActiveView::LocalClusters => &sidebar_icons::ICON_NODE,
+        ActiveView::TeamSync => &sidebar_icons::ICON_SERVICE,
+        ActiveView::AiPanel => &sidebar_icons::ICON_AI,
+        ActiveView::ErrorLogs => &sidebar_icons::ICON_ERRORS,
+        ActiveView::Settings => &sidebar_icons::ICON_SETTINGS,
+    }
+}
+
+fn kind_health_level(gui: &crate::state::GuiState, rk: &ResourceKindRef) -> Option<HealthLevel> {
+    let cs = gui.active_cluster_state()?;
+    let recs = cs.resources_by_kind.get(&rk.canonical_key())?;
+    let mut worst = None;
+    for r in recs {
+        worst = merge_health_level(worst, Some(r.health));
+        if worst == Some(HealthLevel::Error) {
+            break;
+        }
+    }
+    worst
+}
+
+fn pulse_health_level(gui: &crate::state::GuiState) -> Option<HealthLevel> {
+    if !gui.active_break_glass_states().is_empty() {
+        return Some(HealthLevel::Error);
+    }
+    let cs = gui.active_cluster_state()?;
+    if cs.control_plane.as_ref().is_some_and(|cp| {
+        matches!(
+            cp.effective_livez_state(),
+            clustivo_types::ControlPlaneProbeState::Failing
+        ) || matches!(
+            cp.effective_readyz_state(),
+            clustivo_types::ControlPlaneProbeState::Failing
+        )
+    }) {
+        return Some(HealthLevel::Error);
+    }
+    if !cs.incidents.is_empty() || !cs.prometheus_alerts.is_empty() {
+        return Some(HealthLevel::Warning);
+    }
+    None
+}
+
+fn view_health_level(gui: &crate::state::GuiState, view: ActiveView) -> Option<HealthLevel> {
+    let cs = gui.active_cluster_state()?;
+    match view {
+        ActiveView::Pulse => pulse_health_level(gui),
+        ActiveView::PromQl if !cs.prometheus_alerts.is_empty() => Some(HealthLevel::Error),
+        ActiveView::Helm
+            if cs
+                .helm_releases
+                .iter()
+                .any(|r| r.status.eq_ignore_ascii_case("failed")) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::Sanitizer if cs.sanitizer_report.as_ref().is_some_and(|r| r.score < 60) => {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::Sanitizer if cs.sanitizer_report.as_ref().is_some_and(|r| r.score < 80) => {
+            Some(HealthLevel::Warning)
+        }
+        ActiveView::PolicyReports
+            if cs.policy_reports.as_ref().is_some_and(|p| p.fail_count > 0) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::AttackPaths
+            if cs
+                .attack_paths
+                .as_ref()
+                .is_some_and(|a| !a.chains.is_empty()) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::RuntimeSecurity
+            if cs
+                .runtime_security
+                .as_ref()
+                .is_some_and(|r| !r.alerts.is_empty()) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::PvcDisk
+            if cs
+                .pvc_disk_usage
+                .iter()
+                .any(|p| p.used_percent.is_some_and(|pct| pct >= 85.0)) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::Orphans
+            if cs
+                .orphan_report
+                .as_ref()
+                .is_some_and(|o| !o.entries.is_empty()) =>
+        {
+            Some(HealthLevel::Warning)
+        }
+        _ => None,
+    }
+}
+
+fn view_badge_text(gui: &crate::state::GuiState, view: ActiveView) -> Option<String> {
+    let cs = gui.active_cluster_state()?;
+    match view {
+        ActiveView::PromQl if !cs.prometheus_alerts.is_empty() => {
+            Some(cs.prometheus_alerts.len().to_string())
+        }
+        ActiveView::PolicyReports => cs
+            .policy_reports
+            .as_ref()
+            .filter(|p| p.fail_count > 0)
+            .map(|p| p.fail_count.to_string()),
+        ActiveView::AttackPaths => cs
+            .attack_paths
+            .as_ref()
+            .filter(|a| !a.chains.is_empty())
+            .map(|a| a.chains.len().to_string()),
+        ActiveView::Orphans => cs
+            .orphan_report
+            .as_ref()
+            .filter(|o| !o.entries.is_empty())
+            .map(|o| o.entries.len().to_string()),
+        ActiveView::PvcDisk => {
+            let high = cs
+                .pvc_disk_usage
+                .iter()
+                .filter(|p| p.used_percent.is_some_and(|pct| pct >= 85.0))
+                .count();
+            (high > 0).then(|| high.to_string())
+        }
+        ActiveView::AiPanel if !gui.ai_pending_proposals.is_empty() => {
+            Some(gui.ai_pending_proposals.len().to_string())
+        }
+        _ => None,
+    }
+}
+
+fn sidebar_domain_health(
+    gui: &crate::state::GuiState,
+    sec: SidebarSectionId,
+) -> Option<HealthLevel> {
+    let views: &[ActiveView] = match sec {
+        SidebarSectionId::DomainObserve => &[
+            ActiveView::Topology,
+            ActiveView::NodeTopology,
+            ActiveView::Heatmap,
+            ActiveView::XRay,
+            ActiveView::PromQl,
+            ActiveView::Timeline,
+        ],
+        SidebarSectionId::DomainDelivery => &[
+            ActiveView::Helm,
+            ActiveView::Pipelines,
+            ActiveView::TemplatesPreview,
+            ActiveView::GitOpsPr,
+        ],
+        SidebarSectionId::DomainSecurity => &[
+            ActiveView::Sanitizer,
+            ActiveView::Security,
+            ActiveView::PolicyReports,
+            ActiveView::AttackPaths,
+            ActiveView::RuntimeSecurity,
+            ActiveView::Rbac,
+            ActiveView::Reachability,
+            ActiveView::Upgrade,
+        ],
+        SidebarSectionId::DomainCapacity => &[
+            ActiveView::Capacity,
+            ActiveView::Orphans,
+            ActiveView::PvcDisk,
+        ],
+        SidebarSectionId::DomainPlatform => &[
+            ActiveView::Catalog,
+            ActiveView::Fleet,
+            ActiveView::Federation,
+            ActiveView::LocalClusters,
+            ActiveView::TeamSync,
+            ActiveView::AiPanel,
+        ],
+        _ => return None,
+    };
+    let mut worst = None;
+    for &v in views {
+        worst = merge_health_level(worst, view_health_level(gui, v));
+    }
+    if sec == SidebarSectionId::DomainPlatform && !gui.active_break_glass_states().is_empty() {
+        worst = Some(HealthLevel::Error);
+    }
+    worst
 }
 
 fn crd_matches_search(rk: &ResourceKindRef, domain: &str, query_lower: &str) -> bool {
@@ -2370,132 +3762,9 @@ fn crd_matches_search(rk: &ResourceKindRef, domain: &str, query_lower: &str) -> 
             .any(|s| s.to_ascii_lowercase().contains(query_lower))
 }
 
-fn sidebar_group_header(label: &str, theme: &ClustivoTheme) -> El {
-    text(label)
-        .font(theme.ty_overline)
-        .color(theme.kit.c.text_faint)
-        .px(8.0)
-        .pt(4.0)
-        .truncate()
-        .shrink()
-        .min_w(0.0)
-}
-
-fn sidebar_nav_item<S: GuiHost>(
-    key_id: &str,
-    label: &str,
-    badge: Option<String>,
-    active: bool,
-    has_open_tab: bool,
-    theme: &ClustivoTheme,
-    on_press: impl Fn(&mut S, &mut Tx) + 'static,
-) -> El {
-    sidebar_nav_item_with_danger(
-        key_id,
-        label,
-        badge,
-        None,
-        active,
-        has_open_tab,
-        theme,
-        on_press,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn sidebar_nav_item_with_danger<S: GuiHost>(
-    key_id: &str,
-    label: &str,
-    badge: Option<String>,
-    danger_unread: Option<usize>,
-    active: bool,
-    has_open_tab: bool,
-    theme: &ClustivoTheme,
-    on_press: impl Fn(&mut S, &mut Tx) + 'static,
-) -> El {
-    let k = &theme.kit;
-    let a11y_label = match danger_unread {
-        Some(n) if n > 0 => format!("{label} ({n})"),
-        _ => label.to_owned(),
-    };
-    let mut r = row()
-        .key(key_id.to_owned())
-        .role("button")
-        .label(a11y_label)
-        .w_full()
-        .min_w(0.0)
-        .px(8.0)
-        .py(if theme.dense { 4.0 } else { 6.0 })
-        .gap(6.0)
-        .center_y()
-        .radius(6.0)
-        .fill(if active {
-            k.c.layer_02
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if active {
-                k.c.border_base
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .on_press_tx(on_press);
-
-    if has_open_tab {
-        r = r.child(
-            el().size(5.0, 5.0)
-                .radius(3.0)
-                .fill(k.c.text_accent)
-                .a11y_hidden(),
-        );
-    }
-
-    r = r.child(
-        text(label)
-            .font(if active {
-                k.ty.small_medium
-            } else {
-                k.ty.small
-            })
-            .color(if active {
-                k.c.text_base
-            } else {
-                k.c.text_muted
-            })
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0),
-    );
-    if let Some(unread) = danger_unread
-        && unread > 0
-    {
-        r = r.child(
-            row()
-                .key("sidebar-error-logs-unread-badge")
-                .shrink_by(0.0)
-                .center_y()
-                .px(6.0)
-                .py(1.0)
-                .radius(999.0)
-                .fill(theme.k8s.failed.bg)
-                .border(1.0, theme.k8s.failed.border)
-                .child(
-                    text(unread.to_string())
-                        .font(theme.ty_mono_num)
-                        .color(theme.k8s.failed.fg),
-                ),
-        );
-    } else if let Some(b) = badge {
-        r = r.child(chip_pill(&b, theme));
-    }
-    r
-}
-
 /// Bottom Resizable Dock routing to Logs, Terminal, PortForwards, MinimizedDrawers, and Audit.
-fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+/// Hosted inside `SplitPane::vertical` (`clustivo-center-dock-split`) with `S / M / L / Max` presets.
+fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, center_split_h: f32) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -2507,8 +3776,8 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .w_full()
         .min_w(0.0)
         .px(10.0)
-        .py(5.0)
-        .gap(6.0)
+        .py(4.0)
+        .gap(5.0)
         .flex_wrap()
         .shrink()
         .center_y()
@@ -2569,50 +3838,98 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
     }
 
-    let cur_h = gui.bottom_dock_height;
-    tabs = tabs
-        .child(spacer())
-        .child(
-            Button::new("−")
-                .variant(ButtonVariant::Ghost)
+    // S / M / L / Max dock height presets + Pop-Out Logs modal trigger
+    tabs = tabs.child(spacer());
+    let presets: &[(BottomDockPreset, &str, &str)] = &[
+        (BottomDockPreset::Small, "S", "dock-preset-s"),
+        (BottomDockPreset::Medium, "M", "dock-preset-m"),
+        (BottomDockPreset::Large, "L", "dock-preset-l"),
+        (BottomDockPreset::Maximized, "Max", "dock-preset-max"),
+    ];
+    for &(preset, lbl, key_id) in presets {
+        let active = match preset {
+            BottomDockPreset::Maximized => gui.bottom_dock_maximized,
+            BottomDockPreset::Small => {
+                !gui.bottom_dock_maximized && (gui.bottom_dock_height - 200.0).abs() <= 24.0
+            }
+            BottomDockPreset::Medium => {
+                !gui.bottom_dock_maximized && (gui.bottom_dock_height - 320.0).abs() <= 36.0
+            }
+            BottomDockPreset::Large => !gui.bottom_dock_maximized && gui.bottom_dock_height > 360.0,
+        };
+        let vh = center_split_h;
+        let a11y = match preset {
+            BottomDockPreset::Maximized => tr(lang, "dock.maximize"),
+            _ => tr(lang, "dock.resize_handle_label"),
+        };
+        tabs = tabs.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResizeBottomDock(cur_h - 48.0));
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetBottomDockPreset {
+                            preset,
+                            viewport_height: vh,
+                        },
+                    );
                 })
                 .build(k)
-                .label(tr(lang, "a11y.zoom_out")),
-        )
-        .child(
-            Button::new("+")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ResizeBottomDock(cur_h + 48.0));
-                })
-                .build(k)
-                .label(tr(lang, "a11y.zoom_in")),
-        )
-        .child(
-            Button::new("×")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleBottomDock);
-                })
-                .build(k)
-                .key("bottom-dock-close-btn")
-                .label(tr(lang, "a11y.close_dock")),
+                .key(key_id)
+                .label(format!("{a11y} ({lbl})")),
         );
+    }
+
+    if gui.bottom_dock_tab == BottomDockTab::Logs {
+        tabs = tabs.child(
+            Button::new("⤢")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(tr(lang, "logs.pop_out_modal"))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleLogsModal);
+                })
+                .build(k)
+                .key("bottom-dock-popout-logs-btn")
+                .label(tr(lang, "logs.pop_out_modal")),
+        );
+    }
+
+    tabs = tabs.child(
+        Button::new("×")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleBottomDock);
+            })
+            .build(k)
+            .key("bottom-dock-close-btn")
+            .label(tr(lang, "a11y.close_dock")),
+    );
 
     let dock_body = match &gui.bottom_dock_tab {
-        BottomDockTab::Logs => crate::views::logs::render(ctx),
+        BottomDockTab::Logs => {
+            if gui.logs.presentation == LogsPresentationMode::Modal {
+                crate::views::logs::render_popped_out_placeholder(ctx)
+            } else {
+                crate::views::logs::render_with_mode(ctx, LogsRenderMode::Docked)
+            }
+        }
         BottomDockTab::Terminal => crate::views::terminal::render(ctx),
         BottomDockTab::PortForwards => crate::views::port_forward::render(ctx),
         BottomDockTab::MinimizedDrawer(id) => {
             if let Some(tab) = gui.minimized_drawers.iter().find(|d| &d.id == id) {
                 crate::views::inspector::render_minimized_dock_tab(ctx, tab)
+            } else if gui.logs.presentation == LogsPresentationMode::Modal {
+                crate::views::logs::render_popped_out_placeholder(ctx)
             } else {
-                crate::views::logs::render(ctx)
+                crate::views::logs::render_with_mode(ctx, LogsRenderMode::Docked)
             }
         }
         BottomDockTab::Audit => render_audit_dock(ctx),
@@ -2621,8 +3938,9 @@ fn render_bottom_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     col()
         .key("clustivo-bottom-dock")
         .w_full()
-        .h(gui.bottom_dock_height)
+        .h_full()
         .min_w(0.0)
+        .min_h(0.0)
         .fill(k.c.bg_base)
         .child(tabs)
         .child(h_divider(k.c.border_weak))
@@ -2807,25 +4125,36 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         UpdateState::Available(_) | UpdateState::StagedReady { .. }
     );
 
-    // F-19: Live Daemon status pill (`Daemon: Running (PID ...)` vs `Standalone`)
-    let daemon_label = if gui.daemon_status.running {
+    // F-19: Live Daemon status indicator: green dot `Daemon (PID N)` vs muted `Standalone`
+    let daemon_running = gui.daemon_status.running;
+    let daemon_label = if daemon_running {
         match gui.daemon_status.pid {
-            Some(pid) if pid > 0 => format!(
-                "{}: {} (PID {pid})",
-                tr(lang, "daemon.status_bar.running"),
-                tr(lang, "daemon.status.running")
-            ),
-            _ => format!(
-                "{}: {}",
-                tr(lang, "daemon.status_bar.running"),
-                tr(lang, "daemon.status.running")
-            ),
+            Some(pid) if pid > 0 => format!("Daemon (PID {pid})"),
+            _ => "Daemon".to_owned(),
         }
     } else {
         tr(lang, "daemon.status_bar.standalone").to_owned()
     };
+    let daemon_dot_col = if daemon_running {
+        theme.k8s.running.fg
+    } else {
+        k.c.text_faint
+    };
+    let daemon_display = daemon_label.clone();
     let daemon_btn = Button::new(daemon_label)
-        .variant(if gui.daemon_status.running {
+        .label_with(move |font, ink| {
+            row()
+                .gap(5.0)
+                .center_y()
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(daemon_dot_col)
+                        .a11y_hidden(),
+                )
+                .child(text(daemon_display).font(font).color(ink))
+        })
+        .variant(if daemon_running {
             ButtonVariant::Outline
         } else {
             ButtonVariant::Ghost
@@ -2833,7 +4162,7 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::RefreshDaemonStatus);
-            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
+            dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Settings));
         })
         .build(k)
         .key("status-daemon-pill-btn");
@@ -2863,11 +4192,19 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
         );
 
-    // F-20.8: Break-Glass live countdown pill in status bar (with 1-click Relock)
-    if let Some(bg) = gui.active_break_glass_states().first().copied() {
+    // F-20.8 / BUG-18: Active-cluster-aware Break-Glass live countdown pill in status bar
+    let all_bg = gui.active_break_glass_states();
+    if let Some(bg) = gui.active_break_glass_preferred() {
         let rem_secs = ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
         let time_str = format!("{:02}:{:02}", rem_secs / 60, rem_secs % 60);
-        let pill_label = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
+        let bg_name = gui.cluster_display_name(&bg.cluster_id);
+        let extra = if all_bg.len() > 1 {
+            format!(" +{}", all_bg.len() - 1)
+        } else {
+            String::new()
+        };
+        let base_pill = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
+        let pill_label = format!("{bg_name}: {base_pill}{extra}");
         let bg_cid = bg.cluster_id.clone();
         bar = bar.child(
             Button::new(pill_label)
@@ -3005,7 +4342,11 @@ fn localized_kind_nav_label(lang: Language, rk: &ResourceKindRef) -> &str {
 /// - `F-20.8` Break-Glass Production Unlock modal
 /// - `F-20.5` In-Place Pod Vertical Resize dry-run/apply modal
 /// - `F-23.6` Staging Traffic Intercept launcher modal
-fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) {
+fn mount_f20_f23_and_t4_modals<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    root_size: [f32; 2],
+    layer: &mut Vec<El>,
+) {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -3093,13 +4434,15 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
         );
     }
 
-    // 2. T4-61 `+ New Manifest` Launcher
+    // 2. T4-61 `+ New Manifest` Launcher (`BUG-P2-19`: API dimming & Read-Only guard)
     if gui.new_manifest_open {
+        let ro_active = gui.is_read_only(gui.active_cluster.as_ref());
         let mut tpl_list = col().w_full().min_w(0.0).gap(4.0);
         tpl_list = tpl_list.child(
             Button::new("Blank YAML Manifest")
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
+                .disabled(ro_active)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::StartBlankManifest);
                 })
@@ -3108,15 +4451,22 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
         );
         for tpl in &gui.yaml_templates {
             let yaml_body = tpl.yaml.clone();
+            let suffix = if tpl.supported_in_cluster {
+                ""
+            } else {
+                " (API N/A)"
+            };
             tpl_list = tpl_list.child(
-                Button::new(format!("{} — {}", tpl.name, tpl.kind))
+                Button::new(format!("{} — {}{suffix}", tpl.name, tpl.kind))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
+                    .disabled(ro_active)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::CloseNewManifestLauncher);
                         dispatch(s, tx, GuiAction::InsertYamlTemplate(yaml_body.clone()));
                     })
-                    .build(k),
+                    .build(k)
+                    .opacity(if tpl.supported_in_cluster { 1.0 } else { 0.45 }),
             );
         }
         let dialog = k.elevate(
@@ -3462,7 +4812,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
         );
     }
 
-    // 5. F-20.5 In-Place Pod Vertical Resize Modal
+    // 5. F-20.5 In-Place Pod Vertical Resize Modal (`BUG-13`: container picker, live defaults, diff & preview gate)
     if gui.pod_resize_modal.open {
         let pod_label = gui
             .pod_resize_modal
@@ -3477,12 +4827,44 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .map(|k| &k.cluster_id)
                 .or(gui.active_cluster.as_ref()),
         );
+        let preview_ready = gui
+            .pod_resize_modal
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.supported);
         let resize_unsupported = gui
             .pod_resize_modal
             .preview
             .as_ref()
             .is_some_and(|p| !p.supported);
-        let apply_disabled = pod_ro || resize_unsupported || gui.pod_resize_modal.loading;
+        // BUG-13: Require Dry-Run Preview (`preview_ready`) before enabling Apply.
+        let apply_disabled = pod_ro || !preview_ready || gui.pod_resize_modal.loading;
+
+        let mut container_row = row()
+            .key("pod-resize-container-picker")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        for (idx, c) in gui.pod_resize_modal.available_containers.iter().enumerate() {
+            let selected = idx == gui.pod_resize_modal.selected_container_idx;
+            container_row = container_row.child(
+                Button::new(c.container_name.clone())
+                    .variant(if selected {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectPodResizeContainer(idx));
+                    })
+                    .build(k)
+                    .key(format!("pod-resize-container-{idx}")),
+            );
+        }
 
         let cpu_req = TextInput::new(&gui.widgets.pod_resize_cpu_req_edit)
             .placeholder("200m")
@@ -3527,15 +4909,18 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 tr(lang, "resize.policy_no_restart"),
                 p.no_restart_containers.len()
             ),
-            None => tr(lang, "resize.dry_run_preview").to_owned(),
+            None => format!(
+                "{} (required before Apply)",
+                tr(lang, "resize.dry_run_preview")
+            ),
         };
 
         let mut resize_col = col()
             .key("pod-resize-modal")
             .role("dialog")
             .label(tr(lang, "resize.dialog_title"))
-            .w(500.0)
-            .max_h(560.0)
+            .w(540.0)
+            .max_h(620.0)
             .padding(14.0)
             .gap(8.0)
             .radius(10.0)
@@ -3548,7 +4933,11 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                     .wrap()
                     .w_full()
                     .min_w(0.0),
-            )
+            );
+        if !gui.pod_resize_modal.available_containers.is_empty() {
+            resize_col = resize_col.child(container_row);
+        }
+        resize_col = resize_col
             .child(cpu_req)
             .child(cpu_lim)
             .child(mem_req)
@@ -3558,6 +4947,8 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                     .font(k.ty.small)
                     .color(if resize_unsupported {
                         theme.k8s.failed.fg
+                    } else if preview_ready {
+                        theme.k8s.running.fg
                     } else {
                         k.c.text_muted
                     })
@@ -3565,6 +4956,36 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                     .w_full()
                     .min_w(0.0),
             );
+
+        if let Some(p) = &gui.pod_resize_modal.preview
+            && p.supported
+            && (!p.before_yaml.trim().is_empty() || !p.after_yaml.trim().is_empty())
+        {
+            let mut diff_lines = Vec::new();
+            for line in p.before_yaml.lines() {
+                diff_lines.push(format!("- {line}"));
+            }
+            for line in p.after_yaml.lines() {
+                diff_lines.push(format!("+ {line}"));
+            }
+            let diff_body = diff_lines.join("\n");
+            resize_col = resize_col.child(
+                col()
+                    .key("pod-resize-preview-diff")
+                    .w_full()
+                    .max_h(140.0)
+                    .min_w(0.0)
+                    .padding(6.0)
+                    .radius(6.0)
+                    .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_weak)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(CodeView::new(&diff_body).language("diff").build(k))
+                    .scroll_bar(k),
+            );
+        }
 
         if let Some(st) = &gui.pod_resize_modal.status {
             let phase = st.status_resize.as_deref().unwrap_or("Applied");
@@ -3772,6 +5193,27 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                     .min_w(120.0),
             );
 
+        let local_cmd_in = TextInput::new(&gui.widgets.intercept_local_command_edit)
+            .placeholder("cargo run --bin api  (required for MirrorD)")
+            .label("Local Command")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_local_command_edit)
+            .build(k)
+            .key("intercept-local-command-input")
+            .w_full();
+        let container_in = TextInput::new(&gui.widgets.intercept_container_edit)
+            .placeholder("Container (optional)")
+            .label("Target Container")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_container_edit)
+            .build(k)
+            .key("intercept-container-input")
+            .w_full();
+        let queue_split_in = TextInput::new(&gui.widgets.intercept_queue_split_edit)
+            .placeholder("Queue Split (queue_id=header:val, comma-separated)")
+            .label(tr(lang, "intercept.queue_split"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_queue_split_edit)
+            .build(k)
+            .key("intercept-queue-split-input")
+            .w_full();
         let header_in = TextInput::new(&gui.widgets.intercept_header_edit)
             .placeholder("X-Dev-User: alice")
             .label(tr(lang, "intercept.header_filter"))
@@ -3839,19 +5281,35 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
             );
         }
 
+        if let Some(err) = &gui.traffic_intercept_modal.validation_error {
+            modal_body = modal_body.child(
+                col()
+                    .key("traffic-intercept-validation-error")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(theme.k8s.failed.bg)
+                    .border(1.0, theme.k8s.failed.border)
+                    .child(
+                        text(err.clone())
+                            .font(k.ty.small_medium)
+                            .color(theme.k8s.failed.fg)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+
         modal_body = modal_body
+            .child(local_cmd_in)
+            .child(container_in)
             .child(ports_row)
             .child(header_in)
             .child(path_in)
+            .child(queue_split_in)
             .child(bpf_in)
-            .child(
-                text(tr(lang, "intercept.queue_split"))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
-            )
             .child(confirm_in);
 
         if let Some(prev) = &gui.traffic_intercept_modal.preview {
@@ -3985,6 +5443,182 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .h_full()
                 .center()
                 .padding(16.0)
+                .child(dialog),
+        );
+    }
+
+    // 7. Wave 1B Pop-Out Pod Logs Modal (`logs-modal`, zero stream reconnects, explicit `.h(...)` + `.modal(true, ...)` AFTER `k.elevate(...)`)
+    if gui.logs.presentation == LogsPresentationMode::Modal {
+        let modal_w = (root_size[0] - 64.0).clamp(640.0, 1240.0);
+        let modal_h = (root_size[1] - 64.0).clamp(440.0, 820.0);
+        let dialog = k
+            .elevate(
+                col()
+                    .key("logs-modal")
+                    .role("dialog")
+                    .label(tr(lang, "nav.logs"))
+                    .w(modal_w)
+                    .h(modal_h)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .radius(10.0)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_strong)
+                    .clip_soft(0.0)
+                    .child(crate::views::logs::render_with_mode(
+                        ctx,
+                        LogsRenderMode::Modal,
+                    )),
+                &k.elevation.overlay,
+            )
+            .modal(true, |s: &mut S| {
+                let g = s.gui_mut();
+                g.logs.presentation = LogsPresentationMode::Docked;
+                g.bottom_dock_open = true;
+                g.bottom_dock_tab = BottomDockTab::Logs;
+                g.bump_revision();
+            })
+            .modal_click_outside(true);
+
+        layer.push(
+            el().key("logs-modal-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetLogsPresentation(LogsPresentationMode::Docked),
+                    );
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(24.0)
+                .child(dialog),
+        );
+    }
+
+    // 8. Wave 1B Inspector Wide Modal (`inspector-wide-modal`, explicit `.h(...)` + `.modal(true, ...)` AFTER `k.elevate(...)`)
+    if gui.inspector.open && gui.inspector.presentation == InspectorPresentationMode::WideModal {
+        let modal_w = (root_size[0] - 64.0).clamp(680.0, 1180.0);
+        let modal_h = (root_size[1] - 64.0).clamp(460.0, 820.0);
+        let wide_header = row()
+            .key("inspector-wide-modal-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .fill(k.c.bg_deep)
+            .child(
+                text(
+                    gui.inspector
+                        .key
+                        .as_ref()
+                        .map(|k_ref| format!("{} / {}", k_ref.kind.kind, k_ref.name))
+                        .unwrap_or_else(|| tr(lang, "inspector.new_manifest_draft").to_owned()),
+                )
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+            )
+            .child(
+                Button::new(format!("⤡ {}", tr(lang, "inspector.dock_side")))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SetInspectorPresentation(
+                                InspectorPresentationMode::SideDrawer,
+                            ),
+                        );
+                    })
+                    .build(k)
+                    .key("inspector-wide-dock-side-btn")
+                    .label(tr(lang, "inspector.dock_side")),
+            )
+            .child(
+                Button::new("×")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::CloseInspector);
+                    })
+                    .build(k)
+                    .key("inspector-wide-close-btn")
+                    .label(tr(lang, "a11y.close_inspector")),
+            );
+
+        let dialog = k
+            .elevate(
+                col()
+                    .key("inspector-wide-modal")
+                    .role("dialog")
+                    .label(tr(lang, "inspector.expand_modal"))
+                    .w(modal_w)
+                    .h(modal_h)
+                    .min_w(0.0)
+                    .min_h(0.0)
+                    .radius(10.0)
+                    .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_strong)
+                    .clip_soft(0.0)
+                    .child(wide_header)
+                    .child(h_divider(k.c.border_weak))
+                    .child(
+                        col()
+                            .w_full()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .min_h(0.0)
+                            .child(crate::views::inspector::render(ctx)),
+                    ),
+                &k.elevation.overlay,
+            )
+            .modal(true, |s: &mut S| {
+                let g = s.gui_mut();
+                g.inspector.presentation = InspectorPresentationMode::SideDrawer;
+                g.widgets.inspector_pane.set_open(g.inspector.open);
+                g.bump_revision();
+            })
+            .modal_click_outside(true);
+
+        layer.push(
+            el().key("inspector-wide-modal-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(k.c.bg_deep.alpha(0.55))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetInspectorPresentation(InspectorPresentationMode::SideDrawer),
+                    );
+                })
+                .a11y_hidden(),
+        );
+        layer.push(
+            col()
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .center()
+                .padding(24.0)
                 .child(dialog),
         );
     }

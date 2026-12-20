@@ -132,14 +132,60 @@ pub async fn run_trivy_cli_scan(
     trivy_binary: Option<&Path>,
     now_epoch_ms: i64,
 ) -> Result<SecurityReportSummary, AppError> {
+    run_trivy_cli_scan_with_mode(
+        cluster_id,
+        target_image,
+        manifest_yaml,
+        include_sbom,
+        false,
+        trivy_binary,
+        now_epoch_ms,
+    )
+    .await
+}
+
+/// Runs a local `trivy` CLI scan supporting `CveOnly` (`!include_sbom && !skip_cve`),
+/// `Both` (`include_sbom && !skip_cve`), and `SbomOnly` (`skip_cve == true`, `BUG-13`).
+pub async fn run_trivy_cli_scan_with_mode(
+    cluster_id: &ClusterId,
+    target_image: Option<&str>,
+    manifest_yaml: Option<&str>,
+    include_sbom: bool,
+    skip_cve: bool,
+    trivy_binary: Option<&Path>,
+    now_epoch_ms: i64,
+) -> Result<SecurityReportSummary, AppError> {
     let bin = trivy_binary
         .map(Path::as_os_str)
         .unwrap_or_else(|| std::ffi::OsStr::new("trivy"));
 
     let mut temp_file_path = None;
-    let (args, report_kind, resource_name, image_opt) = if let Some(img) =
-        target_image.map(str::trim).filter(|s| !s.is_empty())
-    {
+    let (args, report_kind, resource_name, image_opt) = if skip_cve {
+        let Some(img) = target_image.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Err(AppError::validation(
+                "SBOM-only Trivy scan requires a non-empty `target_image`",
+            ));
+        };
+        if img.starts_with('-') || img.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(AppError::validation(format!(
+                "invalid Trivy target image `{img}`: must not start with `-` or contain whitespace/control characters"
+            )));
+        }
+        let args = vec![
+            "image".to_owned(),
+            "--format".to_owned(),
+            "cyclonedx".to_owned(),
+            "--quiet".to_owned(),
+            "--".to_owned(),
+            img.to_owned(),
+        ];
+        (
+            args,
+            SecurityReportKind::SbomReport,
+            img.to_owned(),
+            Some(img.to_owned()),
+        )
+    } else if let Some(img) = target_image.map(str::trim).filter(|s| !s.is_empty()) {
         if img.starts_with('-') || img.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(AppError::validation(format!(
                 "invalid Trivy target image `{img}`: must not start with `-` or contain whitespace/control characters"
@@ -275,9 +321,10 @@ pub async fn run_trivy_cli_scan(
     )?;
 
     // T3-21: Always preserve real CVE findings from the primary JSON scan; when `include_sbom`
-    // is requested on an image scan, run a secondary CycloneDX SBOM pass and attach its
-    // component count without wiping `critical`/`high`/`items`.
+    // is requested on an image scan (and not already `skip_cve` SBOM-only), run a secondary
+    // CycloneDX SBOM pass and attach its component count without wiping `critical`/`high`/`items`.
     if include_sbom
+        && !skip_cve
         && let Some(img) = image_opt.as_deref()
         && summary.sbom_component_count.is_none()
     {

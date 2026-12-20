@@ -630,6 +630,93 @@ enum WebhookHttpReadStatus {
     Incomplete,
     Complete(usize),
     TooLarge,
+    Malformed,
+}
+
+enum ChunkedDecodeStatus {
+    Incomplete,
+    Complete { decoded: Vec<u8>, consumed: usize },
+    TooLarge,
+    Malformed,
+}
+
+fn has_chunked_transfer_encoding(headers: &str) -> bool {
+    headers.lines().skip(1).any(|line| {
+        let Some((k, v)) = line.split_once(':') else {
+            return false;
+        };
+        k.trim().eq_ignore_ascii_case("transfer-encoding")
+            && v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("chunked"))
+    })
+}
+
+/// Incrementally decodes an HTTP/1.1 `Transfer-Encoding: chunked` body with a strict decoded byte
+/// ceiling (`MAX_FALCO_WEBHOOK_BODY_BYTES`, `BUG-P5-25`).
+fn decode_http_chunked_body(raw: &[u8], max_decoded_bytes: usize) -> ChunkedDecodeStatus {
+    let mut decoded = Vec::new();
+    let mut pos = 0_usize;
+
+    loop {
+        let rest = &raw[pos..];
+        let Some(crlf) = rest.windows(2).position(|w| w == b"\r\n") else {
+            // Bound chunk-size header line against slowloris abuse.
+            return if rest.len() > 4096 {
+                ChunkedDecodeStatus::TooLarge
+            } else {
+                ChunkedDecodeStatus::Incomplete
+            };
+        };
+
+        let Ok(size_line) = std::str::from_utf8(&rest[..crlf]) else {
+            return ChunkedDecodeStatus::Malformed;
+        };
+        let hex_part = size_line.split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return ChunkedDecodeStatus::Malformed;
+        }
+        let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
+            return ChunkedDecodeStatus::TooLarge;
+        };
+        pos = pos.saturating_add(crlf + 2);
+
+        if chunk_len == 0 {
+            // Terminating chunk: consume optional trailers until `\r\n` (or immediate `\r\n`).
+            let trailer_rest = &raw[pos..];
+            if trailer_rest.starts_with(b"\r\n") {
+                return ChunkedDecodeStatus::Complete {
+                    decoded,
+                    consumed: pos + 2,
+                };
+            }
+            if let Some(end_trailers) = trailer_rest.windows(4).position(|w| w == b"\r\n\r\n") {
+                return ChunkedDecodeStatus::Complete {
+                    decoded,
+                    consumed: pos + end_trailers + 4,
+                };
+            }
+            return if trailer_rest.len() > MAX_FALCO_WEBHOOK_HEADER_BYTES {
+                ChunkedDecodeStatus::TooLarge
+            } else {
+                ChunkedDecodeStatus::Incomplete
+            };
+        }
+
+        if decoded.len().saturating_add(chunk_len) > max_decoded_bytes {
+            return ChunkedDecodeStatus::TooLarge;
+        }
+
+        let needed = chunk_len.saturating_add(2);
+        if raw.len().saturating_sub(pos) < needed {
+            return ChunkedDecodeStatus::Incomplete;
+        }
+        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
+            return ChunkedDecodeStatus::Malformed;
+        }
+
+        decoded.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos = pos.saturating_add(needed);
+    }
 }
 
 fn inspect_webhook_http_buffer(buf: &[u8]) -> WebhookHttpReadStatus {
@@ -648,6 +735,18 @@ fn inspect_webhook_http_buffer(buf: &[u8]) -> WebhookHttpReadStatus {
         return WebhookHttpReadStatus::Complete(header_end);
     };
 
+    let body_start = header_end + 4;
+    if has_chunked_transfer_encoding(headers) {
+        return match decode_http_chunked_body(&buf[body_start..], MAX_FALCO_WEBHOOK_BODY_BYTES) {
+            ChunkedDecodeStatus::Complete { consumed, .. } => {
+                WebhookHttpReadStatus::Complete(body_start + consumed)
+            }
+            ChunkedDecodeStatus::Incomplete => WebhookHttpReadStatus::Incomplete,
+            ChunkedDecodeStatus::TooLarge => WebhookHttpReadStatus::TooLarge,
+            ChunkedDecodeStatus::Malformed => WebhookHttpReadStatus::Malformed,
+        };
+    }
+
     let content_len = headers.lines().skip(1).find_map(|line| {
         let (k, v) = line.split_once(':')?;
         if k.trim().eq_ignore_ascii_case("content-length") {
@@ -661,7 +760,6 @@ fn inspect_webhook_http_buffer(buf: &[u8]) -> WebhookHttpReadStatus {
         if len > MAX_FALCO_WEBHOOK_BODY_BYTES {
             return WebhookHttpReadStatus::TooLarge;
         }
-        let body_start = header_end + 4;
         let received_body = buf.len().saturating_sub(body_start);
         if received_body > MAX_FALCO_WEBHOOK_BODY_BYTES {
             return WebhookHttpReadStatus::TooLarge;
@@ -672,7 +770,6 @@ fn inspect_webhook_http_buffer(buf: &[u8]) -> WebhookHttpReadStatus {
         return WebhookHttpReadStatus::Incomplete;
     }
 
-    let body_start = header_end + 4;
     let received_body = buf.len().saturating_sub(body_start);
     if received_body > MAX_FALCO_WEBHOOK_BODY_BYTES {
         return WebhookHttpReadStatus::TooLarge;
@@ -735,6 +832,7 @@ async fn handle_webhook_connection(
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     let mut too_large = false;
+    let mut malformed = false;
     let mut exact_end: Option<usize> = None;
 
     let read_outcome = tokio::select! {
@@ -754,6 +852,10 @@ async fn handle_webhook_connection(
                     }
                     WebhookHttpReadStatus::TooLarge => {
                         too_large = true;
+                        break;
+                    }
+                    WebhookHttpReadStatus::Malformed => {
+                        malformed = true;
                         break;
                     }
                     WebhookHttpReadStatus::Incomplete => {}
@@ -784,6 +886,18 @@ async fn handle_webhook_connection(
             &mut stream,
             "413 Payload Too Large",
             "{\"error\":\"Falco webhook payload exceeds 256 KiB limit\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    }
+
+    if malformed {
+        write_http_json_cancellable(
+            &mut stream,
+            "400 Bad Request",
+            "{\"error\":\"malformed chunked HTTP body\"}",
             io_timeout,
             &cancel,
         )
@@ -886,7 +1000,38 @@ async fn handle_webhook_connection(
 
     let body_start = header_end + 4;
     let body_end = exact_end.unwrap_or(buf.len()).min(buf.len());
-    let body_bytes = &buf[body_start..body_end];
+    let decoded_chunked: Option<Vec<u8>> = if has_chunked_transfer_encoding(&header_text) {
+        match decode_http_chunked_body(&buf[body_start..body_end], MAX_FALCO_WEBHOOK_BODY_BYTES) {
+            ChunkedDecodeStatus::Complete { decoded, .. } => Some(decoded),
+            ChunkedDecodeStatus::TooLarge => {
+                write_http_json_cancellable(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "{\"error\":\"Falco webhook payload exceeds 256 KiB limit\"}",
+                    io_timeout,
+                    &cancel,
+                )
+                .await;
+                return Ok(());
+            }
+            ChunkedDecodeStatus::Malformed | ChunkedDecodeStatus::Incomplete => {
+                write_http_json_cancellable(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"error\":\"malformed or incomplete chunked HTTP body\"}",
+                    io_timeout,
+                    &cancel,
+                )
+                .await;
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
+    let body_bytes: &[u8] = decoded_chunked
+        .as_deref()
+        .unwrap_or(&buf[body_start..body_end]);
     if body_bytes.len() > MAX_FALCO_WEBHOOK_BODY_BYTES {
         write_http_json_cancellable(
             &mut stream,

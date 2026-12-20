@@ -127,7 +127,14 @@ fn configure_windows_kube_exec_no_window() {
 /// Runs single-threaded platform environment bootstrap before any runtime or thread starts.
 fn configure_platform_startup_env() {
     #[cfg(target_os = "macos")]
-    hydrate_macos_process_path_before_runtime();
+    {
+        // Spawned daemon children already inherit the parent GUI's hydrated login-shell `PATH`;
+        // skipping a redundant 2s `/bin/zsh -lc` probe avoids burning the daemon readiness budget
+        // on macOS machines with slow `.zshrc` startup scripts.
+        if !clustivo_platform::is_daemon_child_env_set() {
+            hydrate_macos_process_path_before_runtime();
+        }
+    }
     #[cfg(windows)]
     configure_windows_kube_exec_no_window();
 }
@@ -200,6 +207,8 @@ fn init_tracing(
 
     let opened_file = if stderr_only {
         None
+    } else if frontend == "daemon" {
+        paths.and_then(|p| try_open_log_file(&p.clustivo_daemon_log_file()))
     } else {
         paths.and_then(|p| try_open_log_file(&p.clustivo_log_file()))
     };

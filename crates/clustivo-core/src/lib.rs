@@ -96,8 +96,9 @@ pub use presets::{
 pub use real::RealCoreBackend;
 pub use real_helpers::{
     apply_watch_batch_to_snapshot, catalog_for_config, compute_used_by_refs,
-    format_resource_export, format_rfc3339_utc, redact_helm_release_detail,
-    redact_snapshot_for_storage,
+    decoded_secret_entries_to_event_fields, format_resource_export, format_rfc3339_utc,
+    redact_helm_release_detail, redact_snapshot_for_storage,
+    secret_entries_to_base64_updates_and_removals, strip_leading_rfc3339_timestamp,
 };
 pub use runtime_sec::{
     DEFAULT_FALCO_WEBHOOK_IO_TIMEOUT, FALCO_WEBHOOK_BIND_ADDR, FalcoWebhookReceiver,
@@ -110,6 +111,7 @@ pub use safety::{
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,
     parse_trivy_cli_json, parse_trivy_operator_crd, run_trivy_cli_scan,
+    run_trivy_cli_scan_with_mode,
 };
 pub use team_sync::{
     TEAM_SPACE_PAYLOAD_SCHEMA_VERSION, apply_team_payload_locally, build_sanitized_team_payload,
@@ -128,10 +130,11 @@ pub use traffic_intercept::{
 pub use updater::{
     ConditionalReleaseFetch, UpdateEngine, UpdateInstallPlan, build_active_sessions_warning,
     build_active_sessions_warning_with_dirty, check_github_release_cached_with,
-    evaluate_macos_signing_warning, host_dist_target_triple, inspect_macos_signing_warning_with,
-    interpret_github_http_response, is_newer_version, parse_github_releases_json_for_channel,
-    plan_update_install, resolve_update_target_binary, select_bundle_asset, select_checksum_url,
-    select_minisig_url, sha256_file, strip_release_install_boilerplate, strip_v_prefix,
+    evaluate_macos_signing_warning, extract_url_basename, host_dist_target_triple,
+    inspect_macos_signing_warning_with, interpret_github_http_response, is_newer_version,
+    parse_github_releases_json_for_channel, plan_update_install, resolve_update_target_binary,
+    resolve_updater_proxy_url, select_bundle_asset, select_checksum_url, select_minisig_url,
+    sha256_file, strip_release_install_boilerplate, strip_v_prefix,
 };
 pub use wasm_abi::{
     CLUSTIVO_WASM_ABI_VERSION, LoadedWasmExtension, MAX_WASM_ABI_DESCRIPTOR_BYTES,
@@ -178,6 +181,10 @@ pub trait DaemonControl: Send + Sync {
     fn daemon_pid(&self) -> Option<u32>;
 }
 
+/// Thread-safe callback invoked for asynchronous background push events (live Falco webhook
+/// alerts, Break-Glass auto-relock, detached port-forward transitions) (`BUG-P5-23`).
+pub type BackgroundEventObserver = Arc<dyn Fn(&CoreEvent) + Send + Sync>;
+
 /// UI-agnostic async execution contract implemented by [`RealCoreBackend`], [`MockCoreBackend`],
 /// and [`daemon::DaemonCoreBackend`].
 #[async_trait]
@@ -216,4 +223,9 @@ pub trait CoreBackend: Send + Sync {
     fn daemon_control(&self) -> Option<Arc<dyn DaemonControl>> {
         None
     }
+
+    /// Registers an optional event observer callback for asynchronous background push events
+    /// (such as live Falco webhook alerts and Break-Glass auto-relock notifications) when running
+    /// in standalone desktop mode (`BUG-P5-23`).
+    fn set_background_event_observer(&self, _observer: Option<BackgroundEventObserver>) {}
 }

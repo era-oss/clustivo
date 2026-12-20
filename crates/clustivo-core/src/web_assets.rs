@@ -336,8 +336,22 @@ pub const APP_JS: &str = r#"(() => {
         const parts = buf.split("\n\n");
         buf = parts.pop() || "";
         for (const frame of parts) {
-          if (frame.startsWith("data:")) {
-            $("log-output").textContent += frame.slice(5).trim() + "\n";
+          const trimmed = frame.trim();
+          if (!trimmed || trimmed.startsWith(":")) continue;
+          if (trimmed.startsWith("data:")) {
+            const raw = trimmed.slice(5).trim();
+            let line = raw;
+            try {
+              const obj = JSON.parse(raw);
+              if (obj && typeof obj === "object" && typeof obj.text === "string") {
+                const ts = obj.timestamp ? "[" + String(obj.timestamp) + "] " : "";
+                const ctr = obj.container ? "[" + String(obj.container) + "] " : "";
+                line = ts + ctr + obj.text;
+              }
+            } catch (_) {
+              line = raw;
+            }
+            $("log-output").textContent += line + "\n";
           }
         }
       }

@@ -2004,18 +2004,37 @@ impl CoreBackend for MockCoreBackend {
                         ))
                     })?;
                     let mut decoded = BTreeMap::new();
+                    let mut raw_base64 = BTreeMap::new();
+                    let mut binary_keys = Vec::new();
                     for (k, v) in encoded {
-                        let text = b64_decode(v)
-                            .ok()
-                            .and_then(|bytes| String::from_utf8(bytes).ok())
-                            .unwrap_or_else(|| v.clone());
-                        decoded.insert(k.clone(), text);
+                        raw_base64.insert(k.clone(), v.clone());
+                        match b64_decode(v) {
+                            Ok(bytes) => match String::from_utf8(bytes) {
+                                Ok(text) => {
+                                    decoded.insert(k.clone(), text);
+                                }
+                                Err(err) => {
+                                    let len = err.into_bytes().len();
+                                    binary_keys.push(k.clone());
+                                    decoded.insert(k.clone(), format!("<binary:{len} bytes>"));
+                                }
+                            },
+                            Err(_) => {
+                                decoded.insert(k.clone(), v.clone());
+                            }
+                        }
                     }
-                    decoded
+                    (decoded, raw_base64, binary_keys)
                 };
+                let (decoded_keys, raw_base64, binary_keys) = decoded_keys;
                 drop(
                     events
-                        .send(CoreEvent::SecretRevealed { key, decoded_keys })
+                        .send(CoreEvent::SecretRevealed {
+                            key,
+                            decoded_keys,
+                            raw_base64,
+                            binary_keys,
+                        })
                         .await,
                 );
                 Ok(())
@@ -2759,6 +2778,9 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::SavePortForwardPreset(spec) => {
                 self.mock_save_port_forward_preset(spec, &events).await
             }
+            CoreCommand::DeletePortForwardPreset { id } => {
+                self.mock_delete_port_forward_preset(id, &events).await
+            }
             CoreCommand::LoadSavedPortForwards => self.mock_load_saved_port_forwards(&events).await,
             CoreCommand::RunHttpBenchmark(spec) => {
                 self.mock_run_http_benchmark(spec, &events).await
@@ -2907,6 +2929,10 @@ impl CoreBackend for MockCoreBackend {
 
             // --- Observability, Upgrade, Security, Policy, OpenAPI, Templates & FinOps ---
             CoreCommand::RunPromQlQuery(spec) => self.mock_run_promql_query(spec, &events).await,
+            CoreCommand::LoadPromQlSnippets => self.mock_load_promql_snippets(&events).await,
+            CoreCommand::SavePromQlSnippets { snippets } => {
+                self.mock_save_promql_snippets(snippets, &events).await
+            }
             CoreCommand::ListPrometheusAlerts { cluster_id } => {
                 self.mock_list_prometheus_alerts(cluster_id, &events).await
             }
@@ -2959,13 +2985,20 @@ impl CoreBackend for MockCoreBackend {
                 cluster_id,
                 target_image,
                 include_sbom,
+                skip_cve,
                 ..
             } => {
-                self.mock_security_reports(cluster_id, target_image, include_sbom, &events)
-                    .await
+                self.mock_security_reports(
+                    cluster_id,
+                    target_image,
+                    include_sbom,
+                    skip_cve,
+                    &events,
+                )
+                .await
             }
             CoreCommand::ListSecurityReports { cluster_id, .. } => {
-                self.mock_security_reports(cluster_id, None, false, &events)
+                self.mock_security_reports(cluster_id, None, false, false, &events)
                     .await
             }
             CoreCommand::RunCustomPolicyPack {
@@ -3053,8 +3086,11 @@ impl CoreBackend for MockCoreBackend {
                 )
                 .await
             }
-            CoreCommand::ApproveAiAction { proposal_id } => {
-                self.mock_approve_ai_action(proposal_id, &events, cancel)
+            CoreCommand::ApproveAiAction {
+                proposal_id,
+                confirmation_name,
+            } => {
+                self.mock_approve_ai_action(proposal_id, confirmation_name, &events, cancel)
                     .await
             }
             CoreCommand::DenyAiAction { proposal_id } => {
@@ -3063,6 +3099,9 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::StartMcpServer => self.mock_start_mcp_server(&events).await,
             CoreCommand::StopMcpServer => self.mock_stop_mcp_server(&events).await,
             CoreCommand::McpServerStatus => self.mock_mcp_server_status(&events).await,
+            CoreCommand::GetEphemeralAuthToken { service } => {
+                self.mock_get_ephemeral_auth_token(service, &events).await
+            }
 
             // --- Auto-Updater (F-17 Mock Flow) ---
             CoreCommand::CheckForUpdates { force } => {
@@ -3310,6 +3349,14 @@ impl CoreBackend for MockCoreBackend {
                 self.mock_save_keymaps(bindings, &events).await
             }
             CoreCommand::LoadKeymaps => self.mock_load_keymaps(&events).await,
+            CoreCommand::LoadAliases => self.mock_load_aliases(&events).await,
+            CoreCommand::SaveAliases {
+                aliases,
+                cluster_aliases,
+            } => {
+                self.mock_save_aliases(aliases, cluster_aliases, &events)
+                    .await
+            }
             CoreCommand::FetchTrafficOverlay {
                 cluster_id,
                 namespace,
@@ -3725,8 +3772,12 @@ impl CoreBackend for MockCoreBackend {
                 self.mock_stop_runtime_security_stream(cluster_id, &events)
                     .await
             }
-            CoreCommand::StartFalcoWebhookReceiver { port, auth_token } => {
-                self.mock_start_falco_webhook_receiver(port, auth_token, &events)
+            CoreCommand::StartFalcoWebhookReceiver {
+                port,
+                auth_token,
+                cluster_id,
+            } => {
+                self.mock_start_falco_webhook_receiver(port, auth_token, cluster_id, &events)
                     .await
             }
             CoreCommand::StopFalcoWebhookReceiver => {

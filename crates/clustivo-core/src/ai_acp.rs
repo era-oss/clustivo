@@ -205,6 +205,19 @@ impl AiApprovalStore {
         self.insert_at(entry, Instant::now())
     }
 
+    /// Peeks at a non-expired pending proposal without removing it from the store so failed
+    /// `SafetyGuard` or confirmation checks never destroy the proposal (`BUG-19`).
+    #[must_use]
+    pub fn get(&self, proposal_id: &str) -> Option<PendingAiProposal> {
+        let now = Instant::now();
+        self.pending.read().ok().and_then(|guard| {
+            guard
+                .get(proposal_id)
+                .filter(|stored| !self.is_expired(stored.inserted_at, now))
+                .map(|stored| stored.entry.clone())
+        })
+    }
+
     /// Removes and returns a non-expired pending proposal for execution after explicit human
     /// approval.
     pub fn take(&self, proposal_id: &str) -> Option<PendingAiProposal> {
@@ -514,62 +527,16 @@ async fn run_ai_prompt_inner(
         snapshot,
     );
 
-    // Try configured HTTP backend (Ollama or BYOK OpenAI-compatible) if endpoint_url is set.
-    let provider_text = match ai_config.provider {
-        AiProviderKind::Ollama => {
-            let base = ai_config
-                .endpoint_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("http://127.0.0.1:11434");
-            let model = ai_config.model.as_deref().unwrap_or("llama3.2");
-            call_ollama_generate(base, model, &safe_prompt, &safe_context).await
-        }
-        AiProviderKind::OpenAiCompatible => {
-            if let Some(ref endpoint) = ai_config.endpoint_url
-                && !endpoint.trim().is_empty()
-            {
-                let api_key = preloaded_api_key;
-                let model = ai_config.model.as_deref().unwrap_or("gpt-4o-mini");
-                call_openai_compatible(
-                    endpoint,
-                    model,
-                    api_key.as_deref(),
-                    ai_config.allow_insecure_http,
-                    &safe_prompt,
-                    &safe_context,
-                )
-                .await
-            } else {
-                Err(AppError::config(
-                    "BYOK AI provider requires `ai_config.endpoint_url`",
-                ))
-            }
-        }
-        AiProviderKind::Anthropic => {
-            let endpoint = ai_config
-                .endpoint_url
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("https://api.anthropic.com");
-            let model = ai_config
-                .model
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("claude-3-5-sonnet-latest");
-            call_anthropic_messages(
-                endpoint,
-                model,
-                preloaded_api_key.as_deref(),
-                ai_config.allow_insecure_http,
-                &safe_prompt,
-                &safe_context,
-            )
-            .await
-        }
-        AiProviderKind::AcpCli => {
+    // Route explicitly by selected `agent_id` first (`BUG-20`):
+    // - `"byok-http"` always dispatches to the configured HTTP provider (OpenAI-compatible /
+    //   Anthropic / Ollama), even when `ai_config.provider` is still `AcpCli`.
+    // - Known local ACP CLI IDs (`claude`/`codex`/`gemini`/`opencode`/`aider`) always dispatch
+    //   to `call_local_acp_cli`, even when `ai_config.provider` is set to an HTTP provider.
+    let trimmed_agent = agent_id.trim();
+    let provider_text = match trimmed_agent {
+        "claude" | "codex" | "gemini" | "opencode" | "aider" => {
             call_local_acp_cli(
-                agent_id,
+                trimmed_agent,
                 ai_config.model.as_deref(),
                 &safe_prompt,
                 &safe_context,
@@ -577,6 +544,138 @@ async fn run_ai_prompt_inner(
             )
             .await
         }
+        "byok-http" => match ai_config.provider {
+            AiProviderKind::Anthropic => {
+                let endpoint = ai_config
+                    .endpoint_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("https://api.anthropic.com");
+                let model = ai_config
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .unwrap_or("claude-3-5-sonnet-latest");
+                call_anthropic_messages(
+                    endpoint,
+                    model,
+                    preloaded_api_key.as_deref(),
+                    ai_config.allow_insecure_http,
+                    &safe_prompt,
+                    &safe_context,
+                )
+                .await
+            }
+            AiProviderKind::Ollama => {
+                let base = ai_config
+                    .endpoint_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("http://127.0.0.1:11434");
+                let model = ai_config
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .unwrap_or("llama3.2");
+                call_ollama_generate(base, model, &safe_prompt, &safe_context).await
+            }
+            AiProviderKind::OpenAiCompatible | AiProviderKind::AcpCli => {
+                if let Some(ref endpoint) = ai_config.endpoint_url
+                    && !endpoint.trim().is_empty()
+                {
+                    let api_key = preloaded_api_key;
+                    let model = ai_config
+                        .model
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+                        .unwrap_or("gpt-4o-mini");
+                    call_openai_compatible(
+                        endpoint,
+                        model,
+                        api_key.as_deref(),
+                        ai_config.allow_insecure_http,
+                        &safe_prompt,
+                        &safe_context,
+                    )
+                    .await
+                } else {
+                    Err(AppError::config(
+                        "BYOK AI provider requires `ai_config.endpoint_url`",
+                    ))
+                }
+            }
+        },
+        _ => match ai_config.provider {
+            AiProviderKind::Ollama => {
+                let base = ai_config
+                    .endpoint_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("http://127.0.0.1:11434");
+                let model = ai_config
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .unwrap_or("llama3.2");
+                call_ollama_generate(base, model, &safe_prompt, &safe_context).await
+            }
+            AiProviderKind::OpenAiCompatible => {
+                if let Some(ref endpoint) = ai_config.endpoint_url
+                    && !endpoint.trim().is_empty()
+                {
+                    let api_key = preloaded_api_key;
+                    let model = ai_config
+                        .model
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+                        .unwrap_or("gpt-4o-mini");
+                    call_openai_compatible(
+                        endpoint,
+                        model,
+                        api_key.as_deref(),
+                        ai_config.allow_insecure_http,
+                        &safe_prompt,
+                        &safe_context,
+                    )
+                    .await
+                } else {
+                    Err(AppError::config(
+                        "BYOK AI provider requires `ai_config.endpoint_url`",
+                    ))
+                }
+            }
+            AiProviderKind::Anthropic => {
+                let endpoint = ai_config
+                    .endpoint_url
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("https://api.anthropic.com");
+                let model = ai_config
+                    .model
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("default"))
+                    .unwrap_or("claude-3-5-sonnet-latest");
+                call_anthropic_messages(
+                    endpoint,
+                    model,
+                    preloaded_api_key.as_deref(),
+                    ai_config.allow_insecure_http,
+                    &safe_prompt,
+                    &safe_context,
+                )
+                .await
+            }
+            AiProviderKind::AcpCli => {
+                call_local_acp_cli(
+                    trimmed_agent,
+                    ai_config.model.as_deref(),
+                    &safe_prompt,
+                    &safe_context,
+                    scoped_kubeconfig,
+                )
+                .await
+            }
+        },
     };
 
     let response_text = match provider_text {
@@ -809,38 +908,85 @@ async fn call_anthropic_messages(
     Ok(text)
 }
 
-/// Maps each supported local AI CLI binary to its non-interactive invocation argv (`T3-25`).
+/// Maps each supported local AI CLI binary to its non-interactive invocation argv (`T3-25`, `BUG-20`).
 ///
 /// Full diagnostic context is always delivered over `stdin` rather than process `argv`.
+/// When `model` is `Some(m)` (non-empty and not `"default"`), passes `--model <m>` (or `run <m>`
+/// for Ollama) after rejecting option injection / whitespace / control characters.
 pub fn build_acp_cli_args(agent_id: &str, model: Option<&str>) -> Result<Vec<String>, AppError> {
-    match agent_id {
-        "claude" => Ok(vec!["--print".to_owned()]),
-        "codex" => Ok(vec!["exec".to_owned(), "-".to_owned()]),
-        "gemini" => Ok(vec![
-            "-p".to_owned(),
-            "Analyze the Kubernetes troubleshooting context on stdin without mutating the cluster."
-                .to_owned(),
-        ]),
-        "ollama" => {
-            let mdl = model
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .unwrap_or("llama3.2");
+    let clean_model = match model
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
+    {
+        Some(mdl) => {
             if mdl.starts_with('-') || mdl.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(AppError::validation(format!(
-                    "invalid Ollama model name `{mdl}`"
+                    "invalid AI model name `{mdl}`"
                 )));
             }
-            Ok(vec!["run".to_owned(), mdl.to_owned()])
+            Some(mdl.to_owned())
         }
-        "opencode" => Ok(vec!["run".to_owned()]),
-        "aider" => Ok(vec![
-            "--no-auto-commits".to_owned(),
-            "--yes".to_owned(),
-            "--message".to_owned(),
-            "Analyze the Kubernetes troubleshooting context on stdin and propose read-only recommendations."
-                .to_owned(),
-        ]),
+        None => None,
+    };
+
+    match agent_id {
+        "claude" => {
+            let mut args = vec!["--print".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            Ok(args)
+        }
+        "codex" => {
+            let mut args = vec!["exec".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            args.push("-".to_owned());
+            Ok(args)
+        }
+        "gemini" => {
+            let mut args = Vec::new();
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            args.push("-p".to_owned());
+            args.push(
+                "Analyze the Kubernetes troubleshooting context on stdin without mutating the cluster."
+                    .to_owned(),
+            );
+            Ok(args)
+        }
+        "ollama" => {
+            let mdl = clean_model.unwrap_or_else(|| "llama3.2".to_owned());
+            Ok(vec!["run".to_owned(), mdl])
+        }
+        "opencode" => {
+            let mut args = vec!["run".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            Ok(args)
+        }
+        "aider" => {
+            let mut args = Vec::new();
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            args.extend([
+                "--no-auto-commits".to_owned(),
+                "--yes".to_owned(),
+                "--message".to_owned(),
+                "Analyze the Kubernetes troubleshooting context on stdin and propose read-only recommendations."
+                    .to_owned(),
+            ]);
+            Ok(args)
+        }
         other => Err(AppError::validation(format!(
             "unknown ACP agent `{other}`; refusing to spawn arbitrary binary"
         ))),

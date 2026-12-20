@@ -1493,6 +1493,7 @@ async fn handle_web_connection(
             &segments[3],
             &segments[5],
             &segments[6],
+            &req.query,
             io_timeout,
             &cancel,
         )
@@ -2111,12 +2112,14 @@ async fn route_api_json(
     ("404 Not Found", json!({ "error": "endpoint not found" }))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_sse_pod_logs(
     stream: &mut WebStream,
     ctx: &Arc<WebRequestContext>,
     cluster_raw: &str,
     ns: &str,
     pod: &str,
+    query: &BTreeMap<String, String>,
     io_timeout: Duration,
     cancel: &CancellationToken,
 ) -> Result<(), std::io::Error> {
@@ -2159,6 +2162,28 @@ async fn handle_sse_pod_logs(
     write_all_bounded(stream, sse_head.as_bytes(), io_timeout, cancel).await?;
     flush_bounded(stream, io_timeout, cancel).await?;
 
+    let parse_bool_query = |key: &str, default_val: bool| -> bool {
+        query
+            .get(key)
+            .map(|v| match v.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "yes" | "on" => true,
+                "0" | "false" | "no" | "off" => false,
+                _ => default_val,
+            })
+            .unwrap_or(default_val)
+    };
+    let follow = parse_bool_query("follow", true);
+    let previous = parse_bool_query("previous", false);
+    let container = query
+        .get("container")
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let tail_lines = query
+        .get("tail")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|n| n.clamp(1, 10_000))
+        .unwrap_or(200);
+
     let stream_id = LogStreamId::new(format!(
         "web-sse-{}",
         WEB_STREAM_SEQ.fetch_add(1, Ordering::Relaxed)
@@ -2169,12 +2194,12 @@ async fn handle_sse_pod_logs(
         namespace: ns.to_owned(),
         target: LogTarget::Pod {
             name: pod.to_owned(),
-            container: None,
+            container,
         },
-        follow: false,
-        previous: false,
+        follow,
+        previous,
         timestamps: true,
-        tail_lines: Some(200),
+        tail_lines: Some(tail_lines),
         since_seconds: None,
         max_concurrent_streams: 4,
         include_init_containers: false,
@@ -2195,6 +2220,10 @@ async fn handle_sse_pod_logs(
 
     let deadline = tokio::time::sleep(WEB_SSE_MAX_DURATION);
     tokio::pin!(deadline);
+    let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so heartbeats fire after 15s of inactivity.
+    keepalive.tick().await;
 
     'sse: loop {
         tokio::select! {
@@ -2220,6 +2249,13 @@ async fn handle_sse_pod_logs(
                     if flush_bounded(stream, io_timeout, cancel).await.is_err() {
                         break 'sse;
                     }
+                }
+            }
+            _ = keepalive.tick() => {
+                if write_all_bounded(stream, b": keepalive\n\n", io_timeout, cancel).await.is_err()
+                    || flush_bounded(stream, io_timeout, cancel).await.is_err()
+                {
+                    break 'sse;
                 }
             }
         }

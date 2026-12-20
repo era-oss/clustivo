@@ -1,10 +1,7 @@
-//! Stern-Style Multi-Pod Streaming Logs Dock view (`F-07.1` – `F-07.3`):
-//! - Color-coded pod/container badges, ANSI SGR spans, severity filters, rollout-watching toggle
-//! - Include & Exclude regex filter inputs + relative `since` picker (`5m`, `15m`, `1h`, `24h`)
-//! - Click-to-inspect Pretty-Printed JSON Log Side Drawer (`F-07.2`)
-//! - Real Copy Raw Lines Only button & atomic File Save export (`F-07.3`)
-
-use std::sync::atomic::{AtomicUsize, Ordering};
+//! Stern-Style Multi-Pod Streaming Logs Dock & Pop-Out Modal view (`F-07.1` – `F-07.3`):
+//! - Clean 2-row toolbar: Target badge + Container selector + Init Containers + Follow/Timestamps/Previous/Tail/Since + Pop-Out Modal (`⤢`) / Dock to Bottom (`⤓`) + Max on Row 1
+//! - Include search + mode + collapsible Exclude + live Severity count pills + Wrap/Copy/Export/Clear on Row 2
+//! - Color-coded pod/container badges, ANSI SGR spans, rollout-watching toggle, click-to-inspect JSON Side Drawer
 
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{LogLine, LogSeverity};
@@ -13,11 +10,17 @@ use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, LogSearchMode, format_utc_hms, parse_log_timestamp_epoch_ms};
+use crate::state::{
+    GuiAction, LogSearchMode, LogsPresentationMode, format_utc_hms, parse_log_timestamp_epoch_ms,
+};
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
 
-/// Active tail display cap (`200`, `1_000`, or `5_000`), applied AFTER filtering all 5,000 lines (`T4-25`, `T4-56`).
-static LOG_TAIL_LIMIT: AtomicUsize = AtomicUsize::new(200);
+/// Rendering context for the shared multi-mode Log Viewer (`inspector-and-logs-ux-redesign.md` §3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogsRenderMode {
+    Docked,
+    Modal,
+}
 
 fn sgr_rgb(rgb: [u8; 3]) -> Color {
     Color {
@@ -29,6 +32,53 @@ fn sgr_rgb(rgb: [u8; 3]) -> Color {
 }
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    render_with_mode(ctx, LogsRenderMode::Docked)
+}
+
+/// Lightweight placeholder rendered in the Bottom Dock's `Logs` tab while `logs-modal` is popped
+/// out, ensuring zero duplicate `logs-dock-view` / `TextEdit` widget keys.
+pub fn render_popped_out_placeholder<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    col()
+        .key("logs-dock-popped-out-placeholder")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .center()
+        .gap(8.0)
+        .padding(16.0)
+        .child(
+            text(tr(lang, "logs.popped_out_notice"))
+                .font(theme.ty_section)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            Button::new(format!("⤓ {}", tr(lang, "logs.dock_to_bottom")))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetLogsPresentation(LogsPresentationMode::Docked),
+                    );
+                })
+                .build(k)
+                .key("logs-placeholder-dock-back-btn")
+                .label(tr(lang, "logs.dock_to_bottom")),
+        )
+}
+
+/// Renders the full streaming log viewer either inside the resizable Bottom Dock (`Docked`)
+/// or inside the wide Pop-Out Log Modal (`Modal`) with zero stream reconnects.
+pub fn render_with_mode<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, mode: LogsRenderMode) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
@@ -36,55 +86,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let dispatch = ctx.dispatch;
     let logs = &gui.logs;
 
-    let search = TextInput::new(&gui.widgets.log_search_edit)
-        .placeholder(match logs.search_mode {
-            LogSearchMode::Substring => "Include (substr)…",
-            LogSearchMode::Regex => "Include (/regex/)…",
-            LogSearchMode::Fuzzy => "Include (fuzzy)…",
-        })
-        .label("Log Include Filter")
-        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.log_search_edit)
-        .on_change(move |s: &mut S, tx: &mut Tx| {
-            let val = s.gui().widgets.log_search_edit.text.clone();
-            dispatch(s, tx, GuiAction::SetLogSearch(val));
-        })
-        .build(k)
-        .w(140.0);
+    let is_streaming = logs.active_stream_id.is_some();
+    let is_workload_target = logs
+        .last_stream_key
+        .as_ref()
+        .is_some_and(|k_ref| k_ref.kind.kind != "Pod");
+    let active_tail_limit = logs.tail_limit.clamp(50, 5_000);
 
-    let exclude = TextInput::new(&gui.widgets.log_exclude_edit)
-        .placeholder(tr(lang, "logs.exclude_regex"))
-        .label("Log Exclude Filter")
-        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.log_exclude_edit)
-        .on_change(move |s: &mut S, tx: &mut Tx| {
-            let val = s.gui().widgets.log_exclude_edit.text.clone();
-            dispatch(s, tx, GuiAction::SetLogExclude(val));
-        })
-        .build(k)
-        .key("logs-exclude-input")
-        .w(130.0);
+    // Precompute live severity counts across buffered lines for Row 2 pills
+    let mut err_count = 0usize;
+    let mut warn_count = 0usize;
+    for line in &logs.lines {
+        match line.severity {
+            LogSeverity::Error | LogSeverity::Fatal => err_count += 1,
+            LogSeverity::Warn => warn_count += 1,
+            _ => {}
+        }
+    }
 
-    let mut toolbar = row()
+    // =========================================================================
+    // Row 1: Target Badge + Container Picker + Init Containers + Stream Controls + Mode Switch
+    // =========================================================================
+    let target_title = if logs.target_label.is_empty() {
+        tr(lang, "nav.logs").to_owned()
+    } else {
+        logs.target_label.clone()
+    };
+
+    let mut row1 = row()
+        .key("logs-toolbar-row1")
         .w_full()
         .min_w(0.0)
         .px(10.0)
-        .py(6.0)
+        .py(5.0)
         .gap(5.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .fill(k.c.layer_01)
-        .child(
-            text(if logs.target_label.is_empty() {
-                tr(lang, "nav.logs").to_owned()
-            } else {
-                format!("Logs: {}", logs.target_label)
-            })
+        .fill(k.c.layer_01);
+
+    if is_streaming {
+        row1 = row1.child(
+            el().size(7.0, 7.0)
+                .radius(3.5)
+                .fill(theme.k8s.running.fg)
+                .a11y_hidden(),
+        );
+    }
+
+    row1 = row1.child(
+        text(target_title)
             .font(theme.ty_section)
             .color(k.c.text_base)
             .truncate()
             .shrink()
-            .min_w(0.0),
-        );
+            .min_w(0.0)
+            .max_w(240.0),
+    );
 
     if logs.total_matching_pods > 0 {
         let cap = tr_fmt(
@@ -95,116 +153,74 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ("total", &logs.total_matching_pods.to_string()),
             ],
         );
-        toolbar = toolbar.child(chip_pill(&cap, theme));
+        row1 = row1.child(chip_pill(&cap, theme));
     }
 
-    // Severity filter pills
-    let sev_buttons = [
-        (None, "All"),
-        (Some(LogSeverity::Error), "ERROR"),
-        (Some(LogSeverity::Warn), "WARN"),
-        (Some(LogSeverity::Info), "INFO"),
-    ];
-    for (sev, label) in sev_buttons {
-        let active = logs.severity_filter == sev;
-        toolbar = toolbar.child(
-            Button::new(label)
-                .variant(if active {
-                    if sev == Some(LogSeverity::Error) {
-                        ButtonVariant::Danger
+    // Container selector cycling All -> each Pod container (`BUG-P2-06` / `§3.4`)
+    if !logs.available_containers.is_empty() {
+        let current_label = match &logs.selected_container {
+            None => tr(lang, "logs.all_containers").to_owned(),
+            Some(sel) => {
+                if let Some(opt) = logs.available_containers.iter().find(|c| &c.name == sel) {
+                    if opt.is_sidecar {
+                        format!("{} [sidecar]", opt.name)
+                    } else if opt.is_init {
+                        format!("{} [init]", opt.name)
                     } else {
-                        ButtonVariant::Submit
+                        opt.name.clone()
                     }
                 } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetLogSeverityFilter(sev));
-                })
-                .build(k),
-        );
-    }
-
-    // Relative `since` picker (`All`, `5m`, `15m`, `1h`, `24h`)
-    let since_opts: &[(Option<i64>, &str)] = &[
-        (None, "Since:All"),
-        (Some(300), "5m"),
-        (Some(900), "15m"),
-        (Some(3600), "1h"),
-        (Some(86400), "24h"),
-    ];
-    for (secs, label) in since_opts {
-        let active = logs.since_seconds == *secs;
-        let val = *secs;
-        toolbar = toolbar.child(
-            Button::new(*label)
-                .variant(if active {
-                    ButtonVariant::Outline
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetLogSinceSeconds(val));
-                })
-                .build(k),
-        );
-    }
-
-    // Tail window selector (`Tail: 200 / 1k / 5k`) applied AFTER full-buffer filtering (`T4-25`, `T4-56`)
-    let active_tail_limit = LOG_TAIL_LIMIT.load(Ordering::Relaxed);
-    let tail_opts: &[(usize, &str)] = &[(200, "Tail:200"), (1_000, "1k"), (5_000, "5k")];
-    for &(limit, label) in tail_opts {
-        let active = active_tail_limit == limit;
-        toolbar = toolbar.child(
-            Button::new(label)
-                .variant(if active {
+                    sel.clone()
+                }
+            }
+        };
+        let mut cycle_list: Vec<Option<String>> = vec![None];
+        for opt in &logs.available_containers {
+            cycle_list.push(Some(opt.name.clone()));
+        }
+        let next_container = cycle_list
+            .iter()
+            .position(|c| c == &logs.selected_container)
+            .map(|idx| cycle_list[(idx + 1) % cycle_list.len()].clone())
+            .unwrap_or(None);
+        row1 = row1.child(
+            Button::new(format!("{current_label} ▾"))
+                .variant(if logs.selected_container.is_some() {
                     ButtonVariant::Submit
                 } else {
-                    ButtonVariant::Ghost
+                    ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    LOG_TAIL_LIMIT.store(limit, Ordering::Relaxed);
-                    s.gui_mut().bump_revision();
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetLogContainer(next_container.clone()));
                 })
                 .build(k)
-                .key(format!("logs-tail-{limit}")),
+                .key("logs-container-select-btn"),
         );
     }
 
-    toolbar = toolbar
-        .child(spacer())
-        .child(search)
-        .child(exclude)
-        .child(
-            Button::new(logs.search_mode.label())
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::CycleLogSearchMode);
-                })
-                .build(k),
-        )
-        .child(
-            Button::new(if logs.watch_rollout {
-                "Rollout ●"
-            } else {
-                "Rollout"
-            })
-            .variant(if logs.watch_rollout {
-                ButtonVariant::Outline
-            } else {
-                ButtonVariant::Ghost
-            })
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleLogWatchRollout);
-            })
-            .build(k)
-            .key("logs-watch-rollout-btn"),
-        )
+    // Init Containers toggle (`BUG-P2-06`)
+    row1 = row1.child(
+        Button::new(if logs.include_init_containers {
+            format!("{} ●", tr(lang, "logs.init_containers"))
+        } else {
+            tr(lang, "logs.init_containers").to_owned()
+        })
+        .variant(if logs.include_init_containers {
+            ButtonVariant::Outline
+        } else {
+            ButtonVariant::Ghost
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleLogInitContainers);
+        })
+        .build(k)
+        .key("logs-init-containers-btn"),
+    );
+
+    // Follow, Timestamps, Previous
+    row1 = row1
         .child(
             Button::new(if logs.follow {
                 format!("{} ●", tr(lang, "logs.follow"))
@@ -224,15 +240,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .key("logs-follow-btn"),
         )
         .child(
-            Button::new("Stop")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .disabled(logs.active_stream_id.is_none())
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::StopLogStream);
+            Button::new(tr(lang, "logs.timestamps"))
+                .variant(if logs.timestamps {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
                 })
-                .build(k)
-                .key("logs-stop-stream-btn"),
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleLogTimestamps);
+                })
+                .build(k),
         )
         .child(
             Button::new(tr(lang, "logs.previous"))
@@ -246,20 +264,300 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::ToggleLogPrevious);
                 })
                 .build(k),
-        )
-        .child(
-            Button::new(tr(lang, "logs.timestamps"))
-                .variant(if logs.timestamps {
-                    ButtonVariant::Outline
+        );
+
+    // Tail window selector (`Tail: 200 / 1k / 5k`) backed by `LogDockState::tail_limit` (`BUG-P2-12`)
+    let tail_opts: &[(usize, &str)] = &[(200, "Tail:200"), (1_000, "1k"), (5_000, "5k")];
+    for &(limit, label) in tail_opts {
+        let active = active_tail_limit == limit;
+        row1 = row1.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
                 } else {
                     ButtonVariant::Ghost
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleLogTimestamps);
+                    dispatch(s, tx, GuiAction::SetLogTailLimit(limit));
+                })
+                .build(k)
+                .key(format!("logs-tail-{limit}")),
+        );
+    }
+
+    // Compact `Since` cycle (`Since:All`, `5m`, `15m`, `1h`, `24h`)
+    let since_opts: &[(Option<i64>, &str)] = &[
+        (None, "Since:All"),
+        (Some(300), "Since:5m"),
+        (Some(900), "Since:15m"),
+        (Some(3600), "Since:1h"),
+        (Some(86400), "Since:24h"),
+    ];
+    let cur_since_idx = since_opts
+        .iter()
+        .position(|(secs, _)| *secs == logs.since_seconds)
+        .unwrap_or(0);
+    let since_label = since_opts[cur_since_idx].1;
+    let next_since = since_opts[(cur_since_idx + 1) % since_opts.len()].0;
+    row1 = row1.child(
+        Button::new(format!("{since_label} ▾"))
+            .variant(if logs.since_seconds.is_some() {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetLogSinceSeconds(next_since));
+            })
+            .build(k)
+            .key("logs-since-cycle-btn"),
+    );
+
+    if is_workload_target || logs.last_stream_key.is_none() {
+        row1 = row1.child(
+            Button::new(if logs.watch_rollout {
+                "Rollout ●"
+            } else {
+                "Rollout"
+            })
+            .variant(if logs.watch_rollout {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleLogWatchRollout);
+            })
+            .build(k)
+            .key("logs-watch-rollout-btn"),
+        );
+    }
+
+    row1 = row1.child(spacer()).child(
+        Button::new("Stop")
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .disabled(!is_streaming)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::StopLogStream);
+            })
+            .build(k)
+            .key("logs-stop-stream-btn"),
+    );
+
+    match mode {
+        LogsRenderMode::Docked => {
+            row1 = row1
+                .child(
+                    Button::new(format!("⤢ {}", tr(lang, "logs.pop_out_modal")))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetLogsPresentation(LogsPresentationMode::Modal),
+                            );
+                        })
+                        .build(k)
+                        .key("logs-pop-out-modal-btn")
+                        .label(tr(lang, "logs.pop_out_modal")),
+                )
+                .child(
+                    Button::new(if gui.bottom_dock_maximized {
+                        format!("▼ {}", tr(lang, "dock.restore"))
+                    } else {
+                        format!("▲ {}", tr(lang, "dock.maximize"))
+                    })
+                    .variant(if gui.bottom_dock_maximized {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleBottomDockMaximize);
+                    })
+                    .build(k)
+                    .key("logs-dock-max-btn")
+                    .label(if gui.bottom_dock_maximized {
+                        tr(lang, "dock.restore")
+                    } else {
+                        tr(lang, "dock.maximize")
+                    }),
+                );
+        }
+        LogsRenderMode::Modal => {
+            row1 = row1
+                .child(
+                    Button::new(format!("⤓ {}", tr(lang, "logs.dock_to_bottom")))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetLogsPresentation(LogsPresentationMode::Docked),
+                            );
+                        })
+                        .build(k)
+                        .key("logs-dock-to-bottom-btn")
+                        .label(tr(lang, "logs.dock_to_bottom")),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetLogsPresentation(LogsPresentationMode::Docked),
+                            );
+                        })
+                        .build(k)
+                        .key("logs-modal-close-btn")
+                        .label(tr(lang, "a11y.close_dialog")),
+                );
+        }
+    }
+
+    // =========================================================================
+    // Row 2: Include Search + Mode + Collapsible Exclude + Severity Pills + Wrap/Copy/Export/Clear
+    // =========================================================================
+    let search = TextInput::new(&gui.widgets.log_search_edit)
+        .placeholder(match logs.search_mode {
+            LogSearchMode::Substring => "Include (substr)…",
+            LogSearchMode::Regex => "Include (/regex/)…",
+            LogSearchMode::Fuzzy => "Include (fuzzy)…",
+        })
+        .label("Log Include Filter")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.log_search_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.log_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetLogSearch(val));
+        })
+        .build(k)
+        .key("logs-include-input")
+        .grow(1.0)
+        .min_w(130.0)
+        .max_w(300.0);
+
+    let exclude_visible = logs.exclude_bar_open || !logs.exclude_query.is_empty();
+    let mut row2 = row()
+        .key("logs-toolbar-row2")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(4.0)
+        .gap(5.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.bg_deep)
+        .child(search)
+        .child(
+            Button::new(logs.search_mode.label())
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CycleLogSearchMode);
                 })
                 .build(k),
         )
+        .child(
+            Button::new(if exclude_visible {
+                format!("− {}", tr(lang, "logs.exclude_toggle"))
+            } else {
+                format!("+ {}", tr(lang, "logs.exclude_toggle"))
+            })
+            .variant(if exclude_visible {
+                ButtonVariant::Outline
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleLogExcludeBar);
+            })
+            .build(k)
+            .key("logs-exclude-toggle-btn"),
+        );
+
+    if exclude_visible {
+        let exclude = TextInput::new(&gui.widgets.log_exclude_edit)
+            .placeholder(tr(lang, "logs.exclude_regex"))
+            .label("Log Exclude Filter")
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.log_exclude_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                let val = s.gui().widgets.log_exclude_edit.text.clone();
+                dispatch(s, tx, GuiAction::SetLogExclude(val));
+            })
+            .build(k)
+            .key("logs-exclude-input")
+            .w(140.0);
+        row2 = row2.child(exclude);
+    }
+
+    // Severity filter pills with live counts
+    let err_label = if err_count > 0 {
+        format!("ERROR ({err_count})")
+    } else {
+        "ERROR".to_owned()
+    };
+    let warn_label = if warn_count > 0 {
+        format!("WARN ({warn_count})")
+    } else {
+        "WARN".to_owned()
+    };
+    let sev_buttons: [(Option<LogSeverity>, String); 4] = [
+        (None, "All".to_owned()),
+        (Some(LogSeverity::Error), err_label),
+        (Some(LogSeverity::Warn), warn_label),
+        (Some(LogSeverity::Info), "INFO".to_owned()),
+    ];
+    for (sev, label) in sev_buttons {
+        let active = logs.severity_filter == sev;
+        row2 = row2.child(
+            Button::new(label)
+                .variant(if active {
+                    if sev == Some(LogSeverity::Error) {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    }
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetLogSeverityFilter(sev));
+                })
+                .build(k),
+        );
+    }
+
+    let include_matcher = CompiledLogFilter::compile(&logs.search_query, logs.search_mode, true);
+    let exclude_matcher =
+        CompiledLogFilter::compile(&logs.exclude_query, LogSearchMode::Regex, true);
+    let mut regex_errors: Vec<String> = Vec::new();
+    if let Err(err) = &include_matcher {
+        regex_errors.push(format!("Include regex: {err}"));
+    }
+    if let Err(err) = &exclude_matcher {
+        regex_errors.push(format!("Exclude regex: {err}"));
+    }
+    if !regex_errors.is_empty() {
+        row2 = row2.child(
+            status_pill("Invalid regex", theme.k8s.failed, theme).key("logs-invalid-regex-badge"),
+        );
+    }
+
+    row2 = row2
+        .child(spacer())
         .child(
             Button::new(tr(lang, "logs.wrap"))
                 .variant(if logs.wrap {
@@ -292,23 +590,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .build(k)
                 .key("logs-export-file-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "logs.clear"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(logs.lines.is_empty())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearLogBuffer);
+                })
+                .build(k)
+                .key("logs-clear-btn"),
         );
 
-    let include_matcher = CompiledLogFilter::compile(&logs.search_query, logs.search_mode, true);
-    let exclude_matcher =
-        CompiledLogFilter::compile(&logs.exclude_query, LogSearchMode::Regex, true);
-    let mut regex_errors: Vec<String> = Vec::new();
-    if let Err(err) = &include_matcher {
-        regex_errors.push(format!("Include regex: {err}"));
-    }
-    if let Err(err) = &exclude_matcher {
-        regex_errors.push(format!("Exclude regex: {err}"));
-    }
-    if !regex_errors.is_empty() {
-        toolbar = toolbar.child(
-            status_pill("Invalid regex", theme.k8s.failed, theme).key("logs-invalid-regex-badge"),
-        );
-    }
+    let toolbar = col()
+        .w_full()
+        .min_w(0.0)
+        .child(row1)
+        .child(h_divider(k.c.border_muted))
+        .child(row2);
 
     let cursor_ms = gui.synced_time_cursor_ms;
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
@@ -590,7 +890,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         1_000 => "1k",
         _ => "200",
     };
-    let footer = row()
+    let mut footer = row()
         .w_full()
         .min_w(0.0)
         .px(10.0)
@@ -617,6 +917,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             },
             theme,
         ));
+    if mode == LogsRenderMode::Modal {
+        footer = footer.child(chip_pill("Esc: Dock to Bottom", theme));
+    }
 
     let mut root = col()
         .key("logs-dock-view")

@@ -452,3 +452,162 @@ fn round4_a11y_labels_and_vietnamese_uppercase_and_unique_keys_audit() {
         );
     });
 }
+
+#[test]
+fn wave1b_sidebar_above_fold_logs_modal_inspector_wide_modal_and_global_scope_audit() {
+    run_on_large_stack(|| {
+        // 1. Sidebar Phase 1+2 above-the-fold guarantee at BOTH 1280x800 and 960x620 (EN & VI):
+        // Cluster Overview, Pods, Deployments, Services, Nodes ALL fit above the fold without scroll.
+        for viewport in [(1280.0, 800.0), (960.0, 620.0)] {
+            for lang in [clustivo_types::Language::En, clustivo_types::Language::Vi] {
+                let mut state = build_mock_preview_state("workloads");
+                state.config.language = lang;
+                let mut rt = Runtime::new(state, view_gui, viewport, Env::new(true, 1.0));
+                rt.frame(0.0);
+                rt.settle_all();
+                rt.frame(0.0);
+                let els = rt.elements();
+                let footer_y = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("sidebar-error-logs-footer"))
+                    .expect("sidebar-error-logs-footer present")
+                    .rect[1];
+                for key in [
+                    "nav-view-Pulse",
+                    "nav-kind--pods",
+                    "nav-kind-apps-deployments",
+                    "nav-kind--services",
+                    "nav-kind--nodes",
+                ] {
+                    let el = els
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| {
+                            panic!("missing sidebar key `{key}` at {viewport:?} {lang:?}")
+                        });
+                    let bottom_y = el.rect[1] + el.rect[3];
+                    assert!(
+                        bottom_y <= footer_y + 2.0,
+                        "sidebar item `{key}` bottom ({bottom_y:.1}) overflows above-the-fold footer ({footer_y:.1}) at {viewport:?} {lang:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. Pop-Out Logs Modal mounts inside viewport with zero duplicate `logs-view` keys
+        // (bottom dock displays lightweight placeholder while popped out).
+        let mut logs_state = build_mock_preview_state("workloads");
+        logs_state.bottom_dock_open = true;
+        logs_state.bottom_dock_tab = clustivo_gui::state::BottomDockTab::Logs;
+        logs_state.logs.presentation = clustivo_gui::LogsPresentationMode::Modal;
+        let mut rt_logs = Runtime::new(logs_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_logs.frame(0.0);
+        rt_logs.settle_all();
+        rt_logs.frame(0.0);
+        let logs_els = rt_logs.elements();
+        let logs_modal_el = logs_els
+            .iter()
+            .find(|e| e.key.as_deref() == Some("logs-modal"))
+            .expect("logs-modal must be mounted when LogsPresentationMode::Modal");
+        assert!(
+            logs_modal_el.rect[2] >= 600.0 && logs_modal_el.rect[3] >= 400.0,
+            "logs-modal must have explicit non-zero dimensions, got {:?}",
+            logs_modal_el.rect
+        );
+        assert!(
+            logs_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("logs-dock-popped-out-placeholder")),
+            "bottom dock must render logs-dock-popped-out-placeholder when modal is open"
+        );
+        let logs_view_count = logs_els
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("logs-dock-view"))
+            .count();
+        assert_eq!(
+            logs_view_count, 1,
+            "logs-dock-view must never duplicate across dock and pop-out modal"
+        );
+        let logs_input_count = logs_els
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("logs-include-input"))
+            .count();
+        assert_eq!(
+            logs_input_count, 1,
+            "logs-include-input must never duplicate across dock and pop-out modal"
+        );
+
+        // 3. Inspector Wide Modal mounts cleanly with zero duplicate `inspector-drawer` keys
+        let mut insp_state = build_mock_preview_state("workloads-inspector");
+        insp_state.inspector.open = true;
+        insp_state.inspector.presentation = clustivo_gui::InspectorPresentationMode::WideModal;
+        let mut rt_insp = Runtime::new(insp_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_insp.frame(0.0);
+        rt_insp.settle_all();
+        rt_insp.frame(0.0);
+        let insp_els = rt_insp.elements();
+        assert!(
+            insp_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("inspector-wide-modal")),
+            "inspector-wide-modal must be mounted when WideModal"
+        );
+        let drawer_count = insp_els
+            .iter()
+            .filter(|e| e.key.as_deref() == Some("inspector-drawer"))
+            .count();
+        assert_eq!(
+            drawer_count, 1,
+            "inspector-drawer must never duplicate across side drawer and wide modal"
+        );
+
+        // 4. Global Scope renders `hotbar-global-hub` & Global sidebar and hides cluster-only topbar controls;
+        // status bar displays Daemon (PID N) vs Standalone cleanly.
+        let mut global_state = build_mock_preview_state("catalog_fleet");
+        global_state.active_view = clustivo_gui::state::ActiveView::Catalog;
+        global_state.daemon_status.running = true;
+        global_state.daemon_status.pid = Some(4242);
+        let mut rt_global =
+            Runtime::new(global_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_global.frame(0.0);
+        rt_global.settle_all();
+        rt_global.frame(0.0);
+        let global_els = rt_global.elements();
+        assert!(
+            global_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("hotbar-global-hub"))
+        );
+        assert!(
+            global_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("sidebar-global-header"))
+        );
+        assert!(
+            global_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("nav-view-Catalog"))
+                && global_els
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("nav-view-Fleet"))
+                && !global_els
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("nav-kind--pods")),
+            "Global mode sidebar must display global fleet views and omit per-cluster kinds"
+        );
+        assert!(
+            !global_els
+                .iter()
+                .any(|e| e.key.as_deref() == Some("toolbar-ns-selector")),
+            "cluster-only namespace picker must hide in Global scope"
+        );
+        let status_texts: Vec<&str> = global_els
+            .iter()
+            .filter_map(|e| e.text.as_deref())
+            .collect();
+        assert!(
+            status_texts.iter().any(|t| t.contains("Daemon (PID 4242)")),
+            "status bar must display Daemon (PID 4242), got: {status_texts:?}"
+        );
+    });
+}

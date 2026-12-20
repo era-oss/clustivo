@@ -142,6 +142,49 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ),
                 )
                 .child(badges);
+            let draft_tabs = row()
+                .key("inspector-draft-tabs")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(6.0)
+                .gap(4.0)
+                .flex_wrap()
+                .shrink()
+                .fill(k.c.layer_01)
+                .child(
+                    Button::new(tr(lang, "inspector.tab_yaml"))
+                        .variant(if gui.inspector.tab != InspectorTab::Diff {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Yaml));
+                        })
+                        .build(k)
+                        .key("inspector-draft-tab-yaml"),
+                )
+                .child(
+                    Button::new(tr(lang, "inspector.tab_diff"))
+                        .variant(if gui.inspector.tab == InspectorTab::Diff {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Diff));
+                        })
+                        .build(k)
+                        .key("inspector-draft-tab-diff"),
+                );
+            let draft_body = if gui.inspector.tab == InspectorTab::Diff {
+                render_diff(ctx, &draft_key)
+            } else {
+                render_yaml(ctx, &draft_key, ro)
+            };
             return col()
                 .key("inspector-draft-manifest")
                 .w_full()
@@ -151,7 +194,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .fill(k.c.bg_deep)
                 .child(draft_header)
                 .child(h_divider(k.c.border_weak))
-                .child(render_yaml(ctx, &draft_key, ro));
+                .child(draft_tabs)
+                .child(h_divider(k.c.border_weak))
+                .child(draft_body);
         }
         return col()
             .key("inspector-empty")

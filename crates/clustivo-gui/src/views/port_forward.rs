@@ -31,7 +31,11 @@ pub fn format_port_forward_url(local_host: &str, local_port: u16) -> String {
     }
 }
 
-/// Formats `(primary_url, direct_url)` for a tunnel, preferring `friendly_alias` when set (`T4-29`).
+/// Formats `(primary_direct_url, alias_url)` for a tunnel (`BUG-P2-04`):
+/// - `primary` is ALWAYS the directly reachable loopback URL (`http://127.0.0.1:<port>` or
+///   `http://[::1]:<port>`) so `Open in Browser` never hits `NXDOMAIN`.
+/// - When `friendly_alias` is configured, single-label aliases normalize to `<alias>.localhost`
+///   (RFC 6761) and are returned in the secondary slot; otherwise both slots return `direct`.
 #[must_use]
 pub fn format_port_forward_urls(
     local_host: &str,
@@ -39,12 +43,22 @@ pub fn format_port_forward_urls(
     friendly_alias: Option<&str>,
 ) -> (String, String) {
     let direct = format_port_forward_url(local_host, local_port);
-    let primary = friendly_alias
+    let alias = friendly_alias
         .map(str::trim)
         .filter(|a| !a.is_empty())
-        .map(|alias| format_port_forward_url(alias, local_port))
+        .map(|raw| {
+            let normalized = if raw.contains('.')
+                || raw.contains(':')
+                || raw.eq_ignore_ascii_case("localhost")
+            {
+                raw.to_owned()
+            } else {
+                format!("{raw}.localhost")
+            };
+            format_port_forward_url(&normalized, local_port)
+        })
         .unwrap_or_else(|| direct.clone());
-    (primary, direct)
+    (direct, alias)
 }
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -76,7 +90,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let pf_gate = gui.action_gate_reason(gui.active_cluster.as_ref(), RbacPerm::PortForward, false);
     let ipv6_bind = PF_IPV6_BIND.load(Ordering::Relaxed);
-    let quick_bar = row()
+    let stopped_or_err_count = gui
+        .port_forwards
+        .values()
+        .filter(|st| {
+            matches!(
+                st.state,
+                PortForwardState::Stopped | PortForwardState::Error(_)
+            )
+        })
+        .count();
+    let active_count = gui.port_forwards.len().saturating_sub(stopped_or_err_count);
+
+    let mut quick_bar = row()
         .w_full()
         .min_w(0.0)
         .px(10.0)
@@ -163,7 +189,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 .text
                                 .trim()
                                 .parse::<u16>()
-                                .unwrap_or(8080);
+                                .unwrap_or(0);
                             let local_port = s
                                 .gui()
                                 .widgets
@@ -202,11 +228,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .build(k),
         )
-        .child(spacer())
-        .child(chip_pill(
-            &format!("{} active", gui.port_forwards.len()),
-            theme,
-        ));
+        .child(spacer());
+
+    if stopped_or_err_count > 0 {
+        quick_bar = quick_bar.child(
+            Button::new(tr(lang, "pf.clear_stopped"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ClearStoppedPortForwards);
+                })
+                .build(k)
+                .key("pf-clear-stopped-btn"),
+        );
+    }
+    quick_bar = quick_bar.child(chip_pill(&format!("{active_count} active"), theme));
 
     // Saved SQLite Port-Forward Presets strip
     let presets_bar = if gui.saved_port_forwards.is_empty() {
@@ -256,9 +292,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         Button::new("×")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                s.gui_mut().saved_port_forwards.retain(|p| p.id != del_id);
-                                s.gui_mut().bump_revision();
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::DeletePortForwardPreset(del_id.clone()));
                             })
                             .build(k)
                             .key(format!("pf-preset-delete-{}", spec.id.0))
@@ -392,27 +427,36 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     format!("svc/{name}:{service_port}")
                 }
             };
+            let is_stopped_or_err = matches!(
+                status.state,
+                PortForwardState::Stopped | PortForwardState::Error(_)
+            );
+            let error_detail = match &status.state {
+                PortForwardState::Error(msg) => Some(msg.clone()),
+                _ => None,
+            };
             let (state_label, health) = match &status.state {
                 PortForwardState::Active => ("Active".to_owned(), HealthLevel::Healthy),
                 PortForwardState::Starting => ("Starting".to_owned(), HealthLevel::Pending),
                 PortForwardState::Rebinding(r) => (format!("Rebinding: {r}"), HealthLevel::Warning),
                 PortForwardState::Stopped => ("Stopped".to_owned(), HealthLevel::Unknown),
-                PortForwardState::Error(e) => (format!("Error: {e}"), HealthLevel::Error),
+                PortForwardState::Error(_) => ("Error".to_owned(), HealthLevel::Error),
             };
             let colors = theme.status_colors(&state_label, health);
-            let (url, direct_url) = format_port_forward_urls(
+            let (primary_url, alias_url) = format_port_forward_urls(
                 &status.spec.local_host,
                 status.bound_local_port,
                 status.spec.friendly_alias.as_deref(),
             );
-            let has_alias = url != direct_url;
-            let open_url = url.clone();
-            let copy_url = url.clone();
-            let copy_direct_url = direct_url.clone();
+            let has_alias = alias_url != primary_url;
+            let open_url = primary_url.clone();
+            let copy_url = primary_url.clone();
+            let copy_alias_url = alias_url.clone();
             let restart_spec = status.spec.clone();
             let save_spec = status.spec.clone();
             let bench_id = status.spec.id.clone();
             let stop_id = status.spec.id.clone();
+            let remove_id = status.spec.id.clone();
 
             let mut pf_row = row()
                 .w_full()
@@ -422,9 +466,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    text(url)
+                    text(primary_url)
                         .font(theme.ty_mono_num)
-                        .color(k.c.text_accent)
+                        .color(if is_stopped_or_err {
+                            k.c.text_muted
+                        } else {
+                            k.c.text_accent
+                        })
                         .shrink_by(0.0),
                 )
                 .child(
@@ -452,10 +500,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "action.open_browser"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(is_stopped_or_err)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::OpenPortForwardBrowser(open_url.clone()));
                         })
-                        .build(k),
+                        .build(k)
+                        .key(format!("pf-open-{}", status.spec.id.0)),
                 )
                 .child(
                     Button::new(tr(lang, "action.copy"))
@@ -468,15 +518,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 );
             if has_alias {
                 pf_row = pf_row.child(
-                    Button::new(format!("Copy {direct_url}"))
+                    Button::new(format!("Copy {alias_url}"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::CopyPortForwardUrl(copy_direct_url.clone()),
-                            );
+                            dispatch(s, tx, GuiAction::CopyPortForwardUrl(copy_alias_url.clone()));
                         })
                         .build(k),
                 );
@@ -509,22 +555,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "benchmark.run"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(is_stopped_or_err)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RunPortForwardBenchmark(bench_id.clone()));
                         })
-                        .build(k),
+                        .build(k)
+                        .key(format!("pf-bench-{}", status.spec.id.0)),
                 )
                 .child(
                     Button::new("Stop")
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
+                        .disabled(is_stopped_or_err)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::StopPortForward(stop_id.clone()));
                         })
-                        .build(k),
+                        .build(k)
+                        .key(format!("pf-stop-{}", status.spec.id.0)),
                 );
 
-            list = list.child(card_shell(theme).child(pf_row));
+            if is_stopped_or_err {
+                pf_row = pf_row.child(
+                    Button::new(format!("× {}", tr(lang, "pf.remove")))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DismissPortForward(remove_id.clone()));
+                        })
+                        .build(k)
+                        .key(format!("pf-remove-{}", status.spec.id.0))
+                        .label(tr(lang, "pf.remove")),
+                );
+            }
+
+            let mut card = card_shell(theme).gap(6.0).child(pf_row);
+            if let Some(err_msg) = error_detail {
+                card = card.child(
+                    row()
+                        .key(format!("pf-error-detail-{}", status.spec.id.0))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(theme.k8s.failed.bg)
+                        .border(1.0, theme.k8s.failed.border)
+                        .child(
+                            text(err_msg)
+                                .font(theme.ty_mono_code)
+                                .color(theme.k8s.failed.fg)
+                                .selectable(true)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        ),
+                );
+            }
+            list = list.child(card);
         }
     }
 
@@ -576,10 +663,14 @@ mod tests {
     }
 
     #[test]
-    fn format_port_forward_urls_prefers_friendly_alias_with_direct_fallback() {
-        let (primary, direct) = format_port_forward_urls("127.0.0.1", 8080, Some("api.local.test"));
-        assert_eq!(primary, "http://api.local.test:8080");
-        assert_eq!(direct, "http://127.0.0.1:8080");
+    fn format_port_forward_urls_uses_direct_as_primary_and_normalizes_alias() {
+        let (primary, alias) = format_port_forward_urls("127.0.0.1", 8080, Some("api.local.test"));
+        assert_eq!(primary, "http://127.0.0.1:8080");
+        assert_eq!(alias, "http://api.local.test:8080");
+
+        let (p_bare, a_bare) = format_port_forward_urls("127.0.0.1", 8080, Some("web-api"));
+        assert_eq!(p_bare, "http://127.0.0.1:8080");
+        assert_eq!(a_bare, "http://web-api.localhost:8080");
 
         let (p2, d2) = format_port_forward_urls("::1", 9090, None);
         assert_eq!(p2, "http://[::1]:9090");

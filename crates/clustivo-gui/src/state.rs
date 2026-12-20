@@ -49,19 +49,21 @@ use clustivo_types::{
 };
 
 pub use crate::state_models::{
-    BreakGlassModalState, CapacitySubTab, ConflictMergeState, ContainerFileBrowserState,
-    DiffSubMode, DirtyYamlGuardAction, DrainDialogState, GlobalSearchModalState, HeatmapColorBy,
-    HeatmapGroupBy, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
-    PersistedUiWorkspaceState, PodResizeModalState, PromQlSubTab, PromQlWindowMode, RbacPerm,
-    SecretEditRow, SecuritySubTab, SettingsSubTab, SignInHint, StructuredResourceForm,
-    SweepAllState, TimelineSubTab, TrafficInterceptModalState, TrivyScanMode, WorkspaceTab,
-    YamlCrossRef, active_view_from_slug, active_view_to_slug, apply_form_to_json_value,
-    apply_form_to_yaml, build_rightsizing_patch_yaml, collect_dynamic_extra_columns,
-    crd_domain_for_group, csv_escape_cell, default_promql_snippets,
-    derive_workload_name_from_raw_json, expand_external_link_template,
-    expand_external_link_template_full, expand_external_link_template_with_context,
-    export_jsonpath_csv_safe, export_topology_pdf, export_topology_svg, extract_node_taints,
-    extract_pod_containers, extract_yaml_cross_refs, format_utc_hms, match_traffic_edge,
+    BottomDockPreset, BreakGlassModalState, CapacitySubTab, ConflictMergeState,
+    ContainerFileBrowserState, DiffSubMode, DirtyYamlGuardAction, DrainDialogState,
+    GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
+    InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
+    LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
+    PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
+    SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm, SweepAllState,
+    TimelineSubTab, TrafficInterceptModalState, TrivyScanMode, WorkspaceTab, YamlCrossRef,
+    active_view_from_slug, active_view_to_slug, apply_form_to_json_value, apply_form_to_yaml,
+    build_rightsizing_patch_yaml, collect_dynamic_extra_columns, crd_domain_for_group,
+    csv_escape_cell, default_promql_snippets, derive_workload_name_from_raw_json,
+    expand_external_link_template, expand_external_link_template_full,
+    expand_external_link_template_with_context, export_jsonpath_csv_safe, export_topology_pdf,
+    export_topology_svg, extract_node_taints, extract_pod_containers, extract_pod_log_containers,
+    extract_pod_resizable_containers, extract_yaml_cross_refs, format_utc_hms, match_traffic_edge,
     merge_helm_schema_field_into_yaml, parse_log_timestamp_epoch_ms, parse_sign_in_hint,
     parse_yaml_to_form, remove_filter_chip, strip_distro_version, tokenize_filter_chips,
     validate_yaml_syntax,
@@ -218,6 +220,15 @@ pub fn now_epoch_ms() -> i64 {
         .unwrap_or(1_735_000_000_000)
 }
 
+/// Navigation scope separating Global All-Clusters views from Per-Cluster workspace views.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewScope {
+    /// Cross-cluster or offline view rendered under the Global Hub ("All Clusters").
+    Global,
+    /// Single-cluster (or merged multi-cluster) view requiring an active cluster context.
+    Cluster,
+}
+
 /// Top-level workspace view routed in the main content area.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ActiveView {
@@ -291,11 +302,48 @@ impl ActiveView {
     ];
 
     #[must_use]
+    pub const fn scope(self) -> ViewScope {
+        match self {
+            Self::Catalog
+            | Self::Fleet
+            | Self::Federation
+            | Self::LocalClusters
+            | Self::TeamSync
+            | Self::TemplatesPreview
+            | Self::AiPanel
+            | Self::ErrorLogs
+            | Self::Settings => ViewScope::Global,
+            Self::Pulse
+            | Self::Workloads
+            | Self::Topology
+            | Self::NodeTopology
+            | Self::Heatmap
+            | Self::XRay
+            | Self::Helm
+            | Self::PromQl
+            | Self::Sanitizer
+            | Self::Upgrade
+            | Self::Security
+            | Self::Capacity
+            | Self::Rbac
+            | Self::Reachability
+            | Self::Timeline
+            | Self::Orphans
+            | Self::PolicyReports
+            | Self::AttackPaths
+            | Self::PvcDisk
+            | Self::Pipelines
+            | Self::RuntimeSecurity
+            | Self::GitOpsPr => ViewScope::Cluster,
+        }
+    }
+
+    #[must_use]
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::Catalog => "nav.catalog",
             Self::Fleet => "nav.fleet",
-            Self::Pulse => "nav.pulse",
+            Self::Pulse => "nav.cluster_overview",
             Self::Workloads => "nav.workloads",
             Self::Topology => "nav.topology",
             Self::NodeTopology => "nav.node_topology",
@@ -310,10 +358,10 @@ impl ActiveView {
             Self::Rbac => "nav.rbac",
             Self::Reachability => "nav.reachability",
             Self::Timeline => "nav.timeline",
-            Self::Orphans => "orphans.nav",
-            Self::PolicyReports => "policy_reports.nav",
-            Self::AttackPaths => "attack_paths.nav",
-            Self::PvcDisk => "dfpv.nav",
+            Self::Orphans => "nav.orphans",
+            Self::PolicyReports => "nav.policy_reports",
+            Self::AttackPaths => "nav.attack_paths",
+            Self::PvcDisk => "nav.volume_usage",
             Self::Pipelines => "nav.pipelines",
             Self::RuntimeSecurity => "nav.runtime_sec",
             Self::Federation => "nav.federation",
@@ -347,7 +395,7 @@ impl ActiveView {
         match self {
             Self::Catalog => "Cluster Catalog",
             Self::Fleet => "Fleet Overview",
-            Self::Pulse => "Cluster Pulse",
+            Self::Pulse => "Cluster Overview",
             Self::Workloads => "Resources",
             Self::Topology => "Topology Map",
             Self::NodeTopology => "Node Topology",
@@ -1130,6 +1178,8 @@ pub struct InspectorState {
     pub used_by: Vec<ObjectKey>,
     pub raw_json: Option<serde_json::Value>,
     pub decoded_secrets: BTreeMap<String, String>,
+    pub raw_secret_base64: BTreeMap<String, String>,
+    pub binary_secret_keys: BTreeSet<String>,
     pub secrets_revealed: bool,
     pub secret_edit_mode: bool,
     pub secret_base64_mode: bool,
@@ -1168,6 +1218,11 @@ pub struct InspectorState {
     pub blame_report: Option<YamlBlameReport>,
     pub blame_manager_filter: Option<String>,
     pub startup_waterfall: Option<PodStartupWaterfall>,
+    // Wave 1B Inspector Redesign Prep (`inspector-and-logs-ux-redesign.md` §4)
+    pub presentation: InspectorPresentationMode,
+    pub yaml_sub_mode: InspectorYamlSubMode,
+    pub expanded_containers: BTreeSet<String>,
+    pub overflow_menu_open: bool,
 }
 
 impl Default for InspectorState {
@@ -1193,6 +1248,8 @@ impl Default for InspectorState {
             used_by: Vec::new(),
             raw_json: None,
             decoded_secrets: BTreeMap::new(),
+            raw_secret_base64: BTreeMap::new(),
+            binary_secret_keys: BTreeSet::new(),
             secrets_revealed: false,
             secret_edit_mode: false,
             secret_base64_mode: false,
@@ -1231,6 +1288,10 @@ impl Default for InspectorState {
             blame_report: None,
             blame_manager_filter: None,
             startup_waterfall: None,
+            presentation: InspectorPresentationMode::SideDrawer,
+            yaml_sub_mode: InspectorYamlSubMode::Manifest,
+            expanded_containers: BTreeSet::new(),
+            overflow_menu_open: false,
         }
     }
 }
@@ -1243,9 +1304,17 @@ impl InspectorState {
             zeroize_string(val);
         }
         drained.clear();
+        let mut drained_b64 = std::mem::take(&mut self.raw_secret_base64);
+        for val in drained_b64.values_mut() {
+            zeroize_string(val);
+        }
+        drained_b64.clear();
+        self.binary_secret_keys.clear();
         for row in &mut self.secret_rows {
             zeroize_string(&mut row.value);
             zeroize_string(&mut row.original_value);
+            zeroize_string(&mut row.raw_base64);
+            zeroize_string(&mut row.original_base64);
         }
         self.secret_rows.clear();
         if let Some(ref mut kc) = self.sa_kubeconfig_yaml {
@@ -1296,6 +1365,9 @@ impl InspectorState {
         self.blame_report = None;
         self.blame_manager_filter = None;
         self.startup_waterfall = None;
+        self.yaml_sub_mode = InspectorYamlSubMode::Manifest;
+        self.expanded_containers.clear();
+        self.overflow_menu_open = false;
     }
 
     /// Returns `true` when unsaved YAML draft edits differ from the loaded live YAML (`T4-20`).
@@ -1414,6 +1486,13 @@ pub struct LogDockState {
     pub json_drawer_open: bool,
     pub exported_hint: Option<String>,
     pub time_cursor_filter_active: bool,
+    // Wave 1B Multi-Mode Logs & Toolbar State (`inspector-and-logs-ux-redesign.md` §4, `BUG-P2-06`/`12`)
+    pub presentation: LogsPresentationMode,
+    pub tail_limit: usize,
+    pub selected_container: Option<String>,
+    pub available_containers: Vec<LogContainerOption>,
+    pub include_init_containers: bool,
+    pub exclude_bar_open: bool,
 }
 
 impl Default for LogDockState {
@@ -1441,6 +1520,12 @@ impl Default for LogDockState {
             json_drawer_open: false,
             exported_hint: None,
             time_cursor_filter_active: false,
+            presentation: LogsPresentationMode::Docked,
+            tail_limit: 200,
+            selected_container: None,
+            available_containers: Vec::new(),
+            include_init_containers: false,
+            exclude_bar_open: false,
         }
     }
 }
@@ -2075,6 +2160,66 @@ pub enum GuiAction {
     ToggleTrayOverlay,
     /// Reload kubeconfig discovery paths (`DR-20`).
     ReloadKubeconfigs,
+
+    // Wave 1B: Global-vs-Cluster Scope & Sidebar Redesign
+    EnterGlobalScope(ActiveView),
+    SetSidebarFilterQuery(String),
+    ClearSidebarFilter,
+    TogglePinSidebarItem(String),
+    ToggleSidebarDomain(String),
+    ToggleSidebarMoreKinds(String),
+
+    // Wave 1B: Resizable Bottom Dock & Multi-Mode Pop-Out Logs
+    ResizeBottomDockViewport {
+        height: f32,
+        viewport_height: f32,
+    },
+    ResetBottomDockHeight,
+    SetBottomDockPreset {
+        preset: BottomDockPreset,
+        viewport_height: f32,
+    },
+    ToggleBottomDockMaximize,
+    SetLogsPresentation(LogsPresentationMode),
+    ToggleLogsModal,
+    SetLogContainer(Option<String>),
+    ToggleLogInitContainers,
+    SetLogTailLimit(usize),
+    ToggleLogExcludeBar,
+    ClearLogBuffer,
+    StartContainerLogs {
+        key: ObjectKey,
+        container: Option<String>,
+        previous: bool,
+    },
+
+    // Wave 1B: Smart Inspector Presentation & Sub-Modes
+    SetInspectorPresentation(InspectorPresentationMode),
+    ToggleInspectorWideModal,
+    SetInspectorYamlSubMode(InspectorYamlSubMode),
+    ToggleInspectorContainerRow(String),
+
+    // Wave 1B: Port-Forward Lifecycle & Persisted Preset Deletion (`BUG-P2-14`)
+    DismissPortForward(PortForwardId),
+    ClearStoppedPortForwards,
+    DeletePortForwardPreset(PortForwardId),
+
+    // Wave 1B: Aliases, Ephemeral Tokens, AI Prod Confirm & Pod Resize Container Picker
+    LoadAliases,
+    SaveAliases {
+        global: BTreeMap<String, String>,
+        clusters: BTreeMap<String, BTreeMap<String, String>>,
+    },
+    FetchEphemeralAuthToken(String),
+    CopyEphemeralAuthToken {
+        service: String,
+        as_mcp_json: bool,
+    },
+    ApproveAiActionWithConfirm {
+        proposal_id: String,
+        confirmation_name: Option<String>,
+    },
+    SelectPodResizeContainer(usize),
 }
 
 /// Complete Clustivo UI state machine.
@@ -2095,6 +2240,18 @@ pub struct GuiState {
     pub active_view: ActiveView,
     pub active_kind: ResourceKindRef,
     pub sidebar_collapsed: bool,
+    /// Last active global view remembered when returning to the Global Hub (`lens-2026` §1.4).
+    pub last_global_view: ActiveView,
+    /// Last active per-cluster view remembered per cluster (`lens-2026` §1.4; defaults to `Pulse`).
+    pub last_cluster_view: BTreeMap<ClusterId, ActiveView>,
+    /// Unified sidebar filter query (filters Pinned, Views, Core Kinds, and CRDs).
+    pub sidebar_filter_query: String,
+    /// User-pinned sidebar shortcuts (`"view:<slug>"` or `"kind:<canonical>"`, max 12).
+    pub pinned_sidebar_items: Vec<String>,
+    /// Explicit per-section/domain collapse overrides keyed by slug (`SidebarSectionId::slug`).
+    pub sidebar_domain_overrides: BTreeMap<String, bool>,
+    /// Category slugs whose `More (N)` secondary-kind sub-fold is currently expanded.
+    pub sidebar_more_kinds_expanded: BTreeSet<String>,
 
     // Table Filter DSL, Error Zoom & Sorting
     pub filter_query: String,
@@ -2112,6 +2269,8 @@ pub struct GuiState {
     // Bottom Dock
     pub bottom_dock_open: bool,
     pub bottom_dock_height: f32,
+    pub bottom_dock_maximized: bool,
+    pub bottom_dock_restore_height: f32,
     pub bottom_dock_tab: BottomDockTab,
     pub logs: LogDockState,
     pub terminal: TerminalDockState,
@@ -2322,6 +2481,18 @@ pub struct GuiState {
     /// Selected snapshot diff entry index loaded into the interactive `DiffView` (`DR-49`).
     pub snapshot_active_diff_idx: Option<usize>,
 
+    // Wave 1B: Aliases (`aliases.toml`), Ephemeral Auth Tokens (memory-only), Offline Template Preview & Warm Daemon Queue
+    pub global_aliases: BTreeMap<String, String>,
+    pub cluster_aliases: BTreeMap<String, BTreeMap<String, String>>,
+    /// Live ephemeral bearer tokens (`"mcp"`, `"web"`, `"falco"`) held strictly in memory (never persisted).
+    pub ephemeral_auth_tokens: BTreeMap<String, RedactedSecret>,
+    /// Pending auto-copy request `(service, as_mcp_json)` fulfilled when `EphemeralAuthTokenReady` arrives.
+    pub pending_ephemeral_token_copy: Option<(String, bool)>,
+    /// Preserved offline `TemplatePreviewReport` even when `active_cluster` is `None` (`BUG-P5-27`).
+    pub last_template_preview: Option<TemplatePreviewReport>,
+    /// Clusters reported `Connected` by a warm daemon whose local `resources_by_kind` is empty.
+    pub warm_daemon_hydrate_queue: Vec<ClusterId>,
+
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
@@ -2369,6 +2540,12 @@ impl GuiState {
             active_view: ActiveView::Workloads,
             active_kind: ResourceKindRef::pod(),
             sidebar_collapsed: false,
+            last_global_view: ActiveView::Catalog,
+            last_cluster_view: BTreeMap::new(),
+            sidebar_filter_query: String::new(),
+            pinned_sidebar_items: Vec::new(),
+            sidebar_domain_overrides: BTreeMap::new(),
+            sidebar_more_kinds_expanded: BTreeSet::new(),
             filter_query: String::new(),
             parsed_filter: ColumnFilterExpr::MatchAll,
             filter_error: None,
@@ -2379,7 +2556,9 @@ impl GuiState {
             inspector: InspectorState::default(),
             minimized_drawers: Vec::new(),
             bottom_dock_open: false,
-            bottom_dock_height: 240.0,
+            bottom_dock_height: 300.0,
+            bottom_dock_maximized: false,
+            bottom_dock_restore_height: 300.0,
             bottom_dock_tab: BottomDockTab::Logs,
             logs: LogDockState::default(),
             terminal: TerminalDockState::default(),
@@ -2583,6 +2762,12 @@ impl GuiState {
             new_manifest_open: false,
             tray_overlay_visible: false,
             snapshot_active_diff_idx: None,
+            global_aliases: BTreeMap::new(),
+            cluster_aliases: BTreeMap::new(),
+            ephemeral_auth_tokens: BTreeMap::new(),
+            pending_ephemeral_token_copy: None,
+            last_template_preview: None,
+            warm_daemon_hydrate_queue: Vec::new(),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -2678,6 +2863,8 @@ impl GuiState {
             || self.traffic_intercept_modal.open
             || self.new_manifest_open
             || self.inspector.dirty_yaml_guard.is_some()
+            || self.logs.presentation == LogsPresentationMode::Modal
+            || self.inspector.presentation == InspectorPresentationMode::WideModal
     }
 
     /// Returns `true` when ANY modal or blocking picker overlay is open (`GUI-04`).
@@ -2742,6 +2929,10 @@ impl GuiState {
                 }
             }
         }
+        #[cfg(feature = "rune-ui")]
+        let inspector_width = Some(self.widgets.inspector_pane.width());
+        #[cfg(not(feature = "rune-ui"))]
+        let inspector_width = None;
         PersistedUiWorkspaceState {
             tabs: self.workspace_tabs.clone(),
             active_tab_id: self.active_tab_id.clone(),
@@ -2753,6 +2944,12 @@ impl GuiState {
             split_secondary_view: Some(self.split_secondary_view),
             bottom_dock_open: self.bottom_dock_open,
             bottom_dock_height: Some(self.bottom_dock_height),
+            bottom_dock_maximized: self.bottom_dock_maximized,
+            inspector_width,
+            pinned_sidebar_items: self.pinned_sidebar_items.clone(),
+            sidebar_domain_overrides: self.sidebar_domain_overrides.clone(),
+            sidebar_more_kinds_expanded: self.sidebar_more_kinds_expanded.iter().cloned().collect(),
+            sidebar_icon_rail: self.sidebar_icon_rail,
         }
         .to_json_string()
     }
@@ -2814,8 +3011,26 @@ impl GuiState {
         }
         self.bottom_dock_open = parsed.bottom_dock_open;
         if let Some(h) = parsed.bottom_dock_height {
-            self.bottom_dock_height = h.clamp(140.0, 620.0);
+            let clamped = h.clamp(160.0, 1200.0);
+            self.bottom_dock_height = clamped;
+            self.bottom_dock_restore_height = clamped;
         }
+        self.bottom_dock_maximized = parsed.bottom_dock_maximized;
+        #[cfg(feature = "rune-ui")]
+        if let Some(w) = parsed.inspector_width {
+            self.widgets.inspector_pane.set_width(w.clamp(360.0, 720.0));
+        }
+        if !parsed.pinned_sidebar_items.is_empty() {
+            self.pinned_sidebar_items = parsed.pinned_sidebar_items;
+        }
+        if !parsed.sidebar_domain_overrides.is_empty() {
+            self.sidebar_domain_overrides = parsed.sidebar_domain_overrides;
+        }
+        if !parsed.sidebar_more_kinds_expanded.is_empty() {
+            self.sidebar_more_kinds_expanded =
+                parsed.sidebar_more_kinds_expanded.into_iter().collect();
+        }
+        self.sidebar_icon_rail = parsed.sidebar_icon_rail;
         self.bump_revision();
         true
     }
@@ -2857,12 +3072,13 @@ impl GuiState {
                 self.widgets.form_target_port_edit = rune::TextEdit::new(target_port.clone());
             }
             StructuredResourceForm::Ingress {
+                ingress_class,
                 host,
                 path,
                 service_name,
                 service_port,
-                ..
             } => {
+                self.widgets.form_service_type_edit = rune::TextEdit::new(ingress_class.clone());
                 self.widgets.form_host_edit = rune::TextEdit::new(host.clone());
                 self.widgets.form_path_edit = rune::TextEdit::new(path.clone());
                 self.widgets.form_service_name_edit = rune::TextEdit::new(service_name.clone());
@@ -3081,6 +3297,136 @@ impl GuiState {
             .collect()
     }
 
+    /// Returns the active Break-Glass unlock state for the active cluster if unlocked,
+    /// otherwise the first active Break-Glass state across all clusters (`BUG-18`).
+    #[must_use]
+    pub fn active_break_glass_preferred(&self) -> Option<&BreakGlassUnlockState> {
+        if let Some(cid) = self.active_cluster.as_ref()
+            && let Some(active) = self.active_break_glass_for(cid)
+        {
+            return Some(active);
+        }
+        self.active_break_glass_states().first().copied()
+    }
+
+    /// Returns all accepted display/context/ID aliases for `cluster_id` used by `SafetyGuard`
+    /// Production confirmation checks (`BUG-P1-02`, `BUG-12`).
+    #[must_use]
+    pub fn accepted_cluster_name_aliases(&self, cid: &ClusterId) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |s: &str| {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        push_unique(&self.cluster_display_name(cid));
+        if let Some(cs) = self.clusters.get(cid) {
+            push_unique(&cs.entry.display_name);
+            push_unique(&cs.entry.context_name);
+        }
+        push_unique(cid.as_str());
+        out
+    }
+
+    /// Returns whether a collapsible sidebar section is currently expanded for the active persona.
+    #[must_use]
+    pub fn sidebar_section_expanded(&self, section: SidebarSectionId) -> bool {
+        if let Some(&override_val) = self.sidebar_domain_overrides.get(section.slug()) {
+            return override_val;
+        }
+        section.default_expanded(self.config.persona)
+    }
+
+    /// Returns `true` when `pin_id` (`"view:<slug>"` or `"kind:<canonical>"`) is pinned in the sidebar.
+    #[must_use]
+    pub fn is_sidebar_item_pinned(&self, pin_id: &str) -> bool {
+        self.pinned_sidebar_items.iter().any(|p| p == pin_id)
+    }
+
+    /// Returns `true` when the `More (N)` secondary-kind sub-fold for `category_slug` is expanded.
+    #[must_use]
+    pub fn sidebar_more_kinds_is_expanded(&self, category_slug: &str) -> bool {
+        self.sidebar_more_kinds_expanded.contains(category_slug)
+    }
+
+    /// Hydrates cached `Pod` and `Node` `ResourceRecord`s inside `cs.resources_by_kind` from
+    /// `cs.metrics` (`pod:<ns>/<name>:cpu|memory` and `node:<name>:cpu|memory`), preserving live
+    /// CPU millicores and memory bytes across Watch updates.
+    pub fn apply_metrics_to_cluster_resources(cs: &mut ClusterRuntimeState) {
+        if cs.metrics.is_empty() || cs.resources_by_kind.is_empty() {
+            return;
+        }
+        let mut pod_cpu: HashMap<(String, String), u64> = HashMap::new();
+        let mut pod_mem: HashMap<(String, String), u64> = HashMap::new();
+        let mut node_cpu: HashMap<String, u64> = HashMap::new();
+        let mut node_mem: HashMap<String, u64> = HashMap::new();
+
+        for series in &cs.metrics {
+            let Some(latest) = series
+                .points
+                .iter()
+                .rev()
+                .map(|p| p.value)
+                .find(|v| v.is_finite() && *v >= 0.0)
+            else {
+                continue;
+            };
+            let rounded = latest.round() as u64;
+            if let Some(rest) = series.id.strip_prefix("pod:") {
+                if let Some(target) = rest.strip_suffix(":cpu")
+                    && let Some((ns, name)) = target.split_once('/')
+                {
+                    pod_cpu.insert((ns.to_owned(), name.to_owned()), rounded);
+                } else if let Some(target) = rest.strip_suffix(":memory")
+                    && let Some((ns, name)) = target.split_once('/')
+                {
+                    pod_mem.insert((ns.to_owned(), name.to_owned()), rounded);
+                }
+            } else if let Some(rest) = series.id.strip_prefix("node:") {
+                if let Some(name) = rest.strip_suffix(":cpu") {
+                    node_cpu.insert(name.to_owned(), rounded);
+                } else if let Some(name) = rest.strip_suffix(":memory") {
+                    node_mem.insert(name.to_owned(), rounded);
+                }
+            }
+        }
+
+        if pod_cpu.is_empty() && pod_mem.is_empty() && node_cpu.is_empty() && node_mem.is_empty() {
+            return;
+        }
+
+        for (canonical, records) in &mut cs.resources_by_kind {
+            if canonical == "/v1/Pod" || canonical.ends_with("/Pod") {
+                for rec in records.iter_mut() {
+                    if rec.key.kind.kind != "Pod" {
+                        continue;
+                    }
+                    let ns = rec.key.namespace.as_deref().unwrap_or("default");
+                    let lookup = (ns.to_owned(), rec.key.name.clone());
+                    if let Some(&cpu) = pod_cpu.get(&lookup) {
+                        rec.cpu_usage_m = Some(cpu);
+                    }
+                    if let Some(&mem) = pod_mem.get(&lookup) {
+                        rec.mem_usage_bytes = Some(mem);
+                    }
+                }
+            } else if canonical == "/v1/Node" || canonical.ends_with("/Node") {
+                for rec in records.iter_mut() {
+                    if rec.key.kind.kind != "Node" {
+                        continue;
+                    }
+                    if let Some(&cpu) = node_cpu.get(&rec.key.name) {
+                        rec.cpu_usage_m = Some(cpu);
+                    }
+                    if let Some(&mem) = node_mem.get(&rec.key.name) {
+                        rec.mem_usage_bytes = Some(mem);
+                    }
+                }
+            }
+        }
+    }
+
     /// Prunes expired Break-Glass unlock entries locally; returns `true` if any expired (`F-20.8`).
     pub fn prune_expired_break_glass(&mut self, now_ms: i64) -> bool {
         let before = self.break_glass_states.len();
@@ -3213,8 +3559,10 @@ impl GuiState {
             .collect()
     }
 
-    /// Computes upstream + downstream blast-radius node IDs from `center_node_id` over the active
-    /// cluster's topology graph and marks `node.in_blast_radius` (`T4-33`).
+    /// Computes directed downstream blast-radius node IDs from `center_node_id` over the active
+    /// cluster's topology graph (matching `clustivo-analysis::topology::compute_blast_radius_indices`,
+    /// `BUG-02`): transitive outgoing edges + direct 1-hop incoming `Route`/`Selector` edges only,
+    /// avoiding undirected traversal through shared ServiceAccounts/ConfigMaps.
     pub fn recompute_topology_blast_radius(&mut self) {
         let active_on = self.topology_blast_radius;
         let selected_id = self.topology_selected_node_id.clone();
@@ -3239,22 +3587,7 @@ impl GuiState {
             return;
         };
 
-        // BFS both upstream (incoming edges) and downstream (outgoing edges)
-        let mut impacted: HashSet<String> = HashSet::new();
-        let mut queue: VecDeque<String> = VecDeque::new();
-        impacted.insert(center.clone());
-        queue.push_back(center);
-
-        while let Some(curr) = queue.pop_front() {
-            for edge in &graph.edges {
-                if edge.from == curr && impacted.insert(edge.to.clone()) {
-                    queue.push_back(edge.to.clone());
-                } else if edge.to == curr && impacted.insert(edge.from.clone()) {
-                    queue.push_back(edge.from.clone());
-                }
-            }
-        }
-
+        let impacted = reachable_downstream_nodes(graph, &center);
         for n in &mut graph.nodes {
             n.in_blast_radius = impacted.contains(&n.id);
         }
@@ -3746,7 +4079,9 @@ impl GuiState {
             self.widgets.secret_edit_scratch.zeroize();
             self.widgets.secret_new_val_edit.text.zeroize();
             self.widgets.secret_new_val_edit = rune::TextEdit::new("");
-            self.widgets.inspector_pane.set_open(true);
+            self.widgets
+                .inspector_pane
+                .set_open(self.inspector.presentation == InspectorPresentationMode::SideDrawer);
         }
         self.sync_form_from_inspector_yaml();
         self.bump_revision();
@@ -3819,7 +4154,9 @@ impl GuiState {
 
         #[cfg(feature = "rune-ui")]
         {
-            self.widgets.inspector_pane.set_open(true);
+            self.widgets
+                .inspector_pane
+                .set_open(self.inspector.presentation == InspectorPresentationMode::SideDrawer);
             self.widgets.yaml_editor_edit = rune::TextEdit::new(self.inspector.yaml_draft.clone());
         }
 
@@ -3981,7 +4318,15 @@ impl GuiState {
             .map(|_| modal.typed_input.trim().to_owned());
         let cmd = modal.action.to_core_command(confirmation);
 
-        if let Err(err) = SafetyGuard::check_command(&cmd, &self.config) {
+        let is_break_glass_unlocked = self.active_break_glass_for(&cid).is_some();
+        let aliases = self.accepted_cluster_name_aliases(&cid);
+        let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+        if let Err(err) = SafetyGuard::check_command_with_unlock_flag_and_aliases(
+            &cmd,
+            &self.config,
+            is_break_glass_unlocked,
+            &alias_refs,
+        ) {
             let msg = err.to_string();
             self.push_toast(GuiToastLevel::Error, "SafetyGuard", msg.clone());
             return Err(msg);
@@ -4005,10 +4350,12 @@ impl GuiState {
         let cmd = parts.next().unwrap_or_default().to_ascii_lowercase();
         let arg = parts.next();
 
-        let resolved = self
-            .config
-            .aliases
-            .get(&cmd)
+        let active_cid_str = self.active_cluster.as_ref().map(|c| c.0.as_str());
+        let resolved = active_cid_str
+            .and_then(|cid_s| self.cluster_aliases.get(cid_s))
+            .and_then(|map| map.get(&cmd))
+            .or_else(|| self.global_aliases.get(&cmd))
+            .or_else(|| self.config.aliases.get(&cmd))
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_else(|| cmd.clone());
 
@@ -4192,7 +4539,7 @@ impl GuiState {
                     });
                     cmds.push(CoreCommand::PollMetrics {
                         cluster_id: cid,
-                        namespace: self.selected_single_namespace(),
+                        namespace: None,
                     });
                 }
             }
@@ -4531,6 +4878,14 @@ impl GuiState {
                         .get(&cid)
                         .is_none_or(|c| c.rbac_summary.is_none() || c.control_plane.is_none());
                     let ns = self.selected_single_namespace();
+                    if self.active_view.scope() == ViewScope::Global {
+                        self.last_global_view = self.active_view;
+                        self.active_view = self
+                            .last_cluster_view
+                            .get(&cid)
+                            .copied()
+                            .unwrap_or(ActiveView::Pulse);
+                    }
                     self.select_cluster_local(cid.clone());
                     if !already_connected {
                         cmds.push(CoreCommand::ConnectCluster {
@@ -4551,7 +4906,7 @@ impl GuiState {
                         });
                         cmds.push(CoreCommand::PollMetrics {
                             cluster_id: cid.clone(),
-                            namespace: ns.clone(),
+                            namespace: None,
                         });
                     }
                     if already_connected {
@@ -5274,8 +5629,17 @@ impl GuiState {
                 }
                 for entry in entries {
                     let cid = entry.cluster_id.clone();
-                    let cs = self.clusters.entry(cid).or_default();
+                    let is_connected =
+                        matches!(entry.connection_state, ClusterConnectionState::Connected);
+                    let cs = self.clusters.entry(cid.clone()).or_default();
                     cs.entry = entry;
+                    if is_connected
+                        && self.daemon_status.running
+                        && cs.resources_by_kind.is_empty()
+                        && !self.warm_daemon_hydrate_queue.contains(&cid)
+                    {
+                        self.warm_daemon_hydrate_queue.push(cid);
+                    }
                 }
                 if self.active_cluster.is_none() {
                     let preferred = current_ctx
@@ -5302,6 +5666,7 @@ impl GuiState {
                 state,
                 version,
             } => {
+                let is_connected = matches!(state, ClusterConnectionState::Connected);
                 let cs = self.clusters.entry(cluster_id.clone()).or_default();
                 cs.entry.cluster_id = cluster_id.clone();
                 cs.entry.connection_state = state.clone();
@@ -5310,6 +5675,12 @@ impl GuiState {
                 }
                 if matches!(state, ClusterConnectionState::Disconnected) {
                     cs.clear_heavy_caches();
+                } else if is_connected
+                    && self.daemon_status.running
+                    && cs.resources_by_kind.is_empty()
+                    && !self.warm_daemon_hydrate_queue.contains(&cluster_id)
+                {
+                    self.warm_daemon_hydrate_queue.push(cluster_id.clone());
                 }
                 if let ClusterConnectionState::SignInNeeded(reason) = state {
                     self.push_toast(
@@ -5461,6 +5832,9 @@ impl GuiState {
                         }
                     }
                 }
+                if kind.kind == "Pod" || kind.kind == "Node" {
+                    Self::apply_metrics_to_cluster_resources(cs);
+                }
             }
             CoreEvent::ResourceFullLoaded {
                 key,
@@ -5505,19 +5879,42 @@ impl GuiState {
                     self.sync_form_from_inspector_yaml();
                 }
             }
-            CoreEvent::SecretRevealed { key, decoded_keys } => {
+            CoreEvent::SecretRevealed {
+                key,
+                decoded_keys,
+                raw_base64,
+                binary_keys,
+            } => {
                 if self.inspector.key.as_ref() == Some(&key) {
-                    self.inspector.secret_rows = decoded_keys
-                        .iter()
-                        .map(|(k, v)| SecretEditRow {
-                            key: k.clone(),
-                            value: v.clone(),
-                            base64_mode: false,
-                            deleted: false,
-                            original_value: v.clone(),
+                    let binary_set: BTreeSet<String> = binary_keys.into_iter().collect();
+                    let mut all_keys: BTreeSet<String> = decoded_keys.keys().cloned().collect();
+                    all_keys.extend(raw_base64.keys().cloned());
+                    self.inspector.secret_rows = all_keys
+                        .into_iter()
+                        .map(|k| {
+                            let is_binary = binary_set.contains(&k);
+                            let raw_b64 = raw_base64.get(&k).cloned().unwrap_or_default();
+                            let decoded = decoded_keys.get(&k).cloned().unwrap_or_default();
+                            let (value, original_value, base64_mode) = if is_binary {
+                                (raw_b64.clone(), raw_b64.clone(), true)
+                            } else {
+                                (decoded.clone(), decoded, false)
+                            };
+                            SecretEditRow {
+                                key: k,
+                                value,
+                                base64_mode,
+                                deleted: false,
+                                original_value,
+                                is_binary,
+                                raw_base64: raw_b64.clone(),
+                                original_base64: raw_b64,
+                            }
                         })
                         .collect();
                     self.inspector.decoded_secrets = decoded_keys;
+                    self.inspector.raw_secret_base64 = raw_base64;
+                    self.inspector.binary_secret_keys = binary_set;
                     self.inspector.secrets_revealed = true;
                 }
             }
@@ -5540,7 +5937,9 @@ impl GuiState {
                     let file_diff =
                         rune_kit::diff::FileDiff::from_texts(title, &left_yaml, &right_yaml);
                     self.widgets.yaml_diff.set_files(vec![file_diff]);
-                    self.widgets.inspector_pane.set_open(true);
+                    self.widgets.inspector_pane.set_open(
+                        self.inspector.presentation == InspectorPresentationMode::SideDrawer,
+                    );
                 }
             }
             CoreEvent::DryRunResult {
@@ -5791,6 +6190,7 @@ impl GuiState {
             CoreEvent::MetricsUpdated { cluster_id, series } => {
                 let cs = self.clusters.entry(cluster_id).or_default();
                 cs.metrics = series;
+                Self::apply_metrics_to_cluster_resources(cs);
             }
             CoreEvent::SweepAllResourcesReady(result) => {
                 self.sweep_all.result = Some(result);
@@ -5817,26 +6217,26 @@ impl GuiState {
                 cs.node_topology = Some(topo);
             }
             CoreEvent::AuditHistoryReady { entries } => {
-                for item in entries.into_iter().rev() {
-                    let already = self.audit_log.iter().any(|e| {
-                        e.timestamp_epoch_ms == item.created_at_epoch_ms
-                            && e.action == item.action
-                            && e.target == item.object_ref
-                    });
-                    if !already {
-                        self.audit_log.push_front(AuditEntry {
-                            timestamp_epoch_ms: item.created_at_epoch_ms,
-                            cluster_id: item.cluster_id,
-                            action: item.action,
-                            target: item.object_ref,
-                            summary: item.diff_summary,
-                            ok: true,
-                        });
-                    }
-                }
-                while self.audit_log.len() > 250 {
-                    self.audit_log.pop_back();
-                }
+                // BUG-P2-10: Preserve local SafetyGuard-blocked (`ok: false`) entries while
+                // replacing `ok: true` rows from authoritative SQLite audit records so refresh
+                // never creates millisecond-mismatch duplicates.
+                let blocked_entries: Vec<AuditEntry> =
+                    self.audit_log.iter().filter(|e| !e.ok).cloned().collect();
+                let mut merged: Vec<AuditEntry> = entries
+                    .into_iter()
+                    .map(|item| AuditEntry {
+                        timestamp_epoch_ms: item.created_at_epoch_ms,
+                        cluster_id: item.cluster_id,
+                        action: item.action,
+                        target: item.object_ref,
+                        summary: item.diff_summary,
+                        ok: true,
+                    })
+                    .collect();
+                merged.extend(blocked_entries);
+                merged.sort_by_key(|a| std::cmp::Reverse(a.timestamp_epoch_ms));
+                merged.truncate(250);
+                self.audit_log = merged.into();
             }
             CoreEvent::SavedPortForwardsLoaded(specs) => {
                 self.saved_port_forwards = specs;
@@ -5949,6 +6349,11 @@ impl GuiState {
                 if let Some(cid) = target_cid {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.promql_result = Some(res);
+                }
+            }
+            CoreEvent::PromQlSnippetsLoaded(snippets) => {
+                if !snippets.is_empty() {
+                    self.promql_snippets = snippets;
                 }
             }
             CoreEvent::PrometheusAlertsReady { cluster_id, alerts } => {
@@ -6132,6 +6537,19 @@ impl GuiState {
             CoreEvent::McpServerStatus(st) => {
                 self.mcp_status = Some(st);
             }
+            CoreEvent::EphemeralAuthTokenReady { service, token } => {
+                let svc_key = service.trim().to_ascii_lowercase();
+                if let Some(secret) = token {
+                    self.ephemeral_auth_tokens.insert(svc_key, secret);
+                } else {
+                    self.ephemeral_auth_tokens.remove(&svc_key);
+                }
+            }
+            CoreEvent::ConfigLoaded(cfg) => {
+                self.config = *cfg;
+                self.app_projects = self.config.app_projects.clone();
+                self.settings_dirty = false;
+            }
             CoreEvent::UpdateStateChanged(state) => {
                 let next = *state;
                 if matches!(
@@ -6174,6 +6592,10 @@ impl GuiState {
             }
             CoreEvent::KeymapsLoaded { bindings } => {
                 self.keymaps = bindings;
+            }
+            CoreEvent::AliasesLoaded { global, clusters } => {
+                self.global_aliases = global;
+                self.cluster_aliases = clusters;
             }
             CoreEvent::TrafficOverlayReady { cluster_id, edges } => {
                 let cs = self.clusters.entry(cluster_id).or_default();
@@ -6454,10 +6876,34 @@ impl GuiState {
                         cluster_id,
                         ..Default::default()
                     });
-                rep.alerts.extend(alerts);
+                let existing_ids: HashSet<String> =
+                    rep.alerts.iter().map(|a| a.id.clone()).collect();
+                let mut added = 0u64;
+                for alert in alerts {
+                    if !existing_ids.contains(&alert.id) {
+                        rep.alerts.push(alert);
+                        added += 1;
+                    }
+                }
+                if added > 0 {
+                    self.falco_webhook_state.received_events = self
+                        .falco_webhook_state
+                        .received_events
+                        .saturating_add(added);
+                    rep.alerts
+                        .sort_by_key(|a| std::cmp::Reverse(a.timestamp_epoch_ms));
+                }
                 if rep.alerts.len() > 2_000 {
-                    let overflow = rep.alerts.len() - 2_000;
-                    rep.alerts.drain(..overflow);
+                    rep.alerts.truncate(2_000);
+                }
+            }
+            CoreEvent::RuntimeSecurityStreamStopped {
+                cluster_id: _,
+                reason,
+            } => {
+                self.runtime_security_streaming = false;
+                if !reason.trim().is_empty() {
+                    self.push_toast(GuiToastLevel::Warn, "Runtime Security", reason);
                 }
             }
             CoreEvent::FalcoWebhookStatusUpdated(state) => {
@@ -6469,6 +6915,8 @@ impl GuiState {
                 cs.federation = Some(report);
             }
             CoreEvent::TemplatePreviewReady(report) => {
+                // BUG-P5-27: Preserve offline TemplatePreviewReport even when no cluster is active.
+                self.last_template_preview = Some(report.clone());
                 if let Some(cid) = self.active_cluster.clone() {
                     let cs = self.clusters.entry(cid).or_default();
                     cs.template_preview = Some(report);
@@ -7219,6 +7667,37 @@ impl GuiState {
     }
 }
 
+/// Computes directed downstream blast-radius node IDs from `anchor` over `graph` (`BUG-02`):
+/// follows outgoing edges transitively plus direct 1-hop incoming `Route` / `Selector` edges,
+/// matching `clustivo_analysis::topology::compute_blast_radius_indices`.
+#[must_use]
+pub fn reachable_downstream_nodes(graph: &TopologyGraph, anchor: &str) -> BTreeSet<String> {
+    let mut impacted = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    impacted.insert(anchor.to_owned());
+    queue.push_back(anchor.to_owned());
+
+    while let Some(curr) = queue.pop_front() {
+        for edge in &graph.edges {
+            if edge.from == curr && impacted.insert(edge.to.clone()) {
+                queue.push_back(edge.to.clone());
+            }
+        }
+    }
+    for edge in &graph.edges {
+        if edge.to == anchor
+            && matches!(
+                edge.relation,
+                clustivo_types::TopologyRelationKind::Route
+                    | clustivo_types::TopologyRelationKind::Selector
+            )
+        {
+            impacted.insert(edge.from.clone());
+        }
+    }
+    impacted
+}
+
 /// Returns the effective status string for a resource (preferring Derived Worst-Pod Status on workloads).
 #[must_use]
 pub fn effective_status_label(record: &ResourceRecord) -> String {
@@ -7747,6 +8226,8 @@ mod tests {
         state.apply_core_event(CoreEvent::SecretRevealed {
             key: key.clone(),
             decoded_keys: decoded,
+            raw_base64: BTreeMap::new(),
+            binary_keys: Vec::new(),
         });
 
         assert!(state.inspector.secrets_revealed);
@@ -9277,8 +9758,9 @@ status:
         assert!(gui.inspector.open);
         assert!(gui.state_revision > rev_before);
 
-        // DR-19: ApplyPodResize parses current TextEdit values without needing Preview re-click,
-        // and blocks when preview.supported == false.
+        // DR-19 + BUG-13: ApplyPodResize enforces preview-first gate, parses current TextEdit
+        // values once preview.supported == true without needing Preview re-click, and blocks when
+        // preview.supported == false.
         let pod_key = ObjectKey {
             cluster_id: dev_cid.clone(),
             kind: ResourceKindRef::pod(),
@@ -9293,6 +9775,16 @@ status:
         );
         gui.widgets.pod_resize_cpu_req_edit = rune::TextEdit::new("350m");
         gui.widgets.pod_resize_mem_lim_edit = rune::TextEdit::new("768Mi");
+        let unpreviewed_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyPodResize);
+        assert!(
+            unpreviewed_cmds.is_empty(),
+            "BUG-13: ApplyPodResize must require supported preview first"
+        );
+        gui.pod_resize_modal.preview = Some(clustivo_types::PodResizePreview {
+            supported: true,
+            ..Default::default()
+        });
         let apply_cmds =
             crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyPodResize);
         assert!(apply_cmds.iter().any(|(_, _, c)| matches!(
@@ -9399,5 +9891,458 @@ status:
         let colors: std::collections::HashSet<(u8, u8, u8)> =
             ids.iter().map(|id| gui.cluster_accent_rgb(id)).collect();
         assert_eq!(colors.len(), ids.len());
+    }
+
+    #[test]
+    fn wave1b_metrics_hydration_persists_across_pod_and_node_watch_batches() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        gui.select_cluster_local(cid.clone());
+
+        let pod = sample_pod(
+            STAGING_CLUSTER_ID,
+            "payments",
+            "checkout-0",
+            "Running",
+            HealthLevel::Healthy,
+            0,
+        );
+        let node = ResourceRecord {
+            key: ObjectKey {
+                cluster_id: cid.clone(),
+                kind: ResourceKindRef::node(),
+                namespace: None,
+                name: "worker-a".to_owned(),
+                uid: ResourceUid::new("node:worker-a"),
+            },
+            status_phase: "Ready".to_owned(),
+            health: HealthLevel::Healthy,
+            ..Default::default()
+        };
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            is_reset: true,
+            upserts: vec![pod.clone()],
+            deletes: Vec::new(),
+        });
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::node(),
+            is_reset: true,
+            upserts: vec![node.clone()],
+            deletes: Vec::new(),
+        });
+
+        gui.apply_core_event(CoreEvent::MetricsUpdated {
+            cluster_id: cid.clone(),
+            series: vec![
+                clustivo_types::MetricsSeries {
+                    id: "pod:payments/checkout-0:cpu".to_owned(),
+                    label: "CPU".to_owned(),
+                    unit: clustivo_types::MetricUnit::Millicores,
+                    source: clustivo_types::MetricsSourceKind::MetricsServer,
+                    points: vec![clustivo_types::MetricPoint {
+                        timestamp_epoch_ms: 1_000,
+                        value: 145.6,
+                    }],
+                },
+                clustivo_types::MetricsSeries {
+                    id: "pod:payments/checkout-0:memory".to_owned(),
+                    label: "Mem".to_owned(),
+                    unit: clustivo_types::MetricUnit::Bytes,
+                    source: clustivo_types::MetricsSourceKind::MetricsServer,
+                    points: vec![clustivo_types::MetricPoint {
+                        timestamp_epoch_ms: 1_000,
+                        value: 268_435_456.0,
+                    }],
+                },
+                clustivo_types::MetricsSeries {
+                    id: "node:worker-a:cpu".to_owned(),
+                    label: "CPU".to_owned(),
+                    unit: clustivo_types::MetricUnit::Millicores,
+                    source: clustivo_types::MetricsSourceKind::MetricsServer,
+                    points: vec![clustivo_types::MetricPoint {
+                        timestamp_epoch_ms: 1_000,
+                        value: 1250.0,
+                    }],
+                },
+                clustivo_types::MetricsSeries {
+                    id: "node:worker-a:memory".to_owned(),
+                    label: "Mem".to_owned(),
+                    unit: clustivo_types::MetricUnit::Bytes,
+                    source: clustivo_types::MetricsSourceKind::MetricsServer,
+                    points: vec![clustivo_types::MetricPoint {
+                        timestamp_epoch_ms: 1_000,
+                        value: 4_294_967_296.0,
+                    }],
+                },
+            ],
+        });
+
+        let cs = gui.clusters.get(&cid).expect("cluster state");
+        let hydrated_pod = &cs.resources_by_kind["/v1/Pod"][0];
+        assert_eq!(hydrated_pod.cpu_usage_m, Some(146));
+        assert_eq!(hydrated_pod.mem_usage_bytes, Some(268_435_456));
+        let hydrated_node = &cs.resources_by_kind["/v1/Node"][0];
+        assert_eq!(hydrated_node.cpu_usage_m, Some(1250));
+        assert_eq!(hydrated_node.mem_usage_bytes, Some(4_294_967_296));
+
+        // Subsequent live Watch ResourceBatch (with cpu/mem None) MUST NOT wipe metrics!
+        let mut fresh_pod = pod;
+        fresh_pod.cpu_usage_m = None;
+        fresh_pod.mem_usage_bytes = None;
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            is_reset: true,
+            upserts: vec![fresh_pod],
+            deletes: Vec::new(),
+        });
+        let cs_after = gui.clusters.get(&cid).expect("cluster state");
+        let pod_after = &cs_after.resources_by_kind["/v1/Pod"][0];
+        assert_eq!(pod_after.cpu_usage_m, Some(146));
+        assert_eq!(pod_after.mem_usage_bytes, Some(268_435_456));
+    }
+
+    #[test]
+    fn wave1b_directed_blast_radius_does_not_leak_via_shared_service_account() {
+        let mk_node = |id: &str| clustivo_types::TopologyNode {
+            id: id.to_owned(),
+            key: ObjectKey {
+                cluster_id: ClusterId::from("c1"),
+                kind: ResourceKindRef::pod(),
+                namespace: Some("default".to_owned()),
+                name: id.to_owned(),
+                uid: ResourceUid::new(id),
+            },
+            x: 0.0,
+            y: 0.0,
+            w: 120.0,
+            h: 40.0,
+            group_id: None,
+            health: HealthLevel::Healthy,
+            badges: Vec::new(),
+            in_blast_radius: false,
+        };
+        let graph = TopologyGraph {
+            nodes: vec![mk_node("pod-a"), mk_node("sa-default"), mk_node("pod-b")],
+            edges: vec![
+                clustivo_types::TopologyEdge {
+                    from: "pod-a".to_owned(),
+                    to: "sa-default".to_owned(),
+                    label: Some("uses".to_owned()),
+                    relation: clustivo_types::TopologyRelationKind::Route,
+                },
+                clustivo_types::TopologyEdge {
+                    from: "pod-b".to_owned(),
+                    to: "sa-default".to_owned(),
+                    label: Some("uses".to_owned()),
+                    relation: clustivo_types::TopologyRelationKind::Route,
+                },
+            ],
+            ..Default::default()
+        };
+
+        let affected = reachable_downstream_nodes(&graph, "pod-a");
+        assert!(affected.contains("pod-a"));
+        assert!(affected.contains("sa-default"));
+        assert!(
+            !affected.contains("pod-b"),
+            "BUG-02: directed blast radius must not walk backwards from shared ServiceAccount into unrelated sibling pod-b"
+        );
+    }
+
+    #[test]
+    fn wave1b_break_glass_unlock_relaxes_cluster_read_only_in_submit_confirm_modal() {
+        let mut cfg = AppConfig::default();
+        let prod_cid = ClusterId::from("prod-eu");
+        cfg.cluster_overrides.insert(
+            prod_cid.clone(),
+            clustivo_types::ClusterUserSettings {
+                display_name: Some("Prod EU".to_owned()),
+                read_only: true,
+                environment: clustivo_types::ClusterEnvironment::Production,
+                ..Default::default()
+            },
+        );
+        let mut gui = GuiState::new(PlatformProfile::default(), cfg);
+        let cs = gui.clusters.entry(prod_cid.clone()).or_default();
+        cs.entry.cluster_id = prod_cid.clone();
+        cs.entry.display_name = "Prod EU".to_owned();
+        cs.entry.read_only = true;
+        gui.select_cluster_local(prod_cid.clone());
+
+        let pod_key = ObjectKey {
+            cluster_id: prod_cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "ledger-0".to_owned(),
+            uid: ResourceUid::new("pod:ledger-0"),
+        };
+
+        // Locked by per-cluster read-only initially
+        assert!(gui.is_read_only(Some(&prod_cid)));
+        assert!(
+            gui.request_mutation(ConfirmActionKind::DeleteResource {
+                key: pod_key.clone(),
+                force: false,
+            })
+            .is_err()
+        );
+
+        // Activate Break-Glass Prod Unlock -> per-cluster read-only relaxed, Prod typed confirm still required!
+        gui.break_glass_states
+            .push(clustivo_types::BreakGlassUnlockState {
+                cluster_id: prod_cid.clone(),
+                cluster_name: "Prod EU".to_owned(),
+                reason: Some("Incident INC-42".to_owned()),
+                unlocked_at_epoch_ms: 1_000,
+                expires_at_epoch_ms: i64::MAX / 2,
+                duration: clustivo_types::BreakGlassDuration::Minutes15,
+            });
+        assert!(!gui.is_read_only(Some(&prod_cid)));
+        assert!(
+            gui.request_mutation(ConfirmActionKind::DeleteResource {
+                key: pod_key.clone(),
+                force: false,
+            })
+            .expect("should open confirm modal under break-glass")
+            .is_none()
+        );
+        let modal = gui.confirm_modal.as_mut().expect("confirm modal opened");
+        assert_eq!(modal.requires_typed_name.as_deref(), Some("ledger-0"));
+        modal.typed_input = "ledger-0".to_owned();
+        let cmd = gui
+            .submit_confirm_modal()
+            .expect("BUG-P1-02: submit_confirm_modal must honor active Break-Glass unlock")
+            .expect("CoreCommand returned");
+        assert!(matches!(cmd, CoreCommand::DeleteResource { .. }));
+    }
+
+    #[test]
+    fn wave1b_workspace_state_v3_roundtrip_and_v2_compat_and_core_events() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        gui.pinned_sidebar_items = vec!["view:topology".to_owned(), "kind:/v1/Pod".to_owned()];
+        gui.bottom_dock_height = 420.0;
+        gui.bottom_dock_maximized = true;
+        gui.sidebar_domain_overrides
+            .insert("domain_security".to_owned(), true);
+        gui.sidebar_more_kinds_expanded
+            .insert("workloads".to_owned());
+
+        let json = gui.export_workspace_state_json();
+        assert!(json.contains("\"schema_version\":3"));
+        let parsed = PersistedUiWorkspaceState::from_json_str(&json).expect("parse v3");
+        assert_eq!(parsed.pinned_sidebar_items.len(), 2);
+        assert!(parsed.bottom_dock_maximized);
+        assert_eq!(parsed.bottom_dock_height, Some(420.0));
+
+        // v2 JSON without new fields still deserializes cleanly
+        let v2_json = r#"{"schema_version":2,"bottom_dock_height":280.0,"split_pane_open":false}"#;
+        let v2 = PersistedUiWorkspaceState::from_json_str(v2_json).expect("v2 compat");
+        assert_eq!(v2.bottom_dock_height, Some(280.0));
+        assert!(!v2.bottom_dock_maximized);
+        assert!(v2.pinned_sidebar_items.is_empty());
+
+        // Wave 1B CoreEvents: AliasesLoaded, EphemeralAuthTokenReady (memory-only), TemplatePreviewReady offline
+        let mut global_aliases = BTreeMap::new();
+        global_aliases.insert("dp".to_owned(), "deploy".to_owned());
+        gui.apply_core_event(CoreEvent::AliasesLoaded {
+            global: global_aliases,
+            clusters: BTreeMap::new(),
+        });
+        assert_eq!(
+            gui.global_aliases.get("dp").map(String::as_str),
+            Some("deploy")
+        );
+
+        gui.apply_core_event(CoreEvent::EphemeralAuthTokenReady {
+            service: "mcp".to_owned(),
+            token: Some(clustivo_types::RedactedSecret::new("ephem-tok-123")),
+        });
+        assert_eq!(
+            gui.ephemeral_auth_tokens
+                .get("mcp")
+                .map(clustivo_types::RedactedSecret::expose_secret),
+            Some("ephem-tok-123")
+        );
+
+        // BUG-P5-27: offline TemplatePreviewReady preserved when active_cluster is None
+        gui.active_cluster = None;
+        gui.apply_core_event(CoreEvent::TemplatePreviewReady(
+            clustivo_types::TemplatePreviewReport {
+                source_path: "/tmp/chart".to_owned(),
+                ..Default::default()
+            },
+        ));
+        assert_eq!(
+            gui.last_template_preview
+                .as_ref()
+                .map(|r| r.source_path.as_str()),
+            Some("/tmp/chart")
+        );
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn wave1b_port_forward_resolution_binary_secrets_and_global_scope_transitions() {
+        let mut gui = GuiState::new(PlatformProfile::default(), default_mock_config());
+        let cid = ClusterId::from(STAGING_CLUSTER_ID);
+        let mut tx = rune::Tx::default();
+
+        // 1. Hotbar cluster click from Global scope transitions immediately to Pulse (or last_cluster_view)
+        gui.active_view = ActiveView::Catalog;
+        assert_eq!(gui.active_view.scope(), ViewScope::Global);
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(cid.clone()),
+        );
+        assert_eq!(gui.active_view, ActiveView::Pulse);
+        assert_eq!(gui.active_view.scope(), ViewScope::Cluster);
+
+        // EnterGlobalScope remembers last_cluster_view & returns cleanly on SelectCluster
+        gui.active_view = ActiveView::Workloads;
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Fleet),
+        );
+        assert_eq!(gui.active_view, ActiveView::Fleet);
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(cid.clone()),
+        );
+        assert_eq!(gui.active_view, ActiveView::Workloads);
+
+        // 2. Port-forward target resolution (Service port extraction + Workload->Service + friendly_alias None)
+        let svc_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::service(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout".to_owned(),
+            uid: ResourceUid::new("svc:checkout"),
+        };
+        let mut svc_rec = ResourceRecord {
+            key: svc_key.clone(),
+            status_phase: "Active".to_owned(),
+            health: HealthLevel::Healthy,
+            ..Default::default()
+        };
+        svc_rec.summary_json = Some(serde_json::json!({
+            "spec": { "ports": [{ "protocol": "TCP", "port": 9090 }] }
+        }));
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::service(),
+            is_reset: true,
+            upserts: vec![svc_rec],
+            deletes: Vec::new(),
+        });
+
+        let deploy_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout".to_owned(),
+            uid: ResourceUid::new("deploy:checkout"),
+        };
+        let pf_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::StartPortForwardForKey(deploy_key),
+        );
+        assert!(pf_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::StartPortForward(spec)
+                if spec.friendly_alias.is_none()
+                    && matches!(&spec.target, clustivo_types::PortForwardTarget::Service { name, service_port } if name == "checkout" && *service_port == 9090)
+        )));
+
+        // Uncached workload does NOT dispatch a bogus Pod(8080) forward
+        let missing_deploy = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("payments".to_owned()),
+            name: "unknown-worker".to_owned(),
+            uid: ResourceUid::new("deploy:unknown-worker"),
+        };
+        let bad_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::StartPortForwardForKey(missing_deploy),
+        );
+        assert!(bad_cmds.is_empty());
+
+        // DeletePortForwardPreset dispatches CoreCommand::DeletePortForwardPreset
+        let del_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::DeletePortForwardPreset(clustivo_types::PortForwardId::new("preset-1")),
+        );
+        assert!(del_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::DeletePortForwardPreset { id } if id.0 == "preset-1"
+        )));
+
+        // 3. BUG-P1-01: Binary-safe SecretRevealed + diff-only SaveSecretEdits
+        let sec_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                short_names: vec!["sec".to_owned()],
+                category: ResourceCategory::Config,
+            },
+            namespace: Some("payments".to_owned()),
+            name: "tls-bundle".to_owned(),
+            uid: ResourceUid::new("sec:tls-bundle"),
+        };
+        gui.open_inspector_local(sec_key.clone(), InspectorTab::Secrets);
+        let mut decoded = BTreeMap::new();
+        decoded.insert("MODE".to_owned(), "prod".to_owned());
+        let mut raw_b64 = BTreeMap::new();
+        raw_b64.insert("MODE".to_owned(), "cHJvZA==".to_owned());
+        raw_b64.insert("CERT_DER".to_owned(), "//8AAQ==".to_owned());
+        gui.apply_core_event(CoreEvent::SecretRevealed {
+            key: sec_key,
+            decoded_keys: decoded,
+            raw_base64: raw_b64,
+            binary_keys: vec!["CERT_DER".to_owned()],
+        });
+        let cert_row = gui
+            .inspector
+            .secret_rows
+            .iter()
+            .find(|r| r.key == "CERT_DER")
+            .expect("binary row present");
+        assert!(cert_row.is_binary);
+        assert!(cert_row.base64_mode);
+        assert_eq!(cert_row.value, "//8AAQ==");
+
+        // Edit only MODE -> diff-only patch must exclude untouched binary CERT_DER
+        if let Some(mode_row) = gui
+            .inspector
+            .secret_rows
+            .iter_mut()
+            .find(|r| r.key == "MODE")
+        {
+            mode_row.value = "staging".to_owned();
+        }
+        let _ = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::SaveSecretEdits);
+        if let Some(modal) = &gui.confirm_modal {
+            if let ConfirmActionKind::PatchSecretData { entries, .. } = &modal.action {
+                assert_eq!(entries.len(), 1);
+                assert_eq!(entries[0].key, "MODE");
+                assert_eq!(entries[0].value_utf8.as_deref(), Some("staging"));
+            } else {
+                panic!("expected PatchSecretData confirm modal");
+            }
+        }
     }
 }
