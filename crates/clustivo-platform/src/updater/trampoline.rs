@@ -414,7 +414,8 @@ pub fn run_staged_update_trampoline_with_options(
     let mut child = spawn_relaunched_target(&relaunch_exe, &manifest.relaunch_args)?;
     let launched_pid = Some(child.id());
 
-    match monitor_post_launch_watchdog(&mut child, opts.crash_watchdog_duration)? {
+    let verdict = monitor_post_launch_watchdog(&mut child, opts.crash_watchdog_duration)?;
+    match verdict {
         WatchdogVerdict::Healthy => {
             manifest.updated_at_ms = now_epoch_ms();
             write_handoff_manifest_atomic(manifest_path, &manifest)?;
@@ -430,6 +431,9 @@ pub fn run_staged_update_trampoline_with_options(
             })
         }
         WatchdogVerdict::Crashed(reason) => {
+            // Release the OS child handle before rolling back the executable or `.app` directory
+            // (prevents Windows handle-retention conflicts during directory/binary rename).
+            drop(child);
             if let Some(ref bkp_str) = manifest.backup_binary {
                 let bkp = Path::new(bkp_str);
                 if let Some(ref bundle_str) = manifest.macos_app_bundle
@@ -1824,6 +1828,10 @@ fn main() {{
         std::fs::create_dir_all(cur_bundle.join("Contents/MacOS")).unwrap();
         std::fs::write(cur_bundle.join("Contents/Info.plist"), plist_xml).unwrap();
         let v1_exe = compile_mock_bin(&cur_bundle.join("Contents/MacOS"), "clustivo", "0.1.0", 0);
+        let exe_name = v1_exe
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("mock executable file name");
 
         // Build incoming v2 Clustivo.app with a crashing executable
         let new_bundle = dmg_dir.join("Clustivo.app");
@@ -1835,7 +1843,7 @@ fn main() {{
         let backup = swap_app_bundle_with(
             &new_bundle,
             &cur_bundle,
-            "clustivo",
+            exe_name,
             CLUSTIVO_BUNDLE_ID,
             copy_dir_recursive,
             |a, b| std::fs::rename(a, b),
@@ -1864,7 +1872,7 @@ fn main() {{
             sha256_verified: "a".repeat(64),
             origin: InstallOrigin::MacAppBundle {
                 bundle_path: cur_bundle.to_string_lossy().into_owned(),
-                exe_name: "clustivo".to_owned(),
+                exe_name: exe_name.to_owned(),
             },
             staged_binary: v1_exe.to_string_lossy().into_owned(),
             target_binary: v1_exe.to_string_lossy().into_owned(),

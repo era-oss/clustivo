@@ -54,7 +54,7 @@ where
     {
         return InstallOrigin::HomebrewFormula {
             formula,
-            relaunch_exe: relaunch_exe.to_string_lossy().into_owned(),
+            relaunch_exe: relaunch_exe.to_string_lossy().replace('\\', "/"),
         };
     }
 
@@ -222,12 +222,8 @@ pub fn homebrew_formula_for_exe(exe: &Path) -> Option<(String, PathBuf)> {
     if !is_valid_formula_name(formula) || prefix.is_empty() {
         return None;
     }
-    let exe_name = exe.file_name()?.to_string_lossy().into_owned();
-    let relaunch = PathBuf::from(prefix)
-        .join("opt")
-        .join(formula)
-        .join("bin")
-        .join(exe_name);
+    let exe_name = norm.rsplit('/').next().filter(|s| !s.is_empty())?;
+    let relaunch = PathBuf::from(format!("{prefix}/opt/{formula}/bin/{exe_name}"));
     Some((formula.to_owned(), relaunch))
 }
 
@@ -872,6 +868,15 @@ mod tests {
         assert_eq!(
             homebrew_formula_for_exe(Path::new("/opt/homebrew/Cellar/-evil/1.0/bin/x")),
             None
+        );
+        assert_eq!(
+            homebrew_formula_for_exe(Path::new(
+                "/opt/homebrew/Cellar/clustivo/0.1.0/bin/clustivo"
+            )),
+            Some((
+                "clustivo".to_owned(),
+                PathBuf::from("/opt/homebrew/opt/clustivo/bin/clustivo"),
+            ))
         );
     }
 }

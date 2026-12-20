@@ -478,7 +478,7 @@ pub fn default_shell() -> String {
 /// Input writes go through a bounded channel + dedicated OS writer thread so `write_bytes`
 /// never blocks Tokio async workers or deadlocks `close()` (`CONC-01`).
 pub struct LocalPtyTransport {
-    writer_tx: Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>,
+    writer_tx: Arc<Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>>,
     master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child: Arc<Mutex<Option<Box<dyn Child + Send + Sync>>>>,
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
@@ -604,6 +604,7 @@ impl LocalPtyTransport {
         };
 
         let (writer_tx, writer_rx) = std_mpsc::sync_channel::<Vec<u8>>(PTY_WRITE_CHANNEL_CAPACITY);
+        let writer_tx_slot = Arc::new(Mutex::new(Some(writer_tx)));
         let closed = Arc::new(AtomicBool::new(false));
         let closed_writer = Arc::clone(&closed);
 
@@ -636,6 +637,7 @@ impl LocalPtyTransport {
         let child_arc = Arc::new(Mutex::new(Some(child)));
         let child_reader = Arc::clone(&child_arc);
         let signal_reader = output_signal.clone();
+        let writer_tx_reader = Arc::clone(&writer_tx_slot);
 
         if let Err(err) = std::thread::Builder::new()
             .name("clustivo-pty-reader".to_owned())
@@ -648,6 +650,7 @@ impl LocalPtyTransport {
                         Ok(n) => {
                             let chunk = &buf[..n];
                             session.process_bytes(chunk);
+                            forward_pty_writes(&session, &writer_tx_reader);
                             if let Some(sig) = &signal_reader {
                                 sig.mark_dirty();
                             }
@@ -703,7 +706,7 @@ impl LocalPtyTransport {
         }
 
         Ok(Self {
-            writer_tx: Mutex::new(Some(writer_tx)),
+            writer_tx: writer_tx_slot,
             master: Mutex::new(Some(pair.master)),
             child: child_arc,
             killer: Mutex::new(killer),
@@ -902,6 +905,33 @@ fn wait_pty_child_bounded(child: &mut (dyn Child + Send + Sync), timeout: Durati
     }
 }
 
+/// Forwards emulator-generated replies (such as CSI DSR `\x1b[6n` -> `\x1b[<row>;<col>R`
+/// required by Windows ConPTY with `PSEUDOCONSOLE_INHERIT_CURSOR`) back to PTY stdin using
+/// non-blocking `try_send` so a full stdin queue can never deadlock the reader thread.
+fn forward_pty_writes(
+    session: &TerminalSession,
+    writer_tx: &Mutex<Option<std_mpsc::SyncSender<Vec<u8>>>>,
+) {
+    let replies = session.drain_pty_writes();
+    if replies.is_empty() {
+        return;
+    }
+    let sender = writer_tx.lock().ok().and_then(|guard| guard.clone());
+    let Some(tx) = sender else {
+        return;
+    };
+    for reply in replies {
+        match tx.try_send(reply) {
+            Ok(()) => {}
+            Err(std_mpsc::TrySendError::Full(_)) => {
+                tracing::trace!("PTY input queue full; dropping emulator reply");
+                break;
+            }
+            Err(std_mpsc::TrySendError::Disconnected(_)) => break,
+        }
+    }
+}
+
 fn to_pty_size(size: TerminalSize) -> PtySize {
     PtySize {
         rows: size.rows.max(1),
@@ -969,5 +999,38 @@ mod tests {
             }
         }
         let _ = pid;
+    }
+
+    #[test]
+    fn forward_pty_writes_replies_to_dsr_and_never_deadlocks_when_stdin_is_full() {
+        let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+        let (tx, rx) = std_mpsc::sync_channel::<Vec<u8>>(1);
+        let slot = Mutex::new(Some(tx));
+
+        // 1. ConPTY startup DSR (`ESC[6n`) produces `ESC[1;1R` immediately on the writer channel.
+        session.process_bytes(b"\x1b[6n");
+        forward_pty_writes(&session, &slot);
+        assert_eq!(rx.try_recv().expect("DSR reply"), b"\x1b[1;1R");
+
+        // 2. When the bounded stdin channel is full, forwarding must drop non-blockingly without
+        //    deadlocking the reader thread.
+        slot.lock()
+            .expect("lock")
+            .as_ref()
+            .expect("sender")
+            .try_send(b"fill-slot".to_vec())
+            .expect("fill channel");
+        session.process_bytes(b"hi\x1b[6n");
+        forward_pty_writes(&session, &slot);
+        assert_eq!(rx.try_recv().expect("pre-filled item"), b"fill-slot");
+        assert!(
+            rx.try_recv().is_err(),
+            "reply should be dropped non-blockingly when channel is full"
+        );
+
+        // 3. After close clears the writer slot, forwarding is a clean no-op.
+        drop(slot.lock().expect("lock").take());
+        session.process_bytes(b"\x1b[6n");
+        forward_pty_writes(&session, &slot);
     }
 }

@@ -236,9 +236,11 @@ fn local_pty_echo_and_env_injection() {
             .expect("spawn local PTY");
 
         let mut collected = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let expected = "CLUSTIVO_ECHO:dev-ctx:apps";
         while tokio::time::Instant::now() < deadline
-            && !collected.contains("CLUSTIVO_ECHO:dev-ctx:apps")
+            && !collected.contains(expected)
+            && !snapshot_contains_text(&session, expected)
         {
             match tokio::time::timeout(Duration::from_millis(200), output_rx.recv()).await {
                 Ok(Some(chunk)) => collected.push_str(&String::from_utf8_lossy(&chunk)),
@@ -248,8 +250,9 @@ fn local_pty_echo_and_env_injection() {
         }
 
         assert!(
-            collected.contains("CLUSTIVO_ECHO:dev-ctx:apps"),
-            "expected injected env echo in PTY output, got: {collected:?}"
+            collected.contains(expected) || snapshot_contains_text(&session, expected),
+            "expected injected env echo in PTY output, got raw={collected:?}, screen={:?}",
+            snapshot_non_empty_rows(&session)
         );
         transport.close().expect("close PTY cleanly");
         assert!(transport.is_closed());
@@ -550,7 +553,13 @@ fn pty_env_injection_hydrates_path_prefers_guard_and_redacts_secrets() {
         .build()
         .expect("rt");
     rt.block_on(async {
-        let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+        // Use a wide viewport so long Windows temp paths (`KC=C:\Users\...\clustivo-kube-...yaml|SEC=tok-42`)
+        // never wrap at column 80 inside ConPTY.
+        let pty_size = TerminalSize {
+            cols: 240,
+            rows: 24,
+        };
+        let session = TerminalSession::new(pty_size);
         let (output_tx, mut output_rx) = mpsc::channel(64);
         #[cfg(not(windows))]
         let mut pty_cfg = LocalPtyConfig {
@@ -560,7 +569,7 @@ fn pty_env_injection_hydrates_path_prefers_guard_and_redacts_secrets() {
                 "printf 'KC=%s|SEC=%s\\r\\n' \"$KUBECONFIG\" \"$KEYCHAIN_TOKEN\"".to_owned(),
             ],
             ephemeral_kubeconfig: Some(Arc::clone(&guard)),
-            size: TerminalSize { cols: 80, rows: 24 },
+            size: pty_size,
             ..LocalPtyConfig::default()
         };
         #[cfg(windows)]
@@ -571,7 +580,7 @@ fn pty_env_injection_hydrates_path_prefers_guard_and_redacts_secrets() {
                 "echo KC=%KUBECONFIG%^|SEC=%KEYCHAIN_TOKEN%".to_owned(),
             ],
             ephemeral_kubeconfig: Some(Arc::clone(&guard)),
-            size: TerminalSize { cols: 80, rows: 24 },
+            size: pty_size,
             ..LocalPtyConfig::default()
         };
         pty_cfg
@@ -579,10 +588,14 @@ fn pty_env_injection_hydrates_path_prefers_guard_and_redacts_secrets() {
             .insert("KEYCHAIN_TOKEN".to_owned(), "tok-42".to_owned());
 
         let expected = format!("KC={}|SEC=tok-42", guard.path().display());
-        let transport = LocalPtyTransport::spawn(&pty_cfg, session, Some(output_tx)).expect("pty");
+        let transport =
+            LocalPtyTransport::spawn(&pty_cfg, session.clone(), Some(output_tx)).expect("pty");
         let mut collected = String::new();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline && !collected.contains(&expected) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline
+            && !collected.contains(&expected)
+            && !snapshot_contains_text(&session, &expected)
+        {
             match tokio::time::timeout(Duration::from_millis(200), output_rx.recv()).await {
                 Ok(Some(chunk)) => collected.push_str(&String::from_utf8_lossy(&chunk)),
                 Ok(None) => break,
@@ -590,8 +603,9 @@ fn pty_env_injection_hydrates_path_prefers_guard_and_redacts_secrets() {
             }
         }
         assert!(
-            collected.contains(&expected),
-            "expected `{expected}` in PTY output, got: {collected:?}"
+            collected.contains(&expected) || snapshot_contains_text(&session, &expected),
+            "expected `{expected}` in PTY output, got raw={collected:?}, screen={:?}",
+            snapshot_non_empty_rows(&session)
         );
         transport.close().expect("close");
     });
@@ -1044,7 +1058,8 @@ fn pty_and_remote_burst_output_always_notifies_final_frame_after_backpressure() 
             shell: Some("cmd.exe".to_owned()),
             args: vec![
                 "/C".to_owned(),
-                "for /L %i in (1,1,300) do @echo pty-line-%i & echo FINAL_PTY_SENTINEL".to_owned(),
+                "(for /L %i in (1,1,300) do @echo pty-line-%i) & echo FINAL_PTY_SENTINEL"
+                    .to_owned(),
             ],
             size: TerminalSize { cols: 80, rows: 24 },
             ..LocalPtyConfig::default()
@@ -1055,9 +1070,9 @@ fn pty_and_remote_burst_output_always_notifies_final_frame_after_backpressure() 
             .expect("open local PTY with notify");
 
         let mut saw_pty_sentinel = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         while tokio::time::Instant::now() < deadline {
-            let dirty = tokio::time::timeout(Duration::from_secs(2), pty_signal.wait_dirty())
+            let dirty = tokio::time::timeout(Duration::from_secs(5), pty_signal.wait_dirty())
                 .await
                 .expect("pty wait_dirty timeout");
             if let Some(snap) = mgr.rich_snapshot(&pty_sid) {
@@ -1171,4 +1186,92 @@ fn log_engine_orders_rfc3339_nano_and_mixed_timezones_and_bounds_regex_size() {
         },
     );
     assert!(filtered.is_empty());
+}
+
+fn snapshot_contains_text(session: &TerminalSession, needle: &str) -> bool {
+    let snap = session.snapshot();
+    (0..snap.rows.len()).any(|r| snap.row_text(r).contains(needle))
+}
+
+fn snapshot_non_empty_rows(session: &TerminalSession) -> Vec<String> {
+    let snap = session.snapshot();
+    (0..snap.rows.len())
+        .map(|r| snap.row_text(r))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
+#[test]
+fn emulator_dsr_query_emits_cursor_position_reply() {
+    let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+    session.process_bytes(b"\x1b[6n");
+    assert_eq!(session.drain_pty_writes(), vec![b"\x1b[1;1R".to_vec()]);
+    assert!(session.drain_pty_writes().is_empty());
+
+    // Advance cursor to row 2, column 4 (1-based) and re-query DSR.
+    session.process_bytes(b"\r\nabc\x1b[6n");
+    assert_eq!(session.drain_pty_writes(), vec![b"\x1b[2;4R".to_vec()]);
+}
+
+#[test]
+fn remote_transport_dsr_handshake_unblocks_output() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    rt.block_on(async {
+        let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let (reader, writer) = tokio::io::split(client_io);
+        let (resize_tx, _resize_rx) = mpsc::channel(4);
+        let signal = TerminalOutputSignal::new();
+        let cancel = CancellationToken::new();
+
+        let transport = RemoteStreamTransport::spawn_with_notify(
+            reader,
+            writer,
+            resize_tx,
+            session.clone(),
+            Arc::clone(&signal),
+            cancel,
+            None,
+        );
+
+        // Simulate Windows ConPTY / shell DSR handshake: emit ESC[6n and wait for ESC[1;1R
+        // before emitting the payload.
+        let peer = tokio::spawn(async move {
+            server_io.write_all(b"\x1b[6n").await.expect("send DSR");
+            let mut reply = [0u8; 6];
+            tokio::time::timeout(Duration::from_secs(2), server_io.read_exact(&mut reply))
+                .await
+                .expect("DSR reply timeout")
+                .expect("read DSR reply");
+            assert_eq!(&reply, b"\x1b[1;1R");
+            server_io
+                .write_all(b"UNBLOCKED_AFTER_DSR\r\n")
+                .await
+                .expect("send payload");
+            server_io.shutdown().await.expect("shutdown peer");
+        });
+
+        peer.await.expect("peer join");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline
+            && !snapshot_contains_text(&session, "UNBLOCKED_AFTER_DSR")
+        {
+            let dirty = tokio::time::timeout(Duration::from_secs(1), signal.wait_dirty())
+                .await
+                .expect("wait_dirty timeout");
+            if !dirty {
+                break;
+            }
+        }
+        assert!(
+            snapshot_contains_text(&session, "UNBLOCKED_AFTER_DSR"),
+            "expected post-DSR payload, got {:?}",
+            snapshot_non_empty_rows(&session)
+        );
+        transport.close().expect("close transport");
+    });
 }

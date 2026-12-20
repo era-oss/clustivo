@@ -42,7 +42,7 @@ async fn race_cancel<F: Future>(cancel: &CancellationToken, fut: F) -> Option<F:
 /// Adapter bridging arbitrary async byte streams (`AsyncRead` + `AsyncWrite`) and a resize
 /// channel into a thread-safe [`TerminalSession`].
 pub struct RemoteStreamTransport {
-    input_tx: Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    input_tx: Arc<Mutex<Option<mpsc::Sender<Vec<u8>>>>>,
     resize_tx: Mutex<Option<mpsc::Sender<TerminalSize>>>,
     cancel: CancellationToken,
     closed: Arc<AtomicBool>,
@@ -146,6 +146,7 @@ impl RemoteStreamTransport {
         W: AsyncWrite + Unpin + Send + 'static,
     {
         let (input_tx, mut input_rx) = mpsc::channel::<Vec<u8>>(REMOTE_CHANNEL_CAPACITY);
+        let input_tx_slot = Arc::new(Mutex::new(Some(input_tx)));
         let closed = Arc::new(AtomicBool::new(false));
         let on_close_arc: CleanupCallback = Arc::new(Mutex::new(on_close));
 
@@ -153,6 +154,7 @@ impl RemoteStreamTransport {
         let read_cancel = cancel.clone();
         let read_signal = output_signal.clone();
         let read_cleanup = Arc::clone(&on_close_arc);
+        let read_input_tx = Arc::clone(&input_tx_slot);
         tokio::spawn(async move {
             let mut buf = [0u8; 8192];
             let mut missed_tx_notify = false;
@@ -162,6 +164,7 @@ impl RemoteStreamTransport {
                     Ok(n) => {
                         let chunk = &buf[..n];
                         session.process_bytes(chunk);
+                        forward_remote_pty_writes(&session, &read_input_tx);
                         if let Some(sig) = &read_signal {
                             sig.mark_dirty();
                         }
@@ -239,7 +242,7 @@ impl RemoteStreamTransport {
         });
 
         Self {
-            input_tx: Mutex::new(Some(input_tx)),
+            input_tx: input_tx_slot,
             resize_tx: Mutex::new(Some(resize_tx)),
             cancel,
             closed,
@@ -311,6 +314,30 @@ impl Drop for RemoteStreamTransport {
     fn drop(&mut self) {
         if let Err(err) = self.close() {
             tracing::debug!(error = %err, "RemoteStreamTransport drop close failed");
+        }
+    }
+}
+
+fn forward_remote_pty_writes(
+    session: &TerminalSession,
+    input_tx: &Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+) {
+    let replies = session.drain_pty_writes();
+    if replies.is_empty() {
+        return;
+    }
+    let sender = input_tx.lock().ok().and_then(|guard| guard.clone());
+    let Some(tx) = sender else {
+        return;
+    };
+    for reply in replies {
+        match tx.try_send(reply) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::trace!("remote terminal input channel full; dropping emulator reply");
+                break;
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => break,
         }
     }
 }
