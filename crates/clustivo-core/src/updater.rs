@@ -1775,6 +1775,7 @@ fn create_unique_private_stage_dir(staging_root: &Path) -> Result<PathBuf, AppEr
         let token = &hasher.finalize_hex()[..24];
         let candidate = staging_root.join(format!("clustivo-update-{token}"));
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {

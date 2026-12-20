@@ -61,6 +61,9 @@ pub async fn resolve_login_shell_path() -> Option<String> {
     {
         use std::process::Stdio;
         use std::time::Duration;
+        if tokio::runtime::Handle::try_current().is_err() {
+            return std::env::var("PATH").ok();
+        }
         let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_owned());
         let mut cmd = command_no_window(&shell);
         cmd.args(["-lc", "printf '%s' \"$PATH\""])
@@ -187,5 +190,20 @@ mod tests {
         assert!(cli_exists_in_prefixes("helm", &prefixes));
         assert!(cli_exists_in_prefixes("kubectl", &prefixes));
         assert!(!cli_exists_in_prefixes("missing-cli", &prefixes));
+    }
+
+    #[test]
+    fn resolve_login_shell_path_does_not_panic_without_tokio_runtime() {
+        use std::future::Future;
+        use std::pin::pin;
+        use std::task::{Context, Poll, Waker};
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = pin!(resolve_login_shell_path());
+        match fut.as_mut().poll(&mut cx) {
+            Poll::Ready(resolved) => assert_eq!(resolved, std::env::var("PATH").ok()),
+            Poll::Pending => panic!("resolve_login_shell_path must not pend without Tokio runtime"),
+        }
     }
 }

@@ -340,20 +340,16 @@ fn helm_cli_arg_builders_pin_scope_without_shell() {
 
 #[test]
 fn helm_cli_returns_not_installed_for_missing_binary() {
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::{Context, Poll, Waker};
-
-    let cli = HelmCli::with_binary("/nonexistent/clustivo-missing-helm-binary");
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut fut = pin!(cli.version());
-    let poll = fut.as_mut().poll(&mut cx);
-    let err = match poll {
-        Poll::Ready(Err(e)) => e,
-        Poll::Ready(Ok(v)) => panic!("expected NotInstalled error, got Ok({v})"),
-        Poll::Pending => panic!("missing binary spawn should fail immediately"),
-    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    let err = rt.block_on(async {
+        let cli = HelmCli::with_binary("/nonexistent/clustivo-missing-helm-binary");
+        cli.version()
+            .await
+            .expect_err("expected NotInstalled error for missing binary")
+    });
     assert!(matches!(err, HelmCliError::NotInstalled { .. }));
     let app_err: clustivo_types::AppError = err.into();
     assert_eq!(app_err.kind, ErrorKind::Helm);
