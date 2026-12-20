@@ -223,12 +223,15 @@ impl LocalMcpServer {
             .map(|a| a.port())
             .unwrap_or(config.port);
 
-        let effective_token = config
+        let effective_token = match config
             .auth_token
             .as_ref()
             .map(|s| s.expose_secret().trim().to_owned())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(generate_session_bearer_token);
+        {
+            Some(configured) => configured,
+            None => generate_session_bearer_token()?,
+        };
         let auth_secret = Arc::new(RedactedSecret::new(effective_token));
 
         let token = CancellationToken::new();
@@ -357,15 +360,9 @@ impl LocalMcpServer {
     }
 }
 
-fn generate_session_bearer_token() -> String {
+fn generate_session_bearer_token() -> Result<String, AppError> {
     let mut entropy = [0_u8; 32];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            drop(f.read_exact(&mut entropy));
-        }
-    }
+    clustivo_platform::fill_os_random(&mut entropy)?;
     let mut hasher = Sha256Hasher::new();
     hasher.update(&entropy);
     let seq = MCP_TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -379,7 +376,7 @@ fn generate_session_bearer_token() -> String {
     hasher.update(&nanos.to_le_bytes());
     let ptr_addr = (&seq as *const u64) as usize;
     hasher.update(&ptr_addr.to_le_bytes());
-    hasher.finalize_hex()
+    Ok(hasher.finalize_hex())
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1112,5 +1109,23 @@ impl McpDataSource for StaticMcpDataSource {
             .get(&(cluster_id.clone(), namespace.to_owned(), pod.to_owned()))
             .cloned()
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_session_bearer_token;
+
+    #[test]
+    fn generate_session_bearer_token_returns_unique_nonzero_hex() {
+        let tok_a = generate_session_bearer_token().unwrap();
+        let tok_b = generate_session_bearer_token().unwrap();
+        assert_eq!(tok_a.len(), 64);
+        assert_eq!(tok_b.len(), 64);
+        assert!(tok_a.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(tok_b.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(tok_a, "0".repeat(64));
+        assert_ne!(tok_b, "0".repeat(64));
+        assert_ne!(tok_a, tok_b);
     }
 }

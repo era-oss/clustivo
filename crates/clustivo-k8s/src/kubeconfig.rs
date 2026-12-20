@@ -603,7 +603,11 @@ where
     }
 
     let bounded_timeout = clamp_interactive_exec_timeout(timeout);
+    let login_path = clustivo_platform::resolve_login_shell_path().await;
     let mut cmd = command_no_window(command);
+    if let Some(ref path_val) = login_path {
+        cmd.env("PATH", path_val);
+    }
     cmd.args(&ctx.exec_args)
         .envs(&ctx.exec_env)
         .stdin(std::process::Stdio::null())
@@ -1058,9 +1062,7 @@ pub fn stable_cluster_id(kubeconfig_path: &str, context_name: &str) -> ClusterId
 }
 
 fn default_kubeconfig_path() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|home| PathBuf::from(home).join(".kube").join("config"))
+    clustivo_platform::paths::resolve_os_home_dir().map(|home| home.join(".kube").join("config"))
 }
 
 #[cfg(test)]

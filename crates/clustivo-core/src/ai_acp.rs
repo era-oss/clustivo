@@ -847,18 +847,62 @@ fn extract_first_number(text: &str) -> Option<i32> {
 }
 
 fn find_executable_in_path(binary: &str, path_env: &str) -> Option<PathBuf> {
+    find_executable_in_path_for_mode(binary, path_env, cfg!(windows))
+}
+
+fn find_executable_in_path_for_mode(
+    binary: &str,
+    path_env: &str,
+    windows_mode: bool,
+) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env) {
         let candidate = dir.join(binary);
         if candidate.is_file() {
             return Some(candidate);
         }
-        #[cfg(windows)]
-        {
-            let exe = dir.join(format!("{binary}.exe"));
-            if exe.is_file() {
-                return Some(exe);
+        if windows_mode {
+            for ext in ["exe", "cmd", "bat"] {
+                let with_ext = dir.join(format!("{binary}.{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
             }
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_executable_in_path_for_mode;
+
+    #[test]
+    fn find_executable_in_path_probes_exe_cmd_and_bat_on_windows_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path();
+        let path_env = bin_dir.to_string_lossy().into_owned();
+
+        std::fs::write(bin_dir.join("claude.cmd"), b"@echo off\r\n").unwrap();
+        std::fs::write(bin_dir.join("codex.bat"), b"@echo off\r\n").unwrap();
+        std::fs::write(bin_dir.join("gemini.exe"), b"MZ").unwrap();
+
+        // Unix mode does not probe Windows script extensions.
+        assert!(find_executable_in_path_for_mode("claude", &path_env, false).is_none());
+        assert!(find_executable_in_path_for_mode("codex", &path_env, false).is_none());
+        assert!(find_executable_in_path_for_mode("gemini", &path_env, false).is_none());
+
+        // Windows mode discovers `.exe`, `.cmd`, and `.bat` shims.
+        assert_eq!(
+            find_executable_in_path_for_mode("claude", &path_env, true),
+            Some(bin_dir.join("claude.cmd"))
+        );
+        assert_eq!(
+            find_executable_in_path_for_mode("codex", &path_env, true),
+            Some(bin_dir.join("codex.bat"))
+        );
+        assert_eq!(
+            find_executable_in_path_for_mode("gemini", &path_env, true),
+            Some(bin_dir.join("gemini.exe"))
+        );
+    }
 }

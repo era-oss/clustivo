@@ -421,6 +421,68 @@ fn reap_child_async(mut child: Child) {
     }
 }
 
+/// Fills `dest` with cryptographically secure random bytes from the host OS CSPRNG
+/// (`/dev/urandom` on Unix, `BCryptGenRandom` with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` on Windows).
+///
+/// Always fails closed if OS entropy cannot be obtained.
+pub fn fill_os_random(dest: &mut [u8]) -> Result<(), AppError> {
+    if dest.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        let mut file = fs::File::open("/dev/urandom").map_err(|e| {
+            AppError::internal(format!("failed opening /dev/urandom for OS CSPRNG: {e}"))
+        })?;
+        file.read_exact(dest).map_err(|e| {
+            AppError::internal(format!(
+                "failed reading OS CSPRNG bytes from /dev/urandom: {e}"
+            ))
+        })?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::STATUS_SUCCESS;
+        use windows_sys::Win32::Security::Cryptography::{
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+        };
+
+        // Chunk to 1 MiB so every call fits cleanly in u32 on both 32-bit and 64-bit targets.
+        for chunk in dest.chunks_mut(1024 * 1024) {
+            let chunk_len = u32::try_from(chunk.len())
+                .map_err(|_| AppError::internal("OS CSPRNG chunk length exceeded u32::MAX"))?;
+            // SAFETY: `chunk` is a valid writable byte slice of length `chunk_len`, and a null
+            // algorithm handle is required when `BCRYPT_USE_SYSTEM_PREFERRED_RNG` is specified.
+            let status = unsafe {
+                BCryptGenRandom(
+                    std::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk_len,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status != STATUS_SUCCESS {
+                return Err(AppError::internal(format!(
+                    "BCryptGenRandom failed with NTSTATUS 0x{:08x}",
+                    status.cast_unsigned()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(AppError::unsupported(
+            "OS CSPRNG is not supported on this target platform",
+        ))
+    }
+}
+
 /// Atomically writes exported bytes (YAML, CSV, JSON, SARIF, PNG, PDF, logs) via a sibling
 /// temporary file + `sync_all` + rename so partial exports are never left on disk.
 pub fn write_export_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
@@ -594,5 +656,29 @@ mod tests {
 
         write_export_file_atomic(&target, br#"{"v":2}"#).unwrap();
         assert_eq!(fs::read(&target).unwrap(), br#"{"v":2}"#);
+    }
+
+    #[test]
+    fn fill_os_random_produces_nonzero_unique_outputs() {
+        let mut empty = [];
+        fill_os_random(&mut empty).unwrap();
+
+        let mut buf_a = [0_u8; 32];
+        let mut buf_b = [0_u8; 32];
+        fill_os_random(&mut buf_a).unwrap();
+        fill_os_random(&mut buf_b).unwrap();
+
+        assert!(
+            buf_a.iter().any(|&b| b != 0),
+            "CSPRNG output must be non-zero"
+        );
+        assert!(
+            buf_b.iter().any(|&b| b != 0),
+            "CSPRNG output must be non-zero"
+        );
+        assert_ne!(
+            buf_a, buf_b,
+            "consecutive 32-byte CSPRNG outputs must be unique"
+        );
     }
 }

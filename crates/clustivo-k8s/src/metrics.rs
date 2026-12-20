@@ -2662,4 +2662,101 @@ mod tests {
         .unwrap();
         assert!(nan_series.is_empty());
     }
+
+    #[test]
+    fn parses_kubelet_psi_cpu_mem_io_and_distinguishes_prom_error_vs_empty_samples() {
+        let summary_with_psi = r#"{
+            "node": {
+                "nodeName": "worker-psi-1",
+                "fs": { "usedBytes": 2048, "capacityBytes": 8192, "availableBytes": 6144 },
+                "cpu": { "psi": { "some": { "avg10": 12.75 } } },
+                "memory": { "psi": { "some": { "avg10": 4.25 } } },
+                "io": { "psi": { "some": { "avg10": 19.5 } } }
+            },
+            "pods": []
+        }"#;
+        let stats = parse_kubelet_stats_summary(
+            &ClusterId::from("psi-cluster"),
+            "worker-psi-1",
+            summary_with_psi,
+        )
+        .unwrap();
+        assert_eq!(stats.psi_cpu_some_avg10, Some(12.75));
+        assert_eq!(stats.psi_memory_some_avg10, Some(4.25));
+        assert_eq!(stats.psi_io_some_avg10, Some(19.5));
+
+        let summary_without_psi = r#"{
+            "node": {
+                "nodeName": "worker-no-psi",
+                "fs": { "usedBytes": 100, "capacityBytes": 200 }
+            },
+            "pods": []
+        }"#;
+        let stats_none = parse_kubelet_stats_summary(
+            &ClusterId::from("psi-cluster"),
+            "worker-no-psi",
+            summary_without_psi,
+        )
+        .unwrap();
+        assert_eq!(stats_none.psi_cpu_some_avg10, None);
+        assert_eq!(stats_none.psi_memory_some_avg10, None);
+        assert_eq!(stats_none.psi_io_some_avg10, None);
+
+        // Empty vector result succeeds cleanly with zero series (distinct from query error).
+        let empty_vec_json = r#"{
+            "status": "success",
+            "data": { "resultType": "vector", "result": [] }
+        }"#;
+        let empty_vec = parse_prometheus_response(
+            empty_vec_json,
+            MetricUnit::Millicores,
+            MetricsSourceKind::PrometheusProxy,
+        )
+        .unwrap();
+        assert!(empty_vec.is_empty());
+
+        // Matrix with empty values array succeeds cleanly with zero samples.
+        let empty_matrix_json = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "matrix",
+                "result": [{ "metric": { "pod": "web-0" }, "values": [] }]
+            }
+        }"#;
+        let empty_matrix = parse_prometheus_response(
+            empty_matrix_json,
+            MetricUnit::Bytes,
+            MetricsSourceKind::PrometheusProxy,
+        )
+        .unwrap();
+        assert_eq!(empty_matrix.len(), 1);
+        assert!(empty_matrix.iter().all(|s| s.points.is_empty()));
+
+        // Prometheus status=error MUST return Err with the backend error message.
+        let error_json = r#"{
+            "status": "error",
+            "errorType": "bad_data",
+            "error": "invalid parameter \"query\": parse error at char 5"
+        }"#;
+        let err = parse_prometheus_response(
+            error_json,
+            MetricUnit::Millicores,
+            MetricsSourceKind::PrometheusProxy,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Internal);
+        assert!(err.message.contains("parse error at char 5"));
+
+        // Alerts endpoint likewise distinguishes empty list vs backend error.
+        let empty_alerts =
+            parse_prometheus_alerts_response(r#"{"status":"success","data":{"alerts":[]}}"#)
+                .unwrap();
+        assert!(empty_alerts.is_empty());
+        let alert_err = parse_prometheus_alerts_response(
+            r#"{"status":"error","error":"alertmanager unreachable"}"#,
+        )
+        .unwrap_err();
+        assert_eq!(alert_err.kind, ErrorKind::Internal);
+        assert!(alert_err.message.contains("alertmanager unreachable"));
+    }
 }

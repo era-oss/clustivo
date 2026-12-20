@@ -540,6 +540,53 @@ async fn handle_connection(mut stream: TcpStream, ctx: ServerContext) {
             .header("upgrade")
             .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
         if is_ws {
+            if let Some(override_code) = ctx
+                .state
+                .read()
+                .ok()
+                .and_then(|g| g.path_status_overrides.get(&req.path).copied())
+            {
+                let status = status_json(
+                    override_code,
+                    "Error",
+                    &format!(
+                        "configured status override {override_code} for {}",
+                        req.path
+                    ),
+                );
+                let _ = write_json_response(&mut stream, override_code, &status)
+                    .await
+                    .ok();
+                continue;
+            }
+            if req.path.ends_with("/portforward") {
+                let parts: Vec<&str> = req.path.trim_start_matches('/').split('/').collect();
+                // /api/v1/namespaces/{ns}/pods/{name}/portforward
+                if parts.len() == 7
+                    && parts[0] == "api"
+                    && parts[1] == "v1"
+                    && parts[2] == "namespaces"
+                    && parts[4] == "pods"
+                    && parts[6] == "portforward"
+                {
+                    let pod_exists = ctx.state.read().ok().is_some_and(|g| {
+                        g.objects.contains_key(&(
+                            "/api/v1/pods".to_owned(),
+                            parts[3].to_owned(),
+                            parts[5].to_owned(),
+                        ))
+                    });
+                    if !pod_exists {
+                        let status = status_json(
+                            404,
+                            "NotFound",
+                            &format!("pods \"{}\" not found", parts[5]),
+                        );
+                        let _ = write_json_response(&mut stream, 404, &status).await.ok();
+                        continue;
+                    }
+                }
+            }
             handle_websocket_upgrade(&mut stream, &req, &ctx).await;
             break;
         }

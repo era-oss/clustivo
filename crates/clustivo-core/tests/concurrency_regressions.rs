@@ -7,30 +7,37 @@
 //! `CONC-15`, `CONC-16`, `CONC-17`, `CONC-18`, `CONC-23`.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 use clustivo_core::ai_acp::run_acp_child_with_stdin_timeout;
+#[cfg(unix)]
 use clustivo_core::http_local::run_curl_child_with_stdin_timeout;
 use clustivo_core::{
-    AiApprovalStore, CoreBackend, LocalMcpServer, PendingAiProposal, PluginContext,
-    RealCoreBackend, StaticMcpDataSource, UpdateEngine, apply_watch_batch_to_snapshot,
-    execute_plugin_action, run_trivy_cli_scan,
+    AiApprovalStore, CoreBackend, LocalMcpServer, PendingAiProposal, RealCoreBackend,
+    StaticMcpDataSource, UpdateEngine, apply_watch_batch_to_snapshot,
 };
+#[cfg(unix)]
+use clustivo_core::{PluginContext, execute_plugin_action, run_trivy_cli_scan};
 use clustivo_k8s::fakekube::FakeKubeServer;
 use clustivo_k8s::{SshTunnelHandle, SshTunnelSpec, WatchBatch};
+#[cfg(unix)]
 use clustivo_platform::process::command_no_window;
 use clustivo_platform::{KeychainBackend, MockKeychainBackend, StandardPaths, save_config_atomic};
 use clustivo_types::{
     AiActionProposal, AiSessionId, AppConfig, AppError, ClusterConnectionState, ClusterEnvironment,
     ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent, ErrorKind,
-    InstallOrigin, LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PluginActionDef,
-    PluginScope, PortForwardId, PortForwardSpec, PortForwardState, PortForwardTarget,
-    RedactedSecret, ResourceKindRef, ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize,
-    TerminalTarget, UpdateProgress, UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
+    InstallOrigin, LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PortForwardId,
+    PortForwardSpec, PortForwardState, PortForwardTarget, RedactedSecret, ResourceKindRef,
+    ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, UpdateProgress,
+    UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
 };
+#[cfg(unix)]
+use clustivo_types::{PluginActionDef, PluginScope};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;

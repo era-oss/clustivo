@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use clustivo_k8s::fakekube::FakeKubeServer;
 use clustivo_k8s::{
-    ClusterPool, DiscoveryCache, INITIAL_CHUNK_SIZE, PodExecOptions, PortForwardManager,
-    WatchManager, active_cancel_bridge_count, ensure_rustls_provider, stream_logs,
-    stream_logs_watching_rollout,
+    ClusterPool, DiscoveryCache, INITIAL_CHUNK_SIZE, MAX_CONCURRENT_NAMESPACE_LISTS,
+    PodExecOptions, PortForwardManager, WatchManager, active_cancel_bridge_count,
+    ensure_rustls_provider, stream_logs, stream_logs_watching_rollout,
 };
 use clustivo_types::{
     ClusterConnectionState, ClusterId, ErrorKind, LogStreamId, LogStreamSpec, LogTarget,
@@ -1286,4 +1286,130 @@ async fn watch_manager_410_gone_recovers_silently_with_chunked_deltas_and_no_err
     cancel.cancel();
     srv_cancel.cancel();
     drop(srv_task.await);
+}
+
+// ============================================================================
+// COV-05 (F-01.12): Namespace fallback listing caps peak in-flight concurrency at 16
+// ============================================================================
+
+#[tokio::test]
+async fn list_namespaces_fallback_caps_peak_in_flight_concurrency_at_16() {
+    ensure_rustls_provider();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv_cancel = CancellationToken::new();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let wave_gate = Arc::new(Notify::new());
+    let gate_released = Arc::new(AtomicBool::new(false));
+
+    let srv_task = tokio::spawn({
+        let cancel = srv_cancel.clone();
+        let in_flight = Arc::clone(&in_flight);
+        let peak = Arc::clone(&peak_in_flight);
+        let gate = Arc::clone(&wave_gate);
+        let released = Arc::clone(&gate_released);
+        async move {
+            loop {
+                let accepted = tokio::select! {
+                    () = cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((mut stream, _)) = accepted else {
+                    break;
+                };
+                let c = cancel.clone();
+                let in_flight = Arc::clone(&in_flight);
+                let peak = Arc::clone(&peak);
+                let gate = Arc::clone(&gate);
+                let released = Arc::clone(&released);
+                tokio::spawn(async move {
+                    let Some((_method, path_query)) = read_http_request_head(&mut stream).await
+                    else {
+                        return;
+                    };
+                    // Extract namespace from `/api/v1/namespaces/<ns>/pods`.
+                    let ns = path_query.split('/').nth(4).unwrap_or("default").to_owned();
+
+                    let current = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                    peak.fetch_max(current, Ordering::AcqRel);
+
+                    // Hold the first wave until concurrency reaches the cap (16) or a short
+                    // bounded timeout elapses so any missing semaphore would surge past 16.
+                    if current >= MAX_CONCURRENT_NAMESPACE_LISTS {
+                        // Brief overlap window so any 17th unthrottled task would also enter.
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        released.store(true, Ordering::Release);
+                        gate.notify_waiters();
+                    } else if !released.load(Ordering::Acquire) {
+                        tokio::select! {
+                            () = c.cancelled() => {
+                                in_flight.fetch_sub(1, Ordering::AcqRel);
+                                return;
+                            }
+                            () = gate.notified() => {}
+                            () = tokio::time::sleep(Duration::from_millis(120)) => {
+                                released.store(true, Ordering::Release);
+                                gate.notify_waiters();
+                            }
+                        }
+                    }
+
+                    let body = serde_json::json!({
+                        "apiVersion": "v1",
+                        "kind": "PodList",
+                        "metadata": { "resourceVersion": "1" },
+                        "items": [{
+                            "apiVersion": "v1",
+                            "kind": "Pod",
+                            "metadata": {
+                                "name": format!("pod-{ns}"),
+                                "namespace": ns,
+                                "uid": format!("uid-{ns}"),
+                                "resourceVersion": "1"
+                            },
+                            "spec": { "containers": [{ "name": "app", "image": "nginx:1.28" }] },
+                            "status": { "phase": "Running" }
+                        }]
+                    })
+                    .to_string();
+                    write_http_json(&mut stream, "200 OK", &body).await;
+                    in_flight.fetch_sub(1, Ordering::AcqRel);
+                });
+            }
+        }
+    });
+
+    let cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+    let client = Client::try_from(cfg).unwrap();
+    let discovery = DiscoveryCache::new();
+    let manager = WatchManager::new(ClusterId::from("ns-cap-cluster"));
+
+    let namespaces: Vec<String> = (0..24).map(|i| format!("ns-{i:02}")).collect();
+    let records = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.list_namespaces_fallback(&client, &discovery, &ResourceKindRef::pod(), &namespaces),
+    )
+    .await
+    .expect("list_namespaces_fallback must complete promptly")
+    .unwrap();
+
+    srv_cancel.cancel();
+    drop(srv_task.await);
+
+    let peak = peak_in_flight.load(Ordering::Acquire);
+    assert_eq!(
+        records.len(),
+        24,
+        "expected 1 pod from each of 24 namespaces"
+    );
+    assert!(
+        peak <= MAX_CONCURRENT_NAMESPACE_LISTS,
+        "peak in-flight namespace lists ({peak}) exceeded MAX_CONCURRENT_NAMESPACE_LISTS ({MAX_CONCURRENT_NAMESPACE_LISTS})"
+    );
+    assert!(
+        peak >= 2,
+        "expected concurrent namespace requests (peak={peak})"
+    );
 }

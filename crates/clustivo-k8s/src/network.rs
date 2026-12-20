@@ -424,8 +424,26 @@ impl SshTunnelSpec {
 
     /// Spawns the managed OpenSSH dynamic tunnel child process with `CREATE_NO_WINDOW` on Windows.
     pub fn spawn(&self) -> Result<SshTunnelHandle, AppError> {
+        self.spawn_with_path(None)
+    }
+
+    /// Resolves the macOS login-shell `PATH` (for Homebrew `ProxyCommand` helpers such as `coder`,
+    /// `cloudflared`, or `aws ssm`) and spawns the managed OpenSSH dynamic tunnel (`XPLAT-07`).
+    pub async fn spawn_with_login_path(&self) -> Result<SshTunnelHandle, AppError> {
+        let login_path = clustivo_platform::resolve_login_shell_path().await;
+        self.spawn_with_path(login_path.as_deref())
+    }
+
+    /// Spawns the managed OpenSSH dynamic tunnel child process, optionally overriding `PATH`.
+    pub fn spawn_with_path(
+        &self,
+        path_override: Option<&str>,
+    ) -> Result<SshTunnelHandle, AppError> {
         let args = self.checked_ssh_args()?;
         let mut cmd = command_no_window("ssh");
+        if let Some(path_val) = path_override.filter(|p| !p.is_empty()) {
+            cmd.env("PATH", path_val);
+        }
         cmd.args(args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())

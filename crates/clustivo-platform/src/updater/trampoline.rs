@@ -439,7 +439,7 @@ pub fn run_staged_update_trampoline_with_options(
                     rollback_app_bundle_directory(bkp, Path::new(bundle_str))?;
                 } else if bkp.exists() {
                     let target = Path::new(&manifest.target_binary);
-                    drop(atomic_swap_file_from_path(bkp, target)?);
+                    rollback_binary_from_backup(bkp, target)?;
                 }
             }
             manifest.state = RollbackState::RolledBack;
@@ -579,6 +579,9 @@ fn atomic_swap_file_from_path_verified(
         hasher.update(&buf[..n]);
         staged.as_file_mut().write_all(&buf[..n])?;
     }
+    // Release the OS file handle on `new_file` immediately after copying/hashing so Windows never
+    // fails with `ERROR_SHARING_VIOLATION` if `new_file == backup_path` (`XPLAT-03`).
+    drop(src);
     if let Some(expected) = expected_sha256 {
         let actual_sha = hasher.finalize_hex();
         if !sha256_hex_matches(&actual_sha, expected) {
@@ -641,6 +644,61 @@ fn atomic_swap_file_from_path_verified(
         drop(staged_path.keep());
         Ok(Some(backup_path))
     }
+}
+
+/// Restores a previously swapped executable from `backup_path` into `target_exe` without
+/// self-colliding on `<target_exe>.old` (safe on Windows where open handles block rename/unlink,
+/// `XPLAT-03`).
+pub fn rollback_binary_from_backup(backup_path: &Path, target_exe: &Path) -> Result<(), AppError> {
+    ensure_regular_non_symlink(backup_path, "backup_binary")?;
+    let bkp_meta = std::fs::symlink_metadata(backup_path)?;
+    if bkp_meta.len() == 0 {
+        return Err(AppError::validation(format!(
+            "backup binary `{}` is empty; refusing rollback",
+            backup_path.display()
+        )));
+    }
+
+    let mut displaced: Option<PathBuf> = None;
+    if let Ok(cur_meta) = std::fs::symlink_metadata(target_exe) {
+        if cur_meta.file_type().is_symlink() || !cur_meta.file_type().is_file() {
+            return Err(AppError::validation(format!(
+                "refusing rollback into non-regular or symlinked executable `{}`",
+                target_exe.display()
+            )));
+        }
+        let parent = target_exe
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = target_exe
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| AppError::validation("target executable has no file name"))?;
+        let failed = parent.join(format!(
+            ".{name}.failed-{}-{:x}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::rename(target_exe, &failed)?;
+        displaced = Some(failed);
+    }
+
+    if let Err(err) = std::fs::rename(backup_path, target_exe) {
+        if let Some(ref failed) = displaced {
+            drop(std::fs::rename(failed, target_exe));
+        }
+        return Err(AppError::internal(format!(
+            "failed restoring backup binary `{}` into `{}`: {err}",
+            backup_path.display(),
+            target_exe.display()
+        )));
+    }
+
+    if let Some(failed) = displaced {
+        drop(std::fs::remove_file(&failed));
+    }
+    Ok(())
 }
 
 /// Parses the mount point from `hdiutil attach -plist` output (XML or binary `bplist00`).
@@ -1852,5 +1910,47 @@ fn main() {{
         let msiexec = resolve_windows_msiexec_path(Some(r"D:\Windows"));
         assert!(msiexec.ends_with("msiexec.exe"));
         assert!(msiexec.to_string_lossy().contains("System32"));
+    }
+
+    #[test]
+    fn rollback_binary_from_backup_restores_when_backup_equals_target_old() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_exe = tmp.path().join(if cfg!(windows) {
+            "clustivo.exe"
+        } else {
+            "clustivo"
+        });
+        let backup_path = append_path_suffix(&target_exe, ".old");
+
+        std::fs::write(&target_exe, b"crashing-v0.2.0").unwrap();
+        std::fs::write(&backup_path, b"healthy-v0.1.0").unwrap();
+
+        rollback_binary_from_backup(&backup_path, &target_exe).unwrap();
+
+        assert_eq!(std::fs::read(&target_exe).unwrap(), b"healthy-v0.1.0");
+        assert!(
+            !backup_path.exists(),
+            "backup .old should be moved into target_exe"
+        );
+        let leftovers: Vec<String> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".failed-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "expected no leftover .failed-* files, found: {leftovers:?}"
+        );
+
+        // Also verify `atomic_swap_file_from_path` succeeds when `new_file == <target>.old`
+        // (src handle is dropped before removing/renaming backup_path).
+        std::fs::write(&backup_path, b"restored-via-swap").unwrap();
+        let new_backup = atomic_swap_file_from_path(&backup_path, &target_exe)
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_backup, backup_path);
+        assert_eq!(std::fs::read(&target_exe).unwrap(), b"restored-via-swap");
+        assert_eq!(std::fs::read(&backup_path).unwrap(), b"healthy-v0.1.0");
     }
 }

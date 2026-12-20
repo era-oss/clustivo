@@ -2252,3 +2252,338 @@ async fn dom12_live_projected_tls_secret_inspect_and_sanitizer_e2e() {
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn real_backend_e2e_diff_resources_strips_volatile_across_namespaces() {
+    // COV-11 (F-06.5): Execute `CoreCommand::DiffResources { strip_volatile: true }` against two
+    // live FakeKubeServer namespaces and verify volatile metadata is stripped while spec/data
+    // differences remain visible.
+    let server = FakeKubeServer::start().await.unwrap();
+    server.upsert_object(
+        "/api/v1/namespaces",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Namespace",
+            "metadata": { "name": "staging" }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/configmaps",
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "service-config",
+                "namespace": "default",
+                "uid": "uid-cm-default-volatile",
+                "creationTimestamp": "2026-01-01T00:00:00Z",
+                "managedFields": [{ "manager": "kubectl", "operation": "Apply" }]
+            },
+            "data": {
+                "log_level": "info",
+                "replicas_hint": "2"
+            }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/configmaps",
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {
+                "name": "service-config",
+                "namespace": "staging",
+                "uid": "uid-cm-staging-volatile",
+                "creationTimestamp": "2026-02-02T00:00:00Z",
+                "managedFields": [{ "manager": "helm", "operation": "Update" }]
+            },
+            "data": {
+                "log_level": "debug",
+                "replicas_hint": "4"
+            }
+        }),
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let kc = tmp.path().join("diff-kubeconfig.yaml");
+    server.write_kubeconfig(&kc, "dev-diff-e2e").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.kubeconfig_paths.push(kc.to_string_lossy().into_owned());
+    save_config_atomic(&paths, &cfg).unwrap();
+
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::new())).unwrap(),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = rx.recv().await else {
+        panic!("expected CatalogUpdated");
+    };
+    let cid = entries[0].cluster_id.clone();
+
+    let (tx, _rx) = mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let cm_kind = ResourceKindRef {
+        group: String::new(),
+        version: "v1".to_owned(),
+        kind: "ConfigMap".to_owned(),
+        plural: "configmaps".to_owned(),
+        namespaced: true,
+        ..ResourceKindRef::default()
+    };
+    let left = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: cm_kind.clone(),
+        namespace: Some("default".to_owned()),
+        name: "service-config".to_owned(),
+        uid: ResourceUid::from("uid-cm-default-volatile"),
+    };
+    let right = ObjectKey {
+        cluster_id: cid.clone(),
+        kind: cm_kind,
+        namespace: Some("staging".to_owned()),
+        name: "service-config".to_owned(),
+        uid: ResourceUid::from("uid-cm-staging-volatile"),
+    };
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::DiffResources {
+                left,
+                right,
+                strip_volatile: true,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let Some(CoreEvent::YamlDiffReady {
+        title,
+        left_label,
+        right_label,
+        left_yaml,
+        right_yaml,
+    }) = rx.recv().await
+    else {
+        panic!("expected YamlDiffReady");
+    };
+    assert!(title.contains("default/service-config"));
+    assert!(title.contains("staging/service-config"));
+    assert!(left_label.contains("default/service-config"));
+    assert!(right_label.contains("staging/service-config"));
+
+    // Volatile fields must be stripped from both sides.
+    for volatile in [
+        "uid-cm-default-volatile",
+        "uid-cm-staging-volatile",
+        "resourceVersion:",
+        "managedFields:",
+        "creationTimestamp:",
+    ] {
+        assert!(
+            !left_yaml.contains(volatile),
+            "left_yaml should strip `{volatile}`, got:\n{left_yaml}"
+        );
+        assert!(
+            !right_yaml.contains(volatile),
+            "right_yaml should strip `{volatile}`, got:\n{right_yaml}"
+        );
+    }
+
+    // Actual data differences must remain intact.
+    assert!(left_yaml.contains("log_level: info"));
+    assert!(right_yaml.contains("log_level: debug"));
+    assert!(left_yaml.contains("replicas_hint: '2'") || left_yaml.contains("replicas_hint: \"2\""));
+    assert!(
+        right_yaml.contains("replicas_hint: '4'") || right_yaml.contains("replicas_hint: \"4\"")
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn real_backend_e2e_promql_instant_range_queries_and_promql_toml_snippet_persistence() {
+    // COV-18 (F-10.7): Exercise `CoreCommand::RunPromQlQuery` (instant + range) against
+    // FakeKubeServer Prometheus API Service Proxy and verify PromQL snippet save/load persistence
+    // to `promql.toml` (including through workspace preset export/import).
+    use clustivo_platform::{
+        PromQlFile, load_promql_snippets_or_default, save_promql_snippets_atomic,
+    };
+    use clustivo_types::{
+        MetricUnit, MetricsSourceKind, PromQlQueryKind, PromQlQuerySpec, SavedPromQlSnippet,
+    };
+
+    let server = FakeKubeServer::start().await.unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let kc = tmp.path().join("promql-kubeconfig.yaml");
+    server.write_kubeconfig(&kc, "dev-promql-e2e").unwrap();
+
+    let mut cfg = AppConfig::default();
+    cfg.kubeconfig_paths.push(kc.to_string_lossy().into_owned());
+    save_config_atomic(&paths, &cfg).unwrap();
+
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap(),
+    );
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = rx.recv().await else {
+        panic!("expected CatalogUpdated");
+    };
+    let cid = entries[0].cluster_id.clone();
+
+    let (tx, _rx) = mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    // 1. Instant PromQL query via in-cluster Prometheus API Service Proxy.
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::RunPromQlQuery(PromQlQuerySpec {
+                cluster_id: cid.clone(),
+                query: r#"sum(rate(container_cpu_usage_seconds_total{namespace="default"}[5m]))"#
+                    .to_owned(),
+                kind: PromQlQueryKind::Instant,
+                start_epoch_ms: None,
+                end_epoch_ms: None,
+                step_secs: None,
+            }),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::PromQlQueryReady(instant_res)) = rx.recv().await else {
+        panic!("expected PromQlQueryReady for instant query");
+    };
+    assert!(!instant_res.empty_samples);
+    assert_eq!(instant_res.series.len(), 1);
+    assert_eq!(
+        instant_res.series[0].source,
+        MetricsSourceKind::PrometheusProxy
+    );
+    assert_eq!(instant_res.series[0].points.len(), 1);
+
+    // 2. Range PromQL query via in-cluster Prometheus API Service Proxy.
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::RunPromQlQuery(PromQlQuerySpec {
+                cluster_id: cid.clone(),
+                query: "container_memory_working_set_bytes".to_owned(),
+                kind: PromQlQueryKind::Range,
+                start_epoch_ms: Some(1_700_000_000_000),
+                end_epoch_ms: Some(1_700_000_600_000),
+                step_secs: Some(60),
+            }),
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::PromQlQueryReady(range_res)) = rx.recv().await else {
+        panic!("expected PromQlQueryReady for range query");
+    };
+    assert!(!range_res.empty_samples);
+    assert_eq!(range_res.series.len(), 1);
+    assert_eq!(
+        range_res.series[0].source,
+        MetricsSourceKind::PrometheusProxy
+    );
+    assert_eq!(range_res.series[0].points.len(), 3);
+
+    // 3. Persist PromQL snippets to `promql.toml`, export via RealCoreBackend, and import into a
+    // clean workspace verifying `promql.toml` is created and reloaded cleanly.
+    let snippet = SavedPromQlSnippet {
+        id: "e2e-pod-cpu".to_owned(),
+        name: "Default Pod CPU".to_owned(),
+        description: "CPU usage rate for default namespace".to_owned(),
+        query: r#"sum(rate(container_cpu_usage_seconds_total{namespace="default"}[5m]))"#
+            .to_owned(),
+        category: "compute".to_owned(),
+        unit: MetricUnit::Millicores,
+    };
+    save_promql_snippets_atomic(
+        &paths,
+        &PromQlFile {
+            snippets: vec![snippet.clone()],
+        },
+    )
+    .unwrap();
+    assert!(paths.promql_toml_path().is_file());
+    let loaded = load_promql_snippets_or_default(&paths).unwrap();
+    assert_eq!(loaded.snippets, vec![snippet.clone()]);
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::ExportWorkspacePreset {
+                name: "promql-e2e-preset".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::WorkspacePresetExported { name, toml_content }) = rx.recv().await else {
+        panic!("expected WorkspacePresetExported");
+    };
+    assert_eq!(name, "promql-e2e-preset");
+    assert!(toml_content.contains("e2e-pod-cpu"));
+
+    // Import into a fresh RealCoreBackend home and verify `promql.toml` is persisted on disk.
+    let import_tmp = tempfile::tempdir().unwrap();
+    let import_paths = StandardPaths::for_home(import_tmp.path().join("home"));
+    let import_backend =
+        RealCoreBackend::new_with_paths(import_paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    import_backend
+        .execute(
+            CoreCommand::ImportWorkspacePreset { toml_content },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::WorkspacePresetImported { .. })
+    ));
+    let imported_snippets = load_promql_snippets_or_default(&import_paths).unwrap();
+    assert_eq!(imported_snippets.snippets, vec![snippet]);
+
+    server.shutdown();
+}

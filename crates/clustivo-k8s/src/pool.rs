@@ -51,8 +51,8 @@ use crate::mutations::{
     uncordon_node,
 };
 use crate::network::{
-    ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook, SshTunnelEndpointHook,
-    SshTunnelHandle, SshTunnelSpec, TlsOverrideOptions,
+    ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, SshTunnelEndpointHook, SshTunnelHandle,
+    SshTunnelSpec, TlsOverrideOptions,
 };
 use crate::openapi::OpenApiSchemaCache;
 use crate::portforward::PortForwardManager;
@@ -772,7 +772,11 @@ impl ClusterPool {
                 }
                 let (proxy_uri, handle) = match hook.as_ref() {
                     Some(h) => h.open_tunnel(&spec)?,
-                    None => DefaultSshTunnelHook.open_tunnel(&spec)?,
+                    None => {
+                        let uri = spec.socks_uri()?;
+                        let handle = spec.spawn_with_login_path().await?;
+                        (uri, Some(handle))
+                    }
                 };
                 if let Some(ref h) = handle
                     && let Err(err) = h

@@ -685,13 +685,11 @@ pub fn convert_node_topology(src: clustivo_analysis::NodeTopology) -> clustivo_t
     }
 }
 
-/// Resolves the current OS user's home directory without relying on external crates.
+/// Resolves the current OS user's home directory using platform-native precedence
+/// (`USERPROFILE` before `HOME` on Windows, `HOME` before `USERPROFILE` on Unix).
 #[must_use]
 pub fn resolve_user_home_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
+    clustivo_platform::paths::resolve_os_home_dir().unwrap_or_else(std::env::temp_dir)
 }
 
 /// Shared map from `(cluster_id, namespace, pod_name)` to active `LogStreamId`.

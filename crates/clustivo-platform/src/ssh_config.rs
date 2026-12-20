@@ -328,7 +328,7 @@ fn is_coder_alias(alias: &str) -> bool {
 }
 
 fn expand_tilde_path(raw: &str, home: &Path) -> PathBuf {
-    if let Some(stripped) = raw.strip_prefix("~/") {
+    if let Some(stripped) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix(r"~\")) {
         home.join(stripped)
     } else if raw == "~" {
         home.to_path_buf()
@@ -533,5 +533,23 @@ Host vscode-remote-box
         let hosts = parse_ssh_config_hosts(tmp.path());
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].alias, "loop-ok");
+    }
+
+    #[test]
+    fn expand_tilde_path_supports_posix_and_windows_separators() {
+        let home = Path::new("/users/dev");
+        assert_eq!(expand_tilde_path("~", home), PathBuf::from("/users/dev"));
+        assert_eq!(
+            expand_tilde_path("~/.ssh/extra.conf", home),
+            home.join(".ssh/extra.conf")
+        );
+        assert_eq!(
+            expand_tilde_path(r"~\.ssh\extra.conf", home),
+            home.join(r".ssh\extra.conf")
+        );
+        assert_eq!(
+            expand_tilde_path("/etc/ssh/ssh_config", home),
+            PathBuf::from("/etc/ssh/ssh_config")
+        );
     }
 }

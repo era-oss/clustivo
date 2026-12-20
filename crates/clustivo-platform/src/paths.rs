@@ -1,6 +1,7 @@
 //! Cross-platform OS-standard directory resolution with hermetic `CLUSTIVO_HOME` support.
 
 use std::env;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use clustivo_types::{AppError, ErrorKind};
@@ -124,13 +125,7 @@ impl StandardPaths {
         {
             return false;
         }
-        #[cfg(windows)]
-        let real_home = env::var_os("USERPROFILE").or_else(|| env::var_os("HOME"));
-        #[cfg(not(windows))]
-        let real_home = env::var_os("HOME").or_else(|| env::var_os("USERPROFILE"));
-        real_home
-            .map(PathBuf::from)
-            .is_some_and(|real| real == self.home)
+        resolve_os_home_dir().is_some_and(|real| real == self.home)
     }
 
     #[must_use]
@@ -187,6 +182,31 @@ impl StandardPaths {
         ensure_private_dir(&self.state_dir)?;
         ensure_private_dir(&self.cache_dir)?;
         Ok(())
+    }
+}
+
+/// Resolves the current OS user's home directory using platform-native precedence:
+/// `USERPROFILE` before `HOME` on Windows (avoiding Git Bash/MSYS2 `HOME` divergence),
+/// and `HOME` before `USERPROFILE` on Unix.
+#[must_use]
+pub fn resolve_os_home_dir() -> Option<PathBuf> {
+    resolve_os_home_dir_from(
+        env::var_os("HOME").as_deref(),
+        env::var_os("USERPROFILE").as_deref(),
+        cfg!(windows),
+    )
+}
+
+fn resolve_os_home_dir_from(
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+    windows_mode: bool,
+) -> Option<PathBuf> {
+    let non_empty = |v: Option<&OsStr>| v.filter(|s| !s.is_empty()).map(PathBuf::from);
+    if windows_mode {
+        non_empty(userprofile).or_else(|| non_empty(home))
+    } else {
+        non_empty(home).or_else(|| non_empty(userprofile))
     }
 }
 
@@ -266,5 +286,30 @@ mod tests {
             tmp.path().join(".kube").join("config")
         );
         assert!(!paths.is_real_home());
+    }
+
+    #[test]
+    fn resolve_os_home_dir_respects_platform_precedence() {
+        let unix_home = OsStr::new("/home/alice");
+        let win_profile = OsStr::new(r"C:\Users\alice");
+
+        assert_eq!(
+            resolve_os_home_dir_from(Some(unix_home), Some(win_profile), false),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_os_home_dir_from(Some(unix_home), Some(win_profile), true),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        // Empty primary falls back to secondary.
+        assert_eq!(
+            resolve_os_home_dir_from(Some(unix_home), Some(OsStr::new("")), true),
+            Some(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            resolve_os_home_dir_from(Some(OsStr::new("")), Some(win_profile), false),
+            Some(PathBuf::from(r"C:\Users\alice"))
+        );
+        assert_eq!(resolve_os_home_dir_from(None, None, true), None);
     }
 }

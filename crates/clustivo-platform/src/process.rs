@@ -4,7 +4,7 @@
 //! - Asynchronous macOS login-shell `PATH` hydration for Finder/Spotlight GUI launches
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use clustivo_types::{OsKind, PlatformProfile};
 
@@ -84,6 +84,31 @@ pub async fn resolve_login_shell_path() -> Option<String> {
     }
 }
 
+/// Standard macOS Homebrew binary prefixes checked when Finder/Spotlight launches provide a
+/// minimal system `PATH`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const MACOS_HOMEBREW_BIN_PREFIXES: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn cli_exists_in_prefixes(name: &str, prefixes: &[&Path]) -> bool {
+    prefixes.iter().any(|dir| dir.join(name).is_file())
+}
+
+fn has_cli_binary(name: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if which::which(name).is_ok() {
+            return true;
+        }
+        let prefixes: Vec<&Path> = MACOS_HOMEBREW_BIN_PREFIXES.iter().map(Path::new).collect();
+        cli_exists_in_prefixes(name, &prefixes)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        which::which(name).is_ok()
+    }
+}
+
 /// Detects basic host OS/architecture/CLI availability for [`PlatformProfile`].
 #[must_use]
 pub fn detect_platform_profile() -> PlatformProfile {
@@ -104,8 +129,8 @@ pub fn detect_platform_profile() -> PlatformProfile {
         os,
         arch: std::env::consts::ARCH.to_owned(),
         hostname,
-        has_helm_cli: which::which("helm").is_ok(),
-        has_kubectl_cli: which::which("kubectl").is_ok(),
+        has_helm_cli: has_cli_binary("helm"),
+        has_kubectl_cli: has_cli_binary("kubectl"),
     }
 }
 
@@ -142,5 +167,25 @@ mod tests {
         let profile = detect_platform_profile();
         assert!(!profile.arch.is_empty());
         assert!(!profile.hostname.is_empty());
+    }
+
+    #[test]
+    fn cli_prefix_fallback_finds_binaries_in_homebrew_style_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let opt_hb = tmp.path().join("opt-homebrew-bin");
+        let usr_local = tmp.path().join("usr-local-bin");
+        std::fs::create_dir_all(&opt_hb).unwrap();
+        std::fs::create_dir_all(&usr_local).unwrap();
+
+        let prefixes = [opt_hb.as_path(), usr_local.as_path()];
+        assert!(!cli_exists_in_prefixes("helm", &prefixes));
+        assert!(!cli_exists_in_prefixes("kubectl", &prefixes));
+
+        std::fs::write(opt_hb.join("helm"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(usr_local.join("kubectl"), b"#!/bin/sh\n").unwrap();
+
+        assert!(cli_exists_in_prefixes("helm", &prefixes));
+        assert!(cli_exists_in_prefixes("kubectl", &prefixes));
+        assert!(!cli_exists_in_prefixes("missing-cli", &prefixes));
     }
 }

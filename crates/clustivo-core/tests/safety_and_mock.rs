@@ -4583,3 +4583,161 @@ fn verify_wasm_binary_header_rejects_overflowing_5byte_leb128() {
     assert_eq!(err.kind, ErrorKind::Validation);
     assert!(err.message.contains("overflow"));
 }
+
+#[tokio::test]
+async fn per_cluster_kubectl_and_helm_path_overrides_persist_and_drive_skew_checks() {
+    // COV-14 (F-08.5): Persist per-cluster `kubectl_path` & `helm_path` overrides via `SaveConfig`,
+    // verify they survive reload in `RealCoreBackend`, and verify version skew checks honor the
+    // configured override paths without auto-downloading binaries.
+    use std::sync::Arc;
+
+    use clustivo_core::RealCoreBackend;
+    use clustivo_helm::{VersionSkewLevel, detect_version_skew};
+    use clustivo_platform::{MockKeychainBackend, StandardPaths};
+    use clustivo_types::KubeBinaryOverride;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().join("home"));
+    let cid = ClusterId::from("prod-eu-1");
+
+    let custom_kubectl = tmp.path().join(if cfg!(windows) {
+        "custom-kubectl.cmd"
+    } else {
+        "custom-kubectl"
+    });
+    let custom_helm = tmp.path().join(if cfg!(windows) {
+        "custom-helm.cmd"
+    } else {
+        "custom-helm"
+    });
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &custom_kubectl,
+            "#!/bin/sh\necho '{\"clientVersion\":{\"gitVersion\":\"v1.31.2\"}}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&custom_kubectl, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(&custom_helm, "#!/bin/sh\necho 'v3.19.1+g980d8ac'\n").unwrap();
+        std::fs::set_permissions(&custom_helm, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let backend =
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap();
+    let mut cfg = backend.config();
+    cfg.kube_binary_overrides.insert(
+        cid.clone(),
+        KubeBinaryOverride {
+            kubectl_path: Some(custom_kubectl.to_string_lossy().into_owned()),
+            helm_path: Some(custom_helm.to_string_lossy().into_owned()),
+        },
+    );
+
+    let (tx, mut rx) = mpsc::channel(8);
+    backend
+        .execute(CoreCommand::SaveConfig(cfg), tx, CancellationToken::new())
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::MutationCompleted { ref action, .. }) if action == "save_config"
+    ));
+
+    let in_mem_cfg = backend.config();
+    let saved_ov = in_mem_cfg
+        .kube_binary_overrides
+        .get(&cid)
+        .expect("override must be present in backend config");
+    assert_eq!(
+        saved_ov.kubectl_path.as_deref(),
+        Some(custom_kubectl.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        saved_ov.helm_path.as_deref(),
+        Some(custom_helm.to_string_lossy().as_ref())
+    );
+
+    // Reload a brand-new RealCoreBackend from disk and assert overrides persisted intact.
+    let reloaded =
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap();
+    let reloaded_ov = reloaded
+        .config()
+        .kube_binary_overrides
+        .get(&cid)
+        .cloned()
+        .expect("override must survive RealCoreBackend reload");
+    assert_eq!(
+        reloaded_ov.kubectl_path.as_deref(),
+        Some(custom_kubectl.to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        reloaded_ov.helm_path.as_deref(),
+        Some(custom_helm.to_string_lossy().as_ref())
+    );
+
+    // Pure skew verification (cross-platform) + live configured override execution on Unix.
+    let pure_kubectl_skew = detect_version_skew("kubectl", "v1.31.2", "v1.34.0");
+    assert_eq!(pure_kubectl_skew.level, VersionSkewLevel::UnsupportedSkew);
+    assert_eq!(pure_kubectl_skew.minor_delta, Some(-3));
+
+    let pure_helm_ok = detect_version_skew("helm", "v3.19.1+g980d8ac", "v1.34.0");
+    assert_eq!(pure_helm_ok.level, VersionSkewLevel::Compatible);
+
+    #[cfg(unix)]
+    {
+        use clustivo_helm::{HelmCli, SemVer};
+
+        let helm_cli = HelmCli::with_binary(
+            reloaded_ov
+                .helm_path
+                .as_deref()
+                .map(std::path::PathBuf::from)
+                .unwrap(),
+        );
+        let helm_report = helm_cli.check_helm_version_skew("v1.34.0").await.unwrap();
+        assert_eq!(helm_report.level, VersionSkewLevel::Compatible);
+        assert_eq!(
+            helm_report.local_version,
+            Some(SemVer {
+                major: 3,
+                minor: 19,
+                patch: 1,
+            })
+        );
+
+        let kubectl_report = helm_cli
+            .check_kubectl_version_skew(
+                Some(std::path::Path::new(
+                    reloaded_ov.kubectl_path.as_deref().unwrap(),
+                )),
+                "v1.34.0",
+            )
+            .await
+            .unwrap();
+        assert_eq!(kubectl_report.level, VersionSkewLevel::UnsupportedSkew);
+        assert_eq!(
+            kubectl_report.local_version,
+            Some(SemVer {
+                major: 1,
+                minor: 31,
+                patch: 2,
+            })
+        );
+
+        // Non-existent override path must fail cleanly without auto-downloading anything.
+        let missing_bin = tmp.path().join("does-not-exist-helm");
+        let missing_cli = HelmCli::with_binary(missing_bin.clone());
+        assert!(
+            missing_cli
+                .check_helm_version_skew("v1.34.0")
+                .await
+                .is_err()
+        );
+        assert!(!missing_bin.exists());
+    }
+}

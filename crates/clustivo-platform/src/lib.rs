@@ -16,11 +16,12 @@ pub use keychain::{
 pub use os_utils::{
     ClipboardBackend, InMemoryClipboard, OsClipboardBackend, bump_clipboard_generation,
     copy_to_clipboard, copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using,
-    current_clipboard_generation, open_external_url, validate_external_url,
+    current_clipboard_generation, fill_os_random, open_external_url, validate_external_url,
     write_export_file_atomic,
 };
 pub use paths::{
     CLUSTIVO_HOME_ENV, StandardPaths, enforce_private_file_permissions, ensure_private_dir,
+    resolve_os_home_dir,
 };
 pub use process::{
     command_no_window, detect_platform_profile, resolve_login_shell_path, split_kubeconfig_env,

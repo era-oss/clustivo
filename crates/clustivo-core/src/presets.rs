@@ -150,32 +150,23 @@ pub fn export_workspace_preset(
         })
         .collect();
 
-    let promql_snippets = load_promql_snippets_or_default(paths)
-        .map(|f| f.snippets)
-        .unwrap_or_default();
-    let plugins = load_plugins_or_default(paths)
-        .map(|f| {
-            f.plugins
+    let promql_snippets = load_promql_snippets_or_default(paths)?.snippets;
+    let plugins = load_plugins_or_default(paths)?
+        .plugins
+        .into_iter()
+        .map(|mut p| {
+            p.args = p
+                .args
                 .into_iter()
-                .map(|mut p| {
-                    p.args = p
-                        .args
-                        .into_iter()
-                        .map(|a| SafetyGuard::redact_text_secrets(&a))
-                        .collect();
-                    p
-                })
-                .collect()
+                .map(|a| SafetyGuard::redact_text_secrets(&a))
+                .collect();
+            p
         })
-        .unwrap_or_default();
-    let policy_packs = load_policies_or_default(paths)
-        .map(|f| f.packs)
-        .unwrap_or_default();
-    let keymaps = load_keymaps_or_default(paths)
-        .map(|f| f.keymaps)
-        .unwrap_or_default();
+        .collect();
+    let policy_packs = load_policies_or_default(paths)?.packs;
+    let keymaps = load_keymaps_or_default(paths)?.keymaps;
 
-    let mut app_projects = store.list_app_projects().unwrap_or_default();
+    let mut app_projects = store.list_app_projects()?;
     if app_projects.is_empty() {
         app_projects.clone_from(&config.app_projects);
     }
@@ -248,6 +239,30 @@ pub fn import_workspace_preset_with_options(
         validate_plugin(plugin)?;
     }
 
+    // Pre-load existing user TOML files BEFORE mutating config/store or writing any file so a
+    // malformed or unreadable user file aborts preset import cleanly without wiping data (`XPLAT-10`).
+    let mut existing_promql = if persist_files && !bundle.promql_snippets.is_empty() {
+        Some(load_promql_snippets_or_default(paths)?)
+    } else {
+        None
+    };
+    let mut existing_plugins =
+        if persist_files && allow_import_plugins && !bundle.plugins.is_empty() {
+            Some(load_plugins_or_default(paths)?)
+        } else {
+            None
+        };
+    let mut existing_policies = if persist_files && !bundle.policy_packs.is_empty() {
+        Some(load_policies_or_default(paths)?)
+    } else {
+        None
+    };
+    let mut existing_keymaps = if persist_files && !bundle.keymaps.is_empty() {
+        Some(load_keymaps_or_default(paths)?)
+    } else {
+        None
+    };
+
     // Non-destructive merge into AppConfig (never touches global_read_only, cluster_overrides,
     // kubeconfig_paths, network_profiles, ai_config, or mcp_config).
     for (k, v) in &bundle.aliases {
@@ -280,8 +295,7 @@ pub fn import_workspace_preset_with_options(
     let mut imported_plugins_count = 0_usize;
     if persist_files {
         save_config_atomic(paths, config)?;
-        if !bundle.promql_snippets.is_empty() {
-            let mut file = load_promql_snippets_or_default(paths).unwrap_or_default();
+        if let Some(ref mut file) = existing_promql {
             for snip in &bundle.promql_snippets {
                 if let Some(pos) = file.snippets.iter().position(|s| s.id == snip.id) {
                     file.snippets[pos] = snip.clone();
@@ -292,12 +306,11 @@ pub fn import_workspace_preset_with_options(
             save_promql_snippets_atomic(
                 paths,
                 &PromQlFile {
-                    snippets: file.snippets,
+                    snippets: file.snippets.clone(),
                 },
             )?;
         }
-        if allow_import_plugins && !bundle.plugins.is_empty() {
-            let mut file = load_plugins_or_default(paths).unwrap_or_default();
+        if let Some(ref mut file) = existing_plugins {
             for p in &bundle.plugins {
                 if let Some(pos) = file.plugins.iter().position(|x| x.id == p.id) {
                     file.plugins[pos] = p.clone();
@@ -309,12 +322,11 @@ pub fn import_workspace_preset_with_options(
             save_plugins_atomic(
                 paths,
                 &PluginsFile {
-                    plugins: file.plugins,
+                    plugins: file.plugins.clone(),
                 },
             )?;
         }
-        if !bundle.policy_packs.is_empty() {
-            let mut file = load_policies_or_default(paths).unwrap_or_default();
+        if let Some(ref mut file) = existing_policies {
             for pack in &bundle.policy_packs {
                 if let Some(pos) = file.packs.iter().position(|x| x.id == pack.id) {
                     file.packs[pos] = pack.clone();
@@ -322,10 +334,14 @@ pub fn import_workspace_preset_with_options(
                     file.packs.push(pack.clone());
                 }
             }
-            save_policies_atomic(paths, &PoliciesFile { packs: file.packs })?;
+            save_policies_atomic(
+                paths,
+                &PoliciesFile {
+                    packs: file.packs.clone(),
+                },
+            )?;
         }
-        if !bundle.keymaps.is_empty() {
-            let mut file = load_keymaps_or_default(paths).unwrap_or_default();
+        if let Some(ref mut file) = existing_keymaps {
             for km in &bundle.keymaps {
                 if let Some(pos) = file.keymaps.iter().position(|x| x.action == km.action) {
                     file.keymaps[pos] = km.clone();
@@ -336,7 +352,7 @@ pub fn import_workspace_preset_with_options(
             save_keymaps_atomic(
                 paths,
                 &KeymapsFile {
-                    keymaps: file.keymaps,
+                    keymaps: file.keymaps.clone(),
                 },
             )?;
         }
@@ -1033,5 +1049,51 @@ mod tests {
 
         let deep_table = format!("t = {}{}", "{ a = ".repeat(500), "}".repeat(500));
         assert!(parse_toml_document(&deep_table).is_err());
+    }
+
+    #[test]
+    fn import_workspace_preset_aborts_without_wiping_malformed_promql_toml() {
+        // XPLAT-10: A syntax error in an existing user `promql.toml` must fail preset import
+        // safely and leave the user's file completely untouched on disk.
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = super::StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let store = super::LocalStore::open(&paths).unwrap();
+
+        let malformed_content =
+            "[[snippets]]\nid = \"precious-user-query\"\nquery = [unterminated\n";
+        std::fs::write(paths.promql_toml_path(), malformed_content).unwrap();
+
+        let preset_toml = r#"
+schema_version = 1
+name = "team-preset"
+exported_at_epoch_ms = 1700000000000
+sanitized = true
+
+[[promql_snippets]]
+id = "team-cpu"
+name = "Team CPU"
+description = "Cluster CPU usage"
+query = "sum(rate(container_cpu_usage_seconds_total[5m]))"
+category = "compute"
+builtin = false
+"#;
+        let mut config = super::AppConfig::default();
+        let err = super::import_workspace_preset(preset_toml, &mut config, &paths, &store, true)
+            .expect_err("malformed promql.toml must abort preset import");
+        assert!(
+            !err.message.is_empty(),
+            "expected descriptive parse error when promql.toml is malformed"
+        );
+
+        // User's original malformed promql.toml must remain completely intact!
+        let preserved = std::fs::read_to_string(paths.promql_toml_path()).unwrap();
+        assert_eq!(preserved, malformed_content);
+
+        // Export must also propagate the parse error rather than silently dropping user snippets.
+        assert!(
+            super::export_workspace_preset("backup", &config, &paths, &store, 1_700_000_000_000)
+                .is_err()
+        );
     }
 }

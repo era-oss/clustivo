@@ -535,6 +535,14 @@ fn pty_env_injection_hydrates_path_prefers_guard_and_redacts_secrets() {
         let hydrated = hydrate_login_path(Some("/a:/b:/a")).expect("hydrated path");
         assert_eq!(hydrated.matches("/a").count(), 1);
     }
+    #[cfg(windows)]
+    {
+        assert_eq!(
+            hydrate_login_path(Some(r"C:\Tools;C:\Windows")).as_deref(),
+            Some(r"C:\Tools;C:\Windows")
+        );
+        assert_eq!(hydrate_login_path(None), None);
+    }
 
     // Also verify end-to-end PTY spawn passes isolated KUBECONFIG & secret_env cleanly.
     let rt = tokio::runtime::Builder::new_current_thread()

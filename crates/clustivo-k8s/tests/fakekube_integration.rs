@@ -1613,3 +1613,254 @@ async fn observability_kubelet_external_prom_alerts_openapi_v3_v2_sweep_all_and_
     assert!(bench_res.p95_ms >= bench_res.p50_ms);
     assert_eq!(bench_res.histogram_buckets.len(), 8);
 }
+
+#[tokio::test]
+async fn multi_cluster_pool_isolates_401_and_unreachable_failures_from_healthy_cluster() {
+    // COV-01 (F-01.3): One ClusterPool managing unreachable + 401 clusters alongside a live
+    // healthy cluster must keep the healthy cluster's discovery, watches, and mutations unaffected.
+    let failing_401_server = FakeKubeServer::start().await.unwrap();
+    failing_401_server.set_force_unauthorized(true);
+
+    let healthy_server = FakeKubeServer::start().await.unwrap();
+
+    // Reserve and drop a loopback port to guarantee an immediate Connection Refused endpoint.
+    let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    let mut dead_cfg = kube::Config::new(format!("http://{dead_addr}").parse().unwrap());
+    dead_cfg.default_retry = false;
+
+    let pool = ClusterPool::new();
+    let cid_401 = ClusterId::from("cluster-a-401");
+    let cid_dead = ClusterId::from("cluster-a-unreachable");
+    let cid_live = ClusterId::from("cluster-b-healthy");
+
+    let (res_401, res_dead, res_live) = tokio::join!(
+        pool.connect_with_kube_config(cid_401.clone(), failing_401_server.kube_config().unwrap()),
+        pool.connect_with_kube_config(cid_dead.clone(), dead_cfg),
+        pool.connect_with_kube_config(cid_live.clone(), healthy_server.kube_config().unwrap()),
+    );
+
+    let err_401 = res_401.expect_err("401 cluster must fail connection");
+    assert_eq!(err_401.kind, ErrorKind::SignInNeeded);
+    assert!(matches!(
+        pool.connection_state(&cid_401),
+        ClusterConnectionState::SignInNeeded(_) | ClusterConnectionState::Error(_)
+    ));
+    assert!(pool.session(&cid_401).is_err());
+
+    let err_dead = res_dead.expect_err("unreachable cluster must fail connection");
+    assert_ne!(err_dead.kind, ErrorKind::Cancelled);
+    assert!(matches!(
+        pool.connection_state(&cid_dead),
+        ClusterConnectionState::Error(_) | ClusterConnectionState::Disconnected
+    ));
+    assert!(pool.session(&cid_dead).is_err());
+
+    // Healthy Cluster B must connect cleanly and operate without interference.
+    res_live.expect("healthy Cluster B must succeed despite sibling failures");
+    assert_eq!(
+        pool.connection_state(&cid_live),
+        ClusterConnectionState::Connected
+    );
+
+    let kinds = pool.list_discovered_kinds(&cid_live).await.unwrap();
+    assert!(kinds.iter().any(|k| k.kind == "Pod"));
+    assert!(kinds.iter().any(|k| k.kind == "Deployment"));
+
+    // Watch live deltas on Cluster B while Cluster A remains broken.
+    let (tx, mut rx) = mpsc::channel(32);
+    let watch_cancel = CancellationToken::new();
+    pool.watch_resource_kind(
+        &cid_live,
+        ResourceKindRef::pod(),
+        Some("default".to_owned()),
+        tx,
+        watch_cancel.clone(),
+    )
+    .unwrap();
+
+    let initial = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(initial.is_reset);
+
+    healthy_server.upsert_object(
+        "/api/v1/pods",
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": { "name": "isolated-ok-pod", "namespace": "default" },
+            "spec": { "containers": [{ "name": "app", "image": "nginx:1.28" }] },
+            "status": { "phase": "Running" }
+        }),
+    );
+
+    let delta = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!delta.is_reset);
+    assert!(
+        delta
+            .upserts
+            .iter()
+            .any(|rec| rec.key.name == "isolated-ok-pod"),
+        "expected live watch delta on healthy Cluster B"
+    );
+
+    // Execute a mutation on Cluster B and verify it succeeds cleanly.
+    let deploy_key = ObjectKey {
+        cluster_id: cid_live.clone(),
+        kind: ResourceKindRef::deployment(),
+        namespace: Some("default".to_owned()),
+        name: "web".to_owned(),
+        uid: ResourceUid::from("uid-deploy-web"),
+    };
+    let scaled = pool.scale_workload(&deploy_key, 4).await.unwrap();
+    assert_eq!(scaled, 4);
+    assert_eq!(
+        healthy_server
+            .get_object("/apis/apps/v1/deployments", "default", "web")
+            .unwrap()["spec"]["replicas"],
+        4
+    );
+
+    watch_cancel.cancel();
+    pool.disconnect(&cid_live).await.unwrap();
+}
+
+#[tokio::test]
+async fn service_port_forward_auto_rebinds_on_endpointslice_pod_replacement() {
+    // COV-15 (F-09.2): Start a Service port-forward initially resolving `web-0`, replace `web-0`
+    // with `web-1` in `EndpointSlice`, reconnect on the same local port, and verify
+    // `PortForwardState::Rebinding` -> `Active` (`resolved_pod_name == Some("web-1")`) + echo.
+    let server = FakeKubeServer::start().await.unwrap();
+    let pool = ClusterPool::new();
+    let cid = ClusterId::from("pf-rebind-cluster");
+    pool.connect_with_kube_config(cid.clone(), server.kube_config().unwrap())
+        .await
+        .unwrap();
+
+    let (pf_tx, mut pf_rx) = mpsc::channel(64);
+    let pf_cancel = CancellationToken::new();
+    let pf_id = PortForwardId::new("pf-web-rebind");
+    let pf_spec = PortForwardSpec {
+        id: pf_id.clone(),
+        cluster_id: cid.clone(),
+        namespace: "default".to_owned(),
+        target: PortForwardTarget::Service {
+            name: "web-svc".to_owned(),
+            service_port: 80,
+        },
+        local_host: "127.0.0.1".to_owned(),
+        local_port: 0,
+        friendly_alias: Some("web-rebind".to_owned()),
+        auto_reconnect: true,
+        allow_non_loopback: false,
+    };
+    pool.start_port_forward(pf_spec, pf_tx, pf_cancel.clone())
+        .await
+        .unwrap();
+
+    let initial = tokio::time::timeout(Duration::from_secs(5), pf_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(initial.state, PortForwardState::Active);
+    assert_eq!(initial.resolved_pod_name.as_deref(), Some("web-0"));
+    let local_port = initial.bound_local_port;
+    assert!(local_port > 0);
+
+    // 1. Initial connection echoes via `web-0`.
+    {
+        let mut tcp = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
+        tcp.write_all(b"before-rollout").await.unwrap();
+        let mut buf = [0u8; 14];
+        tokio::time::timeout(Duration::from_secs(5), tcp.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"before-rollout");
+    }
+
+    // 2. Replace backing Pod `web-0` -> `web-1` and update EndpointSlice `web-svc-abc`.
+    server.delete_object("/api/v1/pods", "default", "web-0");
+    server.upsert_object(
+        "/api/v1/pods",
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "web-1",
+                "namespace": "default",
+                "labels": { "app": "web" }
+            },
+            "spec": {
+                "containers": [{ "name": "nginx", "image": "nginx:1.28" }]
+            },
+            "status": { "phase": "Running" }
+        }),
+    );
+    server.upsert_object(
+        "/apis/discovery.k8s.io/v1/endpointslices",
+        serde_json::json!({
+            "apiVersion": "discovery.k8s.io/v1",
+            "kind": "EndpointSlice",
+            "metadata": {
+                "name": "web-svc-abc",
+                "namespace": "default",
+                "labels": { "kubernetes.io/service-name": "web-svc" }
+            },
+            "addressType": "IPv4",
+            "ports": [{ "name": "http", "port": 8080 }],
+            "endpoints": [{
+                "addresses": ["10.244.0.11"],
+                "conditions": { "ready": true },
+                "targetRef": { "kind": "Pod", "namespace": "default", "name": "web-1" }
+            }]
+        }),
+    );
+
+    // 3. Open a new TCP connection on the SAME local port -> must trigger Rebinding -> Active on `web-1`.
+    let mut tcp2 = TcpStream::connect(("127.0.0.1", local_port)).await.unwrap();
+    tcp2.write_all(b"after-rebind!").await.unwrap();
+    let mut buf2 = [0u8; 13];
+    tokio::time::timeout(Duration::from_secs(5), tcp2.read_exact(&mut buf2))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&buf2, b"after-rebind!");
+    drop(tcp2);
+
+    let mut saw_rebinding = false;
+    let mut saw_active_web1 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline && !(saw_rebinding && saw_active_web1) {
+        if let Ok(Some(st)) = tokio::time::timeout(Duration::from_millis(500), pf_rx.recv()).await {
+            if matches!(st.state, PortForwardState::Rebinding(_)) {
+                saw_rebinding = true;
+            }
+            if st.state == PortForwardState::Active
+                && st.resolved_pod_name.as_deref() == Some("web-1")
+                && st.bound_local_port == local_port
+            {
+                saw_active_web1 = true;
+            }
+        }
+    }
+    assert!(
+        saw_rebinding,
+        "expected PortForwardState::Rebinding after web-0 replacement"
+    );
+    assert!(
+        saw_active_web1,
+        "expected PortForwardState::Active rebound to web-1 on same local port"
+    );
+
+    pool.stop_port_forward(&pf_id).await.unwrap();
+    pf_cancel.cancel();
+}
