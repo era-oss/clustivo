@@ -3307,17 +3307,114 @@ impl GuiState {
     #[must_use]
     pub fn cluster_initials(&self, cid: &ClusterId) -> String {
         let name = self.cluster_display_name(cid);
-        let mut chars = name
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|part| !part.is_empty())
-            .filter_map(|part| part.chars().next());
-        let first = chars.next().unwrap_or('K').to_ascii_uppercase();
-        let second = chars
-            .next()
-            .or_else(|| name.chars().nth(1))
-            .unwrap_or('8')
-            .to_ascii_uppercase();
-        format!("{first}{second}")
+        let tokens = tokenize_cluster_name_for_badge(&name);
+        derive_short_cluster_badge(&tokens, &name)
+    }
+
+    /// Computes unique, disambiguated 2–3 character Hotbar badges across all clusters in `ids`.
+    ///
+    /// Strips any longest common leading token prefix shared by all clusters (e.g.
+    /// `passiontech-k0s-cicd` / `passiontech-k0s-nonprod` / `passiontech-k0s-prod` -> `CI` /
+    /// `NPR` / `PRD` instead of identical `PK` badges) and deduplicates any remaining collisions.
+    #[must_use]
+    pub fn hotbar_cluster_badges(&self, ids: &[ClusterId]) -> HashMap<ClusterId, String> {
+        let tokenized: Vec<(ClusterId, String, Vec<String>)> = ids
+            .iter()
+            .map(|cid| {
+                let name = self.cluster_display_name(cid);
+                let tokens = tokenize_cluster_name_for_badge(&name);
+                (cid.clone(), name, tokens)
+            })
+            .collect();
+
+        // Find longest common leading token prefix when >= 2 clusters are on the Hotbar.
+        let mut common_prefix_len = 0usize;
+        if tokenized.len() >= 2 {
+            let min_len = tokenized.iter().map(|(_, _, t)| t.len()).min().unwrap_or(0);
+            for i in 0..min_len {
+                let first = &tokenized[0].2[i];
+                if tokenized.iter().all(|(_, _, t)| t[i] == *first) {
+                    common_prefix_len = i + 1;
+                } else {
+                    break;
+                }
+            }
+            // Only strip common prefix if every cluster still retains at least one token after it.
+            if tokenized
+                .iter()
+                .any(|(_, _, t)| t.len() <= common_prefix_len)
+            {
+                common_prefix_len = common_prefix_len.saturating_sub(1);
+            }
+        }
+
+        let mut base_badges: Vec<(ClusterId, String)> = tokenized
+            .iter()
+            .map(|(cid, name, tokens)| {
+                let slice = if common_prefix_len < tokens.len() {
+                    &tokens[common_prefix_len..]
+                } else {
+                    tokens.as_slice()
+                };
+                let badge = derive_short_cluster_badge(slice, name);
+                (cid.clone(), badge)
+            })
+            .collect();
+
+        // Guarantee uniqueness across the entire Hotbar so no two tiles ever look identical.
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for (_, b) in &base_badges {
+            *counts.entry(b.clone()).or_insert(0) += 1;
+        }
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut out = HashMap::with_capacity(base_badges.len());
+        for (cid, b) in base_badges.drain(..) {
+            if counts.get(&b).copied().unwrap_or(0) > 1 {
+                let n = seen.entry(b.clone()).or_insert(0);
+                *n += 1;
+                let prefix: String = b.chars().take(2).collect();
+                out.insert(cid, format!("{prefix}{n}"));
+            } else {
+                out.insert(cid, b);
+            }
+        }
+        out
+    }
+
+    /// Returns a distinct RGB accent color for `cid`, honoring `ClusterUserSettings.accent_hex`
+    /// and otherwise picking deterministically from a high-contrast 8-hue palette.
+    #[must_use]
+    pub fn cluster_accent_rgb(&self, cid: &ClusterId) -> (u8, u8, u8) {
+        if let Some(hex) = self
+            .config
+            .cluster_overrides
+            .get(cid)
+            .and_then(|o| o.accent_hex.as_deref())
+            .and_then(parse_hex_rgb)
+        {
+            return hex;
+        }
+        const PALETTE: [(u8, u8, u8); 8] = [
+            (56, 189, 248),  // Sky
+            (167, 139, 250), // Violet
+            (52, 211, 153),  // Emerald
+            (251, 191, 36),  // Amber
+            (244, 114, 182), // Rose
+            (251, 146, 60),  // Orange
+            (45, 212, 191),  // Teal
+            (129, 140, 248), // Indigo
+        ];
+        // Prefer hotbar index when present so adjacent clusters always receive distinct hues.
+        let hotbar = self.hotbar_clusters();
+        if let Some(pos) = hotbar.iter().position(|id| id == cid) {
+            return PALETTE[pos % PALETTE.len()];
+        }
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in cid.0.as_bytes() {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        PALETTE[(hash as usize) % PALETTE.len()]
     }
 
     /// Returns hotbar cluster IDs (configured hotbar or discovered catalog order).
@@ -7139,6 +7236,106 @@ pub fn is_healthy_record(record: &ResourceRecord) -> bool {
     record.health == HealthLevel::Healthy && record.restarts.unwrap_or(0) < 3
 }
 
+fn parse_hex_rgb(raw: &str) -> Option<(u8, u8, u8)> {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+fn is_hex_hash_token(tok: &str) -> bool {
+    tok.len() >= 8 && tok.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_noise_cluster_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "admin"
+            | "cluster"
+            | "clusters"
+            | "context"
+            | "default"
+            | "arn"
+            | "aws"
+            | "eks"
+            | "gke"
+            | "aks"
+            | "kubernetes"
+            | "k8s"
+            | "kube"
+            | "user"
+    ) || is_hex_hash_token(tok)
+}
+
+fn tokenize_cluster_name_for_badge(name: &str) -> Vec<String> {
+    let raw: Vec<String> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|tok| !is_noise_cluster_token(tok))
+        .cloned()
+        .collect();
+    if filtered.is_empty() { raw } else { filtered }
+}
+
+fn derive_short_cluster_badge(tokens: &[String], fallback_name: &str) -> String {
+    if let Some(first) = tokens.first() {
+        let env_short = match first.as_str() {
+            "prod" | "production" | "prd" => Some("PRD"),
+            "nonprod" | "nprd" | "nonproduction" => Some("NPR"),
+            "staging" | "stage" | "stg" => Some("STG"),
+            "cicd" | "ci" => Some("CI"),
+            "cd" => Some("CD"),
+            "dev" | "development" => Some("DEV"),
+            "uat" => Some("UAT"),
+            "qa" => Some("QA"),
+            "test" | "testing" | "tst" => Some("TST"),
+            "sandbox" | "sbx" => Some("SBX"),
+            "infra" | "infrastructure" => Some("INF"),
+            "ops" => Some("OPS"),
+            "mgmt" | "management" => Some("MGT"),
+            "shared" => Some("SHR"),
+            "local" => Some("LOC"),
+            _ => None,
+        };
+        if let Some(code) = env_short {
+            return code.to_owned();
+        }
+        if tokens.len() == 1 {
+            let take_n = if first.len() >= 3 { 3 } else { first.len() };
+            let s: String = first.chars().take(take_n).collect();
+            return s.to_ascii_uppercase();
+        }
+        // Multiple distinguishing tokens: take first char of first 2–3 tokens (preserving trailing digit).
+        let mut code = String::with_capacity(3);
+        for tok in tokens.iter().take(3) {
+            if let Some(ch) = tok.chars().next() {
+                code.push(ch.to_ascii_uppercase());
+            }
+        }
+        if !code.is_empty() {
+            return code;
+        }
+    }
+    let clean: String = fallback_name
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .take(2)
+        .collect();
+    if clean.is_empty() {
+        "K8".to_owned()
+    } else {
+        clean.to_ascii_uppercase()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clustivo_core::mock_seed::default_mock_config;
@@ -9167,5 +9364,40 @@ status:
         gui.pod_resize_modal.open = false;
         gui.inspector.dirty_yaml_guard = Some(DirtyYamlGuardAction::CloseInspector);
         assert!(gui.has_other_modal_open());
+    }
+
+    #[test]
+    fn hotbar_cluster_badges_disambiguate_shared_prefix_clusters() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let ids = [
+            ClusterId::from("passiontech-k0s-cicd-admin-passi-9ecdbf42743eab06"),
+            ClusterId::from("passiontech-k0s-nonprod-admin-pa-e326a94579bec167"),
+            ClusterId::from("passiontech-k0s-prod-admin-passi-1122334455667788"),
+            ClusterId::from("passiontech-k0s-dev-admin-passio-aabbccddeeff0011"),
+        ];
+        for cid in &ids {
+            gui.cluster_order.push(cid.clone());
+            let cs = gui.clusters.entry(cid.clone()).or_default();
+            cs.entry.cluster_id = cid.clone();
+            cs.entry.display_name = cid.0.clone();
+        }
+
+        let badges = gui.hotbar_cluster_badges(&ids);
+        assert_eq!(badges.get(&ids[0]).map(String::as_str), Some("CI"));
+        assert_eq!(badges.get(&ids[1]).map(String::as_str), Some("NPR"));
+        assert_eq!(badges.get(&ids[2]).map(String::as_str), Some("PRD"));
+        assert_eq!(badges.get(&ids[3]).map(String::as_str), Some("DEV"));
+
+        let unique: std::collections::HashSet<&String> = badges.values().collect();
+        assert_eq!(
+            unique.len(),
+            ids.len(),
+            "every hotbar cluster badge must be unique"
+        );
+
+        // Adjacent hotbar clusters receive distinct default accent colors.
+        let colors: std::collections::HashSet<(u8, u8, u8)> =
+            ids.iter().map(|id| gui.cluster_accent_rgb(id)).collect();
+        assert_eq!(colors.len(), ids.len());
     }
 }

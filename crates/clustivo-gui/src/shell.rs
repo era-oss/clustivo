@@ -16,7 +16,7 @@ use rune::{
     spacer, text,
 };
 use rune_kit::shell::{PaneMotion, SidebarToggle, SplitView, Toolbar};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
+use rune_kit::{Button, ButtonVariant, ControlSize, Placement, ScrollBar, TextInput, Tooltip};
 
 use crate::host::GuiHost;
 use crate::state::{
@@ -232,7 +232,7 @@ pub fn render_shell<S: GuiHost>(
             .build(k)
     };
 
-    let hotbar = render_hotbar(&ctx);
+    let hotbar = render_hotbar(&ctx, &mut layer);
 
     let mut body = row()
         .key("clustivo-root")
@@ -1003,15 +1003,17 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
     rail
 }
 
-/// Leftmost pinned Cluster Hotbar rail with initials, connection dot, Prod/RO/LocalDev badges,
-/// and right-click (`on_secondary_press_tx`) quick-action menu (`F-01.5`).
-fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+/// Leftmost pinned Cluster Hotbar rail with disambiguated badges, distinct per-cluster color
+/// accents, hover tooltips, connection dots, Prod/RO/LocalDev badges, and right-click
+/// (`on_secondary_press_tx`) quick-action menu (`F-01.5`).
+fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let hotbar_ids = gui.hotbar_clusters();
+    let badges = gui.hotbar_cluster_badges(&hotbar_ids);
 
     let mut clusters_col = col().w_full().min_w(0.0).gap(8.0).items_center();
 
@@ -1021,30 +1023,39 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         let is_prod = gui.is_production(Some(cid));
         let is_ro = gui.is_read_only(Some(cid));
         let is_local = gui.local_dev_badge(cid).is_some();
-        let initials = gui.cluster_initials(cid);
+        let badge_label = badges
+            .get(cid)
+            .cloned()
+            .unwrap_or_else(|| gui.cluster_initials(cid));
         let name = gui.cluster_display_name(cid);
+        let (ar, ag, ab) = gui.cluster_accent_rgb(cid);
+        let accent_col = Color {
+            r: rune::theme::srgb_decode(f32::from(ar) / 255.0),
+            g: rune::theme::srgb_decode(f32::from(ag) / 255.0),
+            b: rune::theme::srgb_decode(f32::from(ab) / 255.0),
+            a: 1.0,
+        };
 
-        let conn_dot_color = gui
+        let (conn_dot_color, conn_status_label) = gui
             .clusters
             .get(cid)
             .map(|cs| match &cs.entry.connection_state {
-                ClusterConnectionState::Connected => theme.k8s.running.fg,
-                ClusterConnectionState::Connecting => theme.k8s.pending.fg,
-                ClusterConnectionState::SignInNeeded(_) | ClusterConnectionState::Error(_) => {
-                    theme.k8s.failed.fg
-                }
-                ClusterConnectionState::Disconnected => theme.k8s.neutral.fg,
+                ClusterConnectionState::Connected => (theme.k8s.running.fg, "Connected"),
+                ClusterConnectionState::Connecting => (theme.k8s.pending.fg, "Connecting"),
+                ClusterConnectionState::SignInNeeded(_) => (theme.k8s.failed.fg, "Sign-in needed"),
+                ClusterConnectionState::Error(_) => (theme.k8s.failed.fg, "Error"),
+                ClusterConnectionState::Disconnected => (theme.k8s.neutral.fg, "Disconnected"),
             })
-            .unwrap_or(theme.k8s.neutral.fg);
+            .unwrap_or((theme.k8s.neutral.fg, "Disconnected"));
 
         let border_col = if is_prod {
             theme.k8s.prod_lock.fg
         } else if is_active {
-            k.c.text_accent
+            accent_col
         } else if is_in_merged {
             theme.k8s.running.fg
         } else {
-            k.c.border_weak
+            accent_col.alpha(0.35)
         };
 
         let click_cid = cid.clone();
@@ -1079,64 +1090,100 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             );
         }
 
-        clusters_col = clusters_col.child(
-            col()
-                .key(format!("hotbar-cluster-{}", cid.0))
-                .role("button")
-                .label(format!(
-                    "{} {} (Ctrl+{})",
-                    tr(lang, "shell.hotbar"),
-                    name,
-                    idx + 1
-                ))
-                .size(42.0, 44.0)
-                .center()
-                .gap(2.0)
-                .radius(8.0)
-                .fill(if is_active {
-                    k.c.layer_02
-                } else {
-                    k.c.layer_01
-                })
-                .border(if is_active || is_prod { 1.5 } else { 1.0 }, border_col)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    // T4-06: Shift+Click opens split pane; Alt+Click toggles merged multi-cluster view.
-                    if tx.mods().shift {
-                        dispatch(s, tx, GuiAction::OpenClusterInSplitPane(click_cid.clone()));
-                    } else if tx.mods().alt {
-                        dispatch(s, tx, GuiAction::ToggleMultiCluster(click_cid.clone()));
-                    } else {
-                        dispatch(s, tx, GuiAction::SelectCluster(click_cid.clone()));
-                    }
-                })
-                .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleHotbarMenu(Some(rclick_cid.clone())));
-                })
-                .child(
-                    text(initials)
-                        .font(theme.ty_mono_num)
-                        .color(if is_active {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        })
-                        .a11y_hidden(),
-                )
-                .child(badge_row),
+        let mut flags = Vec::new();
+        flags.push(conn_status_label);
+        if is_prod {
+            flags.push("Prod");
+        }
+        if is_ro {
+            flags.push("Read-Only");
+        }
+        if is_local {
+            flags.push("Local");
+        }
+        let shortcut_hint = if idx < 9 {
+            format!(" · Cmd/Ctrl+{}", idx + 1)
+        } else {
+            String::new()
+        };
+        let tooltip_text = format!(
+            "{name}\n{}{shortcut_hint}\nAlt+Click merge · Shift+Click split · Right-click menu",
+            flags.join(" · ")
         );
+
+        let tile = row()
+            .key(format!("hotbar-cluster-{}", cid.0))
+            .role("button")
+            .label(format!(
+                "{} {} (Ctrl+{})",
+                tr(lang, "shell.hotbar"),
+                name,
+                idx + 1
+            ))
+            .size(44.0, 44.0)
+            .center_y()
+            .radius(8.0)
+            .fill(if is_active {
+                accent_col.alpha(0.18)
+            } else {
+                k.c.layer_01
+            })
+            .border(if is_active || is_prod { 1.5 } else { 1.0 }, border_col)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                // T4-06: Shift+Click opens split pane; Alt+Click toggles merged multi-cluster view.
+                if tx.mods().shift {
+                    dispatch(s, tx, GuiAction::OpenClusterInSplitPane(click_cid.clone()));
+                } else if tx.mods().alt {
+                    dispatch(s, tx, GuiAction::ToggleMultiCluster(click_cid.clone()));
+                } else {
+                    dispatch(s, tx, GuiAction::SelectCluster(click_cid.clone()));
+                }
+            })
+            .on_secondary_press(move |s: &mut S, _press, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleHotbarMenu(Some(rclick_cid.clone())));
+            })
+            .child(
+                el().w(3.0)
+                    .h(26.0)
+                    .ml(2.0)
+                    .radius(2.0)
+                    .fill(if is_prod {
+                        theme.k8s.prod_lock.fg
+                    } else {
+                        accent_col
+                    })
+                    .a11y_hidden(),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .center()
+                    .gap(2.0)
+                    .child(
+                        text(badge_label)
+                            .font(theme.ty_mono_num)
+                            .color(if is_active {
+                                k.c.text_base
+                            } else {
+                                k.c.text_muted
+                            })
+                            .a11y_hidden(),
+                    )
+                    .child(badge_row),
+            );
+
+        let tipped_tile = Tooltip::new(format!("tt-hotbar-cluster-{}", cid.0))
+            .placement(Placement::Right)
+            .trigger(tile)
+            .text(k, tooltip_text)
+            .build(k, layer);
+        clusters_col = clusters_col.child(tipped_tile);
     }
 
-    col()
-        .key("clustivo-hotbar")
-        .w(56.0)
-        .h_full()
-        .min_h(0.0)
-        .py(10.0)
-        .px(6.0)
-        .gap(8.0)
-        .items_center()
-        .fill(k.c.bg_deep)
-        .child(
+    let brand_btn = Tooltip::new("tt-hotbar-brand")
+        .placement(Placement::Right)
+        .trigger(
             col()
                 .key("hotbar-brand")
                 .role("button")
@@ -1156,20 +1203,12 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(h_divider(k.c.border_weak))
-        .child(
-            col()
-                .key("hotbar-cluster-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(clusters_col),
-        )
-        .child(h_divider(k.c.border_weak))
-        .child(
+        .text(k, tr(lang, "nav.fleet"))
+        .build(k, layer);
+
+    let catalog_btn = Tooltip::new("tt-hotbar-catalog")
+        .placement(Placement::Right)
+        .trigger(
             col()
                 .key("hotbar-catalog-btn")
                 .role("button")
@@ -1193,7 +1232,12 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(
+        .text(k, tr(lang, "nav.catalog"))
+        .build(k, layer);
+
+    let shortcuts_btn = Tooltip::new("tt-hotbar-shortcuts")
+        .placement(Placement::Right)
+        .trigger(
             col()
                 .key("hotbar-shortcuts-btn")
                 .role("button")
@@ -1201,8 +1245,19 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .size(36.0, 30.0)
                 .center()
                 .radius(6.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
+                .fill(if gui.shortcuts_help_open {
+                    k.c.layer_02
+                } else {
+                    k.c.layer_01
+                })
+                .border(
+                    1.0,
+                    if gui.shortcuts_help_open {
+                        k.c.text_accent
+                    } else {
+                        k.c.border_weak
+                    },
+                )
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
                 })
@@ -1213,7 +1268,12 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .a11y_hidden(),
                 ),
         )
-        .child(
+        .text(k, format!("{} (?)", tr(lang, "shell.shortcuts_title")))
+        .build(k, layer);
+
+    let settings_btn = Tooltip::new("tt-hotbar-settings")
+        .placement(Placement::Right)
+        .trigger(
             col()
                 .key("hotbar-settings-btn")
                 .role("button")
@@ -1237,6 +1297,36 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .a11y_hidden(),
                 ),
         )
+        .text(k, tr(lang, "nav.settings"))
+        .build(k, layer);
+
+    col()
+        .key("clustivo-hotbar")
+        .w(56.0)
+        .h_full()
+        .min_h(0.0)
+        .py(10.0)
+        .px(6.0)
+        .gap(8.0)
+        .items_center()
+        .fill(k.c.bg_deep)
+        .child(brand_btn)
+        .child(h_divider(k.c.border_weak))
+        .child(
+            col()
+                .key("hotbar-cluster-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(clusters_col),
+        )
+        .child(h_divider(k.c.border_weak))
+        .child(catalog_btn)
+        .child(shortcuts_btn)
+        .child(settings_btn)
 }
 
 /// Floating right-click quick-action menu for Hotbar clusters (`F-01.5`).
@@ -3035,6 +3125,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .role("dialog")
                 .label("New Manifest")
                 .w(460.0)
+                .h(460.0)
                 .max_h(480.0)
                 .padding(14.0)
                 .gap(8.0)
@@ -3162,6 +3253,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .role("dialog")
                 .label(tr(lang, "global_search.title"))
                 .w(560.0)
+                .h(480.0)
                 .max_h(500.0)
                 .padding(14.0)
                 .gap(8.0)
@@ -3810,6 +3902,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .role("dialog")
                 .label(tr(lang, "intercept.dialog_title"))
                 .w(540.0)
+                .h(520.0)
                 .max_h(580.0)
                 .padding(14.0)
                 .gap(8.0)

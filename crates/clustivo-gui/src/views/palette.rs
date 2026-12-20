@@ -469,111 +469,137 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let pairs: &[(&str, &str)] = &[
-        ("Ctrl/Cmd+K", "Global Fuzzy Command Palette"),
+    let sections: &[(&str, &[(&str, &str)])] = &[
         (
-            "Ctrl/Cmd+Shift+F / :find",
-            "Cross-Cluster Global Search (F-20.8)",
+            "Navigation & Command Palette",
+            &[
+                ("Ctrl/Cmd+K", "Global Fuzzy Command Palette"),
+                (
+                    "Ctrl/Cmd+Shift+F / :find",
+                    "Cross-Cluster Global Search (F-20.8)",
+                ),
+                (
+                    ":",
+                    "k9s Command Mode (:po, :deploy, :helm, :map, :san, :pf, :errors, :ro)",
+                ),
+                ("/ or Ctrl+F", "Focus Property Filter DSL bar"),
+                ("Ctrl/Cmd+B", "Toggle Sidebar Navigation"),
+                (
+                    "Ctrl/Cmd+J",
+                    "Toggle Bottom Dock (Logs / Terminal / PortForwards)",
+                ),
+                ("Ctrl/Cmd+1..9", "Switch Hotbar Cluster #1..#9"),
+                ("- / _", "Switch Previous Namespace / Previous Context"),
+                ("?", "Toggle Keyboard Shortcuts Cheat Sheet"),
+                ("Esc", "Close overlay / Inspector / clear filter"),
+            ],
         ),
         (
-            ":",
-            "k9s Command Mode (:po, :deploy, :helm, :map, :san, :pf, :errors, :ro)",
+            "Workloads, YAML & Inspector",
+            &[
+                ("j / k", "Move resource selection down / up"),
+                (
+                    "Enter / d",
+                    "Open Right Inspector Drawer (Overview / Triage)",
+                ),
+                ("y / e", "Open Live YAML / Open YAML in Edit Mode"),
+                ("l / p", "Stream Logs / Previous Terminated Container Logs"),
+                ("s / f", "Exec Pod Shell / Start Port-Forward"),
+                ("x", "Toggle Secret Decode / Mask"),
+                (
+                    "Ctrl+Shift+Z / Alt+Z",
+                    "Toggle Error Zoom (hide Healthy resources)",
+                ),
+                (
+                    "Ctrl+D / Ctrl+Shift+D",
+                    "Delete / Force Delete (SafetyGuard)",
+                ),
+            ],
         ),
         (
-            ":errors / :errlog",
-            "Open Application Error & Diagnostic Logs (F-18)",
+            "Intelligence, Security & Expansion Commands",
+            &[
+                (
+                    ":errors / :errlog",
+                    "Application Error & Diagnostic Logs (F-18)",
+                ),
+                (
+                    ":blame",
+                    "YAML managedFields Ownership Blame Gutter (F-20.1)",
+                ),
+                (":kor / :orphans", "Orphan Resource Sweeper (F-20.2)"),
+                (
+                    ":policies / :policyreports",
+                    "Policy Reports (Kyverno / Gatekeeper) (F-20.3)",
+                ),
+                (
+                    ":attackpaths",
+                    "Security Attack Paths & DevSec Overlay (F-20.4)",
+                ),
+                (":dfpv", "Volume Usage (df-pv) Disk Capacity (F-20.7)"),
+                (
+                    ":pipelines / :tekton / :workflows",
+                    "CI/CD Pipelines & IDP Cards (F-23.7)",
+                ),
+                (
+                    ":runtime-sec / :falco / :tetragon",
+                    "Live Runtime Security Alerts (F-23.8)",
+                ),
+                (
+                    ":federation / :karmada / :ocm",
+                    "Multi-Cluster Federation Hub (F-23.9)",
+                ),
+                (
+                    ":gitops-pr / :optimize",
+                    "Autonomous Optimization & GitOps PR (F-23.4)",
+                ),
+                (
+                    ":templates-preview / :kustomize",
+                    "Local Helm / Kustomize Template Preview (F-23.10)",
+                ),
+                (
+                    ":sync / :spaces",
+                    "Encrypted Team Sync & Shared Spaces (F-23.1)",
+                ),
+                (
+                    ":local-clusters / :capi",
+                    "Local K8s Lifecycle & Cluster API (F-23.5)",
+                ),
+                (":hubble / :flows", "Hubble L7 Flow Inspector (F-23.3)"),
+                (":intercept", "Staging Traffic Intercept Launcher (F-23.6)"),
+                (":wasm / :extensions", "WASM Extension Registry (F-23.10)"),
+            ],
         ),
-        ("/ or Ctrl+F", "Focus Property Filter DSL bar"),
-        (
-            "Ctrl+Shift+Z / Alt+Z",
-            "Toggle Error Zoom (hide Healthy resources)",
-        ),
-        ("Ctrl/Cmd+B", "Toggle Sidebar Navigation"),
-        (
-            "Ctrl/Cmd+J",
-            "Toggle Bottom Dock (Logs / Terminal / PortForwards)",
-        ),
-        ("Ctrl/Cmd+1..9", "Switch Hotbar Cluster #1..#9"),
-        ("- / _", "Switch Previous Namespace / Previous Context"),
-        ("j / k", "Move resource selection down / up"),
-        (
-            "Enter / d",
-            "Open Right Inspector Drawer (Overview / Triage)",
-        ),
-        ("y / e", "Open Live YAML / Open YAML in Edit Mode"),
-        ("l / p", "Stream Logs / Previous Terminated Container Logs"),
-        ("s / f", "Exec Pod Shell / Start Port-Forward"),
-        ("x", "Toggle Secret Decode / Mask"),
-        (
-            "Ctrl+D / Ctrl+Shift+D",
-            "Delete / Force Delete (SafetyGuard)",
-        ),
-        (
-            ":blame",
-            "YAML managedFields Ownership Blame Gutter (F-20.1)",
-        ),
-        (":kor / :orphans", "Orphan Resource Sweeper (F-20.2)"),
-        (
-            ":policies / :policyreports",
-            "Policy Reports (Kyverno / Gatekeeper) (F-20.3)",
-        ),
-        (
-            ":attackpaths",
-            "Security Attack Paths & DevSec Overlay (F-20.4)",
-        ),
-        (":dfpv", "Volume Usage (df-pv) Disk Capacity (F-20.7)"),
-        (
-            ":pipelines / :tekton / :workflows",
-            "CI/CD Pipelines & IDP Cards (F-23.7)",
-        ),
-        (
-            ":runtime-sec / :falco / :tetragon",
-            "Live Runtime Security Alerts (F-23.8)",
-        ),
-        (
-            ":federation / :karmada / :ocm",
-            "Multi-Cluster Federation Hub (F-23.9)",
-        ),
-        (
-            ":gitops-pr / :optimize",
-            "Autonomous Optimization & GitOps PR (F-23.4)",
-        ),
-        (
-            ":templates-preview / :kustomize",
-            "Local Helm / Kustomize Template Preview (F-23.10)",
-        ),
-        (
-            ":sync / :spaces",
-            "Encrypted Team Sync & Shared Spaces (F-23.1)",
-        ),
-        (
-            ":local-clusters / :capi",
-            "Local K8s Lifecycle & Cluster API (F-23.5)",
-        ),
-        (":hubble / :flows", "Hubble L7 Flow Inspector (F-23.3)"),
-        (":intercept", "Staging Traffic Intercept Launcher (F-23.6)"),
-        (":wasm / :extensions", "WASM Extension Registry (F-23.10)"),
-        ("Esc", "Close overlay / Inspector / clear filter"),
     ];
 
     let mut rows = col().w_full().min_w(0.0).gap(6.0);
-    for (keys, desc) in pairs {
+    for (sec_idx, (heading, pairs)) in sections.iter().enumerate() {
+        if sec_idx > 0 {
+            rows = rows.child(h_divider(k.c.border_muted));
+        }
         rows = rows.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(10.0)
-                .center_y()
-                .child(Keybind::new(&[keys]).build(k))
-                .child(
-                    text(*desc)
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
+            text(heading.to_uppercase())
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
         );
+        for (keys, desc) in *pairs {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(10.0)
+                    .center_y()
+                    .child(Keybind::new(&[keys]).build(k))
+                    .child(
+                        text(*desc)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
     }
 
     if !ctx.gui.keymaps.is_empty() {
@@ -613,24 +639,21 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         }
     }
 
+    // Explicit height (`h(520.0)`) prevents Taffy flexbox from collapsing `.grow(1.0).min_h(0.0).scroll(...)`
+    // to 0 px height inside an auto-height centered overlay container.
     let card = col()
         .key("shortcuts-help-modal")
         .role("dialog")
         .label(tr(lang, "shell.shortcuts_title"))
-        .w(540.0)
-        .max_w(580.0)
+        .w(560.0)
+        .max_w(600.0)
+        .h(520.0)
         .max_h(540.0)
         .padding(16.0)
         .gap(12.0)
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.0, k.c.border_strong)
-        .modal(true, |s: &mut S| {
-            let gui = s.gui_mut();
-            gui.shortcuts_help_open = false;
-            gui.maybe_flush_pending_update_modal();
-        })
-        .modal_click_outside(true)
         .child(
             row()
                 .w_full()
@@ -655,6 +678,7 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         .child(h_divider(k.c.border_weak))
         .child(
             col()
+                .key("shortcuts-help-scroll-body")
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
@@ -666,13 +690,23 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .scroll_bar(k),
         );
 
-    let card = k.elevate(card, &k.elevation.overlay);
+    let card = k
+        .elevate(card, &k.elevation.overlay)
+        .modal(true, |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.shortcuts_help_open = false;
+            gui.maybe_flush_pending_update_modal();
+        })
+        .modal_click_outside(true);
     layer.push(
         el().key("shortcuts-scrim")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .fill(k.c.scrim)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
+            })
             .a11y_hidden(),
     );
     layer.push(
@@ -1398,22 +1432,18 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         .label(tr(lang, "update.title"))
         .w(580.0)
         .max_w(640.0)
+        .h(520.0)
         .max_h(540.0)
         .padding(16.0)
         .gap(12.0)
         .radius(10.0)
         .fill(k.c.layer_01)
         .border(1.5, k.c.border_strong)
-        .modal(true, |s: &mut S| {
-            let gui = s.gui_mut();
-            gui.update_modal_open = false;
-            gui.update_restart_confirm_armed = false;
-        })
-        .modal_click_outside(true)
         .child(header_bar)
         .child(h_divider(k.c.border_weak))
         .child(
             col()
+                .key("auto-update-scroll-body")
                 .w_full()
                 .grow(1.0)
                 .min_w(0.0)
@@ -1427,7 +1457,14 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         .child(h_divider(k.c.border_weak))
         .child(footer_bar);
 
-    let card = k.elevate(card, &k.elevation.overlay);
+    let card = k
+        .elevate(card, &k.elevation.overlay)
+        .modal(true, |s: &mut S| {
+            let gui = s.gui_mut();
+            gui.update_modal_open = false;
+            gui.update_restart_confirm_armed = false;
+        })
+        .modal_click_outside(true);
     layer.push(
         el().key("update-modal-scrim")
             .absolute(0.0, 0.0)

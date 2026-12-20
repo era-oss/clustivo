@@ -611,7 +611,22 @@ fn audit_shard_13_modals_and_popovers_contained_in_960x620_vi_scaled() {
         rt2.frame(0.0);
         rt2.settle_all();
         rt2.frame(0.0);
-        assert_keys_within_viewport(&rt2, viewport, &["shortcuts-help-modal"], "shortcuts-modal");
+        assert_keys_within_viewport(
+            &rt2,
+            viewport,
+            &["shortcuts-help-modal", "shortcuts-help-scroll-body"],
+            "shortcuts-modal",
+        );
+        let shortcuts_scroll_h = rt2
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("shortcuts-help-scroll-body"))
+            .expect("shortcuts-help-scroll-body mounted")
+            .rect[3];
+        assert!(
+            shortcuts_scroll_h >= 300.0,
+            "shortcuts-help-scroll-body must not collapse to 0px height (got {shortcuts_scroll_h})"
+        );
         assert!(
             rt2.elements()
                 .iter()
@@ -632,8 +647,22 @@ fn audit_shard_13_modals_and_popovers_contained_in_960x620_vi_scaled() {
         assert_keys_within_viewport(
             &rt3,
             viewport,
-            &["auto-update-modal", "update-modal-check-btn"],
+            &[
+                "auto-update-modal",
+                "auto-update-scroll-body",
+                "update-modal-check-btn",
+            ],
             "auto-update-modal",
+        );
+        let update_scroll_h = rt3
+            .elements()
+            .iter()
+            .find(|e| e.key.as_deref() == Some("auto-update-scroll-body"))
+            .expect("auto-update-scroll-body mounted")
+            .rect[3];
+        assert!(
+            update_scroll_h >= 250.0,
+            "auto-update-scroll-body must not collapse to 0px height (got {update_scroll_h})"
         );
 
         // 4. Argo Sync Dialog

@@ -1795,12 +1795,32 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let keymaps_card = card_shell(theme)
+    let mut keymaps_card = card_shell(theme)
         .gap(8.0)
         .child(
-            text(tr(lang, "settings.keymaps"))
-                .font(theme.ty_section)
-                .color(k.c.text_base),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "settings.keymaps"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(spacer())
+                .child(
+                    Button::new(format!("? {}", tr(lang, "shell.shortcuts_title")))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleShortcutsHelp);
+                        })
+                        .build(k)
+                        .key("settings-open-shortcuts-btn"),
+                ),
         )
         .child(
             row()
@@ -1839,6 +1859,82 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 ),
         );
+
+    if !gui.keymaps.is_empty() {
+        let mut custom_list = col().w_full().min_w(0.0).gap(4.0);
+        for binding in &gui.keymaps {
+            let rm_act = binding.action.clone();
+            custom_list = custom_list.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(chip_pill(&binding.chord, theme))
+                    .child(
+                        text(binding.action.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::RemoveKeymapEntry(rm_act.clone()));
+                            })
+                            .build(k)
+                            .label(tr(lang, "action.delete")),
+                    ),
+            );
+        }
+        keymaps_card = keymaps_card
+            .child(h_divider(k.c.border_muted))
+            .child(custom_list);
+    }
+
+    let mut builtin_shortcuts = col().w_full().min_w(0.0).gap(4.0);
+    for (chord, desc) in [
+        ("Ctrl/Cmd+K", "Global Fuzzy Command Palette"),
+        ("Ctrl/Cmd+Shift+F", "Cross-Cluster Global Search (:find)"),
+        (":", "k9s Command Mode (:po, :deploy, :helm, :san, :errors)"),
+        ("/ or Ctrl+F", "Focus Property Filter DSL"),
+        ("Ctrl+Shift+Z / Alt+Z", "Toggle Error Zoom"),
+        ("Ctrl/Cmd+1..9", "Switch Hotbar Cluster #1..#9"),
+        (
+            "j / k / Enter / y / l / s / f",
+            "Navigate, Inspect, YAML, Logs, Shell, Port-Forward",
+        ),
+        ("?", "Open full Keyboard Shortcuts Cheat Sheet"),
+    ] {
+        builtin_shortcuts = builtin_shortcuts.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(chip_pill(chord, theme))
+                .child(
+                    text(desc)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        );
+    }
+    keymaps_card = keymaps_card
+        .child(h_divider(k.c.border_muted))
+        .child(
+            text(tr(lang, "shell.shortcuts_title").to_uppercase())
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        )
+        .child(builtin_shortcuts);
 
     let mut preset_links_row = row()
         .w_full()
