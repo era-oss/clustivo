@@ -69,22 +69,17 @@ pub async fn run_trivy_cli_scan(
                 "invalid Trivy target image `{img}`: must not start with `-` or contain whitespace/control characters"
             )));
         }
-        let format = if include_sbom { "cyclonedx" } else { "json" };
         let args = vec![
             "image".to_owned(),
             "--format".to_owned(),
-            format.to_owned(),
+            "json".to_owned(),
             "--quiet".to_owned(),
             "--".to_owned(),
             img.to_owned(),
         ];
         (
             args,
-            if include_sbom {
-                SecurityReportKind::SbomReport
-            } else {
-                SecurityReportKind::TrivyCliImage
-            },
+            SecurityReportKind::TrivyCliImage,
             img.to_owned(),
             Some(img.to_owned()),
         )
@@ -188,14 +183,62 @@ pub async fn run_trivy_cli_scan(
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_trivy_cli_json(
+    let mut summary = parse_trivy_cli_json(
         cluster_id,
         &resource_name,
         image_opt.as_deref(),
         report_kind,
         &stdout,
         now_epoch_ms,
-    )
+    )?;
+
+    // T3-21: Always preserve real CVE findings from the primary JSON scan; when `include_sbom`
+    // is requested on an image scan, run a secondary CycloneDX SBOM pass and attach its
+    // component count without wiping `critical`/`high`/`items`.
+    if include_sbom
+        && let Some(img) = image_opt.as_deref()
+        && summary.sbom_component_count.is_none()
+    {
+        let sbom_args = vec![
+            "image".to_owned(),
+            "--format".to_owned(),
+            "cyclonedx".to_owned(),
+            "--quiet".to_owned(),
+            "--".to_owned(),
+            img.to_owned(),
+        ];
+        let mut sbom_cmd = command_no_window(bin);
+        sbom_cmd
+            .args(&sbom_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        if cfg!(target_os = "macos")
+            && let Some(path) = resolve_login_shell_path().await
+        {
+            sbom_cmd.env("PATH", path);
+        }
+        if let Ok(sbom_child) = sbom_cmd.spawn()
+            && let Ok(Ok(sbom_out)) =
+                tokio::time::timeout(TRIVY_SCAN_TIMEOUT, sbom_child.wait_with_output()).await
+            && sbom_out.status.success()
+        {
+            let sbom_stdout = String::from_utf8_lossy(&sbom_out.stdout);
+            if let Ok(sbom_report) = parse_trivy_cli_json(
+                cluster_id,
+                &resource_name,
+                Some(img),
+                SecurityReportKind::SbomReport,
+                &sbom_stdout,
+                now_epoch_ms,
+            ) {
+                summary.sbom_component_count = sbom_report.sbom_component_count;
+            }
+        }
+    }
+
+    Ok(summary)
 }
 
 /// Parses JSON output produced by `trivy image --format json`, `trivy config --format json`,
@@ -211,14 +254,63 @@ pub fn parse_trivy_cli_json(
     let val: Value = serde_json::from_str(raw_json)
         .map_err(|err| AppError::validation(format!("failed parsing trivy JSON output: {err}")))?;
 
-    // CycloneDX SBOM format
-    if kind == SecurityReportKind::SbomReport
-        || val.get("bomFormat").and_then(Value::as_str) == Some("CycloneDX")
+    // CycloneDX or SPDX-JSON SBOM format (T3-21)
+    let is_cyclonedx = val.get("bomFormat").and_then(Value::as_str) == Some("CycloneDX");
+    let is_spdx = val.get("spdxVersion").and_then(Value::as_str).is_some()
+        || val.get("SPDXID").and_then(Value::as_str) == Some("SPDXRef-DOCUMENT");
+    if is_cyclonedx
+        || is_spdx
+        || (kind == SecurityReportKind::SbomReport && val.get("Results").is_none())
     {
-        let comp_count = val
-            .get("components")
-            .and_then(Value::as_array)
-            .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX));
+        let comp_count = if is_spdx {
+            val.get("packages")
+                .and_then(Value::as_array)
+                .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX))
+        } else {
+            val.get("components")
+                .and_then(Value::as_array)
+                .map_or(0, |a| u32::try_from(a.len()).unwrap_or(u32::MAX))
+        };
+        let mut items = Vec::new();
+        let mut critical = 0_u32;
+        let mut high = 0_u32;
+        let mut medium = 0_u32;
+        let mut low = 0_u32;
+        let mut unknown = 0_u32;
+        // Preserve CycloneDX embedded vulnerabilities when present.
+        if let Some(vulns) = val.get("vulnerabilities").and_then(Value::as_array) {
+            for v in vulns {
+                let sev_raw = v
+                    .get("ratings")
+                    .and_then(Value::as_array)
+                    .and_then(|r| r.first())
+                    .and_then(|r| r.get("severity"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let sev = parse_security_severity(sev_raw);
+                bump_severity_counter(
+                    sev,
+                    &mut critical,
+                    &mut high,
+                    &mut medium,
+                    &mut low,
+                    &mut unknown,
+                );
+                items.push(VulnerabilityItem {
+                    vuln_id: str_field(v, "id"),
+                    pkg_name: v
+                        .pointer("/affects/0/ref")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    installed_version: String::new(),
+                    fixed_version: None,
+                    severity: sev,
+                    title: opt_str_field(v, "description").unwrap_or_default(),
+                    primary_url: opt_str_field(v, "source"),
+                });
+            }
+        }
         return Ok(SecurityReportSummary {
             id: format!("trivy-sbom-{now_epoch_ms}"),
             cluster_id: cluster_id.clone(),
@@ -226,12 +318,12 @@ pub fn parse_trivy_cli_json(
             resource_name: resource_name.to_owned(),
             image: image.map(str::to_owned),
             kind: SecurityReportKind::SbomReport,
-            critical: 0,
-            high: 0,
-            medium: 0,
-            low: 0,
-            unknown: 0,
-            items: Vec::new(),
+            critical,
+            high,
+            medium,
+            low,
+            unknown,
+            items,
             sbom_component_count: Some(comp_count),
             scanned_at_epoch_ms: now_epoch_ms,
         });
@@ -511,5 +603,57 @@ fn bump_severity_counter(
         SecuritySeverity::Medium => *medium = medium.saturating_add(1),
         SecuritySeverity::Low => *low = low.saturating_add(1),
         SecuritySeverity::Unknown => *unknown = unknown.saturating_add(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_types::{ClusterId, SecurityReportKind};
+
+    use super::parse_trivy_cli_json;
+
+    #[test]
+    fn t3_21_parses_spdx_json_and_preserves_cyclonedx_vulnerabilities() {
+        let cid = ClusterId::from("sec-cluster");
+        let spdx = r#"{
+            "spdxVersion": "SPDX-2.3",
+            "SPDXID": "SPDXRef-DOCUMENT",
+            "packages": [
+                {"name": "openssl", "SPDXID": "SPDXRef-1"},
+                {"name": "zlib", "SPDXID": "SPDXRef-2"},
+                {"name": "musl", "SPDXID": "SPDXRef-3"}
+            ]
+        }"#;
+        let report = parse_trivy_cli_json(
+            &cid,
+            "alpine:3.20",
+            Some("alpine:3.20"),
+            SecurityReportKind::SbomReport,
+            spdx,
+            1_760_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(report.kind, SecurityReportKind::SbomReport);
+        assert_eq!(report.sbom_component_count, Some(3));
+
+        let cdx_with_vuln = r#"{
+            "bomFormat": "CycloneDX",
+            "components": [{"name": "openssl"}, {"name": "curl"}],
+            "vulnerabilities": [
+                {"id": "CVE-2025-0001", "ratings": [{"severity": "critical"}], "description": "RCE"}
+            ]
+        }"#;
+        let cdx = parse_trivy_cli_json(
+            &cid,
+            "alpine:3.20",
+            Some("alpine:3.20"),
+            SecurityReportKind::SbomReport,
+            cdx_with_vuln,
+            1_760_000_000_000,
+        )
+        .unwrap();
+        assert_eq!(cdx.sbom_component_count, Some(2));
+        assert_eq!(cdx.critical, 1);
+        assert_eq!(cdx.items.len(), 1);
     }
 }

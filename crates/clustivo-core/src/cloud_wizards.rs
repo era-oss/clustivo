@@ -67,6 +67,51 @@ pub fn validate_discovered_cloud_cluster(cluster: &DiscoveredCloudCluster) -> Re
     Ok(())
 }
 
+/// Returns `true` when a GCP GKE location string is a single zone (e.g. `us-central1-a`,
+/// `europe-west1-b`) rather than a multi-zone region (e.g. `us-central1`, `europe-west1`) (`T3-10`).
+#[must_use]
+pub fn is_gke_zonal_location(location: &str) -> bool {
+    let trimmed = location.trim();
+    let Some((prefix, suffix)) = trimmed.rsplit_once('-') else {
+        return false;
+    };
+    suffix.len() == 1
+        && suffix.bytes().all(|b| b.is_ascii_lowercase())
+        && prefix.contains('-')
+        && prefix.as_bytes().last().is_some_and(u8::is_ascii_digit)
+}
+
+/// Returns `true` when an existing kubeconfig context name refers to `cluster_name` using exact
+/// or cloud-delimiter-aware matching (preventing false substring hits such as `prod` matching
+/// `prod-canary`) (`T3-10`).
+#[must_use]
+pub fn context_matches_cluster_name(context_name: &str, cluster_name: &str) -> bool {
+    let ctx = context_name.trim();
+    let name = cluster_name.trim();
+    if ctx.is_empty() || name.is_empty() {
+        return false;
+    }
+    if ctx == name {
+        return true;
+    }
+    // AWS EKS ARN (`arn:aws:eks:<region>:<acct>:cluster/<name>`) or slash-delimited context
+    if ctx.rsplit_once('/').is_some_and(|(_, tail)| tail == name) {
+        return true;
+    }
+    // GCP GKE context (`gke_<project>_<location>_<name>`) or underscore-delimited suffix
+    if ctx.rsplit_once('_').is_some_and(|(_, tail)| tail == name) {
+        return true;
+    }
+    // User@cluster or colon-delimited suffix (`admin@<name>`, `ctx:<name>`)
+    if ctx
+        .rsplit_once(['@', ':'])
+        .is_some_and(|(_, tail)| tail == name)
+    {
+        return true;
+    }
+    false
+}
+
 /// Discovers clusters for `provider` by invoking the local `aws`, `az`, or `gcloud` CLI.
 pub async fn discover_cloud_clusters(
     provider: CloudProviderKind,
@@ -109,7 +154,12 @@ pub async fn discover_cloud_clusters(
                 "--format=json".to_owned(),
             ];
             if let Some(r) = validated_region {
-                a.push(format!("--zone={r}"));
+                let flag = if is_gke_zonal_location(r) {
+                    format!("--zone={r}")
+                } else {
+                    format!("--region={r}")
+                };
+                a.push(flag);
             }
             ("gcloud", a)
         }
@@ -155,7 +205,9 @@ pub fn parse_eks_clusters_json(
         let Some(name) = item.as_str() else {
             continue;
         };
-        let already_imported = existing_contexts.iter().any(|c| c.contains(name));
+        let already_imported = existing_contexts
+            .iter()
+            .any(|c| context_matches_cluster_name(c, name));
         out.push(DiscoveredCloudCluster {
             provider: CloudProviderKind::AwsEks,
             name: name.to_owned(),
@@ -207,7 +259,9 @@ pub fn parse_aks_clusters_json(
             .get("fqdn")
             .and_then(Value::as_str)
             .map(|f| format!("https://{f}"));
-        let already_imported = existing_contexts.iter().any(|c| c.contains(name));
+        let already_imported = existing_contexts
+            .iter()
+            .any(|c| context_matches_cluster_name(c, name));
         out.push(DiscoveredCloudCluster {
             provider: CloudProviderKind::AzureAks,
             name: name.to_owned(),
@@ -261,7 +315,14 @@ pub fn parse_gke_clusters_json(
             .get("endpoint")
             .and_then(Value::as_str)
             .map(|e| format!("https://{e}"));
-        let already_imported = existing_contexts.iter().any(|c| c.contains(name));
+        let already_imported = existing_contexts
+            .iter()
+            .any(|c| context_matches_cluster_name(c, name));
+        let location_flag = if is_gke_zonal_location(location) {
+            "--zone"
+        } else {
+            "--region"
+        };
         out.push(DiscoveredCloudCluster {
             provider: CloudProviderKind::GcpGke,
             name: name.to_owned(),
@@ -271,7 +332,7 @@ pub fn parse_gke_clusters_json(
             endpoint,
             already_imported,
             import_command_hint: format!(
-                "gcloud container clusters get-credentials {name} --region {location} --project {project}"
+                "gcloud container clusters get-credentials {name} {location_flag} {location} --project {project}"
             ),
         });
     }
@@ -315,21 +376,28 @@ pub fn build_import_command_args(
             ],
             None,
         ),
-        CloudProviderKind::GcpGke => (
-            "gcloud",
-            vec![
-                "container".to_owned(),
-                "clusters".to_owned(),
-                "get-credentials".to_owned(),
-                "--region".to_owned(),
-                cluster.region.clone(),
-                "--project".to_owned(),
-                cluster.account_or_project.clone(),
-                "--".to_owned(),
-                cluster.name.clone(),
-            ],
-            Some(("KUBECONFIG", target_str)),
-        ),
+        CloudProviderKind::GcpGke => {
+            let location_flag = if is_gke_zonal_location(&cluster.region) {
+                "--zone"
+            } else {
+                "--region"
+            };
+            (
+                "gcloud",
+                vec![
+                    "container".to_owned(),
+                    "clusters".to_owned(),
+                    "get-credentials".to_owned(),
+                    location_flag.to_owned(),
+                    cluster.region.clone(),
+                    "--project".to_owned(),
+                    cluster.account_or_project.clone(),
+                    "--".to_owned(),
+                    cluster.name.clone(),
+                ],
+                Some(("KUBECONFIG", target_str)),
+            )
+        }
     }
 }
 
@@ -435,4 +503,77 @@ fn extract_gcp_project_from_self_link(link: &str) -> Option<String> {
         .windows(2)
         .find(|w| w[0] == "projects")
         .map(|w| w[1].to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+    use std::path::Path;
+
+    use clustivo_types::{CloudProviderKind, DiscoveredCloudCluster};
+
+    use super::{
+        build_import_command_args, context_matches_cluster_name, is_gke_zonal_location,
+        parse_eks_clusters_json, parse_gke_clusters_json,
+    };
+
+    #[test]
+    fn t3_10_gke_zonal_vs_regional_flag_and_exact_already_imported_matching() {
+        assert!(is_gke_zonal_location("us-central1-a"));
+        assert!(is_gke_zonal_location("europe-west4-c"));
+        assert!(!is_gke_zonal_location("us-central1"));
+        assert!(!is_gke_zonal_location("asia-northeast1"));
+
+        let zonal = DiscoveredCloudCluster {
+            provider: CloudProviderKind::GcpGke,
+            name: "gke-zonal".to_owned(),
+            region: "us-central1-a".to_owned(),
+            account_or_project: "demo-proj".to_owned(),
+            ..DiscoveredCloudCluster::default()
+        };
+        let (_, zonal_args, _) = build_import_command_args(&zonal, Path::new("isolated.yaml"));
+        assert!(zonal_args.iter().any(|a| a == "--zone"));
+        assert!(!zonal_args.iter().any(|a| a == "--region"));
+
+        let regional = DiscoveredCloudCluster {
+            region: "us-central1".to_owned(),
+            ..zonal
+        };
+        let (_, regional_args, _) =
+            build_import_command_args(&regional, Path::new("isolated.yaml"));
+        assert!(regional_args.iter().any(|a| a == "--region"));
+        assert!(!regional_args.iter().any(|a| a == "--zone"));
+
+        // Exact/delimited matching must NOT treat `prod` as imported when only `prod-canary` exists.
+        assert!(!context_matches_cluster_name("prod-canary", "prod"));
+        assert!(context_matches_cluster_name("prod", "prod"));
+        assert!(context_matches_cluster_name(
+            "arn:aws:eks:us-east-1:123456789012:cluster/prod",
+            "prod"
+        ));
+        assert!(context_matches_cluster_name(
+            "gke_demo-proj_us-central1-a_prod",
+            "prod"
+        ));
+
+        let existing = HashSet::from(["prod-canary".to_owned()]);
+        let eks = parse_eks_clusters_json(
+            r#"{"clusters":["prod","prod-canary"]}"#,
+            "us-east-1",
+            "default",
+            &existing,
+        )
+        .unwrap();
+        assert!(!eks[0].already_imported);
+        assert!(eks[1].already_imported);
+
+        let gke = parse_gke_clusters_json(
+            r#"[{"name":"prod","location":"us-central1-a","selfLink":"https://container.googleapis.com/v1/projects/p1/zones/us-central1-a/clusters/prod"}]"#,
+            None,
+            &existing,
+        )
+        .unwrap();
+        assert!(!gke[0].already_imported);
+        assert!(gke[0].import_command_hint.contains("--zone us-central1-a"));
+    }
 }

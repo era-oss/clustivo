@@ -512,7 +512,12 @@ async fn handle_connection(
                         too_large = true;
                         break;
                     }
-                    if buf.contains(&b'\n') {
+                    // Reject non-HTTP raw TCP streams immediately instead of waiting for EOF/timeout (T3-01).
+                    let could_be_http = b"POST ".starts_with(&buf)
+                        || b"GET ".starts_with(&buf)
+                        || buf.starts_with(b"POST ")
+                        || buf.starts_with(b"GET ");
+                    if !could_be_http || buf.contains(&b'\n') {
                         break;
                     }
                 }
@@ -553,89 +558,99 @@ async fn handle_connection(
         return Ok(());
     }
 
+    // Fail closed on non-HTTP raw TCP connections so unauthenticated JSON-RPC frames can never
+    // bypass Host, Origin, or Bearer token verification (T3-01).
     let is_http = buf.starts_with(b"POST ") || buf.starts_with(b"GET ");
-    let body_str = if is_http {
-        let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-            write_http_status_cancellable(
-                &mut stream,
-                "400 Bad Request",
-                "{\"error\":\"malformed HTTP headers\"}",
-                io_timeout,
-                &cancel,
-            )
-            .await;
-            return Ok(());
-        };
-        let header_text = String::from_utf8_lossy(&buf[..header_end]);
-        let mut host_header: Option<&str> = None;
-        let mut origin_header: Option<&str> = None;
-        let mut auth_header: Option<&str> = None;
-        for line in header_text.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                let k_trim = k.trim();
-                let v_trim = v.trim();
-                if k_trim.eq_ignore_ascii_case("host") {
-                    host_header = Some(v_trim);
-                } else if k_trim.eq_ignore_ascii_case("origin") {
-                    origin_header = Some(v_trim);
-                } else if k_trim.eq_ignore_ascii_case("authorization") {
-                    auth_header = Some(v_trim);
-                }
+    if !is_http {
+        write_http_status_cancellable(
+            &mut stream,
+            "400 Bad Request",
+            "{\"error\":\"raw TCP connections are rejected; send HTTP/1.1 POST with Host and Authorization: Bearer\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    }
+
+    let Some(header_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        write_http_status_cancellable(
+            &mut stream,
+            "400 Bad Request",
+            "{\"error\":\"malformed HTTP headers\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    };
+    let header_text = String::from_utf8_lossy(&buf[..header_end]);
+    let mut host_header: Option<&str> = None;
+    let mut origin_header: Option<&str> = None;
+    let mut auth_header: Option<&str> = None;
+    for line in header_text.lines().skip(1) {
+        if let Some((k, v)) = line.split_once(':') {
+            let k_trim = k.trim();
+            let v_trim = v.trim();
+            if k_trim.eq_ignore_ascii_case("host") {
+                host_header = Some(v_trim);
+            } else if k_trim.eq_ignore_ascii_case("origin") {
+                origin_header = Some(v_trim);
+            } else if k_trim.eq_ignore_ascii_case("authorization") {
+                auth_header = Some(v_trim);
             }
         }
+    }
 
-        // Anti-DNS-rebinding & CSRF checks (`SEC-13`)
-        if !host_header.is_some_and(|h| is_allowed_mcp_host(h, bound_port)) {
-            write_http_status_cancellable(
-                &mut stream,
-                "403 Forbidden",
-                "{\"error\":\"disallowed or missing Host header\"}",
-                io_timeout,
-                &cancel,
-            )
-            .await;
-            return Ok(());
-        }
-        if let Some(origin) = origin_header
-            && !is_allowed_mcp_origin(origin, bound_port)
-        {
-            write_http_status_cancellable(
-                &mut stream,
-                "403 Forbidden",
-                "{\"error\":\"cross-origin MCP requests are forbidden\"}",
-                io_timeout,
-                &cancel,
-            )
-            .await;
-            return Ok(());
-        }
+    // Anti-DNS-rebinding & CSRF checks (`SEC-13`)
+    if !host_header.is_some_and(|h| is_allowed_mcp_host(h, bound_port)) {
+        write_http_status_cancellable(
+            &mut stream,
+            "403 Forbidden",
+            "{\"error\":\"disallowed or missing Host header\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    }
+    if let Some(origin) = origin_header
+        && !is_allowed_mcp_origin(origin, bound_port)
+    {
+        write_http_status_cancellable(
+            &mut stream,
+            "403 Forbidden",
+            "{\"error\":\"cross-origin MCP requests are forbidden\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    }
 
-        // Constant-time Bearer authentication check (`SEC-13`)
-        let provided_token = auth_header.and_then(|val| {
-            let mut parts = val.splitn(2, ' ');
-            let scheme = parts.next()?;
-            let tok = parts.next()?.trim();
-            scheme.eq_ignore_ascii_case("bearer").then_some(tok)
-        });
-        let expected_bytes = expected_token.expose_secret().as_bytes();
-        let authorized =
-            provided_token.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes));
-        if !authorized {
-            write_http_status_cancellable(
-                &mut stream,
-                "401 Unauthorized",
-                "{\"error\":\"missing or invalid MCP bearer token\"}",
-                io_timeout,
-                &cancel,
-            )
-            .await;
-            return Ok(());
-        }
+    // Constant-time Bearer authentication check (`SEC-13`)
+    let provided_token = auth_header.and_then(|val| {
+        let mut parts = val.splitn(2, ' ');
+        let scheme = parts.next()?;
+        let tok = parts.next()?.trim();
+        scheme.eq_ignore_ascii_case("bearer").then_some(tok)
+    });
+    let expected_bytes = expected_token.expose_secret().as_bytes();
+    let authorized =
+        provided_token.is_some_and(|tok| constant_time_eq(tok.as_bytes(), expected_bytes));
+    if !authorized {
+        write_http_status_cancellable(
+            &mut stream,
+            "401 Unauthorized",
+            "{\"error\":\"missing or invalid MCP bearer token\"}",
+            io_timeout,
+            &cancel,
+        )
+        .await;
+        return Ok(());
+    }
 
-        String::from_utf8_lossy(&buf[header_end + 4..]).into_owned()
-    } else {
-        String::from_utf8_lossy(&buf).into_owned()
-    };
+    let body_str = String::from_utf8_lossy(&buf[header_end + 4..]).into_owned();
 
     request_count.fetch_add(1, Ordering::SeqCst);
 
@@ -658,15 +673,10 @@ async fn handle_connection(
     let write_res = tokio::select! {
         biased;
         () = cancel.cancelled() => return Ok(()),
-        res = tokio::time::timeout(io_timeout, async {
-            if is_http {
-                write_http_status_response(&mut stream, "200 OK", &response_body).await
-            } else {
-                stream.write_all(response_body.as_bytes()).await?;
-                stream.write_all(b"\n").await?;
-                stream.flush().await
-            }
-        }) => res,
+        res = tokio::time::timeout(
+            io_timeout,
+            write_http_status_response(&mut stream, "200 OK", &response_body),
+        ) => res,
     };
 
     match write_res {
@@ -1040,7 +1050,8 @@ fn namespace_allowed(ns: &str, config: &McpConfig) -> bool {
 fn namespace_opt_allowed(ns: Option<&str>, config: &McpConfig) -> bool {
     match ns {
         Some(n) => namespace_allowed(n, config),
-        None => config.allowed_namespaces.is_empty() || config.allow_cluster_scoped,
+        // Never leak cluster-scoped resources (Nodes, ClusterRoles, PVs) unless explicitly enabled (T3-02).
+        None => config.allow_cluster_scoped,
     }
 }
 
@@ -1114,7 +1125,20 @@ impl McpDataSource for StaticMcpDataSource {
 
 #[cfg(test)]
 mod tests {
-    use super::generate_session_bearer_token;
+    use std::sync::Arc;
+
+    use clustivo_types::{
+        ClusterId, ClusterSnapshot, McpConfig, ObjectKey, ResourceKindRef, ResourceRecord,
+        ResourceUid,
+    };
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    use super::{
+        LocalMcpServer, StaticMcpDataSource, dispatch_jsonrpc_message,
+        generate_session_bearer_token,
+    };
 
     #[test]
     fn generate_session_bearer_token_returns_unique_nonzero_hex() {
@@ -1127,5 +1151,126 @@ mod tests {
         assert_ne!(tok_a, "0".repeat(64));
         assert_ne!(tok_b, "0".repeat(64));
         assert_ne!(tok_a, tok_b);
+    }
+
+    #[tokio::test]
+    async fn t3_01_raw_tcp_jsonrpc_without_http_is_rejected_with_400() {
+        let server = LocalMcpServer::new();
+        let ds = Arc::new(StaticMcpDataSource::default());
+        let state = server
+            .start(
+                McpConfig {
+                    enabled: true,
+                    bind_address: "127.0.0.1".to_owned(),
+                    port: 0,
+                    read_only: true,
+                    ..McpConfig::default()
+                },
+                ds,
+            )
+            .await
+            .unwrap();
+
+        let mut stream = TcpStream::connect(("127.0.0.1", state.port)).await.unwrap();
+        stream
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400 Bad Request"),
+            "raw unauthenticated TCP must be rejected with 400 Bad Request, got: {resp_str}"
+        );
+        assert_eq!(server.status().request_count, 0);
+        server.stop_async().await;
+    }
+
+    #[test]
+    fn t3_02_default_mcp_config_denies_cluster_scoped_resources_when_namespaces_empty() {
+        let cid = ClusterId::from("default-cluster");
+        let mut snap = ClusterSnapshot {
+            cluster_id: cid.clone(),
+            ..ClusterSnapshot::default()
+        };
+        snap.resources_by_kind.insert(
+            ResourceKindRef::node().canonical_key(),
+            vec![ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::node(),
+                    namespace: None,
+                    name: "worker-node-01".to_owned(),
+                    uid: ResourceUid::from("node-uid-1"),
+                },
+                ..ResourceRecord::default()
+            }],
+        );
+        snap.resources_by_kind.insert(
+            ResourceKindRef::pod().canonical_key(),
+            vec![ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("default".to_owned()),
+                    name: "web-0".to_owned(),
+                    uid: ResourceUid::from("pod-uid-1"),
+                },
+                ..ResourceRecord::default()
+            }],
+        );
+        let mut ds = StaticMcpDataSource::default();
+        ds.snapshots.insert(cid, snap);
+
+        let default_cfg = McpConfig {
+            enabled: true,
+            read_only: true,
+            ..McpConfig::default()
+        };
+        assert!(default_cfg.allowed_namespaces.is_empty());
+        assert!(!default_cfg.allow_cluster_scoped);
+
+        let res = dispatch_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_resources",
+                    "arguments": { "cluster_id": "default-cluster" }
+                }
+            })
+            .to_string(),
+            &ds,
+            &default_cfg,
+        );
+        let text = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("web-0"));
+        assert!(
+            !text.contains("worker-node-01"),
+            "cluster-scoped Node must not leak under default McpConfig: {text}"
+        );
+
+        let mut allowed_cfg = default_cfg;
+        allowed_cfg.allow_cluster_scoped = true;
+        let res_allowed = dispatch_jsonrpc_message(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "list_resources",
+                    "arguments": { "cluster_id": "default-cluster" }
+                }
+            })
+            .to_string(),
+            &ds,
+            &allowed_cfg,
+        );
+        let text_allowed = res_allowed["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(text_allowed.contains("worker-node-01"));
     }
 }

@@ -1255,17 +1255,25 @@ impl UpdateEngine {
     ) -> Result<UpdateState, AppError> {
         let current_ver = env!("CARGO_PKG_VERSION");
 
-        // Throttle automatic offline retries cleanly
+        // Throttle automatic offline retries cleanly (T3-30)
         if !force {
             if !settings.auto_check {
                 return Ok(UpdateState::Idle);
             }
             if let Ok(guard) = self.inner.read()
                 && let Some(prev) = guard.last_auto_attempt
-                && prev.elapsed() < Duration::from_secs(settings.check_interval_secs())
-                && let Some(rel) = &guard.last_release
             {
-                return Ok(self.state_from_release(rel.clone(), settings));
+                if prev.elapsed() < Duration::from_secs(settings.check_interval_secs())
+                    && let Some(rel) = &guard.last_release
+                {
+                    return Ok(self.state_from_release(rel.clone(), settings));
+                }
+                if guard.last_release.is_none() && prev.elapsed() < OFFLINE_AUTO_CHECK_BACKOFF {
+                    return Ok(UpdateState::Unavailable {
+                        reason: "Update check throttled after recent offline attempt (30-minute backoff)"
+                            .to_owned(),
+                    });
+                }
             }
             if let Ok(mut guard) = self.inner.write() {
                 guard.last_auto_attempt = Some(Instant::now());
@@ -1542,62 +1550,81 @@ impl UpdateEngine {
         }
 
         let target_exe = resolve_update_target_binary(&self.origin);
-        let (staged_binary, pending_msi, pending_dmg, macos_bundle, run_smoke) = match &self.origin
-        {
-            InstallOrigin::StandaloneBinary { .. } => {
-                let extracted = stage_dir.join(if cfg!(windows) {
-                    "clustivo.exe"
-                } else {
-                    "clustivo"
-                });
-                extract_binary_from_archive_file_to_path(
-                    &download_path,
-                    &plan.asset_name,
-                    "clustivo",
-                    &extracted,
-                )?;
-                (extracted, None, None, None, true)
-            }
-            InstallOrigin::LinuxAppImage { .. } => {
-                let head = read_file_head(&download_path, 4)?;
-                if !is_elf_payload(&head) {
-                    return Err(AppError::validation(format!(
-                        "verified asset `{}` is not an ELF AppImage",
-                        plan.asset_name
-                    )));
+        let (staged_binary, handoff_sha256, pending_msi, pending_dmg, macos_bundle, run_smoke) =
+            match &self.origin {
+                InstallOrigin::StandaloneBinary { .. } => {
+                    let extracted = stage_dir.join(if cfg!(windows) {
+                        "clustivo.exe"
+                    } else {
+                        "clustivo"
+                    });
+                    extract_binary_from_archive_file_to_path(
+                        &download_path,
+                        &plan.asset_name,
+                        "clustivo",
+                        &extracted,
+                    )?;
+                    // T3-03: Persist the SHA-256 of the EXTRACTED binary (not the outer archive)
+                    // so trampoline pre-swap verification matches `staged_binary`.
+                    let extracted_sha = sha256_file(&extracted)?;
+                    (extracted, extracted_sha, None, None, None, true)
                 }
-                (download_path.clone(), None, None, None, true)
-            }
-            InstallOrigin::WindowsInstaller { .. } => {
-                let head = read_file_head(&download_path, 8)?;
-                if !is_msi_payload(&head) {
-                    return Err(AppError::validation(format!(
-                        "verified asset `{}` is not a Windows MSI package",
-                        plan.asset_name
-                    )));
+                InstallOrigin::LinuxAppImage { .. } => {
+                    let head = read_file_head(&download_path, 4)?;
+                    if !is_elf_payload(&head) {
+                        return Err(AppError::validation(format!(
+                            "verified asset `{}` is not an ELF AppImage",
+                            plan.asset_name
+                        )));
+                    }
+                    (
+                        download_path.clone(),
+                        expected_sha.clone(),
+                        None,
+                        None,
+                        None,
+                        true,
+                    )
                 }
-                (
+                InstallOrigin::WindowsInstaller { .. } => {
+                    let head = read_file_head(&download_path, 8)?;
+                    if !is_msi_payload(&head) {
+                        return Err(AppError::validation(format!(
+                            "verified asset `{}` is not a Windows MSI package",
+                            plan.asset_name
+                        )));
+                    }
+                    // T3-04: Copy target_exe into stage_dir so the trampoline never self-locks
+                    // the live `Program Files` binary while msiexec upgrades it.
+                    let trampoline_copy =
+                        clustivo_platform::updater::trampoline::stage_trampoline_copy(
+                            &target_exe,
+                            &stage_dir,
+                        )?;
+                    (
+                        trampoline_copy,
+                        expected_sha.clone(),
+                        Some(download_path.clone()),
+                        None,
+                        None,
+                        false,
+                    )
+                }
+                InstallOrigin::MacAppBundle { bundle_path, .. } => (
                     target_exe.clone(),
+                    expected_sha.clone(),
+                    None,
                     Some(download_path.clone()),
-                    None,
-                    None,
+                    Some(PathBuf::from(bundle_path)),
                     false,
-                )
-            }
-            InstallOrigin::MacAppBundle { bundle_path, .. } => (
-                target_exe.clone(),
-                None,
-                Some(download_path.clone()),
-                Some(PathBuf::from(bundle_path)),
-                false,
-            ),
-            other => {
-                return Err(AppError::unsupported(format!(
-                    "in-app staging is unsupported for install origin `{}`",
-                    other.method_label()
-                )));
-            }
-        };
+                ),
+                other => {
+                    return Err(AppError::unsupported(format!(
+                        "in-app staging is unsupported for install origin `{}`",
+                        other.method_label()
+                    )));
+                }
+            };
 
         on_progress(UpdateProgress::stage(
             UpdateStage::Finalizing,
@@ -1608,7 +1635,7 @@ impl UpdateEngine {
             state_dir: paths.state_dir.clone(),
             previous_version: info.current_version.clone(),
             target_version: info.latest_version.clone(),
-            sha256_verified: expected_sha.clone(),
+            sha256_verified: handoff_sha256.clone(),
             origin: self.origin.clone(),
             staged_binary,
             target_binary: target_exe.clone(),
@@ -1638,7 +1665,7 @@ impl UpdateEngine {
         Ok(UpdateState::StagedReady {
             target_version: manifest.target_version,
             handoff_path: mpath.to_string_lossy().into_owned(),
-            sha256_verified: expected_sha,
+            sha256_verified: handoff_sha256,
             restart_required: true,
         })
     }
@@ -1798,13 +1825,55 @@ fn create_unique_private_stage_dir(staging_root: &Path) -> Result<PathBuf, AppEr
     ))
 }
 
+/// Backoff window applied to repeated offline/failed automatic update checks when no cached
+/// release metadata is available yet (`T3-30`).
+const OFFLINE_AUTO_CHECK_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+/// Computes the streaming FIPS 180-4 SHA-256 hex digest of an on-disk regular file (`T3-03`).
+pub fn sha256_file(path: &Path) -> Result<String, AppError> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path).map_err(|err| {
+        AppError::internal(format!(
+            "failed opening `{}` for SHA-256 verification: {err}",
+            path.display()
+        ))
+    })?;
+    let mut hasher = Sha256Hasher::new();
+    let mut buf = [0_u8; 64 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                return Err(AppError::internal(format!(
+                    "failed reading `{}` for SHA-256 verification: {err}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(hasher.finalize_hex())
+}
+
 /// Builds a concise K8s active-session restart warning when live terminals or port-forwards exist.
 #[must_use]
 pub fn build_active_sessions_warning(
     active_terminals: usize,
     active_port_forwards: usize,
 ) -> Option<String> {
-    match (active_terminals, active_port_forwards) {
+    build_active_sessions_warning_with_dirty(active_terminals, active_port_forwards, false)
+}
+
+/// Builds a concise restart warning covering active terminal sessions, port-forward tunnels,
+/// and unsaved YAML editor drafts (`T3-35`).
+#[must_use]
+pub fn build_active_sessions_warning_with_dirty(
+    active_terminals: usize,
+    active_port_forwards: usize,
+    has_unsaved_yaml: bool,
+) -> Option<String> {
+    let base = match (active_terminals, active_port_forwards) {
         (0, 0) => None,
         (t, 0) => Some(format!(
             "{t} active terminal session(s) will disconnect when Clustivo restarts."
@@ -1814,6 +1883,16 @@ pub fn build_active_sessions_warning(
         )),
         (t, p) => Some(format!(
             "{t} active terminal session(s) and {p} active port-forward tunnel(s) will disconnect when Clustivo restarts."
+        )),
+    };
+    match (base, has_unsaved_yaml) {
+        (None, false) => None,
+        (Some(msg), false) => Some(msg),
+        (None, true) => {
+            Some("Unsaved YAML editor changes will be lost when Clustivo restarts.".to_owned())
+        }
+        (Some(msg), true) => Some(format!(
+            "{msg} Unsaved YAML editor changes will also be lost."
         )),
     }
 }
@@ -2120,6 +2199,55 @@ mod tests {
         assert_eq!(
             snap.signing_warning.as_deref(),
             Some("ad-hoc bundle warning")
+        );
+    }
+
+    #[test]
+    fn t3_30_t3_35_offline_backoff_and_unsaved_yaml_warning() {
+        assert!(build_active_sessions_warning_with_dirty(0, 0, false).is_none());
+        let dirty_only = build_active_sessions_warning_with_dirty(0, 0, true).unwrap();
+        assert!(dirty_only.contains("Unsaved YAML"));
+        let combined = build_active_sessions_warning_with_dirty(2, 1, true).unwrap();
+        assert!(combined.contains("2 active terminal"));
+        assert!(combined.contains("1 active port-forward"));
+        assert!(combined.contains("Unsaved YAML"));
+
+        // T3-30: When last_auto_attempt is recent and last_release is None, automatic check
+        // returns Unavailable throttled without hitting the network.
+        let engine = UpdateEngine::with_origin_and_signing_warning(
+            InstallOrigin::StandaloneBinary {
+                exe_path: "/tmp/clustivo".to_owned(),
+            },
+            None,
+        );
+        if let Ok(mut guard) = engine.inner.write() {
+            guard.last_auto_attempt = Some(Instant::now());
+            guard.last_release = None;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let profile = PlatformProfile::default();
+        let settings = UpdateSettings::default();
+        let state = engine
+            .check_for_updates(
+                &paths,
+                &profile,
+                &settings,
+                false,
+                &CancellationToken::new(),
+            )
+            .unwrap();
+        assert!(
+            matches!(state, UpdateState::Unavailable { ref reason } if reason.contains("30-minute backoff")),
+            "expected throttled Unavailable state, got {state:?}"
+        );
+
+        // T3-03 helper sanity: sha256_file computes exact digest of extracted binary
+        let bin = tmp.path().join("clustivo-bin");
+        std::fs::write(&bin, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&bin).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 }

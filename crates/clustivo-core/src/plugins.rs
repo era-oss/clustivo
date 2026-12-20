@@ -15,6 +15,7 @@ use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_platform::{PluginsFile, StandardPaths, load_plugins_or_default, save_plugins_atomic};
 use clustivo_types::{
     AppConfig, AppError, ClusterId, ErrorKind, ObjectKey, PluginActionDef, PluginExecutionResult,
+    PluginScope,
 };
 use tokio::io::AsyncReadExt;
 
@@ -59,9 +60,66 @@ impl PluginContext {
     }
 }
 
+/// Built-in fallback declarative plugins (`kubectl-neat`, `kubeshark-tap`) exposed when
+/// absent from `plugins.toml` so fresh installations work out of the box (`T3-24`).
+#[must_use]
+pub fn builtin_fallback_plugins() -> Vec<PluginActionDef> {
+    vec![
+        PluginActionDef {
+            id: "kubectl-neat".to_owned(),
+            name: "kubectl neat".to_owned(),
+            description:
+                "Strip cluster-generated boilerplate fields from the selected Kubernetes manifest"
+                    .to_owned(),
+            shortcut: Some("ctrl+shift+n".to_owned()),
+            scope: PluginScope::Resource,
+            kinds: Vec::new(),
+            command: "kubectl".to_owned(),
+            args: vec![
+                "neat".to_owned(),
+                "get".to_owned(),
+                "--".to_owned(),
+                "$KIND".to_owned(),
+                "$NAME".to_owned(),
+                "-n".to_owned(),
+                "$NAMESPACE".to_owned(),
+            ],
+            confirm: false,
+            background: false,
+            read_only_safe: true,
+        },
+        PluginActionDef {
+            id: "kubeshark-tap".to_owned(),
+            name: "Kubeshark API Tap".to_owned(),
+            description: "Launch Kubeshark L4/L7 traffic tap against the active namespace"
+                .to_owned(),
+            shortcut: None,
+            scope: PluginScope::Namespace,
+            kinds: vec!["Pod".to_owned(), "Service".to_owned()],
+            command: "kubeshark".to_owned(),
+            args: vec!["tap".to_owned(), "-n".to_owned(), "$NAMESPACE".to_owned()],
+            confirm: true,
+            background: true,
+            read_only_safe: false,
+        },
+    ]
+}
+
 /// Loads declarative action plugins from `paths.plugins_toml_path()`.
 pub fn load_plugins(paths: &StandardPaths) -> Result<Vec<PluginActionDef>, AppError> {
     Ok(load_plugins_or_default(paths)?.plugins)
+}
+
+/// Loads user plugins from `paths.plugins_toml_path()` and appends any missing built-in fallback
+/// plugins (`kubectl-neat`, `kubeshark-tap`) without overwriting user overrides (`T3-24`).
+pub fn load_plugins_with_builtins(paths: &StandardPaths) -> Result<Vec<PluginActionDef>, AppError> {
+    let mut plugins = load_plugins(paths)?;
+    for builtin in builtin_fallback_plugins() {
+        if !plugins.iter().any(|p| p.id == builtin.id) {
+            plugins.push(builtin);
+        }
+    }
+    Ok(plugins)
 }
 
 /// Persists declarative action plugins atomically to `paths.plugins_toml_path()`.
@@ -446,4 +504,52 @@ pub async fn execute_plugin_action(
         stderr: SafetyGuard::redact_text_secrets(&stderr),
         duration_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_platform::StandardPaths;
+
+    use super::{
+        builtin_fallback_plugins, load_plugins_with_builtins, save_plugins, validate_plugin,
+    };
+
+    #[test]
+    fn t3_24_builtin_fallback_plugins_validate_and_merge_without_overwriting_user_defs() {
+        let builtins = builtin_fallback_plugins();
+        assert_eq!(builtins.len(), 2);
+        assert!(
+            builtins
+                .iter()
+                .any(|p| p.id == "kubectl-neat" && p.read_only_safe)
+        );
+        assert!(
+            builtins
+                .iter()
+                .any(|p| p.id == "kubeshark-tap" && p.confirm && p.background)
+        );
+        for p in &builtins {
+            validate_plugin(p).unwrap();
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let loaded = load_plugins_with_builtins(&paths).unwrap();
+        assert_eq!(loaded.len(), 2);
+
+        // User override of kubectl-neat takes precedence while kubeshark-tap remains available.
+        let mut custom = builtins[0].clone();
+        custom.name = "Custom Neat".to_owned();
+        save_plugins(&paths, &[custom]).unwrap();
+        let merged = load_plugins_with_builtins(&paths).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert_eq!(
+            merged
+                .iter()
+                .find(|p| p.id == "kubectl-neat")
+                .map(|p| p.name.as_str()),
+            Some("Custom Neat")
+        );
+        assert!(merged.iter().any(|p| p.id == "kubeshark-tap"));
+    }
 }

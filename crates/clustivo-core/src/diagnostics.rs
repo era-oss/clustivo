@@ -364,6 +364,28 @@ pub fn format_bundle_json(
         item.message = msg;
         total_redacted += r_msg;
 
+        // T3-29: Redact target, thread_name, cluster_id, and session_id so secrets or OS home
+        // path segments embedded in log metadata never leak into JSON bundles.
+        let (target, r_target) = redact_diagnostic_text(&item.target, true);
+        item.target = target;
+        total_redacted += r_target;
+
+        if let Some(ref thread) = item.thread_name {
+            let (t, r_t) = redact_diagnostic_text(thread, true);
+            item.thread_name = Some(t);
+            total_redacted += r_t;
+        }
+        if let Some(ref cid) = item.cluster_id {
+            let (c, r_cid) = redact_diagnostic_text(cid.as_str(), true);
+            item.cluster_id = Some(clustivo_types::ClusterId(c));
+            total_redacted += r_cid;
+        }
+        if let Some(ref sess) = item.session_id {
+            let (s, r_sess) = redact_diagnostic_text(sess, true);
+            item.session_id = Some(s);
+            total_redacted += r_sess;
+        }
+
         if let Some(ref detail) = item.detail {
             let (d, r_det) = redact_diagnostic_text(detail, true);
             item.detail = Some(d);
@@ -1069,5 +1091,55 @@ mod tests {
         assert_eq!(merged.len(), 2);
         assert_eq!(merged[0].severity, AppErrorSeverity::Panic);
         assert_eq!(merged[1].occurrence_count, 3);
+    }
+
+    #[test]
+    fn t3_29_format_bundle_json_and_markdown_redact_target_thread_and_cluster_id() {
+        let entry = AppErrorLogEntry {
+            id: 42,
+            timestamp_epoch_ms: 1_750_000_000_000,
+            severity: AppErrorSeverity::Error,
+            source: AppErrorSource::K8s,
+            target: "clustivo::/Users/alice/secret-dir".to_owned(),
+            error_kind: Some(ErrorKind::Network),
+            error_code: None,
+            os_errno: None,
+            cluster_id: Some(ClusterId::from("https://user:superpass@prod.example.com")),
+            message: "connect failed".to_owned(),
+            detail: None,
+            callsite: None,
+            thread_name: Some("worker-Bearer secret_tok_123456".to_owned()),
+            span_trace: Vec::new(),
+            session_id: Some("sess-1".to_owned()),
+            app_version: None,
+            schema_version: Some(3),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: None,
+            last_seen_epoch_ms: None,
+        };
+        let profile = PlatformProfile::default();
+        let env = ClustivoDiagnosticEnv::default();
+
+        let (json_str, redacted_count) = format_bundle_json(
+            std::slice::from_ref(&entry),
+            &profile,
+            &env,
+            "",
+            1_750_000_000_000,
+        )
+        .unwrap();
+        assert!(
+            redacted_count >= 3,
+            "expected redactions across metadata fields"
+        );
+        assert!(!json_str.contains("/Users/alice"));
+        assert!(!json_str.contains("superpass"));
+        assert!(!json_str.contains("secret_tok_123456"));
+
+        let (md_str, _) = format_bundle_markdown(&[entry], &profile, &env, "");
+        assert!(!md_str.contains("/Users/alice"));
+        assert!(!md_str.contains("superpass"));
+        assert!(!md_str.contains("secret_tok_123456"));
     }
 }

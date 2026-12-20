@@ -1,17 +1,26 @@
-//! Lightweight sandboxed WASM extension manifest & ABI loader (`F-15.4`).
+//! Lightweight sandboxed WASM extension manifest & ABI loader (`F-15.4`, `F-23.10`, `T3-26`).
 //!
-//! Ships a clean, zero-heavy-runtime ABI & manifest verifier ready for future SDK expansion:
-//! - Parses `clustivo-extension.toml` manifests from `<config_dir>/extensions/<id>/`.
+//! Ships a clean, zero-heavy-runtime ABI & manifest verifier ready for bounded host dispatch:
+//! - Parses `clustivo-extension.toml` manifests via serde-deserialized TOML (`[metadata]` tables,
+//!   multi-line `capabilities = [...]`, inline comments).
 //! - Enforces ABI version `1` and strictly read-only capability grants (rejecting privileged
 //!   capabilities like raw secret access, network mutation, or host process execution).
 //! - Verifies `.wasm` binary magic (`\0asm`), WASM v1 header (`01 00 00 00`), size bounds,
-//!   and structural section framing without executing untrusted bytecode.
+//!   strictly ascending section IDs for non-custom sections (`sec_id > 0`), and parses optional
+//!   `"clustivo.abi.v1"` custom section declarative descriptors without executing untrusted bytecode.
+//! - Computes FIPS 180-4 SHA-256 digests and verifies optional Ed25519 `.minisig` signatures.
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use clustivo_platform::StandardPaths;
+use clustivo_platform::updater::crypto::{
+    MinisignPublicKey, sha256_hex, verify_minisign_signature,
+};
 use clustivo_types::{AppError, ErrorKind, WasmExtensionSummary};
+use serde::Deserialize;
+
+use crate::presets::parse_toml_document;
 
 /// Standard WebAssembly binary magic header (`\0asm`).
 pub const WASM_MAGIC: [u8; 4] = [0x00, 0x61, 0x73, 0x6d];
@@ -22,8 +31,14 @@ pub const WASM_BINARY_VERSION_1: [u8; 4] = [0x01, 0x00, 0x00, 0x00];
 /// Current Clustivo WASM extension ABI contract version.
 pub const CLUSTIVO_WASM_ABI_VERSION: u32 = 1;
 
+/// Custom WASM section name carrying declarative read-only ABI v1 descriptors (`F-23.10`).
+pub const WASM_ABI_V1_CUSTOM_SECTION: &str = "clustivo.abi.v1";
+
 /// Maximum `.wasm` module binary size accepted by the loader (16 MiB).
 pub const MAX_WASM_MODULE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum UTF-8 JSON bytes permitted inside a `"clustivo.abi.v1"` custom section (64 KiB).
+pub const MAX_WASM_ABI_DESCRIPTOR_BYTES: usize = 64 * 1024;
 
 /// Strictly read-only capability tokens grantable to a WASM extension.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -77,6 +92,10 @@ pub struct WasmExtensionManifest {
     pub description: String,
     pub author: Option<String>,
     pub capabilities: Vec<WasmCapability>,
+    /// Optional pinned lowercase SHA-256 hex digest declared in the manifest.
+    pub sha256: Option<String>,
+    /// Optional inline Minisign public key (`RW...`) used to verify `<entrypoint>.minisig`.
+    pub minisign_pubkey: Option<String>,
 }
 
 /// Structural metadata extracted from a verified `.wasm` module binary.
@@ -85,71 +104,72 @@ pub struct WasmBinaryInfo {
     pub byte_len: usize,
     pub version: u32,
     pub section_ids: Vec<u8>,
+    pub sha256_hex: String,
+    pub has_abi_v1_descriptor: bool,
+    pub abi_v1_descriptor_json: Option<String>,
 }
 
-/// Validated WASM extension ready for future host runtime instantiation.
+/// Validated WASM extension ready for bounded host inspection & ABI v1 dispatch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoadedWasmExtension {
     pub manifest: WasmExtensionManifest,
     pub wasm_path: PathBuf,
     pub binary_info: WasmBinaryInfo,
+    pub sha256_hex: String,
+    pub signature_verified: bool,
 }
 
-/// Parses and validates a `clustivo-extension.toml` manifest document.
+#[derive(Debug, Default, Deserialize)]
+struct RawExtensionMetadata {
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    minisign_pubkey: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RawExtensionManifest {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+    #[serde(default)]
+    abi_version: Option<u32>,
+    #[serde(default)]
+    entrypoint_wasm: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default)]
+    sha256: Option<String>,
+    #[serde(default)]
+    minisign_pubkey: Option<String>,
+    #[serde(default)]
+    metadata: Option<RawExtensionMetadata>,
+}
+
+/// Parses and validates a `clustivo-extension.toml` manifest document using structured TOML
+/// deserialization (supporting multi-line arrays, inline comments, and `[metadata]` headers, `T3-26`).
 pub fn parse_extension_manifest_toml(raw: &str) -> Result<WasmExtensionManifest, AppError> {
-    let mut id = None;
-    let mut name = None;
-    let mut version = None;
-    let mut abi_version = None;
-    let mut entrypoint_wasm = None;
-    let mut description = String::new();
-    let mut author = None;
-    let mut capabilities = Vec::new();
+    let doc_value = parse_toml_document(raw).map_err(|e| {
+        AppError::validation(format!("invalid extension manifest TOML: {}", e.message))
+    })?;
+    let parsed: RawExtensionManifest = serde_json::from_value(doc_value).map_err(|e| {
+        AppError::validation(format!("invalid extension manifest TOML fields: {e}"))
+    })?;
 
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('[') {
-            continue;
-        }
-        let Some((k, v)) = trimmed.split_once('=') else {
-            continue;
-        };
-        let key = k.trim();
-        let val = v.trim();
-        match key {
-            "id" => id = Some(unquote(val)),
-            "name" => name = Some(unquote(val)),
-            "version" => version = Some(unquote(val)),
-            "abi_version" => {
-                let parsed = val
-                    .parse::<u32>()
-                    .map_err(|_| AppError::validation(format!("invalid `abi_version`: `{val}`")))?;
-                abi_version = Some(parsed);
-            }
-            "entrypoint_wasm" => entrypoint_wasm = Some(unquote(val)),
-            "description" => description = unquote(val),
-            "author" => {
-                let a = unquote(val);
-                if !a.is_empty() {
-                    author = Some(a);
-                }
-            }
-            "capabilities" => {
-                let inner = val.trim_start_matches('[').trim_end_matches(']').trim();
-                if !inner.is_empty() {
-                    for item in inner.split(',') {
-                        let tok = unquote(item.trim());
-                        if !tok.is_empty() {
-                            capabilities.push(WasmCapability::parse(&tok)?);
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let id = id
+    let id = parsed
+        .id
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::validation("extension manifest missing `id`"))?;
     if !id
@@ -160,22 +180,61 @@ pub fn parse_extension_manifest_toml(raw: &str) -> Result<WasmExtensionManifest,
             "extension `id` `{id}` contains invalid characters"
         )));
     }
-    let name = name
+    let name = parsed
+        .name
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::validation("extension manifest missing `name`"))?;
-    let version = version
+    let version = parsed
+        .version
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::validation("extension manifest missing `version`"))?;
-    let abi_version = abi_version.unwrap_or(CLUSTIVO_WASM_ABI_VERSION);
+    let abi_version = parsed.abi_version.unwrap_or(CLUSTIVO_WASM_ABI_VERSION);
     if abi_version != CLUSTIVO_WASM_ABI_VERSION {
         return Err(AppError::validation(format!(
             "unsupported WASM extension `abi_version` {abi_version} (expected {CLUSTIVO_WASM_ABI_VERSION})"
         )));
     }
-    let entrypoint_wasm = entrypoint_wasm
+    let entrypoint_wasm = parsed
+        .entrypoint_wasm
+        .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| AppError::validation("extension manifest missing `entrypoint_wasm`"))?;
     validate_entrypoint_wasm_path(&entrypoint_wasm)?;
+
+    let mut capabilities = Vec::with_capacity(parsed.capabilities.len());
+    for raw_cap in &parsed.capabilities {
+        let cap = WasmCapability::parse(raw_cap)?;
+        if !capabilities.contains(&cap) {
+            capabilities.push(cap);
+        }
+    }
+
+    let meta = parsed.metadata.unwrap_or_default();
+    let description = parsed.description.or(meta.description).unwrap_or_default();
+    let author = parsed
+        .author
+        .or(meta.author)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let sha256 = parsed
+        .sha256
+        .or(meta.sha256)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref digest) = sha256
+        && (digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(AppError::validation(format!(
+            "extension manifest `sha256` `{digest}` is not a valid 64-character hex digest"
+        )));
+    }
+    let minisign_pubkey = parsed
+        .minisign_pubkey
+        .or(meta.minisign_pubkey)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
 
     Ok(WasmExtensionManifest {
         id,
@@ -186,11 +245,14 @@ pub fn parse_extension_manifest_toml(raw: &str) -> Result<WasmExtensionManifest,
         description,
         author,
         capabilities,
+        sha256,
+        minisign_pubkey,
     })
 }
 
-/// Verifies a `.wasm` binary header (`\0asm` magic + version `1`) and walks WASM section
-/// framing to verify structural integrity without executing untrusted bytecode.
+/// Verifies a `.wasm` binary header (`\0asm` magic + version `1`), enforces strictly ascending
+/// section IDs for non-custom sections (`sec_id > 0`, `T3-26`), computes SHA-256, and extracts
+/// any optional `"clustivo.abi.v1"` custom section declarative JSON descriptor (`F-23.10`).
 pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppError> {
     if bytes.len() < 8 {
         return Err(AppError::validation(
@@ -215,7 +277,10 @@ pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppErro
     }
 
     let mut section_ids = Vec::new();
+    let mut last_non_custom_id: Option<u8> = None;
+    let mut abi_v1_descriptor_json: Option<String> = None;
     let mut pos = 8_usize;
+
     while pos < bytes.len() {
         let sec_id = bytes[pos];
         pos += 1;
@@ -224,6 +289,17 @@ pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppErro
                 "invalid WASM section id {sec_id}"
             )));
         }
+        if sec_id > 0 {
+            if let Some(prev) = last_non_custom_id
+                && sec_id <= prev
+            {
+                return Err(AppError::validation(format!(
+                    "out-of-order or duplicate WASM section id {sec_id} after {prev}"
+                )));
+            }
+            last_non_custom_id = Some(sec_id);
+        }
+
         let (sec_len, consumed) = decode_leb128_u32(&bytes[pos..])?;
         pos = pos.saturating_add(consumed);
         let end = pos.saturating_add(sec_len as usize);
@@ -232,20 +308,105 @@ pub fn verify_wasm_binary_header(bytes: &[u8]) -> Result<WasmBinaryInfo, AppErro
                 "truncated WASM section {sec_id} (declared {sec_len} bytes)"
             )));
         }
+
+        if sec_id == 0 {
+            let section_payload = &bytes[pos..end];
+            if let Some(desc_json) = parse_custom_abi_v1_section(section_payload)? {
+                abi_v1_descriptor_json = Some(desc_json);
+            }
+        }
+
         section_ids.push(sec_id);
         pos = end;
     }
 
+    let has_abi_v1_descriptor = abi_v1_descriptor_json.is_some();
     Ok(WasmBinaryInfo {
         byte_len: bytes.len(),
         version: 1,
         section_ids,
+        sha256_hex: sha256_hex(bytes),
+        has_abi_v1_descriptor,
+        abi_v1_descriptor_json,
     })
+}
+
+fn parse_custom_abi_v1_section(payload: &[u8]) -> Result<Option<String>, AppError> {
+    if payload.is_empty() {
+        // Minimal/placeholder custom section (`id=0, len=0`) has no `"clustivo.abi.v1"` descriptor.
+        return Ok(None);
+    }
+    let (name_len, consumed) = decode_leb128_u32(payload)?;
+    let name_end = consumed.saturating_add(name_len as usize);
+    if name_end > payload.len() {
+        return Err(AppError::validation(
+            "truncated WASM custom section name length",
+        ));
+    }
+    let name = std::str::from_utf8(&payload[consumed..name_end])
+        .map_err(|_| AppError::validation("non-UTF-8 WASM custom section name"))?;
+    if name != WASM_ABI_V1_CUSTOM_SECTION {
+        return Ok(None);
+    }
+    let body = &payload[name_end..];
+    if body.len() > MAX_WASM_ABI_DESCRIPTOR_BYTES {
+        return Err(AppError::validation(format!(
+            "WASM `{WASM_ABI_V1_CUSTOM_SECTION}` descriptor exceeds {MAX_WASM_ABI_DESCRIPTOR_BYTES} bytes"
+        )));
+    }
+    let json_str = std::str::from_utf8(body).map_err(|_| {
+        AppError::validation(format!(
+            "WASM `{WASM_ABI_V1_CUSTOM_SECTION}` custom section is not valid UTF-8"
+        ))
+    })?;
+    // Validate JSON syntax eagerly without executing bytecode.
+    let _: serde_json::Value = serde_json::from_str(json_str).map_err(|e| {
+        AppError::validation(format!(
+            "WASM `{WASM_ABI_V1_CUSTOM_SECTION}` descriptor is invalid JSON: {e}"
+        ))
+    })?;
+    Ok(Some(json_str.to_owned()))
+}
+
+/// Encodes a minimal valid WASM v1 module embedding a `"clustivo.abi.v1"` custom section
+/// carrying `descriptor_json` (useful for declarative extensions & tests).
+#[must_use]
+pub fn encode_wasm_with_abi_v1_descriptor(descriptor_json: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&WASM_MAGIC);
+    out.extend_from_slice(&WASM_BINARY_VERSION_1);
+
+    let name_bytes = WASM_ABI_V1_CUSTOM_SECTION.as_bytes();
+    let desc_bytes = descriptor_json.as_bytes();
+    let mut custom_body = Vec::new();
+    encode_leb128_u32(name_bytes.len() as u32, &mut custom_body);
+    custom_body.extend_from_slice(name_bytes);
+    custom_body.extend_from_slice(desc_bytes);
+
+    out.push(0x00); // custom section ID
+    encode_leb128_u32(custom_body.len() as u32, &mut out);
+    out.extend_from_slice(&custom_body);
+    out
+}
+
+fn encode_leb128_u32(mut val: u32, out: &mut Vec<u8>) {
+    loop {
+        let mut byte = (val & 0x7f) as u8;
+        val >>= 7;
+        if val != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if val == 0 {
+            break;
+        }
+    }
 }
 
 /// Loads and validates a single extension directory containing `clustivo-extension.toml`
 /// and its referenced `.wasm` module binary, enforcing symlink rejection, canonical directory
-/// containment, and bounded streaming reads (`SEC-14`).
+/// containment, bounded streaming reads (`SEC-14`), optional SHA-256 pinning, and optional
+/// Ed25519 `.minisig` verification (`F-23.10`).
 pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppError> {
     let canonical_dir = std::fs::canonicalize(dir).map_err(|e| {
         AppError::new(
@@ -322,14 +483,67 @@ pub fn load_wasm_extension_dir(dir: &Path) -> Result<LoadedWasmExtension, AppErr
         )));
     }
     let binary_info = verify_wasm_binary_header(&wasm_bytes)?;
+    let actual_sha = binary_info.sha256_hex.clone();
+
+    if let Some(ref pinned_sha) = manifest.sha256
+        && !clustivo_platform::updater::crypto::sha256_hex_matches(&actual_sha, pinned_sha)
+    {
+        return Err(AppError::validation(format!(
+            "WASM module `{}` SHA-256 mismatch: expected `{pinned_sha}`, got `{actual_sha}`",
+            manifest.id
+        )));
+    }
+
+    // Optional sibling Ed25519 `.minisig` verification (`F-23.10`):
+    // If `<entrypoint>.minisig` is present, verify against `manifest.minisign_pubkey` or
+    // `<entrypoint>.pub` (failing closed if a signature is present and invalid).
+    let sig_path = PathBuf::from(format!("{}.minisig", canonical_wasm.display()));
+    let pub_path = PathBuf::from(format!("{}.pub", canonical_wasm.display()));
+    let signature_verified = if sig_path.exists() {
+        ensure_regular_non_symlink(&sig_path, "WASM minisig signature")?;
+        let sig_text = std::fs::read_to_string(&sig_path).map_err(|e| {
+            AppError::new(
+                ErrorKind::Config,
+                format!(
+                    "failed reading WASM signature `{}`: {e}",
+                    sig_path.display()
+                ),
+            )
+        })?;
+        let pubkey_raw = if let Some(ref pk) = manifest.minisign_pubkey {
+            Some(pk.clone())
+        } else if pub_path.exists() {
+            ensure_regular_non_symlink(&pub_path, "WASM minisig public key")?;
+            Some(std::fs::read_to_string(&pub_path).map_err(|e| {
+                AppError::new(
+                    ErrorKind::Config,
+                    format!("failed reading WASM pubkey `{}`: {e}", pub_path.display()),
+                )
+            })?)
+        } else {
+            None
+        };
+        if let Some(raw_pk) = pubkey_raw {
+            let pk = MinisignPublicKey::parse(&raw_pk)?;
+            verify_minisign_signature(&pk, &wasm_bytes, &sig_text)?;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     Ok(LoadedWasmExtension {
         manifest,
         wasm_path: canonical_wasm,
         binary_info,
+        sha256_hex: actual_sha,
+        signature_verified,
     })
 }
 
-fn validate_entrypoint_wasm_path(entrypoint_wasm: &str) -> Result<(), AppError> {
+pub(crate) fn validate_entrypoint_wasm_path(entrypoint_wasm: &str) -> Result<(), AppError> {
     if entrypoint_wasm.is_empty()
         || !entrypoint_wasm.ends_with(".wasm")
         || entrypoint_wasm.contains('\\')
@@ -402,11 +616,14 @@ pub fn loaded_extension_to_summary(loaded: &LoadedWasmExtension) -> WasmExtensio
         wasm_bytes: loaded.binary_info.byte_len,
         valid: true,
         error: None,
-        ..WasmExtensionSummary::default()
+        sha256_hex: loaded.sha256_hex.clone(),
+        enabled: false,
+        signature_verified: loaded.signature_verified,
+        has_abi_v1_descriptor: loaded.binary_info.has_abi_v1_descriptor,
     }
 }
 
-fn sorted_extension_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
+pub(crate) fn sorted_extension_dirs(paths: &StandardPaths) -> Vec<PathBuf> {
     let ext_root = paths.config_dir.join("extensions");
     let Ok(entries) = std::fs::read_dir(&ext_root) else {
         return Vec::new();
@@ -463,10 +680,6 @@ pub fn discover_wasm_extension_summaries(paths: &StandardPaths) -> Vec<WasmExten
         .collect()
 }
 
-fn unquote(val: &str) -> String {
-    val.trim().trim_matches('"').trim_matches('\'').to_owned()
-}
-
 fn decode_leb128_u32(input: &[u8]) -> Result<(u32, usize), AppError> {
     let mut result = 0_u32;
     let mut shift = 0_u32;
@@ -485,4 +698,111 @@ fn decode_leb128_u32(input: &[u8]) -> Result<(u32, usize), AppError> {
     Err(AppError::validation(
         "invalid LEB128 section length in WASM module",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_platform::updater::crypto::{
+        Ed25519Keypair, MinisignAlgorithm, MinisignPublicKey, sign_minisig_document,
+    };
+
+    use super::{
+        WASM_BINARY_VERSION_1, WASM_MAGIC, WasmCapability, encode_wasm_with_abi_v1_descriptor,
+        load_wasm_extension_dir, loaded_extension_to_summary, parse_extension_manifest_toml,
+        verify_wasm_binary_header,
+    };
+
+    #[test]
+    fn t3_26_multiline_toml_comments_metadata_and_ascending_wasm_sections() {
+        let manifest_toml = r#"
+# Extension manifest with multiline array and metadata table
+id = "acme.pod-badges" # inline comment
+name = "Acme Pod Badges"
+version = "1.2.0"
+abi_version = 1
+entrypoint_wasm = "badges.wasm"
+capabilities = [
+    "read_resources", # read-only
+    "custom_column",
+    "sanitizer_rule",
+]
+
+[metadata]
+author = "Platform Team"
+description = "Displays owner badge column"
+"#;
+        let parsed = parse_extension_manifest_toml(manifest_toml).unwrap();
+        assert_eq!(parsed.id, "acme.pod-badges");
+        assert_eq!(parsed.author.as_deref(), Some("Platform Team"));
+        assert_eq!(parsed.description, "Displays owner badge column");
+        assert_eq!(
+            parsed.capabilities,
+            vec![
+                WasmCapability::ReadResources,
+                WasmCapability::CustomColumn,
+                WasmCapability::SanitizerRule,
+            ]
+        );
+
+        // Non-custom sections strictly ascending: [1, 3] passes; [3, 1] and [1, 1] fail!
+        let mut valid_wasm = Vec::new();
+        valid_wasm.extend_from_slice(&WASM_MAGIC);
+        valid_wasm.extend_from_slice(&WASM_BINARY_VERSION_1);
+        valid_wasm.extend_from_slice(&[1, 1, 0, 3, 1, 0]);
+        assert_eq!(
+            verify_wasm_binary_header(&valid_wasm).unwrap().section_ids,
+            vec![1, 3]
+        );
+
+        let mut out_of_order = Vec::new();
+        out_of_order.extend_from_slice(&WASM_MAGIC);
+        out_of_order.extend_from_slice(&WASM_BINARY_VERSION_1);
+        out_of_order.extend_from_slice(&[3, 1, 0, 1, 1, 0]);
+        assert!(verify_wasm_binary_header(&out_of_order).is_err());
+
+        let mut duplicate_sec = Vec::new();
+        duplicate_sec.extend_from_slice(&WASM_MAGIC);
+        duplicate_sec.extend_from_slice(&WASM_BINARY_VERSION_1);
+        duplicate_sec.extend_from_slice(&[1, 1, 0, 1, 1, 0]);
+        assert!(verify_wasm_binary_header(&duplicate_sec).is_err());
+    }
+
+    #[test]
+    fn f23_10_parses_abi_v1_custom_section_sha256_and_minisig_verification() {
+        let tmp = tempfile::tempdir().unwrap();
+        let desc = r#"{"custom_column":{"label_key":"team","default_value":"unassigned"}}"#;
+        let wasm_bytes = encode_wasm_with_abi_v1_descriptor(desc);
+
+        let kp = Ed25519Keypair::from_seed_bytes([0x33; 32]);
+        let key_id = [1, 2, 3, 4, 5, 6, 7, 8];
+        let pubkey = MinisignPublicKey::from_parts(key_id, kp.public_key());
+        let sig_doc = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::LegacyEd,
+            &wasm_bytes,
+            "clustivo ext",
+            "file:ext.wasm",
+        );
+
+        let manifest = format!(
+            "id = \"ext.signed\"\nname = \"Signed Ext\"\nversion = \"0.1.0\"\nabi_version = 1\nentrypoint_wasm = \"ext.wasm\"\ncapabilities = [\"custom_column\"]\nminisign_pubkey = \"{}\"\n",
+            pubkey.to_minisign_string()
+        );
+        std::fs::write(tmp.path().join("clustivo-extension.toml"), manifest).unwrap();
+        std::fs::write(tmp.path().join("ext.wasm"), &wasm_bytes).unwrap();
+        std::fs::write(tmp.path().join("ext.wasm.minisig"), sig_doc).unwrap();
+
+        let loaded = load_wasm_extension_dir(tmp.path()).unwrap();
+        assert!(loaded.signature_verified);
+        assert!(loaded.binary_info.has_abi_v1_descriptor);
+        assert_eq!(
+            loaded.binary_info.abi_v1_descriptor_json.as_deref(),
+            Some(desc)
+        );
+        let summary = loaded_extension_to_summary(&loaded);
+        assert_eq!(summary.sha256_hex.len(), 64);
+        assert!(summary.signature_verified);
+        assert!(summary.has_abi_v1_descriptor);
+    }
 }

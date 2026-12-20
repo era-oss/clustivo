@@ -28,6 +28,84 @@ fn percent_encode_query_component(raw: &str) -> String {
     out
 }
 
+/// Well-known in-cluster OpenCost / Kubecost Services probed via K8s API Service Proxy (`T3-23`).
+pub const IN_CLUSTER_OPENCOST_CANDIDATES: &[(&str, &str, u16, &str)] = &[
+    ("opencost", "opencost", 9003, "/allocation"),
+    ("opencost", "opencost", 9090, "/allocation"),
+    (
+        "kubecost",
+        "kubecost-cost-analyzer",
+        9090,
+        "/model/allocation",
+    ),
+];
+
+/// Builds a validated Kubernetes API Service Proxy path targeting an in-cluster OpenCost or
+/// Kubecost `/allocation` endpoint (`T3-23`).
+pub fn build_k8s_service_proxy_opencost_path(
+    namespace: &str,
+    service_name: &str,
+    port: u16,
+    endpoint_path: &str,
+    window: &str,
+) -> Result<String, AppError> {
+    let ns = namespace.trim();
+    let svc = service_name.trim();
+    if ns.is_empty()
+        || !ns
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(AppError::validation(format!(
+            "invalid OpenCost proxy namespace `{namespace}`"
+        )));
+    }
+    if svc.is_empty()
+        || !svc
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(AppError::validation(format!(
+            "invalid OpenCost proxy service name `{service_name}`"
+        )));
+    }
+    if port == 0 {
+        return Err(AppError::validation(
+            "OpenCost proxy service port must be non-zero",
+        ));
+    }
+    let ep = endpoint_path.trim();
+    if !ep.starts_with('/')
+        || ep.contains("..")
+        || ep.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(AppError::validation(format!(
+            "invalid OpenCost proxy endpoint path `{endpoint_path}`"
+        )));
+    }
+    let effective_window = if window.trim().is_empty() {
+        "24h"
+    } else {
+        window.trim()
+    };
+    let encoded_window = percent_encode_query_component(effective_window);
+    Ok(format!(
+        "/api/v1/namespaces/{ns}/services/http:{svc}:{port}/proxy{ep}?window={encoded_window}&aggregate=namespace&accumulate=true"
+    ))
+}
+
+/// Parses a raw HTTP response body returned by the Kubernetes API Service Proxy for OpenCost/Kubecost (`T3-23`).
+pub fn parse_k8s_proxy_opencost_response(
+    cluster_id: &ClusterId,
+    window: &str,
+    raw_bytes: &[u8],
+) -> Result<Vec<OpenCostAllocation>, AppError> {
+    let raw_json = std::str::from_utf8(raw_bytes).map_err(|e| {
+        AppError::validation(format!("invalid UTF-8 in OpenCost proxy response: {e}"))
+    })?;
+    parse_opencost_allocation_json(cluster_id, window, raw_json)
+}
+
 /// Builds the OpenCost `/allocation` query URL with `window` strictly percent-encoded (`SEC-12`).
 #[must_use]
 pub fn build_opencost_allocation_url(base_url: &str, window: &str) -> String {
@@ -182,9 +260,11 @@ pub fn estimate_local_allocations(
                 .mem_request_bytes
                 .or(pod.mem_usage_bytes)
                 .map_or(0.125, |b| (b as f64) / (1024.0 * 1024.0 * 1024.0));
+            let gpus = pod_accelerator_count(pod.summary_json.as_ref());
             let entry = by_ns.entry(ns).or_insert((0.0, 0.0, 0.0));
             entry.0 += cpu_cores;
             entry.1 += mem_gib;
+            entry.2 += gpus;
         }
     }
 
@@ -217,8 +297,53 @@ pub fn estimate_local_allocations(
     out
 }
 
+fn pod_accelerator_count(summary_json: Option<&Value>) -> f64 {
+    const ACCELERATOR_KEYS: &[&str] = &["nvidia.com/gpu", "amd.com/gpu", "google.com/tpu"];
+    let Some(root) = summary_json else {
+        return 0.0;
+    };
+    let parse_qty = |val: &Value| -> f64 {
+        match val {
+            Value::Number(n) => n.as_f64().unwrap_or(0.0).max(0.0),
+            Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0).max(0.0),
+            _ => 0.0,
+        }
+    };
+    let container_gpus = |container: &Value| -> f64 {
+        let mut total = 0.0;
+        for key in ACCELERATOR_KEYS {
+            let req = container
+                .pointer(&format!("/resources/requests/{}", key.replace('/', "~1")))
+                .map(parse_qty)
+                .unwrap_or(0.0);
+            let lim = container
+                .pointer(&format!("/resources/limits/{}", key.replace('/', "~1")))
+                .map(parse_qty)
+                .unwrap_or(0.0);
+            total += req.max(lim);
+        }
+        total
+    };
+
+    let app_sum: f64 = root
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(container_gpus).sum())
+        .unwrap_or(0.0);
+    let init_max: f64 = root
+        .pointer("/spec/initContainers")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().map(container_gpus).fold(0.0_f64, f64::max))
+        .unwrap_or(0.0);
+    app_sum.max(init_max)
+}
+
 fn window_to_hours(window: &str, month_hours: f64) -> f64 {
     let trimmed = window.trim().to_ascii_lowercase();
+    // Check `"30d"` / `"month"` BEFORE `.strip_suffix('d')` so monthly pricing honors `month_hours` (T3-23).
+    if trimmed == "month" || trimmed == "30d" {
+        return month_hours;
+    }
     if let Some(d) = trimmed.strip_suffix('d')
         && let Ok(days) = d.parse::<f64>()
     {
@@ -229,9 +354,6 @@ fn window_to_hours(window: &str, month_hours: f64) -> f64 {
     {
         return hrs.max(1.0);
     }
-    if trimmed == "month" || trimmed == "30d" {
-        return month_hours;
-    }
     24.0
 }
 
@@ -241,4 +363,88 @@ fn f64_field(v: &Value, key: &str) -> f64 {
 
 fn round_cents(val: f64) -> f64 {
     (val * 100.0).round() / 100.0
+}
+
+#[cfg(test)]
+mod tests {
+    use clustivo_types::{
+        ClusterId, ClusterSnapshot, LocalPricingConfig, ObjectKey, ResourceKindRef, ResourceRecord,
+        ResourceUid,
+    };
+    use serde_json::json;
+
+    use super::{
+        build_k8s_service_proxy_opencost_path, estimate_local_allocations,
+        parse_k8s_proxy_opencost_response, window_to_hours,
+    };
+
+    #[test]
+    fn t3_23_gpu_cost_estimation_30d_window_and_k8s_proxy_path() {
+        assert!((window_to_hours("30d", 730.0) - 730.0).abs() < 0.001);
+        assert!((window_to_hours("month", 730.0) - 730.0).abs() < 0.001);
+        assert!((window_to_hours("7d", 730.0) - 168.0).abs() < 0.001);
+
+        let cid = ClusterId::from("gpu-cluster");
+        let mut snap = ClusterSnapshot {
+            cluster_id: cid.clone(),
+            ..ClusterSnapshot::default()
+        };
+        snap.resources_by_kind.insert(
+            ResourceKindRef::pod().canonical_key(),
+            vec![ResourceRecord {
+                key: ObjectKey {
+                    cluster_id: cid.clone(),
+                    kind: ResourceKindRef::pod(),
+                    namespace: Some("ml".to_owned()),
+                    name: "trainer-0".to_owned(),
+                    uid: ResourceUid::from("pod-gpu-1"),
+                },
+                cpu_request_m: Some(2000),
+                mem_request_bytes: Some(4 * 1024 * 1024 * 1024),
+                summary_json: Some(json!({
+                    "spec": {
+                        "containers": [
+                            { "name": "train", "resources": { "limits": { "nvidia.com/gpu": "2" } } },
+                            { "name": "tpu-sidecar", "resources": { "requests": { "google.com/tpu": "1" } } }
+                        ]
+                    }
+                })),
+                ..ResourceRecord::default()
+            }],
+        );
+        let pricing = LocalPricingConfig {
+            gpu_per_hour_usd: 1.5,
+            ..LocalPricingConfig::default()
+        };
+        let rows = estimate_local_allocations(&cid, "24h", &snap, &pricing);
+        assert_eq!(rows.len(), 1);
+        assert!((rows[0].gpu_cost_usd - 108.0).abs() < 0.01);
+
+        let proxy_path = build_k8s_service_proxy_opencost_path(
+            "opencost",
+            "opencost",
+            9003,
+            "/allocation",
+            "30d",
+        )
+        .unwrap();
+        assert_eq!(
+            proxy_path,
+            "/api/v1/namespaces/opencost/services/http:opencost:9003/proxy/allocation?window=30d&aggregate=namespace&accumulate=true"
+        );
+        assert!(
+            build_k8s_service_proxy_opencost_path("../bad", "opencost", 9003, "/allocation", "24h")
+                .is_err()
+        );
+
+        let parsed = parse_k8s_proxy_opencost_response(
+            &cid,
+            "24h",
+            br#"{"data":[{"ml":{"name":"ml","cpuCost":1.0,"ramCost":2.0,"gpuCost":5.0}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(!parsed[0].estimated);
+        assert!((parsed[0].gpu_cost_usd - 5.0).abs() < 0.01);
+    }
 }

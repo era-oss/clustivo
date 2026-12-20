@@ -16,8 +16,10 @@ use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
-use clustivo_platform::{CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend};
-use clustivo_terminal::{EphemeralKubeconfigGuard, EphemeralKubeconfigSpec};
+use clustivo_platform::{CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, resolve_os_home_dir};
+use clustivo_terminal::{
+    EphemeralKubeconfigAuth, EphemeralKubeconfigGuard, EphemeralKubeconfigSpec,
+};
 use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiConfig, AiEvent, AiProviderKind, AiSessionId, AppError,
     ClusterId, ClusterSnapshot, CoreCommand, ErrorKind, ObjectKey,
@@ -35,12 +37,15 @@ pub const MAX_PENDING_AI_PROPOSALS: usize = 64;
 pub const AI_PROPOSAL_TTL: Duration = Duration::from_secs(15 * 60);
 static PROPOSAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Known local CLI coding / troubleshooting agents probed read-only on `PATH`.
+const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+
+/// Known local CLI coding / troubleshooting agents probed read-only on `PATH` and common
+/// user-managed binary directories (`~/.local/bin`, `~/.bun/bin`, Homebrew, nvm/fnm) (`T3-38`).
 const KNOWN_ACP_CLI_BINARIES: &[(&str, &str, AiProviderKind)] = &[
     ("claude", "Claude Code (ACP CLI)", AiProviderKind::AcpCli),
-    ("codex", "Codex CLI (ACP CLI)", AiProviderKind::AcpCli),
-    ("gemini", "Gemini CLI (ACP CLI)", AiProviderKind::AcpCli),
-    ("aider", "Aider (ACP CLI)", AiProviderKind::AcpCli),
+    ("codex", "Codex CLI (CLI adapter)", AiProviderKind::AcpCli),
+    ("gemini", "Gemini CLI (CLI adapter)", AiProviderKind::AcpCli),
+    ("aider", "Aider (CLI adapter)", AiProviderKind::AcpCli),
     ("opencode", "OpenCode (ACP CLI)", AiProviderKind::AcpCli),
     ("ollama", "Ollama (Local LLM)", AiProviderKind::Ollama),
 ];
@@ -51,6 +56,67 @@ pub struct PendingAiProposal {
     pub proposal: AiActionProposal,
     /// Concrete `CoreCommand` executed ONLY after explicit approval + `SafetyGuard` verification.
     pub command: Option<CoreCommand>,
+}
+
+impl PendingAiProposal {
+    /// Propagates an explicit human-typed `confirmation_name` onto the inner mutating
+    /// [`CoreCommand`] before dispatching through `SafetyGuard` (`T3-25`).
+    #[must_use]
+    pub fn with_confirmation_name(mut self, confirmation_name: Option<String>) -> Self {
+        attach_confirmation_name(&mut self, confirmation_name);
+        self
+    }
+}
+
+/// Propagates an explicit human-typed `confirmation_name` onto a [`PendingAiProposal`]'s
+/// underlying [`CoreCommand`] so Production high-risk deletions/mutations satisfy `SafetyGuard` (`T3-25`).
+pub fn attach_confirmation_name(
+    proposal: &mut PendingAiProposal,
+    confirmation_name: Option<String>,
+) {
+    let Some(ref mut cmd) = proposal.command else {
+        return;
+    };
+    let clean = confirmation_name
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    match cmd {
+        CoreCommand::DeleteResource {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::ForceFinalize {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::ApplyYaml {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::DrainNode {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::HelmUninstall {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::DeleteOrphanedResources {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::ResizePodInPlace {
+            confirmation_name: slot,
+            ..
+        }
+        | CoreCommand::UpdatePvcVolumeAttributesClass {
+            confirmation_name: slot,
+            ..
+        } => {
+            *slot = clean;
+        }
+        _ => {}
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,7 +233,8 @@ impl AiApprovalStore {
 }
 
 /// Auto-discovers installed local ACP CLI agents and configured BYOK/Ollama providers without
-/// executing external network calls.
+/// executing external network calls. Searches `PATH` plus common user binary directories
+/// (`~/.local/bin`, `~/.bun/bin`, Homebrew, nvm/fnm) (`T3-38`).
 pub async fn discover_ai_agents(config: &AiConfig) -> Vec<AiAgentInfo> {
     let search_path = if cfg!(target_os = "macos") {
         resolve_login_shell_path()
@@ -177,10 +244,11 @@ pub async fn discover_ai_agents(config: &AiConfig) -> Vec<AiAgentInfo> {
     } else {
         std::env::var("PATH").unwrap_or_default()
     };
+    let extra_dirs = expanded_ai_cli_search_dirs(resolve_os_home_dir().as_deref());
 
     let mut agents = Vec::new();
     for (bin, display_name, provider) in KNOWN_ACP_CLI_BINARIES {
-        let found = find_executable_in_path(bin, &search_path);
+        let found = find_executable_in_path_and_dirs(bin, &search_path, &extra_dirs);
         agents.push(AiAgentInfo {
             id: (*bin).to_owned(),
             name: (*display_name).to_owned(),
@@ -275,18 +343,39 @@ pub fn create_scoped_agent_kubeconfig(
     ca_data_b64: Option<String>,
     namespace: Option<String>,
 ) -> Result<EphemeralKubeconfigGuard, AppError> {
+    create_scoped_agent_kubeconfig_with_auth(
+        cluster_id,
+        server_url,
+        ca_data_b64,
+        namespace,
+        false,
+        &EphemeralKubeconfigAuth::default(),
+    )
+}
+
+/// Generates an isolated single-context ephemeral kubeconfig for a local ACP CLI agent,
+/// preserving full cluster auth credentials (`token`, `tokenFile`, client certs/keys, TLS flags,
+/// and `exec` plugins) via [`EphemeralKubeconfigGuard::for_context_with_auth`] (`T3-25`).
+pub fn create_scoped_agent_kubeconfig_with_auth(
+    cluster_id: &ClusterId,
+    server_url: &str,
+    ca_data_b64: Option<String>,
+    namespace: Option<String>,
+    insecure_skip_tls_verify: bool,
+    auth: &EphemeralKubeconfigAuth,
+) -> Result<EphemeralKubeconfigGuard, AppError> {
     let spec = EphemeralKubeconfigSpec {
         context_name: format!("clustivo-ai-ro-{}", cluster_id.0),
         cluster_name: Some(cluster_id.0.clone()),
         server: server_url.to_owned(),
         namespace,
         ca_data_b64,
-        insecure_skip_tls_verify: false,
-        client_cert_data_b64: None,
-        client_key_data_b64: None,
-        token: None,
+        insecure_skip_tls_verify,
+        client_cert_data_b64: auth.client_certificate_data.clone(),
+        client_key_data_b64: auth.client_key_data.clone(),
+        token: auth.token.clone(),
     };
-    EphemeralKubeconfigGuard::for_context(&spec)
+    EphemeralKubeconfigGuard::for_context_with_auth(&spec, auth)
 }
 
 /// Output produced by [`run_ai_prompt`]: human-facing response text plus an optional pending
@@ -438,7 +527,7 @@ async fn run_ai_prompt_inner(
             let model = ai_config.model.as_deref().unwrap_or("llama3.2");
             call_ollama_generate(base, model, &safe_prompt, &safe_context).await
         }
-        AiProviderKind::OpenAiCompatible | AiProviderKind::Anthropic => {
+        AiProviderKind::OpenAiCompatible => {
             if let Some(ref endpoint) = ai_config.endpoint_url
                 && !endpoint.trim().is_empty()
             {
@@ -459,8 +548,36 @@ async fn run_ai_prompt_inner(
                 ))
             }
         }
+        AiProviderKind::Anthropic => {
+            let endpoint = ai_config
+                .endpoint_url
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("https://api.anthropic.com");
+            let model = ai_config
+                .model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("claude-3-5-sonnet-latest");
+            call_anthropic_messages(
+                endpoint,
+                model,
+                preloaded_api_key.as_deref(),
+                ai_config.allow_insecure_http,
+                &safe_prompt,
+                &safe_context,
+            )
+            .await
+        }
         AiProviderKind::AcpCli => {
-            call_local_acp_cli(agent_id, &safe_prompt, &safe_context, scoped_kubeconfig).await
+            call_local_acp_cli(
+                agent_id,
+                ai_config.model.as_deref(),
+                &safe_prompt,
+                &safe_context,
+                scoped_kubeconfig,
+            )
+            .await
         }
     };
 
@@ -631,8 +748,110 @@ async fn call_openai_compatible(
         .to_owned())
 }
 
+async fn call_anthropic_messages(
+    endpoint_url: &str,
+    model: &str,
+    api_key: Option<&str>,
+    allow_insecure_http: bool,
+    prompt: &str,
+    context: &str,
+) -> Result<String, AppError> {
+    let trimmed = endpoint_url.trim_end_matches('/');
+    let url = if trimmed.ends_with("/messages") {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/messages")
+    } else {
+        format!("{trimmed}/v1/messages")
+    };
+    let has_auth = api_key.is_some_and(|k| !k.is_empty());
+    validate_ai_http_auth_transport(&url, has_auth, allow_insecure_http)?;
+
+    let payload = json!({
+        "model": model,
+        "max_tokens": 2048,
+        "system": "You are Clustivo's Ask-First Kubernetes troubleshooting assistant. All secrets have been redacted. Propose minimal safe diffs for human approval.",
+        "messages": [
+            {
+                "role": "user",
+                "content": format!("Context:\n{context}\n\nQuestion:\n{prompt}")
+            }
+        ]
+    })
+    .to_string();
+
+    let mut headers = vec![
+        ("Content-Type", "application/json"),
+        ("anthropic-version", ANTHROPIC_API_VERSION),
+    ];
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        headers.push(("x-api-key", key));
+    }
+
+    let resp = http_request("POST", &url, &headers, Some(&payload), AI_HTTP_TIMEOUT).await?;
+    if !(200..300).contains(&resp.status_code) {
+        return Err(AppError::new(
+            ErrorKind::Network,
+            format!("Anthropic endpoint returned HTTP {}", resp.status_code),
+        ));
+    }
+    let val: Value = serde_json::from_str(&resp.body)?;
+    let text = val
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default();
+    Ok(text)
+}
+
+/// Maps each supported local AI CLI binary to its non-interactive invocation argv (`T3-25`).
+///
+/// Full diagnostic context is always delivered over `stdin` rather than process `argv`.
+pub fn build_acp_cli_args(agent_id: &str, model: Option<&str>) -> Result<Vec<String>, AppError> {
+    match agent_id {
+        "claude" => Ok(vec!["--print".to_owned()]),
+        "codex" => Ok(vec!["exec".to_owned(), "-".to_owned()]),
+        "gemini" => Ok(vec![
+            "-p".to_owned(),
+            "Analyze the Kubernetes troubleshooting context on stdin without mutating the cluster."
+                .to_owned(),
+        ]),
+        "ollama" => {
+            let mdl = model
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("llama3.2");
+            if mdl.starts_with('-') || mdl.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(AppError::validation(format!(
+                    "invalid Ollama model name `{mdl}`"
+                )));
+            }
+            Ok(vec!["run".to_owned(), mdl.to_owned()])
+        }
+        "opencode" => Ok(vec!["run".to_owned()]),
+        "aider" => Ok(vec![
+            "--no-auto-commits".to_owned(),
+            "--yes".to_owned(),
+            "--message".to_owned(),
+            "Analyze the Kubernetes troubleshooting context on stdin and propose read-only recommendations."
+                .to_owned(),
+        ]),
+        other => Err(AppError::validation(format!(
+            "unknown ACP agent `{other}`; refusing to spawn arbitrary binary"
+        ))),
+    }
+}
+
 async fn call_local_acp_cli(
     agent_id: &str,
+    model: Option<&str>,
     prompt: &str,
     context: &str,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
@@ -645,13 +864,14 @@ async fn call_local_acp_cli(
             "unknown ACP agent `{agent_id}`; refusing to spawn arbitrary binary"
         )));
     }
+    let cli_args = build_acp_cli_args(agent_id, model)?;
     let combined = format!(
         "Read-only Kubernetes diagnosis (do not apply mutations).\nContext:\n{context}\n\nRequest:\n{prompt}"
     );
     // Pass prompt/context via stdin (never process `argv`) and strip `KUBECONFIG` when no
     // scoped ephemeral kubeconfig is attached (`SEC-16`).
     let mut cmd = command_no_window(agent_id);
-    cmd.arg("--print")
+    cmd.args(&cli_args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -846,16 +1066,79 @@ fn extract_first_number(text: &str) -> Option<i32> {
         .and_then(|tok| tok.parse::<i32>().ok())
 }
 
-fn find_executable_in_path(binary: &str, path_env: &str) -> Option<PathBuf> {
-    find_executable_in_path_for_mode(binary, path_env, cfg!(windows))
+fn expanded_ai_cli_search_dirs(home: Option<&std::path::Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(h) = home {
+        dirs.push(h.join(".local").join("bin"));
+        dirs.push(h.join(".bun").join("bin"));
+        dirs.push(h.join(".cargo").join("bin"));
+        dirs.push(h.join(".npm-global").join("bin"));
+
+        let nvm_root = h.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_root) {
+            let mut nvm_bins: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path().join("bin"))
+                .filter(|p| p.is_dir())
+                .collect();
+            nvm_bins.sort();
+            nvm_bins.reverse();
+            dirs.extend(nvm_bins);
+        }
+
+        for fnm_root in [
+            h.join(".local")
+                .join("share")
+                .join("fnm")
+                .join("node-versions"),
+            h.join(".fnm").join("node-versions"),
+        ] {
+            if let Ok(entries) = std::fs::read_dir(&fnm_root) {
+                let mut fnm_bins: Vec<PathBuf> = entries
+                    .filter_map(Result::ok)
+                    .map(|e| e.path().join("installation").join("bin"))
+                    .filter(|p| p.is_dir())
+                    .collect();
+                fnm_bins.sort();
+                fnm_bins.reverse();
+                dirs.extend(fnm_bins);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        for prefix in [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ] {
+            let p = PathBuf::from(prefix);
+            if p.is_dir() {
+                dirs.push(p);
+            }
+        }
+    }
+
+    dirs
 }
 
-fn find_executable_in_path_for_mode(
+fn find_executable_in_path_and_dirs(
     binary: &str,
     path_env: &str,
+    extra_dirs: &[PathBuf],
+) -> Option<PathBuf> {
+    find_executable_in_path_and_dirs_for_mode(binary, path_env, extra_dirs, cfg!(windows))
+}
+
+fn find_executable_in_path_and_dirs_for_mode(
+    binary: &str,
+    path_env: &str,
+    extra_dirs: &[PathBuf],
     windows_mode: bool,
 ) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path_env) {
+    let dirs = std::env::split_paths(path_env).chain(extra_dirs.iter().cloned());
+    for dir in dirs {
         let candidate = dir.join(binary);
         if candidate.is_file() {
             return Some(candidate);
@@ -874,7 +1157,20 @@ fn find_executable_in_path_for_mode(
 
 #[cfg(test)]
 mod tests {
-    use super::find_executable_in_path_for_mode;
+    use clustivo_platform::{KeychainBackend, MockKeychainBackend};
+    use clustivo_terminal::{EphemeralKubeconfigAuth, EphemeralKubeconfigExec};
+    use clustivo_types::{
+        AiConfig, AiProviderKind, AiSessionId, ClusterId, CoreCommand, ObjectKey, ResourceKindRef,
+        ResourceUid,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::{
+        attach_confirmation_name, build_acp_cli_args, create_scoped_agent_kubeconfig_with_auth,
+        detect_requested_mutation_proposal, expanded_ai_cli_search_dirs,
+        find_executable_in_path_and_dirs_for_mode, run_ai_prompt,
+    };
 
     #[test]
     fn find_executable_in_path_probes_exe_cmd_and_bat_on_windows_mode() {
@@ -887,22 +1183,185 @@ mod tests {
         std::fs::write(bin_dir.join("gemini.exe"), b"MZ").unwrap();
 
         // Unix mode does not probe Windows script extensions.
-        assert!(find_executable_in_path_for_mode("claude", &path_env, false).is_none());
-        assert!(find_executable_in_path_for_mode("codex", &path_env, false).is_none());
-        assert!(find_executable_in_path_for_mode("gemini", &path_env, false).is_none());
+        assert!(
+            find_executable_in_path_and_dirs_for_mode("claude", &path_env, &[], false).is_none()
+        );
+        assert!(
+            find_executable_in_path_and_dirs_for_mode("codex", &path_env, &[], false).is_none()
+        );
+        assert!(
+            find_executable_in_path_and_dirs_for_mode("gemini", &path_env, &[], false).is_none()
+        );
 
         // Windows mode discovers `.exe`, `.cmd`, and `.bat` shims.
         assert_eq!(
-            find_executable_in_path_for_mode("claude", &path_env, true),
+            find_executable_in_path_and_dirs_for_mode("claude", &path_env, &[], true),
             Some(bin_dir.join("claude.cmd"))
         );
         assert_eq!(
-            find_executable_in_path_for_mode("codex", &path_env, true),
+            find_executable_in_path_and_dirs_for_mode("codex", &path_env, &[], true),
             Some(bin_dir.join("codex.bat"))
         );
         assert_eq!(
-            find_executable_in_path_for_mode("gemini", &path_env, true),
+            find_executable_in_path_and_dirs_for_mode("gemini", &path_env, &[], true),
             Some(bin_dir.join("gemini.exe"))
+        );
+    }
+
+    #[tokio::test]
+    async fn t3_25_anthropic_messages_api_and_per_cli_flags_and_auth_kubeconfig() {
+        // 1. Per-CLI flags map cleanly (never hardcoded `--print`).
+        assert_eq!(build_acp_cli_args("claude", None).unwrap(), vec!["--print"]);
+        assert_eq!(
+            build_acp_cli_args("codex", None).unwrap(),
+            vec!["exec", "-"]
+        );
+        assert_eq!(build_acp_cli_args("gemini", None).unwrap()[0], "-p");
+        assert_eq!(
+            build_acp_cli_args("ollama", Some("qwen2.5")).unwrap(),
+            vec!["run", "qwen2.5"]
+        );
+        assert_eq!(build_acp_cli_args("opencode", None).unwrap(), vec!["run"]);
+        assert!(
+            build_acp_cli_args("aider", None)
+                .unwrap()
+                .iter()
+                .any(|a| a == "--message")
+        );
+
+        // 2. Anthropic Messages API sends `/v1/messages`, `x-api-key`, and `anthropic-version`.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0_u8; 8192];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"id":"msg_1","type":"message","content":[{"type":"text","text":"Pod OOMKilled due to 128Mi limit."}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let keychain = MockKeychainBackend::new();
+        keychain
+            .set_secret(
+                clustivo_platform::CLUSTIVO_KEYCHAIN_SERVICE,
+                "anthropic-test-key",
+                "sk-ant-test-secret",
+            )
+            .unwrap();
+        let cfg = AiConfig {
+            enabled: true,
+            provider: AiProviderKind::Anthropic,
+            endpoint_url: Some(format!("http://{addr}")),
+            model: Some("claude-3-5-sonnet-latest".to_owned()),
+            keychain_api_key_ref: Some("anthropic-test-key".to_owned()),
+            ..AiConfig::default()
+        };
+        let outcome = run_ai_prompt(
+            &AiSessionId::new("s-ant"),
+            "anthropic",
+            "Why did my pod crash?",
+            None,
+            None,
+            None,
+            &cfg,
+            &keychain,
+            None,
+        )
+        .await
+        .unwrap();
+        let raw_req = server_task.await.unwrap();
+        assert!(
+            raw_req.starts_with("POST /v1/messages HTTP/1.1"),
+            "{raw_req}"
+        );
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-api-key: sk-ant-test-secret")
+        );
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("anthropic-version: 2023-06-01")
+        );
+        assert!(outcome.response_text.contains("OOMKilled"));
+
+        // 3. Hydrated auth kubeconfig includes exec plugin & token.
+        let auth = EphemeralKubeconfigAuth::default()
+            .with_token("short-lived-oidc-token")
+            .with_exec(
+                EphemeralKubeconfigExec::new("client.authentication.k8s.io/v1beta1", "aws")
+                    .with_args(["eks", "get-token"]),
+            );
+        let guard = create_scoped_agent_kubeconfig_with_auth(
+            &ClusterId::from("prod-eks"),
+            "https://eks.example.internal",
+            None,
+            Some("payments".to_owned()),
+            false,
+            &auth,
+        )
+        .unwrap();
+        let rendered = std::fs::read_to_string(guard.path()).unwrap();
+        assert!(rendered.contains("short-lived-oidc-token"));
+        assert!(
+            rendered.contains("command: \"aws\"") || rendered.contains("command: aws"),
+            "unexpected kubeconfig yaml:\n{rendered}"
+        );
+
+        // 4. Confirmation name propagation onto delete proposal.
+        let key = ObjectKey {
+            cluster_id: ClusterId::from("prod-eks"),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout-0".to_owned(),
+            uid: ResourceUid::from("uid-1"),
+        };
+        let mut prop = detect_requested_mutation_proposal(
+            &AiSessionId::new("s-del"),
+            "delete pod checkout-0",
+            Some(&ClusterId::from("prod-eks")),
+            Some(&key),
+            None,
+        )
+        .unwrap();
+        attach_confirmation_name(&mut prop, Some("checkout-0".to_owned()));
+        assert!(matches!(
+            prop.command,
+            Some(CoreCommand::DeleteResource {
+                confirmation_name: Some(ref name),
+                ..
+            }) if name == "checkout-0"
+        ));
+
+        // 5. T3-38: expanded search directories include ~/.local/bin, ~/.bun/bin, nvm, fnm.
+        let home_tmp = tempfile::tempdir().unwrap();
+        let bun_bin = home_tmp.path().join(".bun").join("bin");
+        let nvm_bin = home_tmp
+            .path()
+            .join(".nvm")
+            .join("versions")
+            .join("node")
+            .join("v22.12.0")
+            .join("bin");
+        std::fs::create_dir_all(&bun_bin).unwrap();
+        std::fs::create_dir_all(&nvm_bin).unwrap();
+        std::fs::write(bun_bin.join("opencode"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(nvm_bin.join("codex"), b"#!/bin/sh\n").unwrap();
+        let extra = expanded_ai_cli_search_dirs(Some(home_tmp.path()));
+        assert_eq!(
+            find_executable_in_path_and_dirs_for_mode("opencode", "", &extra, false),
+            Some(bun_bin.join("opencode"))
+        );
+        assert_eq!(
+            find_executable_in_path_and_dirs_for_mode("codex", "", &extra, false),
+            Some(nvm_bin.join("codex"))
         );
     }
 }

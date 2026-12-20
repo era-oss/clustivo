@@ -7,7 +7,10 @@ pub mod ai_acp;
 pub mod cloud_wizards;
 pub mod daemon;
 pub mod diagnostics;
+pub mod gitops_pr;
 pub mod http_local;
+pub mod hubble_bridge;
+pub mod local_clusters;
 pub mod mcp;
 pub mod mock;
 mod mock_ops;
@@ -18,10 +21,16 @@ pub mod presets;
 pub mod real;
 mod real_helpers;
 mod real_ops;
+pub mod runtime_sec;
 pub mod safety;
 pub mod security;
+pub mod team_sync;
+pub mod traffic_intercept;
 pub mod updater;
 pub mod wasm_abi;
+pub mod wasm_registry;
+pub mod web_assets;
+pub mod web_server;
 
 use std::sync::Arc;
 
@@ -34,14 +43,16 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use ai_acp::{
-    AiApprovalStore, AiPromptOutcome, PendingAiProposal, build_redacted_ai_context,
-    create_scoped_agent_kubeconfig, discover_ai_agents, outcome_to_events, run_ai_prompt,
+    AiApprovalStore, AiPromptOutcome, PendingAiProposal, attach_confirmation_name,
+    build_acp_cli_args, build_redacted_ai_context, create_scoped_agent_kubeconfig,
+    create_scoped_agent_kubeconfig_with_auth, discover_ai_agents, outcome_to_events, run_ai_prompt,
     validate_ai_http_auth_transport,
 };
 pub use cloud_wizards::{
-    build_import_command_args, discover_cloud_clusters, import_cloud_cluster_non_destructive,
-    parse_aks_clusters_json, parse_eks_clusters_json, parse_gke_clusters_json,
-    validate_cloud_cli_token, validate_discovered_cloud_cluster,
+    build_import_command_args, context_matches_cluster_name, discover_cloud_clusters,
+    import_cloud_cluster_non_destructive, is_gke_zonal_location, parse_aks_clusters_json,
+    parse_eks_clusters_json, parse_gke_clusters_json, validate_cloud_cli_token,
+    validate_discovered_cloud_cluster,
 };
 pub use diagnostics::{
     CLUSTIVO_GITHUB_ISSUES_URL, ClustivoDiagnosticEnv, GITHUB_ISSUE_URL_BUDGET_UNIX,
@@ -51,16 +62,32 @@ pub use diagnostics::{
     merge_error_log_sources, redact_diagnostic_text, save_diagnostic_report_to_dir,
     save_diagnostic_report_to_path,
 };
+pub use gitops_pr::{
+    PROTECTED_GIT_BRANCHES, execute_gitops_pr, orchestrate_optimization_plan, preview_gitops_pr,
+    validate_gitops_branch_name, validate_repo_and_relative_file,
+};
+pub use hubble_bridge::{
+    HUBBLE_BATCH_INTERVAL, HubbleBridgeHandle, build_hubble_batch_from_records,
+    build_hubble_observe_args, probe_hubble_cli_path, probe_hubble_cli_path_async,
+    spawn_hubble_flow_bridge,
+};
+pub use local_clusters::{
+    MAX_LOCAL_CLUSTER_WORKERS, build_local_cluster_command, managed_local_kubeconfig_path,
+    probe_local_cluster_providers, run_local_cluster_action, validate_local_cluster_action,
+    validate_local_cluster_name,
+};
 pub use mcp::{LocalMcpServer, McpDataSource, StaticMcpDataSource, dispatch_jsonrpc_message};
 pub use mock::MockCoreBackend;
 pub use mock_seed::{DEV_CLUSTER_ID, PROD_CLUSTER_ID, STAGING_CLUSTER_ID};
 pub use opencost::{
+    IN_CLUSTER_OPENCOST_CANDIDATES, build_k8s_service_proxy_opencost_path,
     build_opencost_allocation_url, estimate_local_allocations, fetch_opencost_allocations,
-    parse_opencost_allocation_json,
+    parse_k8s_proxy_opencost_response, parse_opencost_allocation_json,
 };
 pub use plugins::{
-    DEFAULT_PLUGIN_TIMEOUT, PluginContext, execute_plugin_action, expand_plugin_arg, load_plugins,
-    save_plugins, truncate_plugin_output, validate_plugin,
+    DEFAULT_PLUGIN_TIMEOUT, PluginContext, builtin_fallback_plugins, execute_plugin_action,
+    expand_plugin_arg, load_plugins, load_plugins_with_builtins, save_plugins,
+    truncate_plugin_output, validate_plugin,
 };
 pub use presets::{
     contains_forbidden_secret_fields, export_workspace_preset, import_workspace_preset,
@@ -71,24 +98,58 @@ pub use real_helpers::{
     apply_watch_batch_to_snapshot, format_resource_export, redact_helm_release_detail,
     redact_snapshot_for_storage,
 };
+pub use runtime_sec::{
+    DEFAULT_FALCO_WEBHOOK_IO_TIMEOUT, FALCO_WEBHOOK_BIND_ADDR, FalcoWebhookReceiver,
+    MAX_FALCO_WEBHOOK_BODY_BYTES, MAX_FALCO_WEBHOOK_CONNECTIONS, RuntimeAlertRing,
+    build_runtime_security_report,
+};
 pub use safety::{ConfirmationLevel, MutationAction, REDACTED_MARKER, SafetyGuard};
 pub use security::{
     TRIVY_NOT_INSTALLED_CODE, extract_trivy_operator_reports, parse_security_severity,
     parse_trivy_cli_json, parse_trivy_operator_crd, run_trivy_cli_scan,
 };
+pub use team_sync::{
+    TEAM_SPACE_PAYLOAD_SCHEMA_VERSION, apply_team_payload_locally, build_sanitized_team_payload,
+    compute_payload_diff_sections, envelope_sha256_hex, fetch_remote_envelope, has_sync_conflict,
+    list_team_sync_spaces, open_team_payload, preview_team_sync_diff, pull_team_sync_space,
+    push_team_sync_space, push_team_sync_space_with_iterations, resolve_team_sync_conflict,
+    resolve_team_sync_conflict_with_iterations, resolve_team_sync_passphrase,
+    sanitize_cluster_workspaces, seal_team_payload, seal_team_payload_with_iterations,
+    store_team_sync_secrets, team_sync_backend_secret_keychain_ref,
+    team_sync_passphrase_keychain_ref, verify_payload_contains_no_secrets, write_remote_envelope,
+};
+pub use traffic_intercept::{
+    build_mirror_d_config_json, preview_traffic_intercept, probe_traffic_intercept_tools,
+    validate_traffic_intercept_spec, write_temp_intercept_config,
+};
 pub use updater::{
     ConditionalReleaseFetch, UpdateEngine, UpdateInstallPlan, build_active_sessions_warning,
-    check_github_release_cached_with, evaluate_macos_signing_warning, host_dist_target_triple,
-    inspect_macos_signing_warning_with, interpret_github_http_response, is_newer_version,
-    parse_github_releases_json_for_channel, plan_update_install, resolve_update_target_binary,
-    select_bundle_asset, select_checksum_url, select_minisig_url,
-    strip_release_install_boilerplate, strip_v_prefix,
+    build_active_sessions_warning_with_dirty, check_github_release_cached_with,
+    evaluate_macos_signing_warning, host_dist_target_triple, inspect_macos_signing_warning_with,
+    interpret_github_http_response, is_newer_version, parse_github_releases_json_for_channel,
+    plan_update_install, resolve_update_target_binary, select_bundle_asset, select_checksum_url,
+    select_minisig_url, sha256_file, strip_release_install_boilerplate, strip_v_prefix,
 };
 pub use wasm_abi::{
-    CLUSTIVO_WASM_ABI_VERSION, LoadedWasmExtension, MAX_WASM_MODULE_BYTES, WASM_BINARY_VERSION_1,
-    WASM_MAGIC, WasmBinaryInfo, WasmCapability, WasmExtensionManifest,
-    discover_wasm_extension_summaries, discover_wasm_extensions, load_wasm_extension_dir,
+    CLUSTIVO_WASM_ABI_VERSION, LoadedWasmExtension, MAX_WASM_ABI_DESCRIPTOR_BYTES,
+    MAX_WASM_MODULE_BYTES, WASM_ABI_V1_CUSTOM_SECTION, WASM_BINARY_VERSION_1, WASM_MAGIC,
+    WasmBinaryInfo, WasmCapability, WasmExtensionManifest, discover_wasm_extension_summaries,
+    discover_wasm_extensions, encode_wasm_with_abi_v1_descriptor, load_wasm_extension_dir,
     loaded_extension_to_summary, parse_extension_manifest_toml, verify_wasm_binary_header,
+};
+pub use wasm_registry::{
+    MAX_WASM_DISPATCH_INPUT_BYTES, MAX_WASM_DISPATCH_OUTPUT_BYTES,
+    dispatch_wasm_extension_readonly, install_wasm_extension, list_wasm_extension_summaries,
+    remove_wasm_extension, set_wasm_extension_enabled, validate_wasm_extension_id,
+};
+pub use web_assets::{
+    APP_CSS, APP_JS, INDEX_HTML, MAX_WEB_ASSETS_TOTAL_BYTES, total_web_assets_bytes,
+};
+pub use web_server::{
+    CidrNet, DEFAULT_WEB_IO_TIMEOUT, MAX_WEB_CONCURRENT_CONNECTIONS, MAX_WEB_HEADER_BYTES,
+    MAX_WEB_REQUEST_BODY_BYTES, MIN_REMOTE_BEARER_TOKEN_LEN, RustlsServerStream, WebConsoleServer,
+    ip_matches_trusted_cidrs, is_allowed_web_host, load_rustls_server_config,
+    validate_web_server_config,
 };
 
 /// Runtime execution mode of a [`CoreBackend`] instance (`F-19`).

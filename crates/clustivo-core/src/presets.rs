@@ -109,18 +109,70 @@ pub fn sanitize_url_template(raw: &str) -> String {
     out
 }
 
+fn contains_secret_token_prefix(haystack: &str, prefix: &str, min_tail_len: usize) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = haystack[offset..].find(prefix) {
+        let start = offset + rel;
+        let boundary_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let tail_start = start + prefix.len();
+        let tail_len = bytes[tail_start..]
+            .iter()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            .count();
+        if boundary_ok && tail_len >= min_tail_len {
+            return true;
+        }
+        offset = tail_start;
+    }
+    false
+}
+
 /// Checks whether a serialized TOML workspace preset contains any forbidden secret or credential keys.
 #[must_use]
 pub fn contains_forbidden_secret_fields(raw_toml: &str) -> bool {
+    // Reuse Layer 0.5 fast pre-filter + platform/SafetyGuard secret redactors so benign keys
+    // (such as `keymaps = []` or `disk-usage`) never false-positive while real tokens, JWTs,
+    // URL userinfo, PEM blocks, and API keys always fail closed (`T3-27`).
+    if clustivo_platform::diagnostics::may_contain_secret(raw_toml) {
+        if clustivo_platform::diagnostics::scrub_platform_secrets(raw_toml) != raw_toml {
+            return true;
+        }
+        if SafetyGuard::redact_text_secrets(raw_toml) != raw_toml {
+            return true;
+        }
+    }
     let lower = raw_toml.to_ascii_lowercase();
     lower.contains("keychain_secret_ref")
         || lower.contains("keychain_api_key_ref")
+        || lower.contains("keychain_passphrase_ref")
         || lower.contains("kubeconfig_paths")
         || lower.contains("authorization:")
         || lower.contains("bearer ")
         || lower.contains("sk_live_")
+        || contains_secret_token_prefix(&lower, "sk-", 8)
         || lower.contains("ghp_")
-        || lower.contains("akia")
+        || lower.contains("github_pat_")
+        || contains_secret_token_prefix(&lower, "akia", 12)
+        || lower.contains("-----begin ")
+        || lower.contains("client-key-data")
+        || lower.contains("k8s-aws-v1.")
+}
+
+fn scrub_preset_text(raw: &str) -> String {
+    let s1 = clustivo_platform::diagnostics::scrub_platform_secrets(raw);
+    let mut out = SafetyGuard::redact_text_secrets(&s1);
+    for scheme in ["bearer ", "basic ", "authorization: "] {
+        loop {
+            let lower = out.to_ascii_lowercase();
+            let needle = format!("{scheme}[redacted]");
+            let Some(pos) = lower.find(&needle) else {
+                break;
+            };
+            out.replace_range(pos..pos + needle.len(), "[REDACTED]");
+        }
+    }
+    out
 }
 
 /// Builds and serializes a strictly sanitized [`WorkspacePresetBundle`] into pretty TOML
@@ -139,43 +191,74 @@ pub fn export_workspace_preset(
         ));
     }
 
+    let aliases = config
+        .aliases
+        .iter()
+        .map(|(k, v)| (k.clone(), scrub_preset_text(v)))
+        .collect();
+
     let sanitized_links: Vec<ExternalLinkTemplate> = config
         .external_links
         .iter()
         .map(|link| ExternalLinkTemplate {
             id: link.id.clone(),
-            name: link.name.clone(),
+            name: scrub_preset_text(&link.name),
             kind: link.kind,
-            url_template: sanitize_url_template(&link.url_template),
+            url_template: scrub_preset_text(&sanitize_url_template(&link.url_template)),
         })
         .collect();
 
-    let promql_snippets = load_promql_snippets_or_default(paths)?.snippets;
+    let promql_snippets = load_promql_snippets_or_default(paths)?
+        .snippets
+        .into_iter()
+        .map(|mut s| {
+            s.name = scrub_preset_text(&s.name);
+            s.description = scrub_preset_text(&s.description);
+            s.query = scrub_preset_text(&s.query);
+            s
+        })
+        .collect();
     let plugins = load_plugins_or_default(paths)?
         .plugins
         .into_iter()
         .map(|mut p| {
-            p.args = p
-                .args
-                .into_iter()
-                .map(|a| SafetyGuard::redact_text_secrets(&a))
-                .collect();
+            p.name = scrub_preset_text(&p.name);
+            p.description = scrub_preset_text(&p.description);
+            p.command = scrub_preset_text(&p.command);
+            p.args = p.args.into_iter().map(|a| scrub_preset_text(&a)).collect();
             p
         })
         .collect();
-    let policy_packs = load_policies_or_default(paths)?.packs;
+    let policy_packs = load_policies_or_default(paths)?
+        .packs
+        .into_iter()
+        .map(|mut pack| {
+            pack.name = scrub_preset_text(&pack.name);
+            for rule in &mut pack.rules {
+                rule.name = scrub_preset_text(&rule.name);
+                rule.description = scrub_preset_text(&rule.description);
+                rule.param = scrub_preset_text(&rule.param);
+                rule.remediation = scrub_preset_text(&rule.remediation);
+            }
+            pack
+        })
+        .collect();
     let keymaps = load_keymaps_or_default(paths)?.keymaps;
 
     let mut app_projects = store.list_app_projects()?;
     if app_projects.is_empty() {
         app_projects.clone_from(&config.app_projects);
     }
+    for proj in &mut app_projects {
+        proj.name = scrub_preset_text(&proj.name);
+        proj.description = scrub_preset_text(&proj.description);
+    }
 
     let bundle = WorkspacePresetBundle {
         schema_version: 1,
-        name: clean_name.to_owned(),
+        name: scrub_preset_text(clean_name),
         exported_at_epoch_ms: now_epoch_ms,
-        aliases: config.aliases.clone(),
+        aliases,
         custom_label_columns: config.custom_label_columns.clone(),
         external_links: sanitized_links,
         promql_snippets,
@@ -869,7 +952,7 @@ impl<'a> TomlParser<'a> {
     }
 }
 
-fn parse_toml_document(src: &str) -> Result<Value, AppError> {
+pub(crate) fn parse_toml_document(src: &str) -> Result<Value, AppError> {
     let mut parser = TomlParser::new(src);
     let mut root = Map::new();
     let mut active_table: Vec<String> = Vec::new();
@@ -1095,5 +1178,77 @@ builtin = false
             super::export_workspace_preset("backup", &config, &paths, &store, 1_700_000_000_000)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn t3_27_contains_forbidden_secret_fields_and_export_scrubs_promql_and_plugin_command() {
+        assert!(super::contains_forbidden_secret_fields(
+            "tok = \"github_pat_11ABCDEF1234567890\""
+        ));
+        assert!(super::contains_forbidden_secret_fields(
+            "key = \"sk-proj-secret1234567890\""
+        ));
+        assert!(super::contains_forbidden_secret_fields(
+            "pem = \"-----BEGIN PRIVATE KEY-----\""
+        ));
+        assert!(super::contains_forbidden_secret_fields(
+            "eks = \"k8s-aws-v1.aHR0cHM6Ly9zdHM\""
+        ));
+        assert!(super::contains_forbidden_secret_fields(
+            "jwt = \"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturevalue12345\""
+        ));
+        assert!(!super::contains_forbidden_secret_fields(
+            "name = \"platform-team\"\nschema_version = 1\n"
+        ));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = super::StandardPaths::for_home(tmp.path().to_path_buf());
+        let store = super::LocalStore::open(&paths).unwrap();
+        super::save_promql_snippets_atomic(
+            &paths,
+            &super::PromQlFile {
+                snippets: vec![clustivo_types::SavedPromQlSnippet {
+                    id: "q1".to_owned(),
+                    name: "Token query".to_owned(),
+                    description: "Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig12345"
+                        .to_owned(),
+                    query: "up{job=\"api\"}".to_owned(),
+                    category: "compute".to_owned(),
+                    unit: clustivo_types::MetricUnit::Percent,
+                }],
+            },
+        )
+        .unwrap();
+        super::save_plugins_atomic(
+            &paths,
+            &super::PluginsFile {
+                plugins: vec![clustivo_types::PluginActionDef {
+                    id: "p1".to_owned(),
+                    name: "Safe".to_owned(),
+                    description: "uses github_pat_11223344556677889900".to_owned(),
+                    shortcut: None,
+                    scope: clustivo_types::PluginScope::Resource,
+                    kinds: Vec::new(),
+                    command: "kubectl".to_owned(),
+                    args: vec!["get".to_owned(), "pods".to_owned()],
+                    confirm: false,
+                    background: false,
+                    read_only_safe: true,
+                }],
+            },
+        )
+        .unwrap();
+
+        let (bundle, toml_str) = super::export_workspace_preset(
+            "team-clean",
+            &super::AppConfig::default(),
+            &paths,
+            &store,
+            1_700_000_000_000,
+        )
+        .unwrap();
+        assert!(!toml_str.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert!(!toml_str.contains("github_pat_"));
+        assert!(bundle.promql_snippets[0].description.contains("[REDACTED]"));
     }
 }
