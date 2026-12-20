@@ -1586,8 +1586,8 @@ mod windows_platform {
             return unsafe { GetLastError() == ERROR_ACCESS_DENIED };
         }
         let _guard = HandleGuard(handle);
-        // SAFETY: `handle` is a valid process handle opened with `PROCESS_SYNCHRONIZE`.
         const WAIT_FAILED_CODE: u32 = 0xFFFF_FFFF;
+        // SAFETY: `handle` is a valid process handle opened with `PROCESS_SYNCHRONIZE`.
         let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
         if wait_rc == WAIT_FAILED_CODE {
             // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
