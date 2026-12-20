@@ -251,6 +251,7 @@ jobs:
           toolchain: "1.100.1"
 
       - name: Add release target
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
         run: rustup target add "$TARGET"
@@ -387,6 +388,7 @@ jobs:
           }
 
       - name: Build artifacts with cargo-dist
+        shell: bash
         env:
           TARGET: ${{ matrix.target }}
           TAG: ${{ needs.plan.outputs.tag }}
