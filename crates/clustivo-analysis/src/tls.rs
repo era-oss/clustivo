@@ -69,7 +69,7 @@ impl ParsedX509Certificate {
     /// Computes whole days remaining relative to `now_epoch_ms` (negative when expired).
     #[must_use]
     pub const fn days_remaining(&self, now_epoch_ms: i64) -> i64 {
-        (self.not_after_epoch_ms - now_epoch_ms) / MS_PER_DAY
+        self.not_after_epoch_ms.saturating_sub(now_epoch_ms) / MS_PER_DAY
     }
 
     /// Classifies certificate health relative to `now_epoch_ms` and `warn_days`.
@@ -372,7 +372,7 @@ fn build_info_from_cert_manager_crd(
     let not_after = j
         .and_then(|v| json_str(v, &["status", "notAfter"]))
         .and_then(parse_rfc3339_epoch_ms);
-    let days_remaining = not_after.map(|na| (na - now_epoch_ms) / MS_PER_DAY);
+    let days_remaining = not_after.map(|na| na.saturating_sub(now_epoch_ms) / MS_PER_DAY);
 
     let (ready, ready_msg) = extract_ready_condition(j);
     let issuer_err = check_cert_manager_issuer_issue(cert, issuer_ready);
@@ -459,20 +459,27 @@ fn extract_secret_cert_entries(secret: &ResourceRecord) -> Vec<(String, Vec<u8>)
         return Vec::new();
     };
     let mut out = Vec::new();
+    let mut seen_keys = HashSet::new();
 
-    for section in ["data", "stringData"] {
+    for section in ["data", "stringData", "publicCerts"] {
         if let Some(map) = j.get(section).and_then(Value::as_object) {
             for (k, v) in map {
-                let is_cert_key = matches!(
-                    k.as_str(),
-                    "tls.crt" | "ca.crt" | "cert.pem" | "certificate.crt" | "server.crt"
-                ) || k.ends_with(".crt")
+                if k == "tls.key" {
+                    continue;
+                }
+                let is_cert_key = section == "publicCerts"
+                    || matches!(
+                        k.as_str(),
+                        "tls.crt" | "ca.crt" | "cert.pem" | "certificate.crt" | "server.crt"
+                    )
+                    || k.ends_with(".crt")
                     || k.ends_with(".pem");
                 if !is_cert_key {
                     continue;
                 }
                 if let Some(s) = v.as_str()
                     && !s.trim().is_empty()
+                    && seen_keys.insert(k.clone())
                 {
                     out.push((k.clone(), s.as_bytes().to_vec()));
                 }
@@ -669,10 +676,10 @@ fn parse_x509_name(mut input: &[u8]) -> ParsedDn {
             if oid_tag != 0x06 {
                 continue;
             }
-            let Some((_, val_bytes, _)) = read_der_tlv(after_oid) else {
+            let Some((val_tag, val_bytes, _)) = read_der_tlv(after_oid) else {
                 continue;
             };
-            let val = String::from_utf8_lossy(val_bytes).into_owned();
+            let val = decode_asn1_string(val_tag, val_bytes);
             if oid_bytes == OID_CN {
                 if cn.is_none() {
                     cn = Some(val.clone());
@@ -695,6 +702,21 @@ fn parse_x509_name(mut input: &[u8]) -> ParsedDn {
         cn,
         org,
         dn: parts.join(", "),
+    }
+}
+
+fn decode_asn1_string(tag: u8, bytes: &[u8]) -> String {
+    if tag == 0x1E {
+        // ASN.1 BMPString: big-endian UTF-16 code units.
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_be_bytes(pair))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
     }
 }
 
@@ -787,5 +809,29 @@ const fn status_rank(s: TlsCertStatus) -> u8 {
         TlsCertStatus::ParseError => 1,
         TlsCertStatus::ExpiringSoon => 2,
         TlsCertStatus::Valid => 3,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tlv(tag: u8, content: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, content.len() as u8];
+        out.extend_from_slice(content);
+        out
+    }
+
+    #[test]
+    fn dom32_parse_x509_name_decodes_bmp_string_utf16be() {
+        let utf16be: Vec<u8> = "corp-ca"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        let atv = tlv(0x30, &[tlv(0x06, OID_CN), tlv(0x1E, &utf16be)].concat());
+        let rdn = tlv(0x31, &atv);
+        let parsed = parse_x509_name(&rdn);
+        assert_eq!(parsed.cn.as_deref(), Some("corp-ca"));
+        assert_eq!(parsed.dn, "CN=corp-ca");
     }
 }

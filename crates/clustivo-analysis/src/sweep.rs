@@ -358,12 +358,29 @@ fn csv_escape(s: &str) -> String {
     }
 }
 
+const MAX_JSONPATH_DEPTH: usize = 64;
+const MAX_JSONPATH_RESULTS: usize = 50_000;
+
 fn eval_segments<'a>(root: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value> {
+    eval_segments_bounded(root, segments, 0)
+}
+
+fn eval_segments_bounded<'a>(
+    root: &'a Value,
+    segments: &[PathSegment],
+    depth: usize,
+) -> Vec<&'a Value> {
+    if depth >= MAX_JSONPATH_DEPTH {
+        return Vec::new();
+    }
     let mut current: Vec<&'a Value> = vec![root];
 
     for seg in segments {
         let mut next: Vec<&'a Value> = Vec::new();
         for node in current {
+            if next.len() >= MAX_JSONPATH_RESULTS {
+                break;
+            }
             match seg {
                 PathSegment::Child(key) => {
                     if let Some(v) = node.get(key.as_str()) {
@@ -379,8 +396,14 @@ fn eval_segments<'a>(root: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value
                     }
                 }
                 PathSegment::Wildcard => match node {
-                    Value::Array(arr) => next.extend(arr.iter()),
-                    Value::Object(map) => next.extend(map.values()),
+                    Value::Array(arr) => {
+                        let remaining = MAX_JSONPATH_RESULTS.saturating_sub(next.len());
+                        next.extend(arr.iter().take(remaining));
+                    }
+                    Value::Object(map) => {
+                        let remaining = MAX_JSONPATH_RESULTS.saturating_sub(next.len());
+                        next.extend(map.values().take(remaining));
+                    }
                     _ => {}
                 },
                 PathSegment::Slice { start, end, step } => {
@@ -389,22 +412,28 @@ fn eval_segments<'a>(root: &'a Value, segments: &[PathSegment]) -> Vec<&'a Value
                     }
                 }
                 PathSegment::RecursiveChild(key) => {
-                    collect_recursive_child(node, key, &mut next);
+                    collect_recursive_child(node, key, &mut next, depth);
                 }
                 PathSegment::RecursiveWildcard => {
-                    collect_recursive_all(node, &mut next);
+                    collect_recursive_all(node, &mut next, depth);
                 }
                 PathSegment::Filter(expr) => match node {
                     Value::Array(arr) => {
                         for item in arr {
-                            if eval_filter(item, expr) {
+                            if next.len() >= MAX_JSONPATH_RESULTS {
+                                break;
+                            }
+                            if eval_filter_bounded(item, expr, depth + 1) {
                                 next.push(item);
                             }
                         }
                     }
                     Value::Object(map) => {
                         for item in map.values() {
-                            if eval_filter(item, expr) {
+                            if next.len() >= MAX_JSONPATH_RESULTS {
+                                break;
+                            }
+                            if eval_filter_bounded(item, expr, depth + 1) {
                                 next.push(item);
                             }
                         }
@@ -438,84 +467,124 @@ fn eval_slice<'a>(
     step: isize,
     out: &mut Vec<&'a Value>,
 ) {
-    if step == 0 || arr.is_empty() {
+    if step == 0 || arr.is_empty() || out.len() >= MAX_JSONPATH_RESULTS {
         return;
     }
     let len = arr.len() as isize;
-    let norm = |idx: isize| if idx < 0 { len + idx } else { idx };
+    let norm = |idx: isize| {
+        if idx < 0 {
+            len.saturating_add(idx)
+        } else {
+            idx
+        }
+    };
 
     if step > 0 {
         let s = start.map_or(0, norm).clamp(0, len);
         let e = end.map_or(len, norm).clamp(0, len);
         let mut i = s;
-        while i < e {
+        while i < e && out.len() < MAX_JSONPATH_RESULTS {
             if let Ok(u) = usize::try_from(i)
                 && let Some(v) = arr.get(u)
             {
                 out.push(v);
             }
-            i += step;
+            i = match i.checked_add(step) {
+                Some(n) => n,
+                None => break,
+            };
         }
     } else {
         let s = start.map_or(len - 1, norm).clamp(-1, len - 1);
         let e = end.map_or(-1, norm).clamp(-1, len - 1);
         let mut i = s;
-        while i > e {
+        while i > e && out.len() < MAX_JSONPATH_RESULTS {
             if let Ok(u) = usize::try_from(i)
                 && let Some(v) = arr.get(u)
             {
                 out.push(v);
             }
-            i += step;
+            i = match i.checked_add(step) {
+                Some(n) => n,
+                None => break,
+            };
         }
     }
 }
 
-fn collect_recursive_child<'a>(node: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+fn collect_recursive_child<'a>(node: &'a Value, key: &str, out: &mut Vec<&'a Value>, depth: usize) {
+    if depth >= MAX_JSONPATH_DEPTH || out.len() >= MAX_JSONPATH_RESULTS {
+        return;
+    }
     match node {
         Value::Object(map) => {
             if let Some(v) = map.get(key) {
+                if out.len() >= MAX_JSONPATH_RESULTS {
+                    return;
+                }
                 out.push(v);
             }
             for v in map.values() {
-                collect_recursive_child(v, key, out);
+                if out.len() >= MAX_JSONPATH_RESULTS {
+                    return;
+                }
+                collect_recursive_child(v, key, out, depth + 1);
             }
         }
         Value::Array(arr) => {
             for v in arr {
-                collect_recursive_child(v, key, out);
+                if out.len() >= MAX_JSONPATH_RESULTS {
+                    return;
+                }
+                collect_recursive_child(v, key, out, depth + 1);
             }
         }
         _ => {}
     }
 }
 
-fn collect_recursive_all<'a>(node: &'a Value, out: &mut Vec<&'a Value>) {
+fn collect_recursive_all<'a>(node: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+    if depth >= MAX_JSONPATH_DEPTH || out.len() >= MAX_JSONPATH_RESULTS {
+        return;
+    }
     match node {
         Value::Object(map) => {
             for v in map.values() {
+                if out.len() >= MAX_JSONPATH_RESULTS {
+                    return;
+                }
                 out.push(v);
-                collect_recursive_all(v, out);
+                collect_recursive_all(v, out, depth + 1);
             }
         }
         Value::Array(arr) => {
             for v in arr {
+                if out.len() >= MAX_JSONPATH_RESULTS {
+                    return;
+                }
                 out.push(v);
-                collect_recursive_all(v, out);
+                collect_recursive_all(v, out, depth + 1);
             }
         }
         _ => {}
     }
 }
 
-fn eval_filter(item: &Value, expr: &FilterExpr) -> bool {
+fn eval_filter_bounded(item: &Value, expr: &FilterExpr, depth: usize) -> bool {
+    if depth >= MAX_JSONPATH_DEPTH {
+        return false;
+    }
     match expr {
-        FilterExpr::And(l, r) => eval_filter(item, l) && eval_filter(item, r),
-        FilterExpr::Or(l, r) => eval_filter(item, l) || eval_filter(item, r),
-        FilterExpr::Not(inner) => !eval_filter(item, inner),
-        FilterExpr::Exists(segs) => !eval_segments(item, segs).is_empty(),
+        FilterExpr::And(l, r) => {
+            eval_filter_bounded(item, l, depth + 1) && eval_filter_bounded(item, r, depth + 1)
+        }
+        FilterExpr::Or(l, r) => {
+            eval_filter_bounded(item, l, depth + 1) || eval_filter_bounded(item, r, depth + 1)
+        }
+        FilterExpr::Not(inner) => !eval_filter_bounded(item, inner, depth + 1),
+        FilterExpr::Exists(segs) => !eval_segments_bounded(item, segs, depth + 1).is_empty(),
         FilterExpr::Compare { path, op, literal } => {
-            let hits = eval_segments(item, path);
+            let hits = eval_segments_bounded(item, path, depth + 1);
             let Some(val) = hits.first().copied() else {
                 return false;
             };
@@ -561,11 +630,39 @@ fn compare_value(val: &Value, op: CmpOp, lit: &FilterLiteral) -> bool {
 struct Parser<'a> {
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
     const fn new(src: &'a str) -> Self {
-        Self { src, pos: 0 }
+        Self {
+            src,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
+    fn enter_depth(&mut self) -> Result<(), JsonPathError> {
+        if self.depth >= MAX_JSONPATH_DEPTH {
+            return Err(self.err("JSONPath expression exceeds maximum nesting depth"));
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
+    fn leave_depth(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn matches_keyword(&self, kw: &str) -> bool {
+        let rest = self.rest();
+        if !rest.starts_with(kw) {
+            return false;
+        }
+        match rest[kw.len()..].chars().next() {
+            None => true,
+            Some(c) => !(c.is_alphanumeric() || c == '_' || c == '-'),
+        }
     }
 
     fn rest(&self) -> &'a str {
@@ -662,8 +759,10 @@ impl<'a> Parser<'a> {
             Some('?') => {
                 self.pos += 1;
                 self.skip_ws();
-                let expr = self.parse_filter_or()?;
-                Ok(PathSegment::Filter(expr))
+                self.enter_depth()?;
+                let expr = self.parse_filter_or();
+                self.leave_depth();
+                Ok(PathSegment::Filter(expr?))
             }
             Some(_) => self.parse_index_or_slice(),
             None => Err(self.err("unterminated '[' selector")),
@@ -735,12 +834,17 @@ impl<'a> Parser<'a> {
         self.skip_ws();
         if self.peek() == Some('!') {
             self.pos += 1;
-            let inner = self.parse_filter_atom()?;
-            return Ok(FilterExpr::Not(Box::new(inner)));
+            self.enter_depth()?;
+            let inner = self.parse_filter_atom();
+            self.leave_depth();
+            return Ok(FilterExpr::Not(Box::new(inner?)));
         }
         if self.peek() == Some('(') {
             self.pos += 1;
-            let inner = self.parse_filter_or()?;
+            self.enter_depth()?;
+            let inner = self.parse_filter_or();
+            self.leave_depth();
+            let inner = inner?;
             self.skip_ws();
             self.expect_char(')')?;
             return Ok(inner);
@@ -790,15 +894,15 @@ impl<'a> Parser<'a> {
     fn parse_filter_literal(&mut self) -> Result<FilterLiteral, JsonPathError> {
         match self.peek() {
             Some('\'') | Some('"') => Ok(FilterLiteral::Str(self.parse_quoted_string()?)),
-            _ if self.rest().starts_with("true") => {
+            _ if self.matches_keyword("true") => {
                 self.pos += 4;
                 Ok(FilterLiteral::Bool(true))
             }
-            _ if self.rest().starts_with("false") => {
+            _ if self.matches_keyword("false") => {
                 self.pos += 5;
                 Ok(FilterLiteral::Bool(false))
             }
-            _ if self.rest().starts_with("null") => {
+            _ if self.matches_keyword("null") => {
                 self.pos += 4;
                 Ok(FilterLiteral::Null)
             }
@@ -955,16 +1059,18 @@ pub fn compute_event_burst_histogram(
     now_epoch_ms: i64,
 ) -> EventBurstHistogram {
     let n_buckets = bucket_count.clamp(1, 240);
-    let effective_window = window_ms.max(n_buckets as i64 * 1_000);
-    let bucket_width_ms = (effective_window / n_buckets as i64).max(1);
-    let start_window = now_epoch_ms - bucket_width_ms * n_buckets as i64;
+    let n_buckets_i64 = n_buckets as i64;
+    let effective_window = window_ms.max(n_buckets_i64.saturating_mul(1_000));
+    let bucket_width_ms = (effective_window / n_buckets_i64).max(1);
+    let total_span_ms = bucket_width_ms.saturating_mul(n_buckets_i64);
+    let start_window = now_epoch_ms.saturating_sub(total_span_ms);
 
     let mut buckets: Vec<EventBurstBucket> = (0..n_buckets)
         .map(|i| {
-            let b_start = start_window + (i as i64) * bucket_width_ms;
+            let b_start = start_window.saturating_add((i as i64).saturating_mul(bucket_width_ms));
             EventBurstBucket {
                 start_epoch_ms: b_start,
-                end_epoch_ms: b_start + bucket_width_ms,
+                end_epoch_ms: b_start.saturating_add(bucket_width_ms),
                 ..EventBurstBucket::default()
             }
         })
@@ -991,8 +1097,13 @@ pub fn compute_event_burst_histogram(
             .unwrap_or("Event")
             .to_owned();
         let count = j
-            .and_then(|v| v.get("count").and_then(Value::as_u64))
-            .and_then(|c| u32::try_from(c).ok())
+            .and_then(|v| {
+                v.pointer("/series/count")
+                    .filter(|val| !val.is_null())
+                    .or_else(|| v.get("count"))
+                    .and_then(Value::as_u64)
+            })
+            .map(|c| u32::try_from(c).unwrap_or(u32::MAX))
             .filter(|&c| c > 0)
             .unwrap_or(1);
         let ts = j
@@ -1007,7 +1118,8 @@ pub fn compute_event_burst_histogram(
         if ts < start_window || ts > now_epoch_ms {
             continue;
         }
-        let raw_idx = ((ts - start_window) / bucket_width_ms) as usize;
+        let raw_idx =
+            usize::try_from(ts.saturating_sub(start_window) / bucket_width_ms).unwrap_or(0);
         let idx = raw_idx.min(n_buckets - 1);
 
         if is_warning {
@@ -1018,7 +1130,8 @@ pub fn compute_event_burst_histogram(
             total_normal = total_normal.saturating_add(count);
         }
         buckets[idx].total_count = buckets[idx].total_count.saturating_add(count);
-        *reason_counts[idx].entry(reason).or_insert(0) += count;
+        let entry = reason_counts[idx].entry(reason).or_insert(0);
+        *entry = entry.saturating_add(count);
     }
 
     let mut peak_idx = None;

@@ -78,6 +78,9 @@ pub struct ClusterSession {
     external_prometheus: RwLock<Option<Arc<ExternalPrometheusClient>>>,
     ssh_tunnel: Mutex<Option<SshTunnelHandle>>,
     ca_data_base64: RwLock<Option<String>>,
+    /// Known fallback namespaces (kubeconfig context namespace + configured cluster namespaces)
+    /// used when cluster-wide `LIST /api/v1/namespaces` or all-namespaces watches return `403`.
+    fallback_namespaces: RwLock<Vec<String>>,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -118,8 +121,16 @@ impl ClusterSession {
         client: Client,
         rate_limiter: Arc<ApiRateLimiter>,
     ) -> Self {
+        let default_ns = client.default_namespace().trim().to_owned();
+        let initial_fallbacks = if default_ns.is_empty() {
+            Vec::new()
+        } else {
+            vec![default_ns]
+        };
+        let watches = WatchManager::new(cluster_id.clone());
+        watches.set_fallback_namespaces(initial_fallbacks.clone());
         Self {
-            watches: WatchManager::new(cluster_id.clone()),
+            watches,
             cluster_id,
             server_url,
             client,
@@ -135,7 +146,46 @@ impl ClusterSession {
             external_prometheus: RwLock::new(None),
             ssh_tunnel: Mutex::new(None),
             ca_data_base64: RwLock::new(None),
+            fallback_namespaces: RwLock::new(initial_fallbacks),
         }
+    }
+
+    /// Sets fallback namespaces (e.g. kubeconfig default namespace + configured project namespaces)
+    /// used on partial-RBAC (`403`) clusters for namespace listing and watch fallback.
+    pub fn set_fallback_namespaces(&self, namespaces: Vec<String>) {
+        let mut dedup: Vec<String> = Vec::new();
+        for ns in namespaces {
+            let trimmed = ns.trim();
+            if !trimmed.is_empty() && !dedup.iter().any(|existing| existing == trimmed) {
+                dedup.push(trimmed.to_owned());
+            }
+        }
+        let default_ns = self.client.default_namespace().trim();
+        if !default_ns.is_empty() && !dedup.iter().any(|existing| existing == default_ns) {
+            dedup.push(default_ns.to_owned());
+        }
+        dedup.sort();
+        if let Ok(mut guard) = self.fallback_namespaces.write() {
+            *guard = dedup.clone();
+        }
+        self.watches.set_fallback_namespaces(dedup);
+    }
+
+    /// Returns configured fallback namespaces for this session (always including the kubeconfig
+    /// context's default namespace when non-empty).
+    #[must_use]
+    pub fn fallback_namespaces(&self) -> Vec<String> {
+        let mut out = self
+            .fallback_namespaces
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let default_ns = self.client.default_namespace().trim();
+        if !default_ns.is_empty() && !out.iter().any(|existing| existing == default_ns) {
+            out.push(default_ns.to_owned());
+            out.sort();
+        }
+        out
     }
 
     /// Attaches a managed [`SshTunnelHandle`] whose lifetime is bound to this session.
@@ -808,21 +858,36 @@ impl ClusterPool {
     }
 
     /// Lists all visible Namespace names for a connected cluster.
+    /// When `LIST /api/v1/namespaces` returns `403 Forbidden`, falls back to the session's
+    /// known fallback namespaces (kubeconfig context's `default_namespace` + configured namespaces).
     pub async fn list_namespaces(&self, cluster_id: &ClusterId) -> Result<Vec<String>, AppError> {
         let session = self.session(cluster_id)?;
         session.rate_limiter.acquire().await;
         let api: Api<Namespace> = Api::all(session.client.clone());
-        let list = api
-            .list(&ListParams::default())
-            .await
-            .map_err(|err| map_kube_error("list namespaces", &err))?;
-        let mut names: Vec<String> = list
-            .items
-            .into_iter()
-            .filter_map(|ns| ns.metadata.name)
-            .collect();
-        names.sort();
-        Ok(names)
+        match api.list(&ListParams::default()).await {
+            Ok(list) => {
+                let mut names: Vec<String> = list
+                    .items
+                    .into_iter()
+                    .filter_map(|ns| ns.metadata.name)
+                    .collect();
+                names.sort();
+                Ok(names)
+            }
+            Err(err) => {
+                let mapped = map_kube_error("list namespaces", &err);
+                if mapped.kind == ErrorKind::Forbidden {
+                    let fallback = session.fallback_namespaces();
+                    tracing::warn!(
+                        cluster = %cluster_id,
+                        fallback_namespaces = ?fallback,
+                        "LIST /api/v1/namespaces returned 403 Forbidden; using fallback namespaces"
+                    );
+                    return Ok(fallback);
+                }
+                Err(mapped)
+            }
+        }
     }
 
     /// Probes control-plane health (`/version`, `/livez`, `/readyz`, `kube-system` components).

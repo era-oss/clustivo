@@ -30,7 +30,12 @@ pub fn detect_local_dev_cluster(
                 .summary_json
                 .as_ref()
                 .and_then(|j| json_str(j, &["status", "nodeInfo", "kubeletVersion"]))
-                .or_else(|| node.extra_columns.get("version").map(String::as_str))
+                .or_else(|| {
+                    node.extra_columns
+                        .get("Version")
+                        .or_else(|| node.extra_columns.get("version"))
+                        .map(String::as_str)
+                })
             {
                 kubelet_versions.push(kv);
             }

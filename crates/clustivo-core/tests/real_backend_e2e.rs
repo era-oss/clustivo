@@ -1843,3 +1843,412 @@ data:
     assert!(neat_headless.contains("clusterIP: None"));
     assert!(!neat_headless.contains("resourceVersion:"));
 }
+
+/// Minimal DER TLV builder for hermetic X.509 v3 test certificates inside E2E tests.
+fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    if body.len() < 128 {
+        out.push(body.len() as u8);
+    } else if body.len() < 256 {
+        out.push(0x81);
+        out.push(body.len() as u8);
+    } else {
+        out.push(0x82);
+        out.push((body.len() >> 8) as u8);
+        out.push((body.len() & 0xff) as u8);
+    }
+    out.extend_from_slice(body);
+    out
+}
+
+fn build_synthetic_x509_pem(cn: &str, not_before_utc: &str, not_after_utc: &str) -> String {
+    let version = der_tlv(0xA0, &der_tlv(0x02, &[0x02]));
+    let serial = der_tlv(0x02, &[0x01]);
+    let alg = der_tlv(
+        0x30,
+        &[
+            der_tlv(
+                0x06,
+                &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x0B],
+            ),
+            der_tlv(0x05, &[]),
+        ]
+        .concat(),
+    );
+    let cn_attr = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x06, &[0x55, 0x04, 0x03]),
+            der_tlv(0x0C, cn.as_bytes()),
+        ]
+        .concat(),
+    );
+    let name = der_tlv(0x30, &der_tlv(0x31, &cn_attr));
+    let validity = der_tlv(
+        0x30,
+        &[
+            der_tlv(0x17, not_before_utc.as_bytes()),
+            der_tlv(0x17, not_after_utc.as_bytes()),
+        ]
+        .concat(),
+    );
+    let spki = der_tlv(0x30, &[alg.clone(), der_tlv(0x03, &[0x00, 0x01])].concat());
+    let tbs = der_tlv(
+        0x30,
+        &[
+            version,
+            serial,
+            alg.clone(),
+            name.clone(),
+            validity,
+            name,
+            spki,
+        ]
+        .concat(),
+    );
+    let cert_der = der_tlv(0x30, &[tbs, alg, der_tlv(0x03, &[0x00, 0x02])].concat());
+    let b64 = b64_encode(&cert_der);
+    format!("-----BEGIN CERTIFICATE-----\n{b64}\n-----END CERTIFICATE-----\n")
+}
+
+#[tokio::test]
+async fn dom03_partial_rbac_403_resilience_connect_watch_and_helm() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    let server = FakeKubeServer::start().await.unwrap();
+
+    // Seed namespace-scoped objects in `team-payments`.
+    server.upsert_object(
+        "/api/v1/pods",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "payments-api-0",
+                "namespace": "team-payments",
+                "uid": "uid-pay-pod-0"
+            },
+            "spec": { "nodeName": "worker-1", "containers": [{ "name": "api", "image": "payments:v1" }] },
+            "status": { "phase": "Running", "containerStatuses": [{ "name": "api", "ready": true, "restartCount": 0 }] }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/secrets",
+        build_helm_secret_object("team-payments", "payments-chart", 2, 2, "v2.0.0"),
+    );
+
+    // Restrict cluster-wide discovery, namespace listing, and cluster-wide pod listing with 403!
+    server.set_path_status_override("/api", Some(403));
+    server.set_path_status_override("/apis", Some(403));
+    server.set_path_status_override("/api/v1/namespaces", Some(403));
+    server.set_path_status_override("/api/v1/pods", Some(403));
+
+    // Write a kubeconfig whose context sets `namespace: team-payments`.
+    let kc_path = tmp.path().join("kubeconfig.yaml");
+    let kc_yaml = format!(
+        "apiVersion: v1\nkind: Config\ncurrent-context: restricted-ctx\nclusters:\n  - name: restricted-cluster\n    cluster:\n      server: {}\nusers:\n  - name: dev-user\n    user:\n      token: dev-token\ncontexts:\n  - name: restricted-ctx\n    context:\n      cluster: restricted-cluster\n      user: dev-user\n      namespace: team-payments\n",
+        server.url()
+    );
+    std::fs::write(&kc_path, kc_yaml).unwrap();
+
+    let cfg = AppConfig {
+        kubeconfig_paths: vec![kc_path.to_string_lossy().into_owned()],
+        ..AppConfig::default()
+    };
+    save_config_atomic(&paths, &cfg).unwrap();
+
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::default())).unwrap(),
+    );
+
+    let (tx, mut rx) = mpsc::channel(32);
+    backend
+        .execute(CoreCommand::ReloadKubeconfigs, tx, CancellationToken::new())
+        .await
+        .unwrap();
+    let Some(CoreEvent::CatalogUpdated(entries)) = rx.recv().await else {
+        panic!("expected CatalogUpdated");
+    };
+    let cid = entries[0].cluster_id.clone();
+
+    // 1. Connect succeeds despite 403 on /api, /apis, and /api/v1/namespaces!
+    let (tx, mut rx) = mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let mut saw_connected = false;
+    let mut saw_team_payments_ns = false;
+    let mut saw_warning = false;
+    let mut saw_fallback_pod_kind = false;
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+        match ev {
+            CoreEvent::ClusterStateChanged {
+                state: ClusterConnectionState::Connected,
+                ..
+            } => saw_connected = true,
+            CoreEvent::NamespacesUpdated { namespaces, .. } => {
+                if namespaces.iter().any(|n| n == "team-payments") {
+                    saw_team_payments_ns = true;
+                }
+            }
+            CoreEvent::WarningToast(msg) if msg.contains("403") => saw_warning = true,
+            CoreEvent::DiscoveredKindsUpdated { kinds, .. }
+                if kinds.iter().any(|k| k.kind == "Pod") =>
+            {
+                saw_fallback_pod_kind = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_connected,
+        "connect must succeed with fallback discovery"
+    );
+    assert!(
+        saw_team_payments_ns,
+        "NamespacesUpdated must include kubeconfig context namespace `team-payments`"
+    );
+    assert!(
+        saw_warning,
+        "partial-RBAC discovery fallback should emit non-fatal WarningToast"
+    );
+    assert!(
+        saw_fallback_pod_kind,
+        "fallback discovery must include core Pod kind"
+    );
+
+    // 2. Watching Pods with `namespace: None` (All Namespaces) gracefully falls back to `team-payments`!
+    let watch_cancel = CancellationToken::new();
+    let (wtx, mut wrx) = mpsc::channel(32);
+    let backend_clone = Arc::clone(&backend);
+    let cid_clone = cid.clone();
+    let cancel_clone = watch_cancel.clone();
+    let watch_task = tokio::spawn(async move {
+        drop(
+            backend_clone
+                .execute(
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![cid_clone],
+                        kind: ResourceKindRef::pod(),
+                        namespace: None,
+                    },
+                    wtx,
+                    cancel_clone,
+                )
+                .await,
+        );
+    });
+
+    let mut found_payments_pod = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), wrx.recv()).await {
+            Ok(Some(CoreEvent::ResourceBatch { upserts, .. })) => {
+                if upserts.iter().any(|r| {
+                    r.key.name == "payments-api-0"
+                        && r.key.namespace.as_deref() == Some("team-payments")
+                }) {
+                    found_payments_pod = true;
+                    break;
+                }
+            }
+            Ok(Some(_)) => {}
+            _ => break,
+        }
+    }
+    watch_cancel.cancel();
+    drop(watch_task.await);
+    assert!(
+        found_payments_pod,
+        "all-namespaces Pod watch on 403 must fall back to team-payments and stream payments-api-0"
+    );
+
+    // 3. Helm releases load from `team-payments` when cluster-wide namespace listing returns 403!
+    let (htx, mut hrx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::ListHelmReleases {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            htx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::HelmReleasesUpdated { releases, .. }) = hrx.recv().await else {
+        panic!("expected HelmReleasesUpdated");
+    };
+    assert!(
+        releases
+            .iter()
+            .any(|r| r.name == "payments-chart" && r.namespace == "team-payments"),
+        "expected payments-chart from team-payments, got: {releases:?}"
+    );
+
+    server.shutdown();
+}
+
+#[tokio::test]
+async fn dom12_live_projected_tls_secret_inspect_and_sanitizer_e2e() {
+    let (_tmp, server, backend, cid) =
+        setup_backend_with_fakekube("tls-e2e", false, ClusterEnvironment::Development).await;
+
+    let expired_pem =
+        build_synthetic_x509_pem("expired.example.com", "200101000000Z", "220101000000Z");
+    let broken_key_pem =
+        "-----BEGIN PRIVATE KEY-----\nTOPSECRETPRIVATEKEYMATERIAL\n-----END PRIVATE KEY-----\n";
+
+    // Seed an expired kubernetes.io/tls Secret and an incomplete kubernetes.io/tls Secret (missing tls.key).
+    server.upsert_object(
+        "/api/v1/secrets",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "kubernetes.io/tls",
+            "metadata": {
+                "name": "live-expired-tls",
+                "namespace": "default",
+                "uid": "uid-live-expired-tls"
+            },
+            "data": {
+                "tls.crt": b64_encode(expired_pem.as_bytes()),
+                "tls.key": b64_encode(broken_key_pem.as_bytes())
+            }
+        }),
+    );
+    server.upsert_object(
+        "/api/v1/secrets",
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "kubernetes.io/tls",
+            "metadata": {
+                "name": "live-incomplete-tls",
+                "namespace": "default",
+                "uid": "uid-live-incomplete-tls"
+            },
+            "data": {
+                "tls.crt": b64_encode(expired_pem.as_bytes())
+            }
+        }),
+    );
+
+    // Connect and watch Secrets so RealCoreBackend populates its live ClusterSnapshot via project_dynamic_object.
+    let (tx, _rx) = mpsc::channel(32);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let watch_cancel = CancellationToken::new();
+    let (wtx, mut wrx) = mpsc::channel(32);
+    let backend_clone = Arc::clone(&backend);
+    let cid_clone = cid.clone();
+    let cancel_clone = watch_cancel.clone();
+    let watch_task = tokio::spawn(async move {
+        drop(
+            backend_clone
+                .execute(
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![cid_clone],
+                        kind: ResourceKindRef {
+                            group: String::new(),
+                            version: "v1".to_owned(),
+                            kind: "Secret".to_owned(),
+                            plural: "secrets".to_owned(),
+                            namespaced: true,
+                            ..ResourceKindRef::default()
+                        },
+                        namespace: Some("default".to_owned()),
+                    },
+                    wtx,
+                    cancel_clone,
+                )
+                .await,
+        );
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(CoreEvent::ResourceBatch { upserts, .. })) =
+            tokio::time::timeout(Duration::from_millis(500), wrx.recv()).await
+            && upserts.iter().any(|r| r.key.name == "live-expired-tls")
+        {
+            break;
+        }
+    }
+    watch_cancel.cancel();
+    drop(watch_task.await);
+
+    // Verify tls.key / PRIVATE KEY is completely stripped from snapshot summary_json!
+    let snap = backend.cached_snapshot(&cid).unwrap();
+    let expired_rec = snap
+        .resources_by_kind
+        .values()
+        .flatten()
+        .find(|r| r.key.name == "live-expired-tls")
+        .expect("live-expired-tls must be in snapshot");
+    let summary_str = expired_rec.summary_json.as_ref().unwrap().to_string();
+    assert!(!summary_str.contains("PRIVATE KEY"));
+    assert!(!summary_str.contains("TOPSECRETPRIVATEKEYMATERIAL"));
+
+    // Run live TLS cert inspector via CoreCommand::InspectTlsCerts!
+    let (ttx, mut trx) = mpsc::channel(8);
+    backend
+        .execute(
+            CoreCommand::InspectTlsCerts {
+                cluster_id: cid.clone(),
+                namespace: Some("default".to_owned()),
+            },
+            ttx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let Some(CoreEvent::TlsCertsReady { certs, .. }) = trx.recv().await else {
+        panic!("expected TlsCertsReady");
+    };
+    let live_cert = certs
+        .iter()
+        .find(|c| c.key.name == "live-expired-tls")
+        .expect("live-expired-tls must appear in TlsCertsReady");
+    assert_eq!(live_cert.status, clustivo_types::TlsCertStatus::Expired);
+    assert!(live_cert.subject.contains("expired.example.com"));
+    assert!(live_cert.not_after_epoch_ms.is_some());
+
+    // Run sanitizer and assert CLV-353 (expired) and CLV-355 (missing tls.key) fire on live snapshot!
+    let report = clustivo_analysis::run_sanitizer(&snap, 1_760_000_000_000);
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "CLV-353" && f.target.name == "live-expired-tls"),
+        "expected CLV-353 for live-expired-tls, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "CLV-355" && f.target.name == "live-incomplete-tls"),
+        "expected CLV-355 for live-incomplete-tls, got: {:?}",
+        report.findings
+    );
+
+    server.shutdown();
+}

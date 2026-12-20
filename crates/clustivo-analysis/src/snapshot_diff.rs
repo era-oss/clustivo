@@ -33,6 +33,7 @@ const VOLATILE_ANNOTATIONS: &[&str] = &[
     "deployment.kubernetes.io/revision",
     "control-plane.alpha.kubernetes.io/leader",
     "autoscaling.alpha.kubernetes.io/current-metrics",
+    "kubectl.kubernetes.io/last-applied-configuration",
 ];
 
 /// Compares two point-in-time [`ClusterSnapshot`]s and produces a structural [`ConfigSnapshotDiff`].
@@ -159,7 +160,14 @@ fn index_canonical_resources(
             continue;
         }
         let ns = rec.key.namespace.as_deref().unwrap_or("_cluster");
-        let canonical_ref = format!("{}/{}/{}", rec.key.kind.kind, ns, rec.key.name);
+        let canonical_ref = if rec.key.kind.group.is_empty() {
+            format!("{}/{}/{}", rec.key.kind.kind, ns, rec.key.name)
+        } else {
+            format!(
+                "{}.{}/{}/{}",
+                rec.key.kind.kind, rec.key.kind.group, ns, rec.key.name
+            )
+        };
         let raw = synthesize_record_json(rec);
         let normalized = strip_volatile_json(&raw, rec.key.kind.kind == "Secret");
         out.insert(canonical_ref, (rec, normalized));
@@ -282,18 +290,28 @@ fn write_yaml_object_inline_first(map: &Map<String, Value>, indent: usize, out: 
 
 fn yaml_key(k: &str) -> String {
     if k.is_empty()
-        || k.contains([':', ' ', '#', '\n', '"', '\''])
+        || k.contains([':', ' ', '#', '\n', '\r', '"', '\''])
         || k.starts_with(['-', '?', '*', '&', '!', '[', '{'])
     {
-        format!("\"{}\"", k.replace('\\', "\\\\").replace('"', "\\\""))
+        format!(
+            "\"{}\"",
+            k.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', "\\n")
+                .replace('\r', "\\r")
+        )
     } else {
         k.to_owned()
     }
 }
 
 fn yaml_scalar_str(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
     if s.is_empty()
-        || matches!(s, "true" | "false" | "null" | "~" | "yes" | "no")
+        || matches!(
+            lower.as_str(),
+            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+        )
         || s.contains([':', '#', '\n', '\r', '"', '\'', '[', ']', '{', '}', ','])
         || s.starts_with([' ', '-', '?', '*', '&', '!'])
         || s.ends_with(' ')
@@ -304,6 +322,7 @@ fn yaml_scalar_str(s: &str) -> String {
             s.replace('\\', "\\\\")
                 .replace('"', "\\\"")
                 .replace('\n', "\\n")
+                .replace('\r', "\\r")
         )
     } else {
         s.to_owned()

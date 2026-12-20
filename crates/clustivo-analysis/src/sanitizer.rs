@@ -139,6 +139,7 @@ impl<'a> SanitizerContext<'a> {
                     collect_pod_spec_refs(
                         spec,
                         ns,
+                        false,
                         &mut referenced_cms,
                         &mut referenced_secrets,
                         &mut referenced_pvcs,
@@ -253,6 +254,7 @@ fn finding(
 fn collect_pod_spec_refs(
     spec: &Value,
     ns: &str,
+    skip_optional: bool,
     cms: &mut HashSet<(String, String)>,
     secrets: &mut HashSet<(String, String)>,
     pvcs: &mut HashSet<(String, String)>,
@@ -260,10 +262,16 @@ fn collect_pod_spec_refs(
     if let Some(vols) = spec.get("volumes").and_then(Value::as_array) {
         for v in vols {
             if let Some(name) = json_str(v, &["configMap", "name"]) {
-                cms.insert((ns.to_owned(), name.to_owned()));
+                let is_optional = json_bool(v, &["configMap", "optional"]).unwrap_or(false);
+                if !(skip_optional && is_optional) {
+                    cms.insert((ns.to_owned(), name.to_owned()));
+                }
             }
             if let Some(name) = json_str(v, &["secret", "secretName"]) {
-                secrets.insert((ns.to_owned(), name.to_owned()));
+                let is_optional = json_bool(v, &["secret", "optional"]).unwrap_or(false);
+                if !(skip_optional && is_optional) {
+                    secrets.insert((ns.to_owned(), name.to_owned()));
+                }
             }
             if let Some(name) = json_str(v, &["persistentVolumeClaim", "claimName"]) {
                 pvcs.insert((ns.to_owned(), name.to_owned()));
@@ -271,10 +279,17 @@ fn collect_pod_spec_refs(
             if let Some(sources) = json_at(v, &["projected", "sources"]).and_then(Value::as_array) {
                 for src in sources {
                     if let Some(name) = json_str(src, &["configMap", "name"]) {
-                        cms.insert((ns.to_owned(), name.to_owned()));
+                        let is_optional =
+                            json_bool(src, &["configMap", "optional"]).unwrap_or(false);
+                        if !(skip_optional && is_optional) {
+                            cms.insert((ns.to_owned(), name.to_owned()));
+                        }
                     }
                     if let Some(name) = json_str(src, &["secret", "name"]) {
-                        secrets.insert((ns.to_owned(), name.to_owned()));
+                        let is_optional = json_bool(src, &["secret", "optional"]).unwrap_or(false);
+                        if !(skip_optional && is_optional) {
+                            secrets.insert((ns.to_owned(), name.to_owned()));
+                        }
                     }
                 }
             }
@@ -293,20 +308,38 @@ fn collect_pod_spec_refs(
                 if let Some(env_from) = c.get("envFrom").and_then(Value::as_array) {
                     for ef in env_from {
                         if let Some(name) = json_str(ef, &["configMapRef", "name"]) {
-                            cms.insert((ns.to_owned(), name.to_owned()));
+                            let is_optional =
+                                json_bool(ef, &["configMapRef", "optional"]).unwrap_or(false);
+                            if !(skip_optional && is_optional) {
+                                cms.insert((ns.to_owned(), name.to_owned()));
+                            }
                         }
                         if let Some(name) = json_str(ef, &["secretRef", "name"]) {
-                            secrets.insert((ns.to_owned(), name.to_owned()));
+                            let is_optional =
+                                json_bool(ef, &["secretRef", "optional"]).unwrap_or(false);
+                            if !(skip_optional && is_optional) {
+                                secrets.insert((ns.to_owned(), name.to_owned()));
+                            }
                         }
                     }
                 }
                 if let Some(envs) = c.get("env").and_then(Value::as_array) {
                     for e in envs {
                         if let Some(name) = json_str(e, &["valueFrom", "configMapKeyRef", "name"]) {
-                            cms.insert((ns.to_owned(), name.to_owned()));
+                            let is_optional =
+                                json_bool(e, &["valueFrom", "configMapKeyRef", "optional"])
+                                    .unwrap_or(false);
+                            if !(skip_optional && is_optional) {
+                                cms.insert((ns.to_owned(), name.to_owned()));
+                            }
                         }
                         if let Some(name) = json_str(e, &["valueFrom", "secretKeyRef", "name"]) {
-                            secrets.insert((ns.to_owned(), name.to_owned()));
+                            let is_optional =
+                                json_bool(e, &["valueFrom", "secretKeyRef", "optional"])
+                                    .unwrap_or(false);
+                            if !(skip_optional && is_optional) {
+                                secrets.insert((ns.to_owned(), name.to_owned()));
+                            }
                         }
                     }
                 }
@@ -858,7 +891,7 @@ impl SanitizerRule for BrokenRefsRule {
             let mut cms = HashSet::new();
             let mut secs = HashSet::new();
             let mut pvcs = HashSet::new();
-            collect_pod_spec_refs(spec, ns, &mut cms, &mut secs, &mut pvcs);
+            collect_pod_spec_refs(spec, ns, true, &mut cms, &mut secs, &mut pvcs);
 
             if check_cms {
                 for (rns, name) in cms {
@@ -1172,22 +1205,44 @@ impl SanitizerRule for TlsSecretExpiryRule {
 
             let mut not_after_ms: Option<i64> = None;
 
-            if let Some(j) = sec.summary_json.as_ref()
-                && let Some(data) = j.get("data").and_then(Value::as_object)
-            {
-                let has_crt = data.contains_key("tls.crt");
-                let has_key = data.contains_key("tls.key");
-                if !has_crt || !has_key {
-                    out.push(finding(
-                        "CLV-355",
-                        self.category(),
-                        SanitizerSeverity::Error,
-                        &sec.key,
-                        "TLS Secret is missing 'tls.crt' or 'tls.key'",
-                        "Populate both tls.crt and tls.key keys.",
-                    ));
+            if let Some(j) = sec.summary_json.as_ref() {
+                if let Some(data) = j.get("data").and_then(Value::as_object) {
+                    let has_crt = data.contains_key("tls.crt");
+                    let has_key = data.contains_key("tls.key");
+                    if !has_crt || !has_key {
+                        out.push(finding(
+                            "CLV-355",
+                            self.category(),
+                            SanitizerSeverity::Error,
+                            &sec.key,
+                            "TLS Secret is missing 'tls.crt' or 'tls.key'",
+                            "Populate both tls.crt and tls.key keys.",
+                        ));
+                    }
+                    if let Some(crt) = data.get("tls.crt").and_then(Value::as_str) {
+                        not_after_ms = parse_x509_not_after_ms(crt.as_bytes());
+                    }
+                } else if let Some(data_keys) = j.get("dataKeys").and_then(Value::as_array) {
+                    let has_crt = data_keys.iter().any(|v| v.as_str() == Some("tls.crt"));
+                    let has_key = data_keys.iter().any(|v| v.as_str() == Some("tls.key"));
+                    if !has_crt || !has_key {
+                        out.push(finding(
+                            "CLV-355",
+                            self.category(),
+                            SanitizerSeverity::Error,
+                            &sec.key,
+                            "TLS Secret is missing 'tls.crt' or 'tls.key'",
+                            "Populate both tls.crt and tls.key keys.",
+                        ));
+                    }
                 }
-                if let Some(crt) = data.get("tls.crt").and_then(Value::as_str) {
+
+                if not_after_ms.is_none()
+                    && let Some(crt) = j
+                        .get("publicCerts")
+                        .and_then(|p| p.get("tls.crt"))
+                        .and_then(Value::as_str)
+                {
                     not_after_ms = parse_x509_not_after_ms(crt.as_bytes());
                 }
             }
@@ -1202,14 +1257,17 @@ impl SanitizerRule for TlsSecretExpiryRule {
             }
 
             if let Some(exp_ms) = not_after_ms {
-                let remaining_days = (exp_ms - ctx.now_epoch_ms) / MS_PER_DAY;
+                let remaining_days = exp_ms.saturating_sub(ctx.now_epoch_ms) / MS_PER_DAY;
                 if exp_ms <= ctx.now_epoch_ms {
                     out.push(finding(
                         "CLV-353",
                         self.category(),
                         SanitizerSeverity::Error,
                         &sec.key,
-                        format!("TLS certificate expired {} day(s) ago", remaining_days.abs()),
+                        format!(
+                            "TLS certificate expired {} day(s) ago",
+                            remaining_days.unsigned_abs()
+                        ),
                         "Renew the TLS certificate immediately (or inspect cert-manager Certificate status).",
                     ));
                 } else if remaining_days < ctx.tls_expiry_warn_days {
@@ -1428,7 +1486,8 @@ impl SanitizerRule for RbacRule {
                 )
             })
             .collect();
-        let check_roles = !known_roles.is_empty();
+        let check_namespaced_roles = !ctx.roles.is_empty();
+        let check_cluster_roles = !ctx.cluster_roles.is_empty();
 
         for binding in ctx
             .role_bindings
@@ -1451,7 +1510,12 @@ impl SanitizerRule for RbacRule {
                         "Restrict cluster-admin bindings and prefer scoped RBAC roles.",
                     ));
                 }
-                if check_roles {
+                let should_check = if rk == "ClusterRole" {
+                    check_cluster_roles
+                } else {
+                    check_namespaced_roles
+                };
+                if should_check {
                     let role_ns = if rk == "Role" {
                         binding.key.namespace.clone()
                     } else {

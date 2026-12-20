@@ -76,6 +76,8 @@ struct FakeKubeState {
     recorded_exec_resizes: Vec<Value>,
     /// Optional HTTP error code override for `ValidatingAdmissionPolicy` endpoints (e.g. 404/403).
     vap_status_override: Option<u16>,
+    /// Optional per-path HTTP status code overrides (e.g. `"/api/v1/namespaces"` -> `403`).
+    path_status_overrides: HashMap<String, u16>,
     /// Monotonic resourceVersion counter.
     next_rv: u64,
 }
@@ -403,6 +405,18 @@ impl FakeKubeServer {
         }
     }
 
+    /// Configures an optional HTTP status code override for an exact request path
+    /// (e.g. `"/api/v1/namespaces"` -> `Some(403)` or `Some(503)`).
+    pub fn set_path_status_override(&self, path: &str, code: Option<u16>) {
+        if let Ok(mut guard) = self.state.write() {
+            if let Some(c) = code {
+                guard.path_status_overrides.insert(path.to_owned(), c);
+            } else {
+                guard.path_status_overrides.remove(path);
+            }
+        }
+    }
+
     #[must_use]
     pub fn ssar_call_count(&self) -> u64 {
         self.ssar_calls.load(Ordering::SeqCst)
@@ -670,6 +684,25 @@ fn route_http_request(
 ) -> (u16, &'static str, Vec<u8>) {
     let path = req.path.as_str();
 
+    if let Some(code) = ctx
+        .state
+        .read()
+        .ok()
+        .and_then(|g| g.path_status_overrides.get(path).copied())
+    {
+        let reason = match code {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "NotFound",
+            503 => "ServiceUnavailable",
+            _ => "Error",
+        };
+        return json_ok(
+            code,
+            &status_json(code, reason, &format!("simulated HTTP {code} for {path}")),
+        );
+    }
+
     // 1. /version, /livez, /readyz
     if req.method == "GET" && path == "/version" {
         let body = json!({
@@ -706,7 +739,7 @@ fn route_http_request(
             return (200, "text/plain; charset=utf-8", text.into_bytes());
         }
         text.push_str("health check failed\n");
-        return (200, "text/plain; charset=utf-8", text.into_bytes());
+        return (500, "text/plain; charset=utf-8", text.into_bytes());
     }
 
     // 2. Aggregated & Legacy API Discovery
@@ -1573,7 +1606,21 @@ fn handle_resource_crud(
             return handle_scale_subresource(req, ctx, &route, &ns_key, name);
         }
         if sub == "eviction" && req.method == "POST" {
-            return handle_eviction_subresource(ctx, &route, &ns_key, name);
+            let body_dry_run = serde_json::from_slice::<Value>(&req.body)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/deleteOptions/dryRun")
+                        .and_then(Value::as_array)
+                        .map(|arr| !arr.is_empty())
+                })
+                .unwrap_or(false);
+            return handle_eviction_subresource(
+                ctx,
+                &route,
+                &ns_key,
+                name,
+                dry_run || body_dry_run,
+            );
         }
         if sub == "ephemeralcontainers" && req.method == "PATCH" {
             return handle_patch_object(req, ctx, &route, &ns_key, name, dry_run);
@@ -1744,6 +1791,9 @@ fn handle_patch_object(
     let is_ssa = req
         .header("content-type")
         .is_some_and(|ct| ct.contains("apply-patch"));
+    let is_json_patch = req
+        .header("content-type")
+        .is_some_and(|ct| ct.contains("json-patch+json"));
 
     let patch_val: Value = match serde_json::from_slice(&req.body) {
         Ok(v) => v,
@@ -1767,7 +1817,13 @@ fn handle_patch_object(
 
     let mut merged = match existing {
         Some(mut base) => {
-            json_merge_patch(&mut base, &patch_val);
+            if is_json_patch {
+                if let Err(msg) = apply_rfc6902_json_patch(&mut base, &patch_val) {
+                    return json_ok(422, &status_json(422, "Invalid", &msg));
+                }
+            } else {
+                json_merge_patch(&mut base, &patch_val);
+            }
             base
         }
         None if is_ssa => patch_val,
@@ -1911,11 +1967,67 @@ fn handle_scale_subresource(
     )
 }
 
+fn apply_rfc6902_json_patch(target: &mut Value, patch: &Value) -> Result<(), String> {
+    let ops = patch
+        .as_array()
+        .ok_or_else(|| "RFC 6902 patch must be a JSON array".to_owned())?;
+    for op_val in ops {
+        let op = op_val
+            .get("op")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing `op` in JSON patch".to_owned())?;
+        let path = op_val
+            .get("path")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing `path` in JSON patch".to_owned())?;
+        let segments: Vec<String> = path
+            .strip_prefix('/')
+            .unwrap_or(path)
+            .split('/')
+            .map(|s| s.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let Some((leaf, parents)) = segments.split_last() else {
+            return Err("empty JSON patch path".to_owned());
+        };
+        let mut cursor = target as &mut Value;
+        for seg in parents {
+            cursor = cursor
+                .as_object_mut()
+                .and_then(|m| m.get_mut(seg))
+                .ok_or_else(|| format!("missing parent segment `{seg}` in `{path}`"))?;
+        }
+        let parent_map = cursor
+            .as_object_mut()
+            .ok_or_else(|| format!("parent of `{path}` is not an object"))?;
+        match op {
+            "add" => {
+                let val = op_val.get("value").cloned().unwrap_or(Value::Null);
+                parent_map.insert(leaf.clone(), val);
+            }
+            "replace" => {
+                if !parent_map.contains_key(leaf) {
+                    return Err(format!("cannot replace missing path `{path}`"));
+                }
+                let val = op_val.get("value").cloned().unwrap_or(Value::Null);
+                parent_map.insert(leaf.clone(), val);
+            }
+            "remove" => {
+                if parent_map.remove(leaf).is_none() {
+                    return Err(format!("cannot remove missing path `{path}`"));
+                }
+            }
+            other => return Err(format!("unsupported JSON patch op `{other}`")),
+        }
+    }
+    Ok(())
+}
+
 fn handle_eviction_subresource(
     ctx: &ServerContext,
     route: &ResourceRoute,
     ns_key: &str,
     name: &str,
+    dry_run: bool,
 ) -> (u16, &'static str, Vec<u8>) {
     let blocked = ctx.state.read().is_ok_and(|g| {
         g.pdb_protected_pods
@@ -1930,6 +2042,10 @@ fn handle_eviction_subresource(
                 "Cannot evict pod as it would violate the pod's disruption budget.",
             ),
         );
+    }
+
+    if dry_run {
+        return json_ok(201, &status_json(201, "Success", "dry-run evicted"));
     }
 
     if let Ok(mut guard) = ctx.state.write()
@@ -1957,6 +2073,32 @@ fn handle_eviction_subresource(
 }
 
 async fn handle_watch_stream(stream: &mut TcpStream, req: &ParsedHttpRequest, ctx: &ServerContext) {
+    if let Some(code) = ctx
+        .state
+        .read()
+        .ok()
+        .and_then(|g| g.path_status_overrides.get(&req.path).copied())
+    {
+        let reason = match code {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            404 => "NotFound",
+            503 => "ServiceUnavailable",
+            _ => "Error",
+        };
+        let _ = write_json_response(
+            stream,
+            code,
+            &status_json(
+                code,
+                reason,
+                &format!("simulated HTTP {code} for {}", req.path),
+            ),
+        )
+        .await
+        .ok();
+        return;
+    }
     let Some(route) = parse_resource_route(&req.path) else {
         let _ = write_json_response(stream, 404, &status_json(404, "NotFound", "unknown"))
             .await
@@ -2490,6 +2632,13 @@ fn seed_default_objects(state: &mut FakeKubeState) {
                 "resourceVersion": "13",
                 "creationTimestamp": "2026-01-01T00:00:00Z",
                 "labels": { "app": "web" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "web-rs",
+                    "uid": "uid-rs-web",
+                    "controller": true
+                }],
                 "managedFields": [{ "manager": "kube-controller-manager" }]
             },
             "spec": {
@@ -2529,7 +2678,14 @@ fn seed_default_objects(state: &mut FakeKubeState) {
                 "namespace": "kube-system",
                 "uid": "uid-pod-coredns",
                 "resourceVersion": "14",
-                "labels": { "k8s-app": "coredns" }
+                "labels": { "k8s-app": "coredns" },
+                "ownerReferences": [{
+                    "apiVersion": "apps/v1",
+                    "kind": "ReplicaSet",
+                    "name": "coredns-7c9d",
+                    "uid": "uid-rs-coredns",
+                    "controller": true
+                }]
             },
             "spec": { "nodeName": "worker-1", "containers": [{ "name": "coredns", "image": "coredns:1.11" }] },
             "status": {

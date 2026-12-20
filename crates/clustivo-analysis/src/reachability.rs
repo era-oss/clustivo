@@ -8,7 +8,7 @@ use clustivo_types::{
 };
 use serde_json::Value;
 
-use crate::helpers::{LabelSelectorSpec, json_at, json_str, resources_of_kind};
+use crate::helpers::{LabelSelectorSpec, json_at, json_str, owner_ref_tuples, resources_of_kind};
 
 #[derive(Clone, Debug)]
 struct WorkloadPeer {
@@ -63,15 +63,34 @@ pub fn compute_reachability(snapshot: &ClusterSnapshot, namespace: &str) -> Reac
             policies.extend(egress.policies);
             policies.extend(ingress.policies);
 
-            let mut ports: BTreeSet<String> = BTreeSet::new();
-            ports.extend(egress.ports);
-            ports.extend(ingress.ports);
-
             let mut http_rules: BTreeSet<String> = BTreeSet::new();
             http_rules.extend(egress.http_rules);
             http_rules.extend(ingress.http_rules);
 
-            let verdict = if egress.denied || ingress.denied || !egress.matched || !ingress.matched
+            let (ports, port_disjoint) = if egress.restricted_ports && ingress.restricted_ports {
+                if !egress.ports.is_empty() && !ingress.ports.is_empty() {
+                    let intersected = intersect_ports(&egress.ports, &ingress.ports);
+                    let empty = intersected.is_empty();
+                    (intersected, empty)
+                } else {
+                    let mut combined = BTreeSet::new();
+                    combined.extend(egress.ports);
+                    combined.extend(ingress.ports);
+                    (combined, false)
+                }
+            } else if egress.restricted_ports {
+                (egress.ports, false)
+            } else if ingress.restricted_ports {
+                (ingress.ports, false)
+            } else {
+                (BTreeSet::new(), false)
+            };
+
+            let verdict = if egress.denied
+                || ingress.denied
+                || !egress.matched
+                || !ingress.matched
+                || port_disjoint
             {
                 ReachabilityVerdict::Deny
             } else if egress.restricted_ports
@@ -135,11 +154,12 @@ fn collect_workloads(
         m
     };
 
-    // Prefer Deployment/StatefulSet/DaemonSet controllers; add standalone Pods with no matching controller.
+    // Collect Deployment/StatefulSet/DaemonSet/Job controllers, plus standalone Pods not owned by a collected controller.
     let mut peers = Vec::new();
     let mut seen_names = BTreeSet::new();
+    let mut deployment_names = BTreeSet::new();
 
-    for kind in ["Deployment", "StatefulSet", "DaemonSet"] {
+    for kind in ["Deployment", "StatefulSet", "DaemonSet", "Job"] {
         for wl in resources_of_kind(snapshot, kind) {
             if wl.key.namespace.as_deref() != Some(namespace) {
                 continue;
@@ -157,6 +177,9 @@ fn collect_workloads(
                 .unwrap_or_else(|| wl.labels.clone());
 
             let name = wl.key.name.clone();
+            if kind == "Deployment" {
+                deployment_names.insert(name.clone());
+            }
             if seen_names.insert(name.clone()) {
                 peers.push(WorkloadPeer {
                     name,
@@ -168,20 +191,51 @@ fn collect_workloads(
         }
     }
 
-    // Fallback to Pods when no controllers exist (or for standalone Pods).
-    if peers.is_empty() {
-        for pod in resources_of_kind(snapshot, "Pod") {
-            if pod.key.namespace.as_deref() != Some(namespace) {
-                continue;
+    let mut deployment_owned_rs_names = BTreeSet::new();
+    let mut deployment_owned_rs_uids = BTreeSet::new();
+    for rs in resources_of_kind(snapshot, "ReplicaSet") {
+        if rs.key.namespace.as_deref() != Some(namespace) {
+            continue;
+        }
+        let owned_by_dep = owner_ref_tuples(rs)
+            .iter()
+            .any(|(_, k, n)| k == "Deployment" && deployment_names.contains(n));
+        if owned_by_dep {
+            deployment_owned_rs_names.insert(rs.key.name.clone());
+            if !rs.key.uid.as_str().is_empty() {
+                deployment_owned_rs_uids.insert(rs.key.uid.as_str().to_owned());
             }
-            if seen_names.insert(pod.key.name.clone()) {
-                peers.push(WorkloadPeer {
-                    name: pod.key.name.clone(),
-                    namespace: namespace.to_owned(),
-                    labels: pod.labels.clone(),
-                    ns_labels: default_ns_labels.clone(),
+        }
+    }
+
+    for pod in resources_of_kind(snapshot, "Pod") {
+        if pod.key.namespace.as_deref() != Some(namespace) {
+            continue;
+        }
+        let owned_by_collected_controller =
+            owner_ref_tuples(pod)
+                .iter()
+                .any(|(uid, kind, name)| match kind.as_str() {
+                    "Deployment" | "StatefulSet" | "DaemonSet" | "Job" => seen_names.contains(name),
+                    "ReplicaSet" => {
+                        deployment_owned_rs_names.contains(name)
+                            || (!uid.is_empty() && deployment_owned_rs_uids.contains(uid))
+                            || deployment_names
+                                .iter()
+                                .any(|dep| name.starts_with(&format!("{dep}-")))
+                    }
+                    _ => false,
                 });
-            }
+        if owned_by_collected_controller {
+            continue;
+        }
+        if seen_names.insert(pod.key.name.clone()) {
+            peers.push(WorkloadPeer {
+                name: pod.key.name.clone(),
+                namespace: namespace.to_owned(),
+                labels: pod.labels.clone(),
+                ns_labels: default_ns_labels.clone(),
+            });
         }
     }
 
@@ -288,7 +342,6 @@ fn eval_direction(
             };
 
             if let Some(denies) = spec.get(deny_key).and_then(Value::as_array) {
-                isolated = true;
                 result.policies.insert(format!("cilium:{}", pol.key.name));
                 for d in denies {
                     if cilium_peer_matches(d, ep_key, peer) {
@@ -325,7 +378,13 @@ fn eval_direction(
         result.restricted_ports = false;
     } else {
         result.matched = any_allow;
-        result.restricted_ports = any_allow && !unrestricted_allow;
+        if unrestricted_allow {
+            result.ports.clear();
+            result.http_rules.clear();
+            result.restricted_ports = false;
+        } else {
+            result.restricted_ports = any_allow;
+        }
     }
 
     result
@@ -348,13 +407,52 @@ fn k8s_policy_applies_to_dir(j: &Value, dir: Direction) -> bool {
     }
 }
 
+fn intersect_ports(a: &BTreeSet<String>, b: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for pa in a {
+        if b.contains(pa) {
+            out.insert(pa.clone());
+            continue;
+        }
+        if let Some((proto_a, port_a)) = pa.split_once('/')
+            && port_a == "*"
+        {
+            for pb in b {
+                if let Some((proto_b, _)) = pb.split_once('/')
+                    && proto_a.eq_ignore_ascii_case(proto_b)
+                {
+                    out.insert(pb.clone());
+                }
+            }
+        }
+    }
+    for pb in b {
+        if let Some((proto_b, port_b)) = pb.split_once('/')
+            && port_b == "*"
+        {
+            for pa in a {
+                if let Some((proto_a, _)) = pa.split_once('/')
+                    && proto_a.eq_ignore_ascii_case(proto_b)
+                {
+                    out.insert(pa.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
 fn k8s_peer_matches(rule_peer: &Value, subject: &WorkloadPeer, peer: &WorkloadPeer) -> bool {
-    let pod_sel = rule_peer
-        .get("podSelector")
-        .and_then(LabelSelectorSpec::from_k8s_selector_json);
-    let ns_sel = rule_peer
-        .get("namespaceSelector")
-        .and_then(LabelSelectorSpec::from_k8s_selector_json);
+    let pod_sel = match rule_peer.get("podSelector") {
+        Some(Value::Null) => Some(LabelSelectorSpec::default()),
+        Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
+        None => None,
+    };
+    let ns_sel = match rule_peer.get("namespaceSelector") {
+        Some(Value::Null) => Some(LabelSelectorSpec::default()),
+        Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
+        None => None,
+    };
 
     // ipBlock never matches internal pod identity in this pure static model unless 0.0.0.0/0
     if pod_sel.is_none() && ns_sel.is_none() {

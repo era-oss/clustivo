@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use clustivo_types::{
-    AppError, ClusterId, ResourceCategory, ResourceKindRef, SweepAllFilter, SweepAllResult,
+    AppError, ClusterId, ErrorKind, ResourceCategory, ResourceKindRef, SweepAllFilter,
+    SweepAllResult,
 };
 use kube::Client;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams};
@@ -41,17 +42,23 @@ pub struct DiscoveredResource {
 /// Per-cluster API discovery cache holding built-in resources and CRDs + printer columns.
 #[derive(Default)]
 pub struct DiscoveryCache {
+    /// Preferred/recommended version per discovered resource (canonical `"group/version/kind"`).
     resources: RwLock<BTreeMap<String, DiscoveredResource>>,
+    /// All served versions across all discovered groups/CRDs (canonical `"group/version/kind"`).
+    all_versions: RwLock<BTreeMap<String, DiscoveredResource>>,
     used_aggregated: RwLock<bool>,
+    used_fallback: RwLock<bool>,
 }
 
 impl std::fmt::Debug for DiscoveryCache {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let count = self.resources.read().map(|g| g.len()).unwrap_or(0);
         let agg = self.used_aggregated.read().map(|g| *g).unwrap_or(false);
+        let fb = self.used_fallback.read().map(|g| *g).unwrap_or(false);
         f.debug_struct("DiscoveryCache")
             .field("resource_count", &count)
             .field("used_aggregated", &agg)
+            .field("used_fallback", &fb)
             .finish()
     }
 }
@@ -64,7 +71,10 @@ impl DiscoveryCache {
 
     /// Runs `Discovery::run_aggregated()` first (2 HTTP requests on K8s >=1.26) and automatically
     /// falls back to legacy `Discovery::run()` when aggregated discovery is unsupported.
-    /// Also best-effort fetches CRD `additionalPrinterColumns` from `apiextensions.k8s.io/v1`.
+    /// When discovery returns `403 Forbidden` (partial-RBAC cluster), seeds a standard built-in
+    /// resource table with a non-fatal warning rather than failing connection.
+    /// Indexes all served versions alongside preferred versions and fetches paginated CRD
+    /// `additionalPrinterColumns` from `apiextensions.k8s.io/v1`.
     pub async fn refresh(&self, client: &Client) -> Result<Vec<ResourceKindRef>, AppError> {
         let (discovery, used_agg) = match Discovery::new(client.clone()).run_aggregated().await {
             Ok(d) => (d, true),
@@ -73,18 +83,55 @@ impl DiscoveryCache {
                     error = %agg_err,
                     "aggregated discovery unavailable, falling back to legacy group discovery"
                 );
-                let d = Discovery::new(client.clone())
-                    .run()
-                    .await
-                    .map_err(|err| map_kube_error("API discovery", &err))?;
-                (d, false)
+                match Discovery::new(client.clone()).run().await {
+                    Ok(d) => (d, false),
+                    Err(err) => {
+                        let mapped = map_kube_error("API discovery", &err);
+                        if mapped.kind == ErrorKind::Forbidden {
+                            let kinds = self.seed_builtin_fallback();
+                            tracing::warn!(
+                                error = %mapped,
+                                fallback_kinds = kinds.len(),
+                                "API discovery returned 403 Forbidden; seeded built-in fallback resource table"
+                            );
+                            return Ok(kinds);
+                        }
+                        return Err(mapped);
+                    }
+                }
             }
         };
 
         let printer_columns_by_gvk = fetch_crd_printer_columns(client, &discovery).await;
-        let mut map = BTreeMap::new();
+        let mut preferred_map = BTreeMap::new();
+        let mut all_versions_map = BTreeMap::new();
 
         for group in discovery.groups() {
+            // Index ALL served versions so `resolve_api_version_kind` honors exact served apiVersion.
+            for ver in group.versions() {
+                for (ar, caps) in group.versioned_resources(ver) {
+                    if !caps.supports_operation(verbs::LIST) && !caps.supports_operation(verbs::GET)
+                    {
+                        continue;
+                    }
+                    let kind_ref = api_resource_to_kind_ref(&ar, &caps);
+                    let key = kind_ref.canonical_key();
+                    let printer_columns = printer_columns_by_gvk
+                        .get(&key)
+                        .cloned()
+                        .unwrap_or_default();
+                    all_versions_map.insert(
+                        key,
+                        DiscoveredResource {
+                            kind_ref,
+                            api_resource: ar,
+                            capabilities: caps,
+                            printer_columns,
+                        },
+                    );
+                }
+            }
+
             for (ar, caps) in group.recommended_resources() {
                 if !caps.supports_operation(verbs::LIST) && !caps.supports_operation(verbs::GET) {
                     continue;
@@ -95,32 +142,197 @@ impl DiscoveryCache {
                     .get(&key)
                     .cloned()
                     .unwrap_or_default();
-                map.insert(
-                    key,
-                    DiscoveredResource {
-                        kind_ref,
-                        api_resource: ar,
-                        capabilities: caps,
-                        printer_columns,
-                    },
-                );
+                let entry = DiscoveredResource {
+                    kind_ref,
+                    api_resource: ar,
+                    capabilities: caps,
+                    printer_columns,
+                };
+                all_versions_map
+                    .entry(key.clone())
+                    .or_insert_with(|| entry.clone());
+                preferred_map.insert(key, entry);
             }
         }
 
-        let kinds: Vec<ResourceKindRef> = map.values().map(|r| r.kind_ref.clone()).collect();
+        let kinds: Vec<ResourceKindRef> =
+            preferred_map.values().map(|r| r.kind_ref.clone()).collect();
         if let Ok(mut guard) = self.resources.write() {
-            *guard = map;
+            *guard = preferred_map;
+        }
+        if let Ok(mut guard) = self.all_versions.write() {
+            *guard = all_versions_map;
         }
         if let Ok(mut guard) = self.used_aggregated.write() {
             *guard = used_agg;
         }
+        if let Ok(mut guard) = self.used_fallback.write() {
+            *guard = false;
+        }
         Ok(kinds)
+    }
+
+    /// Seeds `DiscoveryCache` with a standard built-in Kubernetes resource table (core, apps,
+    /// batch, networking, storage, rbac, policy, autoscaling) for partial-RBAC (`403`) clusters.
+    pub fn seed_builtin_fallback(&self) -> Vec<ResourceKindRef> {
+        const BUILTINS: &[(&str, &str, &str, &str, bool)] = &[
+            ("", "v1", "Pod", "pods", true),
+            ("", "v1", "Service", "services", true),
+            ("", "v1", "Endpoints", "endpoints", true),
+            ("", "v1", "ConfigMap", "configmaps", true),
+            ("", "v1", "Secret", "secrets", true),
+            (
+                "",
+                "v1",
+                "PersistentVolumeClaim",
+                "persistentvolumeclaims",
+                true,
+            ),
+            ("", "v1", "Event", "events", true),
+            ("", "v1", "ServiceAccount", "serviceaccounts", true),
+            ("", "v1", "ResourceQuota", "resourcequotas", true),
+            ("", "v1", "LimitRange", "limitranges", true),
+            ("", "v1", "Namespace", "namespaces", false),
+            ("", "v1", "Node", "nodes", false),
+            ("", "v1", "PersistentVolume", "persistentvolumes", false),
+            ("apps", "v1", "Deployment", "deployments", true),
+            ("apps", "v1", "StatefulSet", "statefulsets", true),
+            ("apps", "v1", "DaemonSet", "daemonsets", true),
+            ("apps", "v1", "ReplicaSet", "replicasets", true),
+            ("batch", "v1", "Job", "jobs", true),
+            ("batch", "v1", "CronJob", "cronjobs", true),
+            ("networking.k8s.io", "v1", "Ingress", "ingresses", true),
+            (
+                "networking.k8s.io",
+                "v1",
+                "NetworkPolicy",
+                "networkpolicies",
+                true,
+            ),
+            (
+                "networking.k8s.io",
+                "v1",
+                "IngressClass",
+                "ingressclasses",
+                false,
+            ),
+            (
+                "storage.k8s.io",
+                "v1",
+                "StorageClass",
+                "storageclasses",
+                false,
+            ),
+            ("rbac.authorization.k8s.io", "v1", "Role", "roles", true),
+            (
+                "rbac.authorization.k8s.io",
+                "v1",
+                "RoleBinding",
+                "rolebindings",
+                true,
+            ),
+            (
+                "rbac.authorization.k8s.io",
+                "v1",
+                "ClusterRole",
+                "clusterroles",
+                false,
+            ),
+            (
+                "rbac.authorization.k8s.io",
+                "v1",
+                "ClusterRoleBinding",
+                "clusterrolebindings",
+                false,
+            ),
+            (
+                "autoscaling",
+                "v2",
+                "HorizontalPodAutoscaler",
+                "horizontalpodautoscalers",
+                true,
+            ),
+            (
+                "policy",
+                "v1",
+                "PodDisruptionBudget",
+                "poddisruptionbudgets",
+                true,
+            ),
+        ];
+
+        let mut map = BTreeMap::new();
+        for &(group, version, kind, plural, namespaced) in BUILTINS {
+            let gvk = GroupVersionKind::gvk(group, version, kind);
+            let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
+            let caps = ApiCapabilities {
+                scope: if namespaced {
+                    Scope::Namespaced
+                } else {
+                    Scope::Cluster
+                },
+                subresources: Vec::new(),
+                operations: vec![
+                    verbs::GET.to_owned(),
+                    verbs::LIST.to_owned(),
+                    verbs::WATCH.to_owned(),
+                    verbs::CREATE.to_owned(),
+                    verbs::UPDATE.to_owned(),
+                    verbs::PATCH.to_owned(),
+                    verbs::DELETE.to_owned(),
+                ],
+            };
+            let kind_ref = api_resource_to_kind_ref(&ar, &caps);
+            let key = kind_ref.canonical_key();
+            map.insert(
+                key,
+                DiscoveredResource {
+                    kind_ref,
+                    api_resource: ar,
+                    capabilities: caps,
+                    printer_columns: Vec::new(),
+                },
+            );
+        }
+
+        let kinds: Vec<ResourceKindRef> = map.values().map(|r| r.kind_ref.clone()).collect();
+        if let Ok(mut guard) = self.resources.write() {
+            *guard = map.clone();
+        }
+        if let Ok(mut guard) = self.all_versions.write() {
+            *guard = map;
+        }
+        if let Ok(mut guard) = self.used_aggregated.write() {
+            *guard = false;
+        }
+        if let Ok(mut guard) = self.used_fallback.write() {
+            *guard = true;
+        }
+        kinds
+    }
+
+    /// Registers a single discovered resource version (and optionally marks it as the preferred
+    /// version for listing). Useful for seeding multi-version CRD entries in tests or fallbacks.
+    pub fn register_resource(&self, resource: DiscoveredResource, preferred: bool) {
+        let key = resource.kind_ref.canonical_key();
+        if let Ok(mut guard) = self.all_versions.write() {
+            guard.insert(key.clone(), resource.clone());
+        }
+        if preferred && let Ok(mut guard) = self.resources.write() {
+            guard.insert(key, resource);
+        }
     }
 
     /// Returns `true` if the most recent refresh succeeded via Aggregated Discovery v2.
     #[must_use]
     pub fn used_aggregated(&self) -> bool {
         self.used_aggregated.read().map(|g| *g).unwrap_or(false)
+    }
+
+    /// Returns `true` if discovery fell back to the built-in static table due to `403 Forbidden`.
+    #[must_use]
+    pub fn used_fallback(&self) -> bool {
+        self.used_fallback.read().map(|g| *g).unwrap_or(false)
     }
 
     /// Returns all discovered resource kinds in deterministic canonical order.
@@ -146,6 +358,11 @@ impl DiscoveryCache {
     #[must_use]
     pub fn resolve_kind(&self, kind: &ResourceKindRef) -> Option<DiscoveredResource> {
         let key = kind.canonical_key();
+        if let Ok(all) = self.all_versions.read()
+            && let Some(found) = all.get(&key)
+        {
+            return Some(found.clone());
+        }
         let guard = self.resources.read().ok()?;
         if let Some(found) = guard.get(&key) {
             return Some(found.clone());
@@ -162,7 +379,8 @@ impl DiscoveryCache {
             .cloned()
     }
 
-    /// Resolves by `(api_version, kind)` extracted from a YAML/JSON Kubernetes manifest.
+    /// Resolves by `(api_version, kind)` extracted from a YAML/JSON Kubernetes manifest,
+    /// honoring exact served versions before falling back to the preferred version.
     #[must_use]
     pub fn resolve_api_version_kind(
         &self,
@@ -171,6 +389,11 @@ impl DiscoveryCache {
     ) -> Option<DiscoveredResource> {
         let (group, version) = split_api_version(api_version);
         let canonical = format!("{group}/{version}/{kind}");
+        if let Ok(all) = self.all_versions.read()
+            && let Some(found) = all.get(&canonical)
+        {
+            return Some(found.clone());
+        }
         let guard = self.resources.read().ok()?;
         if let Some(found) = guard.get(&canonical) {
             return Some(found.clone());
@@ -296,12 +519,15 @@ fn well_known_short_names(group: &str, kind: &str) -> Vec<String> {
     names.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// Best-effort fetches `CustomResourceDefinition` objects to extract `additionalPrinterColumns`.
-/// Returns an empty map if CRDs are forbidden (`403`) or absent.
+/// Best-effort fetches `CustomResourceDefinition` objects using paginated `limit=50` requests
+/// to extract `additionalPrinterColumns`. Returns an empty map if CRDs are forbidden (`403`) or absent.
 async fn fetch_crd_printer_columns(
     client: &Client,
     discovery: &Discovery,
 ) -> BTreeMap<String, Vec<PrinterColumnSpec>> {
+    const CRD_PAGE_LIMIT: u32 = 50;
+    const MAX_CRD_PAGES: usize = 20;
+
     let crd_gvk = GroupVersionKind::gvk("apiextensions.k8s.io", "v1", "CustomResourceDefinition");
     let Some((crd_ar, caps)) = discovery.resolve_gvk(&crd_gvk) else {
         return BTreeMap::new();
@@ -311,13 +537,24 @@ async fn fetch_crd_printer_columns(
     }
 
     let api: Api<DynamicObject> = Api::all_with(client.clone(), &crd_ar);
-    let Ok(list) = api.list(&ListParams::default()).await else {
-        return BTreeMap::new();
-    };
-
     let mut by_gvk = BTreeMap::new();
-    for crd in list.items {
-        extract_printer_columns_from_crd(&crd.data, &mut by_gvk);
+    let mut continue_token: Option<String> = None;
+
+    for _ in 0..MAX_CRD_PAGES {
+        let mut lp = ListParams::default().limit(CRD_PAGE_LIMIT);
+        if let Some(ref tok) = continue_token {
+            lp = lp.continue_token(tok);
+        }
+        let Ok(list) = api.list(&lp).await else {
+            break;
+        };
+        for crd in list.items {
+            extract_printer_columns_from_crd(&crd.data, &mut by_gvk);
+        }
+        match list.metadata.continue_.filter(|t| !t.is_empty()) {
+            Some(next) => continue_token = Some(next),
+            None => break,
+        }
     }
     by_gvk
 }
@@ -600,5 +837,73 @@ mod tests {
         assert_eq!(cols[0].name, "Phase");
         assert_eq!(cols[0].json_path, ".status.phase");
         assert_eq!(cols[1].priority, 1);
+    }
+
+    #[test]
+    fn dom27_resolve_api_version_kind_honors_non_preferred_served_crd_version() {
+        let cache = DiscoveryCache::new();
+        let make_widget = |ver: &str| {
+            let gvk = GroupVersionKind::gvk("example.io", ver, "Widget");
+            let ar = ApiResource::from_gvk_with_plural(&gvk, "widgets");
+            let caps = ApiCapabilities {
+                scope: Scope::Namespaced,
+                subresources: Vec::new(),
+                operations: vec![verbs::GET.to_owned(), verbs::LIST.to_owned()],
+            };
+            let kind_ref = api_resource_to_kind_ref(&ar, &caps);
+            DiscoveredResource {
+                kind_ref,
+                api_resource: ar,
+                capabilities: caps,
+                printer_columns: Vec::new(),
+            }
+        };
+
+        cache.register_resource(make_widget("v1"), true);
+        cache.register_resource(make_widget("v1beta1"), false);
+
+        // Preferred list should not duplicate the CRD across versions.
+        assert_eq!(cache.list_kinds().len(), 1);
+        assert_eq!(cache.list_kinds()[0].version, "v1");
+
+        // Exact served version lookup preserves `v1beta1`.
+        let v1beta1 = cache
+            .resolve_api_version_kind("example.io/v1beta1", "Widget")
+            .expect("v1beta1 must resolve");
+        assert_eq!(v1beta1.api_resource.version, "v1beta1");
+
+        let v1 = cache
+            .resolve_api_version_kind("example.io/v1", "Widget")
+            .expect("v1 must resolve");
+        assert_eq!(v1.api_resource.version, "v1");
+    }
+
+    #[tokio::test]
+    async fn dom03_discovery_403_seeds_builtin_fallback_table() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        server.set_path_status_override("/api", Some(403));
+        server.set_path_status_override("/apis", Some(403));
+        let client = server.kube_client().unwrap();
+
+        let cache = DiscoveryCache::new();
+        let kinds = cache
+            .refresh(&client)
+            .await
+            .expect("403 discovery must fall back to built-in table instead of failing");
+        assert!(cache.used_fallback());
+        assert!(kinds.iter().any(|k| k.kind == "Pod" && k.group.is_empty()));
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k.kind == "Deployment" && k.group == "apps")
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|k| k.kind == "NetworkPolicy" && k.group == "networking.k8s.io")
+        );
+        server.shutdown();
     }
 }

@@ -579,62 +579,153 @@ fn evaluate_rule_on_record(
                 return;
             }
             let doc = synthesize_record_json(rec);
-            if let Some((path, forbidden)) = param.split_once("!=") {
-                let Ok(hits) = eval_jsonpath(&doc, path.trim()) else {
-                    return;
-                };
-                let forbidden_trimmed = forbidden.trim();
-                let violated = hits
-                    .iter()
-                    .any(|v| json_val_equals_str(v, forbidden_trimmed));
-                if violated {
-                    push_violation(
-                        out,
-                        pack_id,
-                        rule,
-                        rec,
-                        format!(
-                            "JSONPath '{}' matched forbidden value '{forbidden_trimmed}'.",
-                            path.trim()
-                        ),
-                    );
+            match split_top_level_jsonpath_comparison(param) {
+                JsonPathComparison::NotEquals { path, forbidden } => {
+                    match eval_jsonpath(&doc, path) {
+                        Ok(hits) => {
+                            let violated = hits.iter().any(|v| json_val_equals_str(v, forbidden));
+                            if violated {
+                                push_violation(
+                                    out,
+                                    pack_id,
+                                    rule,
+                                    rec,
+                                    format!(
+                                        "JSONPath '{path}' matched forbidden value '{forbidden}'."
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            push_violation(
+                                out,
+                                pack_id,
+                                rule,
+                                rec,
+                                format!(
+                                    "Malformed JSONPath '{path}' in rule '{}': {} (at position {}).",
+                                    rule.id, err.message, err.position
+                                ),
+                            );
+                        }
+                    }
                 }
-            } else if let Some((path, expected)) = param.split_once('=') {
-                let Ok(hits) = eval_jsonpath(&doc, path.trim()) else {
-                    return;
-                };
-                let expected_trimmed = expected.trim();
-                let satisfied = hits
-                    .iter()
-                    .any(|v| json_val_equals_str(v, expected_trimmed));
-                if !satisfied {
-                    push_violation(
-                        out,
-                        pack_id,
-                        rule,
-                        rec,
-                        format!(
-                            "JSONPath '{}' did not match required value '{expected_trimmed}'.",
-                            path.trim()
-                        ),
-                    );
-                }
-            } else {
-                let Ok(hits) = eval_jsonpath(&doc, param) else {
-                    return;
-                };
-                if hits.is_empty() {
-                    push_violation(
-                        out,
-                        pack_id,
-                        rule,
-                        rec,
-                        format!("Required JSONPath '{param}' was absent."),
-                    );
-                }
+                JsonPathComparison::Equals { path, expected } => match eval_jsonpath(&doc, path) {
+                    Ok(hits) => {
+                        let satisfied = hits.iter().any(|v| json_val_equals_str(v, expected));
+                        if !satisfied {
+                            push_violation(
+                                out,
+                                pack_id,
+                                rule,
+                                rec,
+                                format!(
+                                    "JSONPath '{path}' did not match required value '{expected}'."
+                                ),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        push_violation(
+                            out,
+                            pack_id,
+                            rule,
+                            rec,
+                            format!(
+                                "Malformed JSONPath '{path}' in rule '{}': {} (at position {}).",
+                                rule.id, err.message, err.position
+                            ),
+                        );
+                    }
+                },
+                JsonPathComparison::Exists { path } => match eval_jsonpath(&doc, path) {
+                    Ok(hits) => {
+                        if hits.is_empty() {
+                            push_violation(
+                                out,
+                                pack_id,
+                                rule,
+                                rec,
+                                format!("Required JSONPath '{path}' was absent."),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        push_violation(
+                            out,
+                            pack_id,
+                            rule,
+                            rec,
+                            format!(
+                                "Malformed JSONPath '{path}' in rule '{}': {} (at position {}).",
+                                rule.id, err.message, err.position
+                            ),
+                        );
+                    }
+                },
             }
         }
     }
+}
+
+enum JsonPathComparison<'a> {
+    NotEquals { path: &'a str, forbidden: &'a str },
+    Equals { path: &'a str, expected: &'a str },
+    Exists { path: &'a str },
+}
+
+fn split_top_level_jsonpath_comparison(param: &str) -> JsonPathComparison<'_> {
+    let bytes = param.as_bytes();
+    let mut depth: usize = 0;
+    let mut in_quote: Option<u8> = None;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' | b'"' => {
+                in_quote = Some(b);
+            }
+            b'[' => {
+                depth += 1;
+            }
+            b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => {
+                return JsonPathComparison::NotEquals {
+                    path: param[..i].trim(),
+                    forbidden: param[i + 2..].trim(),
+                };
+            }
+            b'=' if depth == 0 => {
+                let rhs_start = if bytes.get(i + 1) == Some(&b'=') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                return JsonPathComparison::Equals {
+                    path: param[..i].trim(),
+                    expected: param[rhs_start..].trim(),
+                };
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    JsonPathComparison::Exists { path: param.trim() }
 }
 
 fn json_val_equals_str(v: &Value, expected: &str) -> bool {

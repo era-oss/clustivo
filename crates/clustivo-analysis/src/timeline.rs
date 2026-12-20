@@ -201,7 +201,8 @@ pub fn compact_timeline_entries(
                 && prev.target_name == entry.target_name
                 && prev.kind == entry.kind
                 && prev.summary == entry.summary
-                && (entry.timestamp_epoch_ms - prev.timestamp_epoch_ms).abs() <= window_ms
+                && window_ms >= 0
+                && entry.timestamp_epoch_ms.abs_diff(prev.timestamp_epoch_ms) <= window_ms as u64
         });
         if should_merge {
             if let Some((prev, count)) = compacted.last_mut() {
@@ -250,8 +251,11 @@ pub fn correlate_timeline(
                 && prev.entry.target_name == entry.target_name
                 && prev.entry.kind == entry.kind
                 && prev.entry.summary == entry.summary
-                && (entry.timestamp_epoch_ms - prev.entry.timestamp_epoch_ms).abs()
-                    <= compact_window_ms
+                && compact_window_ms >= 0
+                && entry
+                    .timestamp_epoch_ms
+                    .abs_diff(prev.entry.timestamp_epoch_ms)
+                    <= compact_window_ms as u64
         });
         if merged {
             if let Some(prev) = items.last_mut() {
@@ -264,15 +268,20 @@ pub fn correlate_timeline(
         let mut correlated_change_id = None;
         let mut correlation_note = None;
 
-        if matches!(entry.health, HealthLevel::Warning | HealthLevel::Error) {
+        if matches!(entry.health, HealthLevel::Warning | HealthLevel::Error)
+            && correlation_window_ms >= 0
+        {
+            let corr_window_u64 = correlation_window_ms as u64;
             // Find the most recent change in the same namespace preceding this failure inside window.
             for prev in items.iter().rev() {
-                let delta = entry.timestamp_epoch_ms - prev.entry.timestamp_epoch_ms;
-                if delta > correlation_window_ms {
-                    break;
-                }
-                if delta < 0 {
+                if entry.timestamp_epoch_ms < prev.entry.timestamp_epoch_ms {
                     continue;
+                }
+                let delta = entry
+                    .timestamp_epoch_ms
+                    .abs_diff(prev.entry.timestamp_epoch_ms);
+                if delta > corr_window_u64 {
+                    break;
                 }
                 if prev.entry.namespace == entry.namespace
                     && matches!(

@@ -478,7 +478,12 @@ pub fn scan_upgrade_readiness(
             .summary_json
             .as_ref()
             .and_then(|j| json_str(j, &["status", "nodeInfo", "kubeletVersion"]))
-            .or_else(|| node.extra_columns.get("version").map(String::as_str));
+            .or_else(|| {
+                node.extra_columns
+                    .get("Version")
+                    .or_else(|| node.extra_columns.get("version"))
+                    .map(String::as_str)
+            });
 
         let Some(kubelet_str) = kubelet_raw else {
             continue;

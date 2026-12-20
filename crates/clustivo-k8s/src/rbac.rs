@@ -5,7 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use clustivo_types::{AppError, RbacEffectiveSummary};
+use clustivo_types::{AppError, ErrorKind, RbacEffectiveSummary};
 use k8s_openapi::api::authorization::v1::{
     ResourceAttributes, ResourceRule, SelfSubjectAccessReview, SelfSubjectAccessReviewSpec,
     SelfSubjectRulesReview, SelfSubjectRulesReviewSpec,
@@ -82,9 +82,8 @@ impl RbacEvaluator {
 
         // Fast-path: 1 cluster-scoped SSAR checking `*/*`.
         let is_admin = self
-            .check_access(client, "*", "*", "*", "", None)
-            .await
-            .unwrap_or(false);
+            .check_access_or_forbidden(client, "*", "*", "*", "", None)
+            .await?;
         if is_admin {
             let summary = RbacEffectiveSummary {
                 is_cluster_admin: true,
@@ -100,15 +99,14 @@ impl RbacEvaluator {
             return Ok(summary);
         }
 
-        let target_ns = namespace.unwrap_or("default");
+        let target_ns = namespace.unwrap_or_else(|| client.default_namespace());
         let ssrr_result = run_ssrr(client, target_ns).await;
 
         let summary = match ssrr_result {
             Ok((rules, incomplete)) if !incomplete => {
                 let can_list_namespaces = self
-                    .check_access(client, "list", "", "namespaces", "", None)
-                    .await
-                    .unwrap_or(false);
+                    .check_access_or_forbidden(client, "list", "", "namespaces", "", None)
+                    .await?;
                 let can_read_secrets = rules_allow(&rules, "get", "", "secrets");
                 let can_exec_pods = rules_allow(&rules, "create", "", "pods/exec");
                 let can_port_forward = rules_allow(&rules, "create", "", "pods/portforward");
@@ -145,26 +143,43 @@ impl RbacEvaluator {
             }
             _ => {
                 // Targeted cached SSAR fallback when SSRR is incomplete or unavailable.
+                // Transient transport/503 errors propagate rather than caching a fabricated all-denied summary.
                 let can_list_namespaces = self
-                    .check_access(client, "list", "", "namespaces", "", None)
-                    .await
-                    .unwrap_or(false);
+                    .check_access_or_forbidden(client, "list", "", "namespaces", "", None)
+                    .await?;
                 let can_read_secrets = self
-                    .check_access(client, "get", "", "secrets", "", Some(target_ns))
-                    .await
-                    .unwrap_or(false);
+                    .check_access_or_forbidden(client, "get", "", "secrets", "", Some(target_ns))
+                    .await?;
                 let can_exec_pods = self
-                    .check_access(client, "create", "", "pods", "exec", Some(target_ns))
-                    .await
-                    .unwrap_or(false);
+                    .check_access_or_forbidden(
+                        client,
+                        "create",
+                        "",
+                        "pods",
+                        "exec",
+                        Some(target_ns),
+                    )
+                    .await?;
                 let can_port_forward = self
-                    .check_access(client, "create", "", "pods", "portforward", Some(target_ns))
-                    .await
-                    .unwrap_or(false);
+                    .check_access_or_forbidden(
+                        client,
+                        "create",
+                        "",
+                        "pods",
+                        "portforward",
+                        Some(target_ns),
+                    )
+                    .await?;
                 let can_mutate_workloads = self
-                    .check_access(client, "patch", "apps", "deployments", "", Some(target_ns))
-                    .await
-                    .unwrap_or(false);
+                    .check_access_or_forbidden(
+                        client,
+                        "patch",
+                        "apps",
+                        "deployments",
+                        "",
+                        Some(target_ns),
+                    )
+                    .await?;
 
                 let mut denied = Vec::new();
                 if !can_list_namespaces {
@@ -198,6 +213,25 @@ impl RbacEvaluator {
 
         self.put_cached_summary(cache_key, summary.clone());
         Ok(summary)
+    }
+
+    async fn check_access_or_forbidden(
+        &self,
+        client: &Client,
+        verb: &str,
+        group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: Option<&str>,
+    ) -> Result<bool, AppError> {
+        match self
+            .check_access(client, verb, group, resource, subresource, namespace)
+            .await
+        {
+            Ok(allowed) => Ok(allowed),
+            Err(err) if err.kind == ErrorKind::Forbidden => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 
     /// Runs (or serves from the 60s LRU cache) a targeted `SelfSubjectAccessReview`.
@@ -333,15 +367,27 @@ async fn run_ssrr(client: &Client, namespace: &str) -> Result<(Vec<ResourceRule>
 #[must_use]
 pub fn rules_allow(rules: &[ResourceRule], verb: &str, group: &str, resource: &str) -> bool {
     rules.iter().any(|rule| {
+        if rule
+            .resource_names
+            .as_ref()
+            .is_some_and(|names| !names.is_empty())
+        {
+            return false;
+        }
         let verb_match = rule.verbs.iter().any(|v| v == "*" || v == verb);
         let group_match = rule
             .api_groups
             .as_ref()
             .is_some_and(|groups| groups.iter().any(|g| g == "*" || g == group));
-        let resource_match = rule
-            .resources
-            .as_ref()
-            .is_some_and(|resources| resources.iter().any(|r| r == "*" || r == resource));
+        let resource_match = rule.resources.as_ref().is_some_and(|resources| {
+            resources.iter().any(|r| {
+                r == "*"
+                    || r == resource
+                    || resource
+                        .split_once('/')
+                        .is_some_and(|(parent, _)| r == &format!("{parent}/*"))
+            })
+        });
         verb_match && group_match && resource_match
     })
 }
@@ -370,5 +416,70 @@ mod tests {
         assert!(rules_allow(&rules, "create", "", "pods/exec"));
         assert!(!rules_allow(&rules, "get", "", "secrets"));
         assert!(rules_allow(&rules, "patch", "apps", "deployments"));
+    }
+
+    #[test]
+    fn rules_allow_rejects_resource_names_and_matches_wildcard_subresources() {
+        // DOM-15: rules scoped to specific resourceNames must not grant namespace-wide capability.
+        let restricted = vec![ResourceRule {
+            api_groups: Some(vec!["".to_owned()]),
+            resources: Some(vec!["secrets".to_owned()]),
+            verbs: vec!["get".to_owned()],
+            resource_names: Some(vec!["only-one".to_owned()]),
+        }];
+        assert!(!rules_allow(&restricted, "get", "", "secrets"));
+
+        // DOM-15: wildcard subresource `pods/*` authorizes `pods/exec` and `pods/portforward`.
+        let subresource_wildcard = vec![ResourceRule {
+            api_groups: Some(vec!["".to_owned()]),
+            resources: Some(vec!["pods/*".to_owned()]),
+            verbs: vec!["create".to_owned()],
+            resource_names: None,
+        }];
+        assert!(rules_allow(
+            &subresource_wildcard,
+            "create",
+            "",
+            "pods/exec"
+        ));
+        assert!(rules_allow(
+            &subresource_wildcard,
+            "create",
+            "",
+            "pods/portforward"
+        ));
+        assert!(!rules_allow(&subresource_wildcard, "create", "", "pods"));
+    }
+
+    #[tokio::test]
+    async fn evaluate_effective_does_not_cache_transient_503_errors() {
+        // DOM-15: transient HTTP 503 must return Err and NOT cache an all-denied summary.
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+        let evaluator = RbacEvaluator::default();
+
+        server.set_path_status_override(
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            Some(503),
+        );
+        let err = evaluator
+            .evaluate_effective(&client, Some("default"))
+            .await
+            .expect_err("HTTP 503 must fail instead of fabricating all-denied summary");
+        assert_ne!(err.kind, ErrorKind::Forbidden);
+
+        // Once 503 clears, subsequent evaluation succeeds (not stuck on cached denied summary).
+        server.set_path_status_override(
+            "/apis/authorization.k8s.io/v1/selfsubjectaccessreviews",
+            None,
+        );
+        let ok = evaluator
+            .evaluate_effective(&client, Some("default"))
+            .await
+            .unwrap();
+        assert!(ok.is_cluster_admin);
+        server.shutdown();
     }
 }

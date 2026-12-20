@@ -186,6 +186,12 @@ pub fn generate_rightsizing_patch_yaml(
         (None, None) => String::new(),
     };
 
+    if target_kind == "Job" {
+        return format!(
+            "# Job '{target_name}' in namespace '{namespace}' has an immutable spec.template.\n# Update the owning CronJob or recreate the Job with container '{container_name}' requests cpu: \"{cpu_req_str}\", memory: \"{mem_req_str}\".\n"
+        );
+    }
+
     if target_kind == "Pod" {
         let pod_limits = limits_block.replace("\n          ", "\n      ");
         return format!(
@@ -246,10 +252,20 @@ pub fn resolve_pod_owner_workload<'a>(
                     Some(deploy),
                 );
             }
-        } else if matches!(
-            kind.as_str(),
-            "Deployment" | "StatefulSet" | "DaemonSet" | "Job"
-        ) {
+        } else if kind == "Job" {
+            if let Some(job) = find_rec("Job", name) {
+                for (_, job_owner_kind, job_owner_name) in owner_ref_tuples(job) {
+                    if job_owner_kind == "CronJob" {
+                        let cj = find_rec("CronJob", &job_owner_name);
+                        let replicas = cj.and_then(extract_desired_replicas);
+                        return (job_owner_kind, job_owner_name, replicas, cj);
+                    }
+                }
+                let replicas = extract_desired_replicas(job);
+                return (kind.clone(), name.clone(), replicas, Some(job));
+            }
+            return (kind.clone(), name.clone(), None, None);
+        } else if matches!(kind.as_str(), "Deployment" | "StatefulSet" | "DaemonSet") {
             let rec = find_rec(kind, name);
             let replicas = rec.and_then(extract_desired_replicas);
             return (kind.clone(), name.clone(), replicas, rec);
@@ -286,7 +302,9 @@ pub fn assess_workload_reliability(
             continue;
         }
         pdb_protected = true;
-        pdb_name = Some(pdb.key.name.clone());
+        if pdb_name.is_none() {
+            pdb_name = Some(pdb.key.name.clone());
+        }
         if let Some(j) = pdb.summary_json.as_ref() {
             let disruptions = json_i64(j, &["status", "disruptionsAllowed"]);
             let max_unavail_zero = match json_at(j, &["spec", "maxUnavailable"]) {
@@ -303,9 +321,9 @@ pub fn assess_workload_reliability(
             };
             if disruptions == Some(0) || max_unavail_zero || min_avail_full {
                 pdb_blocks_disruption = true;
+                pdb_name = Some(pdb.key.name.clone());
             }
         }
-        break;
     }
 
     let has_pod_anti_affinity = pod

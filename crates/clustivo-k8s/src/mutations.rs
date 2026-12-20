@@ -6,6 +6,7 @@
 //! and opt-in path-sanitized container file listing/reading.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clustivo_types::{
@@ -16,6 +17,7 @@ pub use clustivo_types::{DrainOptions, DrainReport};
 use http::Request;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
+use kube::Resource;
 use kube::api::{
     Api, DeleteParams, DynamicObject, EvictParams, ListParams, Patch, PatchParams, PostParams,
 };
@@ -124,6 +126,26 @@ pub fn sort_manifests_by_dependency(docs: Vec<Value>) -> Vec<Value> {
     indexed.into_iter().map(|(_, _, doc)| doc).collect()
 }
 
+fn expand_list_documents(docs: Vec<Value>) -> Vec<Value> {
+    let mut expanded = Vec::with_capacity(docs.len());
+    for doc in docs {
+        let is_list = doc
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|k| k == "List" || k.ends_with("List"));
+        if is_list && let Some(items) = doc.get("items").and_then(Value::as_array) {
+            for item in items {
+                if !item.is_null() {
+                    expanded.push(item.clone());
+                }
+            }
+            continue;
+        }
+        expanded.push(doc);
+    }
+    expanded
+}
+
 /// Applies one or more YAML Kubernetes manifests in dependency order via Server-Side Apply
 /// (`Patch::Apply`), supporting server-side dry-run (`dryRun=All`) and optional conflict forcing.
 pub async fn apply_yaml(
@@ -133,7 +155,7 @@ pub async fn apply_yaml(
     dry_run: bool,
     force_conflicts: bool,
 ) -> Result<ApplyOutcome, AppError> {
-    let docs = sort_manifests_by_dependency(parse_yaml_documents(yaml)?);
+    let docs = sort_manifests_by_dependency(expand_list_documents(parse_yaml_documents(yaml)?));
     let mut applied_objects = Vec::with_capacity(docs.len());
     let mut rendered_docs = Vec::with_capacity(docs.len());
     let mut warnings = Vec::new();
@@ -340,12 +362,16 @@ pub async fn rollout_rollback(
         .await
         .map_err(|err| map_kube_error(&format!("list replicasets in {ns}"), &err))?;
 
-    let mut owned_revs: Vec<(u32, DynamicObject)> = Vec::new();
+    let mut owned_revs: Vec<(u64, DynamicObject)> = Vec::new();
     for rs in rs_list.items {
         let is_owned = rs.metadata.owner_references.as_ref().is_some_and(|refs| {
             refs.iter().any(|owner| {
                 owner.kind == "Deployment"
-                    && (owner.name == key.name || deploy_uid.is_some_and(|uid| owner.uid == uid))
+                    && owner.controller.unwrap_or(true)
+                    && match deploy_uid {
+                        Some(uid) if !uid.is_empty() => owner.uid == uid,
+                        _ => owner.name == key.name,
+                    }
             })
         });
         if !is_owned {
@@ -356,17 +382,18 @@ pub async fn rollout_rollback(
             .annotations
             .as_ref()
             .and_then(|a| a.get("deployment.kubernetes.io/revision"))
-            .and_then(|v| v.parse::<u32>().ok());
+            .and_then(|v| v.parse::<u64>().ok());
         if let Some(r) = rev {
             owned_revs.push((r, rs));
         }
     }
     owned_revs.sort_by_key(|(rev, _)| *rev);
 
-    let (target_rev, target_rs) = match to_revision {
+    // Treat `Some(0)` identically to `None` ("previous revision"), matching `kubectl rollout undo`.
+    let (target_rev, target_rs) = match to_revision.filter(|&r| r > 0) {
         Some(requested) => owned_revs
             .into_iter()
-            .find(|(rev, _)| *rev == requested)
+            .find(|(rev, _)| *rev == u64::from(requested))
             .ok_or_else(|| {
                 AppError::not_found(format!(
                     "Deployment `{ns}/{}` has no ReplicaSet for revision {requested}",
@@ -401,27 +428,50 @@ pub async fn rollout_rollback(
         labels.remove("pod-template-hash");
     }
 
-    let patch = json!({
-        "metadata": {
-            "annotations": {
-                "kubernetes.io/change-cause": format!("Rolled back to revision {target_rev} via Clustivo")
-            }
-        },
-        "spec": {
-            "template": template
-        }
-    });
-    deploy_api
-        .patch(&key.name, &PatchParams::default(), &Patch::Merge(&patch))
-        .await
-        .map_err(|err| {
-            map_kube_error(
-                &format!("rollout rollback {}", key.display_qualified()),
-                &err,
-            )
-        })?;
+    // Use RFC 6902 JSON Patch (`application/json-patch+json`) to replace `/spec/template`
+    // wholesale so fields introduced by newer revisions (e.g. broken nodeSelector/annotations)
+    // are genuinely removed rather than preserved by RFC 7396 merge semantics.
+    let mut ops = Vec::with_capacity(3);
+    if deploy.metadata.annotations.is_none() {
+        ops.push(json!({
+            "op": "add",
+            "path": "/metadata/annotations",
+            "value": {}
+        }));
+    }
+    ops.push(json!({
+        "op": "add",
+        "path": "/metadata/annotations/kubernetes.io~1change-cause",
+        "value": format!("Rolled back to revision {target_rev} via Clustivo")
+    }));
+    ops.push(json!({
+        "op": "replace",
+        "path": "/spec/template",
+        "value": template
+    }));
 
-    Ok(target_rev)
+    let (deploy_ar, _) = discovery.api_resource_for(&key.kind);
+    let url = format!(
+        "{}/{}",
+        DynamicObject::url_path(&deploy_ar, Some(ns)),
+        key.name
+    );
+    let patch_body = serde_json::to_vec(&ops)?;
+    let req = Request::builder()
+        .method("PATCH")
+        .uri(&url)
+        .header(http::header::CONTENT_TYPE, "application/json-patch+json")
+        .body(patch_body)
+        .map_err(|err| AppError::internal(format!("failed building JSON patch request: {err}")))?;
+
+    client.request::<DynamicObject>(req).await.map_err(|err| {
+        map_kube_error(
+            &format!("rollout rollback {}", key.display_qualified()),
+            &err,
+        )
+    })?;
+
+    Ok(u32::try_from(target_rev).unwrap_or(u32::MAX))
 }
 
 /// Creates a manual `batch/v1` `Job` from a `CronJob`'s `spec.jobTemplate`, preserving labels,
@@ -484,35 +534,31 @@ pub async fn trigger_cronjob(
         }
     }
 
-    let suffix = now_epoch_ms().unsigned_abs() % 1_000_000;
-    let prefix: String = key
-        .name
-        .chars()
-        .take(45)
-        .collect::<String>()
-        .trim_end_matches('-')
-        .to_owned();
-    let job_name = format!("{prefix}-manual-{suffix:06}");
+    let job_name = build_manual_cronjob_name(&key.name);
 
-    let cj_uid = cj.metadata.uid.clone().unwrap_or_else(|| key.uid.0.clone());
-
-    let job_val = json!({
-        "apiVersion": "batch/v1",
-        "kind": "Job",
-        "metadata": {
-            "name": job_name,
-            "namespace": ns,
-            "labels": Value::Object(labels),
-            "annotations": Value::Object(annotations),
-            "ownerReferences": [{
+    let mut metadata = Map::new();
+    metadata.insert("name".to_owned(), Value::String(job_name.clone()));
+    metadata.insert("namespace".to_owned(), Value::String(ns.to_owned()));
+    metadata.insert("labels".to_owned(), Value::Object(labels));
+    metadata.insert("annotations".to_owned(), Value::Object(annotations));
+    if let Some(cj_uid) = cj.metadata.uid.as_deref().filter(|u| !u.is_empty()) {
+        metadata.insert(
+            "ownerReferences".to_owned(),
+            json!([{
                 "apiVersion": "batch/v1",
                 "kind": "CronJob",
                 "name": key.name,
                 "uid": cj_uid,
                 "controller": true,
                 "blockOwnerDeletion": true
-            }]
-        },
+            }]),
+        );
+    }
+
+    let job_val = json!({
+        "apiVersion": "batch/v1",
+        "kind": "Job",
+        "metadata": Value::Object(metadata),
         "spec": job_spec
     });
     let job_obj: DynamicObject = serde_json::from_value(job_val)?;
@@ -924,17 +970,35 @@ pub async fn uncordon_node(
     set_node_unschedulable(client, discovery, node_name, false).await
 }
 
-/// Safely drains a Node using PDB-aware Kubernetes `Eviction` (`pods/<name>/eviction`).
-/// Mirror pods and DaemonSet-owned pods (when `options.ignore_daemonsets` is true) are skipped;
-/// pods using `emptyDir` fail validation unless `options.delete_emptydir_data` is enabled;
-/// HTTP `429 TooManyRequests` responses from active PodDisruptionBudgets are recorded in
-/// [`DrainReport::pdb_blocked_pods`] rather than force-deleting the pod.
-/// When `options.dry_run` is `true`, computes reliability risks without cordoning or evicting.
+/// Safely drains a Node using two-phase preflight validation + PDB-aware Kubernetes `Eviction`.
+///
+/// Phase 1 validates ALL pods on the node before cordoning or evicting anything:
+/// - Mirror pods and already-terminated (`Succeeded`/`Failed`) pods are skipped cleanly.
+/// - DaemonSet pods fail preflight unless `options.ignore_daemonsets` is true.
+/// - Pods with `emptyDir` volumes fail preflight unless `options.delete_emptydir_data` is true.
+/// - Unmanaged standalone pods (no `ownerReferences`) are rejected unless forced via
+///   [`drain_node_with_force`].
+///
+/// Phase 2 cordons the node (when `!dry_run && cordon_first`) and issues Kubernetes `Eviction`
+/// requests (using `dryRun=All` when `options.dry_run` is `true` so PDB blocks are surfaced in
+/// [`DrainReport::pdb_blocked_pods`] without deleting pods).
 pub async fn drain_node(
     client: &Client,
     discovery: &DiscoveryCache,
     node_name: &str,
     options: &DrainOptions,
+) -> Result<DrainReport, AppError> {
+    drain_node_with_force(client, discovery, node_name, options, false).await
+}
+
+/// Same as [`drain_node`], with an explicit `force` toggle allowing eviction of unmanaged
+/// standalone pods (matching `kubectl drain --force`).
+pub async fn drain_node_with_force(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    node_name: &str,
+    options: &DrainOptions,
+    force: bool,
 ) -> Result<DrainReport, AppError> {
     let mut report = DrainReport {
         node_name: node_name.to_owned(),
@@ -942,17 +1006,16 @@ pub async fn drain_node(
         ..DrainReport::default()
     };
 
-    if options.cordon_first && !options.dry_run {
-        cordon_node(client, discovery, node_name).await?;
-        report.cordoned = true;
-    }
-
     let all_pods: Api<Pod> = Api::all(client.clone());
     let lp = ListParams::default().fields(&format!("spec.nodeName={node_name}"));
     let pod_list = all_pods
         .list(&lp)
         .await
         .map_err(|err| map_kube_error(&format!("list pods on node/{node_name}"), &err))?;
+
+    // Phase 1: Preflight validation across ALL pods on the node BEFORE cordoning or evicting.
+    let mut blockers: Vec<String> = Vec::new();
+    let mut evict_candidates: Vec<(String, String, String)> = Vec::new();
 
     for pod in pod_list.items {
         let pod_name = pod.metadata.name.clone().unwrap_or_default();
@@ -974,7 +1037,18 @@ pub async fn drain_node(
             continue;
         }
 
-        // Skip DaemonSet pods when requested.
+        // Skip already-terminated Succeeded/Failed pods (e.g. completed Jobs with emptyDir).
+        let is_terminated = pod
+            .status
+            .as_ref()
+            .and_then(|s| s.phase.as_deref())
+            .is_some_and(|p| p == "Succeeded" || p == "Failed");
+        if is_terminated {
+            report.skipped_pods.push(qualified);
+            continue;
+        }
+
+        // DaemonSet pods.
         let is_daemonset = pod
             .metadata
             .owner_references
@@ -985,9 +1059,22 @@ pub async fn drain_node(
                 report.skipped_pods.push(qualified);
                 continue;
             }
-            return Err(AppError::validation(format!(
-                "cannot drain node `{node_name}`: pod `{qualified}` is managed by a DaemonSet (enable ignore_daemonsets)"
-            )));
+            if options.dry_run {
+                report.risks.push(DrainPdbRisk {
+                    pod_name: pod_name.clone(),
+                    namespace: pod_ns.clone(),
+                    pdb_name: None,
+                    is_single_replica: false,
+                    reason: "DaemonSet-managed pod blocks drain (enable ignore_daemonsets)"
+                        .to_owned(),
+                });
+                report.skipped_pods.push(qualified);
+            } else {
+                blockers.push(format!(
+                    "pod `{qualified}` is managed by a DaemonSet (enable ignore_daemonsets)"
+                ));
+            }
+            continue;
         }
 
         // Guard emptyDir local data unless explicitly allowed.
@@ -996,23 +1083,26 @@ pub async fn drain_node(
             .as_ref()
             .and_then(|s| s.volumes.as_ref())
             .is_some_and(|vols| vols.iter().any(|v| v.empty_dir.is_some()));
+        let mut pod_blocked = false;
         if has_emptydir && !options.delete_emptydir_data {
+            report.risks.push(DrainPdbRisk {
+                pod_name: pod_name.clone(),
+                namespace: pod_ns.clone(),
+                pdb_name: None,
+                is_single_replica: false,
+                reason: "Pod uses emptyDir local storage".to_owned(),
+            });
             if options.dry_run {
-                report.risks.push(DrainPdbRisk {
-                    pod_name: pod_name.clone(),
-                    namespace: pod_ns.clone(),
-                    pdb_name: None,
-                    is_single_replica: false,
-                    reason: "Pod uses emptyDir local storage".to_owned(),
-                });
-                report.skipped_pods.push(qualified);
-                continue;
+                report.skipped_pods.push(qualified.clone());
+            } else {
+                blockers.push(format!(
+                    "pod `{qualified}` uses emptyDir local storage (enable delete_emptydir_data)"
+                ));
             }
-            return Err(AppError::validation(format!(
-                "cannot drain node `{node_name}`: pod `{qualified}` uses emptyDir local storage (enable delete_emptydir_data)"
-            )));
+            pod_blocked = true;
         }
 
+        // Guard unmanaged standalone pods unless forced.
         let is_standalone = pod
             .metadata
             .owner_references
@@ -1027,27 +1117,60 @@ pub async fn drain_node(
                 reason: "Standalone pod without controller ownerReference will not be recreated"
                     .to_owned(),
             });
+            if !force {
+                if options.dry_run {
+                    if !pod_blocked {
+                        report.skipped_pods.push(qualified.clone());
+                    }
+                } else {
+                    blockers.push(format!(
+                        "pod `{qualified}` is not managed by a controller (requires force)"
+                    ));
+                }
+                pod_blocked = true;
+            }
         }
 
-        if options.dry_run {
-            report.evicted_pods.push(qualified);
-            continue;
+        if !pod_blocked {
+            evict_candidates.push((pod_ns, pod_name, qualified));
         }
+    }
 
+    if !options.dry_run && !blockers.is_empty() {
+        return Err(AppError::validation(format!(
+            "cannot drain node `{node_name}`: {}",
+            blockers.join("; ")
+        )));
+    }
+
+    // Phase 2: Execution — cordon only after preflight succeeds, then evict (or dry-run evict).
+    if options.cordon_first && !options.dry_run {
+        cordon_node(client, discovery, node_name).await?;
+        report.cordoned = true;
+    }
+
+    for (pod_ns, pod_name, qualified) in evict_candidates {
         let ns_pods: Api<Pod> = Api::namespaced(client.clone(), &pod_ns);
         let mut dp = DeleteParams::default();
         if let Some(grace) = options.grace_period_seconds {
             dp.grace_period_seconds = Some(u32::try_from(grace.max(0)).unwrap_or(0));
         }
+        if options.dry_run {
+            dp.dry_run = true;
+        }
+        let mut post_params = PostParams::default();
+        if options.dry_run {
+            post_params.dry_run = true;
+        }
         let ep = EvictParams {
             delete_options: Some(dp),
-            post_options: PostParams::default(),
+            post_options: post_params,
         };
 
         match ns_pods.evict(&pod_name, &ep).await {
             Ok(_) => report.evicted_pods.push(qualified),
             Err(kube::Error::Api(status)) if status.code == 429 => {
-                // PodDisruptionBudget blocked this eviction.
+                // PodDisruptionBudget blocked this eviction (both live and dry-run).
                 report.pdb_blocked_pods.push(qualified);
                 report.risks.push(DrainPdbRisk {
                     pod_name,
@@ -1079,7 +1202,7 @@ pub async fn delete_resource(
 ) -> Result<(), AppError> {
     let api = dynamic_api_for_key(client, discovery, key)?;
     let dp = if force {
-        DeleteParams::foreground().grace_period(0)
+        DeleteParams::background().grace_period(0)
     } else {
         DeleteParams::default()
     };
@@ -1609,6 +1732,31 @@ fn dynamic_api_for_key(
     }
 }
 
+static MANUAL_JOB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn build_manual_cronjob_name(cronjob_name: &str) -> String {
+    let seq = MANUAL_JOB_SEQ.fetch_add(1, Ordering::Relaxed) % 1_000;
+    let ts = now_epoch_ms().unsigned_abs() % 1_000_000;
+    let suffix = (ts.wrapping_mul(1_000).wrapping_add(seq)) % 1_000_000;
+    let prefix: String = cronjob_name
+        .chars()
+        .take(45)
+        .collect::<String>()
+        .trim_matches(|c: char| c == '-' || c == '.')
+        .to_owned();
+    let safe_prefix = if prefix.is_empty()
+        || !prefix
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+    {
+        "cronjob".to_owned()
+    } else {
+        prefix
+    };
+    format!("{safe_prefix}-manual-{suffix:06}")
+}
+
 fn resolve_manifest_api_resource(
     discovery: &DiscoveryCache,
     api_version: &str,
@@ -1632,6 +1780,29 @@ fn resolve_manifest_api_resource(
             | "PriorityClass"
             | "CustomResourceDefinition"
             | "GatewayClass"
+            | "ValidatingWebhookConfiguration"
+            | "MutatingWebhookConfiguration"
+            | "ValidatingAdmissionPolicy"
+            | "ValidatingAdmissionPolicyBinding"
+            | "RuntimeClass"
+            | "VolumeAttachment"
+            | "CSIDriver"
+            | "CSINode"
+            | "DeviceClass"
+            | "ResourceSlice"
+            | "APIService"
+            | "CertificateSigningRequest"
+            | "FlowSchema"
+            | "PriorityLevelConfiguration"
+            | "VolumeSnapshotClass"
+            | "ComponentStatus"
+            | "SelfSubjectAccessReview"
+            | "SelfSubjectRulesReview"
+            | "SubjectAccessReview"
+            | "TokenReview"
+            | "ClusterTrustBundle"
+            | "IPAddress"
+            | "ServiceCIDR"
     );
     (ar, !cluster_scoped)
 }
@@ -1836,5 +2007,388 @@ lrwxrwxrwx 1 root root   11 Jan 10 12:02 current -> nginx.conf
         );
 
         stall_task.abort();
+    }
+
+    #[test]
+    fn dom26_manual_cronjob_name_and_cluster_scoped_fallback() {
+        // DOM-26: dotted 52-char CronJob name must produce valid RFC 1123 name <= 63 chars
+        // with no `.-` sequence.
+        let dotted = format!("{}.backup", "a".repeat(44));
+        let name = build_manual_cronjob_name(&dotted);
+        assert!(name.len() <= 63, "name too long: {name}");
+        assert!(
+            !name.contains(".-"),
+            "invalid RFC 1123 sequence '.-' in {name}"
+        );
+        assert!(name.chars().next().unwrap().is_ascii_alphanumeric());
+        assert!(name.chars().last().unwrap().is_ascii_alphanumeric());
+
+        // Expanded cluster-scoped fallback table.
+        let empty_disc = DiscoveryCache::new();
+        let (_, vwc_ns) = resolve_manifest_api_resource(
+            &empty_disc,
+            "admissionregistration.k8s.io/v1",
+            "ValidatingWebhookConfiguration",
+        );
+        assert!(!vwc_ns);
+        let (_, rc_ns) =
+            resolve_manifest_api_resource(&empty_disc, "node.k8s.io/v1", "RuntimeClass");
+        assert!(!rc_ns);
+    }
+
+    #[tokio::test]
+    async fn dom04_drain_node_preflight_terminated_jobs_standalone_and_dry_run_pdbs() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+        let discovery = DiscoveryCache::new();
+        discovery.refresh(&client).await.unwrap();
+
+        // Add a DaemonSet pod, a normal owned pod, and an emptyDir pod on worker-1.
+        server.upsert_object(
+            "/api/v1/pods",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "scratch-pod",
+                    "namespace": "default",
+                    "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "rs-1", "uid": "uid-rs-1", "controller": true }]
+                },
+                "spec": {
+                    "nodeName": "worker-1",
+                    "volumes": [{ "name": "tmp", "emptyDir": {} }],
+                    "containers": [{ "name": "app", "image": "busybox" }]
+                },
+                "status": { "phase": "Running" }
+            }),
+        );
+
+        // (a) Preflight failure on emptyDir MUST NOT cordon node or evict web-0.
+        let err = drain_node(&client, &discovery, "worker-1", &DrainOptions::default())
+            .await
+            .expect_err("drain must fail preflight on emptyDir pod");
+        assert_eq!(err.kind, ErrorKind::Validation);
+        let node = server.get_object("/api/v1/nodes", "", "worker-1").unwrap();
+        assert_eq!(
+            node.pointer("/spec/unschedulable").and_then(Value::as_bool),
+            Some(false),
+            "node must remain uncordoned after preflight failure"
+        );
+        assert!(
+            server
+                .get_object("/api/v1/pods", "default", "web-0")
+                .is_some(),
+            "web-0 must NOT be evicted when preflight fails"
+        );
+
+        // Remove running emptyDir pod; add Succeeded Job pod with emptyDir -> must NOT block!
+        server.delete_object("/api/v1/pods", "default", "scratch-pod");
+        server.upsert_object(
+            "/api/v1/pods",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "done-job-pod",
+                    "namespace": "default",
+                    "ownerReferences": [{ "apiVersion": "batch/v1", "kind": "Job", "name": "done-job", "uid": "uid-job-1", "controller": true }]
+                },
+                "spec": {
+                    "nodeName": "worker-1",
+                    "volumes": [{ "name": "tmp", "emptyDir": {} }],
+                    "containers": [{ "name": "job", "image": "busybox" }]
+                },
+                "status": { "phase": "Succeeded" }
+            }),
+        );
+
+        // (b) Dry-run evaluates PDBs accurately without cordoning or deleting pods!
+        server.mark_pdb_protected("default", "web-0");
+        let dry_opts = DrainOptions {
+            dry_run: true,
+            ..DrainOptions::default()
+        };
+        let dry_report = drain_node(&client, &discovery, "worker-1", &dry_opts)
+            .await
+            .unwrap();
+        assert!(!dry_report.cordoned);
+        assert!(
+            dry_report
+                .skipped_pods
+                .contains(&"default/done-job-pod".to_owned())
+        );
+        assert!(
+            dry_report
+                .pdb_blocked_pods
+                .contains(&"default/web-0".to_owned()),
+            "dry-run must report PDB-blocked pods"
+        );
+
+        // (c) Standalone unmanaged pod is rejected unless force == true!
+        server.upsert_object(
+            "/api/v1/pods",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "orphan-pod", "namespace": "default" },
+                "spec": { "nodeName": "worker-1", "containers": [{ "name": "sh", "image": "busybox" }] },
+                "status": { "phase": "Running" }
+            }),
+        );
+        let standalone_err = drain_node(&client, &discovery, "worker-1", &DrainOptions::default())
+            .await
+            .expect_err("standalone unmanaged pod must be rejected without force");
+        assert!(standalone_err.message.contains("orphan-pod"));
+        assert!(
+            server
+                .get_object("/api/v1/pods", "default", "orphan-pod")
+                .is_some()
+        );
+
+        // With force == true, drain succeeds and evicts orphan-pod while skipping done-job-pod.
+        let forced = drain_node_with_force(
+            &client,
+            &discovery,
+            "worker-1",
+            &DrainOptions::default(),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(forced.cordoned);
+        assert!(
+            forced
+                .evicted_pods
+                .contains(&"default/orphan-pod".to_owned())
+        );
+        assert!(
+            forced
+                .skipped_pods
+                .contains(&"default/done-job-pod".to_owned())
+        );
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dom05_rollout_rollback_uses_rfc6902_patch_removing_rev2_fields() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+        let discovery = DiscoveryCache::new();
+        discovery.refresh(&client).await.unwrap();
+
+        // Seed a fresh Deployment/rollback-app at Revision 2 with broken nodeSelector and bad annotation.
+        server.upsert_object(
+            "/apis/apps/v1/deployments",
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "Deployment",
+                "metadata": {
+                    "name": "rollback-app",
+                    "namespace": "default",
+                    "uid": "uid-deploy-rollback"
+                },
+                "spec": {
+                    "replicas": 2,
+                    "selector": { "matchLabels": { "app": "rollback-app" } },
+                    "template": {
+                        "metadata": {
+                            "labels": { "app": "rollback-app" },
+                            "annotations": { "broken.example.io/flag": "bad-v2" }
+                        },
+                        "spec": {
+                            "nodeSelector": { "bad": "true" },
+                            "containers": [{ "name": "nginx", "image": "nginx:1.28-broken" }]
+                        }
+                    }
+                }
+            }),
+        );
+        // Orphaned ReplicaSet from a deleted Deployment with the same name but different UID (must be ignored!).
+        server.upsert_object(
+            "/apis/apps/v1/replicasets",
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "rollback-app-orphan-rs",
+                    "namespace": "default",
+                    "annotations": { "deployment.kubernetes.io/revision": "99" },
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "rollback-app",
+                        "uid": "uid-deleted-old-deploy",
+                        "controller": true
+                    }]
+                },
+                "spec": {
+                    "template": {
+                        "metadata": { "labels": { "app": "rollback-app" } },
+                        "spec": { "containers": [{ "name": "nginx", "image": "nginx:stale-orphan" }] }
+                    }
+                }
+            }),
+        );
+        // Revision 1 ReplicaSet (clean template without nodeSelector or broken annotation).
+        server.upsert_object(
+            "/apis/apps/v1/replicasets",
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "rollback-app-rs-1",
+                    "namespace": "default",
+                    "annotations": { "deployment.kubernetes.io/revision": "1" },
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "rollback-app",
+                        "uid": "uid-deploy-rollback",
+                        "controller": true
+                    }]
+                },
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "labels": { "app": "rollback-app", "pod-template-hash": "abc123" }
+                        },
+                        "spec": {
+                            "containers": [{ "name": "nginx", "image": "nginx:1.27" }]
+                        }
+                    }
+                }
+            }),
+        );
+        // Revision 2 ReplicaSet.
+        server.upsert_object(
+            "/apis/apps/v1/replicasets",
+            json!({
+                "apiVersion": "apps/v1",
+                "kind": "ReplicaSet",
+                "metadata": {
+                    "name": "rollback-app-rs-2",
+                    "namespace": "default",
+                    "annotations": { "deployment.kubernetes.io/revision": "2" },
+                    "ownerReferences": [{
+                        "apiVersion": "apps/v1",
+                        "kind": "Deployment",
+                        "name": "rollback-app",
+                        "uid": "uid-deploy-rollback",
+                        "controller": true
+                    }]
+                },
+                "spec": {
+                    "template": {
+                        "metadata": {
+                            "labels": { "app": "rollback-app", "pod-template-hash": "def456" },
+                            "annotations": { "broken.example.io/flag": "bad-v2" }
+                        },
+                        "spec": {
+                            "nodeSelector": { "bad": "true" },
+                            "containers": [{ "name": "nginx", "image": "nginx:1.28-broken" }]
+                        }
+                    }
+                }
+            }),
+        );
+
+        let deploy_key = ObjectKey {
+            cluster_id: clustivo_types::ClusterId::from("test"),
+            kind: ResourceKindRef {
+                group: "apps".to_owned(),
+                version: "v1".to_owned(),
+                kind: "Deployment".to_owned(),
+                plural: "deployments".to_owned(),
+                namespaced: true,
+                ..ResourceKindRef::default()
+            },
+            namespace: Some("default".to_owned()),
+            name: "rollback-app".to_owned(),
+            uid: clustivo_types::ResourceUid::new("uid-deploy-rollback"),
+        };
+
+        // `Some(0)` must roll back to previous revision (rev 1) identically to `None`.
+        let rev = rollout_rollback(&client, &discovery, &deploy_key, Some(0))
+            .await
+            .unwrap();
+        assert_eq!(rev, 1);
+
+        let patched = server
+            .get_object("/apis/apps/v1/deployments", "default", "rollback-app")
+            .unwrap();
+        assert!(
+            patched
+                .pointer("/spec/template/spec/nodeSelector")
+                .is_none(),
+            "rev 2 nodeSelector MUST be completely removed by RFC 6902 replace"
+        );
+        assert!(
+            patched
+                .pointer("/spec/template/metadata/annotations/broken.example.io~1flag")
+                .is_none(),
+            "rev 2 broken annotation MUST be completely removed by RFC 6902 replace"
+        );
+        assert_eq!(
+            patched
+                .pointer("/spec/template/spec/containers/0/image")
+                .and_then(Value::as_str),
+            Some("nginx:1.27")
+        );
+        assert!(
+            patched
+                .pointer("/metadata/annotations/kubernetes.io~1change-cause")
+                .and_then(Value::as_str)
+                .is_some_and(|s| s.contains("revision 1"))
+        );
+        server.shutdown();
+    }
+
+    #[tokio::test]
+    async fn dom26_apply_yaml_unpacks_v1_list_documents() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+        let discovery = DiscoveryCache::new();
+        discovery.refresh(&client).await.unwrap();
+
+        let list_yaml = r#"
+apiVersion: v1
+kind: List
+items:
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: cm-from-list-a
+      namespace: default
+    data:
+      k: "v1"
+  - apiVersion: v1
+    kind: ConfigMap
+    metadata:
+      name: cm-from-list-b
+      namespace: default
+    data:
+      k: "v2"
+"#;
+        let outcome = apply_yaml(&client, &discovery, list_yaml, false, false)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied_objects.len(), 2);
+        assert!(
+            server
+                .get_object("/api/v1/configmaps", "default", "cm-from-list-a")
+                .is_some()
+        );
+        assert!(
+            server
+                .get_object("/api/v1/configmaps", "default", "cm-from-list-b")
+                .is_some()
+        );
+        server.shutdown();
     }
 }

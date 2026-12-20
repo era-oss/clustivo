@@ -289,7 +289,7 @@ pub fn format_rfc3339_utc(epoch_ms: i64) -> String {
 #[must_use]
 pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     let s = input.trim();
-    if s.len() < 20 {
+    if !s.is_ascii() || s.len() < 20 {
         return None;
     }
     let bytes = s.as_bytes();
@@ -297,6 +297,15 @@ pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
         return None;
     }
     if bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    if !bytes[0..4].iter().all(u8::is_ascii_digit)
+        || !bytes[5..7].iter().all(u8::is_ascii_digit)
+        || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        || !bytes[11..13].iter().all(u8::is_ascii_digit)
+        || !bytes[14..16].iter().all(u8::is_ascii_digit)
+        || !bytes[17..19].iter().all(u8::is_ascii_digit)
+    {
         return None;
     }
 
@@ -307,8 +316,9 @@ pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     let minute: i64 = s[14..16].parse().ok()?;
     let second: i64 = s[17..19].parse().ok()?;
 
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+    if year < 0
+        || !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
         || !(0..=60).contains(&second)
@@ -320,14 +330,15 @@ pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     let mut millis: i64 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
-        let frac = &after_dot[..frac_len];
-        if !frac.is_empty() {
-            let mut ms_str = frac.chars().take(3).collect::<String>();
-            while ms_str.len() < 3 {
-                ms_str.push('0');
-            }
-            millis = ms_str.parse().ok()?;
+        if frac_len == 0 {
+            return None;
         }
+        let frac = &after_dot[..frac_len];
+        let mut ms_str = frac.chars().take(3).collect::<String>();
+        while ms_str.len() < 3 {
+            ms_str.push('0');
+        }
+        millis = ms_str.parse().ok()?;
         rest = &after_dot[frac_len..];
     }
 
@@ -336,10 +347,15 @@ pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     } else if rest.len() == 6
         && (rest.starts_with('+') || rest.starts_with('-'))
         && rest.as_bytes()[3] == b':'
+        && rest.as_bytes()[1..3].iter().all(u8::is_ascii_digit)
+        && rest.as_bytes()[4..6].iter().all(u8::is_ascii_digit)
     {
         let sign = if rest.starts_with('-') { -1 } else { 1 };
         let tz_h: i64 = rest[1..3].parse().ok()?;
         let tz_m: i64 = rest[4..6].parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
         sign * (tz_h * 3600 + tz_m * 60)
     } else {
         return None;
@@ -348,6 +364,21 @@ pub fn parse_rfc3339_to_epoch_ms(input: &str) -> Option<i64> {
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs;
     Some(secs * 1000 + millis)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
 }
 
 // Howard Hinnant's civil-from-days / days-from-civil algorithms (public domain).
@@ -646,5 +677,23 @@ metadata:
         assert!(neat_yaml.contains("clusterIP: None"));
         assert!(!neat_yaml.contains("resourceVersion"));
         assert!(!neat_yaml.contains("last-applied-configuration"));
+    }
+
+    #[test]
+    fn parse_rfc3339_rejects_non_ascii_and_invalid_calendar_ranges() {
+        // DOM-06: must never panic on multi-byte UTF-8 characters inside timestamp slices.
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-01-01T00:00:0é+00:00"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-01-01T00:00:00+0é:00"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("202é-01-01T00:00:00Z"), None);
+        // Negative year, impossible timezone offset, invalid days in month.
+        assert_eq!(parse_rfc3339_to_epoch_ms("-123-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-01-01T00:00:00+99:99"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-01-01T00:00:00+24:00"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-01-01T00:00:00+00:60"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-02-29T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_to_epoch_ms("2025-04-31T00:00:00Z"), None);
+        // Valid leap day and timezone offset still parse cleanly.
+        assert!(parse_rfc3339_to_epoch_ms("2024-02-29T12:30:45.125+02:30").is_some());
+        assert_eq!(parse_rfc3339_to_epoch_ms("1970-01-01T00:00:00Z"), Some(0));
     }
 }

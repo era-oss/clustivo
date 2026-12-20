@@ -65,16 +65,41 @@ impl ControlPlaneProber {
 }
 
 async fn probe_health_endpoint(client: &Client, path: &str) -> (bool, Vec<String>) {
-    let Ok(req) = Request::builder().method("GET").uri(path).body(Vec::new()) else {
+    let Ok(req) = Request::builder()
+        .method("GET")
+        .uri(path)
+        .body(kube::client::Body::empty())
+    else {
         return (false, vec![format!("invalid probe path `{path}`")]);
     };
 
-    match client.request_text(req).await {
-        Ok(body) => {
+    match client.send(req).await {
+        Ok(resp) => {
+            let status = resp.status();
+            let code = status.as_u16();
+            if code == 403 || code == 404 {
+                // Endpoint hidden by RBAC or older API server; do not report false-positive failures.
+                return (true, Vec::new());
+            }
+            let body = match resp.into_body().collect_bytes().await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(err) => return (false, vec![err.to_string()]),
+            };
             let fails = parse_verbose_health_failures(&body);
-            let ok = fails.is_empty()
-                && (body.contains(" ok") || body.trim().eq_ignore_ascii_case("ok"));
-            (ok, fails)
+            if status.is_success() {
+                let ok = fails.is_empty()
+                    && (body.contains(" ok") || body.trim().eq_ignore_ascii_case("ok"));
+                (ok, fails)
+            } else if !fails.is_empty() {
+                (false, fails)
+            } else {
+                let detail = body.lines().next().map(str::trim).unwrap_or_default();
+                if detail.is_empty() {
+                    (false, vec![format!("HTTP {code}")])
+                } else {
+                    (false, vec![format!("HTTP {code}: {detail}")])
+                }
+            }
         }
         Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => {
             // Endpoint hidden by RBAC or older API server; do not report false-positive failures.
@@ -142,6 +167,55 @@ async fn probe_system_components(client: &Client) -> Vec<ControlPlaneComponent> 
         .collect()
 }
 
+fn pod_matches_component(pod: &Pod, pat: &str) -> bool {
+    let labels = pod.metadata.labels.as_ref();
+    if let Some(l) = labels {
+        if l.get("component").is_some_and(|v| v == pat)
+            || l.get("k8s-app").is_some_and(|v| v == pat)
+            || l.get("app.kubernetes.io/name").is_some_and(|v| v == pat)
+        {
+            return true;
+        }
+        // If standard component/app labels identify another workload, do not guess by name.
+        if l.contains_key("component")
+            || l.contains_key("k8s-app")
+            || l.contains_key("app.kubernetes.io/name")
+        {
+            return false;
+        }
+    }
+
+    let pod_name = pod
+        .metadata
+        .name
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if pod_name == pat {
+        return true;
+    }
+    let Some(rest) = pod_name.strip_prefix(&format!("{pat}-")) else {
+        return false;
+    };
+    const AUX_PREFIXES: &[&str] = &[
+        "backup",
+        "restore",
+        "snapshot",
+        "defrag",
+        "operator",
+        "exporter",
+        "metrics",
+        "autoscaler",
+        "cronjob",
+        "check",
+        "test",
+        "proxy",
+    ];
+    !AUX_PREFIXES
+        .iter()
+        .any(|aux| rest == *aux || rest.starts_with(&format!("{aux}-")))
+}
+
 fn evaluate_component_pods(
     canonical_name: &str,
     patterns: &[&str],
@@ -149,23 +223,7 @@ fn evaluate_component_pods(
 ) -> ControlPlaneComponent {
     let matching: Vec<&Pod> = pods
         .iter()
-        .filter(|pod| {
-            let pod_name = pod
-                .metadata
-                .name
-                .as_deref()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let labels = pod.metadata.labels.as_ref();
-            patterns.iter().any(|pat| {
-                pod_name.contains(pat)
-                    || labels.is_some_and(|l| {
-                        l.get("component").is_some_and(|v| v == pat)
-                            || l.get("k8s-app").is_some_and(|v| v == pat)
-                            || l.get("app.kubernetes.io/name").is_some_and(|v| v == pat)
-                    })
-            })
-        })
+        .filter(|pod| patterns.iter().any(|pat| pod_matches_component(pod, pat)))
         .collect();
 
     if matching.is_empty() {
@@ -226,5 +284,62 @@ readyz check failed
 
         let ok_body = "[+]ping ok\n[+]etcd ok\nlivez check passed\n";
         assert!(parse_verbose_health_failures(ok_body).is_empty());
+    }
+
+    #[test]
+    fn evaluate_component_pods_ignores_auxiliary_etcd_backup_cronjob_pods() {
+        // DOM-14: auxiliary pods like `etcd-backup-cronjob-xyz` must NOT be matched as `etcd`.
+        let backup_pod: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": { "name": "etcd-backup-cronjob-28901-abc", "namespace": "kube-system" },
+            "status": { "phase": "Failed" }
+        }))
+        .unwrap();
+        let comp = evaluate_component_pods("etcd", &["etcd"], &[backup_pod]);
+        assert_eq!(comp.status, ControlPlaneComponentStatus::NotVisible);
+
+        let real_etcd: Pod = serde_json::from_value(serde_json::json!({
+            "metadata": {
+                "name": "etcd-control-plane-1",
+                "namespace": "kube-system",
+                "labels": { "component": "etcd" }
+            },
+            "status": {
+                "phase": "Running",
+                "conditions": [{ "type": "Ready", "status": "True" }]
+            }
+        }))
+        .unwrap();
+        let comp2 = evaluate_component_pods("etcd", &["etcd"], &[real_etcd]);
+        assert_eq!(comp2.status, ControlPlaneComponentStatus::Healthy);
+    }
+
+    #[tokio::test]
+    async fn probe_parses_http_500_verbose_livez_failure_names() {
+        // DOM-14: real kube-apiserver returns HTTP 500 plain-text for failing /livez?verbose.
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        server.set_health_failures(vec!["etcd".to_owned()], vec!["informer-sync".to_owned()]);
+        let client = server.kube_client().unwrap();
+        let health = ControlPlaneProber::new()
+            .probe(&client, &server.url())
+            .await
+            .unwrap();
+        assert!(!health.livez_ok);
+        assert!(!health.readyz_ok);
+        assert!(
+            health.failing_checks.iter().any(|c| c == "livez:etcd"),
+            "expected livez:etcd in {:?}",
+            health.failing_checks
+        );
+        assert!(
+            health
+                .failing_checks
+                .iter()
+                .any(|c| c == "readyz:informer-sync"),
+            "expected readyz:informer-sync in {:?}",
+            health.failing_checks
+        );
+        server.shutdown();
     }
 }

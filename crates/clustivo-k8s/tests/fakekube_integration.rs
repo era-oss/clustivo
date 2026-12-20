@@ -304,7 +304,11 @@ data:
         serde_json::json!({
             "apiVersion": "v1",
             "kind": "Pod",
-            "metadata": { "name": "db-0", "namespace": "default" },
+            "metadata": {
+                "name": "db-0",
+                "namespace": "default",
+                "ownerReferences": [{ "apiVersion": "apps/v1", "kind": "StatefulSet", "name": "db", "uid": "uid-sts-db", "controller": true }]
+            },
             "spec": { "nodeName": "worker-1", "containers": [{ "name": "db", "image": "postgres" }] }
         }),
     );

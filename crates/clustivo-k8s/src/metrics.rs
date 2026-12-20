@@ -1901,6 +1901,20 @@ pub fn parse_prometheus_response(
         .pointer("/data/resultType")
         .and_then(Value::as_str)
         .unwrap_or_default();
+
+    if result_type == "scalar" {
+        let Some(point) = parsed.pointer("/data/result").and_then(parse_prom_sample) else {
+            return Ok(Vec::new());
+        };
+        return Ok(vec![MetricsSeries {
+            id: "prom:scalar".to_owned(),
+            label: "scalar".to_owned(),
+            unit,
+            source,
+            points: vec![point],
+        }]);
+    }
+
     let results = parsed
         .pointer("/data/result")
         .and_then(Value::as_array)
@@ -2608,5 +2622,44 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind, ErrorKind::Validation);
+    }
+
+    #[test]
+    fn parse_prometheus_response_handles_scalar_result_type() {
+        // DOM-33: scalar PromQL responses (`[timestamp, "value"]`) must return a series.
+        let body = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "scalar",
+                "result": [1710000000.5, "42.25"]
+            }
+        }"#;
+        let series = parse_prometheus_response(
+            body,
+            MetricUnit::CountPerSec,
+            MetricsSourceKind::PrometheusProxy,
+        )
+        .unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0].label, "scalar");
+        assert_eq!(series[0].points.len(), 1);
+        assert_eq!(series[0].points[0].timestamp_epoch_ms, 1_710_000_000_500);
+        assert!((series[0].points[0].value - 42.25).abs() < f64::EPSILON);
+
+        // NaN scalar must be filtered out safely.
+        let nan_body = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "scalar",
+                "result": [1710000000, "NaN"]
+            }
+        }"#;
+        let nan_series = parse_prometheus_response(
+            nan_body,
+            MetricUnit::CountPerSec,
+            MetricsSourceKind::PrometheusProxy,
+        )
+        .unwrap();
+        assert!(nan_series.is_empty());
     }
 }

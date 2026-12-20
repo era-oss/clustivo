@@ -494,6 +494,8 @@ fn parse_bundle_from_toml(toml_content: &str) -> Result<WorkspacePresetBundle, A
         .map_err(|e| AppError::config(format!("failed deserializing workspace preset TOML: {e}")))
 }
 
+const MAX_TOML_DEPTH: usize = 64;
+
 struct TomlParser<'a> {
     src: &'a str,
     pos: usize,
@@ -664,10 +666,14 @@ impl<'a> TomlParser<'a> {
     }
 
     fn parse_hex_digits(&mut self, count: usize) -> Result<u32, AppError> {
-        if self.rest().len() < count {
-            return Err(AppError::config("truncated unicode escape in TOML"));
+        let Some(slice) = self.rest().get(..count) else {
+            return Err(AppError::config(
+                "truncated or non-ASCII unicode escape in TOML",
+            ));
+        };
+        if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(AppError::config("invalid hex unicode escape in TOML"));
         }
-        let slice = &self.rest()[..count];
         let val = u32::from_str_radix(slice, 16)
             .map_err(|_| AppError::config("invalid hex unicode escape in TOML"))?;
         self.pos += count;
@@ -708,18 +714,28 @@ impl<'a> TomlParser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<Value, AppError> {
+        self.parse_value_depth(0)
+    }
+
+    fn parse_value_depth(&mut self, depth: usize) -> Result<Value, AppError> {
+        if depth >= MAX_TOML_DEPTH {
+            return Err(AppError::config("TOML nesting depth limit exceeded"));
+        }
         self.skip_inline_ws();
         match self.peek() {
             Some('"') => Ok(Value::String(self.parse_basic_string()?)),
             Some('\'') => Ok(Value::String(self.parse_literal_string()?)),
-            Some('[') => self.parse_array(),
-            Some('{') => self.parse_inline_table(),
+            Some('[') => self.parse_array(depth + 1),
+            Some('{') => self.parse_inline_table(depth + 1),
             Some(_) => self.parse_bare_value(),
             None => Err(AppError::config("unexpected EOF while parsing TOML value")),
         }
     }
 
-    fn parse_array(&mut self) -> Result<Value, AppError> {
+    fn parse_array(&mut self, depth: usize) -> Result<Value, AppError> {
+        if depth >= MAX_TOML_DEPTH {
+            return Err(AppError::config("TOML array nesting depth limit exceeded"));
+        }
         self.bump(); // `[`
         let mut items = Vec::new();
         loop {
@@ -728,7 +744,7 @@ impl<'a> TomlParser<'a> {
                 self.bump();
                 return Ok(Value::Array(items));
             }
-            items.push(self.parse_value()?);
+            items.push(self.parse_value_depth(depth)?);
             self.skip_ws_and_comments();
             match self.peek() {
                 Some(',') => {
@@ -748,7 +764,12 @@ impl<'a> TomlParser<'a> {
         }
     }
 
-    fn parse_inline_table(&mut self) -> Result<Value, AppError> {
+    fn parse_inline_table(&mut self, depth: usize) -> Result<Value, AppError> {
+        if depth >= MAX_TOML_DEPTH {
+            return Err(AppError::config(
+                "TOML inline table nesting depth limit exceeded",
+            ));
+        }
         self.bump(); // `{`
         let mut obj = Map::new();
         loop {
@@ -762,7 +783,7 @@ impl<'a> TomlParser<'a> {
             if self.bump() != Some('=') {
                 return Err(AppError::config("expected `=` in TOML inline table"));
             }
-            let val = self.parse_value()?;
+            let val = self.parse_value_depth(depth)?;
             insert_dotted_key(&mut obj, &path, val)?;
             self.skip_inline_ws();
             match self.peek() {
@@ -987,4 +1008,30 @@ fn insert_dotted_key(
     let target = ensure_table_path(table, parents)?;
     target.insert(last.clone(), val);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_toml_document;
+
+    #[test]
+    fn toml_parser_rejects_non_ascii_unicode_escapes_without_panicking() {
+        // DOM-06: multi-byte UTF-8 inside \u / \U must return Err, never panic.
+        assert!(parse_toml_document("key = \"\\u00é\"").is_err());
+        assert!(parse_toml_document("key = \"\\u中文\"").is_err());
+        assert!(parse_toml_document("key = \"\\U000000é\"").is_err());
+        // Valid \u escape still works.
+        let parsed = parse_toml_document("key = \"\\u0041\"").unwrap();
+        assert_eq!(parsed["key"].as_str(), Some("A"));
+    }
+
+    #[test]
+    fn toml_parser_rejects_excessive_nesting_depth_without_stack_overflow() {
+        // DOM-06: deeply nested arrays and inline tables must fail cleanly.
+        let deep_array = format!("a = {}{}", "[".repeat(5000), "]".repeat(5000));
+        assert!(parse_toml_document(&deep_array).is_err());
+
+        let deep_table = format!("t = {}{}", "{ a = ".repeat(500), "}".repeat(500));
+        assert!(parse_toml_document(&deep_table).is_err());
+    }
 }

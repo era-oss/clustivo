@@ -407,9 +407,9 @@ fn extract_cert_manager_row(rec: &ResourceRecord, now_epoch_ms: i64) -> Operator
             }
             if let Some(not_after) = json_str(j, &["status", "notAfter"]) {
                 if let Some(exp_ms) = parse_rfc3339_epoch_ms(not_after) {
-                    let days = (exp_ms - now_epoch_ms) / MS_PER_DAY;
+                    let days = exp_ms.saturating_sub(now_epoch_ms) / MS_PER_DAY;
                     details.push(("Expiry".to_owned(), format!("{days}d ({not_after})")));
-                    if days <= 0 {
+                    if exp_ms <= now_epoch_ms {
                         health = HealthLevel::Error;
                     } else if days < CERT_WARN_DAYS && health == HealthLevel::Healthy {
                         health = HealthLevel::Warning;
@@ -645,22 +645,21 @@ fn extract_cnpg_row(rec: &ResourceRecord) -> OperatorResourceRow {
             }
 
             let lower = phase.to_ascii_lowercase();
-            let health = if lower.contains("healthy") || (total > 0 && ready == total) {
-                HealthLevel::Healthy
-            } else if lower.contains("fail")
-                || lower.contains("error")
-                || lower.contains("unhealthy")
-            {
-                HealthLevel::Error
-            } else if lower.contains("upgrad")
-                || lower.contains("switchover")
-                || lower.contains("reconcil")
-                || (total > 0 && ready > 0 && ready < total)
-            {
-                HealthLevel::Warning
-            } else {
-                HealthLevel::Pending
-            };
+            let health =
+                if lower.contains("unhealthy") || lower.contains("fail") || lower.contains("error")
+                {
+                    HealthLevel::Error
+                } else if lower.contains("healthy") || (total > 0 && ready == total) {
+                    HealthLevel::Healthy
+                } else if lower.contains("upgrad")
+                    || lower.contains("switchover")
+                    || lower.contains("reconcil")
+                    || (total > 0 && ready > 0 && ready < total)
+                {
+                    HealthLevel::Warning
+                } else {
+                    HealthLevel::Pending
+                };
             (phase.to_owned(), health)
         }
         "Backup" => {

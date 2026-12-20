@@ -165,6 +165,11 @@ impl LabelSelectorSpec {
 pub(crate) fn extract_workload_selector(record: &ResourceRecord) -> Option<LabelSelectorSpec> {
     let json = record.summary_json.as_ref()?;
     match record.key.kind.kind.as_str() {
+        "NetworkPolicy" => match json_at(json, &["spec", "podSelector"]) {
+            Some(Value::Null) => Some(LabelSelectorSpec::default()),
+            Some(val) => LabelSelectorSpec::from_k8s_selector_json(val),
+            None => None,
+        },
         "Service" => {
             json_at(json, &["spec", "selector"]).and_then(LabelSelectorSpec::from_k8s_selector_json)
         }
@@ -173,7 +178,6 @@ pub(crate) fn extract_workload_selector(record: &ResourceRecord) -> Option<Label
         | "StatefulSet"
         | "DaemonSet"
         | "PodDisruptionBudget"
-        | "NetworkPolicy"
         | "Job" => {
             json_at(json, &["spec", "selector"]).and_then(LabelSelectorSpec::from_k8s_selector_json)
         }
@@ -283,10 +287,68 @@ pub(crate) fn object_node_id(key: &ObjectKey) -> String {
     format!("{}/{}/{}/{}", key.kind.canonical_key(), ns, key.name, "")
 }
 
+fn parse_ascii_digits_u32(s: &str) -> Option<u32> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u32>().ok()
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn parse_tz_offset_secs(rest: &str, allow_empty: bool) -> Option<i64> {
+    if rest.is_empty() {
+        return if allow_empty { Some(0) } else { None };
+    }
+    if rest == "Z" || rest == "z" {
+        return Some(0);
+    }
+    let bytes = rest.as_bytes();
+    let sign = match bytes.first() {
+        Some(b'+') => 1i64,
+        Some(b'-') => -1i64,
+        _ => return None,
+    };
+    let (oh, om) = if rest.len() == 6 && bytes.get(3) == Some(&b':') {
+        (
+            parse_ascii_digits_u32(rest.get(1..3)?)?,
+            parse_ascii_digits_u32(rest.get(4..6)?)?,
+        )
+    } else if rest.len() == 5 {
+        (
+            parse_ascii_digits_u32(rest.get(1..3)?)?,
+            parse_ascii_digits_u32(rest.get(3..5)?)?,
+        )
+    } else {
+        return None;
+    };
+    if oh > 23 || om > 59 {
+        return None;
+    }
+    Some(sign * (i64::from(oh) * 3_600 + i64::from(om) * 60))
+}
+
 /// Parses an RFC 3339 / ISO 8601 UTC timestamp string (e.g. `"2026-04-12T10:20:30Z"`) into epoch ms.
 pub(crate) fn parse_rfc3339_epoch_ms(s: &str) -> Option<i64> {
     let s = s.trim();
-    if s.len() < 19 {
+    if !s.is_ascii() || s.len() < 19 {
         return None;
     }
     let bytes = s.as_bytes();
@@ -300,14 +362,19 @@ pub(crate) fn parse_rfc3339_epoch_ms(s: &str) -> Option<i64> {
     if bytes.get(13) != Some(&b':') || bytes.get(16) != Some(&b':') {
         return None;
     }
-    let year: i64 = s.get(0..4)?.parse().ok()?;
-    let month: u32 = s.get(5..7)?.parse().ok()?;
-    let day: u32 = s.get(8..10)?.parse().ok()?;
-    let hour: i64 = s.get(11..13)?.parse().ok()?;
-    let min: i64 = s.get(14..16)?.parse().ok()?;
-    let sec: i64 = s.get(17..19)?.parse().ok()?;
+    let year = i64::from(parse_ascii_digits_u32(s.get(0..4)?)?);
+    let month = parse_ascii_digits_u32(s.get(5..7)?)?;
+    let day = parse_ascii_digits_u32(s.get(8..10)?)?;
+    let hour = parse_ascii_digits_u32(s.get(11..13)?)?;
+    let min = parse_ascii_digits_u32(s.get(14..16)?)?;
+    let sec = parse_ascii_digits_u32(s.get(17..19)?)?;
 
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=days_in_month(year, month)).contains(&day)
+        || hour > 23
+        || min > 59
+        || sec > 60
+    {
         return None;
     }
 
@@ -319,6 +386,9 @@ pub(crate) fn parse_rfc3339_epoch_ms(s: &str) -> Option<i64> {
         while idx < bytes.len() && bytes[idx].is_ascii_digit() {
             idx += 1;
         }
+        if idx == frac_start {
+            return None;
+        }
         let frac = &s[frac_start..idx];
         let mut mul = 100;
         for b in frac.bytes().take(3) {
@@ -327,20 +397,14 @@ pub(crate) fn parse_rfc3339_epoch_ms(s: &str) -> Option<i64> {
         }
     }
 
-    let tz_offset_secs: i64 = match s.get(idx..) {
-        Some("") | Some("Z") | Some("z") => 0,
-        Some(rest) if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) => {
-            let sign = if rest.starts_with('-') { -1 } else { 1 };
-            let oh: i64 = rest.get(1..3)?.parse().ok()?;
-            let om: i64 = rest.get(4..6)?.parse().ok()?;
-            sign * (oh * 3600 + om * 60)
-        }
-        _ => 0,
-    };
+    let tz_offset_secs = parse_tz_offset_secs(s.get(idx..)?, true)?;
 
     let days = days_from_civil(year, month, day);
-    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
-    Some(secs * 1_000 + millis)
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?
+        .checked_sub(tz_offset_secs)?;
+    secs.checked_mul(1_000)?.checked_add(millis)
 }
 
 /// Howard Hinnant's civil date to Unix epoch days algorithm.
@@ -481,29 +545,77 @@ pub(crate) fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
 }
 
 pub(crate) fn parse_asn1_time_ms(tag: u8, s: &str) -> Option<i64> {
+    if !s.is_ascii() {
+        return None;
+    }
     match tag {
-        // UTCTime: YYMMDDHHMMSSZ
+        // UTCTime: YYMMDDHHMMSSZ (or ±HHMM / ±HH:MM)
         0x17 if s.len() >= 13 => {
-            let yy: i64 = s.get(0..2)?.parse().ok()?;
+            let yy = i64::from(parse_ascii_digits_u32(s.get(0..2)?)?);
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
-            let month: u32 = s.get(2..4)?.parse().ok()?;
-            let day: u32 = s.get(4..6)?.parse().ok()?;
-            let hour: i64 = s.get(6..8)?.parse().ok()?;
-            let min: i64 = s.get(8..10)?.parse().ok()?;
-            let sec: i64 = s.get(10..12)?.parse().ok()?;
+            let month = parse_ascii_digits_u32(s.get(2..4)?)?;
+            let day = parse_ascii_digits_u32(s.get(4..6)?)?;
+            let hour = parse_ascii_digits_u32(s.get(6..8)?)?;
+            let min = parse_ascii_digits_u32(s.get(8..10)?)?;
+            let sec = parse_ascii_digits_u32(s.get(10..12)?)?;
+            if !(1..=12).contains(&month)
+                || !(1..=days_in_month(year, month)).contains(&day)
+                || hour > 23
+                || min > 59
+                || sec > 60
+            {
+                return None;
+            }
+            let tz_offset_secs = parse_tz_offset_secs(s.get(12..)?, false)?;
             let days = days_from_civil(year, month, day);
-            Some((days * 86_400 + hour * 3_600 + min * 60 + sec) * 1_000)
+            let secs = days
+                .checked_mul(86_400)?
+                .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?
+                .checked_sub(tz_offset_secs)?;
+            secs.checked_mul(1_000)
         }
-        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        // GeneralizedTime: YYYYMMDDHHMMSS[.frac]Z (or ±HHMM / ±HH:MM)
         0x18 if s.len() >= 15 => {
-            let year: i64 = s.get(0..4)?.parse().ok()?;
-            let month: u32 = s.get(4..6)?.parse().ok()?;
-            let day: u32 = s.get(6..8)?.parse().ok()?;
-            let hour: i64 = s.get(8..10)?.parse().ok()?;
-            let min: i64 = s.get(10..12)?.parse().ok()?;
-            let sec: i64 = s.get(12..14)?.parse().ok()?;
+            let year = i64::from(parse_ascii_digits_u32(s.get(0..4)?)?);
+            let month = parse_ascii_digits_u32(s.get(4..6)?)?;
+            let day = parse_ascii_digits_u32(s.get(6..8)?)?;
+            let hour = parse_ascii_digits_u32(s.get(8..10)?)?;
+            let min = parse_ascii_digits_u32(s.get(10..12)?)?;
+            let sec = parse_ascii_digits_u32(s.get(12..14)?)?;
+            if !(1..=12).contains(&month)
+                || !(1..=days_in_month(year, month)).contains(&day)
+                || hour > 23
+                || min > 59
+                || sec > 60
+            {
+                return None;
+            }
+            let bytes = s.as_bytes();
+            let mut idx = 14;
+            let mut millis = 0i64;
+            if bytes.get(idx) == Some(&b'.') {
+                idx += 1;
+                let frac_start = idx;
+                while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+                    idx += 1;
+                }
+                if idx == frac_start {
+                    return None;
+                }
+                let frac = &s[frac_start..idx];
+                let mut mul = 100;
+                for b in frac.bytes().take(3) {
+                    millis += i64::from(b - b'0') * mul;
+                    mul /= 10;
+                }
+            }
+            let tz_offset_secs = parse_tz_offset_secs(s.get(idx..)?, false)?;
             let days = days_from_civil(year, month, day);
-            Some((days * 86_400 + hour * 3_600 + min * 60 + sec) * 1_000)
+            let secs = days
+                .checked_mul(86_400)?
+                .checked_add(i64::from(hour) * 3_600 + i64::from(min) * 60 + i64::from(sec))?
+                .checked_sub(tz_offset_secs)?;
+            secs.checked_mul(1_000)?.checked_add(millis)
         }
         _ => None,
     }
@@ -531,4 +643,39 @@ pub(crate) fn is_workload_kind(kind: &str) -> bool {
         kind,
         "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" | "Job" | "CronJob"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dom32_parse_asn1_time_rejects_out_of_range_and_negative_fields() {
+        assert_eq!(parse_asn1_time_ms(0x17, "999999999999Z"), None);
+        assert_eq!(parse_asn1_time_ms(0x17, "-10101000000Z"), None);
+        assert_eq!(parse_asn1_time_ms(0x17, "260230000000Z"), None);
+        assert_eq!(parse_asn1_time_ms(0x17, "260101240000Z"), None);
+        assert_eq!(parse_asn1_time_ms(0x17, "260101000000X"), None);
+        assert_eq!(parse_asn1_time_ms(0x18, "20261301000000Z"), None);
+        assert_eq!(parse_asn1_time_ms(0x18, "-0260101000000Z"), None);
+        assert_eq!(parse_asn1_time_ms(0x18, "20260101000000+9900"), None);
+
+        assert!(parse_asn1_time_ms(0x17, "260412102030Z").is_some());
+        assert!(parse_asn1_time_ms(0x18, "20260412102030Z").is_some());
+        assert!(parse_asn1_time_ms(0x18, "20260412102030+0200").is_some());
+    }
+
+    #[test]
+    fn dom32_parse_rfc3339_validates_calendar_and_timezone_ranges() {
+        assert_eq!(parse_rfc3339_epoch_ms("2026-02-30T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_epoch_ms("2026-01-01T24:00:00Z"), None);
+        assert_eq!(parse_rfc3339_epoch_ms("2026-01-01T00:00:00+99:99"), None);
+        assert_eq!(parse_rfc3339_epoch_ms("-026-01-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_epoch_ms("2026-01-01T00:00:0éZ"), None);
+        assert_eq!(parse_rfc3339_epoch_ms("2026-01-01T00:00:00junk"), None);
+
+        assert!(parse_rfc3339_epoch_ms("2024-02-29T23:59:59Z").is_some());
+        assert_eq!(parse_rfc3339_epoch_ms("2025-02-29T23:59:59Z"), None);
+        assert!(parse_rfc3339_epoch_ms("2026-04-12T10:20:30+02:00").is_some());
+    }
 }

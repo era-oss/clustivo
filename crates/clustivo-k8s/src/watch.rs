@@ -3,8 +3,8 @@
 //! cancellation, and 16-concurrency namespace-scoped fallback on `403`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use clustivo_types::{
@@ -80,6 +80,7 @@ pub struct WatchManager {
     cluster_id: ClusterId,
     watches: Arc<DashMap<WatchKey, ActiveWatch>>,
     next_gen: AtomicU64,
+    fallback_namespaces: Arc<RwLock<Vec<String>>>,
 }
 
 impl Drop for WatchManager {
@@ -104,7 +105,25 @@ impl WatchManager {
             cluster_id,
             watches: Arc::new(DashMap::new()),
             next_gen: AtomicU64::new(1),
+            fallback_namespaces: Arc::new(RwLock::new(Vec::new())),
         }
+    }
+
+    /// Configures fallback namespaces used when an all-namespaces watch for a namespaced
+    /// resource receives `403 Forbidden`.
+    pub fn set_fallback_namespaces(&self, namespaces: Vec<String>) {
+        if let Ok(mut guard) = self.fallback_namespaces.write() {
+            *guard = namespaces;
+        }
+    }
+
+    /// Returns currently configured fallback namespaces.
+    #[must_use]
+    pub fn fallback_namespaces(&self) -> Vec<String> {
+        self.fallback_namespaces
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     /// Returns the number of currently registered reflector watches.
@@ -206,6 +225,7 @@ impl WatchManager {
         }
 
         let cluster_id = self.cluster_id.clone();
+        let fallback_namespaces = Arc::clone(&self.fallback_namespaces);
         let cleanup = WatchCleanupGuard {
             watches: Arc::clone(&self.watches),
             key: key.clone(),
@@ -224,6 +244,7 @@ impl WatchManager {
                 writer,
                 tx,
                 cancel,
+                fallback_namespaces,
             )
             .await;
         });
@@ -393,10 +414,12 @@ async fn run_reflector_loop(
     writer: reflector::store::Writer<DynamicObject>,
     tx: mpsc::Sender<Result<WatchBatch, AppError>>,
     cancel: CancellationToken,
+    fallback_namespaces: Arc<RwLock<Vec<String>>>,
 ) {
+    let is_all_namespaces = namespace.as_deref().is_none_or(str::is_empty);
     let api: Api<DynamicObject> = match (&namespace, kind.namespaced) {
-        (Some(ns), true) if !ns.is_empty() => Api::namespaced_with(client, ns, &ar),
-        _ => Api::all_with(client, &ar),
+        (Some(ns), true) if !ns.is_empty() => Api::namespaced_with(client.clone(), ns, &ar),
+        _ => Api::all_with(client.clone(), &ar),
     };
 
     let raw_stream = watcher::watcher(api, watcher::Config::default());
@@ -406,6 +429,7 @@ async fn run_reflector_loop(
     let mut init_buffer: Vec<ResourceRecord> = Vec::new();
     let mut has_completed_initial_load = false;
     let mut backoff_ms: u64 = 500;
+    let mut fallback_target_namespaces: Option<Vec<String>> = None;
 
     loop {
         let next_event = tokio::select! {
@@ -592,6 +616,29 @@ async fn run_reflector_loop(
                     continue;
                 }
                 let app_err = classify_watcher_error(&ar.plural, &watch_err);
+                if app_err.kind == ErrorKind::Forbidden && is_all_namespaces && kind.namespaced {
+                    let mut ns_list = fallback_namespaces
+                        .read()
+                        .map(|g| g.clone())
+                        .unwrap_or_default();
+                    let default_ns = client.default_namespace().trim();
+                    if ns_list.is_empty() && !default_ns.is_empty() {
+                        ns_list.push(default_ns.to_owned());
+                    }
+                    ns_list.retain(|n| !n.trim().is_empty());
+                    ns_list.sort();
+                    ns_list.dedup();
+                    if !ns_list.is_empty() {
+                        tracing::info!(
+                            cluster = %cluster_id,
+                            resource = %ar.plural,
+                            namespaces = ?ns_list,
+                            "cluster-wide watch returned 403 Forbidden; falling back to namespace-scoped watch/list"
+                        );
+                        fallback_target_namespaces = Some(ns_list);
+                        break;
+                    }
+                }
                 let halt = is_sign_in_error(&app_err) || app_err.kind == ErrorKind::Forbidden;
                 if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
                     break;
@@ -605,6 +652,359 @@ async fn run_reflector_loop(
                     () = tokio::time::sleep(delay) => {}
                 }
             }
+        }
+    }
+
+    if let Some(ns_list) = fallback_target_namespaces {
+        run_namespaced_fallback_loop(
+            cluster_id,
+            client,
+            ar,
+            kind,
+            printer_columns,
+            ns_list,
+            tx,
+            cancel,
+        )
+        .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_namespaced_fallback_loop(
+    cluster_id: ClusterId,
+    client: Client,
+    ar: ApiResource,
+    kind: ResourceKindRef,
+    printer_columns: Vec<PrinterColumnSpec>,
+    namespaces: Vec<String>,
+    tx: mpsc::Sender<Result<WatchBatch, AppError>>,
+    cancel: CancellationToken,
+) {
+    // Fast-path for a single fallback namespace (e.g. developer RBAC scoped to `team-payments`):
+    // run a real live namespace-scoped watcher so ADDED/MODIFIED/DELETED events stream in real time.
+    if namespaces.len() == 1 {
+        let ns = &namespaces[0];
+        let api: Api<DynamicObject> = Api::namespaced_with(client, ns, &ar);
+        let raw_stream = watcher::watcher(api, watcher::Config::default());
+        let mut stream = std::pin::pin!(raw_stream);
+        let mut init_buffer: Vec<ResourceRecord> = Vec::new();
+        let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
+        let mut has_completed_initial_load = false;
+        let mut backoff_ms: u64 = 500;
+
+        loop {
+            let next_event = tokio::select! {
+                biased;
+                () = cancel.cancelled() => break,
+                ev = stream.next() => ev,
+            };
+            let Some(event_result) = next_event else {
+                break;
+            };
+            match event_result {
+                Ok(WatcherEvent::Init) => {
+                    init_buffer.clear();
+                    backoff_ms = 500;
+                }
+                Ok(WatcherEvent::InitApply(obj)) => {
+                    let mut rec =
+                        project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                    if let Some(meta) = rec
+                        .summary_json
+                        .as_mut()
+                        .and_then(serde_json::Value::as_object_mut)
+                    {
+                        meta.remove("managedFields");
+                    }
+                    init_buffer.push(rec);
+                }
+                Ok(WatcherEvent::InitDone) => {
+                    backoff_ms = 500;
+                    if !has_completed_initial_load {
+                        has_completed_initial_load = true;
+                        known_rvs.clear();
+                        for rec in &init_buffer {
+                            known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                        }
+                        if init_buffer.is_empty() {
+                            if !send_watch_item(
+                                &tx,
+                                Ok(WatchBatch {
+                                    cluster_id: cluster_id.clone(),
+                                    kind: kind.clone(),
+                                    is_reset: true,
+                                    upserts: Vec::new(),
+                                    deletes: Vec::new(),
+                                }),
+                                &cancel,
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        } else {
+                            for (idx, chunk) in init_buffer.chunks(INITIAL_CHUNK_SIZE).enumerate() {
+                                if !send_watch_item(
+                                    &tx,
+                                    Ok(WatchBatch {
+                                        cluster_id: cluster_id.clone(),
+                                        kind: kind.clone(),
+                                        is_reset: idx == 0,
+                                        upserts: chunk.to_vec(),
+                                        deletes: Vec::new(),
+                                    }),
+                                    &cancel,
+                                )
+                                .await
+                                {
+                                    return;
+                                }
+                            }
+                        }
+                    } else {
+                        let mut next_rvs = HashMap::with_capacity(init_buffer.len());
+                        let mut upserts = Vec::new();
+                        for rec in init_buffer.drain(..) {
+                            next_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                            let unchanged = known_rvs
+                                .get(&rec.key.uid)
+                                .is_some_and(|rv| !rv.is_empty() && rv == &rec.resource_version);
+                            if !unchanged {
+                                upserts.push(rec);
+                            }
+                        }
+                        let deletes: Vec<ResourceUid> = known_rvs
+                            .keys()
+                            .filter(|uid| !next_rvs.contains_key(*uid))
+                            .cloned()
+                            .collect();
+                        known_rvs = next_rvs;
+                        if (!upserts.is_empty() || !deletes.is_empty())
+                            && !send_watch_item(
+                                &tx,
+                                Ok(WatchBatch {
+                                    cluster_id: cluster_id.clone(),
+                                    kind: kind.clone(),
+                                    is_reset: false,
+                                    upserts,
+                                    deletes,
+                                }),
+                                &cancel,
+                            )
+                            .await
+                        {
+                            break;
+                        }
+                    }
+                    init_buffer.clear();
+                }
+                Ok(WatcherEvent::Apply(obj)) => {
+                    backoff_ms = 500;
+                    let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                    known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                    if !send_watch_item(
+                        &tx,
+                        Ok(WatchBatch {
+                            cluster_id: cluster_id.clone(),
+                            kind: kind.clone(),
+                            is_reset: false,
+                            upserts: vec![rec],
+                            deletes: Vec::new(),
+                        }),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Ok(WatcherEvent::Delete(obj)) => {
+                    backoff_ms = 500;
+                    let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                    let uid = rec.key.uid;
+                    known_rvs.remove(&uid);
+                    if !send_watch_item(
+                        &tx,
+                        Ok(WatchBatch {
+                            cluster_id: cluster_id.clone(),
+                            kind: kind.clone(),
+                            is_reset: false,
+                            upserts: Vec::new(),
+                            deletes: vec![uid],
+                        }),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                }
+                Err(watch_err) => {
+                    if is_watch_gone_410(&watch_err) {
+                        backoff_ms = 500;
+                        continue;
+                    }
+                    let app_err = classify_watcher_error(&ar.plural, &watch_err);
+                    let halt = is_sign_in_error(&app_err) || app_err.kind == ErrorKind::Forbidden;
+                    if !send_watch_item(&tx, Err(app_err), &cancel).await || halt {
+                        break;
+                    }
+                    let delay = Duration::from_millis(backoff_ms);
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => break,
+                        () = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    // Multi-namespace fallback: bounded 16-concurrency list across all allowed namespaces with
+    // periodic refresh until cancelled.
+    let mut known_rvs: HashMap<ResourceUid, String> = HashMap::new();
+    let mut is_initial = true;
+
+    loop {
+        if cancel.is_cancelled() {
+            break;
+        }
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_NAMESPACE_LISTS));
+        let mut join_set = JoinSet::new();
+        for ns in &namespaces {
+            let permit_sem = Arc::clone(&semaphore);
+            let client = client.clone();
+            let ar = ar.clone();
+            let ns = ns.clone();
+            let cluster_id = cluster_id.clone();
+            let kind_cloned = kind.clone();
+            let cols = printer_columns.clone();
+
+            join_set.spawn(async move {
+                let _permit = permit_sem
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| AppError::cancelled())?;
+                let api: Api<DynamicObject> = Api::namespaced_with(client, &ns, &ar);
+                match api.list(&ListParams::default()).await {
+                    Ok(list) => Ok(list
+                        .items
+                        .iter()
+                        .map(|obj| project_dynamic_object(&cluster_id, &kind_cloned, obj, &cols))
+                        .collect::<Vec<_>>()),
+                    Err(kube::Error::Api(status)) if status.code == 403 => Ok(Vec::new()),
+                    Err(err) => Err(map_kube_error(&format!("list {ns}/{}", ar.plural), &err)),
+                }
+            });
+        }
+
+        let mut records = Vec::new();
+        let mut list_err: Option<AppError> = None;
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(Ok(chunk)) => records.extend(chunk),
+                Ok(Err(err)) => {
+                    list_err = Some(err);
+                    break;
+                }
+                Err(err) => {
+                    list_err = Some(AppError::internal(format!(
+                        "namespace fallback list task failed: {err}"
+                    )));
+                    break;
+                }
+            }
+        }
+
+        if let Some(err) = list_err {
+            let halt = is_sign_in_error(&err) || err.kind == ErrorKind::Forbidden;
+            if !send_watch_item(&tx, Err(err), &cancel).await || halt {
+                break;
+            }
+        } else if is_initial {
+            is_initial = false;
+            known_rvs.clear();
+            for rec in &records {
+                known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+            }
+            if records.is_empty() {
+                if !send_watch_item(
+                    &tx,
+                    Ok(WatchBatch {
+                        cluster_id: cluster_id.clone(),
+                        kind: kind.clone(),
+                        is_reset: true,
+                        upserts: Vec::new(),
+                        deletes: Vec::new(),
+                    }),
+                    &cancel,
+                )
+                .await
+                {
+                    break;
+                }
+            } else {
+                for (idx, chunk) in records.chunks(INITIAL_CHUNK_SIZE).enumerate() {
+                    if !send_watch_item(
+                        &tx,
+                        Ok(WatchBatch {
+                            cluster_id: cluster_id.clone(),
+                            kind: kind.clone(),
+                            is_reset: idx == 0,
+                            upserts: chunk.to_vec(),
+                            deletes: Vec::new(),
+                        }),
+                        &cancel,
+                    )
+                    .await
+                    {
+                        return;
+                    }
+                }
+            }
+        } else {
+            let mut next_rvs = HashMap::with_capacity(records.len());
+            let mut upserts = Vec::new();
+            for rec in records {
+                next_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
+                let unchanged = known_rvs
+                    .get(&rec.key.uid)
+                    .is_some_and(|rv| !rv.is_empty() && rv == &rec.resource_version);
+                if !unchanged {
+                    upserts.push(rec);
+                }
+            }
+            let deletes: Vec<ResourceUid> = known_rvs
+                .keys()
+                .filter(|uid| !next_rvs.contains_key(*uid))
+                .cloned()
+                .collect();
+            known_rvs = next_rvs;
+            if (!upserts.is_empty() || !deletes.is_empty())
+                && !send_watch_item(
+                    &tx,
+                    Ok(WatchBatch {
+                        cluster_id: cluster_id.clone(),
+                        kind: kind.clone(),
+                        is_reset: false,
+                        upserts,
+                        deletes,
+                    }),
+                    &cancel,
+                )
+                .await
+            {
+                break;
+            }
+        }
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            () = tokio::time::sleep(Duration::from_secs(10)) => {}
         }
     }
 }

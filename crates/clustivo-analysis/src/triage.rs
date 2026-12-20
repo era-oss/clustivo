@@ -129,11 +129,10 @@ pub fn classify_pod_state(pod: &ResourceRecord) -> (String, HealthLevel) {
                     }
                     if let Some(reason) = json_str(cs, &["lastState", "terminated", "reason"]) {
                         let exit = json_i64(cs, &["lastState", "terminated", "exitCode"]);
-                        // Only surface lastState OOMKilled when container isn't cleanly staying Running with 0 restarts.
-                        let restarts = json_i64(cs, &["restartCount"]).unwrap_or(0);
+                        let is_running = json_at(cs, &["state", "running"]).is_some();
                         let ready = cs.get("ready").and_then(Value::as_bool).unwrap_or(false);
-                        if (!ready || restarts > 0) && (reason == "OOMKilled" || exit == Some(137))
-                        {
+                        // Do not flag a currently Running + Ready container as actively failing from historical lastState.
+                        if !(is_running && ready) && (reason == "OOMKilled" || exit == Some(137)) {
                             let cand = state_severity_rank("OOMKilled");
                             if cand.0 > best_rank.0 {
                                 best_state = "OOMKilled".to_owned();
@@ -285,7 +284,9 @@ pub fn restart_anomaly_score(record: &ResourceRecord, now_epoch_ms: i64) -> Rest
         };
     }
 
-    let age_ms = (now_epoch_ms - record.created_at_epoch_ms).max(60_000);
+    let age_ms = now_epoch_ms
+        .saturating_sub(record.created_at_epoch_ms)
+        .max(60_000);
     let age_hours = age_ms as f64 / 3_600_000.0;
     let rate = (f64::from(total_restarts) / age_hours) as f32;
 
@@ -355,15 +356,29 @@ pub fn triage_pod_with_events(
             for cs in statuses {
                 let cname = cs.get("name").and_then(Value::as_str).map(str::to_owned);
                 let restarts = json_i64(cs, &["restartCount"]).unwrap_or(0);
+                let is_running = json_at(cs, &["state", "running"]).is_some();
+                let ready = cs.get("ready").and_then(Value::as_bool).unwrap_or(false);
+                let actively_healthy = is_running && ready;
                 let waiting_reason = json_str(cs, &["state", "waiting", "reason"]);
                 let waiting_msg = json_str(cs, &["state", "waiting", "message"]).unwrap_or("");
-                let term_reason = json_str(cs, &["state", "terminated", "reason"])
-                    .or_else(|| json_str(cs, &["lastState", "terminated", "reason"]));
+                let term_reason = json_str(cs, &["state", "terminated", "reason"]).or_else(|| {
+                    (!actively_healthy)
+                        .then(|| json_str(cs, &["lastState", "terminated", "reason"]))
+                        .flatten()
+                });
                 let term_exit = json_i64(cs, &["state", "terminated", "exitCode"])
-                    .or_else(|| json_i64(cs, &["lastState", "terminated", "exitCode"]))
+                    .or_else(|| {
+                        (!actively_healthy)
+                            .then(|| json_i64(cs, &["lastState", "terminated", "exitCode"]))
+                            .flatten()
+                    })
                     .and_then(|c| i32::try_from(c).ok());
                 let term_msg = json_str(cs, &["state", "terminated", "message"])
-                    .or_else(|| json_str(cs, &["lastState", "terminated", "message"]))
+                    .or_else(|| {
+                        (!actively_healthy)
+                            .then(|| json_str(cs, &["lastState", "terminated", "message"]))
+                            .flatten()
+                    })
                     .unwrap_or("");
 
                 // OOMKilled (reason or exit code 137)

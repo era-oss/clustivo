@@ -1102,12 +1102,47 @@ impl RealCoreBackend {
         }
     }
 
+    /// Computes fallback namespaces for a cluster from the kubeconfig context's default namespace
+    /// and any configured AppProject selectors targeting this cluster.
+    fn configured_fallback_namespaces(&self, cluster_id: &ClusterId) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Ok(session) = self.pool.session(cluster_id) {
+            let default_ns = session.client.default_namespace().trim();
+            if !default_ns.is_empty() {
+                out.push(default_ns.to_owned());
+            }
+        }
+        let cfg = self.config();
+        for project in &cfg.app_projects {
+            for sel in &project.selectors {
+                if &sel.cluster_id == cluster_id {
+                    for ns in &sel.namespaces {
+                        let trimmed = ns.trim();
+                        if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                            out.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// Emits connected state, discovered kinds, namespaces, and control-plane probe results.
     pub async fn emit_post_connect_events(
         &self,
         cluster_id: &ClusterId,
         events: &mpsc::Sender<CoreEvent>,
     ) {
+        let fallback_ns = self.configured_fallback_namespaces(cluster_id);
+        let mut used_fallback_discovery = false;
+        if let Ok(session) = self.pool.session(cluster_id) {
+            session.set_fallback_namespaces(fallback_ns.clone());
+            used_fallback_discovery = session.discovery.used_fallback();
+        }
+
         let kinds = self
             .pool
             .list_discovered_kinds(cluster_id)
@@ -1117,7 +1152,7 @@ impl RealCoreBackend {
             .pool
             .list_namespaces(cluster_id)
             .await
-            .unwrap_or_default();
+            .unwrap_or_else(|_| fallback_ns.clone());
         let cp = self.pool.probe_control_plane(cluster_id).await.ok();
         let version = cp.as_ref().map(|h| h.version.clone());
 
@@ -1142,6 +1177,15 @@ impl RealCoreBackend {
                 })
                 .await,
         );
+        if used_fallback_discovery {
+            drop(
+                events
+                    .send(CoreEvent::WarningToast(format!(
+                        "Cluster `{cluster_id}` API discovery returned 403 Forbidden; using built-in Kubernetes resource kinds."
+                    )))
+                    .await,
+            );
+        }
         drop(
             events
                 .send(CoreEvent::NamespacesUpdated {

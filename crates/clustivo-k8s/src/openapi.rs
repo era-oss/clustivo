@@ -267,13 +267,26 @@ fn extract_schema_from_table(
             })
     });
 
-    // 2. Fallback to schema name suffix `.<Kind>` (matching version segment when available).
+    // 2. Fallback to schema name suffix `.<Kind>` (preferring group + version match when available).
     if matched.is_none() {
         let suffix = format!(".{kind}");
         let version_hint = format!(".{version}.{kind}");
+        let group_tokens: Vec<&str> = group.split('.').filter(|t| !t.is_empty()).collect();
+        let group_matches = |name: &str| -> bool {
+            if group_tokens.is_empty() {
+                return name.contains(".core.");
+            }
+            group_tokens.iter().all(|tok| name.contains(tok))
+        };
         matched = table
             .iter()
-            .find(|(name, _)| name.ends_with(&version_hint))
+            .find(|(name, _)| name.ends_with(&version_hint) && group_matches(name))
+            .or_else(|| {
+                table
+                    .iter()
+                    .find(|(name, _)| name.ends_with(&suffix) && group_matches(name))
+            })
+            .or_else(|| table.iter().find(|(name, _)| name.ends_with(&version_hint)))
             .or_else(|| table.iter().find(|(name, _)| name.ends_with(&suffix)));
     }
 
@@ -443,6 +456,17 @@ fn build_field_doc(
     let raw_type = prop.get("type").and_then(Value::as_str).unwrap_or("object");
 
     if raw_type == "array" {
+        if depth >= MAX_SCHEMA_RECURSION_DEPTH {
+            return OpenApiFieldDoc {
+                name: name.to_owned(),
+                field_type: "[]any".to_owned(),
+                description,
+                required,
+                deprecated,
+                enum_values,
+                children: Vec::new(),
+            };
+        }
         if let Some(items) = prop.get("items") {
             let item_doc = build_field_doc("items", items, false, table, visited, depth + 1);
             if enum_values.is_empty() {
@@ -627,5 +651,36 @@ mod tests {
             .unwrap();
         assert_eq!(doc2.source_spec, "openapi/v2");
         assert_eq!(doc2.fields[0].field_type, "integer (int32)");
+    }
+
+    #[test]
+    fn parse_openapi_bounds_deeply_nested_array_items_without_stack_overflow() {
+        // DOM-33: deeply nested array `items` must stop at MAX_SCHEMA_RECURSION_DEPTH.
+        let mut nested = json!({ "type": "string" });
+        for _ in 0..500 {
+            nested = json!({ "type": "array", "items": nested });
+        }
+        let v3 = json!({
+            "components": {
+                "schemas": {
+                    "io.example.v1.Matrix": {
+                        "type": "object",
+                        "x-kubernetes-group-version-kind": [
+                            { "group": "example.io", "version": "v1", "kind": "Matrix" }
+                        ],
+                        "properties": {
+                            "cube": nested
+                        }
+                    }
+                }
+            }
+        });
+
+        let doc = parse_openapi_v3_document(&ClusterId::from("c1"), "example.io/v1", "Matrix", &v3)
+            .unwrap();
+        assert_eq!(doc.fields.len(), 1);
+        assert!(doc.fields[0].field_type.starts_with("[]"));
+        assert!(doc.fields[0].field_type.ends_with("[]any"));
+        assert!(doc.fields[0].field_type.len() <= (MAX_SCHEMA_RECURSION_DEPTH + 2) * 2 + 5);
     }
 }

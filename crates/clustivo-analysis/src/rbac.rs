@@ -169,8 +169,13 @@ pub fn who_can(
                 continue;
             }
 
-            let rule_matches = subj.has_cluster_admin
+            let binding_grants_cluster_admin =
+                b.role_name == "cluster-admin" && b.binding_namespace.is_none();
+            let rule_matches = binding_grants_cluster_admin
                 || b.rules.iter().any(|r| {
+                    if !r.resource_names.is_empty() {
+                        return false;
+                    }
                     let verb_ok = r
                         .verbs
                         .iter()
@@ -178,7 +183,7 @@ pub fn who_can(
                     let res_ok = r
                         .resources
                         .iter()
-                        .any(|res| res == "*" || res.eq_ignore_ascii_case(resource));
+                        .any(|res| rbac_resource_matches(res, resource));
                     verb_ok && res_ok
                 });
 
@@ -196,6 +201,19 @@ pub fn who_can(
     }
 
     matches
+}
+
+fn rbac_resource_matches(rule_res: &str, target_res: &str) -> bool {
+    if rule_res == "*" || rule_res.eq_ignore_ascii_case(target_res) {
+        return true;
+    }
+    if let Some((rule_parent, rule_sub)) = rule_res.split_once('/')
+        && rule_sub == "*"
+        && let Some((target_parent, _)) = target_res.split_once('/')
+    {
+        return rule_parent.eq_ignore_ascii_case(target_parent);
+    }
+    false
 }
 
 /// Detects high-risk privilege escalation paths inside an [`RbacSubjectTree`].

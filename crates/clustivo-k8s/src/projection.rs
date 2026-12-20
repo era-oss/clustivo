@@ -1,7 +1,8 @@
 //! Projects `kube::api::DynamicObject` instances into lean [`ResourceRecord`] DTOs, evaluates
 //! CRD `additionalPrinterColumns` JSONPath expressions, and computes [`DerivedPodHealth`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clustivo_types::{
     ClusterId, CpuMillicores, DerivedPodHealth, HealthLevel, MemoryBytes, ObjectKey,
@@ -10,7 +11,7 @@ use clustivo_types::{
 use kube::api::DynamicObject;
 use serde_json::Value;
 
-use crate::codec::parse_rfc3339_to_epoch_ms;
+use crate::codec::{base64_decode, base64_encode, parse_rfc3339_to_epoch_ms};
 use crate::discovery::PrinterColumnSpec;
 
 /// Projects a [`DynamicObject`] into a lean [`ResourceRecord`] suitable for 100k+ row virtualized
@@ -93,9 +94,17 @@ pub fn project_dynamic_object(
     // Evaluate CRD additionalPrinterColumns against the full object JSON.
     if !printer_columns.is_empty() && !is_secret {
         let full_value = serde_json::to_value(obj).unwrap_or(Value::Null);
+        let now_ms = current_epoch_ms();
         for col in printer_columns {
             if let Some(rendered) = eval_simple_jsonpath(&full_value, &col.json_path) {
-                record.extra_columns.insert(col.name.clone(), rendered);
+                let formatted = if col.column_type.eq_ignore_ascii_case("date") {
+                    parse_rfc3339_to_epoch_ms(&rendered)
+                        .map(|ts| format_relative_age(ts, now_ms))
+                        .unwrap_or(rendered)
+                } else {
+                    rendered
+                };
+                record.extra_columns.insert(col.name.clone(), formatted);
             }
         }
     }
@@ -174,10 +183,48 @@ pub fn compute_derived_pod_health(pods: &[&ResourceRecord]) -> DerivedPodHealth 
     }
 }
 
-/// Evaluates a simple Kubernetes `additionalPrinterColumns` JSONPath expression (such as
-/// `.status.phase`, `.spec.replicas`, `.status.conditions[0].type`, `.metadata.labels.app`).
+const MAX_SIMPLE_JSONPATH_DEPTH: usize = 32;
+const MAX_SIMPLE_JSONPATH_NODES: usize = 1024;
+
+fn current_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+/// Formats an RFC3339 timestamp (in epoch ms) as a kubectl-style relative age (`12s`, `5m`, `3h`, `4d`).
+#[must_use]
+pub fn format_relative_age(timestamp_epoch_ms: i64, now_epoch_ms: i64) -> String {
+    let diff_ms = now_epoch_ms.saturating_sub(timestamp_epoch_ms);
+    if diff_ms <= 0 {
+        return "0s".to_owned();
+    }
+    let secs = diff_ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h", secs / 3_600)
+    } else {
+        format!("{}d", secs / 86_400)
+    }
+}
+
+/// Evaluates a Kubernetes `additionalPrinterColumns` JSONPath expression (supporting `.a.b`,
+/// escaped dots `\.`, multi-match `[*]`, positive & negative indices `[-1]`, filter predicates
+/// `[?(@.type=='Ready')]`, and chained brackets `[?(@.type=='Ready')][0].status`).
 #[must_use]
 pub fn eval_simple_jsonpath(root: &Value, json_path: &str) -> Option<String> {
+    eval_simple_jsonpath_depth(root, json_path, 0)
+}
+
+fn eval_simple_jsonpath_depth(root: &Value, json_path: &str, depth: usize) -> Option<String> {
+    if depth >= MAX_SIMPLE_JSONPATH_DEPTH {
+        return None;
+    }
     let mut path = json_path.trim();
     if path.is_empty() {
         return None;
@@ -192,45 +239,268 @@ pub fn eval_simple_jsonpath(root: &Value, json_path: &str) -> Option<String> {
         return value_to_column_string(root);
     }
 
-    let mut current = root;
+    let mut current: Vec<&Value> = vec![root];
     for segment in split_jsonpath_segments(path) {
-        if let Some((field, idx_part)) = segment.split_once('[') {
-            if !field.is_empty() {
-                current = current.get(field)?;
+        let (field_raw, brackets) = parse_segment_field_and_brackets(segment)?;
+        if !field_raw.is_empty() {
+            let field = unescape_jsonpath_key(field_raw);
+            let mut next = Vec::new();
+            for node in current {
+                if let Some(child) = node.get(&field) {
+                    next.push(child);
+                    if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                        break;
+                    }
+                }
             }
-            let inner = idx_part.trim_end_matches(']').trim();
+            current = next;
+            if current.is_empty() {
+                return None;
+            }
+        }
+
+        let mut is_filtered_sequence = false;
+        for inner_raw in brackets {
+            let inner = inner_raw.trim();
             if inner == "*" {
-                current = current.as_array()?.first()?;
-            } else if let Ok(idx) = inner.parse::<usize>() {
-                current = current.as_array()?.get(idx)?;
-            } else if let Some(filter) = inner.strip_prefix("?(@.") {
-                let cond = filter.trim_end_matches(')');
-                let (lhs, rhs) = cond.split_once("==")?;
-                let expected = rhs.trim().trim_matches('\'').trim_matches('"');
-                let arr = current.as_array()?;
-                current = arr.iter().find(|item| {
-                    eval_simple_jsonpath(item, lhs.trim()).is_some_and(|actual| actual == expected)
-                })?;
+                let mut next = Vec::new();
+                for node in current {
+                    match node {
+                        Value::Array(arr) => {
+                            for item in arr {
+                                next.push(item);
+                                if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                                    break;
+                                }
+                            }
+                        }
+                        Value::Object(map) => {
+                            for item in map.values() {
+                                next.push(item);
+                                if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                                    break;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                    if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                        break;
+                    }
+                }
+                current = next;
+                is_filtered_sequence = true;
+            } else if let Ok(idx) = inner.parse::<isize>() {
+                if is_filtered_sequence {
+                    let resolved = resolve_array_index(current.len(), idx);
+                    current = resolved
+                        .and_then(|i| current.get(i).copied())
+                        .into_iter()
+                        .collect();
+                } else {
+                    let mut next = Vec::new();
+                    for node in current {
+                        if let Some(arr) = node.as_array()
+                            && let Some(resolved) = resolve_array_index(arr.len(), idx)
+                            && let Some(item) = arr.get(resolved)
+                        {
+                            next.push(item);
+                            if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                                break;
+                            }
+                        }
+                    }
+                    current = next;
+                }
+                is_filtered_sequence = false;
+            } else if let Some(filter_raw) = inner.strip_prefix('?') {
+                let mut cond = filter_raw.trim();
+                if let Some(stripped) = cond.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                    cond = stripped.trim();
+                }
+                let (lhs_raw, op_eq, rhs_raw) = if let Some((l, r)) = cond.split_once("==") {
+                    (l, true, r)
+                } else if let Some((l, r)) = cond.split_once("!=") {
+                    (l, false, r)
+                } else {
+                    return None;
+                };
+                let lhs = lhs_raw
+                    .trim()
+                    .strip_prefix('@')
+                    .unwrap_or(lhs_raw.trim())
+                    .trim();
+                let expected = rhs_raw.trim().trim_matches('\'').trim_matches('"');
+                let mut next = Vec::new();
+                for node in current {
+                    if let Some(arr) = node.as_array() {
+                        for item in arr {
+                            let actual = eval_simple_jsonpath_depth(item, lhs, depth + 1);
+                            let matched = if op_eq {
+                                actual.as_deref() == Some(expected)
+                            } else {
+                                actual.as_deref() != Some(expected)
+                            };
+                            if matched {
+                                next.push(item);
+                                if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                        break;
+                    }
+                }
+                current = next;
+                is_filtered_sequence = true;
             } else {
-                let key = inner.trim_matches('\'').trim_matches('"');
-                current = current.get(key)?;
+                let key = unescape_jsonpath_key(inner.trim_matches('\'').trim_matches('"'));
+                let mut next = Vec::new();
+                for node in current {
+                    if let Some(child) = node.get(&key) {
+                        next.push(child);
+                        if next.len() >= MAX_SIMPLE_JSONPATH_NODES {
+                            break;
+                        }
+                    }
+                }
+                current = next;
+                is_filtered_sequence = false;
             }
-        } else {
-            current = current.get(segment)?;
+
+            if current.is_empty() {
+                return None;
+            }
         }
     }
 
-    value_to_column_string(current)
+    let rendered: Vec<String> = current
+        .into_iter()
+        .filter_map(value_to_column_string)
+        .collect();
+    if rendered.is_empty() {
+        None
+    } else {
+        Some(rendered.join(","))
+    }
+}
+
+fn resolve_array_index(len: usize, idx: isize) -> Option<usize> {
+    if idx >= 0 {
+        let u = idx.unsigned_abs();
+        (u < len).then_some(u)
+    } else {
+        let offset = idx.unsigned_abs();
+        len.checked_sub(offset)
+    }
+}
+
+fn unescape_jsonpath_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            out.push(next);
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn parse_segment_field_and_brackets(segment: &str) -> Option<(&str, Vec<&str>)> {
+    let bytes = segment.as_bytes();
+    let mut first_bracket = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'[' {
+            first_bracket = Some(i);
+            break;
+        }
+        i += 1;
+    }
+
+    let Some(start_idx) = first_bracket else {
+        return Some((segment, Vec::new()));
+    };
+    let field = &segment[..start_idx];
+    let mut brackets = Vec::new();
+    let mut pos = start_idx;
+    while pos < bytes.len() {
+        if bytes[pos] != b'[' {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        let mut j = pos;
+        let mut found_end = None;
+        while j < bytes.len() {
+            let b = bytes[j];
+            if let Some(q) = quote {
+                if b == b'\\' {
+                    j += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else {
+                match b {
+                    b'\'' | b'"' => quote = Some(b),
+                    b'[' => depth += 1,
+                    b']' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            found_end = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            j += 1;
+        }
+        let end_idx = found_end?;
+        brackets.push(&segment[pos + 1..end_idx]);
+        pos = end_idx + 1;
+    }
+    Some((field, brackets))
 }
 
 fn split_jsonpath_segments(path: &str) -> Vec<&str> {
     let mut segments = Vec::new();
     let mut start = 0;
     let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
     let bytes = path.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
-        match bytes[i] {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\\' if bracket_depth == 0 => {
+                i += 2;
+                continue;
+            }
+            b'\'' | b'"' => quote = Some(b),
             b'[' => bracket_depth += 1,
             b']' => bracket_depth = bracket_depth.saturating_sub(1),
             b'.' if bracket_depth == 0 => {
@@ -300,16 +570,116 @@ fn sanitize_record_annotations(
     annotations
 }
 
+fn is_public_cert_candidate_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    if lower.ends_with(".key")
+        || lower.contains("private")
+        || lower.contains("secret")
+        || lower.contains("password")
+        || lower.contains("token")
+    {
+        return false;
+    }
+    matches!(
+        lower.as_str(),
+        "tls.crt" | "ca.crt" | "cert.pem" | "certificate.crt" | "server.crt"
+    ) || lower.ends_with(".crt")
+        || lower.ends_with(".pem")
+}
+
+/// Extracts strictly `-----BEGIN CERTIFICATE-----` ... `-----END CERTIFICATE-----` PEM blocks,
+/// discarding any private keys or other sensitive PEM sections.
+fn extract_public_pem_cert_blocks(text: &str) -> Vec<String> {
+    const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut blocks = Vec::new();
+    let mut cursor = text;
+    while let Some(start) = cursor.find(BEGIN) {
+        let rest = &cursor[start..];
+        let Some(end_rel) = rest.find(END) else {
+            break;
+        };
+        let end_pos = end_rel + END.len();
+        blocks.push(rest[..end_pos].trim().to_owned());
+        cursor = &rest[end_pos..];
+    }
+    blocks
+}
+
+fn extract_public_cert_payload(key: &str, raw_val: &str, is_base64: bool) -> Option<String> {
+    if !is_public_cert_candidate_key(key) {
+        return None;
+    }
+    let decoded_bytes = if is_base64 {
+        if let Ok(decoded) = base64_decode(raw_val) {
+            decoded
+        } else {
+            // Allow direct PEM strings in test/synthetic payloads, extracting only CERTIFICATE blocks.
+            let blocks = extract_public_pem_cert_blocks(raw_val);
+            return (!blocks.is_empty()).then(|| blocks.join("\n"));
+        }
+    } else {
+        raw_val.as_bytes().to_vec()
+    };
+
+    if decoded_bytes.is_empty() {
+        return None;
+    }
+
+    if let Ok(text) = std::str::from_utf8(&decoded_bytes) {
+        let blocks = extract_public_pem_cert_blocks(text);
+        if !blocks.is_empty() {
+            return Some(blocks.join("\n"));
+        }
+        return None;
+    }
+
+    // Raw ASN.1 DER X.509 certificate (starts with SEQUENCE tag 0x30) under a `.crt` key.
+    if key.to_ascii_lowercase().ends_with(".crt") && decoded_bytes.first() == Some(&0x30) {
+        return Some(base64_encode(&decoded_bytes));
+    }
+
+    None
+}
+
 fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value {
     let mut data = obj.data.clone();
     if kind.group.is_empty() && kind.kind == "Secret" {
-        // Never keep decoded/raw Secret payload values or sensitive annotations inside cache.
+        // Never keep decoded/raw Secret payload values, private keys, or sensitive annotations
+        // inside cache. Preserve key names (`dataKeys`) and strictly public X.509 certificates
+        // (`publicCerts`) so TLS expiry inspection works on live clusters without caching `tls.key`.
         if let Some(map) = data.as_object_mut() {
+            let mut key_names = BTreeSet::new();
+            let mut public_certs = serde_json::Map::new();
+
             if let Some(Value::Object(secret_data)) = map.remove("data") {
-                let keys: Vec<Value> = secret_data.keys().cloned().map(Value::String).collect();
+                for (k, v) in secret_data {
+                    if let Some(s) = v.as_str()
+                        && let Some(cert_payload) = extract_public_cert_payload(&k, s, true)
+                    {
+                        public_certs.insert(k.clone(), Value::String(cert_payload));
+                    }
+                    key_names.insert(k);
+                }
+            }
+            if let Some(Value::Object(string_data)) = map.remove("stringData") {
+                for (k, v) in string_data {
+                    if !public_certs.contains_key(&k)
+                        && let Some(s) = v.as_str()
+                        && let Some(cert_payload) = extract_public_cert_payload(&k, s, false)
+                    {
+                        public_certs.insert(k.clone(), Value::String(cert_payload));
+                    }
+                    key_names.insert(k);
+                }
+            }
+            if !key_names.is_empty() {
+                let keys: Vec<Value> = key_names.into_iter().map(Value::String).collect();
                 map.insert("dataKeys".to_owned(), Value::Array(keys));
             }
-            map.remove("stringData");
+            if !public_certs.is_empty() {
+                map.insert("publicCerts".to_owned(), Value::Object(public_certs));
+            }
             if let Some(Value::Object(meta)) = map.get_mut("metadata")
                 && let Some(Value::Object(anns)) = meta.get_mut("annotations")
             {
@@ -348,6 +718,43 @@ fn populate_kind_specific_fields(
     }
 }
 
+fn parse_container_resources(c: &Value) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let cpu_req = c
+        .pointer("/resources/requests/cpu")
+        .and_then(Value::as_str)
+        .and_then(|s| CpuMillicores::parse_k8s(s).ok())
+        .map(CpuMillicores::as_millicores);
+    let cpu_lim = c
+        .pointer("/resources/limits/cpu")
+        .and_then(Value::as_str)
+        .and_then(|s| CpuMillicores::parse_k8s(s).ok())
+        .map(CpuMillicores::as_millicores);
+    let mem_req = c
+        .pointer("/resources/requests/memory")
+        .and_then(Value::as_str)
+        .and_then(|s| MemoryBytes::parse_k8s(s).ok())
+        .map(MemoryBytes::as_bytes);
+    let mem_lim = c
+        .pointer("/resources/limits/memory")
+        .and_then(Value::as_str)
+        .and_then(|s| MemoryBytes::parse_k8s(s).ok())
+        .map(MemoryBytes::as_bytes);
+    (cpu_req, cpu_lim, mem_req, mem_lim)
+}
+
+fn pick_worse_container_reason(current: Option<String>, candidate: String) -> Option<String> {
+    match current {
+        None => Some(candidate),
+        Some(prev) => {
+            if pod_state_priority(&candidate) > pod_state_priority(&prev) {
+                Some(candidate)
+            } else {
+                Some(prev)
+            }
+        }
+    }
+}
+
 fn project_pod(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
     record.node_name = data
         .pointer("/spec/nodeName")
@@ -358,11 +765,12 @@ fn project_pod(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
         .and_then(Value::as_str)
         .map(str::to_owned);
 
-    // Sum container CPU & Memory requests and limits.
-    let mut cpu_req = 0u64;
-    let mut cpu_lim = 0u64;
-    let mut mem_req = 0u64;
-    let mut mem_lim = 0u64;
+    // Compute effective Pod CPU & Memory requests and limits including initContainers and
+    // K8s 1.28+ native sidecar initContainers (`restartPolicy: Always`).
+    let mut app_cpu_req = 0u64;
+    let mut app_cpu_lim = 0u64;
+    let mut app_mem_req = 0u64;
+    let mut app_mem_lim = 0u64;
     let mut has_cpu_req = false;
     let mut has_cpu_lim = false;
     let mut has_mem_req = false;
@@ -370,51 +778,121 @@ fn project_pod(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
 
     if let Some(containers) = data.pointer("/spec/containers").and_then(Value::as_array) {
         for c in containers {
-            if let Some(s) = c.pointer("/resources/requests/cpu").and_then(Value::as_str)
-                && let Ok(m) = CpuMillicores::parse_k8s(s)
-            {
-                cpu_req = cpu_req.saturating_add(m.as_millicores());
+            let (cr, cl, mr, ml) = parse_container_resources(c);
+            if let Some(v) = cr {
+                app_cpu_req = app_cpu_req.saturating_add(v);
                 has_cpu_req = true;
             }
-            if let Some(s) = c.pointer("/resources/limits/cpu").and_then(Value::as_str)
-                && let Ok(m) = CpuMillicores::parse_k8s(s)
-            {
-                cpu_lim = cpu_lim.saturating_add(m.as_millicores());
+            if let Some(v) = cl {
+                app_cpu_lim = app_cpu_lim.saturating_add(v);
                 has_cpu_lim = true;
             }
-            if let Some(s) = c
-                .pointer("/resources/requests/memory")
-                .and_then(Value::as_str)
-                && let Ok(b) = MemoryBytes::parse_k8s(s)
-            {
-                mem_req = mem_req.saturating_add(b.as_bytes());
+            if let Some(v) = mr {
+                app_mem_req = app_mem_req.saturating_add(v);
                 has_mem_req = true;
             }
-            if let Some(s) = c
-                .pointer("/resources/limits/memory")
-                .and_then(Value::as_str)
-                && let Ok(b) = MemoryBytes::parse_k8s(s)
-            {
-                mem_lim = mem_lim.saturating_add(b.as_bytes());
+            if let Some(v) = ml {
+                app_mem_lim = app_mem_lim.saturating_add(v);
                 has_mem_lim = true;
             }
         }
     }
+
+    let mut sidecar_cpu_req = 0u64;
+    let mut sidecar_cpu_lim = 0u64;
+    let mut sidecar_mem_req = 0u64;
+    let mut sidecar_mem_lim = 0u64;
+    let mut max_init_cpu_req = 0u64;
+    let mut max_init_cpu_lim = 0u64;
+    let mut max_init_mem_req = 0u64;
+    let mut max_init_mem_lim = 0u64;
+
+    if let Some(init_containers) = data
+        .pointer("/spec/initContainers")
+        .and_then(Value::as_array)
+    {
+        for c in init_containers {
+            let is_sidecar = c
+                .get("restartPolicy")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p == "Always");
+            let (cr, cl, mr, ml) = parse_container_resources(c);
+            if is_sidecar {
+                if let Some(v) = cr {
+                    sidecar_cpu_req = sidecar_cpu_req.saturating_add(v);
+                    max_init_cpu_req = max_init_cpu_req.max(sidecar_cpu_req);
+                    has_cpu_req = true;
+                }
+                if let Some(v) = cl {
+                    sidecar_cpu_lim = sidecar_cpu_lim.saturating_add(v);
+                    max_init_cpu_lim = max_init_cpu_lim.max(sidecar_cpu_lim);
+                    has_cpu_lim = true;
+                }
+                if let Some(v) = mr {
+                    sidecar_mem_req = sidecar_mem_req.saturating_add(v);
+                    max_init_mem_req = max_init_mem_req.max(sidecar_mem_req);
+                    has_mem_req = true;
+                }
+                if let Some(v) = ml {
+                    sidecar_mem_lim = sidecar_mem_lim.saturating_add(v);
+                    max_init_mem_lim = max_init_mem_lim.max(sidecar_mem_lim);
+                    has_mem_lim = true;
+                }
+            } else {
+                if let Some(v) = cr {
+                    max_init_cpu_req = max_init_cpu_req.max(sidecar_cpu_req.saturating_add(v));
+                    has_cpu_req = true;
+                }
+                if let Some(v) = cl {
+                    max_init_cpu_lim = max_init_cpu_lim.max(sidecar_cpu_lim.saturating_add(v));
+                    has_cpu_lim = true;
+                }
+                if let Some(v) = mr {
+                    max_init_mem_req = max_init_mem_req.max(sidecar_mem_req.saturating_add(v));
+                    has_mem_req = true;
+                }
+                if let Some(v) = ml {
+                    max_init_mem_lim = max_init_mem_lim.max(sidecar_mem_lim.saturating_add(v));
+                    has_mem_lim = true;
+                }
+            }
+        }
+    }
+
     if has_cpu_req {
-        record.cpu_request_m = Some(cpu_req);
+        record.cpu_request_m = Some(
+            app_cpu_req
+                .saturating_add(sidecar_cpu_req)
+                .max(max_init_cpu_req),
+        );
     }
     if has_cpu_lim {
-        record.cpu_limit_m = Some(cpu_lim);
+        record.cpu_limit_m = Some(
+            app_cpu_lim
+                .saturating_add(sidecar_cpu_lim)
+                .max(max_init_cpu_lim),
+        );
     }
     if has_mem_req {
-        record.mem_request_bytes = Some(mem_req);
+        record.mem_request_bytes = Some(
+            app_mem_req
+                .saturating_add(sidecar_mem_req)
+                .max(max_init_mem_req),
+        );
     }
     if has_mem_lim {
-        record.mem_limit_bytes = Some(mem_lim);
+        record.mem_limit_bytes = Some(
+            app_mem_lim
+                .saturating_add(sidecar_mem_lim)
+                .max(max_init_mem_lim),
+        );
     }
 
     let container_statuses = data
         .pointer("/status/containerStatuses")
+        .and_then(Value::as_array);
+    let init_container_statuses = data
+        .pointer("/status/initContainerStatuses")
         .and_then(Value::as_array);
     let total_containers = data
         .pointer("/spec/containers")
@@ -424,6 +902,50 @@ fn project_pod(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
     let mut ready_count = 0u32;
     let mut restarts = 0u32;
     let mut container_reason: Option<String> = None;
+
+    // Inspect initContainerStatuses for `Init:` failures and init container restarts.
+    if let Some(init_statuses) = init_container_statuses {
+        for st in init_statuses {
+            let rc = st
+                .get("restartCount")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            restarts = restarts.saturating_add(rc);
+
+            if let Some(reason) = st
+                .pointer("/state/waiting/reason")
+                .and_then(Value::as_str)
+                .filter(|r| !r.is_empty() && *r != "PodInitializing")
+            {
+                container_reason =
+                    pick_worse_container_reason(container_reason, format!("Init:{reason}"));
+            } else if let Some(term) = st.pointer("/state/terminated") {
+                let exit_code = term.get("exitCode").and_then(Value::as_i64).unwrap_or(0);
+                let reason = term
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if exit_code != 0 || (!reason.is_empty() && reason != "Completed") {
+                    let label = if !reason.is_empty() {
+                        format!("Init:{reason}")
+                    } else {
+                        format!("Init:ExitCode:{exit_code}")
+                    };
+                    container_reason = pick_worse_container_reason(container_reason, label);
+                }
+            } else if let Some(reason) = st
+                .pointer("/lastState/terminated/reason")
+                .and_then(Value::as_str)
+                .filter(|r| *r == "OOMKilled")
+                && !st.get("ready").and_then(Value::as_bool).unwrap_or(false)
+                && st.pointer("/state/running").is_none()
+            {
+                container_reason =
+                    pick_worse_container_reason(container_reason, format!("Init:{reason}"));
+            }
+        }
+    }
 
     if let Some(statuses) = container_statuses {
         for st in statuses {
@@ -442,21 +964,20 @@ fn project_pod(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
                 .and_then(Value::as_str)
                 .filter(|r| !r.is_empty())
             {
-                container_reason = Some(reason.to_owned());
+                container_reason = pick_worse_container_reason(container_reason, reason.to_owned());
             } else if let Some(reason) = st
                 .pointer("/state/terminated/reason")
                 .and_then(Value::as_str)
                 .filter(|r| !r.is_empty() && *r != "Completed")
             {
-                container_reason = Some(reason.to_owned());
+                container_reason = pick_worse_container_reason(container_reason, reason.to_owned());
             } else if let Some(reason) = st
                 .pointer("/lastState/terminated/reason")
                 .and_then(Value::as_str)
                 .filter(|r| *r == "OOMKilled")
-                && container_reason.is_none()
                 && !st.get("ready").and_then(Value::as_bool).unwrap_or(false)
             {
-                container_reason = Some(reason.to_owned());
+                container_reason = pick_worse_container_reason(container_reason, reason.to_owned());
             }
         }
     }
@@ -627,13 +1148,17 @@ fn project_daemonset(data: &Value, record: &mut ResourceRecord) {
 }
 
 fn project_job(data: &Value, record: &mut ResourceRecord) {
-    let completions = data
+    let completions_opt = data
         .pointer("/spec/completions")
         .and_then(Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())
-        .unwrap_or(1);
+        .and_then(|v| u32::try_from(v).ok());
     let succeeded = data
         .pointer("/status/succeeded")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let active = data
+        .pointer("/status/active")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or(0);
@@ -641,13 +1166,56 @@ fn project_job(data: &Value, record: &mut ResourceRecord) {
         .pointer("/status/failed")
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    record.ready_ratio = Some((succeeded, completions));
-    if failed > 0 && succeeded < completions {
+
+    let mut is_complete = false;
+    let mut is_failed = false;
+    let mut is_suspended = data
+        .pointer("/spec/suspend")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    if let Some(conds) = data.pointer("/status/conditions").and_then(Value::as_array) {
+        for c in conds {
+            let status_true = c.get("status").and_then(Value::as_str) == Some("True");
+            if !status_true {
+                continue;
+            }
+            match c.get("type").and_then(Value::as_str) {
+                Some("Complete") => is_complete = true,
+                Some("Failed") => is_failed = true,
+                Some("Suspended") => is_suspended = true,
+                _ => {}
+            }
+        }
+    }
+
+    let denominator = completions_opt.unwrap_or_else(|| {
+        if is_complete {
+            succeeded
+        } else {
+            succeeded.saturating_add(active)
+        }
+    });
+    record.ready_ratio = Some((succeeded, denominator));
+
+    if is_failed {
         record.status_phase = "Failed".to_owned();
         record.health = HealthLevel::Error;
-    } else if succeeded >= completions {
+    } else if is_complete {
         record.status_phase = "Complete".to_owned();
         record.health = HealthLevel::Healthy;
+    } else if is_suspended {
+        record.status_phase = "Suspended".to_owned();
+        record.health = HealthLevel::Warning;
+    } else if completions_opt.is_some_and(|c| succeeded >= c) {
+        record.status_phase = "Complete".to_owned();
+        record.health = HealthLevel::Healthy;
+    } else if active > 0 {
+        record.status_phase = "Running".to_owned();
+        record.health = HealthLevel::Pending;
+    } else if failed > 0 {
+        record.status_phase = "Failed".to_owned();
+        record.health = HealthLevel::Error;
     } else {
         record.status_phase = "Running".to_owned();
         record.health = HealthLevel::Pending;
@@ -817,7 +1385,8 @@ fn project_generic_status(data: &Value, record: &mut ResourceRecord) {
 }
 
 fn classify_pod_health(status: &str, ready: u32, total: u32) -> HealthLevel {
-    match status {
+    let normalized = status.strip_prefix("Init:").unwrap_or(status);
+    match normalized {
         "Running" if total == 0 || ready == total => HealthLevel::Healthy,
         "Running" => HealthLevel::Warning,
         "Succeeded" | "Completed" => HealthLevel::Healthy,
@@ -831,6 +1400,7 @@ fn classify_pod_health(status: &str, ready: u32, total: u32) -> HealthLevel {
         | "Failed"
         | "Error"
         | "Evicted" => HealthLevel::Error,
+        s if s.starts_with("ExitCode:") => HealthLevel::Error,
         _ => HealthLevel::Warning,
     }
 }
@@ -846,12 +1416,14 @@ fn severity_rank(level: HealthLevel) -> u8 {
 }
 
 fn pod_state_priority(state: &str) -> u8 {
-    match state {
+    let normalized = state.strip_prefix("Init:").unwrap_or(state);
+    match normalized {
         "OOMKilled" => 10,
         "CrashLoopBackOff" => 9,
         "ImagePullBackOff" | "ErrImagePull" => 8,
-        "CreateContainerConfigError" | "Failed" | "Evicted" => 7,
-        "Pending" | "ContainerCreating" => 4,
+        "CreateContainerConfigError" | "CreateContainerError" | "Failed" | "Error" | "Evicted" => 7,
+        s if s.starts_with("ExitCode:") => 7,
+        "Pending" | "ContainerCreating" | "PodInitializing" => 4,
         "Running" => 1,
         _ => 3,
     }
@@ -1077,6 +1649,289 @@ mod tests {
                 .pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
                 .and_then(Value::as_str),
             Some("[REDACTED]")
+        );
+    }
+
+    #[test]
+    fn project_tls_secret_preserves_public_cert_only_and_strips_private_key() {
+        // DOM-12: live projected TLS Secret must expose `publicCerts["tls.crt"]` and `dataKeys`,
+        // while keeping `tls.key` and any embedded PRIVATE KEY completely stripped.
+        let pem_bundle = "-----BEGIN CERTIFICATE-----\nMIIBFAKECERTDATA==\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nSUPERSECRETPRIVATEKEYDATA\n-----END PRIVATE KEY-----\n";
+        let secret_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("ingress-tls".to_owned()),
+                namespace: Some("prod".to_owned()),
+                uid: Some("uid-tls-1".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "type": "kubernetes.io/tls",
+                "data": {
+                    "tls.crt": base64_encode(pem_bundle.as_bytes()),
+                    "tls.key": base64_encode(b"-----BEGIN PRIVATE KEY-----\nPRIVATEKEYBYTES\n-----END PRIVATE KEY-----")
+                }
+            }),
+        };
+        let secret_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Secret".to_owned(),
+            plural: "secrets".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+
+        let rec = project_dynamic_object(&ClusterId::from("prod"), &secret_kind, &secret_obj, &[]);
+        let summary = rec.summary_json.as_ref().unwrap();
+        let summary_str = summary.to_string();
+        assert!(summary.get("data").is_none());
+        assert!(!summary_str.contains("PRIVATE KEY"));
+        assert!(!summary_str.contains("PRIVATEKEYBYTES"));
+        assert!(!summary_str.contains("SUPERSECRETPRIVATEKEYDATA"));
+        let cert = summary
+            .pointer("/publicCerts/tls.crt")
+            .and_then(Value::as_str)
+            .expect("publicCerts[tls.crt] must be preserved");
+        assert!(cert.contains("-----BEGIN CERTIFICATE-----"));
+        assert!(!cert.contains("PRIVATE KEY"));
+        let keys: Vec<&str> = summary["dataKeys"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(keys, vec!["tls.crt", "tls.key"]);
+    }
+
+    #[test]
+    fn project_pod_inspects_init_containers_picks_worst_reason_and_effective_resources() {
+        // DOM-13(a): stuck init container surfaces Init:CrashLoopBackOff, init restarts, and max init requests.
+        let init_pod = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("init-fail-0".to_owned()),
+                namespace: Some("default".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "initContainers": [{
+                        "name": "migrate",
+                        "resources": {
+                            "requests": { "cpu": "500m", "memory": "512Mi" },
+                            "limits": { "cpu": "1", "memory": "1Gi" }
+                        }
+                    }],
+                    "containers": [{
+                        "name": "app",
+                        "resources": {
+                            "requests": { "cpu": "100m", "memory": "128Mi" },
+                            "limits": { "cpu": "200m", "memory": "256Mi" }
+                        }
+                    }]
+                },
+                "status": {
+                    "phase": "Pending",
+                    "initContainerStatuses": [{
+                        "name": "migrate",
+                        "ready": false,
+                        "restartCount": 5,
+                        "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+                    }],
+                    "containerStatuses": [{
+                        "name": "app",
+                        "ready": false,
+                        "restartCount": 0,
+                        "state": { "waiting": { "reason": "PodInitializing" } }
+                    }]
+                }
+            }),
+        };
+        let rec = project_dynamic_object(
+            &ClusterId::from("c1"),
+            &ResourceKindRef::pod(),
+            &init_pod,
+            &[],
+        );
+        assert_eq!(rec.status_phase, "Init:CrashLoopBackOff");
+        assert_eq!(rec.health, HealthLevel::Error);
+        assert_eq!(rec.restarts, Some(5));
+        assert_eq!(rec.cpu_request_m, Some(500));
+        assert_eq!(rec.mem_request_bytes, Some(512 * 1024 * 1024));
+
+        // DOM-13(b): multi-container Pod picks CrashLoopBackOff over later ContainerCreating.
+        let multi_pod = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("multi-0".to_owned()),
+                namespace: Some("default".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "containers": [{ "name": "c0" }, { "name": "c1" }]
+                },
+                "status": {
+                    "phase": "Pending",
+                    "containerStatuses": [
+                        {
+                            "name": "c0",
+                            "ready": false,
+                            "restartCount": 3,
+                            "state": { "waiting": { "reason": "CrashLoopBackOff" } }
+                        },
+                        {
+                            "name": "c1",
+                            "ready": false,
+                            "restartCount": 0,
+                            "state": { "waiting": { "reason": "ContainerCreating" } }
+                        }
+                    ]
+                }
+            }),
+        };
+        let rec2 = project_dynamic_object(
+            &ClusterId::from("c1"),
+            &ResourceKindRef::pod(),
+            &multi_pod,
+            &[],
+        );
+        assert_eq!(rec2.status_phase, "CrashLoopBackOff");
+        assert_eq!(rec2.health, HealthLevel::Error);
+    }
+
+    #[test]
+    fn project_job_uses_conditions_for_retrying_and_work_queue_jobs() {
+        // DOM-13(c): active retrying Job (active: 1, failed: 1, no Failed condition) is Running/Pending.
+        let job_kind = ResourceKindRef {
+            group: "batch".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Job".to_owned(),
+            plural: "jobs".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let retrying_job = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("retry-job".to_owned()),
+                namespace: Some("default".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": { "backoffLimit": 6, "completions": 1 },
+                "status": { "active": 1, "failed": 1, "succeeded": 0 }
+            }),
+        };
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &job_kind, &retrying_job, &[]);
+        assert_eq!(rec.status_phase, "Running");
+        assert_eq!(rec.health, HealthLevel::Pending);
+
+        // Work-queue Job with spec.completions omitted and Complete condition True.
+        let wq_job = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("queue-job".to_owned()),
+                namespace: Some("default".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": { "parallelism": 4 },
+                "status": {
+                    "succeeded": 4,
+                    "conditions": [{ "type": "Complete", "status": "True" }]
+                }
+            }),
+        };
+        let rec2 = project_dynamic_object(&ClusterId::from("c1"), &job_kind, &wq_job, &[]);
+        assert_eq!(rec2.status_phase, "Complete");
+        assert_eq!(rec2.health, HealthLevel::Healthy);
+        assert_eq!(rec2.ready_ratio, Some((4, 4)));
+    }
+
+    #[test]
+    fn eval_simple_jsonpath_supports_wildcards_negative_indices_chained_filters_escaped_dots_and_depth_limit()
+     {
+        // DOM-19: multi-match [*], negative index [-1], chained brackets, escaped dots, date column, depth guard.
+        let doc = serde_json::json!({
+            "metadata": {
+                "creationTimestamp": "2020-01-01T00:00:00Z",
+                "labels": {
+                    "app.kubernetes.io/name": "payments"
+                }
+            },
+            "spec": {
+                "dnsNames": ["a.example.com", "b.example.com", "c.example.com"]
+            },
+            "status": {
+                "addresses": [
+                    { "address": "10.0.0.1" },
+                    { "address": "10.0.0.2" }
+                ],
+                "conditions": [
+                    { "type": "Initialized", "status": "True" },
+                    { "type": "Ready", "status": "True" },
+                    { "type": "Synced", "status": "False" }
+                ]
+            }
+        });
+
+        assert_eq!(
+            eval_simple_jsonpath(&doc, ".spec.dnsNames[*]").as_deref(),
+            Some("a.example.com,b.example.com,c.example.com")
+        );
+        assert_eq!(
+            eval_simple_jsonpath(&doc, ".status.addresses[*].address").as_deref(),
+            Some("10.0.0.1,10.0.0.2")
+        );
+        assert_eq!(
+            eval_simple_jsonpath(&doc, ".status.conditions[-1].type").as_deref(),
+            Some("Synced")
+        );
+        assert_eq!(
+            eval_simple_jsonpath(&doc, ".status.conditions[?(@.type=='Ready')][0].status")
+                .as_deref(),
+            Some("True")
+        );
+        assert_eq!(
+            eval_simple_jsonpath(&doc, r".metadata.labels.app\.kubernetes\.io/name").as_deref(),
+            Some("payments")
+        );
+
+        // Deeply nested filter must terminate safely without stack overflow.
+        let deep = format!(".status.conditions{}", "[?(@.a==1)]".repeat(200));
+        assert_eq!(eval_simple_jsonpath(&doc, &deep), None);
+
+        // Date column renders as relative age rather than raw RFC3339 string.
+        let crd_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("cert-a".to_owned()),
+                namespace: Some("default".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: doc,
+        };
+        let kind = ResourceKindRef {
+            group: "cert-manager.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Certificate".to_owned(),
+            plural: "certificates".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let cols = vec![PrinterColumnSpec {
+            name: "Age".to_owned(),
+            json_path: ".metadata.creationTimestamp".to_owned(),
+            column_type: "date".to_owned(),
+            priority: 0,
+        }];
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &kind, &crd_obj, &cols);
+        let age = rec.extra_columns.get("Age").expect("Age column rendered");
+        assert!(
+            age.ends_with('d'),
+            "expected relative age in days, got {age}"
         );
     }
 }

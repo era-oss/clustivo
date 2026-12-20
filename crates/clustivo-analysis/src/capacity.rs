@@ -100,6 +100,16 @@ pub fn compute_rightsizing_recommendations(
         let vpas = index_vpas(snap);
 
         for pod in resources_of_kind(snap, "Pod") {
+            let phase = pod
+                .summary_json
+                .as_ref()
+                .and_then(|j| json_at(j, &["status", "phase"]))
+                .and_then(Value::as_str)
+                .unwrap_or(pod.status_phase.as_str());
+            if phase.eq_ignore_ascii_case("Succeeded") || phase.eq_ignore_ascii_case("Failed") {
+                continue;
+            }
+
             let ns = pod
                 .key
                 .namespace
@@ -124,21 +134,23 @@ pub fn compute_rightsizing_recommendations(
             // Missing requests
             if cpu_req == 0 && mem_req == 0 {
                 let suggested_cpu = vpa_target_cpu_m
-                    .or_else(|| cpu_use.map(|u| (u * 5 / 4).max(25)))
+                    .or_else(|| cpu_use.map(|u| scale_u64_ratio(u, 5, 4).max(25)))
                     .unwrap_or(100);
                 let suggested_mem = vpa_target_mem_bytes
-                    .or_else(|| mem_use.map(|u| (u * 5 / 4).max(32 * 1024 * 1024)))
+                    .or_else(|| mem_use.map(|u| scale_u64_ratio(u, 5, 4).max(32 * 1024 * 1024)))
                     .unwrap_or(128 * 1024 * 1024);
-                let patch_yaml = generate_rightsizing_patch_yaml(
-                    &guardrail.owner_kind,
-                    &guardrail.owner_name,
-                    &ns,
-                    &container_name,
-                    suggested_cpu,
-                    suggested_mem,
-                    Some(suggested_cpu.saturating_mul(2)),
-                    Some(suggested_mem.saturating_mul(3) / 2),
-                );
+                let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
+                    generate_rightsizing_patch_yaml(
+                        &guardrail.owner_kind,
+                        &guardrail.owner_name,
+                        &ns,
+                        &container_name,
+                        suggested_cpu,
+                        suggested_mem,
+                        Some(suggested_cpu.saturating_mul(2)),
+                        Some(scale_u64_ratio(suggested_mem, 3, 2)),
+                    )
+                });
                 recs.push(RightsizingRecommendation {
                     cluster_id: snap.cluster_id.clone(),
                     namespace: ns,
@@ -159,7 +171,7 @@ pub fn compute_rightsizing_recommendations(
                     vpa_target_mem_bytes,
                     single_replica_risk: guardrail.single_replica_risk,
                     pdb_protected: guardrail.pdb_protected,
-                    patch_yaml: Some(patch_yaml),
+                    patch_yaml,
                 });
                 continue;
             }
@@ -170,19 +182,24 @@ pub fn compute_rightsizing_recommendations(
             {
                 let suggested_cpu = vpa_target_cpu_m.unwrap_or(cpu_req);
                 let suggested_mem = vpa_target_mem_bytes
-                    .unwrap_or((mu * 3 / 2).max(mem_lim + 64 * 1024 * 1024))
-                    .max(mu * 5 / 4);
-                let suggested_mem_lim = (suggested_mem * 5 / 4).max(mem_lim + 64 * 1024 * 1024);
-                let patch_yaml = generate_rightsizing_patch_yaml(
-                    &guardrail.owner_kind,
-                    &guardrail.owner_name,
-                    &ns,
-                    &container_name,
-                    suggested_cpu,
-                    suggested_mem,
-                    pod.cpu_limit_m,
-                    Some(suggested_mem_lim),
-                );
+                    .unwrap_or_else(|| {
+                        scale_u64_ratio(mu, 3, 2).max(mem_lim.saturating_add(64 * 1024 * 1024))
+                    })
+                    .max(scale_u64_ratio(mu, 5, 4));
+                let suggested_mem_lim = scale_u64_ratio(suggested_mem, 5, 4)
+                    .max(mem_lim.saturating_add(64 * 1024 * 1024));
+                let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
+                    generate_rightsizing_patch_yaml(
+                        &guardrail.owner_kind,
+                        &guardrail.owner_name,
+                        &ns,
+                        &container_name,
+                        suggested_cpu,
+                        suggested_mem,
+                        pod.cpu_limit_m,
+                        Some(suggested_mem_lim),
+                    )
+                });
                 recs.push(RightsizingRecommendation {
                     cluster_id: snap.cluster_id.clone(),
                     namespace: ns,
@@ -205,7 +222,7 @@ pub fn compute_rightsizing_recommendations(
                     vpa_target_mem_bytes,
                     single_replica_risk: guardrail.single_replica_risk,
                     pdb_protected: guardrail.pdb_protected,
-                    patch_yaml: Some(patch_yaml),
+                    patch_yaml,
                 });
                 continue;
             }
@@ -263,16 +280,18 @@ pub fn compute_rightsizing_recommendations(
                     } else {
                         RightsizingKind::Overprovisioned
                     };
-                    let patch_yaml = generate_rightsizing_patch_yaml(
-                        &guardrail.owner_kind,
-                        &guardrail.owner_name,
-                        &ns,
-                        &container_name,
-                        suggested_cpu,
-                        suggested_mem,
-                        pod.cpu_limit_m.map(|l| l.max(suggested_cpu)),
-                        pod.mem_limit_bytes.map(|l| l.max(suggested_mem)),
-                    );
+                    let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
+                        generate_rightsizing_patch_yaml(
+                            &guardrail.owner_kind,
+                            &guardrail.owner_name,
+                            &ns,
+                            &container_name,
+                            suggested_cpu,
+                            suggested_mem,
+                            pod.cpu_limit_m.map(|l| l.max(suggested_cpu)),
+                            pod.mem_limit_bytes.map(|l| l.max(suggested_mem)),
+                        )
+                    });
                     let mut summary = if is_idle {
                         "Pod appears idle (<5% CPU, <15% mem requested).".to_owned()
                     } else if vpa_driven {
@@ -313,7 +332,7 @@ pub fn compute_rightsizing_recommendations(
                         vpa_target_mem_bytes,
                         single_replica_risk: guardrail.single_replica_risk,
                         pdb_protected: guardrail.pdb_protected,
-                        patch_yaml: Some(patch_yaml),
+                        patch_yaml,
                     });
                 }
             }
@@ -418,6 +437,9 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
             };
             out.push(node_row.clone());
 
+            let node_had_cpu = node_row.cpu_usage_m.is_some();
+            let node_had_mem = node_row.mem_usage_bytes.is_some();
+
             let mut sorted_pods = node_pods.to_vec();
             sorted_pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
 
@@ -493,10 +515,13 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
                 node_row.mem_request_bytes = node_row.mem_request_bytes.saturating_add(pod_mem_req);
                 node_row.mem_limit_bytes = node_row.mem_limit_bytes.saturating_add(pod_mem_lim);
                 node_row.pod_count = node_row.pod_count.saturating_add(1);
-                if node_row.cpu_usage_m.is_none()
-                    && let Some(u) = pod.cpu_usage_m
-                {
-                    node_row.cpu_usage_m = Some(u);
+                if !node_had_cpu && let Some(u) = pod.cpu_usage_m {
+                    node_row.cpu_usage_m =
+                        Some(node_row.cpu_usage_m.unwrap_or(0).saturating_add(u));
+                }
+                if !node_had_mem && let Some(u) = pod.mem_usage_bytes {
+                    node_row.mem_usage_bytes =
+                        Some(node_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
                 }
             }
 
@@ -590,10 +615,166 @@ fn append_cluster_capacity(snapshot: &ClusterSnapshot, out: &mut Vec<CapacityRow
         }
     }
 
+    if let Some(unscheduled_pods) = pods_by_node.get("unscheduled")
+        && !unscheduled_pods.is_empty()
+    {
+        let pool_id = format!("pool:{}:unscheduled", snapshot.cluster_id);
+        let pool_insert_idx = out.len();
+        let mut pool_row = CapacityRow {
+            id: pool_id.clone(),
+            parent_id: Some(cluster_id_key.clone()),
+            cluster_id: snapshot.cluster_id.clone(),
+            level: CapacityRowLevel::NodePool,
+            depth: 1,
+            name: "unscheduled".to_owned(),
+            namespace: None,
+            ..CapacityRow::default()
+        };
+        out.push(pool_row.clone());
+
+        let node_id = format!("node:{}:unscheduled", snapshot.cluster_id);
+        let node_insert_idx = out.len();
+        let mut node_row = CapacityRow {
+            id: node_id.clone(),
+            parent_id: Some(pool_id),
+            cluster_id: snapshot.cluster_id.clone(),
+            level: CapacityRowLevel::Node,
+            depth: 2,
+            name: "unscheduled".to_owned(),
+            namespace: None,
+            ..CapacityRow::default()
+        };
+        out.push(node_row.clone());
+
+        let mut sorted_pods = unscheduled_pods.clone();
+        sorted_pods.sort_by(|a, b| a.key.name.cmp(&b.key.name));
+
+        for pod in sorted_pods {
+            let pod_id = format!("pod:{}:{}", snapshot.cluster_id, pod.key.uid);
+            let pod_cpu_req = pod.cpu_request_m.unwrap_or(0);
+            let pod_cpu_lim = pod.cpu_limit_m.unwrap_or(0);
+            let pod_mem_req = pod.mem_request_bytes.unwrap_or(0);
+            let pod_mem_lim = pod.mem_limit_bytes.unwrap_or(0);
+            let pod_gpu = extract_pod_gpu_request(pod);
+
+            out.push(CapacityRow {
+                id: pod_id.clone(),
+                parent_id: Some(node_id.clone()),
+                cluster_id: snapshot.cluster_id.clone(),
+                level: CapacityRowLevel::Pod,
+                depth: 3,
+                name: pod.key.name.clone(),
+                namespace: pod.key.namespace.clone(),
+                cpu_allocatable_m: None,
+                cpu_request_m: pod_cpu_req,
+                cpu_limit_m: pod_cpu_lim,
+                cpu_usage_m: pod.cpu_usage_m,
+                mem_allocatable_bytes: None,
+                mem_request_bytes: pod_mem_req,
+                mem_limit_bytes: pod_mem_lim,
+                mem_usage_bytes: pod.mem_usage_bytes,
+                pod_count: 1,
+                pod_capacity: None,
+                gpu_count: if pod_gpu > 0 { Some(pod_gpu) } else { None },
+                overprovisioned_warning: is_overprovisioned(
+                    pod_cpu_req,
+                    pod.cpu_usage_m,
+                    pod_mem_req,
+                    pod.mem_usage_bytes,
+                ),
+                oom_risk_warning: is_oom_risk(pod_mem_lim, pod.mem_usage_bytes),
+            });
+
+            if let Some(containers) = pod
+                .summary_json
+                .as_ref()
+                .and_then(|j| json_at(j, &["spec", "containers"]))
+                .and_then(Value::as_array)
+            {
+                for c in containers {
+                    let cname = c.get("name").and_then(Value::as_str).unwrap_or("container");
+                    let c_cpu_req = parse_res_cpu(c, &["resources", "requests", "cpu"]);
+                    let c_cpu_lim = parse_res_cpu(c, &["resources", "limits", "cpu"]);
+                    let c_mem_req = parse_res_mem(c, &["resources", "requests", "memory"]);
+                    let c_mem_lim = parse_res_mem(c, &["resources", "limits", "memory"]);
+                    out.push(CapacityRow {
+                        id: format!("{pod_id}:c:{cname}"),
+                        parent_id: Some(pod_id.clone()),
+                        cluster_id: snapshot.cluster_id.clone(),
+                        level: CapacityRowLevel::Container,
+                        depth: 4,
+                        name: cname.to_owned(),
+                        namespace: pod.key.namespace.clone(),
+                        cpu_request_m: c_cpu_req,
+                        cpu_limit_m: c_cpu_lim,
+                        mem_request_bytes: c_mem_req,
+                        mem_limit_bytes: c_mem_lim,
+                        ..CapacityRow::default()
+                    });
+                }
+            }
+
+            node_row.cpu_request_m = node_row.cpu_request_m.saturating_add(pod_cpu_req);
+            node_row.cpu_limit_m = node_row.cpu_limit_m.saturating_add(pod_cpu_lim);
+            node_row.mem_request_bytes = node_row.mem_request_bytes.saturating_add(pod_mem_req);
+            node_row.mem_limit_bytes = node_row.mem_limit_bytes.saturating_add(pod_mem_lim);
+            node_row.pod_count = node_row.pod_count.saturating_add(1);
+            if pod_gpu > 0 {
+                node_row.gpu_count = Some(node_row.gpu_count.unwrap_or(0).saturating_add(pod_gpu));
+            }
+            if let Some(u) = pod.cpu_usage_m {
+                node_row.cpu_usage_m = Some(node_row.cpu_usage_m.unwrap_or(0).saturating_add(u));
+            }
+            if let Some(u) = pod.mem_usage_bytes {
+                node_row.mem_usage_bytes =
+                    Some(node_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
+            }
+        }
+
+        out[node_insert_idx] = node_row.clone();
+
+        pool_row.cpu_request_m = node_row.cpu_request_m;
+        pool_row.cpu_limit_m = node_row.cpu_limit_m;
+        pool_row.mem_request_bytes = node_row.mem_request_bytes;
+        pool_row.mem_limit_bytes = node_row.mem_limit_bytes;
+        pool_row.pod_count = node_row.pod_count;
+        pool_row.gpu_count = node_row.gpu_count;
+        pool_row.cpu_usage_m = node_row.cpu_usage_m;
+        pool_row.mem_usage_bytes = node_row.mem_usage_bytes;
+        out[pool_insert_idx] = pool_row.clone();
+
+        cluster_row.cpu_request_m = cluster_row
+            .cpu_request_m
+            .saturating_add(pool_row.cpu_request_m);
+        cluster_row.cpu_limit_m = cluster_row.cpu_limit_m.saturating_add(pool_row.cpu_limit_m);
+        cluster_row.mem_request_bytes = cluster_row
+            .mem_request_bytes
+            .saturating_add(pool_row.mem_request_bytes);
+        cluster_row.mem_limit_bytes = cluster_row
+            .mem_limit_bytes
+            .saturating_add(pool_row.mem_limit_bytes);
+        cluster_row.pod_count = cluster_row.pod_count.saturating_add(pool_row.pod_count);
+        if let Some(g) = pool_row.gpu_count {
+            cluster_row.gpu_count = Some(cluster_row.gpu_count.unwrap_or(0).saturating_add(g));
+        }
+        if let Some(u) = pool_row.cpu_usage_m {
+            cluster_row.cpu_usage_m = Some(cluster_row.cpu_usage_m.unwrap_or(0).saturating_add(u));
+        }
+        if let Some(u) = pool_row.mem_usage_bytes {
+            cluster_row.mem_usage_bytes =
+                Some(cluster_row.mem_usage_bytes.unwrap_or(0).saturating_add(u));
+        }
+    }
+
     if cluster_row.gpu_count == Some(0) {
         cluster_row.gpu_count = None;
     }
     out[cluster_insert_idx] = cluster_row;
+}
+
+fn scale_u64_ratio(value: u64, num: u64, den: u64) -> u64 {
+    let scaled = u128::from(value).saturating_mul(u128::from(num)) / u128::from(den);
+    u64::try_from(scaled).unwrap_or(u64::MAX)
 }
 
 fn is_overprovisioned(

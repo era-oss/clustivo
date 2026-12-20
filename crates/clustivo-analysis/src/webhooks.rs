@@ -574,12 +574,18 @@ fn excludes_kube_system(namespace_selector: Option<&Value>) -> bool {
         return false;
     };
 
-    // Check matchLabels targeting a specific namespace other than kube-system.
+    // Check matchLabels targeting a specific namespace other than kube-system, or opt-in
+    // custom labels (e.g. `istio-injection: enabled`) not present on `kube-system`.
     if let Some(ml) = sel.get("matchLabels").and_then(Value::as_object) {
-        for ns_key in ["kubernetes.io/metadata.name", "name"] {
-            if let Some(val) = ml.get(ns_key).and_then(Value::as_str)
-                && val != "kube-system"
-            {
+        for (k, v) in ml {
+            let Some(val) = v.as_str() else {
+                continue;
+            };
+            if k == "kubernetes.io/metadata.name" || k == "name" {
+                if val != "kube-system" {
+                    return true;
+                }
+            } else if !is_known_kube_system_label(k, val) {
                 return true;
             }
         }
@@ -611,6 +617,17 @@ fn excludes_kube_system(namespace_selector: Option<&Value>) -> bool {
     }
 
     false
+}
+
+fn is_known_kube_system_label(key: &str, val: &str) -> bool {
+    matches!(
+        (key, val),
+        ("pod-security.kubernetes.io/enforce", "privileged")
+            | ("pod-security.kubernetes.io/audit", "privileged")
+            | ("pod-security.kubernetes.io/warn", "privileged")
+            | ("kubernetes.io/cluster-service", "true")
+            | ("control-plane", "true")
+    )
 }
 
 fn escalate(current: &mut WebhookRiskLevel, next: WebhookRiskLevel) {

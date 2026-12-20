@@ -256,7 +256,14 @@ pub async fn load_helm_releases_for_cluster(
         Some(ns) if !ns.is_empty() => vec![ns.to_owned()],
         _ => match pool.list_namespaces(cluster_id).await {
             Ok(list) if !list.is_empty() => list,
-            _ => vec!["default".to_owned()],
+            _ => {
+                let fallback = session.fallback_namespaces();
+                if fallback.is_empty() {
+                    vec!["default".to_owned()]
+                } else {
+                    fallback
+                }
+            }
         },
     };
 

@@ -993,7 +993,15 @@ fn xray_tree_rolls_up_health_and_handles_cycles() {
     insert_record(&mut snap, a);
     insert_record(&mut snap, b);
     let cyc_tree = build_xray_tree(&snap, Some("cyc"), None); // must not stack-overflow
-    assert!(cyc_tree.is_empty());
+    assert_eq!(
+        cyc_tree.len(),
+        1,
+        "pure A <-> B cycle must emit a deterministic fallback root"
+    );
+    assert_eq!(cyc_tree[0].key.name, "a");
+    assert_eq!(cyc_tree[0].children.len(), 1);
+    assert_eq!(cyc_tree[0].children[0].key.name, "b");
+    assert!(cyc_tree[0].children[0].children.is_empty());
 }
 
 #[test]

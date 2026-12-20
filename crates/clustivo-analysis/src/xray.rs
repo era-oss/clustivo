@@ -121,20 +121,8 @@ pub fn build_xray_tree(
         });
     }
 
-    let root_ids: Vec<String> = if let Some(root_key) = root {
-        let rid = object_node_id(root_key);
-        if by_id.contains_key(&rid) {
-            vec![rid]
-        } else {
-            return Vec::new();
-        }
-    } else {
-        let mut roots: Vec<String> = by_id
-            .keys()
-            .filter(|id| !has_parent.contains(*id))
-            .cloned()
-            .collect();
-        roots.sort_by(|a, b| {
+    let sort_ids = |ids: &mut Vec<String>| {
+        ids.sort_by(|a, b| {
             let ra = by_id.get(a);
             let rb = by_id.get(b);
             match (ra, rb) {
@@ -148,16 +136,68 @@ pub fn build_xray_tree(
                 _ => a.cmp(b),
             }
         });
+    };
+
+    let root_ids: Vec<String> = if let Some(root_key) = root {
+        let rid = object_node_id(root_key);
+        if by_id.contains_key(&rid) {
+            vec![rid]
+        } else {
+            return Vec::new();
+        }
+    } else {
+        let mut roots: Vec<String> = by_id
+            .keys()
+            .filter(|id| !has_parent.contains(*id))
+            .cloned()
+            .collect();
+        sort_ids(&mut roots);
         roots
     };
 
-    root_ids
-        .into_iter()
-        .filter_map(|rid| {
+    let mut visited_global = HashSet::new();
+    let mut trees: Vec<XRayTreeNode> = Vec::new();
+    for rid in root_ids {
+        let mut active_path = HashSet::new();
+        if let Some(node) = build_node(
+            &rid,
+            &by_id,
+            &children_map,
+            &mut active_path,
+            &mut visited_global,
+            0,
+        ) {
+            trees.push(node);
+        }
+    }
+
+    // Emit deterministic fallback roots for any unvisited nodes trapped in pure ownerReferences cycles.
+    if root.is_none() {
+        let mut remaining: Vec<String> = by_id
+            .keys()
+            .filter(|id| !visited_global.contains(*id))
+            .cloned()
+            .collect();
+        sort_ids(&mut remaining);
+        for rid in remaining {
+            if visited_global.contains(&rid) {
+                continue;
+            }
             let mut active_path = HashSet::new();
-            build_node(&rid, &by_id, &children_map, &mut active_path, 0)
-        })
-        .collect()
+            if let Some(node) = build_node(
+                &rid,
+                &by_id,
+                &children_map,
+                &mut active_path,
+                &mut visited_global,
+                0,
+            ) {
+                trees.push(node);
+            }
+        }
+    }
+
+    trees
 }
 
 fn build_node(
@@ -165,18 +205,27 @@ fn build_node(
     by_id: &HashMap<String, &ResourceRecord>,
     children_map: &BTreeMap<String, Vec<String>>,
     active_path: &mut HashSet<String>,
+    visited_global: &mut HashSet<String>,
     depth: usize,
 ) -> Option<XRayTreeNode> {
     if depth > 32 || !active_path.insert(id.to_owned()) {
         return None;
     }
+    visited_global.insert(id.to_owned());
     let rec = by_id.get(id)?;
 
     let mut children = Vec::new();
     let mut rolled_health = rec.health;
     if let Some(child_ids) = children_map.get(id) {
         for cid in child_ids {
-            if let Some(child_node) = build_node(cid, by_id, children_map, active_path, depth + 1) {
+            if let Some(child_node) = build_node(
+                cid,
+                by_id,
+                children_map,
+                active_path,
+                visited_global,
+                depth + 1,
+            ) {
                 rolled_health = worst_health(rolled_health, child_node.health);
                 children.push(child_node);
             }
@@ -207,8 +256,8 @@ fn worst_health(a: HealthLevel, b: HealthLevel) -> HealthLevel {
     fn rank(h: HealthLevel) -> u8 {
         match h {
             HealthLevel::Error => 4,
-            HealthLevel::Pending => 3,
-            HealthLevel::Warning => 2,
+            HealthLevel::Warning => 3,
+            HealthLevel::Pending => 2,
             HealthLevel::Unknown => 1,
             HealthLevel::Healthy => 0,
         }
