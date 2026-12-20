@@ -1,0 +1,403 @@
+//! Live Runtime Security Streams (`F-23.8`, `:runtime-sec`).
+//!
+//! Displays Falco & Tetragon runtime security alerts stream, Tetragon `TracingPolicy` table with
+//! `Sigkill` enforcement badges, and loopback-only Falcosidekick webhook receiver Start/Stop
+//! controls with Bearer token status.
+
+use clustivo_i18n::tr;
+use clustivo_types::{
+    RuntimeSecurityAlert, RuntimeSecuritySource, SecuritySeverity, TetragonPolicySummary,
+};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
+
+use crate::host::GuiHost;
+use crate::state::GuiAction;
+use crate::theme::ClustivoTheme;
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+};
+
+fn source_label(lang: clustivo_types::Language, src: RuntimeSecuritySource) -> &'static str {
+    match src {
+        RuntimeSecuritySource::FalcoPodLogs => tr(lang, "runtime_sec.falco"),
+        RuntimeSecuritySource::FalcosidekickWebhook => "Falcosidekick",
+        RuntimeSecuritySource::TetragonPodLogs => tr(lang, "runtime_sec.tetragon"),
+        RuntimeSecuritySource::TetragonCrd => "Tetragon CRD",
+    }
+}
+
+fn severity_colors(sev: SecuritySeverity, theme: &ClustivoTheme) -> StateColors {
+    match sev {
+        SecuritySeverity::Critical | SecuritySeverity::High => theme.k8s.failed,
+        SecuritySeverity::Medium => theme.k8s.pending,
+        SecuritySeverity::Low => theme.kit.c.info,
+        SecuritySeverity::Unknown => theme.k8s.neutral,
+    }
+}
+
+fn severity_label(sev: SecuritySeverity) -> &'static str {
+    match sev {
+        SecuritySeverity::Critical => "Critical",
+        SecuritySeverity::High => "High",
+        SecuritySeverity::Medium => "Medium",
+        SecuritySeverity::Low => "Low",
+        SecuritySeverity::Unknown => "Unknown",
+    }
+}
+
+pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let refresh_btn = Button::new(tr(lang, "shell.refresh"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::InspectRuntimeSecurity);
+        })
+        .build(k)
+        .key("runtime-sec-refresh-btn");
+
+    let mut root = col()
+        .key("view-runtime-security")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .child(view_header(
+            tr(lang, "runtime_sec.title"),
+            tr(lang, "runtime_sec.nav"),
+            Some(refresh_btn),
+            theme,
+        ));
+
+    // Loopback Falcosidekick webhook receiver & live stream controls
+    let wh = &gui.falco_webhook_state;
+    let wh_running = wh.running;
+    let stream_active = gui.runtime_security_streaming;
+    let bind_display = if wh.bind_address.is_empty() {
+        format!("127.0.0.1:{}", if wh.port == 0 { 8765 } else { wh.port })
+    } else {
+        format!("{}:{}", wh.bind_address, wh.port)
+    };
+    let webhook_port = if wh.port == 0 { 8765 } else { wh.port };
+
+    let controls_bar = row()
+        .key("runtime-sec-controls-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(status_pill(
+            if wh.running {
+                "Webhook Running"
+            } else {
+                "Webhook Stopped"
+            },
+            if wh.running {
+                theme.k8s.running
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(chip_pill(&format!("Loopback {bind_display}"), theme))
+        .child(chip_pill("Bearer Token: Required (keychain/env)", theme))
+        .child(chip_pill(&format!("Events: {}", wh.received_events), theme))
+        .child(spacer())
+        .child(
+            Button::new(if stream_active {
+                "Stop Stream"
+            } else {
+                "Start Stream"
+            })
+            .variant(if stream_active {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    if stream_active {
+                        GuiAction::StopRuntimeSecurityStream
+                    } else {
+                        GuiAction::StartRuntimeSecurityStream
+                    },
+                );
+            })
+            .build(k)
+            .key("runtime-sec-stream-toggle-btn"),
+        )
+        .child(
+            Button::new(if wh.running {
+                tr(lang, "runtime_sec.webhook_stop")
+            } else {
+                tr(lang, "runtime_sec.webhook_start")
+            })
+            .variant(if wh.running {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    if wh_running {
+                        GuiAction::StopFalcoWebhookReceiver
+                    } else {
+                        GuiAction::StartFalcoWebhookReceiver {
+                            port: webhook_port,
+                            auth_token: None,
+                        }
+                    },
+                );
+            })
+            .build(k)
+            .key("runtime-sec-webhook-toggle-btn"),
+        );
+
+    let mut controls_card = card_shell(theme)
+        .key("runtime-sec-webhook-card")
+        .gap(6.0)
+        .child(controls_bar);
+
+    if let Some(err) = &wh.last_error {
+        controls_card = controls_card.child(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(theme.k8s.failed.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    root = root.child(controls_card);
+
+    let Some(report) = gui
+        .active_cluster_state()
+        .and_then(|cs| cs.runtime_security.as_ref())
+    else {
+        return root.child(empty_state(
+            tr(lang, "runtime_sec.title"),
+            "No Falco or Tetragon alerts captured yet. Click Refresh or start the loopback webhook.",
+            theme,
+        ));
+    };
+
+    let mut body = col().w_full().min_w(0.0).gap(12.0);
+
+    // Detected sources strip
+    let mut sources_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(
+            &format!("Alerts: {}", report.alerts.len()),
+            theme,
+        ))
+        .child(chip_pill(
+            &format!(
+                "{}: {}",
+                tr(lang, "runtime_sec.tracing_policies"),
+                report.tracing_policies.len()
+            ),
+            theme,
+        ))
+        .child(status_pill(
+            tr(lang, "runtime_sec.attack_path_boost"),
+            theme.k8s.pending,
+            theme,
+        ));
+    for src in &report.detected_sources {
+        sources_row = sources_row.child(chip_pill(source_label(lang, *src), theme));
+    }
+    body = body.child(card_shell(theme).child(sources_row));
+
+    // Alerts stream
+    let mut alerts_col = col()
+        .key("runtime-sec-alerts-list")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0);
+    if report.alerts.is_empty() {
+        alerts_col = alerts_col.child(empty_state(
+            "No Runtime Alerts",
+            "Falco and Tetragon alert stream is quiet.",
+            theme,
+        ));
+    } else {
+        for (idx, alert) in report.alerts.iter().enumerate() {
+            alerts_col = alerts_col.child(render_alert_row(alert, idx, ctx));
+        }
+    }
+    body = body.child(alerts_col);
+
+    // Tetragon TracingPolicies table
+    let mut policies_card = card_shell(theme)
+        .key("runtime-sec-policies-card")
+        .gap(8.0)
+        .child(
+            text(tr(lang, "runtime_sec.tracing_policies"))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if report.tracing_policies.is_empty() {
+        policies_card = policies_card.child(
+            text("No Tetragon TracingPolicy or TracingPolicyNamespaced CRDs discovered.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for (idx, pol) in report.tracing_policies.iter().enumerate() {
+            policies_card = policies_card.child(render_policy_row(pol, idx, theme));
+        }
+    }
+    body = body.child(policies_card);
+
+    root.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body)
+            .scroll_bar(k),
+    )
+}
+
+fn render_alert_row<S: GuiHost>(
+    alert: &RuntimeSecurityAlert,
+    idx: usize,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+
+    let mut badges = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(status_pill(
+            severity_label(alert.severity),
+            severity_colors(alert.severity, theme),
+            theme,
+        ))
+        .child(chip_pill(source_label(lang, alert.source), theme));
+
+    if let Some(action) = &alert.action_taken {
+        let is_sigkill = action.eq_ignore_ascii_case("sigkill");
+        badges = badges.child(status_pill(
+            action,
+            if is_sigkill {
+                theme.k8s.failed
+            } else {
+                theme.k8s.pending
+            },
+            theme,
+        ));
+    }
+    if alert.occurrence_count > 1 {
+        badges = badges.child(chip_pill(&format!("×{}", alert.occurrence_count), theme));
+    }
+    if let (Some(ns), Some(pod)) = (&alert.namespace, &alert.pod_name) {
+        badges = badges.child(chip_pill(&format!("{ns}/{pod}"), theme));
+    }
+    if let Some(bin) = &alert.process_binary {
+        badges = badges.child(chip_pill(bin, theme));
+    }
+
+    card_shell(theme)
+        .key(format!("runtime-sec-alert-{idx}"))
+        .child(badges)
+        .child(
+            text(alert.rule_name.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(h_divider(k.c.border_weak))
+        .child(
+            text(alert.message.clone())
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+}
+
+fn render_policy_row(pol: &TetragonPolicySummary, idx: usize, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    let mut row_el = row()
+        .key(format!("runtime-sec-policy-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(
+            text(pol.key.name.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(chip_pill(
+            if pol.namespaced {
+                pol.key.namespace.as_deref().unwrap_or("Namespaced")
+            } else {
+                "Cluster-scoped"
+            },
+            theme,
+        ))
+        .child(chip_pill(&format!("kprobes: {}", pol.kprobe_count), theme))
+        .child(chip_pill(
+            &format!("tracepoints: {}", pol.tracepoint_count),
+            theme,
+        ));
+
+    if pol.enforces_sigkill {
+        row_el = row_el.child(status_pill("Sigkill", theme.k8s.failed, theme));
+    } else {
+        row_el = row_el.child(chip_pill("Audit / Monitor", theme));
+    }
+    row_el
+}

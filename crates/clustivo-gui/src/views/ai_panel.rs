@@ -8,7 +8,7 @@ use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{ActiveView, GuiAction, SettingsSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
@@ -19,22 +19,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
+    let ai_enabled = gui.config.ai_config.enabled;
+    let is_prod = gui.is_production(gui.active_cluster.as_ref());
+    let is_ro = gui.is_read_only(gui.active_cluster.as_ref());
+    let active_cluster_label = gui
+        .active_cluster
+        .as_ref()
+        .map(|cid| gui.cluster_display_name(cid))
+        .unwrap_or_else(|| "production".to_owned());
 
     let trailing = row()
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .min_w(0.0)
+        .center_y()
+        .child(status_pill(
+            if ai_enabled {
+                "AI Enabled"
+            } else {
+                "AI Disabled (Opt-In)"
+            },
+            if ai_enabled {
+                theme.k8s.running
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
         .child(status_pill("Secrets Redacted", theme.k8s.running, theme))
         .child(status_pill(
             tr(lang, "ai.ask_first_badge"),
             theme.k8s.pending,
             theme,
-        ));
+        ))
+        .child(
+            Button::new(tr(lang, "nav.settings"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetSettingsSubTab(SettingsSubTab::Ecosystem),
+                    );
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
+                })
+                .build(k)
+                .key("ai-open-settings-btn"),
+        );
 
     let header = view_header(
         tr(lang, "ai.title"),
-        tr(lang, "ai.disabled_notice"),
+        if ai_enabled {
+            "Opt-in troubleshooting with automatic secret redaction and explicit human Approve/Deny."
+        } else {
+            tr(lang, "ai.disabled_notice")
+        },
         Some(trailing),
         theme,
     );
@@ -112,117 +153,159 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     for prop in &gui.ai_pending_proposals {
         let approve_id = prop.proposal_id.clone();
         let deny_id = prop.proposal_id.clone();
-        proposals_col = proposals_col.child(
-            card_shell(theme)
-                .key(format!("ai-proposal-{}", prop.proposal_id))
-                .border(1.5, theme.k8s.pending.border)
-                .gap(8.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .child(status_pill(
-                            tr(lang, "ai.redacted_diff_title"),
-                            theme.k8s.pending,
-                            theme,
+        let prod_confirm_matched = !is_prod
+            || gui.widgets.confirm_input_edit.text.trim() == active_cluster_label
+            || gui.widgets.confirm_input_edit.text.trim() == prop.proposal_id;
+        let approve_disabled = is_ro || !prod_confirm_matched;
+        let mut proposal_card = card_shell(theme)
+            .key(format!("ai-proposal-{}", prop.proposal_id))
+            .border(1.5, theme.k8s.pending.border)
+            .gap(8.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(
+                        tr(lang, "ai.redacted_diff_title"),
+                        theme.k8s.pending,
+                        theme,
+                    ))
+                    .child(chip_pill(&prop.risk_tier, theme))
+                    .child(
+                        text(prop.title.clone())
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            )
+            .child(
+                text(prop.description.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(200.0)
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .child(chip_pill("Before (redacted)", theme)),
+                            )
+                            .child(
+                                CodeView::new(&prop.redacted_diff_before)
+                                    .language("yaml")
+                                    .line_numbers(true)
+                                    .build(k),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(200.0)
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .child(chip_pill("After (proposed)", theme)),
+                            )
+                            .child(
+                                CodeView::new(&prop.redacted_diff_after)
+                                    .language("yaml")
+                                    .line_numbers(true)
+                                    .build(k),
+                            ),
+                    ),
+            );
+
+        if is_prod {
+            proposal_card = proposal_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(
+                        tr(lang, "shell.prod_badge"),
+                        theme.k8s.prod_lock,
+                        theme,
+                    ))
+                    .child(
+                        text(format!(
+                            "Type `{active_cluster_label}` to confirm Prod approval:"
                         ))
-                        .child(chip_pill(&prop.risk_tier, theme))
-                        .child(
-                            text(prop.title.clone())
-                                .font(theme.ty_section)
-                                .color(k.c.text_base)
-                                .grow(1.0)
-                                .min_w(120.0),
-                        ),
-                )
-                .child(
-                    text(prop.description.clone())
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
                         .w_full()
                         .min_w(0.0),
+                    )
+                    .child(
+                        TextInput::new(&gui.widgets.confirm_input_edit)
+                            .placeholder(active_cluster_label.clone())
+                            .label("Production confirmation")
+                            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
+                            .build(k)
+                            .w(200.0),
+                    ),
+            );
+        }
+
+        proposal_card = proposal_card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(&prop.command_preview, theme))
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "ai.deny_action"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DenyAiAction(deny_id.clone()));
+                        })
+                        .build(k)
+                        .key(format!("ai-deny-btn-{}", prop.proposal_id)),
                 )
                 .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(200.0)
-                                .gap(4.0)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .min_w(0.0)
-                                        .child(chip_pill("Before (redacted)", theme)),
-                                )
-                                .child(
-                                    CodeView::new(&prop.redacted_diff_before)
-                                        .language("yaml")
-                                        .line_numbers(true)
-                                        .build(k),
-                                ),
-                        )
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(200.0)
-                                .gap(4.0)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .min_w(0.0)
-                                        .child(chip_pill("After (proposed)", theme)),
-                                )
-                                .child(
-                                    CodeView::new(&prop.redacted_diff_after)
-                                        .language("yaml")
-                                        .line_numbers(true)
-                                        .build(k),
-                                ),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .child(chip_pill(&prop.command_preview, theme))
-                        .child(spacer())
-                        .child(
-                            Button::new(tr(lang, "ai.deny_action"))
-                                .variant(ButtonVariant::Danger)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::DenyAiAction(deny_id.clone()));
-                                })
-                                .build(k)
-                                .key(format!("ai-deny-btn-{}", prop.proposal_id)),
-                        )
-                        .child(
-                            Button::new(tr(lang, "ai.approve_action"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::ApproveAiAction(approve_id.clone()));
-                                })
-                                .build(k)
-                                .key(format!("ai-approve-btn-{}", prop.proposal_id)),
-                        ),
+                    Button::new(tr(lang, "ai.approve_action"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(approve_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ApproveAiAction(approve_id.clone()));
+                        })
+                        .build(k)
+                        .key(format!("ai-approve-btn-{}", prop.proposal_id)),
                 ),
         );
+        proposals_col = proposals_col.child(proposal_card);
     }
 
     let mut tools_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();

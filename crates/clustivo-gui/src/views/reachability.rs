@@ -3,15 +3,57 @@
 //! clickable matched NetworkPolicy / Cilium policy explanation drawer.
 
 use clustivo_i18n::tr;
-use clustivo_types::ReachabilityVerdict;
+use clustivo_types::{
+    ObjectKey, ReachabilityVerdict, ResourceCategory, ResourceKindRef, ResourceUid,
+};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{ClusterRuntimeState, GuiAction, InspectorTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
+
+fn resolve_policy_object_key(
+    cs: &ClusterRuntimeState,
+    matrix: &clustivo_types::ReachabilityMatrix,
+    policy_name: &str,
+) -> ObjectKey {
+    for (kind_key, records) in &cs.resources_by_kind {
+        let is_policy_kind = kind_key.ends_with("/NetworkPolicy")
+            || kind_key.ends_with("/CiliumNetworkPolicy")
+            || kind_key.ends_with("/CiliumClusterwideNetworkPolicy");
+        if !is_policy_kind {
+            continue;
+        }
+        if let Some(rec) = records.iter().find(|r| {
+            r.key.name == policy_name
+                && (r.key.namespace.as_deref() == Some(matrix.namespace.as_str())
+                    || r.key.namespace.is_none())
+        }) {
+            return rec.key.clone();
+        }
+    }
+    ObjectKey {
+        cluster_id: matrix.cluster_id.clone(),
+        kind: ResourceKindRef {
+            group: "networking.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "NetworkPolicy".to_owned(),
+            plural: "networkpolicies".to_owned(),
+            namespaced: true,
+            short_names: vec!["netpol".to_owned()],
+            category: ResourceCategory::Networking,
+        },
+        namespace: Some(matrix.namespace.clone()),
+        name: policy_name.to_owned(),
+        uid: ResourceUid::new(format!(
+            "netpol:{}:{}:{}",
+            matrix.cluster_id.0, matrix.namespace, policy_name
+        )),
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -40,10 +82,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ));
 
-    let Some(matrix) = gui
-        .active_cluster_state()
-        .and_then(|c| c.reachability.as_ref())
-    else {
+    let Some(cs) = gui.active_cluster_state() else {
+        return content.child(empty_state(
+            "Reachability Matrix Not Evaluated",
+            "Click Refresh or press `:net` to compute source → destination workload verdicts.",
+            theme,
+        ));
+    };
+    let Some(matrix) = cs.reachability.as_ref() else {
         return content.child(empty_state(
             "Reachability Matrix Not Evaluated",
             "Click Refresh or press `:net` to compute source → destination workload verdicts.",
@@ -291,19 +337,48 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             theme,
                         )),
                 )
-                .child(
-                    text(if cell.policies.is_empty() {
-                        "Matched Policies: default allow (no NetworkPolicy selects this workload pair)."
-                            .to_owned()
-                    } else {
-                        format!("Matched Policies: {}", cell.policies.join(", "))
-                    })
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
-                ),
+                .child(if cell.policies.is_empty() {
+                    text("Matched Policies: default allow (no NetworkPolicy selects this workload pair).")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0)
+                } else {
+                    let mut pol_row = row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            text("Matched Policies:")
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        );
+                    for pol_name in &cell.policies {
+                        let pol_key = resolve_policy_object_key(cs, matrix, pol_name);
+                        pol_row = pol_row.child(
+                            Button::new(format!("YAML: {pol_name}"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::OpenInspector {
+                                            key: pol_key.clone(),
+                                            tab: InspectorTab::Yaml,
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key(format!("reach-pol-{pol_name}")),
+                        );
+                    }
+                    pol_row
+                }),
         );
     }
 

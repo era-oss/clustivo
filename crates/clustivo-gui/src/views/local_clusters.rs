@@ -1,0 +1,483 @@
+//! Local Kubernetes Clusters Lifecycle & Cluster API (`CAPI`) Inventory (`F-23.5`, `:local-clusters`).
+//!
+//! Shows provider cards (`k3d`, `kind`, `minikube`, `vcluster`) with Create / Start / Stop /
+//! Reset / Delete / Import Kubeconfig actions guarded by typed-name confirmation on destructive
+//! operations, plus the read-only Cluster API (`CAPI`) inventory table.
+
+use clustivo_i18n::tr;
+use clustivo_types::{
+    CapiClusterSummary, HealthLevel, LocalClusterActionKind, LocalClusterActionSpec,
+    LocalClusterProvider, LocalClusterProviderStatus,
+};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
+
+use crate::host::GuiHost;
+use crate::state::GuiAction;
+use crate::theme::ClustivoTheme;
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+};
+
+fn provider_name(provider: LocalClusterProvider) -> &'static str {
+    match provider {
+        LocalClusterProvider::K3d => "k3d",
+        LocalClusterProvider::Kind => "kind",
+        LocalClusterProvider::Minikube => "minikube",
+        LocalClusterProvider::VCluster => "vcluster",
+    }
+}
+
+fn health_colors(health: HealthLevel, theme: &ClustivoTheme) -> StateColors {
+    match health {
+        HealthLevel::Healthy => theme.k8s.running,
+        HealthLevel::Warning | HealthLevel::Pending => theme.k8s.pending,
+        HealthLevel::Error => theme.k8s.failed,
+        HealthLevel::Unknown => theme.k8s.neutral,
+    }
+}
+
+pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let refresh_btn = Button::new(tr(lang, "shell.refresh"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ProbeLocalClusterProviders);
+            dispatch(s, tx, GuiAction::InspectClusterApi);
+        })
+        .build(k)
+        .key("local-clusters-refresh-btn");
+
+    let mut root = col()
+        .key("view-local-clusters")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .child(view_header(
+            tr(lang, "local_clusters.title"),
+            tr(lang, "local_clusters.nav"),
+            Some(refresh_btn),
+            theme,
+        ));
+
+    // Shared cluster name + destructive typed confirm bar
+    let target_name = {
+        let n = gui.widgets.local_cluster_name_edit.text.trim();
+        if n.is_empty() {
+            "dev-local".to_owned()
+        } else {
+            n.to_owned()
+        }
+    };
+    let typed_confirm = gui.widgets.confirm_input_edit.text.trim().to_owned();
+    let delete_confirmed = !typed_confirm.is_empty() && typed_confirm == target_name;
+
+    let wizard_card = card_shell(theme)
+        .key("local-clusters-wizard-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.local_cluster_name_edit)
+                        .placeholder("dev-local")
+                        .label("Cluster Name")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.local_cluster_name_edit)
+                        .build(k)
+                        .key("local-cluster-name-input")
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.confirm_input_edit)
+                        .placeholder(&target_name)
+                        .label(tr(lang, "local_clusters.confirm_delete"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
+                        .build(k)
+                        .key("local-cluster-confirm-input")
+                        .grow(1.0)
+                        .min_w(180.0),
+                ),
+        );
+    root = root.child(wizard_card);
+
+    if let Some(res) = &gui.last_local_cluster_result {
+        root = root.child(
+            card_shell(theme).key("local-clusters-last-result").child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(
+                        if res.exit_code == 0 { "OK" } else { "Error" },
+                        if res.exit_code == 0 {
+                            theme.k8s.running
+                        } else {
+                            theme.k8s.failed
+                        },
+                        theme,
+                    ))
+                    .child(chip_pill(provider_name(res.provider), theme))
+                    .child(
+                        text(res.summary.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            ),
+        );
+    }
+
+    let mut body = col().w_full().min_w(0.0).gap(12.0);
+
+    // Local Providers Section
+    let mut providers_card = card_shell(theme)
+        .key("local-clusters-providers-card")
+        .gap(8.0)
+        .child(
+            text(tr(lang, "local_clusters.providers"))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if gui.local_cluster_providers.is_empty() {
+        providers_card = providers_card.child(empty_state(
+            tr(lang, "local_clusters.providers"),
+            "Click Refresh to probe k3d, kind, minikube, and vcluster binaries.",
+            theme,
+        ));
+    } else {
+        for (idx, p) in gui.local_cluster_providers.iter().enumerate() {
+            providers_card = providers_card.child(render_provider_card(
+                p,
+                idx,
+                &target_name,
+                delete_confirmed,
+                &typed_confirm,
+                ctx,
+            ));
+        }
+    }
+    body = body.child(providers_card);
+
+    // Cluster API (CAPI) Inventory Section
+    let mut capi_card = card_shell(theme)
+        .key("local-clusters-capi-card")
+        .gap(8.0)
+        .child(
+            text(tr(lang, "capi.section_title"))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    let capi_report = gui
+        .active_cluster_state()
+        .and_then(|cs| cs.capi_inventory.as_ref());
+
+    match capi_report {
+        Some(rep) if !rep.clusters.is_empty() => {
+            for (idx, cluster) in rep.clusters.iter().enumerate() {
+                capi_card = capi_card.child(render_capi_cluster_row(cluster, idx, ctx));
+            }
+        }
+        Some(_) => {
+            capi_card = capi_card.child(
+                text(
+                    "No Cluster API (CAPI) workload clusters detected on this management cluster.",
+                )
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            );
+        }
+        None => {
+            capi_card = capi_card.child(
+                text("Cluster API inventory not scanned yet. Click Refresh.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+    }
+    body = body.child(capi_card);
+
+    root.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body)
+            .scroll_bar(k),
+    )
+}
+
+fn render_provider_card<S: GuiHost>(
+    p: &LocalClusterProviderStatus,
+    idx: usize,
+    target_name: &str,
+    delete_confirmed: bool,
+    typed_confirm: &str,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let provider = p.provider;
+    let name_base = target_name.to_owned();
+    let confirm_opt = delete_confirmed.then(|| typed_confirm.to_owned());
+
+    let mk_action = |kind: LocalClusterActionKind, conf: Option<String>| LocalClusterActionSpec {
+        provider,
+        action: kind,
+        cluster_name: name_base.clone(),
+        workers: 1,
+        k8s_image_or_version: None,
+        host_cluster_id: None,
+        host_namespace: None,
+        confirmation_name: conf,
+    };
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(status_pill(
+            if p.available { "Installed" } else { "Missing" },
+            if p.available {
+                theme.k8s.running
+            } else {
+                theme.k8s.neutral
+            },
+            theme,
+        ))
+        .child(
+            text(provider_name(provider))
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+
+    if let Some(ver) = &p.version {
+        header = header.child(chip_pill(ver, theme));
+    }
+    if !p.existing_clusters.is_empty() {
+        header = header.child(chip_pill(
+            &format!("clusters: {}", p.existing_clusters.join(", ")),
+            theme,
+        ));
+    }
+
+    let create_spec = mk_action(LocalClusterActionKind::Create, None);
+    let start_spec = mk_action(LocalClusterActionKind::Start, None);
+    let stop_spec = mk_action(LocalClusterActionKind::Stop, None);
+    let reset_spec = mk_action(LocalClusterActionKind::Reset, confirm_opt.clone());
+    let delete_spec = mk_action(LocalClusterActionKind::Delete, confirm_opt);
+    let import_spec = mk_action(LocalClusterActionKind::ImportKubeconfig, None);
+
+    let actions_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            Button::new(tr(lang, "local_clusters.create"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(!p.available)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunLocalClusterAction(create_spec.clone()));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "local_clusters.start"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!p.available)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunLocalClusterAction(start_spec.clone()));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "local_clusters.stop"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!p.available)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunLocalClusterAction(stop_spec.clone()));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "local_clusters.import_kubeconfig"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(!p.available)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunLocalClusterAction(import_spec.clone()));
+                })
+                .build(k),
+        )
+        .child(spacer())
+        .child(
+            Button::new(tr(lang, "local_clusters.reset"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(!p.available || !delete_confirmed)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunLocalClusterAction(reset_spec.clone()));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "local_clusters.delete"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(!p.available || !delete_confirmed)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::RunLocalClusterAction(delete_spec.clone()));
+                })
+                .build(k),
+        );
+
+    col()
+        .key(format!("local-provider-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(header)
+        .child(actions_row)
+}
+
+fn render_capi_cluster_row<S: GuiHost>(
+    cluster: &CapiClusterSummary,
+    idx: usize,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(status_pill(
+            &format!("{}: {}", tr(lang, "capi.phase"), cluster.phase),
+            health_colors(cluster.health, theme),
+            theme,
+        ))
+        .child(
+            text(cluster.key.name.clone())
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(chip_pill(
+            &format!(
+                "{}: {}",
+                tr(lang, "capi.control_plane"),
+                if cluster.control_plane_ready {
+                    "Ready"
+                } else {
+                    "Pending"
+                }
+            ),
+            theme,
+        ))
+        .child(chip_pill(
+            &format!(
+                "{}: {}/{}",
+                tr(lang, "capi.machines"),
+                cluster.ready_machines,
+                cluster.desired_machines
+            ),
+            theme,
+        ));
+    if let Some(ver) = &cluster.k8s_version {
+        header = header.child(chip_pill(ver, theme));
+    }
+
+    let mut card = col()
+        .key(format!("capi-cluster-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(4.0)
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(header);
+
+    if !cluster.machines.is_empty() {
+        card = card.child(h_divider(k.c.border_weak));
+        for m in &cluster.machines {
+            card = card.child(
+                text(format!(
+                    "{} • {} • {}",
+                    m.key.name,
+                    m.phase,
+                    m.node_name.as_deref().unwrap_or("unassigned")
+                ))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            );
+        }
+    }
+
+    card
+}

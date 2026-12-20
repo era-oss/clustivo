@@ -285,8 +285,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
         for lbl in &custom_label_cols {
             let lbl_rm = lbl.clone();
+            let chip_label = if let Some(ann) = lbl
+                .strip_prefix("ann:")
+                .or_else(|| lbl.strip_prefix("annotation:"))
+            {
+                format!("ann:{ann} ×")
+            } else {
+                format!("label:{lbl} ×")
+            };
             chip_strip = chip_strip.child(
-                Button::new(format!("label:{lbl} ×"))
+                Button::new(chip_label)
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -296,10 +304,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             );
         }
 
-        // Custom Label Column quick-add input
+        // Custom Label / Annotation Column quick-add input (`T4-60`)
         let label_input = TextInput::new(&gui.widgets.custom_label_col_edit)
-            .placeholder("+ label column (e.g. app)")
-            .label("Add custom label column")
+            .placeholder("+ label or ann:<key>")
+            .label("Add custom label or annotation column")
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.custom_label_col_edit)
             .on_submit(move |s: &mut S, tx: &mut Tx| {
                 let k_val = s.gui().widgets.custom_label_col_edit.text.clone();
@@ -713,7 +721,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     if total_rows == 0 {
         return container.child(empty_state(
             &format!("No {} match the current scope", gui.active_kind.plural),
-            "Try switching namespace, disabling Error Zoom (Ctrl+Z), or clearing the Property Filter DSL.",
+            "Try switching namespace, disabling Error Zoom (Ctrl+Shift+Z / Alt+Z), or clearing the Property Filter DSL.",
             theme,
         ));
     }
@@ -767,7 +775,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         let rec = &found.record;
         let cond_str = rec
             .extra_columns
-            .get("conditions")
+            .get("Conditions")
+            .or_else(|| rec.extra_columns.get("conditions"))
             .cloned()
             .unwrap_or_else(|| rec.status_phase.clone());
         let card = col()
@@ -808,6 +817,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let theme_cloned = theme.clone();
     let jp_result_rc = Rc::new(gui.jsonpath_bar.result.clone());
     let jp_open = gui.jsonpath_bar.open && gui.jsonpath_bar.result.is_some();
+    let cluster_display_names: Rc<std::collections::HashMap<String, String>> = Rc::new(
+        gui.cluster_order
+            .iter()
+            .map(|cid| (cid.0.clone(), gui.cluster_display_name(cid)))
+            .collect(),
+    );
+    let cell_tooltip_layer: Rc<std::cell::RefCell<Vec<El>>> =
+        Rc::new(std::cell::RefCell::new(Vec::new()));
+    let cell_tooltip_layer_for_cell = Rc::clone(&cell_tooltip_layer);
 
     let mut table = Table::new(
         |s: &S| &s.gui().widgets.resources_table,
@@ -913,6 +931,32 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .sortable(),
                     );
             }
+            "CronJob" => {
+                table = table
+                    .column(
+                        TableColumn::new("cj_schedule", "Schedule")
+                            .width(126.0)
+                            .min(90.0),
+                    )
+                    .column(
+                        TableColumn::new("cj_suspend", "Suspend")
+                            .width(78.0)
+                            .min(60.0),
+                    )
+                    .column(
+                        TableColumn::new("ready", tr(lang, "col.ready"))
+                            .width(76.0)
+                            .min(58.0)
+                            .align(Align::End),
+                    )
+                    .column(
+                        TableColumn::new("restarts", tr(lang, "col.restarts"))
+                            .width(82.0)
+                            .min(62.0)
+                            .align(Align::End)
+                            .sortable(),
+                    );
+            }
             "Node" => {
                 table = table
                     .column(
@@ -954,11 +998,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             );
         }
 
-        // Custom Promoted Label Columns (`F-03.5`)
+        // Custom Promoted Label / Annotation Columns (`F-03.5`, `T4-60`)
         for lbl_key in &custom_label_cols {
             let col_id = format!("label:{lbl_key}");
+            let header_label = if let Some(ann) = lbl_key
+                .strip_prefix("ann:")
+                .or_else(|| lbl_key.strip_prefix("annotation:"))
+            {
+                format!("ann:{ann}")
+            } else {
+                format!("lbl:{lbl_key}")
+            };
             table = table.column(
-                TableColumn::new(col_id, format!("lbl:{lbl_key}"))
+                TableColumn::new(col_id, header_label)
                     .width(116.0)
                     .min(78.0)
                     .sortable(),
@@ -1011,7 +1063,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 return Cell::text(val).mono();
             }
             if let Some(lbl_key) = col_id.strip_prefix("label:") {
-                return match rec.labels.get(lbl_key) {
+                let val_opt = if let Some(ann_key) = lbl_key
+                    .strip_prefix("ann:")
+                    .or_else(|| lbl_key.strip_prefix("annotation:"))
+                {
+                    rec.annotations.get(ann_key)
+                } else {
+                    rec.labels.get(lbl_key)
+                };
+                return match val_opt {
                     Some(v) => Cell::el(chip_pill(v, &theme_cloned)),
                     None => Cell::text("—").muted(),
                 };
@@ -1021,6 +1081,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     if row_data.hidden_matches.is_empty() {
                         Cell::text(rec.key.name.clone()).mono()
                     } else {
+                        // T4-11: Reserve room for Name before showing hidden-match chips;
+                        // collapse overflow into `+N` with hover Tooltip listing all hidden matches.
+                        let chip_budget = if rec.key.name.len() > 26 {
+                            0
+                        } else if rec.key.name.len() > 16 {
+                            1
+                        } else {
+                            2
+                        };
                         let mut name_row = row().w_full().min_w(0.0).gap(6.0).center_y().child(
                             text(rec.key.name.clone())
                                 .font(theme_cloned.ty_mono_num)
@@ -1029,23 +1098,75 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                                 .shrink()
                                 .min_w(0.0),
                         );
-                        let shown = row_data.hidden_matches.iter().take(2);
-                        for (c_name, c_val) in shown {
+                        for (c_name, c_val) in row_data.hidden_matches.iter().take(chip_budget) {
                             name_row = name_row
                                 .child(chip_pill(&format!("{c_name}:{c_val}"), &theme_cloned));
                         }
-                        if row_data.hidden_matches.len() > 2 {
-                            let extra = row_data.hidden_matches.len() - 2;
-                            name_row =
-                                name_row.child(chip_pill(&format!("+{extra}"), &theme_cloned));
+                        if row_data.hidden_matches.len() > chip_budget {
+                            let extra = row_data.hidden_matches.len() - chip_budget;
+                            let all_matches = row_data
+                                .hidden_matches
+                                .iter()
+                                .map(|(c_name, c_val)| format!("{c_name}: {c_val}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            let overflow_chip = chip_pill(&format!("+{extra}"), &theme_cloned)
+                                .label(all_matches.clone());
+                            let tipped = Tooltip::new(format!("tt-hm-{}", rec.key.uid.0))
+                                .trigger(overflow_chip)
+                                .text(&theme_cloned.kit, all_matches)
+                                .build(
+                                    &theme_cloned.kit,
+                                    &mut cell_tooltip_layer_for_cell.borrow_mut(),
+                                );
+                            name_row = name_row.child(tipped);
                         }
                         Cell::el(name_row)
                     }
                 }
                 "kind" => Cell::el(chip_pill(&rec.key.kind.kind, &theme_cloned)),
-                "cluster" => Cell::el(chip_pill(&rec.key.cluster_id.0, &theme_cloned)),
+                "cluster" => {
+                    // T4-48: Color-coded Cluster display-name chip
+                    let display = cluster_display_names
+                        .get(&rec.key.cluster_id.0)
+                        .cloned()
+                        .unwrap_or_else(|| rec.key.cluster_id.0.clone());
+                    Cell::el(color_coded_scope_chip(&display, &theme_cloned))
+                }
                 "namespace" => {
-                    Cell::text(rec.key.namespace.clone().unwrap_or_else(|| "—".to_owned())).muted()
+                    // T4-48: Color-coded Namespace chip
+                    match rec.key.namespace.as_deref() {
+                        Some(ns) if !ns.is_empty() => {
+                            Cell::el(color_coded_scope_chip(ns, &theme_cloned))
+                        }
+                        _ => Cell::text("—").muted(),
+                    }
+                }
+                "cj_schedule" => {
+                    let sched = rec
+                        .extra_columns
+                        .get("Schedule")
+                        .or_else(|| rec.extra_columns.get("schedule"))
+                        .cloned()
+                        .unwrap_or_else(|| "—".to_owned());
+                    Cell::text(sched).mono()
+                }
+                "cj_suspend" => {
+                    let susp = rec
+                        .extra_columns
+                        .get("Suspend")
+                        .or_else(|| rec.extra_columns.get("suspend"))
+                        .cloned()
+                        .unwrap_or_else(|| "False".to_owned());
+                    if susp.eq_ignore_ascii_case("true") {
+                        Cell::el(status_pill(
+                            "Suspended",
+                            theme_cloned.k8s.pending,
+                            &theme_cloned,
+                        ))
+                    } else {
+                        Cell::text(susp).muted()
+                    }
                 }
                 "status" => {
                     let label = effective_status_label(rec);
@@ -1080,9 +1201,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     }
                 }
                 "ip" => {
+                    // T4-15: Read capitalized "ClusterIP" first (with lowercase fallbacks)
                     let ip_val = rec
                         .pod_ip
                         .as_deref()
+                        .or_else(|| rec.extra_columns.get("ClusterIP").map(String::as_str))
                         .or_else(|| rec.extra_columns.get("clusterIP").map(String::as_str))
                         .or_else(|| rec.extra_columns.get("ip").map(String::as_str))
                         .unwrap_or("—");
@@ -1109,32 +1232,44 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     } else if let Some(ep) = rec.extra_columns.get("endpoints") {
                         Cell::text(ep.clone()).mono()
                     } else {
-                        Cell::text("ready").muted()
+                        Cell::text("unknown").muted()
                     }
                 }
                 "node_cpu_bar" => {
-                    let used = rec.cpu_usage_m.unwrap_or(0);
-                    let alloc = rec.cpu_limit_m.or(rec.cpu_request_m).unwrap_or(4000).max(1);
-                    let pct = ((used as f32 / alloc as f32) * 100.0).clamp(0.0, 100.0);
-                    Cell::el(render_allocatable_bar(
-                        &format!("{} ({:.0}%)", format_millicores(lang, used), pct),
-                        pct,
-                        &theme_cloned,
-                    ))
+                    // T4-13: Render "N/A" when Node CPU metrics are absent instead of fake 0%
+                    match rec.cpu_usage_m {
+                        Some(used) => {
+                            let alloc =
+                                rec.cpu_limit_m.or(rec.cpu_request_m).unwrap_or(4000).max(1);
+                            let pct = ((used as f32 / alloc as f32) * 100.0).clamp(0.0, 100.0);
+                            Cell::el(render_allocatable_bar(
+                                &format!("{} ({:.0}%)", format_millicores(lang, used), pct),
+                                pct,
+                                &theme_cloned,
+                            ))
+                        }
+                        None => Cell::text("N/A").muted(),
+                    }
                 }
                 "node_mem_bar" => {
-                    let used = rec.mem_usage_bytes.unwrap_or(0);
-                    let alloc = rec
-                        .mem_limit_bytes
-                        .or(rec.mem_request_bytes)
-                        .unwrap_or(8 * 1024 * 1024 * 1024)
-                        .max(1);
-                    let pct = ((used as f64 / alloc as f64) * 100.0).clamp(0.0, 100.0) as f32;
-                    Cell::el(render_allocatable_bar(
-                        &format!("{} ({:.0}%)", format_bytes(lang, used), pct),
-                        pct,
-                        &theme_cloned,
-                    ))
+                    // T4-13: Render "N/A" when Node Memory metrics are absent instead of fake 0%
+                    match rec.mem_usage_bytes {
+                        Some(used) => {
+                            let alloc = rec
+                                .mem_limit_bytes
+                                .or(rec.mem_request_bytes)
+                                .unwrap_or(8 * 1024 * 1024 * 1024)
+                                .max(1);
+                            let pct =
+                                ((used as f64 / alloc as f64) * 100.0).clamp(0.0, 100.0) as f32;
+                            Cell::el(render_allocatable_bar(
+                                &format!("{} ({:.0}%)", format_bytes(lang, used), pct),
+                                pct,
+                                &theme_cloned,
+                            ))
+                        }
+                        None => Cell::text("N/A").muted(),
+                    }
                 }
                 "jsonpath_val" => {
                     let matched = jp_result_rc
@@ -1235,6 +1370,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         });
 
     let table_el = table.build(ctx.host, k).grow(1.0).h_full().min_h(0.0);
+    layer.extend(cell_tooltip_layer.borrow_mut().drain(..));
 
     container.child(
         col()
@@ -1337,6 +1473,8 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
         "MutatingWebhookConfiguration"
             | "ValidatingWebhookConfiguration"
             | "ValidatingAdmissionPolicy"
+            | "MutatingAdmissionPolicy"
+            | "MutatingAdmissionPolicyBinding"
     );
     if !gui.webhooks_panel_expanded && !has_risk && !viewing_webhook_kind {
         return None;
@@ -1427,7 +1565,7 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
     if gui.webhooks_panel_expanded
         && let Some(r) = report
     {
-        for entry in r.entries.iter().take(8) {
+        for entry in &r.entries {
             let kind_short = match entry.kind {
                 WebhookKind::MutatingWebhookConfiguration => "Mutating",
                 WebhookKind::ValidatingWebhookConfiguration => "Validating",
@@ -1688,4 +1826,35 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
     }
 
     Some(wrapper)
+}
+
+/// Deterministic color-coded Cluster or Namespace scope chip (`T4-48`).
+fn color_coded_scope_chip(label: &str, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    let hash = label.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    let accent = if theme.pod_colors.is_empty() {
+        k.c.text_accent
+    } else {
+        theme.pod_colors[(hash as usize) % theme.pod_colors.len()]
+    };
+    row()
+        .shrink_by(0.0)
+        .center_y()
+        .gap(5.0)
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(k.c.layer_02)
+        .border(1.0, accent)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(accent).a11y_hidden())
+        .child(
+            text(label)
+                .font(theme.ty_mono_num)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
 }

@@ -5,12 +5,14 @@
 //! - **OpenCost**: optional OpenCost `/allocation` breakdown by Namespace/Workload.
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{CapacityRow, CapacityRowLevel, Language, RightsizingKind};
+use clustivo_types::{
+    CapacityRow, CapacityRowLevel, Language, LocalPricingConfig, RightsizingKind,
+};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar};
 
 use crate::host::GuiHost;
-use crate::state::{CapacitySubTab, GuiAction, build_rightsizing_patch_yaml};
+use crate::state::{CapacitySubTab, GuiAction};
 use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, status_pill, view_header};
 
 fn capacity_level_label(level: CapacityRowLevel, lang: Language) -> &'static str {
@@ -165,19 +167,12 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
         .iter()
         .filter(|r| r.oom_risk_warning)
         .collect();
-    let est_monthly_savings: u64 = overprov
-        .iter()
-        .map(|r| {
-            let waste_cpu_m = r
-                .cpu_request_m
-                .saturating_sub(r.cpu_usage_m.unwrap_or(r.cpu_request_m / 2));
-            let waste_mem_gb = r
-                .mem_request_bytes
-                .saturating_sub(r.mem_usage_bytes.unwrap_or(r.mem_request_bytes / 2))
-                / 1_073_741_824;
-            (waste_cpu_m / 100) * 3 + waste_mem_gb * 4
-        })
-        .sum();
+    let est_monthly_savings = estimate_matrix_monthly_savings_usd(&overprov, &gui.config.pricing);
+    let savings_label = if est_monthly_savings >= 100.0 {
+        format!("~${est_monthly_savings:.0}/mo")
+    } else {
+        format!("~${est_monthly_savings:.2}/mo")
+    };
 
     content = content.child(
         row()
@@ -206,7 +201,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
             ))
             .child(finops_kpi(
                 "EST. MONTHLY SAVINGS",
-                &format!("~${est_monthly_savings}/mo"),
+                &savings_label,
                 theme.k8s.running.fg,
                 theme,
             )),
@@ -252,7 +247,46 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
                 .build(k),
         );
     }
+    let collapsible_parent_ids: Vec<String> = gui
+        .capacity_rows
+        .iter()
+        .filter(|row| {
+            gui.capacity_rows
+                .iter()
+                .any(|other| other.parent_id.as_deref() == Some(row.id.as_str()))
+        })
+        .map(|row| row.id.clone())
+        .collect();
+    let collapse_ids_click = collapsible_parent_ids.clone();
+
     filter_bar = filter_bar
+        .child(
+            Button::new("Expand All")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    s.gui_mut().capacity_collapsed_ids.clear();
+                    s.gui_mut().bump_revision();
+                })
+                .build(k)
+                .key("capacity-expand-all-btn"),
+        )
+        .child(
+            Button::new("Collapse All")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(collapsible_parent_ids.is_empty())
+                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    let set = &mut s.gui_mut().capacity_collapsed_ids;
+                    set.clear();
+                    for id in &collapse_ids_click {
+                        set.insert(id.clone());
+                    }
+                    s.gui_mut().bump_revision();
+                })
+                .build(k)
+                .key("capacity-collapse-all-btn"),
+        )
         .child(spacer())
         .child(legend_swatch("Actual", theme.k8s.running.fg, theme))
         .child(legend_swatch("Requests", k.c.text_accent, theme))
@@ -351,6 +385,26 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
         {
             header = header.child(chip_pill(&format!("{gpus} GPUs"), theme));
         }
+        if let Some(cpu_alloc) = cap.cpu_allocatable_m.filter(|&v| v > 0) {
+            let pct_alloc = (cap.cpu_request_m as f64 / cpu_alloc as f64) * 100.0;
+            let headroom = cpu_alloc.saturating_sub(cap.cpu_request_m);
+            header = header
+                .child(chip_pill(&format!("CPU {pct_alloc:.0}% of Alloc"), theme))
+                .child(chip_pill(
+                    &format!("CPU Headroom {}", format_millicores(lang, headroom)),
+                    theme,
+                ));
+        }
+        if let Some(mem_alloc) = cap.mem_allocatable_bytes.filter(|&v| v > 0) {
+            let pct_alloc = (cap.mem_request_bytes as f64 / mem_alloc as f64) * 100.0;
+            let headroom = mem_alloc.saturating_sub(cap.mem_request_bytes);
+            header = header
+                .child(chip_pill(&format!("Mem {pct_alloc:.0}% of Alloc"), theme))
+                .child(chip_pill(
+                    &format!("Mem Headroom {}", format_bytes(lang, headroom)),
+                    theme,
+                ));
+        }
         if cap.oom_risk_warning {
             header = header.child(status_pill("OOM Risk", theme.k8s.failed, theme));
         } else if cap.overprovisioned_warning {
@@ -447,9 +501,12 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
     }
 
     for rec in recs {
-        let patch_yaml = build_rightsizing_patch_yaml(rec);
-        let patch_preview = patch_yaml.clone();
-        let patch_copy = patch_yaml.clone();
+        let patch_yaml = rec
+            .patch_yaml
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let badge_colors = match rec.kind {
             RightsizingKind::OomRisk => theme.k8s.failed,
             RightsizingKind::Overprovisioned | RightsizingKind::Idle => theme.k8s.pending,
@@ -490,6 +547,70 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
             hdr = hdr.child(chip_pill(tr(ctx.lang, "finops.estimated_badge"), theme));
         }
 
+        let patch_footer = if let Some(yaml) = patch_yaml {
+            let patch_preview = yaml.clone();
+            let patch_copy = yaml;
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .child(
+                    Button::new("Preview Patch")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SelectRightsizingPatch(Some(patch_preview.clone())),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(ctx.lang, "rightsizing.copy_patch"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "Rightsizing Patch".to_owned(),
+                                    text: patch_copy.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .build(k),
+                )
+        } else {
+            // Explicit immutability note when workload has no mutable controller patch (`T4-31`).
+            row()
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(theme.k8s.neutral.bg)
+                .border(1.0, theme.k8s.neutral.border)
+                .child(status_pill("Immutable Workload", theme.k8s.neutral, theme))
+                .child(
+                    text("No strategic-merge patch generated: Pod is standalone or owned by an immutable controller (e.g. Job). Update the source template instead.")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(160.0),
+                )
+        };
+
         content = content.child(
             card_shell(theme)
                 .gap(6.0)
@@ -502,44 +623,7 @@ fn render_rightsizing<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -
                         .w_full()
                         .min_w(0.0),
                 )
-                .child(
-                    row()
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .child(
-                            Button::new("Preview Patch")
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::SelectRightsizingPatch(Some(
-                                            patch_preview.clone(),
-                                        )),
-                                    );
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(tr(ctx.lang, "rightsizing.copy_patch"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::CopyText {
-                                            label: "Rightsizing Patch".to_owned(),
-                                            text: patch_copy.clone(),
-                                            sensitive: false,
-                                        },
-                                    );
-                                })
-                                .build(k),
-                        ),
-                ),
+                .child(patch_footer),
         );
     }
 
@@ -746,4 +830,73 @@ fn legend_swatch(label: &str, color: Color, theme: &crate::theme::ClustivoTheme)
                 .font(theme.ty_overline)
                 .color(theme.kit.c.text_muted),
         )
+}
+
+/// Computes estimated monthly savings from overprovisioned Capacity Matrix rows using the
+/// configured [`LocalPricingConfig`] sheet (`T4-31`).
+#[must_use]
+fn estimate_matrix_monthly_savings_usd(
+    overprov: &[&CapacityRow],
+    pricing: &LocalPricingConfig,
+) -> f64 {
+    let cpu_rate = pricing.cpu_per_core_hour_usd.max(0.0);
+    let mem_rate = pricing.memory_per_gib_hour_usd.max(0.0);
+    let hours = pricing.hours_per_month.max(0.0);
+    overprov
+        .iter()
+        .map(|r| {
+            let waste_cpu_cores = r
+                .cpu_request_m
+                .saturating_sub(r.cpu_usage_m.unwrap_or(r.cpu_request_m / 2))
+                as f64
+                / 1_000.0;
+            let waste_mem_gib = r
+                .mem_request_bytes
+                .saturating_sub(r.mem_usage_bytes.unwrap_or(r.mem_request_bytes / 2))
+                as f64
+                / 1_073_741_824.0;
+            (waste_cpu_cores * cpu_rate + waste_mem_gib * mem_rate) * hours
+        })
+        .sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::ClusterId;
+
+    #[test]
+    fn matrix_savings_uses_configured_pricing_sheet() {
+        let row = CapacityRow {
+            id: "r1".to_owned(),
+            parent_id: None,
+            cluster_id: ClusterId::new("c1"),
+            level: CapacityRowLevel::Pod,
+            depth: 1,
+            name: "api-0".to_owned(),
+            namespace: Some("default".to_owned()),
+            cpu_allocatable_m: None,
+            cpu_request_m: 2_000,
+            cpu_limit_m: 4_000,
+            cpu_usage_m: Some(1_000),
+            mem_allocatable_bytes: None,
+            mem_request_bytes: 2 * 1_073_741_824,
+            mem_limit_bytes: 4 * 1_073_741_824,
+            mem_usage_bytes: Some(1_073_741_824),
+            pod_count: 1,
+            pod_capacity: None,
+            gpu_count: None,
+            overprovisioned_warning: true,
+            oom_risk_warning: false,
+        };
+        let pricing = LocalPricingConfig {
+            cpu_per_core_hour_usd: 0.10,
+            memory_per_gib_hour_usd: 0.02,
+            gpu_per_hour_usd: 1.0,
+            hours_per_month: 730.0,
+        };
+        let savings = estimate_matrix_monthly_savings_usd(&[&row], &pricing);
+        // 1.0 vCPU * 0.10 + 1.0 GiB * 0.02 = 0.12 * 730 = 87.60
+        assert!((savings - 87.60).abs() < 1e-6);
+    }
 }

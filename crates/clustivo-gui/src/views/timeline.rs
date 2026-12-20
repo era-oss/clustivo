@@ -1,15 +1,21 @@
 //! Collision-compacted Change & Event Timeline + SQLite Config Snapshot Time-Machine (`F-11.8`, `F-11.9`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use clustivo_i18n::tr;
 use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind, SnapshotChangeKind};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
+use rune_kit::diff::{DiffView, FileDiff, LineKind};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, TimelineSubTab};
+use crate::state::{GuiAction, TimelineSubTab, format_utc_hms};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, status_pill, view_header,
 };
+
+/// Selected snapshot diff entry index loaded into the interactive `DiffView` (`usize::MAX` = none).
+static SNAPSHOT_ACTIVE_DIFF_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 struct CompactedGroup<'a> {
     latest: &'a ChangeTimelineEntry,
@@ -103,7 +109,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .fill(k.c.layer_01)
                 .border(1.0, k.c.border_weak)
                 .child(chip_pill(
-                    &format!("{} @{cursor_ts}", tr(lang, "timeline.sync_cursor")),
+                    &format!(
+                        "{} {}",
+                        tr(lang, "timeline.sync_cursor"),
+                        format_utc_hms(cursor_ts)
+                    ),
                     theme,
                 ))
                 .child(
@@ -422,20 +432,80 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
     }
 
     if let Some(diff) = cs.and_then(|c| c.config_snapshot_diff.as_ref()) {
+        let active_diff_idx = SNAPSHOT_ACTIVE_DIFF_IDX.load(Ordering::Relaxed);
         content = content.child(
             card_shell(theme).gap(8.0).child(
-                text(format!(
-                    "{}: {} -> {} ({})",
-                    tr(lang, "snapshots.diff"),
-                    diff.left.label,
-                    diff.right.label,
-                    diff.entries.len()
-                ))
-                .font(theme.ty_section)
-                .color(k.c.text_base),
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(format!(
+                            "{}: {} -> {} ({})",
+                            tr(lang, "snapshots.diff"),
+                            diff.left.label,
+                            diff.right.label,
+                            diff.entries.len()
+                        ))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                    ),
             ),
         );
-        for entry in diff.entries.iter().take(12) {
+
+        // Interactive rune-kit DiffView for the selected snapshot diff entry (`T4-38`)
+        if active_diff_idx < diff.entries.len() && !gui.widgets.yaml_diff.files().is_empty() {
+            let active_entry = &diff.entries[active_diff_idx];
+            let diff_el = DiffView::new(
+                |s: &S| &s.gui().widgets.yaml_diff,
+                |s: &mut S| &mut s.gui_mut().widgets.yaml_diff,
+            )
+            .key("timeline-snapshot-diff-view")
+            .build(ctx.host, k);
+
+            content = content.child(
+                card_shell(theme)
+                    .key("timeline-snapshot-diff-viewer-card")
+                    .gap(8.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(
+                                text(format!("DiffView: {}", active_entry.object_ref))
+                                    .font(theme.ty_section)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(120.0),
+                            )
+                            .child(
+                                Button::new(tr(lang, "action.close"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                        SNAPSHOT_ACTIVE_DIFF_IDX
+                                            .store(usize::MAX, Ordering::Relaxed);
+                                        s.gui_mut().bump_revision();
+                                    })
+                                    .build(k),
+                            ),
+                    )
+                    .child(col().w_full().min_w(0.0).min_h(220.0).child(diff_el)),
+            );
+        }
+
+        // Render ALL diff entries (no `.take(12)` cap), showing full `left_yaml` vs `right_yaml` (`T4-38`).
+        for (idx, entry) in diff.entries.iter().enumerate() {
             let badge = match entry.change {
                 SnapshotChangeKind::Added => {
                     status_pill(tr(lang, "snapshots.added"), theme.k8s.running, theme)
@@ -447,6 +517,18 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     status_pill(tr(lang, "snapshots.modified"), theme.k8s.pending, theme)
                 }
             };
+            let left_src = entry.left_yaml.as_deref().unwrap_or("");
+            let right_src = entry.right_yaml.as_deref().unwrap_or("");
+            let file_diff = FileDiff::from_texts(&entry.object_ref, left_src, right_src);
+            let patch_text = file_diff.patch();
+            let adds = file_diff.additions();
+            let dels = file_diff.deletions();
+
+            let open_ref = entry.object_ref.clone();
+            let open_left = left_src.to_owned();
+            let open_right = right_src.to_owned();
+            let copy_patch = patch_text.clone();
+
             let mut card = card_shell(theme).gap(6.0).child(
                 row()
                     .w_full()
@@ -460,16 +542,94 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     .child(
                         text(entry.object_ref.clone())
                             .font(theme.ty_mono_num)
-                            .color(k.c.text_base),
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(status_pill(&format!("+{adds}"), theme.k8s.running, theme))
+                    .child(status_pill(&format!("-{dels}"), theme.k8s.failed, theme))
+                    .child(
+                        Button::new("DiffView")
+                            .variant(if active_diff_idx == idx {
+                                ButtonVariant::Submit
+                            } else {
+                                ButtonVariant::Outline
+                            })
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                let fd = FileDiff::from_texts(&open_ref, &open_left, &open_right);
+                                s.gui_mut().widgets.yaml_diff.set_files(vec![fd]);
+                                SNAPSHOT_ACTIVE_DIFF_IDX.store(idx, Ordering::Relaxed);
+                                s.gui_mut().bump_revision();
+                            })
+                            .build(k)
+                            .key(format!("snapshot-open-diffview-{idx}")),
+                    )
+                    .child(
+                        Button::new(tr(lang, "action.copy"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: "Snapshot Diff".to_owned(),
+                                        text: copy_patch.clone(),
+                                        sensitive: false,
+                                    },
+                                );
+                            })
+                            .build(k),
                     ),
             );
-            if let Some(right) = &entry.right_yaml {
-                card = card.child(
-                    CodeView::new(right)
-                        .language("yaml")
-                        .line_numbers(true)
-                        .build(k),
-                );
+
+            // Inline unified diff hunks (renders full `left_yaml` for Removed, `right_yaml` for Added, and hunks for Modified)
+            if !file_diff.hunks.is_empty() {
+                let mut diff_lines_col = col()
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(1.0)
+                    .radius(6.0)
+                    .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_muted);
+                for hunk in &file_diff.hunks {
+                    diff_lines_col = diff_lines_col.child(
+                        text(hunk.header())
+                            .font(theme.ty_mono_code)
+                            .color(k.c.info.fg)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    );
+                    for line in &hunk.lines {
+                        let (prefix, bg, fg) = match line.kind {
+                            LineKind::Added => {
+                                ("+", Some(theme.k8s.running.bg), theme.k8s.running.fg)
+                            }
+                            LineKind::Removed => {
+                                ("-", Some(theme.k8s.failed.bg), theme.k8s.failed.fg)
+                            }
+                            LineKind::Context => (" ", None, k.c.text_muted),
+                        };
+                        let mut line_el = row().w_full().min_w(0.0).px(4.0).child(
+                            text(format!("{prefix}{}", line.text))
+                                .font(theme.ty_mono_code)
+                                .color(fg)
+                                .selectable(true)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        );
+                        if let Some(fill_bg) = bg {
+                            line_el = line_el.fill(fill_bg);
+                        }
+                        diff_lines_col = diff_lines_col.child(line_el);
+                    }
+                }
+                card = card.child(diff_lines_col);
             }
             content = content.child(card);
         }

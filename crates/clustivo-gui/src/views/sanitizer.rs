@@ -1,6 +1,9 @@
 //! Agentless Popeye-Style Cluster Sanitizer view (`:san`) with Score Gauge (0-100 + Grade A-F),
 //! category mini-bars, severity filter pills (`All`/`Error`/`Warning`/`Info`), and `CLV-xxx` findings.
 
+use std::collections::BTreeMap;
+use std::sync::{Mutex, OnceLock};
+
 use clustivo_i18n::tr;
 use clustivo_types::SanitizerSeverity;
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
@@ -11,6 +14,26 @@ use crate::state::{GuiAction, InspectorTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, score_ring, status_pill, view_header,
 };
+
+fn category_filter_store() -> &'static Mutex<Option<String>> {
+    static STORE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn namespace_filter_store() -> &'static Mutex<Option<String>> {
+    static STORE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(None))
+}
+
+fn read_filter(store: &Mutex<Option<String>>) -> Option<String> {
+    store.lock().ok().and_then(|g| g.clone())
+}
+
+fn write_filter(store: &Mutex<Option<String>>, val: Option<String>) {
+    if let Ok(mut g) = store.lock() {
+        *g = val;
+    }
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -207,8 +230,138 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .build(k),
         );
     }
+    // Category & Namespace filter chips (`T4-53`)
+    let active_cat = read_filter(category_filter_store());
+    let active_ns = read_filter(namespace_filter_store());
+
+    let mut cat_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut ns_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &report.findings {
+        *cat_counts.entry(f.category.clone()).or_insert(0) += 1;
+        let ns_key = f
+            .target
+            .namespace
+            .clone()
+            .unwrap_or_else(|| "(cluster)".to_owned());
+        *ns_counts.entry(ns_key).or_insert(0) += 1;
+    }
+
+    if active_cat.is_some() || active_ns.is_some() || gui.sanitizer_severity_filter.is_some() {
+        filter_bar = filter_bar.child(
+            Button::new("Reset Filters")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    write_filter(category_filter_store(), None);
+                    write_filter(namespace_filter_store(), None);
+                    dispatch(s, tx, GuiAction::SetSanitizerSeverityFilter(None));
+                })
+                .build(k)
+                .key("sanitizer-reset-filters-btn"),
+        );
+    }
     filter_bar = filter_bar.child(spacer());
     content = content.child(filter_bar);
+
+    if !cat_counts.is_empty() {
+        let mut cat_bar = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text("Category:")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                Button::new("All")
+                    .variant(if active_cat.is_none() {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        write_filter(category_filter_store(), None);
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key("sanitizer-cat-all"),
+            );
+        for (cat, count) in &cat_counts {
+            let is_active = active_cat.as_deref() == Some(cat.as_str());
+            let cat_click = cat.clone();
+            cat_bar = cat_bar.child(
+                Button::new(format!("{cat} ({count})"))
+                    .variant(if is_active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        write_filter(category_filter_store(), Some(cat_click.clone()));
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key(format!("sanitizer-cat-{cat}")),
+            );
+        }
+        content = content.child(cat_bar);
+    }
+
+    if !ns_counts.is_empty() {
+        let mut ns_bar = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text("Namespace:")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            )
+            .child(
+                Button::new("All")
+                    .variant(if active_ns.is_none() {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        write_filter(namespace_filter_store(), None);
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key("sanitizer-ns-all"),
+            );
+        for (ns, count) in &ns_counts {
+            let is_active = active_ns.as_deref() == Some(ns.as_str());
+            let ns_click = ns.clone();
+            ns_bar = ns_bar.child(
+                Button::new(format!("{ns} ({count})"))
+                    .variant(if is_active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        write_filter(namespace_filter_store(), Some(ns_click.clone()));
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key(format!("sanitizer-ns-{ns}")),
+            );
+        }
+        content = content.child(ns_bar);
+    }
 
     // Categorized Findings Table / Cards
     let filtered: Vec<_> = report
@@ -217,6 +370,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .filter(|f| {
             gui.sanitizer_severity_filter
                 .is_none_or(|sev| f.severity == sev)
+                && active_cat.as_deref().is_none_or(|cat| f.category == cat)
+                && active_ns
+                    .as_deref()
+                    .is_none_or(|ns| f.target.namespace.as_deref().unwrap_or("(cluster)") == ns)
         })
         .collect();
 

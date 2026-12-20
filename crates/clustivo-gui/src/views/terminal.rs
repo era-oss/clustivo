@@ -526,6 +526,7 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
         .gap(1.0)
         .fill(default_bg);
 
+    let row_height = theme.ty_mono_code.line_height.max(14.0);
     for (row_idx, grid_row) in snap.rows.iter().enumerate() {
         let is_cursor_row = snap.cursor.visible && row_idx == snap.cursor.row as usize;
         let last_non_space = grid_row
@@ -538,11 +539,15 @@ fn render_cell_grid(snap: &VtGridSnapshot, theme: &ClustivoTheme) -> El {
                 0
             }),
             None if is_cursor_row => snap.cursor.col as usize + 1,
-            None => continue,
+            None => {
+                // Preserve empty rows with fixed line height so full-screen TUIs never collapse (`T4-27`).
+                rows_col = rows_col.child(el().w_full().h(row_height).shrink_by(0.0).a11y_hidden());
+                continue;
+            }
         }
         .min(grid_row.len());
 
-        let mut line_row = row().w_full().min_w(0.0).center_y();
+        let mut line_row = row().w_full().min_w(0.0).min_h(row_height).center_y();
         let mut col_idx = 0usize;
         while col_idx < draw_end {
             let cell = &grid_row[col_idx];

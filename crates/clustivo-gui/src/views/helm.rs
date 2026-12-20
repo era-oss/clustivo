@@ -8,17 +8,60 @@
 //!   safe Markdown README viewer, `values.schema.json` form fields & `helm template` dry-run diff.
 //! - **GitOps Fleet Matrix**: cross-cluster Apps × Clusters sync matrix (`BuildGitOpsFleetMatrix`).
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
 use clustivo_i18n::tr;
-use clustivo_types::{GitOpsTool, HealthLevel};
+use clustivo_types::{GitOpsTool, HealthLevel, HelmChartSearchHit, HelmRepoEntry};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, Markdown, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{ConfirmActionKind, GuiAction, HelmDetailTab, HelmDiffTarget, HelmSubTab};
+use crate::state::{
+    ConfirmActionKind, GuiAction, HelmDetailTab, HelmDiffTarget, HelmSubTab, InspectorTab,
+};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
+
+/// View-local flag showing the Helm Lifecycle Hooks tab (`T4-53`).
+static HELM_HOOKS_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// View-local Values mode inside Helm Values tab: `0 = Computed`, `1 = User`, `2 = Default` (`T4-53`).
+static HELM_VALUES_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// Returns `false` for `ApplicationSet` and `AppProject` which do not support Reconcile/Suspend (`T4-39`).
+#[must_use]
+fn gitops_supports_reconcile_suspend(kind: &str) -> bool {
+    !matches!(kind, "ApplicationSet" | "AppProject")
+}
+
+/// Resolves an upgrade `chart_ref` by auto-matching cached chart search hits or repos (`T4-39`).
+#[must_use]
+fn resolve_default_chart_ref(
+    chart_name: &str,
+    hits: &[HelmChartSearchHit],
+    repos: &[HelmRepoEntry],
+) -> String {
+    let trimmed = chart_name.trim();
+    if trimmed.is_empty() || trimmed.contains('/') || trimmed.starts_with("oci://") {
+        return trimmed.to_owned();
+    }
+    if let Some(hit) = hits
+        .iter()
+        .find(|h| h.chart_name.eq_ignore_ascii_case(trimmed))
+    {
+        return format!("{}/{}", hit.repo_name, hit.chart_name);
+    }
+    if let Some(repo) = repos
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(trimmed))
+        .or_else(|| (repos.len() == 1).then(|| &repos[0]))
+    {
+        return format!("{}/{trimmed}", repo.name);
+    }
+    trimmed.to_owned()
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -339,8 +382,89 @@ fn render_gitops_list<S: GuiHost>(
         let key_reconcile = rec.key.clone();
         let key_suspend = rec.key.clone();
         let key_sync = rec.key.clone();
+        let key_inspect = rec.key.clone();
         let is_suspended = rec.status_phase.eq_ignore_ascii_case("suspended");
         let is_app = rec.key.kind.kind == "Application";
+        let can_reconcile_suspend = gitops_supports_reconcile_suspend(&rec.key.kind.kind);
+
+        let mut actions_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        if can_reconcile_suspend {
+            actions_row = actions_row
+                .child(
+                    Button::new(tr(lang, "gitops.reconcile"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(read_only)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::GitOpsReconcile {
+                                    key: key_reconcile.clone(),
+                                    tool,
+                                }),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(if is_suspended {
+                        tr(lang, "action.resume")
+                    } else {
+                        tr(lang, "gitops.suspend")
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .disabled(read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestMutation(ConfirmActionKind::GitOpsSuspend {
+                                key: key_suspend.clone(),
+                                tool,
+                                suspend: !is_suspended,
+                            }),
+                        );
+                    })
+                    .build(k),
+                );
+        } else {
+            actions_row = actions_row.child(
+                Button::new("Inspect")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: key_inspect.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+        }
+        if is_app {
+            actions_row = actions_row.child(
+                Button::new(tr(lang, "gitops.sync"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(read_only)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenArgoSyncDialogFor(key_sync.clone()));
+                    })
+                    .build(k),
+            );
+        }
 
         list = list.child(
             card_shell(theme)
@@ -364,72 +488,7 @@ fn render_gitops_list<S: GuiHost>(
                         )
                         .child(status_pill(&rec.status_phase, colors, theme)),
                 )
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .child(
-                            Button::new(tr(lang, "gitops.reconcile"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .disabled(read_only)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::RequestMutation(
-                                            ConfirmActionKind::GitOpsReconcile {
-                                                key: key_reconcile.clone(),
-                                                tool,
-                                            },
-                                        ),
-                                    );
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(if is_suspended {
-                                tr(lang, "action.resume")
-                            } else {
-                                tr(lang, "gitops.suspend")
-                            })
-                            .variant(ButtonVariant::Ghost)
-                            .control_size(ControlSize::Small)
-                            .disabled(read_only)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(
-                                    s,
-                                    tx,
-                                    GuiAction::RequestMutation(ConfirmActionKind::GitOpsSuspend {
-                                        key: key_suspend.clone(),
-                                        tool,
-                                        suspend: !is_suspended,
-                                    }),
-                                );
-                            })
-                            .build(k),
-                        )
-                        .child(if is_app {
-                            Button::new(tr(lang, "gitops.sync"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .disabled(read_only)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::OpenArgoSyncDialogFor(key_sync.clone()),
-                                    );
-                                })
-                                .build(k)
-                        } else {
-                            spacer()
-                        }),
-                ),
+                .child(actions_row),
         );
     }
 
@@ -1226,7 +1285,9 @@ fn render_detail_pane<S: GuiHost>(
     };
 
     let up_rel = rel.name.clone();
-    let up_chart = rel.chart_name.clone();
+    let default_chart_ref =
+        resolve_default_chart_ref(&rel.chart_name, &gui.helm_chart_hits, &gui.helm_repos);
+    let up_chart_default = default_chart_ref.clone();
     let up_ver = rel.chart_version.clone();
     let rb_cid = cs.entry.cluster_id.clone();
     let rb_ns = rel.namespace.clone();
@@ -1236,6 +1297,87 @@ fn render_detail_pane<S: GuiHost>(
     let un_name = rel.name.clone();
     let diff_ns = rel.namespace.clone();
     let diff_name = rel.name.clone();
+    let hooks_active = HELM_HOOKS_TAB_ACTIVE.load(Ordering::Relaxed);
+    let hooks_count = cs.helm_detail.as_ref().map_or(0, |d| d.hooks.len());
+
+    // Available revisions selector (`T4-53`)
+    let mut available_revs: Vec<u32> = cs
+        .helm_detail
+        .as_ref()
+        .map(|d| d.available_revisions.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| (1..=rel.revision.max(1)).rev().collect());
+    available_revs.sort_unstable_by(|a, b| b.cmp(a));
+    available_revs.dedup();
+    let current_detail_rev = cs
+        .helm_detail
+        .as_ref()
+        .map(|d| d.summary.revision)
+        .unwrap_or(rel.revision);
+
+    let mut rev_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(format!("{}:", tr(ctx.lang, "helm.revision")))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+    for rev_num in available_revs.iter().copied().take(12) {
+        let rev_ns = rel.namespace.clone();
+        let rev_name = rel.name.clone();
+        let active = rev_num == current_detail_rev;
+        rev_bar = rev_bar.child(
+            Button::new(format!("r{rev_num}"))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SelectHelmRelease {
+                            namespace: rev_ns.clone(),
+                            name: rev_name.clone(),
+                            revision: rev_num,
+                        },
+                    );
+                })
+                .build(k)
+                .key(format!("helm-rev-pick-{rev_num}")),
+        );
+    }
+
+    // Editable `chart_ref` input for Upgrade (`T4-39`), auto-matching cached repo when available
+    let upgrade_chart_bar = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text("Upgrade Chart Ref:")
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        )
+        .child(
+            TextInput::new(&gui.widgets.helm_repo_name_edit)
+                .placeholder(format!("{default_chart_ref} (repo/chart or oci://…)"))
+                .label("Upgrade Chart Reference")
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_repo_name_edit)
+                .build(k)
+                .key("helm-upgrade-chart-ref-input")
+                .grow(1.0)
+                .min_w(180.0),
+        );
 
     let header = col()
         .w_full()
@@ -1268,12 +1410,18 @@ fn render_detail_pane<S: GuiHost>(
                         .disabled(read_only)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             let vals = s.gui().widgets.helm_dry_run_values_edit.text.clone();
+                            let edited = s.gui().widgets.helm_repo_name_edit.text.trim().to_owned();
+                            let chart_ref = if edited.is_empty() {
+                                up_chart_default.clone()
+                            } else {
+                                edited
+                            };
                             dispatch(
                                 s,
                                 tx,
                                 GuiAction::HelmUpgradeRelease {
                                     release_name: up_rel.clone(),
-                                    chart_ref: up_chart.clone(),
+                                    chart_ref,
                                     values_yaml: vals,
                                     version: Some(up_ver.clone()),
                                 },
@@ -1341,6 +1489,8 @@ fn render_detail_pane<S: GuiHost>(
                         .key("helm-uninstall-btn"),
                 ),
         )
+        .child(upgrade_chart_bar)
+        .child(rev_bar)
         .child(
             row()
                 .w_full()
@@ -1352,19 +1502,42 @@ fn render_detail_pane<S: GuiHost>(
                 .child(detail_tab_btn(
                     tr(ctx.lang, "inspector.diff"),
                     HelmDetailTab::Diff,
+                    hooks_active,
                     ctx,
                 ))
                 .child(detail_tab_btn(
                     tr(ctx.lang, "helm.values"),
                     HelmDetailTab::Values,
+                    hooks_active,
                     ctx,
                 ))
                 .child(detail_tab_btn(
                     tr(ctx.lang, "helm.manifest"),
                     HelmDetailTab::Manifest,
+                    hooks_active,
                     ctx,
                 ))
-                .child(detail_tab_btn("Notes", HelmDetailTab::Notes, ctx))
+                .child(detail_tab_btn(
+                    "Notes",
+                    HelmDetailTab::Notes,
+                    hooks_active,
+                    ctx,
+                ))
+                .child(
+                    Button::new(format!("Hooks ({hooks_count})"))
+                        .variant(if hooks_active {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            HELM_HOOKS_TAB_ACTIVE.store(true, Ordering::Relaxed);
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key("helm-detail-hooks-tab"),
+                )
                 .child(spacer())
                 .child(
                     Button::new("Manifest Diff")
@@ -1375,6 +1548,7 @@ fn render_detail_pane<S: GuiHost>(
                         })
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            HELM_HOOKS_TAB_ACTIVE.store(false, Ordering::Relaxed);
                             dispatch(
                                 s,
                                 tx,
@@ -1392,159 +1566,315 @@ fn render_detail_pane<S: GuiHost>(
                         })
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            HELM_HOOKS_TAB_ACTIVE.store(false, Ordering::Relaxed);
                             dispatch(s, tx, GuiAction::SetHelmDiffTarget(HelmDiffTarget::Values));
                         })
                         .build(k),
                 ),
         );
 
-    let body = match gui.helm_detail_tab {
-        HelmDetailTab::Diff => {
-            if let Some(diff) = &cs.helm_diff {
-                let stats = row()
-                    .w_full()
-                    .min_w(0.0)
-                    .px(10.0)
-                    .py(5.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .fill(k.c.bg_deep)
-                    .child(status_pill(
-                        &format!("+{} manifest", diff.manifest_added),
-                        theme.k8s.running,
-                        theme,
-                    ))
-                    .child(status_pill(
-                        &format!("-{} manifest", diff.manifest_removed),
-                        theme.k8s.failed,
-                        theme,
-                    ))
-                    .child(status_pill(
-                        &format!("+{} values", diff.values_added),
-                        theme.k8s.running,
-                        theme,
-                    ))
-                    .child(status_pill(
-                        &format!("-{} values", diff.values_removed),
-                        theme.k8s.failed,
-                        theme,
-                    ));
-
-                let diff_el = DiffView::new(
-                    |s: &S| &s.gui().widgets.helm_diff_state,
-                    |s: &mut S| &mut s.gui_mut().widgets.helm_diff_state,
-                )
-                .key("helm-revision-diff-view")
-                .build(ctx.host, k);
-
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .child(stats)
-                    .child(h_divider(k.c.border_muted))
-                    .child(
-                        col()
-                            .w_full()
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .min_h(0.0)
-                            .child(diff_el),
-                    )
-            } else {
+    let body = if hooks_active {
+        if let Some(detail) = &cs.helm_detail {
+            if detail.hooks.is_empty() {
                 empty_state(
-                    "No Revision Diff Loaded",
-                    "Select a release with 2+ revisions or click Diff to compare rendered manifests and values.",
+                    "No Helm Hooks",
+                    "No lifecycle hooks (pre-install, post-upgrade, test, etc.) were recorded for this revision.",
                     theme,
                 )
-            }
-        }
-        HelmDetailTab::Values => {
-            if let Some(detail) = &cs.helm_detail {
+            } else {
+                let mut hooks_col = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
+                for h in &detail.hooks {
+                    hooks_col = hooks_col.child(
+                        card_shell(theme)
+                            .gap(4.0)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .gap(6.0)
+                                    .flex_wrap()
+                                    .shrink()
+                                    .center_y()
+                                    .child(chip_pill(&h.kind, theme))
+                                    .child(
+                                        text(h.name.clone())
+                                            .font(theme.ty_mono_num)
+                                            .color(k.c.text_base)
+                                            .truncate()
+                                            .grow(1.0)
+                                            .min_w(100.0),
+                                    )
+                                    .child(chip_pill(&format!("weight {}", h.weight), theme)),
+                            )
+                            .child(
+                                text(format!(
+                                    "Events: {}  •  Path: {}",
+                                    if h.events.is_empty() {
+                                        "none".to_owned()
+                                    } else {
+                                        h.events.join(", ")
+                                    },
+                                    h.path
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                            ),
+                    );
+                }
                 col()
                     .w_full()
                     .grow(1.0)
                     .min_w(0.0)
                     .min_h(0.0)
-                    .padding(10.0)
                     .scroll(ScrollSpec {
                         stick_bottom: false,
                     })
-                    .child(
-                        CodeView::new(&detail.computed_values_yaml)
-                            .language("yaml")
-                            .line_numbers(true)
-                            .build(k),
-                    )
+                    .child(hooks_col)
                     .scroll_bar(k)
-            } else {
-                empty_state(
-                    "Values Not Loaded",
-                    "Click a release to decode its values.",
-                    theme,
-                )
             }
+        } else {
+            empty_state(
+                "Hooks Not Loaded",
+                "Select a release on the left to inspect its Helm lifecycle hooks.",
+                theme,
+            )
         }
-        HelmDetailTab::Manifest => {
-            if let Some(detail) = &cs.helm_detail {
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .padding(10.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(
-                        CodeView::new(&detail.manifest_yaml)
-                            .language("yaml")
-                            .line_numbers(true)
-                            .build(k),
-                    )
-                    .scroll_bar(k)
-            } else {
-                empty_state(
-                    "Manifest Not Loaded",
-                    "Click a release to inspect its rendered YAML manifests.",
-                    theme,
-                )
-            }
-        }
-        HelmDetailTab::Notes => {
-            if let Some(detail) = &cs.helm_detail {
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .min_h(0.0)
-                    .padding(12.0)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(
-                        text(if detail.notes.trim().is_empty() {
-                            "No release NOTES.txt recorded for this revision."
-                        } else {
-                            detail.notes.as_str()
-                        })
-                        .font(theme.ty_mono_code)
-                        .color(k.c.text_base)
-                        .selectable(true)
-                        .wrap()
+    } else {
+        match gui.helm_detail_tab {
+            HelmDetailTab::Diff => {
+                if let Some(diff) = &cs.helm_diff {
+                    let stats = row()
                         .w_full()
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(5.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .fill(k.c.bg_deep)
+                        .child(status_pill(
+                            &format!("+{} manifest", diff.manifest_added),
+                            theme.k8s.running,
+                            theme,
+                        ))
+                        .child(status_pill(
+                            &format!("-{} manifest", diff.manifest_removed),
+                            theme.k8s.failed,
+                            theme,
+                        ))
+                        .child(status_pill(
+                            &format!("+{} values", diff.values_added),
+                            theme.k8s.running,
+                            theme,
+                        ))
+                        .child(status_pill(
+                            &format!("-{} values", diff.values_removed),
+                            theme.k8s.failed,
+                            theme,
+                        ));
+
+                    let diff_el = DiffView::new(
+                        |s: &S| &s.gui().widgets.helm_diff_state,
+                        |s: &mut S| &mut s.gui_mut().widgets.helm_diff_state,
                     )
-                    .scroll_bar(k)
-            } else {
-                empty_state(
-                    "Notes Not Loaded",
-                    "Click a release to view NOTES.txt.",
-                    theme,
-                )
+                    .key("helm-revision-diff-view")
+                    .build(ctx.host, k);
+
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(stats)
+                        .child(h_divider(k.c.border_muted))
+                        .child(
+                            col()
+                                .w_full()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .child(diff_el),
+                        )
+                } else {
+                    empty_state(
+                        "No Revision Diff Loaded",
+                        "Select a release with 2+ revisions or click Diff to compare rendered manifests and values.",
+                        theme,
+                    )
+                }
+            }
+            HelmDetailTab::Values => {
+                if let Some(detail) = &cs.helm_detail {
+                    let val_mode = HELM_VALUES_MODE.load(Ordering::Relaxed);
+                    let (selected_yaml, empty_comment) = match val_mode {
+                        1 => (
+                            detail.user_values_yaml.as_str(),
+                            "# No user-supplied values recorded for this revision.\n",
+                        ),
+                        2 => (
+                            detail.default_values_yaml.as_str(),
+                            "# No chart default values recorded for this revision.\n",
+                        ),
+                        _ => (
+                            detail.computed_values_yaml.as_str(),
+                            "# No computed values recorded for this revision.\n",
+                        ),
+                    };
+                    let shown_yaml = if selected_yaml.trim().is_empty() {
+                        empty_comment
+                    } else {
+                        selected_yaml
+                    };
+                    let mode_bar = row()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(10.0)
+                        .py(6.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .fill(k.c.bg_deep)
+                        .child(
+                            Button::new("User")
+                                .variant(if val_mode == 1 {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                    HELM_VALUES_MODE.store(1, Ordering::Relaxed);
+                                    s.gui_mut().bump_revision();
+                                })
+                                .build(k)
+                                .key("helm-values-mode-user"),
+                        )
+                        .child(
+                            Button::new("Default")
+                                .variant(if val_mode == 2 {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                    HELM_VALUES_MODE.store(2, Ordering::Relaxed);
+                                    s.gui_mut().bump_revision();
+                                })
+                                .build(k)
+                                .key("helm-values-mode-default"),
+                        )
+                        .child(
+                            Button::new("Computed")
+                                .variant(if val_mode == 0 {
+                                    ButtonVariant::Submit
+                                } else {
+                                    ButtonVariant::Outline
+                                })
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                    HELM_VALUES_MODE.store(0, Ordering::Relaxed);
+                                    s.gui_mut().bump_revision();
+                                })
+                                .build(k)
+                                .key("helm-values-mode-computed"),
+                        );
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .child(mode_bar)
+                        .child(h_divider(k.c.border_muted))
+                        .child(
+                            col()
+                                .w_full()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .padding(10.0)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .child(
+                                    CodeView::new(shown_yaml)
+                                        .language("yaml")
+                                        .line_numbers(true)
+                                        .build(k),
+                                )
+                                .scroll_bar(k),
+                        )
+                } else {
+                    empty_state(
+                        "Values Not Loaded",
+                        "Click a release to decode its values.",
+                        theme,
+                    )
+                }
+            }
+            HelmDetailTab::Manifest => {
+                if let Some(detail) = &cs.helm_detail {
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .padding(10.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            CodeView::new(&detail.manifest_yaml)
+                                .language("yaml")
+                                .line_numbers(true)
+                                .build(k),
+                        )
+                        .scroll_bar(k)
+                } else {
+                    empty_state(
+                        "Manifest Not Loaded",
+                        "Click a release to inspect its rendered YAML manifests.",
+                        theme,
+                    )
+                }
+            }
+            HelmDetailTab::Notes => {
+                if let Some(detail) = &cs.helm_detail {
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .padding(12.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            text(if detail.notes.trim().is_empty() {
+                                "No release NOTES.txt recorded for this revision."
+                            } else {
+                                detail.notes.as_str()
+                            })
+                            .font(theme.ty_mono_code)
+                            .color(k.c.text_base)
+                            .selectable(true)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                        )
+                        .scroll_bar(k)
+                } else {
+                    empty_state(
+                        "Notes Not Loaded",
+                        "Click a release to view NOTES.txt.",
+                        theme,
+                    )
+                }
             }
         }
     };
@@ -1563,8 +1893,13 @@ fn render_detail_pane<S: GuiHost>(
         .child(el().w_full().grow(1.0).min_w(0.0).min_h(0.0).child(body))
 }
 
-fn detail_tab_btn<S: GuiHost>(label: &str, tab: HelmDetailTab, ctx: &ViewRenderCtx<'_, S>) -> El {
-    let active = ctx.gui.helm_detail_tab == tab;
+fn detail_tab_btn<S: GuiHost>(
+    label: &str,
+    tab: HelmDetailTab,
+    hooks_active: bool,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let active = !hooks_active && ctx.gui.helm_detail_tab == tab;
     let dispatch = ctx.dispatch;
     Button::new(label)
         .variant(if active {
@@ -1574,7 +1909,41 @@ fn detail_tab_btn<S: GuiHost>(label: &str, tab: HelmDetailTab, ctx: &ViewRenderC
         })
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            HELM_HOOKS_TAB_ACTIVE.store(false, Ordering::Relaxed);
             dispatch(s, tx, GuiAction::SetHelmDetailTab(tab));
         })
         .build(&ctx.theme.kit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gitops_hides_reconcile_suspend_for_applicationset_and_appproject() {
+        assert!(gitops_supports_reconcile_suspend("Application"));
+        assert!(gitops_supports_reconcile_suspend("Kustomization"));
+        assert!(gitops_supports_reconcile_suspend("HelmRelease"));
+        assert!(!gitops_supports_reconcile_suspend("ApplicationSet"));
+        assert!(!gitops_supports_reconcile_suspend("AppProject"));
+    }
+
+    #[test]
+    fn resolve_default_chart_ref_matches_cached_repo_or_preserves_oci() {
+        let hits = vec![HelmChartSearchHit {
+            repo_name: "bitnami".to_owned(),
+            chart_name: "nginx".to_owned(),
+            chart_version: "18.0.0".to_owned(),
+            app_version: "1.27".to_owned(),
+            description: String::new(),
+        }];
+        assert_eq!(
+            resolve_default_chart_ref("nginx", &hits, &[]),
+            "bitnami/nginx"
+        );
+        assert_eq!(
+            resolve_default_chart_ref("oci://ghcr.io/org/app", &hits, &[]),
+            "oci://ghcr.io/org/app"
+        );
+    }
 }

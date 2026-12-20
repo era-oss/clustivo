@@ -4,6 +4,8 @@
 //! - Click-to-inspect Pretty-Printed JSON Log Side Drawer (`F-07.2`)
 //! - Real Copy Raw Lines Only button & atomic File Save export (`F-07.3`)
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use clustivo_i18n::{tr, tr_fmt};
 use clustivo_types::{LogLine, LogSeverity};
 use regex::{Regex, RegexBuilder};
@@ -11,8 +13,11 @@ use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, LogSearchMode, parse_log_timestamp_epoch_ms};
+use crate::state::{GuiAction, LogSearchMode, format_utc_hms, parse_log_timestamp_epoch_ms};
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, h_divider, status_pill};
+
+/// Active tail display cap (`200`, `1_000`, or `5_000`), applied AFTER filtering all 5,000 lines (`T4-25`, `T4-56`).
+static LOG_TAIL_LIMIT: AtomicUsize = AtomicUsize::new(200);
 
 fn sgr_rgb(rgb: [u8; 3]) -> Color {
     Color {
@@ -144,6 +149,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     dispatch(s, tx, GuiAction::SetLogSinceSeconds(val));
                 })
                 .build(k),
+        );
+    }
+
+    // Tail window selector (`Tail: 200 / 1k / 5k`) applied AFTER full-buffer filtering (`T4-25`, `T4-56`)
+    let active_tail_limit = LOG_TAIL_LIMIT.load(Ordering::Relaxed);
+    let tail_opts: &[(usize, &str)] = &[(200, "Tail:200"), (1_000, "1k"), (5_000, "5k")];
+    for &(limit, label) in tail_opts {
+        let active = active_tail_limit == limit;
+        toolbar = toolbar.child(
+            Button::new(label)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                    LOG_TAIL_LIMIT.store(limit, Ordering::Relaxed);
+                    s.gui_mut().bump_revision();
+                })
+                .build(k)
+                .key(format!("logs-tail-{limit}")),
         );
     }
 
@@ -285,11 +312,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let cursor_ms = gui.synced_time_cursor_ms;
     let mut lines_col = col().w_full().min_w(0.0).padding(8.0).gap(2.0);
-    let mut shown = 0usize;
-    let mut cursor_matched = 0usize;
     let total_lines = logs.lines.len();
 
-    for line in logs.lines.iter().rev().take(250).rev() {
+    // Filter across ALL buffered lines (up to 5,000) BEFORE tail windowing (`T4-25`).
+    let mut cursor_matched = 0usize;
+    let mut matched_lines: Vec<(&LogLine, Option<i64>, bool)> = Vec::new();
+    for line in &logs.lines {
         let line_ts_ms = line
             .timestamp_rfc3339
             .as_deref()
@@ -332,8 +360,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         {
             continue;
         }
-        shown += 1;
+        matched_lines.push((line, line_ts_ms, near_cursor));
+    }
 
+    let matched_total = matched_lines.len();
+    let tail_start = matched_total.saturating_sub(active_tail_limit);
+    let visible_slice = &matched_lines[tail_start..];
+    let shown = visible_slice.len();
+
+    for &(line, line_ts_ms, near_cursor) in visible_slice {
         let pod_color = theme.pod_colors[(line.pod_color_index as usize) % theme.pod_colors.len()];
         let badge_colors = rune_kit::StateColors {
             bg: pod_color.alpha(0.14),
@@ -550,6 +585,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         log_stream_pane
     };
 
+    let tail_badge = match active_tail_limit {
+        5_000 => "5k",
+        1_000 => "1k",
+        _ => "200",
+    };
     let footer = row()
         .w_full()
         .min_w(0.0)
@@ -559,12 +599,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .center_y()
         .fill(k.c.bg_deep)
         .child(
-            text(format!("Showing {shown} / {total_lines} buffered lines"))
-                .font(theme.ty_overline)
-                .color(k.c.text_faint)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
+            text(format!(
+                "Showing {shown} of {matched_total} matched ({total_lines} buffered · Tail {tail_badge})"
+            ))
+            .font(theme.ty_overline)
+            .color(k.c.text_faint)
+            .truncate()
+            .shrink()
+            .min_w(0.0),
         )
         .child(spacer())
         .child(chip_pill(
@@ -587,7 +629,6 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     // Synchronized Time-Cursor Log Sync bar (`F-10.8`)
     if let Some(c_ms) = cursor_ms {
-        let secs = c_ms / 1_000;
         let sync_bar = row()
             .key("logs-time-cursor-sync-bar")
             .w_full()
@@ -605,7 +646,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 k.c.info,
                 theme,
             ))
-            .child(chip_pill(&format!("epoch {secs}s"), theme))
+            .child(chip_pill(&format_utc_hms(c_ms), theme))
             .child(chip_pill(
                 &format!("{cursor_matched} lines within ±60s"),
                 theme,

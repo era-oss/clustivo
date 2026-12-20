@@ -26,6 +26,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let mut total_nodes = 0usize;
     let mut total_pods = 0usize;
     let mut total_warnings = 0usize;
+    let mut fed_controllers = std::collections::BTreeSet::new();
+    let mut fed_members_ready = 0usize;
+    let mut fed_members_total = 0usize;
+    let mut fed_bindings_total = 0usize;
 
     for cid in &gui.cluster_order {
         if let Some(cs) = gui.clusters.get(cid) {
@@ -40,15 +44,45 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .get("/v1/Node")
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
+            let events = cs
+                .resources_by_kind
+                .get("/v1/Event")
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             total_nodes += nodes.len();
             total_pods += pods.len();
             let degraded_pods = pods
                 .iter()
                 .filter(|p| matches!(p.health, HealthLevel::Error | HealthLevel::Warning))
                 .count();
-            total_warnings += degraded_pods;
-            if connected && degraded_pods == 0 {
+            let not_ready_nodes = nodes
+                .iter()
+                .filter(|n| n.health != HealthLevel::Healthy)
+                .count();
+            let warning_events = events
+                .iter()
+                .filter(|ev| {
+                    ev.status_phase.eq_ignore_ascii_case("warning")
+                        || matches!(ev.health, HealthLevel::Warning | HealthLevel::Error)
+                })
+                .count();
+            let degraded_cp = cs
+                .control_plane
+                .as_ref()
+                .is_some_and(|cp| !cp.livez_ok || !cp.readyz_ok);
+            let cluster_warnings =
+                degraded_pods + not_ready_nodes + warning_events + usize::from(degraded_cp);
+            total_warnings += cluster_warnings;
+            if connected && cluster_warnings == 0 {
                 healthy_clusters += 1;
+            }
+            if let Some(fed) = cs.federation.as_ref() {
+                for ctrl in &fed.detected_controllers {
+                    fed_controllers.insert(format!("{ctrl:?}"));
+                }
+                fed_members_total += fed.member_clusters.len();
+                fed_members_ready += fed.member_clusters.iter().filter(|m| m.ready).count();
+                fed_bindings_total += fed.bindings.len();
             }
         }
     }
@@ -122,7 +156,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(fleet_kpi_tile(
             "Active Warnings",
             &total_warnings.to_string(),
-            "degraded or warning pods",
+            "pods, nodes, events & CP",
             if total_warnings > 0 {
                 theme.k8s.failed.fg
             } else {
@@ -130,6 +164,61 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             },
             theme,
         ));
+
+    // F-23.9 Multi-Cluster Federation summary strip
+    let federation_strip = {
+        let ctrl_summary = if fed_controllers.is_empty() {
+            "No federation controllers scanned yet".to_owned()
+        } else {
+            fed_controllers
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        card_shell(theme).key("fleet-federation-strip").child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    tr(lang, "federation.nav"),
+                    if fed_members_total > 0 {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                ))
+                .child(chip_pill(&ctrl_summary, theme))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {fed_members_ready}/{fed_members_total}",
+                        tr(lang, "federation.ready_clusters")
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!("{}: {fed_bindings_total}", tr(lang, "federation.bindings")),
+                    theme,
+                ))
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "federation.nav"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Federation));
+                            dispatch(s, tx, GuiAction::InspectFederation);
+                        })
+                        .build(k)
+                        .key("fleet-open-federation-btn"),
+                ),
+        )
+    };
 
     let mut cards_grid = row().w_full().min_w(0.0).gap(12.0).flex_wrap().shrink();
 
@@ -187,6 +276,28 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .iter()
                 .filter(|p| matches!(p.health, HealthLevel::Error | HealthLevel::Warning))
                 .count();
+            let not_ready_nodes = nodes
+                .iter()
+                .filter(|n| n.health != HealthLevel::Healthy)
+                .count();
+            let warning_events = cs
+                .resources_by_kind
+                .get("/v1/Event")
+                .map(|evs| {
+                    evs.iter()
+                        .filter(|ev| {
+                            ev.status_phase.eq_ignore_ascii_case("warning")
+                                || matches!(ev.health, HealthLevel::Warning | HealthLevel::Error)
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            let degraded_cp = cs
+                .control_plane
+                .as_ref()
+                .is_some_and(|cp| !cp.livez_ok || !cp.readyz_ok);
+            let cluster_warnings =
+                warn_pods + not_ready_nodes + warning_events + usize::from(degraded_cp);
 
             let (cp_label, cp_health) = match cs.control_plane.as_ref() {
                 Some(cp) if cp.livez_ok && cp.readyz_ok => ("CP Healthy", HealthLevel::Healthy),
@@ -213,9 +324,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .map(strip_distro_version)
                 .unwrap_or_else(|| "v?.??".to_owned());
 
+            let active_bg = gui.active_break_glass_for(cid);
             let cid_pulse = cid.clone();
             let cid_san = cid.clone();
             let cid_conn = cid.clone();
+            let conn_state_copy = cs.entry.connection_state.clone();
 
             let mut pills = row()
                 .w_full()
@@ -323,7 +436,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             &format!("Pods {ready_pods}/{}", pods.len()),
                             theme,
                         ))
-                        .child(chip_pill(&format!("Warnings {warn_pods}"), theme)),
+                        .child(chip_pill(&format!("Warnings {cluster_warnings}"), theme)),
                 )
                 // Pod readiness mini-bar
                 .child(
@@ -336,7 +449,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             el().grow(pod_ratio.max(0.01))
                                 .h_full()
                                 .radius(3.0)
-                                .fill(if warn_pods > 0 {
+                                .fill(if cluster_warnings > 0 {
                                     theme.k8s.pending.fg
                                 } else {
                                     theme.k8s.running.fg
@@ -345,8 +458,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(el().grow((1.0 - pod_ratio).max(0.0)).h_full().a11y_hidden()),
                 )
-                .child(
-                    row()
+                .child({
+                    let mut action_row = row()
                         .w_full()
                         .min_w(0.0)
                         .gap(6.0)
@@ -376,18 +489,82 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                     );
                                 })
                                 .build(k),
-                        )
-                        .child(spacer())
-                        .child(
+                        );
+
+                    // F-20.8 Break-Glass Prod Unlock trigger / Re-lock control
+                    if let Some(bg) = active_bg {
+                        let rem_secs =
+                            ((bg.expires_at_epoch_ms - ctx.now_ms).max(0) / 1_000) as u64;
+                        let cid_relock = cid.clone();
+                        action_row = action_row.child(
+                            Button::new(format!(
+                                "{} {:02}:{:02}",
+                                tr(lang, "break_glass.relock_now"),
+                                rem_secs / 60,
+                                rem_secs % 60
+                            ))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::RelockCluster(cid_relock.clone()));
+                            })
+                            .build(k)
+                            .key(format!("fleet-relock-btn-{}", cid.0)),
+                        );
+                    } else if is_prod && is_ro && !gui.config.global_read_only {
+                        let cid_bg = cid.clone();
+                        action_row = action_row.child(
+                            Button::new(tr(lang, "break_glass.unlock_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::OpenBreakGlassModal(cid_bg.clone()));
+                                })
+                                .build(k)
+                                .key(format!("fleet-break-glass-btn-{}", cid.0)),
+                        );
+                    }
+
+                    // T4-08: State-aware Connect / Disconnect / Sign in again button
+                    let conn_btn = match conn_state_copy {
+                        ClusterConnectionState::Connected => {
+                            Button::new(tr(lang, "cluster.disconnect"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::DisconnectCluster(cid_conn.clone()));
+                                })
+                                .build(k)
+                        }
+                        ClusterConnectionState::SignInNeeded(_) => {
+                            Button::new(tr(lang, "cluster.reauth"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ReauthCluster(cid_conn.clone()));
+                                })
+                                .build(k)
+                        }
+                        ClusterConnectionState::Connecting => {
+                            Button::new(tr(lang, "cluster.connecting"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(true)
+                                .build(k)
+                        }
+                        ClusterConnectionState::Disconnected | ClusterConnectionState::Error(_) => {
                             Button::new(tr(lang, "cluster.connect"))
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::ConnectCluster(cid_conn.clone()));
                                 })
-                                .build(k),
-                        ),
-                );
+                                .build(k)
+                        }
+                    };
+
+                    action_row.child(spacer()).child(conn_btn)
+                });
 
             cards_grid = cards_grid.child(card);
         }
@@ -401,6 +578,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(header)
         .child(h_divider(k.c.border_weak))
         .child(kpi_strip)
+        .child(federation_strip)
         .child(cards_grid);
 
     col()

@@ -3,7 +3,7 @@
 //! Toast Notifications Stack, and Linux in-window menu fallbacks.
 
 use clustivo_i18n::{format_bytes, tr, tr_fmt};
-use clustivo_types::{UpdateChannel, UpdateStage, UpdateState};
+use clustivo_types::{ClusterConnectionState, UpdateChannel, UpdateStage, UpdateState};
 use rune::{
     El, FieldMenuRequest, PopupEntry, PopupMenuRequest, ScrollSpec, Tx, col, el, row, spacer, text,
 };
@@ -171,7 +171,31 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::ClosePalette);
                 dispatch(s, tx, action.clone());
-            })
+            });
+
+        // T4-59: Live connection status dot on cluster rows
+        if let GuiAction::SelectCluster(cid) = &item.action {
+            let dot_color =
+                ctx.gui
+                    .clusters
+                    .get(cid)
+                    .map(|cs| match &cs.entry.connection_state {
+                        ClusterConnectionState::Connected => theme.k8s.running.fg,
+                        ClusterConnectionState::Connecting => theme.k8s.pending.fg,
+                        ClusterConnectionState::SignInNeeded(_)
+                        | ClusterConnectionState::Error(_) => theme.k8s.failed.fg,
+                        ClusterConnectionState::Disconnected => theme.k8s.neutral.fg,
+                    })
+                    .unwrap_or(theme.k8s.neutral.fg);
+            row_el = row_el.child(
+                el().size(8.0, 8.0)
+                    .radius(4.0)
+                    .fill(dot_color)
+                    .a11y_hidden(),
+            );
+        }
+
+        row_el = row_el
             .child(
                 col()
                     .grow(1.0)
@@ -271,7 +295,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .gap(12.0)
                 .center_y()
                 .child(
-                    text("Aliases: :po :deploy :svc :ing :cm :sec :no :ns :ev :helm :xray :map :pulse :san :cap :rbac :net :pf :errors :ro")
+                    text("Aliases: :po :deploy :svc :no :ev :helm :map :pulse :san :cap :rbac :pf :errors :blame :kor :policies :attackpaths :dfpv :find :pipelines :runtime-sec :federation :gitops-pr :templates-preview :sync :local-clusters :hubble :intercept :wasm :ro")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
                         .truncate()
@@ -448,6 +472,10 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
     let pairs: &[(&str, &str)] = &[
         ("Ctrl/Cmd+K", "Global Fuzzy Command Palette"),
         (
+            "Ctrl/Cmd+Shift+F / :find",
+            "Cross-Cluster Global Search (F-20.8)",
+        ),
+        (
             ":",
             "k9s Command Mode (:po, :deploy, :helm, :map, :san, :pf, :errors, :ro)",
         ),
@@ -466,12 +494,13 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             "Toggle Bottom Dock (Logs / Terminal / PortForwards)",
         ),
         ("Ctrl/Cmd+1..9", "Switch Hotbar Cluster #1..#9"),
+        ("- / _", "Switch Previous Namespace / Previous Context"),
         ("j / k", "Move resource selection down / up"),
         (
             "Enter / d",
             "Open Right Inspector Drawer (Overview / Triage)",
         ),
-        ("y", "Open Live YAML tab in Inspector"),
+        ("y / e", "Open Live YAML / Open YAML in Edit Mode"),
         ("l / p", "Stream Logs / Previous Terminated Container Logs"),
         ("s / f", "Exec Pod Shell / Start Port-Forward"),
         ("x", "Toggle Secret Decode / Mask"),
@@ -479,6 +508,51 @@ fn mount_shortcuts_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             "Ctrl+D / Ctrl+Shift+D",
             "Delete / Force Delete (SafetyGuard)",
         ),
+        (
+            ":blame",
+            "YAML managedFields Ownership Blame Gutter (F-20.1)",
+        ),
+        (":kor / :orphans", "Orphan Resource Sweeper (F-20.2)"),
+        (
+            ":policies / :policyreports",
+            "Policy Reports (Kyverno / Gatekeeper) (F-20.3)",
+        ),
+        (
+            ":attackpaths",
+            "Security Attack Paths & DevSec Overlay (F-20.4)",
+        ),
+        (":dfpv", "Volume Usage (df-pv) Disk Capacity (F-20.7)"),
+        (
+            ":pipelines / :tekton / :workflows",
+            "CI/CD Pipelines & IDP Cards (F-23.7)",
+        ),
+        (
+            ":runtime-sec / :falco / :tetragon",
+            "Live Runtime Security Alerts (F-23.8)",
+        ),
+        (
+            ":federation / :karmada / :ocm",
+            "Multi-Cluster Federation Hub (F-23.9)",
+        ),
+        (
+            ":gitops-pr / :optimize",
+            "Autonomous Optimization & GitOps PR (F-23.4)",
+        ),
+        (
+            ":templates-preview / :kustomize",
+            "Local Helm / Kustomize Template Preview (F-23.10)",
+        ),
+        (
+            ":sync / :spaces",
+            "Encrypted Team Sync & Shared Spaces (F-23.1)",
+        ),
+        (
+            ":local-clusters / :capi",
+            "Local K8s Lifecycle & Cluster API (F-23.5)",
+        ),
+        (":hubble / :flows", "Hubble L7 Flow Inspector (F-23.3)"),
+        (":intercept", "Staging Traffic Intercept Launcher (F-23.6)"),
+        (":wasm / :extensions", "WASM Extension Registry (F-23.10)"),
         ("Esc", "Close overlay / Inspector / clear filter"),
     ];
 

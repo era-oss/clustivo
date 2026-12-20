@@ -1,0 +1,502 @@
+//! Encrypted Team/Org Sync & Shared Spaces (`F-23.1`, `:sync`).
+//!
+//! Configures Local/Git/WebDAV/S3 encrypted sync spaces with E2E encrypted badge,
+//! `allow_import_plugins` opt-in warning (`SEC-06`), spaces list, and Preview Diff / Pull / Push
+//! / Conflict Resolution controls.
+
+use clustivo_i18n::tr;
+use clustivo_types::{
+    RedactedSecret, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
+    TeamSyncSpaceSummary,
+};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
+
+use crate::host::GuiHost;
+use crate::state::GuiAction;
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+};
+
+fn backend_kind_label(backend: &TeamSyncBackendKind) -> &'static str {
+    match backend {
+        TeamSyncBackendKind::LocalDirectory { .. } => "Local Directory",
+        TeamSyncBackendKind::GitRepo { .. } => "Git Repository",
+        TeamSyncBackendKind::WebDav { .. } => "WebDAV",
+        TeamSyncBackendKind::S3Compatible { .. } => "S3-Compatible",
+    }
+}
+
+pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let refresh_btn = Button::new(tr(lang, "shell.refresh"))
+        .variant(ButtonVariant::Submit)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ListTeamSyncSpaces);
+        })
+        .build(k)
+        .key("team-sync-refresh-btn");
+
+    let root = col()
+        .key("view-team-sync")
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .child(view_header(
+            tr(lang, "sync.title"),
+            tr(lang, "sync.nav"),
+            Some(refresh_btn),
+            theme,
+        ));
+
+    let sync_cfg = &gui.config.team_sync;
+    let active_space = {
+        let edit_val = gui.widgets.team_sync_space_edit.text.trim();
+        if !edit_val.is_empty() {
+            edit_val.to_owned()
+        } else if !sync_cfg.space_id.is_empty() {
+            sync_cfg.space_id.clone()
+        } else {
+            "team-default".to_owned()
+        }
+    };
+    let allow_plugins = sync_cfg.allow_import_plugins;
+    let passphrase_opt = {
+        let p = gui.widgets.team_sync_passphrase_edit.text.trim();
+        (!p.is_empty()).then(|| RedactedSecret::new(p.to_owned()))
+    };
+
+    let cfg_to_save = TeamSyncConfig {
+        enabled: true,
+        space_id: active_space.clone(),
+        ..sync_cfg.clone()
+    };
+    let cfg_toggle_plugins = TeamSyncConfig {
+        allow_import_plugins: !allow_plugins,
+        ..sync_cfg.clone()
+    };
+    let space_for_preview = active_space.clone();
+    let space_for_pull = active_space.clone();
+    let space_for_push = active_space.clone();
+
+    // Backend configuration & E2E encrypted status card
+    let config_card = card_shell(theme)
+        .key("team-sync-config-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    tr(lang, "sync.encrypted_badge"),
+                    theme.k8s.running,
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "sync.backend"),
+                        backend_kind_label(&sync_cfg.backend)
+                    ),
+                    theme,
+                ))
+                .child(chip_pill("Local", theme))
+                .child(chip_pill("Git", theme))
+                .child(chip_pill("WebDAV", theme))
+                .child(chip_pill("S3", theme)),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.team_sync_space_edit)
+                        .placeholder("team-default")
+                        .label(tr(lang, "sync.space_id"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.team_sync_space_edit)
+                        .build(k)
+                        .key("team-sync-space-input")
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.team_sync_passphrase_edit)
+                        .placeholder("••••••••••••")
+                        .label(tr(lang, "sync.passphrase"))
+                        .secure()
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.team_sync_passphrase_edit)
+                        .build(k)
+                        .key("team-sync-passphrase-input")
+                        .grow(1.0)
+                        .min_w(180.0),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new("Save Config")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ConfigureTeamSync {
+                                    config: cfg_to_save.clone(),
+                                    passphrase: passphrase_opt.clone(),
+                                    backend_secret: None,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("team-sync-save-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "sync.preview"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::PreviewTeamSyncDiff(space_for_preview.clone()),
+                            );
+                        })
+                        .build(k)
+                        .key("team-sync-preview-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "sync.pull"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::PullTeamSyncSpace {
+                                    space_id: space_for_pull.clone(),
+                                    allow_import_plugins: allow_plugins,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("team-sync-pull-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "sync.push"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::PushTeamSyncSpace {
+                                    space_id: space_for_push.clone(),
+                                    force: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("team-sync-push-btn"),
+                ),
+        )
+        .child(h_divider(k.c.border_weak))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "sync.allow_plugins_warn"))
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(200.0),
+                )
+                .child(
+                    Switch::new(allow_plugins)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ConfigureTeamSync {
+                                    config: cfg_toggle_plugins.clone(),
+                                    passphrase: None,
+                                    backend_secret: None,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .label("Allow import plugins"),
+                ),
+        );
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(config_card);
+
+    // Latest status / conflict resolution banner
+    if let Some(status) = &gui.team_sync_status {
+        let mut status_card = card_shell(theme)
+            .key("team-sync-status-card")
+            .border(
+                1.0,
+                if status.conflict_detected {
+                    theme.k8s.pending.border
+                } else {
+                    k.c.border_weak
+                },
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(
+                        if status.conflict_detected {
+                            tr(lang, "sync.conflict_title")
+                        } else {
+                            &status.action
+                        },
+                        if status.conflict_detected {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.running
+                        },
+                        theme,
+                    ))
+                    .child(chip_pill(
+                        &format!("{} rev {}", status.space_id, status.revision),
+                        theme,
+                    )),
+            );
+        if let Some(msg) = &status.message {
+            status_card = status_card.child(
+                text(msg.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        if status.conflict_detected {
+            let sid_remote = status.space_id.clone();
+            let sid_local = status.space_id.clone();
+            let sid_merge = status.space_id.clone();
+            status_card = status_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        Button::new(tr(lang, "sync.accept_remote"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ResolveTeamSyncConflict {
+                                        space_id: sid_remote.clone(),
+                                        resolution: SyncConflictResolution::AcceptRemote,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key("team-sync-accept-remote-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "sync.keep_local"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ResolveTeamSyncConflict {
+                                        space_id: sid_local.clone(),
+                                        resolution: SyncConflictResolution::KeepLocalForcePush,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key("team-sync-keep-local-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "sync.merge"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ResolveTeamSyncConflict {
+                                        space_id: sid_merge.clone(),
+                                        resolution: SyncConflictResolution::MergeNonConflicting,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key("team-sync-merge-btn"),
+                    ),
+            );
+        }
+        body = body.child(status_card);
+    }
+
+    // Discovered spaces list
+    if gui.team_sync_spaces.is_empty() {
+        body = body.child(empty_state(
+            tr(lang, "sync.title"),
+            "No encrypted shared spaces discovered yet. Configure a backend and click Refresh.",
+            theme,
+        ));
+    } else {
+        let mut list_col = col()
+            .key("team-sync-spaces-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0);
+        for (idx, space) in gui.team_sync_spaces.iter().enumerate() {
+            list_col = list_col.child(render_space_card(space, idx, allow_plugins, ctx));
+        }
+        body = body.child(list_col);
+    }
+
+    root.child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(body)
+            .scroll_bar(k),
+    )
+}
+
+fn render_space_card<S: GuiHost>(
+    space: &TeamSyncSpaceSummary,
+    idx: usize,
+    allow_plugins: bool,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let sid_preview = space.space_id.clone();
+    let sid_pull = space.space_id.clone();
+
+    let mut card = card_shell(theme)
+        .key(format!("team-sync-space-{idx}"))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    if space.has_conflict {
+                        tr(lang, "sync.conflict_title")
+                    } else {
+                        "In Sync"
+                    },
+                    if space.has_conflict {
+                        theme.k8s.pending
+                    } else {
+                        theme.k8s.running
+                    },
+                    theme,
+                ))
+                .child(
+                    text(format!("{} ({})", space.space_name, space.space_id))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(chip_pill(
+                    &format!(
+                        "local r{} / remote r{}",
+                        space.local_revision, space.remote_revision
+                    ),
+                    theme,
+                ))
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "sync.preview"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::PreviewTeamSyncDiff(sid_preview.clone()));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "sync.pull"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::PullTeamSyncSpace {
+                                    space_id: sid_pull.clone(),
+                                    allow_import_plugins: allow_plugins,
+                                },
+                            );
+                        })
+                        .build(k),
+                ),
+        );
+
+    if !space.diff_summary.is_empty() {
+        card = card.child(h_divider(k.c.border_weak)).child(
+            text(space.diff_summary.join(" • "))
+                .font(theme.ty_mono_num)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    card
+}

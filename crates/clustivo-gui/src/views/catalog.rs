@@ -225,10 +225,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         if let Some(auth) = &entry.auth_provider
             && !auth.trim().is_empty()
         {
-            badges = badges.child(chip_pill(
-                &format!("{}: {auth}", tr(lang, "catalog.exec_plugin_badge")),
-                theme,
-            ));
+            let trimmed = auth.trim();
+            let is_exec = trimmed.to_ascii_lowercase().contains("exec");
+            if is_exec {
+                badges = badges.child(status_pill(trimmed, theme.k8s.pending, theme));
+            } else {
+                badges = badges.child(chip_pill(trimmed, theme));
+            }
         }
 
         if entry.insecure_skip_tls_verify {

@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use clustivo_i18n::{format_bytes, format_millicores, tr, tr_fmt};
 use clustivo_types::{
-    HealthLevel, ResourceRecord, TopologyGraph, TopologyLayoutKind, TopologyRelationKind,
+    HealthLevel, HubbleStreamFilter, HubbleVerdict, NamespaceScope, NodeTopologyCard,
+    ResourceRecord, TopologyGraph, TopologyLayoutKind, TopologyOverlayMode, TopologyRelationKind,
+    TrafficEdgeMetric,
 };
 use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, spacer, text};
 use rune_kit::zoom_pan::Canvas;
 use rune_kit::{Button, ButtonVariant, ControlSize, ProgressCircle, ScrollBar};
 
 use crate::host::GuiHost;
-use crate::state::{ActiveView, GuiAction, InspectorTab};
+use crate::state::{ActiveView, GuiAction, InspectorTab, format_utc_hms};
 use crate::theme::ClustivoTheme;
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, health_dot_color, status_pill, view_header,
@@ -25,27 +27,63 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    // Mode toggle: Resource Map vs Node Topology
+    // Mode toggle: Resource Map vs Hubble L7 Flows vs Node Topology
+    let hubble_tab = gui.topology_hubble_tab;
     let mode_toggle = row()
         .gap(4.0)
-        .shrink_by(0.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
         .child(
             Button::new(tr(lang, "nav.topology"))
-                .variant(ButtonVariant::Submit)
+                .variant(if !hubble_tab {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(false));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
                 })
-                .build(k),
+                .build(k)
+                .key("topology-tab-map"),
+        )
+        .child(
+            Button::new(tr(lang, "hubble.nav"))
+                .variant(if hubble_tab {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(true));
+                    if let Some(cid) = s.gui().active_cluster.clone() {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::FetchHubbleL7Flows(HubbleStreamFilter {
+                                cluster_id: cid,
+                                namespace: s.gui().selected_single_namespace(),
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                })
+                .build(k)
+                .key("topology-tab-hubble"),
         )
         .child(
             Button::new(tr(lang, "nav.node_topology"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(false));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::NodeTopology));
                 })
-                .build(k),
+                .build(k)
+                .key("topology-tab-nodes"),
         );
 
     let mut content = col()
@@ -56,11 +94,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .padding(14.0)
         .gap(10.0)
         .child(view_header(
-            tr(lang, "nav.topology"),
-            "OwnerReferences, Selector, Ingress/Gateway, Mount, RBAC & NetworkPolicy graph",
+            if hubble_tab {
+                tr(lang, "hubble.title")
+            } else {
+                tr(lang, "nav.topology")
+            },
+            if hubble_tab {
+                "Cilium Hubble Relay L7 HTTP / DNS / gRPC flow verdicts & service p50/p95/p99 latencies"
+            } else {
+                "OwnerReferences, Selector, Ingress/Gateway, Mount, RBAC & NetworkPolicy graph"
+            },
             Some(mode_toggle),
             theme,
         ));
+
+    if hubble_tab {
+        content = content.child(render_hubble_l7_inspector(ctx));
+        return col()
+            .key("topology-hubble-view")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .child(content);
+    }
 
     // Interactive Controls Bar: Layouts + Kind Bridging + Ego Map + Blast Radius + Zoom Controls
     let layouts = [
@@ -142,6 +199,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     }
 
+    let devsec_on = gui.topology_overlay_mode == TopologyOverlayMode::DevSecAttackSurface;
     controls = controls
         .child(
             Button::new(if gui.topology_blast_radius {
@@ -162,10 +220,37 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .key("topology-blast-radius-btn"),
         )
         .child(
-            Button::new(if gui.topology_traffic_overlay {
-                format!("{} ●", tr(lang, "topology.traffic_overlay"))
+            Button::new(if devsec_on {
+                format!("{} ●", tr(lang, "attack_paths.devsec_overlay"))
             } else {
-                tr(lang, "topology.traffic_overlay").to_owned()
+                tr(lang, "attack_paths.devsec_overlay").to_owned()
+            })
+            .variant(if devsec_on {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                let next =
+                    if s.gui().topology_overlay_mode == TopologyOverlayMode::DevSecAttackSurface {
+                        TopologyOverlayMode::Standard
+                    } else {
+                        TopologyOverlayMode::DevSecAttackSurface
+                    };
+                dispatch(s, tx, GuiAction::SetTopologyOverlayMode(next));
+                if next == TopologyOverlayMode::DevSecAttackSurface {
+                    dispatch(s, tx, GuiAction::AnalyzeAttackPaths);
+                }
+            })
+            .build(k)
+            .key("topology-devsec-overlay-btn"),
+        )
+        .child(
+            Button::new(if gui.topology_traffic_overlay {
+                format!("{} ●", tr(lang, "hubble.l7_overlay"))
+            } else {
+                tr(lang, "hubble.l7_overlay").to_owned()
             })
             .variant(if gui.topology_traffic_overlay {
                 ButtonVariant::Submit
@@ -284,20 +369,56 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     }
     if !graph.over_limit_namespaces.is_empty() {
-        let ns_list: Vec<String> = graph
-            .over_limit_namespaces
-            .iter()
-            .take(5)
-            .map(|(n, c)| format!("{n} ({c})"))
-            .collect();
-        content = content.child(banner_strip(
-            &format!(
-                "1,500-node safeguard active — scope to a namespace or hide Pods/ReplicaSets: {}",
-                ns_list.join(", ")
-            ),
-            theme.k8s.failed,
-            theme,
-        ));
+        let mut guard_row = row()
+            .key("topology-over-limit-banner")
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(6.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .radius(6.0)
+            .fill(theme.k8s.failed.bg)
+            .border(1.0, theme.k8s.failed.border)
+            .child(
+                text("1,500-node safeguard active — pick a namespace or bridge Pods/ReplicaSets:")
+                    .font(k.ty.small)
+                    .color(theme.k8s.failed.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        for (ns_name, count) in graph.over_limit_namespaces.iter().take(6) {
+            let ns_pick = ns_name.clone();
+            guard_row = guard_row.child(
+                Button::new(format!("{ns_name} ({count})"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::SelectNamespace(NamespaceScope::Named(ns_pick.clone())),
+                        );
+                    })
+                    .build(k),
+            );
+        }
+        guard_row = guard_row.child(
+            Button::new("Hide Pods & ReplicaSets")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if !s.gui().topology_kind_bridging {
+                        dispatch(s, tx, GuiAction::ToggleTopologyKindBridging);
+                    }
+                })
+                .build(k)
+                .key("topology-hide-pods-rs-btn"),
+        );
+        content = content.child(guard_row);
     }
 
     // Legend & metrics strip
@@ -390,9 +511,51 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
     }
     let content_size = [max_x.max(920.0), max_y.max(460.0)];
 
-    let traffic_edges = gui
+    let mut combined_traffic_edges: Vec<&TrafficEdgeMetric> = gui
         .active_cluster_state()
-        .map_or(&[][..], |c| c.traffic_edges.as_slice());
+        .map(|c| c.traffic_edges.iter().collect())
+        .unwrap_or_default();
+    if let Some(hubble) = gui
+        .active_cluster_state()
+        .and_then(|c| c.hubble_flows.as_ref())
+    {
+        for e in &hubble.topology_edges {
+            combined_traffic_edges.push(e);
+        }
+    }
+    let traffic_edges_owned: Vec<TrafficEdgeMetric> =
+        combined_traffic_edges.into_iter().cloned().collect();
+    let traffic_edges = traffic_edges_owned.as_slice();
+
+    let devsec_on = gui.topology_overlay_mode == TopologyOverlayMode::DevSecAttackSurface;
+    let attack_tags_by_obj = gui
+        .active_cluster_state()
+        .and_then(|c| c.attack_paths.as_ref())
+        .map(|r| &r.tags_by_object);
+    let runtime_alerts = gui
+        .active_cluster_state()
+        .and_then(|c| c.runtime_security.as_ref())
+        .map_or(&[][..], |r| r.alerts.as_slice());
+
+    // T4-33: Compute upstream + downstream blast radius set from selected node (or pre-flagged nodes)
+    let blast_set: Option<BTreeSet<String>> = if gui.topology_blast_radius {
+        let mut impacted: BTreeSet<String> = graph
+            .nodes
+            .iter()
+            .filter(|n| n.in_blast_radius)
+            .map(|n| n.id.clone())
+            .collect();
+        if let Some(anchor) = gui.topology_selected_node_id.as_deref() {
+            impacted.extend(compute_blast_radius_nodes(graph, anchor));
+        } else if impacted.is_empty()
+            && let Some(first) = graph.nodes.first()
+        {
+            impacted.extend(compute_blast_radius_nodes(graph, &first.id));
+        }
+        Some(impacted)
+    } else {
+        None
+    };
 
     // Compute ego subgraph highlight set if enabled
     let ego_set: Option<BTreeSet<String>> = if gui.topology_ego_hops > 0 {
@@ -451,8 +614,15 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             .as_ref()
             .is_none_or(|s| s.contains(edge.from.as_str()) && s.contains(edge.to.as_str()));
         let in_focus = focus_anchor.is_none_or(|anchor| edge.from == anchor || edge.to == anchor);
-        let active = in_ego && in_focus;
-        let base_col = edge_color(edge.relation, theme);
+        let in_blast = blast_set
+            .as_ref()
+            .is_none_or(|s| s.contains(edge.from.as_str()) && s.contains(edge.to.as_str()));
+        let active = in_ego && in_focus && in_blast;
+        let base_col = if blast_set.is_some() && in_blast {
+            theme.k8s.failed.fg
+        } else {
+            edge_color(edge.relation, theme)
+        };
         let col = if active {
             base_col
         } else {
@@ -476,12 +646,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             ([sx, sy], [ex, ey], [sx, my], [ex, my])
         };
 
-        let width = if gui.topology_blast_radius
-            && graph
-                .nodes
-                .iter()
-                .any(|n| n.id == edge.to && n.in_blast_radius)
-        {
+        let width = if blast_set.as_ref().is_some_and(|s| s.contains(&edge.to)) {
             2.4
         } else if edge.relation == TopologyRelationKind::Bridged {
             2.0
@@ -522,7 +687,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             let mid_y = (mid1[1] + mid2[1]) * 0.5;
             let rps_str = format!("{:.1}", m.requests_per_sec);
             let err_str = format!("{:.1}", m.error_rate_percent);
-            let label = format!(
+            let mut label = format!(
                 "{} · {}",
                 tr_fmt(ctx.lang, "topology.traffic_rps", &[("rps", &rps_str)]),
                 tr_fmt(
@@ -531,6 +696,10 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                     &[("rate", &err_str)]
                 )
             );
+            // T4-38: Append p95 latency to traffic edge pills
+            if let Some(lat) = m.p95_latency_ms {
+                label.push_str(&format!(" · {lat:.0}ms p95"));
+            }
             edge_badges.push((mid_x, mid_y, label, m.error_rate_percent >= 1.0, active));
         }
     }
@@ -604,13 +773,59 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         let in_ego = ego_set.as_ref().is_none_or(|s| s.contains(&node.id));
         let in_focus = focus_set.as_ref().is_none_or(|s| s.contains(&node.id));
         let is_selected = gui.topology_selected_node_id.as_deref() == Some(node.id.as_str());
-        let is_blast = gui.topology_blast_radius && node.in_blast_radius;
-        let border_col = if is_blast {
+        let is_blast = blast_set.as_ref().is_some_and(|s| s.contains(&node.id));
+        let dimmed_by_blast = blast_set.is_some() && !is_blast;
+
+        // F-20.4 DevSec Overlay risk tags lookup
+        let devsec_tags = if devsec_on {
+            attack_tags_by_obj.and_then(|map| {
+                let qualified = node.key.display_qualified();
+                map.get(&qualified)
+                    .or_else(|| map.get(&node.key.name))
+                    .or_else(|| {
+                        let k_key = format!(
+                            "{}/{}/{}",
+                            node.key.kind.kind,
+                            node.key.namespace.as_deref().unwrap_or(""),
+                            node.key.name
+                        );
+                        map.get(&k_key)
+                    })
+            })
+        } else {
+            None
+        };
+        let has_devsec_risk = devsec_tags.is_some_and(|t| !t.is_empty());
+
+        // F-23.8 Runtime Alert count matching this node
+        let node_alert_count: usize = runtime_alerts
+            .iter()
+            .filter(|al| {
+                let ns_match = match (node.key.namespace.as_deref(), al.namespace.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, None) => true,
+                    _ => false,
+                };
+                ns_match
+                    && al.pod_name.as_deref().is_some_and(|pod| {
+                        pod == node.key.name || pod.starts_with(&format!("{}-", node.key.name))
+                    })
+            })
+            .count();
+
+        let border_col = if is_blast || node_alert_count > 0 || has_devsec_risk {
             theme.k8s.failed.fg
         } else if is_selected {
             k.c.text_accent
         } else {
             colors.border
+        };
+        let node_opacity = if dimmed_by_blast {
+            0.18
+        } else if in_ego && in_focus {
+            1.0
+        } else {
+            0.22
         };
 
         let mut card = col()
@@ -623,8 +838,15 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
             .gap(3.0)
             .radius(8.0)
             .fill(k.c.layer_01)
-            .border(if is_blast || is_selected { 2.0 } else { 1.0 }, border_col)
-            .opacity(if in_ego && in_focus { 1.0 } else { 0.22 })
+            .border(
+                if is_blast || is_selected || node_alert_count > 0 || has_devsec_risk {
+                    2.0
+                } else {
+                    1.0
+                },
+                border_col,
+            )
+            .opacity(node_opacity)
             .on_hover_change(move |s: &mut S, hovered: bool, tx: &mut Tx| {
                 let target = if hovered {
                     Some(hover_id.clone())
@@ -698,6 +920,10 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                         text("BLAST")
                             .font(theme.ty_overline)
                             .color(theme.k8s.failed.fg)
+                    } else if node_alert_count > 0 {
+                        text(format!("ALERT ({node_alert_count})"))
+                            .font(theme.ty_overline)
+                            .color(theme.k8s.failed.fg)
                     } else {
                         text(node.key.namespace.clone().unwrap_or_default())
                             .font(k.ty.small)
@@ -719,6 +945,7 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         if gui.topology_traffic_overlay {
             let mut total_rps = 0.0_f64;
             let mut max_err = 0.0_f64;
+            let mut max_p95: Option<f64> = None;
             let mut matched_any = false;
             for m in traffic_edges {
                 let ns_ok = match (node.key.namespace.as_deref(), m.target_namespace.as_deref()) {
@@ -733,20 +960,42 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
                 {
                     total_rps += m.requests_per_sec;
                     max_err = max_err.max(m.error_rate_percent);
+                    if let Some(lat) = m.p95_latency_ms {
+                        max_p95 = Some(max_p95.map_or(lat, |cur| cur.max(lat)));
+                    }
                     matched_any = true;
                 }
             }
             if matched_any {
+                let p95_part = max_p95
+                    .map(|lat| format!(" · {lat:.0}ms p95"))
+                    .unwrap_or_default();
                 card = card.child(
-                    text(format!("{total_rps:.1} rps · {max_err:.1}% err"))
+                    text(format!("{total_rps:.1} rps · {max_err:.1}% err{p95_part}"))
                         .font(theme.ty_overline)
                         .color(if max_err >= 1.0 {
                             theme.k8s.failed.fg
                         } else {
                             k.c.info.fg
-                        }),
+                        })
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
                 );
             }
+        }
+        if let Some(tags) = devsec_tags
+            && !tags.is_empty()
+        {
+            let mut d_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+            for tag in tags.iter().take(2) {
+                d_row = d_row.child(
+                    text(format!("{tag:?}"))
+                        .font(theme.ty_overline)
+                        .color(theme.k8s.failed.fg),
+                );
+            }
+            card = card.child(d_row);
         }
         if !node.badges.is_empty() {
             let mut b_row = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
@@ -868,7 +1117,302 @@ fn banner_strip(msg: &str, colors: rune_kit::StateColors, theme: &ClustivoTheme)
         )
 }
 
-/// Hierarchical **Node Topology** view (`Region -> Zone -> Node` donuts + Pod health micro-squares).
+fn compute_blast_radius_nodes(graph: &TopologyGraph, anchor: &str) -> BTreeSet<String> {
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(anchor.to_owned());
+    queue.push_back(anchor.to_owned());
+    while let Some(cur) = queue.pop_front() {
+        for edge in &graph.edges {
+            if edge.from == cur && visited.insert(edge.to.clone()) {
+                queue.push_back(edge.to.clone());
+            }
+            if edge.to == cur && visited.insert(edge.from.clone()) {
+                queue.push_back(edge.from.clone());
+            }
+        }
+    }
+    visited
+}
+
+fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let hubble = gui
+        .active_cluster_state()
+        .and_then(|cs| cs.hubble_flows.as_ref());
+
+    let toolbar = row()
+        .key("hubble-l7-toolbar")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            Button::new(tr(lang, "shell.refresh"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if let Some(cid) = s.gui().active_cluster.clone() {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::FetchHubbleL7Flows(HubbleStreamFilter {
+                                cluster_id: cid,
+                                namespace: s.gui().selected_single_namespace(),
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                })
+                .build(k)
+                .key("hubble-fetch-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "hubble.start_stream"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if let Some(cid) = s.gui().active_cluster.clone() {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartHubbleFlowStream(HubbleStreamFilter {
+                                cluster_id: cid,
+                                namespace: s.gui().selected_single_namespace(),
+                                ..Default::default()
+                            }),
+                        );
+                    }
+                })
+                .build(k)
+                .key("hubble-start-stream-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "hubble.stop_stream"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::StopHubbleFlowStream);
+                })
+                .build(k)
+                .key("hubble-stop-stream-btn"),
+        )
+        .child(spacer())
+        .child(
+            Button::new(if gui.topology_traffic_overlay {
+                format!("{} ●", tr(lang, "hubble.l7_overlay"))
+            } else {
+                tr(lang, "hubble.l7_overlay").to_owned()
+            })
+            .variant(if gui.topology_traffic_overlay {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Outline
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleTopologyTrafficOverlay);
+            })
+            .build(k),
+        );
+
+    let mut body = col().w_full().min_w(0.0).gap(10.0).child(toolbar);
+
+    let Some(batch) = hubble else {
+        return body.child(empty_state(
+            tr(lang, "hubble.title"),
+            "Click Refresh or Start Stream to inspect Cilium Hubble L7 HTTP/DNS/gRPC flows.",
+            theme,
+        ));
+    };
+
+    if !batch.service_summaries.is_empty() {
+        let mut svc_grid = row().w_full().min_w(0.0).gap(8.0).flex_wrap().shrink();
+        for sum in &batch.service_summaries {
+            let p50 = sum
+                .p50_latency_ms
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "—".to_owned());
+            let p95 = sum
+                .p95_latency_ms
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "—".to_owned());
+            let p99 = sum
+                .p99_latency_ms
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "—".to_owned());
+            svc_grid = svc_grid.child(
+                card_shell(theme)
+                    .grow(1.0)
+                    .min_w(260.0)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(
+                                text(format!(
+                                    "{}/{} → {}/{}",
+                                    sum.source_namespace,
+                                    sum.source_workload,
+                                    sum.dest_namespace,
+                                    sum.dest_workload
+                                ))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                            )
+                            .child(chip_pill(&format!("{:?}", sum.protocol), theme)),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .child(chip_pill(
+                                &format!("{}: {p50}", tr(lang, "hubble.p50")),
+                                theme,
+                            ))
+                            .child(chip_pill(
+                                &format!("{}: {p95}", tr(lang, "hubble.p95")),
+                                theme,
+                            ))
+                            .child(chip_pill(
+                                &format!("{}: {p99}", tr(lang, "hubble.p99")),
+                                theme,
+                            ))
+                            .child(status_pill(
+                                &format!(
+                                    "{} {:.1}%",
+                                    tr(lang, "hubble.error_rate"),
+                                    sum.error_rate_percent
+                                ),
+                                if sum.error_rate_percent >= 1.0 {
+                                    theme.k8s.failed
+                                } else {
+                                    theme.k8s.running
+                                },
+                                theme,
+                            ))
+                            .child(chip_pill(
+                                &format!(
+                                    "{} fwd / {} drop",
+                                    sum.forwarded_flows, sum.dropped_flows
+                                ),
+                                theme,
+                            )),
+                    ),
+            );
+        }
+        body = body.child(svc_grid);
+    }
+
+    let mut flows_col = col().w_full().min_w(0.0).gap(6.0);
+    if batch.flows.is_empty() {
+        flows_col = flows_col.child(empty_state(
+            "No L7 Flows Captured",
+            "Start the Hubble stream or fetch recent flows to inspect per-request L7 verdicts.",
+            theme,
+        ));
+    } else {
+        for (idx, fl) in batch.flows.iter().take(200).enumerate() {
+            let (v_label, v_colors) = match fl.verdict {
+                HubbleVerdict::Forwarded => {
+                    (tr(lang, "hubble.verdict_forwarded"), theme.k8s.running)
+                }
+                HubbleVerdict::Dropped => (tr(lang, "hubble.verdict_dropped"), theme.k8s.failed),
+                HubbleVerdict::Audit => (tr(lang, "hubble.verdict_audit"), theme.k8s.pending),
+                HubbleVerdict::Error => ("Error", theme.k8s.failed),
+                HubbleVerdict::Unknown => ("Unknown", theme.k8s.neutral),
+            };
+            let mut row_card = card_shell(theme)
+                .key(format!("hubble-flow-row-{idx}"))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(chip_pill(&format_utc_hms(fl.timestamp_epoch_ms), theme))
+                        .child(status_pill(v_label, v_colors, theme))
+                        .child(chip_pill(&format!("{:?}", fl.protocol), theme))
+                        .child(
+                            text(format!(
+                                "{}/{} → {}/{}:{}",
+                                fl.source_namespace,
+                                fl.source_pod,
+                                fl.dest_namespace,
+                                fl.dest_pod,
+                                fl.dest_port
+                            ))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                        )
+                        .child(spacer()),
+                );
+            if let Some(lat) = fl.latency_ms {
+                row_card = row_card.child(chip_pill(&format!("{lat:.1}ms"), theme));
+            }
+            if let Some(summary) = &fl.l7_summary {
+                row_card = row_card.child(
+                    text(summary.clone())
+                        .font(theme.ty_mono_code)
+                        .color(if fl.is_error {
+                            theme.k8s.failed.fg
+                        } else {
+                            k.c.text_muted
+                        })
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            if let Some(reason) = &fl.drop_reason {
+                row_card = row_card.child(
+                    text(format!("Drop reason: {reason}"))
+                        .font(k.ty.small)
+                        .color(theme.k8s.failed.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            flows_col = flows_col.child(row_card);
+        }
+    }
+
+    col()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body.child(flows_col))
+        .scroll_bar(k)
+}
+
+/// Hierarchical **Node Topology** view (`Region -> Zone -> Node` donuts + clickable Pod squares, `T4-36`, `T4-58`).
 pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
     let theme = ctx.theme;
@@ -878,12 +1422,25 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
 
     let mode_toggle = row()
         .gap(4.0)
-        .shrink_by(0.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
         .child(
             Button::new(tr(lang, "nav.topology"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(false));
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
+                })
+                .build(k),
+        )
+        .child(
+            Button::new(tr(lang, "hubble.nav"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTopologyHubbleTab(true));
                     dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Topology));
                 })
                 .build(k),
@@ -898,6 +1455,106 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                 .build(k),
         );
 
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(16.0)
+        .gap(12.0)
+        .child(view_header(
+            tr(lang, "nav.node_topology"),
+            "Cluster → Region → Availability Zone → Node Pool, Taints, GPU/DRA, CPU/Memory donuts & clickable Pods",
+            Some(mode_toggle),
+            theme,
+        ));
+
+    // T4-36: Bind directly to `cs.node_topology` whenever available
+    if let Some(nt) = gui
+        .active_cluster_state()
+        .and_then(|c| c.node_topology.as_ref())
+        && !nt.regions.is_empty()
+    {
+        content = content.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .child(chip_pill(&format!("{} nodes", nt.total_nodes), theme))
+                .child(chip_pill(&format!("{} pods", nt.total_pods), theme))
+                .child(chip_pill(&format!("{} GPUs", nt.total_gpus), theme))
+                .child(chip_pill(
+                    &format!("{} DRA devices", nt.total_dra_devices),
+                    theme,
+                )),
+        );
+
+        for reg in &nt.regions {
+            let mut region_card = card_shell(theme).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(format!("REGION  {}", reg.region))
+                            .font(theme.ty_overline)
+                            .color(k.c.text_accent),
+                    )
+                    .child(chip_pill(&format!("{} zones", reg.zones.len()), theme)),
+            );
+
+            let mut zones_row = row().w_full().min_w(0.0).gap(12.0).flex_wrap().shrink();
+            for z in &reg.zones {
+                let mut zone_box = col()
+                    .grow(1.0)
+                    .min_w(260.0)
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(k.c.bg_base)
+                    .border(1.0, k.c.border_base)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(
+                                text(format!("ZONE  {}", z.zone))
+                                    .font(theme.ty_overline)
+                                    .color(k.c.text_muted),
+                            )
+                            .child(chip_pill(&format!("{} nodes", z.nodes.len()), theme)),
+                    );
+
+                for node_card in &z.nodes {
+                    zone_box = zone_box.child(render_node_topology_card(node_card, ctx));
+                }
+                zones_row = zones_row.child(zone_box);
+            }
+            region_card = region_card.child(zones_row);
+            content = content.child(region_card);
+        }
+
+        return col()
+            .key("node-topology-view")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar(k);
+    }
+
+    // Fallback when `cs.node_topology` hasn't been computed yet (still zero fabricated capacities + clickable pods)
     let nodes = gui
         .active_cluster_state()
         .and_then(|c| c.resources_by_kind.get("/v1/Node"))
@@ -907,18 +1564,6 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
         .and_then(|c| c.resources_by_kind.get("/v1/Pod"))
         .map_or(&[][..], Vec::as_slice);
 
-    let mut content = col()
-        .w_full()
-        .min_w(0.0)
-        .padding(16.0)
-        .gap(12.0)
-        .child(view_header(
-            tr(lang, "nav.node_topology"),
-            "Cluster → Region → Availability Zone → Node CPU/Memory donuts & Pod health squares",
-            Some(mode_toggle),
-            theme,
-        ));
-
     if nodes.is_empty() {
         return content.child(empty_state(
             "No Nodes Discovered",
@@ -927,17 +1572,18 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
         ));
     }
 
-    // Group nodes by Region -> Zone
     let mut regions: BTreeMap<String, BTreeMap<String, Vec<&ResourceRecord>>> = BTreeMap::new();
     for node in nodes {
         let region = node
             .labels
             .get("topology.kubernetes.io/region")
+            .or_else(|| node.labels.get("failure-domain.beta.kubernetes.io/region"))
             .cloned()
             .unwrap_or_else(|| "default-region".to_owned());
         let zone = node
             .labels
             .get("topology.kubernetes.io/zone")
+            .or_else(|| node.labels.get("failure-domain.beta.kubernetes.io/zone"))
             .cloned()
             .unwrap_or_else(|| "default-zone".to_owned());
         regions
@@ -954,6 +1600,8 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                 .w_full()
                 .min_w(0.0)
                 .gap(8.0)
+                .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
                     text(format!("REGION  {region}"))
@@ -995,15 +1643,18 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                     .filter(|p| p.node_name.as_deref() == Some(node.key.name.as_str()))
                     .collect();
 
-                let cpu_alloc = node.cpu_limit_m.unwrap_or(4000).max(1);
-                let cpu_used = node.cpu_usage_m.unwrap_or(node.cpu_request_m.unwrap_or(0));
-                let cpu_pct = (cpu_used as f32 / cpu_alloc as f32).clamp(0.0, 1.0);
-
-                let mem_alloc = node.mem_limit_bytes.unwrap_or(16_000_000_000).max(1);
-                let mem_used = node
-                    .mem_usage_bytes
-                    .unwrap_or(node.mem_request_bytes.unwrap_or(0));
-                let mem_pct = (mem_used as f32 / mem_alloc as f32).clamp(0.0, 1.0);
+                let cpu_alloc = node.cpu_limit_m.unwrap_or(0);
+                let cpu_used = node.cpu_usage_m.or(node.cpu_request_m);
+                let cpu_pct = match (cpu_used, cpu_alloc) {
+                    (Some(u), a) if a > 0 => (u as f32 / a as f32).clamp(0.0, 1.0),
+                    _ => 0.0,
+                };
+                let mem_alloc = node.mem_limit_bytes.unwrap_or(0);
+                let mem_used = node.mem_usage_bytes.or(node.mem_request_bytes);
+                let mem_pct = match (mem_used, mem_alloc) {
+                    (Some(u), a) if a > 0 => (u as f64 / a as f64).clamp(0.0, 1.0) as f32,
+                    _ => 0.0,
+                };
 
                 let mut pod_squares = row().w_full().min_w(0.0).gap(3.0).flex_wrap().shrink();
                 if node_pods.is_empty() {
@@ -1014,18 +1665,61 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                     );
                 } else {
                     for p in &node_pods {
+                        let p_key = p.key.clone();
                         let sq_col = health_dot_color(p.health, theme);
-                        pod_squares = pod_squares
-                            .child(el().size(11.0, 11.0).radius(2.5).fill(sq_col).a11y_hidden());
+                        pod_squares = pod_squares.child(
+                            el().key(format!("node-pod-sq-{}", p.key.uid.0))
+                                .role("button")
+                                .label(format!("Pod {} ({})", p.key.name, p.status_phase))
+                                .size(11.0, 11.0)
+                                .radius(2.5)
+                                .fill(sq_col)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::OpenInspector {
+                                            key: p_key.clone(),
+                                            tab: InspectorTab::Overview,
+                                        },
+                                    );
+                                }),
+                        );
                     }
                 }
 
                 let role = node
                     .labels
-                    .get("kubernetes.io/role")
-                    .or_else(|| node.extra_columns.get("roles"))
-                    .cloned()
-                    .unwrap_or_else(|| "worker".to_owned());
+                    .keys()
+                    .find_map(|k_lbl| k_lbl.strip_prefix("node-role.kubernetes.io/"))
+                    .or_else(|| node.labels.get("kubernetes.io/role").map(String::as_str))
+                    .or_else(|| node.extra_columns.get("Roles").map(String::as_str))
+                    .or_else(|| node.extra_columns.get("roles").map(String::as_str))
+                    .unwrap_or("worker")
+                    .to_owned();
+
+                let cpu_sub = if cpu_alloc > 0 {
+                    format!(
+                        "{}/{}",
+                        cpu_used
+                            .map(|u| format_millicores(lang, u))
+                            .unwrap_or_else(|| "N/A".to_owned()),
+                        format_millicores(lang, cpu_alloc)
+                    )
+                } else {
+                    "N/A".to_owned()
+                };
+                let mem_sub = if mem_alloc > 0 {
+                    format!(
+                        "{}/{}",
+                        mem_used
+                            .map(|u| format_bytes(lang, u))
+                            .unwrap_or_else(|| "N/A".to_owned()),
+                        format_bytes(lang, mem_alloc)
+                    )
+                } else {
+                    "N/A".to_owned()
+                };
 
                 zone_box = zone_box.child(
                     col()
@@ -1057,6 +1751,8 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                                 .w_full()
                                 .min_w(0.0)
                                 .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
                                 .center_y()
                                 .child(
                                     text(node.key.name.clone())
@@ -1090,18 +1786,18 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                                         .child(
                                             col()
                                                 .child(
-                                                    text(format!("CPU {:.0}%", cpu_pct * 100.0))
-                                                        .font(k.ty.small_medium)
-                                                        .color(k.c.text_base),
+                                                    text(if cpu_alloc > 0 && cpu_used.is_some() {
+                                                        format!("CPU {:.0}%", cpu_pct * 100.0)
+                                                    } else {
+                                                        "CPU N/A".to_owned()
+                                                    })
+                                                    .font(k.ty.small_medium)
+                                                    .color(k.c.text_base),
                                                 )
                                                 .child(
-                                                    text(format!(
-                                                        "{}/{}",
-                                                        format_millicores(lang, cpu_used),
-                                                        format_millicores(lang, cpu_alloc)
-                                                    ))
-                                                    .font(theme.ty_overline)
-                                                    .color(k.c.text_muted),
+                                                    text(cpu_sub)
+                                                        .font(theme.ty_overline)
+                                                        .color(k.c.text_muted),
                                                 ),
                                         ),
                                 )
@@ -1118,18 +1814,18 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
                                         .child(
                                             col()
                                                 .child(
-                                                    text(format!("MEM {:.0}%", mem_pct * 100.0))
-                                                        .font(k.ty.small_medium)
-                                                        .color(k.c.text_base),
+                                                    text(if mem_alloc > 0 && mem_used.is_some() {
+                                                        format!("MEM {:.0}%", mem_pct * 100.0)
+                                                    } else {
+                                                        "MEM N/A".to_owned()
+                                                    })
+                                                    .font(k.ty.small_medium)
+                                                    .color(k.c.text_base),
                                                 )
                                                 .child(
-                                                    text(format!(
-                                                        "{}/{}",
-                                                        format_bytes(lang, mem_used),
-                                                        format_bytes(lang, mem_alloc)
-                                                    ))
-                                                    .font(theme.ty_overline)
-                                                    .color(k.c.text_muted),
+                                                    text(mem_sub)
+                                                        .font(theme.ty_overline)
+                                                        .color(k.c.text_muted),
                                                 ),
                                         ),
                                 ),
@@ -1165,4 +1861,234 @@ pub fn render_node_topology<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut
         })
         .child(content)
         .scroll_bar(k)
+}
+
+fn render_node_topology_card<S: GuiHost>(
+    node: &NodeTopologyCard,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let nav_key = node.key.clone();
+    let colors = theme.status_colors(&node.status, node.health);
+
+    let cpu_ratio = node
+        .cpu
+        .actual_ratio
+        .unwrap_or(node.cpu.requested_ratio)
+        .clamp(0.0, 1.0);
+    let mem_ratio = node
+        .memory
+        .actual_ratio
+        .unwrap_or(node.memory.requested_ratio)
+        .clamp(0.0, 1.0);
+
+    let cpu_label = if node.cpu.allocatable == 0 {
+        "CPU N/A".to_owned()
+    } else if let Some(act) = node.cpu.actual_ratio {
+        format!("CPU {:.0}%", (act * 100.0).clamp(0.0, 999.0))
+    } else {
+        format!(
+            "CPU req {:.0}%",
+            (node.cpu.requested_ratio * 100.0).clamp(0.0, 999.0)
+        )
+    };
+    let cpu_sub = if node.cpu.allocatable == 0 {
+        "N/A".to_owned()
+    } else {
+        let used = node.cpu.actual.unwrap_or(node.cpu.requested);
+        format!(
+            "{}/{}",
+            format_millicores(lang, used),
+            format_millicores(lang, node.cpu.allocatable)
+        )
+    };
+
+    let mem_label = if node.memory.allocatable == 0 {
+        "MEM N/A".to_owned()
+    } else if let Some(act) = node.memory.actual_ratio {
+        format!("MEM {:.0}%", (act * 100.0).clamp(0.0, 999.0))
+    } else {
+        format!(
+            "MEM req {:.0}%",
+            (node.memory.requested_ratio * 100.0).clamp(0.0, 999.0)
+        )
+    };
+    let mem_sub = if node.memory.allocatable == 0 {
+        "N/A".to_owned()
+    } else {
+        let used = node.memory.actual.unwrap_or(node.memory.requested);
+        format!(
+            "{}/{}",
+            format_bytes(lang, used),
+            format_bytes(lang, node.memory.allocatable)
+        )
+    };
+
+    let mut meta_pills = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(&format!("pool:{}", node.node_pool), theme));
+
+    for r in &node.roles {
+        meta_pills = meta_pills.child(chip_pill(r, theme));
+    }
+    if !node.schedulable {
+        meta_pills = meta_pills.child(status_pill("SchedulingDisabled", theme.k8s.pending, theme));
+    }
+    if node.gpu_allocatable > 0 {
+        meta_pills = meta_pills.child(chip_pill(
+            &format!("GPU {}/{}", node.gpu_requested, node.gpu_allocatable),
+            theme,
+        ));
+    }
+    if node.dra_devices > 0 || node.dra_slices > 0 {
+        meta_pills = meta_pills.child(chip_pill(
+            &format!("DRA {} ({} slices)", node.dra_devices, node.dra_slices),
+            theme,
+        ));
+    }
+    for taint in &node.taints {
+        meta_pills = meta_pills.child(status_pill(taint, theme.k8s.pending, theme));
+    }
+
+    let mut pod_squares = row().w_full().min_w(0.0).gap(3.0).flex_wrap().shrink();
+    if node.pods.is_empty() {
+        pod_squares = pod_squares.child(
+            text("No pods assigned")
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else {
+        for p in &node.pods {
+            let p_key = p.key.clone();
+            let sq_col = health_dot_color(p.health, theme);
+            pod_squares = pod_squares.child(
+                el().key(format!("nt-pod-sq-{}", p.key.uid.0))
+                    .role("button")
+                    .label(format!("Pod {} ({})", p.key.name, p.status))
+                    .size(11.0, 11.0)
+                    .radius(2.5)
+                    .fill(sq_col)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: p_key.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    }),
+            );
+        }
+    }
+
+    col()
+        .key(format!("nt-node-card-{}", node.node_name))
+        .role("button")
+        .label(format!(
+            "{}: {}",
+            tr(lang, "a11y.topology_node"),
+            node.node_name
+        ))
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(1.0, colors.border)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::OpenInspector {
+                    key: nav_key.clone(),
+                    tab: InspectorTab::Overview,
+                },
+            );
+        })
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(node.node_name.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(&node.status, colors, theme)),
+        )
+        .child(meta_pills)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(16.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            ProgressCircle::new(cpu_ratio)
+                                .size(30.0)
+                                .label("CPU usage")
+                                .build(k),
+                        )
+                        .child(
+                            col()
+                                .child(text(cpu_label).font(k.ty.small_medium).color(k.c.text_base))
+                                .child(text(cpu_sub).font(theme.ty_overline).color(k.c.text_muted)),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            ProgressCircle::new(mem_ratio)
+                                .size(30.0)
+                                .label("Memory usage")
+                                .build(k),
+                        )
+                        .child(
+                            col()
+                                .child(text(mem_label).font(k.ty.small_medium).color(k.c.text_base))
+                                .child(text(mem_sub).font(theme.ty_overline).color(k.c.text_muted)),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text(format!(
+                        "Pods ({}/{})",
+                        node.pods.len(),
+                        node.pods_ratio.allocatable
+                    ))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint),
+                )
+                .child(pod_squares),
+        )
 }

@@ -6,7 +6,7 @@ use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, PromQlSubTab};
+use crate::state::{GuiAction, PromQlSubTab, PromQlWindowMode, format_utc_hms};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
@@ -73,7 +73,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         )
         .child(chip_pill(
             &match gui.synced_time_cursor_ms {
-                Some(ts) => format!("Pinned @{ts}"),
+                Some(ts) => format!("Pinned {}", format_utc_hms(ts)),
                 None => "Live (now)".to_owned(),
             },
             theme,
@@ -139,6 +139,132 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .key("promql-table-toggle-btn"),
                 );
 
+            // Instant | Range mode toggle, Window (15m/1h/6h/24h) & Step selectors (`T4-32`)
+            let is_range = gui.promql_window_mode == PromQlWindowMode::Range;
+            let mut mode_bar = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new(tr(lang, "promql.instant"))
+                        .variant(if !is_range {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetPromQlWindowMode(PromQlWindowMode::Instant),
+                            );
+                        })
+                        .build(k)
+                        .key("promql-mode-instant"),
+                )
+                .child(
+                    Button::new(tr(lang, "promql.range"))
+                        .variant(if is_range {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetPromQlWindowMode(PromQlWindowMode::Range),
+                            );
+                        })
+                        .build(k)
+                        .key("promql-mode-range"),
+                )
+                .child(
+                    text("Window:")
+                        .font(theme.ty_overline)
+                        .color(k.c.text_muted),
+                );
+            for &(secs, lbl) in &[
+                (900_u64, "15m"),
+                (3_600_u64, "1h"),
+                (21_600_u64, "6h"),
+                (86_400_u64, "24h"),
+            ] {
+                let active = is_range && gui.promql_range_secs == secs;
+                mode_bar = mode_bar.child(
+                    Button::new(lbl)
+                        .variant(if active {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(!is_range)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetPromQlRangeSecs(secs));
+                        })
+                        .build(k)
+                        .key(format!("promql-range-{lbl}")),
+                );
+            }
+            mode_bar = mode_bar.child(text("Step:").font(theme.ty_overline).color(k.c.text_muted));
+            for &(secs, lbl) in &[(15_u64, "15s"), (60_u64, "60s"), (300_u64, "5m")] {
+                let active = is_range && gui.promql_step_secs == secs;
+                mode_bar = mode_bar.child(
+                    Button::new(lbl)
+                        .variant(if active {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(!is_range)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetPromQlStepSecs(secs));
+                        })
+                        .build(k)
+                        .key(format!("promql-step-{lbl}")),
+                );
+            }
+
+            let snippet_save_bar = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.promql_snippet_name_edit)
+                        .placeholder("Snippet name…")
+                        .label("PromQL Snippet Name")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.promql_snippet_name_edit)
+                        .on_submit(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
+                            let query = s.gui().widgets.promql_query_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SavePromQlSnippet { name, query });
+                        })
+                        .build(k)
+                        .w(170.0),
+                )
+                .child(
+                    Button::new("Save Snippet")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.promql_snippet_name_edit.text.clone();
+                            let query = s.gui().widgets.promql_query_edit.text.clone();
+                            dispatch(s, tx, GuiAction::SavePromQlSnippet { name, query });
+                        })
+                        .build(k)
+                        .key("promql-save-snippet-btn"),
+                );
+
             let mut snippets_bar = row()
                 .w_full()
                 .min_w(0.0)
@@ -153,18 +279,40 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 );
             for snip in &gui.promql_snippets {
                 let q = snip.query.clone();
+                let del_id = snip.id.clone();
+                let del_label = format!("Delete snippet {}", snip.name);
                 snippets_bar = snippets_bar.child(
-                    Button::new(snip.name.clone())
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ApplyPromQlSnippet(q.clone()));
-                        })
-                        .build(k),
+                    row()
+                        .gap(2.0)
+                        .center_y()
+                        .child(
+                            Button::new(snip.name.clone())
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ApplyPromQlSnippet(q.clone()));
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new("×")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::DeletePromQlSnippet(del_id.clone()));
+                                })
+                                .build(k)
+                                .key(format!("promql-del-snippet-{}", snip.id))
+                                .label(del_label),
+                        ),
                 );
             }
 
-            content = content.child(query_bar).child(snippets_bar);
+            content = content
+                .child(query_bar)
+                .child(mode_bar)
+                .child(snippet_save_bar)
+                .child(snippets_bar);
 
             if let Some(res) = cs.and_then(|c| c.promql_result.as_ref()) {
                 let mut res_card = card_shell(theme).child(
@@ -258,10 +406,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         );
                     }
                 } else {
-                    let max_len = res.series.iter().map(|s| s.points.len()).max().unwrap_or(0);
-                    let labels: Vec<String> = (0..max_len)
-                        .map(|i| format!("-{}m", max_len.saturating_sub(1).saturating_sub(i)))
-                        .collect();
+                    let labels = build_promql_x_labels(&res.series);
                     let palette = [
                         k.c.text_accent,
                         theme.k8s.running.fg,
@@ -270,7 +415,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ];
                     let mut chart = LineChart::new("promql-line-chart")
                         .label("PromQL query time series")
-                        .labels(labels)
+                        .labels(labels.clone())
                         .height(190.0)
                         .max_x_labels(6)
                         .format(|v| {
@@ -304,12 +449,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     let min_peak = maxes.iter().copied().fold(f64::INFINITY, f64::min);
                     let max_peak = maxes.iter().copied().fold(0.0_f64, f64::max);
                     if maxes.len() > 1 && min_peak > 0.0 && max_peak / min_peak > 20.0 {
-                        let norm_labels: Vec<String> = (0..max_len)
-                            .map(|i| format!("-{}m", max_len.saturating_sub(1).saturating_sub(i)))
-                            .collect();
                         let mut norm_chart = LineChart::new("promql-line-chart")
                             .label("PromQL query time series (normalized %)")
-                            .labels(norm_labels)
+                            .labels(labels)
                             .height(190.0)
                             .max_x_labels(6)
                             .format(|v| format!("{v:.0}%"));
@@ -481,22 +623,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         )
                         .child(spacer())
                         .child(chip_pill(
-                            &format!(
-                                "CFS throttle {:.1}%",
-                                st.cpu_cfs_throttled_percent.unwrap_or(0.0)
-                            ),
+                            &format_optional_cfs(st.cpu_cfs_throttled_percent),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format!("PSI cpu {:.2}", st.psi_cpu_some_avg10.unwrap_or(0.0)),
+                            &format_optional_psi("cpu", st.psi_cpu_some_avg10),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format!("PSI mem {:.2}", st.psi_memory_some_avg10.unwrap_or(0.0)),
+                            &format_optional_psi("mem", st.psi_memory_some_avg10),
                             theme,
                         ))
                         .child(chip_pill(
-                            &format!("PSI io {:.2}", st.psi_io_some_avg10.unwrap_or(0.0)),
+                            &format_optional_psi("io", st.psi_io_some_avg10),
                             theme,
                         ));
                     if let Some(gpu_util) = dcgm.as_ref().and_then(|d| d.gpu_util_percent) {
@@ -611,6 +750,45 @@ fn sub_tab_btn<S: GuiHost>(label: &str, tab: PromQlSubTab, ctx: &ViewRenderCtx<'
             dispatch(s, tx, GuiAction::SetPromQlSubTab(tab));
         })
         .build(&ctx.theme.kit)
+}
+
+fn format_optional_cfs(val: Option<f32>) -> String {
+    match val {
+        Some(v) if v.is_finite() => format!("CFS throttle {v:.1}%"),
+        _ => "CFS throttle N/A".to_owned(),
+    }
+}
+
+fn format_optional_psi(kind: &str, val: Option<f32>) -> String {
+    match val {
+        Some(v) if v.is_finite() => format!("PSI {kind} {v:.2}"),
+        _ => format!("PSI {kind} N/A"),
+    }
+}
+
+/// Formats an epoch millisecond timestamp as UTC `HH:MM` for PromQL chart X-axis ticks (`T4-32`).
+fn format_utc_hhmm(epoch_ms: i64) -> String {
+    let hms = format_utc_hms(epoch_ms);
+    hms.get(..5).unwrap_or("00:00").to_owned()
+}
+
+fn build_promql_x_labels(series: &[MetricsSeries]) -> Vec<String> {
+    let longest = series.iter().max_by_key(|s| s.points.len());
+    let Some(base) = longest else {
+        return Vec::new();
+    };
+    let max_len = base.points.len();
+    base.points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if p.timestamp_epoch_ms > 0 {
+                format_utc_hhmm(p.timestamp_epoch_ms)
+            } else {
+                format!("-{}m", max_len.saturating_sub(1).saturating_sub(i))
+            }
+        })
+        .collect()
 }
 
 fn cursor_btn<S: GuiHost>(label: &str, ts: Option<i64>, ctx: &ViewRenderCtx<'_, S>) -> El {
@@ -771,5 +949,14 @@ mod tests {
         assert!(extract_node_dcgm_summary(&metrics, "cpu-node-2", false).is_none());
         // Single-node view falls back cleanly when pod-grouped labels omit the node name.
         assert!(extract_node_dcgm_summary(&metrics, "gpu-node-1", true).is_some());
+    }
+
+    #[test]
+    fn none_cfs_and_psi_render_as_na_and_x_labels_format_utc_hhmm() {
+        assert_eq!(format_optional_cfs(None), "CFS throttle N/A");
+        assert_eq!(format_optional_cfs(Some(12.5)), "CFS throttle 12.5%");
+        assert_eq!(format_optional_psi("cpu", None), "PSI cpu N/A");
+        assert_eq!(format_optional_psi("mem", Some(0.42)), "PSI mem 0.42");
+        assert_eq!(format_utc_hhmm(3_660_000), "01:01");
     }
 }

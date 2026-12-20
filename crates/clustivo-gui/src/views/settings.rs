@@ -3,8 +3,9 @@
 
 use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
-    CloudProviderKind, DiagnosticExportFormat, Language, SidebarPersona, SshConfigHostSource,
-    ThemeKind, UpdateChannel, UpdateState,
+    AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat, Language,
+    NetworkProfile, NetworkTransport, RedactedSecret, SidebarPersona, SshConfigHostSource,
+    ThemeKind, UpdateChannel, UpdateState, WasmExtensionInstallSpec, WasmHostDispatchRequest,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
@@ -351,11 +352,618 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         );
 
+    // F-19 User-Space Daemon Settings Card
+    let ds = &gui.daemon_status;
+    let daemon_status_label = if ds.running {
+        tr(lang, "daemon.status.running")
+    } else if gui.config.daemon_enabled {
+        tr(lang, "daemon.status.stopped")
+    } else {
+        tr(lang, "daemon.status.standalone")
+    };
+    let daemon_status_colors = if ds.running {
+        theme.k8s.running
+    } else if gui.config.daemon_enabled {
+        theme.k8s.pending
+    } else {
+        theme.k8s.neutral
+    };
+    let daemon_uptime = if ds.running {
+        let mins = ds.uptime_secs / 60;
+        let hrs = mins / 60;
+        if hrs > 0 {
+            format!("{hrs}h {}m", mins % 60)
+        } else if mins > 0 {
+            format!("{mins}m {}s", ds.uptime_secs % 60)
+        } else {
+            format!("{}s", ds.uptime_secs)
+        }
+    } else {
+        "—".to_owned()
+    };
+    let daemon_card = card_shell(theme)
+        .key("settings-daemon-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "daemon.card_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(
+                    daemon_status_label,
+                    daemon_status_colors,
+                    theme,
+                )),
+        )
+        .child(
+            text(tr(lang, "daemon.card_subtitle"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "daemon.enable_toggle"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Switch::new(gui.config.daemon_enabled)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleDaemonEnabled);
+                        })
+                        .build(k)
+                        .label(tr(lang, "daemon.enable_toggle")),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "daemon.keep_alive_toggle"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Switch::new(gui.config.daemon_keep_alive_on_close)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleDaemonKeepAlive);
+                        })
+                        .build(k)
+                        .label(tr(lang, "daemon.keep_alive_toggle")),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "daemon.field.pid"),
+                        ds.pid.map_or_else(|| "—".to_owned(), |p| p.to_string())
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!("{}: {daemon_uptime}", tr(lang, "daemon.field.uptime")),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "daemon.field.clients"),
+                        ds.connected_clients
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "daemon.field.clusters"),
+                        ds.connected_clusters
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "daemon.field.port_forwards"),
+                        ds.active_port_forwards
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "daemon.field.ssh_tunnels"),
+                        ds.active_ssh_tunnels
+                    ),
+                    theme,
+                )),
+        )
+        .child(kv_row(
+            tr(lang, "daemon.field.endpoint"),
+            if ds.endpoint.is_empty() {
+                "—"
+            } else {
+                &ds.endpoint
+            },
+            theme,
+        ))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new(tr(lang, "daemon.btn.refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RefreshDaemonStatus);
+                        })
+                        .build(k)
+                        .key("settings-daemon-refresh-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "daemon.btn.restart"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::RestartDaemon);
+                        })
+                        .build(k)
+                        .key("settings-daemon-restart-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "daemon.btn.stop"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .disabled(!ds.running)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::StopDaemon);
+                        })
+                        .build(k)
+                        .key("settings-daemon-stop-btn"),
+                ),
+        );
+
+    // F-23.2 Self-Hosted Multi-Tenant Web Server Card
+    let ws = &gui.web_server_state;
+    let ws_cfg = &gui.config.web_server;
+    let ws_bind_display = if ws.running && !ws.bind_address.is_empty() {
+        ws.bind_address.clone()
+    } else {
+        ws_cfg.bind_address.clone()
+    };
+    let mut web_card = card_shell(theme)
+        .key("settings-web-server-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "web_server.card_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(
+                    if ws.running {
+                        tr(lang, "web_server.status_running")
+                    } else {
+                        tr(lang, "web_server.status_stopped")
+                    },
+                    if ws.running {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                ))
+                .child(chip_pill(
+                    if ws.read_only || ws_cfg.read_only {
+                        tr(lang, "web_server.read_only")
+                    } else {
+                        "Read-Write"
+                    },
+                    theme,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .child(chip_pill(
+                    &format!("{}: {ws_bind_display}", tr(lang, "web_server.bind_addr")),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {:?}",
+                        tr(lang, "web_server.auth_mode"),
+                        ws_cfg.auth_mode
+                    ),
+                    theme,
+                ))
+                .child(chip_pill(
+                    if ws.tls_enabled || ws_cfg.tls_cert_path.is_some() {
+                        tr(lang, "web_server.tls_badge")
+                    } else {
+                        "HTTP (loopback)"
+                    },
+                    theme,
+                )),
+        );
+    if let Some(url) = &ws.listen_url {
+        web_card = web_card.child(kv_row("URL", url, theme));
+    }
+    if let Some(err) = &ws.last_error {
+        web_card = web_card.child(
+            text(err.clone())
+                .font(k.ty.small)
+                .color(theme.k8s.failed.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    web_card = web_card
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(tr(lang, "web_server.read_only"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Switch::new(ws_cfg.read_only)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.gui_mut().config.web_server.read_only =
+                                !s.gui().config.web_server.read_only;
+                            dispatch(s, tx, GuiAction::SaveSettings);
+                        })
+                        .build(k)
+                        .label(tr(lang, "web_server.read_only")),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new(if ws.running {
+                        tr(lang, "web_server.stop_btn")
+                    } else {
+                        tr(lang, "web_server.start_btn")
+                    })
+                    .variant(if ws.running {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        if s.gui().web_server_state.running {
+                            dispatch(s, tx, GuiAction::StopWebServer);
+                        } else {
+                            let cfg = s.gui().config.web_server.clone();
+                            dispatch(s, tx, GuiAction::StartWebServer(cfg));
+                        }
+                    })
+                    .build(k)
+                    .key("settings-web-server-toggle-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "shell.refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::GetWebServerStatus);
+                        })
+                        .build(k),
+                ),
+        );
+
+    // F-20.8 Saved Workspaces Manager Card
+    let mut workspaces_card = card_shell(theme)
+        .key("settings-workspaces-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "workspace.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(
+                    &format!("{} saved", gui.config.cluster_workspaces.len()),
+                    theme,
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.project_name_edit)
+                        .placeholder("Workspace name (e.g. Prod EU)")
+                        .label(tr(lang, "workspace.new"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.project_name_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(160.0),
+                )
+                .child(
+                    Button::new(tr(lang, "workspace.new"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let name = s.gui().widgets.project_name_edit.text.trim().to_owned();
+                            if name.is_empty() {
+                                return;
+                            }
+                            let id = name
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                                .collect::<String>();
+                            let cluster_ids = if !s.gui().selected_clusters.is_empty() {
+                                s.gui().selected_clusters.clone()
+                            } else {
+                                s.gui().active_cluster.iter().cloned().collect()
+                            };
+                            let default_namespaces =
+                                s.gui().selected_single_namespace().into_iter().collect();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SaveClusterWorkspace(ClusterWorkspaceDef {
+                                    id,
+                                    name,
+                                    cluster_ids,
+                                    default_namespaces,
+                                    color_hex: None,
+                                }),
+                            );
+                        })
+                        .build(k)
+                        .key("settings-workspace-create-btn"),
+                ),
+        );
+    for ws_def in &gui.config.cluster_workspaces {
+        let is_active = gui.active_workspace_id.as_deref() == Some(ws_def.id.as_str());
+        let sw_id = ws_def.id.clone();
+        let rm_id = ws_def.id.clone();
+        workspaces_card = workspaces_card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(ws_def.name.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(chip_pill(
+                    &format!("{} clusters", ws_def.cluster_ids.len()),
+                    theme,
+                ))
+                .child(spacer())
+                .child(
+                    Button::new(if is_active {
+                        "Active ✓"
+                    } else {
+                        tr(lang, "workspace.switch")
+                    })
+                    .variant(if is_active {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let next = if is_active { None } else { Some(sw_id.clone()) };
+                        dispatch(s, tx, GuiAction::SelectClusterWorkspace(next));
+                    })
+                    .build(k),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::DeleteClusterWorkspace(rm_id.clone()));
+                        })
+                        .build(k)
+                        .label(tr(lang, "action.delete")),
+                ),
+        );
+    }
+
+    // T4-47: Kubeconfig Extra Paths & API QPS/Burst Card
+    let mut kube_paths_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for (idx, p) in gui.config.kubeconfig_paths.iter().enumerate() {
+        kube_paths_row = kube_paths_row.child(
+            Button::new(format!("{p} ×"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if idx < s.gui().config.kubeconfig_paths.len() {
+                        s.gui_mut().config.kubeconfig_paths.remove(idx);
+                        dispatch(s, tx, GuiAction::SaveSettings);
+                    }
+                })
+                .build(k),
+        );
+    }
+    let mut rate_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(
+            &format!(
+                "API QPS: {:.0} · Burst: {}",
+                gui.config.api_qps, gui.config.api_burst
+            ),
+            theme,
+        ));
+    for (qps, burst) in [(15.0_f32, 30u32), (30.0, 60), (50.0, 100), (100.0, 200)] {
+        let active = (gui.config.api_qps - qps).abs() < 0.5 && gui.config.api_burst == burst;
+        rate_row = rate_row.child(
+            Button::new(format!("{qps:.0}/{burst}"))
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    s.gui_mut().config.api_qps = qps;
+                    s.gui_mut().config.api_burst = burst;
+                    dispatch(s, tx, GuiAction::SaveSettings);
+                })
+                .build(k),
+        );
+    }
+    let kubeconfig_card = card_shell(theme)
+        .key("settings-kubeconfig-paths-card")
+        .gap(8.0)
+        .child(
+            text("Kubeconfig Paths & API Rate Limits")
+                .font(theme.ty_section)
+                .color(k.c.text_base),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.project_desc_edit)
+                        .placeholder("/path/to/kubeconfig or folder")
+                        .label("Extra Kubeconfig Path")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.project_desc_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new("+ Add Path")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let path = s.gui().widgets.project_desc_edit.text.trim().to_owned();
+                            if !path.is_empty() && !s.gui().config.kubeconfig_paths.contains(&path)
+                            {
+                                s.gui_mut().config.kubeconfig_paths.push(path);
+                                s.gui_mut().widgets.project_desc_edit = rune::TextEdit::new("");
+                                dispatch(s, tx, GuiAction::SaveSettings);
+                            }
+                        })
+                        .build(k)
+                        .key("settings-add-kubeconfig-path-btn"),
+                )
+                .child(
+                    Button::new("Reload")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SaveSettings);
+                            dispatch(s, tx, GuiAction::RefreshActiveView);
+                        })
+                        .build(k),
+                ),
+        )
+        .child(kube_paths_row)
+        .child(rate_row);
+
     col()
         .w_full()
         .min_w(0.0)
         .gap(12.0)
         .child(appearance_card)
+        .child(daemon_card)
+        .child(web_card)
+        .child(workspaces_card)
+        .child(kubeconfig_card)
         .child(diagnostics_card)
 }
 
@@ -503,23 +1111,76 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let mut proxy_list = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
-    for p in &gui.config.network_profiles {
+    let mut proxy_list = col().w_full().min_w(0.0).gap(6.0);
+    for (idx, p) in gui.config.network_profiles.iter().enumerate() {
         let transport_label = match &p.transport {
-            clustivo_types::NetworkTransport::Direct => tr(lang, "network.direct"),
-            clustivo_types::NetworkTransport::HttpProxy { .. } => tr(lang, "network.http_proxy"),
-            clustivo_types::NetworkTransport::Socks5 { .. } => tr(lang, "network.socks5"),
-            clustivo_types::NetworkTransport::SshBastion { .. } => tr(lang, "network.ssh_bastion"),
+            NetworkTransport::Direct => tr(lang, "network.direct").to_owned(),
+            NetworkTransport::HttpProxy { url, username } => format!(
+                "{} {url}{}",
+                tr(lang, "network.http_proxy"),
+                username
+                    .as_deref()
+                    .map(|u| format!(" ({u})"))
+                    .unwrap_or_default()
+            ),
+            NetworkTransport::Socks5 { url, username } => format!(
+                "{} {url}{}",
+                tr(lang, "network.socks5"),
+                username
+                    .as_deref()
+                    .map(|u| format!(" ({u})"))
+                    .unwrap_or_default()
+            ),
+            NetworkTransport::SshBastion {
+                host_alias,
+                dynamic_socks_port,
+                ..
+            } => format!(
+                "{} {host_alias} (:{dynamic_socks_port})",
+                tr(lang, "network.ssh_bastion")
+            ),
         };
-        let secret_tag = if p.keychain_secret_ref.is_some() {
-            " · keychain"
+        let no_proxy_txt = if p.no_proxy.is_empty() {
+            "none".to_owned()
         } else {
-            ""
+            p.no_proxy.join(",")
         };
-        proxy_list = proxy_list.child(chip_pill(
-            &format!("{} ({transport_label}) [{}]{secret_tag}", p.name, p.id),
-            theme,
-        ));
+        let pid_del = p.id.clone();
+        proxy_list = proxy_list.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(&format!("{} [{}]", p.name, p.id), theme))
+                .child(chip_pill(&transport_label, theme))
+                .child(chip_pill(&format!("NO_PROXY: {no_proxy_txt}"), theme))
+                .child(if p.keychain_secret_ref.is_some() {
+                    status_pill("Keychain", theme.k8s.running, theme)
+                } else {
+                    chip_pill("No secret", theme)
+                })
+                .child(spacer())
+                .child(
+                    Button::new("Delete")
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if idx < s.gui().config.network_profiles.len() {
+                                s.gui_mut().config.network_profiles.remove(idx);
+                                for ov in s.gui_mut().config.cluster_overrides.values_mut() {
+                                    if ov.network_profile_id.as_deref() == Some(pid_del.as_str()) {
+                                        ov.network_profile_id = None;
+                                    }
+                                }
+                                dispatch(s, tx, GuiAction::SaveSettings);
+                            }
+                        })
+                        .build(k),
+                ),
+        );
     }
 
     let proxy_card = card_shell(theme)
@@ -713,12 +1374,42 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
         );
     } else {
+        // T4-07: Clickable SSH host pills -> 1-click Create SSH Bastion Profile
         let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
-        for h in gui.ssh_config_hosts.iter().take(12) {
-            pills = pills.child(chip_pill(
-                &format!("{} ({})", h.alias, ssh_source_label(h.source, lang)),
-                theme,
-            ));
+        for h in gui.ssh_config_hosts.iter().take(16) {
+            let alias = h.alias.clone();
+            let src_path = h.source_path.clone();
+            let user_tag = h
+                .user
+                .as_deref()
+                .map(|u| format!("{u}@"))
+                .unwrap_or_default();
+            pills = pills.child(
+                Button::new(format!(
+                    "+ {user_tag}{} ({})",
+                    h.alias,
+                    ssh_source_label(h.source, lang)
+                ))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let id = s.gui_mut().alloc_proxy_profile_id();
+                    s.gui_mut().config.network_profiles.push(NetworkProfile {
+                        id,
+                        name: format!("SSH: {alias}"),
+                        transport: NetworkTransport::SshBastion {
+                            host_alias: alias.clone(),
+                            ssh_config_path: (!src_path.trim().is_empty())
+                                .then(|| src_path.clone()),
+                            dynamic_socks_port: 1080,
+                        },
+                        no_proxy: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
+                        keychain_secret_ref: None,
+                    });
+                    dispatch(s, tx, GuiAction::SaveSettings);
+                })
+                .build(k),
+            );
         }
         ssh_card = ssh_card.child(pills);
     }
@@ -926,9 +1617,46 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .font(theme.ty_section)
                 .color(k.c.text_base),
         )
-        .child(providers);
+        .child(providers)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.catalog_search_edit)
+                        .placeholder("Filter region / account / profile (optional)")
+                        .label("Cloud Region or Profile Filter")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.catalog_search_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                ),
+        );
 
-    if gui.discovered_cloud_clusters.is_empty() {
+    let filter_q = gui
+        .widgets
+        .catalog_search_edit
+        .text
+        .trim()
+        .to_ascii_lowercase();
+    let filtered_cloud: Vec<_> = gui
+        .discovered_cloud_clusters
+        .iter()
+        .filter(|c| {
+            filter_q.is_empty()
+                || c.name.to_ascii_lowercase().contains(&filter_q)
+                || c.region.to_ascii_lowercase().contains(&filter_q)
+                || c.account_or_project
+                    .to_ascii_lowercase()
+                    .contains(&filter_q)
+        })
+        .collect();
+
+    if filtered_cloud.is_empty() {
         card = card.child(
             text("Choose AWS EKS, Azure AKS, or GCP GKE above to discover clusters via your local CLI.")
                 .font(k.ty.small)
@@ -938,34 +1666,45 @@ fn render_cloud<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
         );
     } else {
-        for c in &gui.discovered_cloud_clusters {
+        for c in filtered_cloud {
             let imp = c.clone();
-            card = card.child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(chip_pill(cloud_provider_label(c.provider, lang), theme))
-                    .child(
-                        text(format!("{} ({})", c.name, c.region))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(120.0),
-                    )
-                    .child(
-                        Button::new(tr(lang, "cloud.import"))
-                            .variant(ButtonVariant::Submit)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::ImportCloudCluster(imp.clone()));
-                            })
-                            .build(k),
-                    ),
+            let mut row_c = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(cloud_provider_label(c.provider, lang), theme))
+                .child(
+                    text(format!("{} ({})", c.name, c.region))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                );
+            if !c.account_or_project.is_empty() {
+                row_c = row_c.child(chip_pill(&c.account_or_project, theme));
+            }
+            // T4-55: Show `already_imported` badge clearly
+            if c.already_imported {
+                row_c = row_c.child(status_pill("Already Imported", theme.k8s.running, theme));
+            }
+            row_c = row_c.child(
+                Button::new(tr(lang, "cloud.import"))
+                    .variant(if c.already_imported {
+                        ButtonVariant::Outline
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ImportCloudCluster(imp.clone()));
+                    })
+                    .build(k),
             );
+            card = card.child(row_c);
         }
     }
 
@@ -1024,7 +1763,48 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         );
 
-    let links_card = card_shell(theme)
+    let mut preset_links_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text("Presets:")
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        );
+    for (p_name, p_tpl) in [
+        (
+            "Grafana Explore",
+            "https://grafana.local/explore?namespace={namespace}&pod={pod}&from={from}&to={to}",
+        ),
+        (
+            "Datadog Logs",
+            "https://app.datadoghq.com/logs?query=kube_namespace:{namespace}%20pod_name:{pod}",
+        ),
+        ("Argo CD", "https://argocd.local/applications/{workload}"),
+    ] {
+        preset_links_row = preset_links_row.child(
+            Button::new(format!("+ {p_name}"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::AddExternalLinkTemplate {
+                            name: p_name.to_owned(),
+                            url_template: p_tpl.to_owned(),
+                        },
+                    );
+                })
+                .build(k),
+        );
+    }
+
+    let mut links_card = card_shell(theme)
         .gap(8.0)
         .child(
             text(tr(lang, "settings.external_links"))
@@ -1049,7 +1829,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 )
                 .child(
                     TextInput::new(&gui.widgets.settings_ext_link_url_edit)
-                        .placeholder("https://grafana.local/explore?pod={pod}")
+                        .placeholder("https://grafana.local/explore?pod={pod}&workload={workload}")
                         .label("URL Template")
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_ext_link_url_edit)
                         .build(k)
@@ -1073,14 +1853,67 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 ),
         )
-        .child(
-            text(format!(
-                "Saved external links: {}",
-                gui.config.external_links.len()
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
+        .child(preset_links_row);
+
+    // T4-56: Editable / deletable external_links rows
+    if gui.config.external_links.is_empty() {
+        links_card = links_card.child(
+            text("No external links configured yet.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
         );
+    } else {
+        for (idx, link) in gui.config.external_links.iter().enumerate() {
+            let edit_name = link.name.clone();
+            let edit_url = link.url_template.clone();
+            links_card = links_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(chip_pill(&link.name, theme))
+                    .child(
+                        text(link.url_template.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_muted)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(120.0),
+                    )
+                    .child(
+                        Button::new("Edit")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                s.gui_mut().widgets.settings_ext_link_name_edit =
+                                    rune::TextEdit::new(edit_name.clone());
+                                s.gui_mut().widgets.settings_ext_link_url_edit =
+                                    rune::TextEdit::new(edit_url.clone());
+                                if idx < s.gui().config.external_links.len() {
+                                    s.gui_mut().config.external_links.remove(idx);
+                                }
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                if idx < s.gui().config.external_links.len() {
+                                    s.gui_mut().config.external_links.remove(idx);
+                                    dispatch(s, tx, GuiAction::SaveSettings);
+                                }
+                            })
+                            .build(k)
+                            .label(tr(lang, "action.delete")),
+                    ),
+            );
+        }
+    }
 
     let bin_card = card_shell(theme)
         .gap(8.0)
@@ -1359,15 +2192,210 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         );
 
+    // T4-41: AI Opt-In, Provider, Endpoint, Model & Keychain API Key Card
+    let ai_cfg = &gui.config.ai_config;
+    let mut ai_provider_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+    for (prov, lbl) in [
+        (AiProviderKind::AcpCli, "Local ACP CLI"),
+        (AiProviderKind::Anthropic, "Anthropic"),
+        (AiProviderKind::OpenAiCompatible, "OpenAI-Compat"),
+        (AiProviderKind::Ollama, "Ollama"),
+    ] {
+        let active = ai_cfg.provider == prov;
+        ai_provider_row = ai_provider_row.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let cur = s.gui().config.ai_config.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SaveAiSettings {
+                            enabled: cur.enabled,
+                            provider: prov,
+                            endpoint: cur.endpoint_url.unwrap_or_default(),
+                            model: cur.model.unwrap_or_default(),
+                            api_key: None,
+                        },
+                    );
+                })
+                .build(k),
+        );
+    }
+
+    let ai_card = card_shell(theme)
+        .key("settings-ai-opt-in-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "ai.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(status_pill(
+                    if ai_cfg.enabled {
+                        "Enabled"
+                    } else {
+                        "Opt-In Off"
+                    },
+                    if ai_cfg.enabled {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                ))
+                .child(
+                    Switch::new(ai_cfg.enabled)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            let cur = s.gui().config.ai_config.clone();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SaveAiSettings {
+                                    enabled: !cur.enabled,
+                                    provider: cur.provider,
+                                    endpoint: cur.endpoint_url.unwrap_or_default(),
+                                    model: cur.model.unwrap_or_default(),
+                                    api_key: None,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .label("Enable Opt-In AI Agent"),
+                ),
+        )
+        .child(ai_provider_row)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.settings_prom_url_edit)
+                        .placeholder(
+                            ai_cfg
+                                .endpoint_url
+                                .as_deref()
+                                .unwrap_or("API Endpoint (optional, e.g. http://127.0.0.1:11434)"),
+                        )
+                        .label("AI Endpoint URL")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_prom_url_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(160.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.ai_model_edit)
+                        .placeholder(ai_cfg.model.as_deref().unwrap_or("Model ID"))
+                        .label("AI Model")
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_model_edit)
+                        .build(k)
+                        .w(150.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.settings_proxy_password_edit)
+                        .placeholder("BYOK API Key (OS Keychain)")
+                        .label("AI API Key")
+                        .secure()
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_password_edit)
+                        .build(k)
+                        .w(170.0),
+                )
+                .child(
+                    Button::new("Save AI")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let cur = s.gui().config.ai_config.clone();
+                            let ep_raw = s
+                                .gui()
+                                .widgets
+                                .settings_prom_url_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            let endpoint = if ep_raw.is_empty() {
+                                cur.endpoint_url.unwrap_or_default()
+                            } else {
+                                ep_raw
+                            };
+                            let m_raw = s.gui().widgets.ai_model_edit.text.trim().to_owned();
+                            let model = if m_raw.is_empty() {
+                                cur.model.unwrap_or_default()
+                            } else {
+                                m_raw
+                            };
+                            let key_raw = std::mem::take(
+                                &mut s.gui_mut().widgets.settings_proxy_password_edit.text,
+                            );
+                            let api_key =
+                                (!key_raw.trim().is_empty()).then(|| RedactedSecret::new(key_raw));
+                            s.gui_mut().widgets.settings_proxy_password_edit =
+                                rune::TextEdit::new("");
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SaveAiSettings {
+                                    enabled: cur.enabled,
+                                    provider: cur.provider,
+                                    endpoint,
+                                    model,
+                                    api_key,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-save-ai-btn"),
+                ),
+        )
+        .child(
+            text(format!(
+                "Keychain ref: {} (secrets never saved in config.toml)",
+                ai_cfg.keychain_api_key_ref.as_deref().unwrap_or("none")
+            ))
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+
     let mcp_running = gui.mcp_status.as_ref().is_some_and(|m| m.running);
-    let mcp_status_text = if let Some(st) = &gui.mcp_status
-        && st.running
-    {
-        tr_fmt(lang, "mcp.running", &[("addr", &st.bind_address)])
+    let mcp_endpoint_url = match &gui.mcp_status {
+        Some(st) if st.port > 0 => format!("http://127.0.0.1:{}", st.port),
+        Some(st) if !st.bind_address.is_empty() => format!("http://{}", st.bind_address),
+        _ => "http://127.0.0.1:7443".to_owned(),
+    };
+    let mcp_status_text = if mcp_running {
+        tr_fmt(lang, "mcp.running", &[("addr", &mcp_endpoint_url)])
     } else {
         tr(lang, "mcp.stopped").to_owned()
     };
+    let mcp_json_snippet = format!(
+        "{{\n  \"mcpServers\": {{\n    \"clustivo\": {{\n      \"url\": \"{mcp_endpoint_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <CLUSTIVO_MCP_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
+    );
+    let mcp_url_copy = mcp_endpoint_url.clone();
+
     let mcp_card = card_shell(theme)
+        .key("settings-mcp-card")
         .gap(8.0)
         .child(
             row()
@@ -1421,7 +2449,58 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .key("settings-mcp-toggle-btn"),
                 ),
         )
+        .child(kv_row("MCP Endpoint", &mcp_endpoint_url, theme))
+        .child(kv_row(
+            "Bearer Auth",
+            "•••••••••••• (ephemeral OS-CSPRNG token, loopback only)",
+            theme,
+        ))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new("Copy Endpoint URL")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "MCP URL".to_owned(),
+                                    text: mcp_url_copy.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Copy MCP JSON Config")
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "MCP JSON Config".to_owned(),
+                                    text: mcp_json_snippet.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("settings-mcp-copy-json-btn"),
+                ),
+        )
         .child(h_divider(k.c.border_muted))
+        // F-23.10 WASM Extension Registry Manager
         .child(
             row()
                 .w_full()
@@ -1433,7 +2512,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(
                     text(format!(
                         "{} ({})",
-                        tr(lang, "wasm.extensions_title"),
+                        tr(lang, "wasm.registry_title"),
                         gui.wasm_extensions.len()
                     ))
                     .font(theme.ty_section)
@@ -1450,6 +2529,51 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         })
                         .build(k)
                         .key("settings-refresh-wasm-btn"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.wasm_install_path_edit)
+                        .placeholder("/path/to/extension-dir or package.tar.gz")
+                        .label(tr(lang, "wasm.install_btn"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.wasm_install_path_edit)
+                        .build(k)
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    Button::new(tr(lang, "wasm.install_btn"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let src = s
+                                .gui()
+                                .widgets
+                                .wasm_install_path_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            if !src.is_empty() {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::InstallWasmExtension(WasmExtensionInstallSpec {
+                                        source_path: src,
+                                        expected_sha256: None,
+                                        enable_after_install: true,
+                                    }),
+                                );
+                            }
+                        })
+                        .build(k)
+                        .key("settings-wasm-install-btn"),
                 ),
         );
 
@@ -1475,14 +2599,39 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 },
                 theme,
             ));
+            if !ext.sha256_hex.is_empty() {
+                let short_sha: String = ext.sha256_hex.chars().take(12).collect();
+                caps = caps.child(status_pill(
+                    &format!("{}: {short_sha}…", tr(lang, "wasm.sha256_verified")),
+                    theme.k8s.running,
+                    theme,
+                ));
+            }
+            if ext.has_abi_v1_descriptor {
+                caps = caps.child(chip_pill("ABI v1 descriptor", theme));
+            }
+            if ext.signature_verified {
+                caps = caps.child(status_pill("Ed25519 Signed", theme.k8s.running, theme));
+            }
             for cap in &ext.capabilities {
                 caps = caps.child(chip_pill(cap, theme));
             }
+
+            let ext_id_toggle = ext.id.clone();
+            let ext_enabled = ext.enabled;
+            let ext_id_rm = ext.id.clone();
+            let ext_id_disp = ext.id.clone();
+            let first_cap = ext
+                .capabilities
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "custom_column".to_owned());
+
             let mut ext_col = col()
                 .w_full()
                 .min_w(0.0)
                 .padding(8.0)
-                .gap(4.0)
+                .gap(6.0)
                 .radius(6.0)
                 .fill(k.c.bg_base)
                 .border(1.0, k.c.border_weak)
@@ -1510,7 +2659,66 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 theme.k8s.failed
                             },
                             theme,
-                        )),
+                        ))
+                        .child(
+                            Button::new(if ext_enabled {
+                                tr(lang, "wasm.disable")
+                            } else {
+                                tr(lang, "wasm.enable")
+                            })
+                            .variant(if ext_enabled {
+                                ButtonVariant::Outline
+                            } else {
+                                ButtonVariant::Submit
+                            })
+                            .control_size(ControlSize::Small)
+                            .disabled(!ext.valid)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SetWasmExtensionEnabled {
+                                        extension_id: ext_id_toggle.clone(),
+                                        enabled: !ext_enabled,
+                                    },
+                                );
+                            })
+                            .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "wasm.abi_v1_dispatch"))
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .disabled(!ext.valid || !ext_enabled)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::DispatchWasmExtensionReadOnly(
+                                            WasmHostDispatchRequest {
+                                                extension_id: ext_id_disp.clone(),
+                                                capability: first_cap.clone(),
+                                                cluster_id: s.gui().active_cluster.clone(),
+                                                input_json: "{}".to_owned(),
+                                            },
+                                        ),
+                                    );
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(lang, "wasm.remove"))
+                                .variant(ButtonVariant::Danger)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::RemoveWasmExtension(ext_id_rm.clone()),
+                                    );
+                                })
+                                .build(k),
+                        ),
                 )
                 .child(caps);
             if let Some(err) = &ext.error {
@@ -1527,9 +2735,57 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         }
     }
 
+    if let Some(res) = &gui.last_wasm_dispatch {
+        mcp_card = mcp_card.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .child(status_pill(
+                    if res.ok {
+                        "Dispatch OK"
+                    } else {
+                        "Dispatch Error"
+                    },
+                    if res.ok {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.failed
+                    },
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{} · {} ({}ms)",
+                        res.extension_id, res.capability, res.duration_ms
+                    ),
+                    theme,
+                ))
+                .child(
+                    text(
+                        res.error
+                            .as_deref()
+                            .unwrap_or(res.output_json.as_str())
+                            .to_owned(),
+                    )
+                    .font(theme.ty_mono_code)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                ),
+        );
+    }
+
     col()
         .w_full()
         .gap(10.0)
+        .child(ai_card)
         .child(plugins_card)
         .child(presets_card)
         .child(pricing_card)

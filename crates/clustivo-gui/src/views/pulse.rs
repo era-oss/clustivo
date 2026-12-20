@@ -1,7 +1,11 @@
 //! Cluster Pulse & Control Plane Health Strip view (Track F desktop IDE quality).
 
-use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{ControlPlaneComponentStatus, HealthLevel, MetricUnit, MetricsSourceKind};
+use std::collections::BTreeMap;
+
+use clustivo_i18n::{format_bytes, format_millicores, tr, tr_fmt};
+use clustivo_types::{
+    ControlPlaneComponentStatus, HealthLevel, MetricUnit, MetricsSourceKind, NamespaceScope,
+};
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::{BarChart, Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar};
 
@@ -101,35 +105,42 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             comp_row = comp_row.child(status_pill(&label, colors, theme));
         }
 
+        let any_not_visible = cp
+            .components
+            .iter()
+            .any(|c| c.status == ControlPlaneComponentStatus::NotVisible);
+
+        let mut header_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text(tr(lang, "cluster.control_plane"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(chip_pill(&cp.version, theme))
+            .child(spacer());
+        if any_not_visible {
+            header_row = header_row.child(
+                text(tr(lang, "cluster.not_visible"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            );
+        }
+
         let mut strip = card_shell(theme)
             .key("control-plane-health-strip")
-            .child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(8.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(
-                        text(tr(lang, "cluster.control_plane"))
-                            .font(theme.ty_section)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(chip_pill(&cp.version, theme))
-                    .child(spacer())
-                    .child(
-                        text(tr(lang, "cluster.not_visible"))
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                    ),
-            )
+            .child(header_row)
             .child(comp_row);
 
         if !cp.failing_checks.is_empty() {
@@ -259,10 +270,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             })
             .sum()
     });
-    let dra_slices = cs
-        .resources_by_kind
-        .get("resource.k8s.io/v1beta1/ResourceSlice")
-        .map_or(0, Vec::len);
+    let dra_slices = count_dra_resource_slices(&cs.resources_by_kind);
 
     let kpi_row = row()
         .w_full()
@@ -340,6 +348,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
     let mut charts_row = row().w_full().min_w(0.0).gap(12.0).flex_wrap().shrink();
 
+    let cpu_alloc_m = cluster_cap
+        .and_then(|c| c.cpu_allocatable_m)
+        .filter(|&v| v > 0);
+    let mem_alloc_bytes = cluster_cap
+        .and_then(|c| c.mem_allocatable_bytes)
+        .filter(|&v| v > 0);
+
     let cpu_mem_card = if cpu_series.is_some() || mem_series.is_some() {
         let max_len = cpu_series
             .map_or(0, |s| s.points.len())
@@ -355,45 +370,98 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             })
             .collect();
 
-        let mut chart = LineChart::new("pulse-cpu-mem-chart")
-            .label("Cluster CPU and Memory utilization")
-            .labels(labels)
-            .height(168.0)
-            .max_x_labels(6)
-            .format(|v| format!("{v:.0}%"));
+        let source_badge = cpu_series
+            .or(mem_series)
+            .map_or("MetricsServer", |s| source_label(s.source))
+            .to_owned();
 
-        let mut source_badge = "MetricsServer".to_owned();
-        if let Some(s) = cpu_series {
-            source_badge = source_label(s.source).to_owned();
-            let raw_max = s.points.iter().map(|p| p.value).fold(1.0_f64, f64::max);
-            let vals: Vec<f32> = s
-                .points
-                .iter()
-                .map(|p| {
-                    if s.unit == MetricUnit::Percent {
-                        p.value as f32
-                    } else {
-                        ((p.value / (raw_max * 1.35)) * 100.0).clamp(0.0, 100.0) as f32
-                    }
-                })
-                .collect();
-            chart = chart.series_colored("CPU %", vals, k.c.text_accent);
-        }
-        if let Some(s) = mem_series {
-            let raw_max = s.points.iter().map(|p| p.value).fold(1.0_f64, f64::max);
-            let vals: Vec<f32> = s
-                .points
-                .iter()
-                .map(|p| {
-                    if s.unit == MetricUnit::Percent {
-                        p.value as f32
-                    } else {
-                        ((p.value / (raw_max * 1.25)) * 100.0).clamp(0.0, 100.0) as f32
-                    }
-                })
-                .collect();
-            chart = chart.series_colored("Memory %", vals, theme.k8s.running.fg);
-        }
+        let cpu_can_pct =
+            cpu_series.is_none_or(|s| s.unit == MetricUnit::Percent || cpu_alloc_m.is_some());
+        let mem_can_pct =
+            mem_series.is_none_or(|s| s.unit == MetricUnit::Percent || mem_alloc_bytes.is_some());
+        let use_normalized_pct = cpu_can_pct && mem_can_pct;
+
+        let chart_el = if use_normalized_pct {
+            let mut chart = LineChart::new("pulse-cpu-mem-chart")
+                .label("Cluster CPU and Memory utilization (% of allocatable)")
+                .labels(labels)
+                .height(168.0)
+                .max_x_labels(6)
+                .format(|v| format!("{v:.0}%"));
+            if let Some(s) = cpu_series {
+                let vals = normalize_series_against_allocatable(s, cpu_alloc_m);
+                chart = chart.series_colored("CPU %", vals, k.c.text_accent);
+            }
+            if let Some(s) = mem_series {
+                let vals = normalize_series_against_allocatable(s, mem_alloc_bytes);
+                chart = chart.series_colored("Memory %", vals, theme.k8s.running.fg);
+            }
+            chart.build(k)
+        } else {
+            // Allocatable capacity unavailable: render honest absolute units instead of synthetic scaling.
+            let mut abs_col = col().w_full().min_w(0.0).gap(8.0);
+            if let Some(s) = cpu_series {
+                let vals: Vec<f32> = s.points.iter().map(|p| p.value as f32).collect();
+                let is_pct = s.unit == MetricUnit::Percent;
+                let cpu_chart = LineChart::new("pulse-cpu-abs-chart")
+                    .label("Cluster CPU usage (absolute)")
+                    .labels(labels.clone())
+                    .height(if mem_series.is_some() { 112.0 } else { 168.0 })
+                    .max_x_labels(6)
+                    .format(move |v| {
+                        if is_pct {
+                            format!("{v:.0}%")
+                        } else if v >= 1000.0 {
+                            format!("{:.1}c", v / 1000.0)
+                        } else {
+                            format!("{v:.0}m")
+                        }
+                    })
+                    .series_colored(
+                        if is_pct { "CPU %" } else { "CPU (m)" },
+                        vals,
+                        k.c.text_accent,
+                    )
+                    .build(k);
+                abs_col = abs_col.child(cpu_chart);
+            }
+            if let Some(s) = mem_series {
+                let is_pct = s.unit == MetricUnit::Percent;
+                let vals: Vec<f32> = s
+                    .points
+                    .iter()
+                    .map(|p| {
+                        if is_pct {
+                            p.value as f32
+                        } else {
+                            (p.value / (1024.0 * 1024.0)) as f32
+                        }
+                    })
+                    .collect();
+                let mem_chart = LineChart::new("pulse-mem-abs-chart")
+                    .label("Cluster Memory usage (absolute)")
+                    .labels(labels)
+                    .height(if cpu_series.is_some() { 112.0 } else { 168.0 })
+                    .max_x_labels(6)
+                    .format(move |v| {
+                        if is_pct {
+                            format!("{v:.0}%")
+                        } else if v >= 1024.0 {
+                            format!("{:.1}Gi", v / 1024.0)
+                        } else {
+                            format!("{v:.0}Mi")
+                        }
+                    })
+                    .series_colored(
+                        if is_pct { "Memory %" } else { "Memory (MiB)" },
+                        vals,
+                        theme.k8s.running.fg,
+                    )
+                    .build(k);
+                abs_col = abs_col.child(mem_chart);
+            }
+            abs_col
+        };
 
         card_shell(theme)
             .grow(2.0)
@@ -415,6 +483,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .min_w(0.0),
                     )
                     .child(chip_pill(&source_badge, theme))
+                    .child(chip_pill(
+                        if use_normalized_pct {
+                            "% of alloc"
+                        } else {
+                            "absolute units"
+                        },
+                        theme,
+                    ))
                     .child(
                         Button::new(if gui.pulse_chart_table_view {
                             "Chart"
@@ -437,7 +513,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         let last = s
                             .points
                             .last()
-                            .map(|p| format!("{:.1}", p.value))
+                            .map(|p| format_series_point(lang, s.unit, p.value))
                             .unwrap_or_else(|| "—".to_owned());
                         tbl = tbl.child(
                             row()
@@ -458,7 +534,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 }
                 tbl
             } else {
-                chart.build(k)
+                chart_el
             })
     } else {
         card_shell(theme)
@@ -712,34 +788,44 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .build(k),
             ),
     );
+    let hist = compute_pulse_event_burst(
+        cs,
+        &gui.namespace_scope,
+        gui.pulse_events_warnings_only,
+        ctx.now_ms,
+    );
+    let mut burst_meta = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(
+            &format!("{} warn · {} normal", hist.total_warning, hist.total_normal),
+            theme,
+        ));
+    if hist.burst_detected {
+        burst_meta = burst_meta.child(status_pill("Burst detected", theme.k8s.failed, theme));
+    }
+    if let Some((reason, cnt)) = &hist.top_reason {
+        burst_meta = burst_meta.child(chip_pill(&format!("top: {reason} ({cnt})"), theme));
+    }
     let burst_chart = {
-        let mut buckets = [0_u32; 6];
-        for ev in &cs.timeline_entries {
-            let age_min = ((ctx.now_ms - ev.timestamp_epoch_ms).max(0) / 60_000) as usize;
-            let idx = (5usize).saturating_sub(age_min.min(5));
-            if !gui.pulse_events_warnings_only
-                || matches!(ev.health, HealthLevel::Error | HealthLevel::Warning)
-            {
-                buckets[idx] += 1;
-            }
-        }
-        BarChart::new("pulse-ev-burst-histogram")
+        let mut chart = BarChart::new("pulse-ev-burst-histogram")
             .label("Event burst histogram")
-            .bar("-5m", buckets[0] as f32)
-            .bar("-4m", buckets[1] as f32)
-            .bar("-3m", buckets[2] as f32)
-            .bar("-2m", buckets[3] as f32)
-            .bar("-1m", buckets[4] as f32)
-            .bar("now", buckets[5] as f32)
-            .color(if gui.pulse_events_warnings_only {
+            .color(if gui.pulse_events_warnings_only || hist.burst_detected {
                 theme.k8s.failed.fg
             } else {
                 theme.k8s.pending.fg
             })
-            .format(|v| format!("{v:.0}"))
-            .build(k)
+            .format(|v| format!("{v:.0}"));
+        for (lbl, cnt) in &hist.buckets {
+            chart = chart.bar(lbl.clone(), *cnt as f32);
+        }
+        chart.build(k)
     };
-    events_card = events_card.child(burst_chart);
+    events_card = events_card.child(burst_meta).child(burst_chart);
 
     let visible_events: Vec<_> = cs
         .timeline_entries
@@ -852,6 +938,141 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         content = content.child(alert_strip);
     }
 
+    // F-20.6 Alert / Event Correlated Incidents Card
+    let mut incidents_card = card_shell(theme)
+        .key("pulse-correlated-incidents-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "incidents.title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&format!("{}", cs.incidents.len()), theme))
+                .child(
+                    Button::new(tr(lang, "shell.refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::BuildIncidents);
+                        })
+                        .build(k)
+                        .key("pulse-incidents-refresh-btn"),
+                ),
+        );
+    if cs.incidents.is_empty() {
+        incidents_card = incidents_card.child(
+            text("No correlated incidents detected. Click Refresh to correlate alerts, warning events, and topology.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else {
+        for inc in &cs.incidents {
+            let sev_colors = theme.status_colors(&inc.title, inc.severity);
+            let alerts_label = tr_fmt(
+                lang,
+                "incidents.alerts_count",
+                &[("count", &inc.alert_names.len().to_string())],
+            );
+            let events_label = tr_fmt(
+                lang,
+                "incidents.events_count",
+                &[("count", &inc.warning_event_count.to_string())],
+            );
+            let mut inc_hdr = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    match inc.severity {
+                        HealthLevel::Error => "CRITICAL",
+                        HealthLevel::Warning => "WARNING",
+                        HealthLevel::Pending => "PENDING",
+                        HealthLevel::Healthy => "HEALTHY",
+                        HealthLevel::Unknown => "INFO",
+                    },
+                    sev_colors,
+                    theme,
+                ))
+                .child(
+                    text(inc.title.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(120.0),
+                )
+                .child(chip_pill(&alerts_label, theme))
+                .child(chip_pill(&events_label, theme))
+                .child(chip_pill(
+                    &format!("{} resources", inc.affected_resources.len()),
+                    theme,
+                ));
+            if let Some(root_key) = &inc.root_candidate {
+                let nav_root = root_key.clone();
+                let root_label = format!(
+                    "{}: {}",
+                    tr(lang, "incidents.root_candidate"),
+                    root_key.display_qualified()
+                );
+                inc_hdr = inc_hdr.child(
+                    Button::new(root_label)
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: nav_root.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("pulse-incident-root-{}", inc.id)),
+                );
+            }
+            let mut inc_box = col()
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.bg_base)
+                .border(1.0, sev_colors.border.alpha(0.6))
+                .child(inc_hdr);
+            if !inc.summary.trim().is_empty() {
+                inc_box = inc_box.child(
+                    text(inc.summary.clone())
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            incidents_card = incidents_card.child(inc_box);
+        }
+    }
+    content = content.child(incidents_card);
+
     lower_row = lower_row.child(problem_card).child(events_card);
     content = content.child(lower_row);
 
@@ -933,4 +1154,207 @@ fn kpi_tile(
             .shrink()
             .min_w(0.0),
     )
+}
+
+/// Counts DRA `ResourceSlice` objects across all `resource.k8s.io/*` API versions (`T4-14`).
+#[must_use]
+fn count_dra_resource_slices(
+    resources_by_kind: &BTreeMap<String, Vec<clustivo_types::ResourceRecord>>,
+) -> usize {
+    resources_by_kind
+        .iter()
+        .filter(|(k, _)| k.starts_with("resource.k8s.io/") && k.ends_with("/ResourceSlice"))
+        .map(|(_, v)| v.len())
+        .sum()
+}
+
+/// Normalizes a metrics time series against cluster allocatable capacity (`T4-30`).
+#[must_use]
+fn normalize_series_against_allocatable(
+    series: &clustivo_types::MetricsSeries,
+    allocatable: Option<u64>,
+) -> Vec<f32> {
+    series
+        .points
+        .iter()
+        .map(|p| {
+            if series.unit == MetricUnit::Percent {
+                (p.value as f32).clamp(0.0, 100.0)
+            } else if let Some(alloc) = allocatable.filter(|&a| a > 0) {
+                ((p.value / alloc as f64) * 100.0).clamp(0.0, 100.0) as f32
+            } else {
+                p.value as f32
+            }
+        })
+        .collect()
+}
+
+fn format_series_point(lang: clustivo_types::Language, unit: MetricUnit, value: f64) -> String {
+    match unit {
+        MetricUnit::Millicores => format_millicores(lang, value.max(0.0).round() as u64),
+        MetricUnit::Bytes => format_bytes(lang, value.max(0.0).round() as u64),
+        MetricUnit::Percent => format!("{value:.1}%"),
+        _ => format!("{value:.1}"),
+    }
+}
+
+struct PulseEventBurst {
+    buckets: Vec<(String, u32)>,
+    total_normal: u32,
+    total_warning: u32,
+    burst_detected: bool,
+    top_reason: Option<(String, u32)>,
+}
+
+/// Computes an Event Burst Histogram over cluster `Event` records (falling back to
+/// `timeline_entries`) with anomaly burst detection matching `clustivo-analysis` (`T4-52`).
+fn compute_pulse_event_burst(
+    cs: &crate::state::ClusterRuntimeState,
+    ns_scope: &NamespaceScope,
+    warnings_only: bool,
+    now_ms: i64,
+) -> PulseEventBurst {
+    const N_BUCKETS: usize = 6;
+    const BUCKET_MS: i64 = 60_000;
+    let labels = ["-5m", "-4m", "-3m", "-2m", "-1m", "now"];
+    let mut counts = [0_u32; N_BUCKETS];
+    let mut total_normal = 0_u32;
+    let mut total_warning = 0_u32;
+    let mut reason_counts: BTreeMap<String, u32> = BTreeMap::new();
+
+    let event_records: Vec<&clustivo_types::ResourceRecord> = cs
+        .resources_by_kind
+        .iter()
+        .filter(|(k, _)| k.ends_with("/Event"))
+        .flat_map(|(_, recs)| recs.iter())
+        .filter(|r| ns_scope.matches(r.key.namespace.as_deref()))
+        .collect();
+
+    if !event_records.is_empty() {
+        for ev in event_records {
+            let is_warning = ev.health == HealthLevel::Warning
+                || ev.health == HealthLevel::Error
+                || ev.status_phase.eq_ignore_ascii_case("warning");
+            if is_warning {
+                total_warning += 1;
+            } else {
+                total_normal += 1;
+            }
+            if warnings_only && !is_warning {
+                continue;
+            }
+            let age_buckets = ((now_ms - ev.created_at_epoch_ms).max(0) / BUCKET_MS) as usize;
+            let idx = (N_BUCKETS - 1).saturating_sub(age_buckets.min(N_BUCKETS - 1));
+            counts[idx] += 1;
+            if let Some(reason) = ev
+                .extra_columns
+                .get("reason")
+                .or_else(|| ev.extra_columns.get("Reason"))
+                .filter(|s| !s.trim().is_empty())
+            {
+                *reason_counts.entry(reason.clone()).or_insert(0) += 1;
+            }
+        }
+    } else {
+        for ev in &cs.timeline_entries {
+            if !ns_scope.matches(ev.namespace.as_deref()) {
+                continue;
+            }
+            let is_warning = matches!(ev.health, HealthLevel::Error | HealthLevel::Warning);
+            if is_warning {
+                total_warning += 1;
+            } else {
+                total_normal += 1;
+            }
+            if warnings_only && !is_warning {
+                continue;
+            }
+            let age_buckets = ((now_ms - ev.timestamp_epoch_ms).max(0) / BUCKET_MS) as usize;
+            let idx = (N_BUCKETS - 1).saturating_sub(age_buckets.min(N_BUCKETS - 1));
+            counts[idx] += 1;
+        }
+    }
+
+    let total: u32 = counts.iter().sum();
+    let peak = counts.iter().copied().max().unwrap_or(0);
+    let avg = total as f64 / N_BUCKETS as f64;
+    let burst_detected = peak >= 3 && (peak as f64) >= (avg * 2.0).max(3.0);
+    let top_reason = reason_counts
+        .into_iter()
+        .max_by(|(rk_a, ca), (rk_b, cb)| ca.cmp(cb).then_with(|| rk_b.cmp(rk_a)));
+
+    PulseEventBurst {
+        buckets: labels
+            .iter()
+            .zip(counts)
+            .map(|(l, c)| ((*l).to_owned(), c))
+            .collect(),
+        total_normal,
+        total_warning,
+        burst_detected,
+        top_reason,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{
+        ClusterId, MetricPoint, MetricsSeries, ObjectKey, ResourceCategory, ResourceKindRef,
+        ResourceUid,
+    };
+
+    #[test]
+    fn dra_count_aggregates_all_resource_k8s_io_versions() {
+        let mut by_kind = BTreeMap::new();
+        let make_rec = |version: &str, name: &str| clustivo_types::ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: "resource.k8s.io".to_owned(),
+                    version: version.to_owned(),
+                    kind: "ResourceSlice".to_owned(),
+                    plural: "resourceslices".to_owned(),
+                    namespaced: false,
+                    short_names: Vec::new(),
+                    category: ResourceCategory::Cluster,
+                },
+                namespace: None,
+                name: name.to_owned(),
+                uid: ResourceUid::new(format!("uid-{version}-{name}")),
+            },
+            ..Default::default()
+        };
+        by_kind.insert(
+            "resource.k8s.io/v1beta1/ResourceSlice".to_owned(),
+            vec![make_rec("v1beta1", "s1")],
+        );
+        by_kind.insert(
+            "resource.k8s.io/v1/ResourceSlice".to_owned(),
+            vec![make_rec("v1", "s2"), make_rec("v1", "s3")],
+        );
+        assert_eq!(count_dra_resource_slices(&by_kind), 3);
+    }
+
+    #[test]
+    fn cpu_series_normalizes_against_allocatable_not_synthetic_max() {
+        let series = MetricsSeries {
+            id: "cpu".to_owned(),
+            label: "CPU".to_owned(),
+            unit: MetricUnit::Millicores,
+            source: MetricsSourceKind::MetricsServer,
+            points: vec![
+                MetricPoint {
+                    timestamp_epoch_ms: 1,
+                    value: 2000.0,
+                },
+                MetricPoint {
+                    timestamp_epoch_ms: 2,
+                    value: 4000.0,
+                },
+            ],
+        };
+        let norm = normalize_series_against_allocatable(&series, Some(8000));
+        assert_eq!(norm, vec![25.0, 50.0]);
+    }
 }

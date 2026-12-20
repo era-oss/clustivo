@@ -10,7 +10,7 @@ use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{GuiAction, SecuritySubTab};
+use crate::state::{GuiAction, SecuritySubTab, TrivyScanMode};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
@@ -145,7 +145,37 @@ fn render_reports<S: GuiHost>(
     let dispatch = ctx.dispatch;
     let reports = cs.map(|c| c.security_reports.as_slice()).unwrap_or(&[]);
 
-    let scan_bar = card_shell(theme).child(
+    let mut mode_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text("Scan Mode:")
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        );
+    for mode in TrivyScanMode::ALL {
+        let active = gui.trivy_scan_mode == mode;
+        mode_row = mode_row.child(
+            Button::new(mode.label())
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetTrivyScanMode(mode));
+                })
+                .build(k)
+                .key(format!("security-trivy-mode-{mode:?}")),
+        );
+    }
+
+    let scan_bar = card_shell(theme).gap(8.0).child(mode_row).child(
         row()
             .w_full()
             .min_w(0.0)
@@ -261,7 +291,7 @@ fn render_reports<S: GuiHost>(
                 theme,
             ));
         }
-        for item in rep.items.iter().take(4) {
+        for item in &rep.items {
             card = card.child(
                 row()
                     .w_full()
@@ -316,52 +346,71 @@ fn render_cloud_iam<S: GuiHost>(
 
     let mut list = col().w_full().min_w(0.0).gap(8.0).child(refresh);
     for b in &report.bindings {
-        list = list.child(
-            card_shell(theme)
-                .gap(5.0)
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .child(chip_pill(iam_provider_label(b.provider, ctx.lang), theme))
-                        .child(
-                            text(format!(
-                                "{}/{}",
-                                b.namespace.as_deref().unwrap_or("cluster"),
-                                b.service_account
-                            ))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(120.0),
-                        )
-                        .child(if b.has_cluster_admin {
-                            status_pill("cluster-admin", theme.k8s.failed, theme)
-                        } else {
-                            status_pill("scoped", theme.k8s.running, theme)
-                        }),
-                )
-                .child(
-                    text(format!("IAM: {}", b.cloud_identity))
+        let mut card = card_shell(theme)
+            .gap(5.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(chip_pill(iam_provider_label(b.provider, ctx.lang), theme))
+                    .child(
+                        text(format!(
+                            "{}/{}",
+                            b.namespace.as_deref().unwrap_or("cluster"),
+                            b.service_account
+                        ))
                         .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(format!("Roles: {}", b.k8s_roles.join(", ")))
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                ),
-        );
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(120.0),
+                    )
+                    .child(if b.has_cluster_admin {
+                        status_pill("cluster-admin", theme.k8s.failed, theme)
+                    } else {
+                        status_pill("scoped", theme.k8s.running, theme)
+                    }),
+            )
+            .child(
+                text(format!("IAM: {}", b.cloud_identity))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                text(format!("Roles: {}", b.k8s_roles.join(", ")))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        if let Some(notes) = b.notes.as_deref().filter(|s| !s.trim().is_empty()) {
+            card = card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(theme.k8s.pending.bg)
+                    .border(1.0, theme.k8s.pending.border)
+                    .child(
+                        text(format!("⚠ {notes}"))
+                            .font(k.ty.small)
+                            .color(theme.k8s.pending.fg)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        list = list.child(card);
     }
     list
 }
@@ -388,10 +437,11 @@ fn render_policy_sarif<S: GuiHost>(
                     dispatch(
                         s,
                         tx,
-                        GuiAction::RunCustomPolicyPack("default-guardrails".to_owned()),
+                        GuiAction::RunCustomPolicyPack("builtin-pss-restricted".to_owned()),
                     );
                 })
-                .build(k),
+                .build(k)
+                .key("security-run-default-pack-btn"),
         )
         .child(
             Button::new("Generate SARIF 2.1.0")
@@ -401,6 +451,16 @@ fn render_policy_sarif<S: GuiHost>(
                     dispatch(s, tx, GuiAction::ExportSarifPack);
                 })
                 .build(k),
+        )
+        .child(
+            Button::new("Save .sarif.json")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SaveSarifToFile);
+                })
+                .build(k)
+                .key("security-save-sarif-btn"),
         );
 
     let mut content = col().w_full().min_w(0.0).gap(10.0).child(bar);
@@ -434,7 +494,7 @@ fn render_policy_sarif<S: GuiHost>(
                     )),
             ),
         );
-        for v in pol.violations.iter().take(12) {
+        for v in &pol.violations {
             content = content.child(
                 card_shell(theme)
                     .gap(4.0)
@@ -466,13 +526,52 @@ fn render_policy_sarif<S: GuiHost>(
     }
 
     if let Some(sarif) = cs.and_then(|c| c.last_sarif_json.as_ref()) {
+        let sarif_copy = sarif.clone();
         content = content.child(
             card_shell(theme)
                 .gap(6.0)
                 .child(
-                    text("SARIF 2.1.0 Export Preview")
-                        .font(theme.ty_section)
-                        .color(k.c.text_base),
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(
+                            text("SARIF 2.1.0 Export Preview")
+                                .font(theme.ty_section)
+                                .color(k.c.text_base)
+                                .grow(1.0)
+                                .min_w(120.0),
+                        )
+                        .child(
+                            Button::new("Save .sarif.json")
+                                .variant(ButtonVariant::Submit)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::SaveSarifToFile);
+                                })
+                                .build(k),
+                        )
+                        .child(
+                            Button::new(tr(ctx.lang, "action.copy"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::CopyText {
+                                            label: "SARIF 2.1.0".to_owned(),
+                                            text: sarif_copy.clone(),
+                                            sensitive: false,
+                                        },
+                                    );
+                                })
+                                .build(k)
+                                .key("security-copy-sarif-btn"),
+                        ),
                 )
                 .child(
                     CodeView::new(sarif)

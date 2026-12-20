@@ -350,7 +350,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                                 dispatch(s, tx, GuiAction::SetErrorLogPage(prev_page));
                             })
                             .build(k)
-                            .label("Previous page"),
+                            .label(tr(lang, "a11y.previous_page")),
                     )
                     .child(chip_pill(&format!("{} / {total_pages}", page + 1), theme))
                     .child(
@@ -362,7 +362,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                                 dispatch(s, tx, GuiAction::SetErrorLogPage(next_page));
                             })
                             .build(k)
-                            .label("Next page"),
+                            .label(tr(lang, "a11y.next_page")),
                     ),
             );
         }
