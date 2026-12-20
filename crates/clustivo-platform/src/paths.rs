@@ -180,6 +180,12 @@ impl StandardPaths {
         self.state_dir.join("reports")
     }
 
+    /// Directory storing local YAML backup bundles written before orphan deletion (`F-20.2`).
+    #[must_use]
+    pub fn orphan_backups_dir(&self) -> PathBuf {
+        self.state_dir.join("backups")
+    }
+
     /// Persisted diagnostics metadata watermark (`<state_dir>/diagnostics_state.json`).
     #[must_use]
     pub fn diagnostics_state_path(&self) -> PathBuf {
@@ -329,6 +335,14 @@ mod tests {
                 .join("state")
                 .join("clustivo")
                 .join("daemon.pid")
+        );
+        assert_eq!(
+            paths.orphan_backups_dir(),
+            tmp.path()
+                .join(".local")
+                .join("state")
+                .join("clustivo")
+                .join("backups")
         );
         let sock = paths.daemon_socket_path();
         let lock = paths.daemon_lock_path();

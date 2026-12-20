@@ -2,6 +2,7 @@
 //! read-only SSH config host discovery, cross-platform OS clipboard/browser/export helpers,
 //! and process helpers for Clustivo.
 
+pub mod backup;
 pub mod daemon_transport;
 pub mod diagnostics;
 pub mod keychain;
@@ -12,6 +13,7 @@ pub mod ssh_config;
 pub mod store;
 pub mod updater;
 
+pub use backup::{MAX_ORPHAN_BACKUP_BUNDLES, write_orphan_backup_bundle};
 pub use daemon_transport::{
     CLUSTIVO_DAEMON_CHILD_ENV, CLUSTIVO_DAEMON_SOCKET_ENV, CLUSTIVO_NO_DAEMON_ENV, DaemonEndpoint,
     DaemonListener, DaemonLock, DaemonStream, MAX_UNIX_SOCKET_PATH_BYTES, PidFileGuard,
