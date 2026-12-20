@@ -137,6 +137,17 @@ fn is_candidate_kubeconfig_file(path: &Path) -> bool {
         return false;
     }
     let lower = file_name.to_ascii_lowercase();
+    const SKIP_EXACT_NAMES: &[&str] = &[
+        "kubectx",
+        "kubens",
+        "known_hosts",
+        "readme",
+        "readme.txt",
+        "license",
+    ];
+    if SKIP_EXACT_NAMES.contains(&lower.as_str()) {
+        return false;
+    }
     const SKIP_SUFFIXES: &[&str] = &[
         ".bak", ".backup", ".orig", ".swp", ".swo", ".swn", ".tmp", ".temp", ".lock", ".lck",
         ".log", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".tar", ".gz",
@@ -160,7 +171,7 @@ fn is_candidate_kubeconfig_file(path: &Path) -> bool {
 }
 
 impl KubeconfigCatalog {
-    /// Creates a default catalog discovering `$KUBECONFIG` or `~/.kube/config`.
+    /// Creates a default catalog combining `$KUBECONFIG` and scanning the `~/.kube` directory.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -182,7 +193,7 @@ impl KubeconfigCatalog {
         }
     }
 
-    /// Creates a catalog combining `$KUBECONFIG` / `~/.kube/config` with additional user paths.
+    /// Creates a catalog combining `$KUBECONFIG` + `~/.kube` directory scan with additional user paths.
     #[must_use]
     pub fn with_extra_paths<I, P>(extra: I) -> Self
     where
@@ -196,19 +207,34 @@ impl KubeconfigCatalog {
     }
 
     /// Resolves all candidate kubeconfig files in deterministic order (deduplicated, read-only).
+    ///
+    /// When default discovery is enabled (`new` / `with_extra_paths`), this combines:
+    /// 1. All file/directory entries in `$KUBECONFIG` (OS-aware `:` / `;` split, highest priority),
+    /// 2. `~/.kube/config` followed by all candidate kubeconfig files in the `~/.kube` folder, and
+    /// 3. Any extra user-configured paths in `explicit_paths`.
     #[must_use]
     pub fn discover_files(&self) -> Vec<PathBuf> {
+        let env_val = std::env::var("KUBECONFIG").ok();
+        let kube_dir = default_kube_dir();
+        self.discover_files_with_inputs(env_val.as_deref(), kube_dir.as_deref())
+    }
+
+    /// Testable pure-input implementation of [`Self::discover_files`].
+    #[must_use]
+    pub fn discover_files_with_inputs(
+        &self,
+        env_kubeconfig: Option<&str>,
+        default_kube_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
         let mut raw_paths = Vec::new();
         if self.include_env_defaults {
-            if let Ok(env_val) = std::env::var("KUBECONFIG") {
-                let split = split_kubeconfig_env(&env_val);
-                if !split.is_empty() {
-                    raw_paths.extend(split);
-                } else if let Some(default_path) = default_kubeconfig_path() {
-                    raw_paths.push(default_path);
-                }
-            } else if let Some(default_path) = default_kubeconfig_path() {
-                raw_paths.push(default_path);
+            if let Some(env_val) = env_kubeconfig {
+                raw_paths.extend(split_kubeconfig_env(env_val));
+            }
+            if let Some(kube_dir) = default_kube_dir {
+                // Prioritize `~/.kube/config` ahead of sibling kubeconfig files inside `~/.kube/`.
+                raw_paths.push(kube_dir.join("config"));
+                raw_paths.push(kube_dir.to_path_buf());
             }
         }
         raw_paths.extend(self.explicit_paths.iter().cloned());
@@ -225,13 +251,17 @@ impl KubeconfigCatalog {
                         .collect();
                     dir_files.sort();
                     for f in dir_files {
-                        if seen.insert(f.clone()) {
+                        let dedup_key = std::fs::canonicalize(&f).unwrap_or_else(|_| f.clone());
+                        if seen.insert(dedup_key) {
                             files.push(f);
                         }
                     }
                 }
-            } else if path.is_file() && seen.insert(path.clone()) {
-                files.push(path);
+            } else if path.is_file() {
+                let dedup_key = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if seen.insert(dedup_key) {
+                    files.push(path);
+                }
             }
         }
         files
@@ -310,12 +340,41 @@ impl KubeconfigCatalog {
     }
 
     fn watch_directories(&self) -> Vec<PathBuf> {
+        let env_val = std::env::var("KUBECONFIG").ok();
+        let kube_dir = default_kube_dir();
+        self.watch_directories_with_inputs(env_val.as_deref(), kube_dir.as_deref())
+    }
+
+    fn watch_directories_with_inputs(
+        &self,
+        env_kubeconfig: Option<&str>,
+        default_kube_dir: Option<&Path>,
+    ) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         let mut seen = HashSet::new();
-        for file in self.discover_files() {
-            let target = file.parent().map_or(file.clone(), Path::to_path_buf);
-            if seen.insert(target.clone()) {
+        let mut push_target = |target: PathBuf| {
+            let dedup_key = std::fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
+            if seen.insert(dedup_key) {
                 dirs.push(target);
+            }
+        };
+        for file in self.discover_files_with_inputs(env_kubeconfig, default_kube_dir) {
+            let target = file.parent().map_or(file.clone(), Path::to_path_buf);
+            push_target(target);
+        }
+        if self.include_env_defaults {
+            if let Some(env_val) = env_kubeconfig {
+                for p in split_kubeconfig_env(env_val) {
+                    let target = if p.is_dir() {
+                        p
+                    } else {
+                        p.parent().map_or(p.clone(), Path::to_path_buf)
+                    };
+                    push_target(target);
+                }
+            }
+            if let Some(kube_dir) = default_kube_dir {
+                push_target(kube_dir.to_path_buf());
             }
         }
         for explicit in &self.explicit_paths {
@@ -326,9 +385,7 @@ impl KubeconfigCatalog {
                     .parent()
                     .map_or(explicit.clone(), Path::to_path_buf)
             };
-            if seen.insert(target.clone()) {
-                dirs.push(target);
-            }
+            push_target(target);
         }
         dirs
     }
@@ -1097,8 +1154,8 @@ pub fn stable_cluster_id(kubeconfig_path: &str, context_name: &str) -> ClusterId
     ClusterId::new(format!("{slug}-{hash:08x}"))
 }
 
-fn default_kubeconfig_path() -> Option<PathBuf> {
-    clustivo_platform::paths::resolve_os_home_dir().map(|home| home.join(".kube").join("config"))
+fn default_kube_dir() -> Option<PathBuf> {
+    clustivo_platform::paths::resolve_os_home_dir().map(|home| home.join(".kube"))
 }
 
 #[cfg(test)]
@@ -1590,6 +1647,74 @@ sleep 3
             started.elapsed() < Duration::from_secs(2),
             "cancel took too long: {:?}",
             started.elapsed()
+        );
+    }
+
+    #[test]
+    fn discover_files_combines_kubeconfig_env_and_home_kube_dir_without_duplicates() {
+        let root = tempfile::tempdir().unwrap();
+        let kube_dir = root.path().join(".kube");
+        let env_dir = root.path().join("env-configs");
+        let extra_dir = root.path().join("extra-configs");
+        std::fs::create_dir_all(kube_dir.join("cache")).unwrap();
+        std::fs::create_dir_all(&env_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+
+        let kc_sample = |ctx: &str| {
+            format!(
+                "apiVersion: v1\nkind: Config\nclusters:\n- name: {ctx}\n  cluster:\n    server: http://127.0.0.1:16443\ncontexts:\n- name: {ctx}\n  context:\n    cluster: {ctx}\n"
+            )
+        };
+
+        let home_default = kube_dir.join("config");
+        let home_staging = kube_dir.join("staging.yaml");
+        let home_alpha = kube_dir.join("alpha");
+        let env_prod = env_dir.join("prod.yaml");
+        let extra_dev = extra_dir.join("dev.yml");
+
+        std::fs::write(&home_default, kc_sample("home-default")).unwrap();
+        std::fs::write(&home_staging, kc_sample("home-staging")).unwrap();
+        std::fs::write(&home_alpha, kc_sample("home-alpha")).unwrap();
+        std::fs::write(&env_prod, kc_sample("env-prod")).unwrap();
+        std::fs::write(&extra_dev, kc_sample("extra-dev")).unwrap();
+
+        // Noise files inside ~/.kube that must be skipped cleanly.
+        std::fs::write(kube_dir.join(".DS_Store"), b"junk").unwrap();
+        std::fs::write(kube_dir.join("kubectx"), b"home-default\n").unwrap();
+        std::fs::write(kube_dir.join("config.bak"), kc_sample("ignored-bak")).unwrap();
+        std::fs::write(kube_dir.join("cache").join("nested.yaml"), b"cache").unwrap();
+
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        // Deliberately include `~/.kube/config` in `$KUBECONFIG` as well to verify deduplication!
+        let env_val = format!("{}{sep}{}", env_prod.display(), home_default.display());
+
+        let catalog = KubeconfigCatalog::with_extra_paths([&extra_dir]);
+        let discovered = catalog.discover_files_with_inputs(Some(&env_val), Some(&kube_dir));
+
+        // Expected order: $KUBECONFIG entries first (prod, config), then remaining ~/.kube/*
+        // sorted (alpha, staging.yaml), then extra_dir (dev.yml), with zero duplicates!
+        assert_eq!(
+            discovered,
+            vec![
+                env_prod.clone(),
+                home_default.clone(),
+                home_alpha.clone(),
+                home_staging.clone(),
+                extra_dev.clone(),
+            ]
+        );
+
+        // Watch directories include env_dir, ~/.kube, and extra_dir.
+        let watched = catalog.watch_directories_with_inputs(Some(&env_val), Some(&kube_dir));
+        assert!(watched.iter().any(|d| d == &env_dir));
+        assert!(watched.iter().any(|d| d == &kube_dir));
+        assert!(watched.iter().any(|d| d == &extra_dir));
+
+        // Hermetic `from_paths` must NOT pull in $KUBECONFIG or ~/.kube.
+        let hermetic = KubeconfigCatalog::from_paths([&extra_dev]);
+        assert_eq!(
+            hermetic.discover_files_with_inputs(Some(&env_val), Some(&kube_dir)),
+            vec![extra_dev]
         );
     }
 }

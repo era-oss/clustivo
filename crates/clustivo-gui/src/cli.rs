@@ -257,7 +257,7 @@ pub fn run_trampoline_from_manifest(manifest_path: &Path) -> Result<String, AppE
     ))
 }
 
-/// Checks whether any kubeconfig file exists on disk.
+/// Checks whether any kubeconfig file exists on disk across `$KUBECONFIG` and `~/.kube/`.
 #[must_use]
 pub fn has_available_kubeconfig(cli_path: Option<&PathBuf>) -> bool {
     if let Some(p) = cli_path {
@@ -265,14 +265,35 @@ pub fn has_available_kubeconfig(cli_path: Option<&PathBuf>) -> bool {
     }
     if let Ok(env_kc) = std::env::var("KUBECONFIG")
         && !env_kc.trim().is_empty()
-    {
-        return clustivo_platform::process::split_kubeconfig_env(&env_kc)
+        && clustivo_platform::process::split_kubeconfig_env(&env_kc)
             .into_iter()
-            .any(|p| p.exists());
+            .any(|p| p.exists())
+    {
+        return true;
     }
     clustivo_platform::paths::resolve_os_home_dir()
-        .map(|h| h.join(".kube").join("config"))
-        .is_some_and(|p| p.exists())
+        .map(|h| h.join(".kube"))
+        .is_some_and(|kube_dir| {
+            if kube_dir.join("config").is_file() {
+                return true;
+            }
+            std::fs::read_dir(&kube_dir).is_ok_and(|entries| {
+                entries.flatten().any(|entry| {
+                    let p = entry.path();
+                    let name = entry.file_name();
+                    let name_str = name.to_string_lossy();
+                    p.is_file()
+                        && !name_str.starts_with('.')
+                        && !name_str.ends_with(".bak")
+                        && !name_str.ends_with(".swp")
+                        && !name_str.ends_with('~')
+                        && !matches!(
+                            name_str.to_ascii_lowercase().as_str(),
+                            "kubectx" | "kubens" | "known_hosts" | "readme" | "license"
+                        )
+                })
+            })
+        })
 }
 
 /// Strips noisy Kubernetes volatile metadata lines (`uid`, `resourceVersion`, `generation`,

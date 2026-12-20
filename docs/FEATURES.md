@@ -83,7 +83,7 @@ These constraints are enforced at architecture review and CI levels across every
 
 | ID | Feature | Milestone | Priority | Specification |
 | :--- | :--- | :---: | :---: | :--- |
-| `F-01.1` | **Multi-File Kubeconfig Discovery & Live Watch** | M1 | P0 | Discover `~/.kube/config` and `$KUBECONFIG` (OS-aware `:` Unix / `;` Windows splitting) plus user-added kubeconfig folders. Live watch via `notify` without restart; never mutates source files. |
+| `F-01.1` | **Multi-File Kubeconfig Discovery & Live Watch** | M1 | P0 | Combine scanning the entire `~/.kube/` directory (`~/.kube/config` + all sibling kubeconfig files) **and** reading `$KUBECONFIG` (OS-aware `:` Unix / `;` Windows splitting, canonical-path deduplicated) plus user-added kubeconfig folders. Live watch via `notify` without restart; never mutates source files. |
 | `F-01.2` | **Catalog Folders, Tags & Auth Security Badges** | M1 | P0 | Organize contexts into nested folders with custom display names, colors, icons, and environment badges (`Dev`, `Staging`, `Prod`). Display explicit badges for **`Exec plugin: <binary>`**, **`TLS not verified`** (`insecure-skip-tls-verify`), and **`Read-Only`**. |
 | `F-01.3` | **Fault-Isolated Simultaneous Multi-Cluster Pool** | M1 | P0 | Connect multiple clusters concurrently via independent async sessions. An unreachable, throttled, or auth-expired cluster never stalls or blocks other connected clusters. |
 | `F-01.4` | **Simultaneous Multi-Cluster & Multi-Namespace Merged Tables** | M1 | P0 | Check multiple connected clusters and/or namespaces to merge Pods, Deployments, Services, or Events into one live, sortable, virtualized table with color-coded Cluster and Namespace chips. |
