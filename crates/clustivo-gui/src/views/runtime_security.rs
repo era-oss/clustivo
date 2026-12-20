@@ -6,10 +6,11 @@
 
 use clustivo_i18n::tr;
 use clustivo_types::{
-    RuntimeSecurityAlert, RuntimeSecuritySource, SecuritySeverity, TetragonPolicySummary,
+    RedactedSecret, RuntimeSecurityAlert, RuntimeSecuritySource, SecuritySeverity,
+    TetragonPolicySummary,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
 use crate::host::GuiHost;
 use crate::state::GuiAction;
@@ -87,6 +88,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         format!("{}:{}", wh.bind_address, wh.port)
     };
     let webhook_port = if wh.port == 0 { 8765 } else { wh.port };
+    let webhook_token_opt = {
+        let t = gui.widgets.falco_webhook_token_edit.text.trim();
+        (!t.is_empty()).then(|| RedactedSecret::new(t.to_owned()))
+    };
 
     let controls_bar = row()
         .key("runtime-sec-controls-bar")
@@ -110,14 +115,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ))
         .child(chip_pill(&format!("Loopback {bind_display}"), theme))
-        .child(chip_pill("Bearer Token: Required (keychain/env)", theme))
+        .child(chip_pill(
+            if wh.running {
+                "Bearer Token: Active"
+            } else {
+                "Bearer Token: Required (input or auto-gen)"
+            },
+            theme,
+        ))
         .child(chip_pill(&format!("Events: {}", wh.received_events), theme))
         .child(spacer())
         .child(
             Button::new(if stream_active {
-                "Stop Stream"
+                tr(lang, "runtime_sec.stop_stream")
             } else {
-                "Start Stream"
+                tr(lang, "runtime_sec.start_stream")
             })
             .variant(if stream_active {
                 ButtonVariant::Danger
@@ -160,7 +172,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     } else {
                         GuiAction::StartFalcoWebhookReceiver {
                             port: webhook_port,
-                            auth_token: None,
+                            auth_token: webhook_token_opt.clone(),
                         }
                     },
                 );
@@ -172,7 +184,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let mut controls_card = card_shell(theme)
         .key("runtime-sec-webhook-card")
         .gap(6.0)
-        .child(controls_bar);
+        .child(controls_bar)
+        .child(
+            TextInput::new(&gui.widgets.falco_webhook_token_edit)
+                .placeholder("•••••••••••• (min 16 chars, optional)")
+                .label(tr(lang, "runtime_sec.webhook_token"))
+                .secure()
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.falco_webhook_token_edit)
+                .build(k)
+                .key("runtime-sec-webhook-token-input")
+                .w_full(),
+        );
 
     if let Some(err) = &wh.last_error {
         controls_card = controls_card.child(

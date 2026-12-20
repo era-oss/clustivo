@@ -887,7 +887,7 @@ async fn wait_for_shutdown_signal() {
     }
     #[cfg(not(unix))]
     {
-        let _ = tokio::signal::ctrl_c().await;
+        drop(tokio::signal::ctrl_c().await);
     }
 }
 
@@ -907,23 +907,17 @@ pub fn run_web_server_foreground(cli: &CliArgs) -> Result<(), AppError> {
             Arc::new(MockCoreBackend::new())
         } else if !cli.no_daemon && cli.kubeconfig.is_none() && !cli.read_only {
             let paths = StandardPaths::resolve()?;
-            if cli.daemon_socket.is_some() {
-                let endpoint = resolve_cli_daemon_endpoint(cli, &paths)?;
-                match tokio::time::timeout(
-                    Duration::from_millis(500),
-                    connect_existing(&endpoint, DaemonClientKind::Cli),
-                )
-                .await
-                {
-                    Ok(Ok(daemon_backend)) => Arc::new(daemon_backend),
-                    _ => {
-                        let real = RealCoreBackend::new()?;
-                        real.apply_session_overrides(None, web_cfg.read_only);
-                        Arc::new(real)
-                    }
-                }
+            // DR-50: Route uniformly through `connect_cli_or_fallback_with_paths` (which honors
+            // `CLUSTIVO_DAEMON_SOCKET`, `cfg.daemon_enabled`, and `CLUSTIVO_NO_DAEMON`) and
+            // enforce `web_cfg.read_only` on standalone fallback.
+            let connected = connect_cli_or_fallback_with_paths(&paths, false, false).await?;
+            if connected.daemon_control().is_some() || !web_cfg.read_only {
+                connected
             } else {
-                connect_cli_or_fallback_with_paths(&paths, false, false).await?
+                connected.shutdown().await;
+                let real = RealCoreBackend::new()?;
+                real.apply_session_overrides(None, true);
+                Arc::new(real)
             }
         } else {
             let real = RealCoreBackend::new()?;
@@ -985,20 +979,14 @@ async fn build_headless_backend(cli: &CliArgs) -> Result<(Arc<dyn CoreBackend>, 
     }
     if !cli.no_daemon && cli.kubeconfig.is_none() && !cli.read_only {
         let paths = StandardPaths::resolve()?;
-        if cli.daemon_socket.is_some() {
-            let endpoint = resolve_cli_daemon_endpoint(cli, &paths)?;
-            if let Ok(Ok(daemon_backend)) = tokio::time::timeout(
-                Duration::from_millis(500),
-                connect_existing(&endpoint, DaemonClientKind::Cli),
-            )
-            .await
-            {
-                return Ok((Arc::new(daemon_backend), false));
-            }
-        } else {
-            let backend = connect_cli_or_fallback_with_paths(&paths, false, false).await?;
+        // DR-50: Route uniformly through `connect_cli_or_fallback_with_paths` (honoring
+        // `CLUSTIVO_DAEMON_SOCKET`, `cfg.daemon_enabled`, and `CLUSTIVO_NO_DAEMON`), falling
+        // through to a read-only standalone backend when no daemon is reachable.
+        let backend = connect_cli_or_fallback_with_paths(&paths, false, false).await?;
+        if backend.daemon_control().is_some() {
             return Ok((backend, false));
         }
+        backend.shutdown().await;
     }
     let real = RealCoreBackend::new()?;
     real.apply_session_overrides(cli.kubeconfig.as_deref(), true);

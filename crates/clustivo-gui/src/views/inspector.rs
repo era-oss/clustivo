@@ -40,6 +40,119 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let dispatch = ctx.dispatch;
 
     let Some(key) = gui.inspector.key.clone() else {
+        // DR-18: Support Draft-Manifest mode when `+ New Manifest` (StartBlankManifest or
+        // InsertYamlTemplate) opens the YAML editor without an existing cluster resource key.
+        if gui.inspector.open
+            && (gui.inspector.yaml_editing || !gui.inspector.yaml_draft.is_empty())
+        {
+            let draft_cid = gui
+                .active_cluster
+                .clone()
+                .unwrap_or_else(|| clustivo_types::ClusterId::from("default"));
+            let draft_key = ObjectKey {
+                cluster_id: draft_cid.clone(),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "ConfigMap".to_owned(),
+                    plural: "configmaps".to_owned(),
+                    namespaced: true,
+                    short_names: vec!["cm".to_owned()],
+                    category: ResourceCategory::Config,
+                },
+                namespace: gui
+                    .selected_single_namespace()
+                    .or_else(|| Some("default".to_owned())),
+                name: "new-manifest-draft".to_owned(),
+                uid: ResourceUid::new("draft-manifest"),
+            };
+            let ro = gui.is_read_only(gui.active_cluster.as_ref());
+            let is_prod = gui.is_production(gui.active_cluster.as_ref());
+            let mut badges = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    tr(lang, "inspector.new_manifest_draft"),
+                    theme.k8s.pending,
+                    theme,
+                ));
+            if is_prod {
+                badges = badges.child(status_pill(
+                    tr(lang, "shell.prod_badge"),
+                    theme.k8s.prod_lock,
+                    theme,
+                ));
+            }
+            if ro {
+                badges = badges.child(status_pill(
+                    tr(lang, "shell.read_only_badge"),
+                    theme.k8s.read_only,
+                    theme,
+                ));
+            }
+            let draft_header = col()
+                .key("inspector-draft-header")
+                .w_full()
+                .min_w(0.0)
+                .padding(12.0)
+                .gap(6.0)
+                .fill(k.c.layer_01)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(tr(lang, "inspector.new_manifest_draft"))
+                                        .font(theme.ty_section)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    text(gui.cluster_display_name(&draft_cid))
+                                        .font(k.ty.small)
+                                        .color(k.c.text_muted)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                ),
+                        )
+                        .child(
+                            Button::new("×")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CloseInspector);
+                                })
+                                .build(k)
+                                .key("inspector-close-btn")
+                                .label(tr(lang, "a11y.close_inspector")),
+                        ),
+                )
+                .child(badges);
+            return col()
+                .key("inspector-draft-manifest")
+                .w_full()
+                .h_full()
+                .min_w(0.0)
+                .min_h(0.0)
+                .fill(k.c.bg_deep)
+                .child(draft_header)
+                .child(h_divider(k.c.border_weak))
+                .child(render_yaml(ctx, &draft_key, ro));
+        }
         return col()
             .key("inspector-empty")
             .w_full()
@@ -760,6 +873,23 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 } else {
                     k.c.text_accent
                 };
+                let phase_display = match phase.phase_name.to_ascii_lowercase().as_str() {
+                    s if s.contains("schedule") || s.contains("scheduling") => {
+                        tr(lang, "waterfall.phase_scheduling")
+                    }
+                    s if s.contains("volume") || s.contains("attach") => {
+                        tr(lang, "waterfall.phase_volume_attach")
+                    }
+                    s if s.contains("image") || s.contains("pull") => {
+                        tr(lang, "waterfall.phase_image_pull")
+                    }
+                    s if s.contains("init") => tr(lang, "waterfall.phase_init_containers"),
+                    s if s.contains("start") => tr(lang, "waterfall.phase_container_start"),
+                    s if s.contains("readiness") || s.contains("probe") => {
+                        tr(lang, "waterfall.phase_readiness_probe")
+                    }
+                    _ => phase.phase_name.as_str(),
+                };
                 let mut ph_hdr = row()
                     .w_full()
                     .min_w(0.0)
@@ -768,7 +898,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                     .shrink()
                     .center_y()
                     .child(
-                        text(phase.phase_name.clone())
+                        text(phase_display)
                             .font(theme.ty_mono_num)
                             .color(k.c.text_base)
                             .truncate()
@@ -4278,6 +4408,71 @@ fn render_actions<S: GuiHost>(
                         ),
                 ),
         );
+
+        // DR-38: Wire Kubernetes 1.34 VolumeAttributesClass modification (`F-20.5`).
+        let vac_key = key.clone();
+        let current_vac = gui
+            .inspector
+            .raw_json
+            .as_ref()
+            .and_then(|v| v.pointer("/spec/volumeAttributesClassName"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("—")
+            .to_owned();
+        let vac_in = TextInput::new(&gui.widgets.pvc_vac_edit)
+            .placeholder("fast-nvme-iops")
+            .label(tr(lang, "pvc.vac_title"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pvc_vac_edit)
+            .build(k)
+            .key("inspector-pvc-vac-input")
+            .grow(1.0)
+            .min_w(140.0);
+        content = content.child(
+            card_shell(theme)
+                .key("inspector-pvc-vac-card")
+                .child(
+                    text(tr(lang, "pvc.vac_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(kv_row(tr(lang, "pvc.vac_title"), &current_vac, theme))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(vac_in)
+                        .child(
+                            Button::new(tr(lang, "pvc.vac_apply"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .disabled(write_disabled)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    let class_name =
+                                        s.gui().widgets.pvc_vac_edit.text.trim().to_owned();
+                                    if !class_name.is_empty() {
+                                        dispatch(
+                                            s,
+                                            tx,
+                                            GuiAction::UpdatePvcVolumeAttributesClass {
+                                                key: vac_key.clone(),
+                                                class_name,
+                                                confirmation_name: None,
+                                            },
+                                        );
+                                    }
+                                })
+                                .build(k)
+                                .key("inspector-pvc-vac-apply-btn"),
+                        ),
+                ),
+        );
     }
 
     // ServiceAccount Kubeconfig Export (`F-13.5`)
@@ -4712,6 +4907,14 @@ fn render_yaml_blame_gutter<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .flex_wrap()
             .shrink()
             .center_y()
+            .child(
+                text(tr(lang, "blame.manager_filter"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
             .child(
                 Button::new("All")
                     .variant(if gui.inspector.blame_manager_filter.is_none() {

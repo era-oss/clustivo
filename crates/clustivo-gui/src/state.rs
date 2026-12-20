@@ -2071,6 +2071,8 @@ pub enum GuiAction {
     CloseNewManifestLauncher,
     StartBlankManifest,
     ToggleTrayOverlay,
+    /// Reload kubeconfig discovery paths (`DR-20`).
+    ReloadKubeconfigs,
 }
 
 /// Complete Clustivo UI state machine.
@@ -2310,6 +2312,8 @@ pub struct GuiState {
     pub expanded_audit_entries: BTreeSet<String>,
     pub new_manifest_open: bool,
     pub tray_overlay_visible: bool,
+    /// Selected snapshot diff entry index loaded into the interactive `DiffView` (`DR-49`).
+    pub snapshot_active_diff_idx: Option<usize>,
 
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
@@ -2569,6 +2573,7 @@ impl GuiState {
             expanded_audit_entries: BTreeSet::new(),
             new_manifest_open: false,
             tray_overlay_visible: false,
+            snapshot_active_diff_idx: None,
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -2663,6 +2668,7 @@ impl GuiState {
             || self.pod_resize_modal.open
             || self.traffic_intercept_modal.open
             || self.new_manifest_open
+            || self.inspector.dirty_yaml_guard.is_some()
     }
 
     /// Returns `true` when ANY modal or blocking picker overlay is open (`GUI-04`).
@@ -4527,6 +4533,8 @@ impl GuiState {
         if changed {
             self.confirm_modal = None;
             self.selected_key = None;
+            self.orphan_selected_keys.clear();
+            self.snapshot_active_diff_idx = None;
             self.argo_sync_dialog_open = false;
             self.argo_sync_target = None;
             self.hover_workload_uid = None;
@@ -4938,6 +4946,14 @@ impl GuiState {
             badge: "view".to_owned(),
             shortcut: None,
             action: GuiAction::SetActiveView(ActiveView::Settings),
+        });
+        items.push(CommandPaletteItem {
+            id: "act:quit-all-stop-daemon".to_owned(),
+            title: clustivo_i18n::tr(self.config.language, "daemon.btn.quit_all_stop").to_owned(),
+            subtitle: "Stop background user-space daemon and exit Clustivo".to_owned(),
+            badge: "daemon".to_owned(),
+            shortcut: None,
+            action: GuiAction::QuitAllAndStopDaemon,
         });
         items.push(CommandPaletteItem {
             id: "act:shortcuts".to_owned(),
@@ -5940,6 +5956,7 @@ impl GuiState {
                 let cid = diff.left.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.config_snapshot_diff = Some(diff);
+                self.snapshot_active_diff_idx = None;
             }
             CoreEvent::CloudClustersDiscovered { clusters, .. } => {
                 self.discovered_cloud_clusters = clusters;
@@ -6105,7 +6122,7 @@ impl GuiState {
                 );
             }
             CoreEvent::DaemonStatusUpdated(status) => {
-                self.daemon_status = status;
+                self.update_daemon_status(status);
             }
             CoreEvent::YamlBlameReady(report) => {
                 if self.inspector.key.as_ref() == Some(&report.key) || !self.inspector.open {
@@ -6336,6 +6353,12 @@ impl GuiState {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }
             CoreEvent::Error(err) => {
+                // DR-38: Clear transient modal loading flags and surface Break-Glass error inline.
+                self.global_search.loading = false;
+                self.pod_resize_modal.loading = false;
+                if self.break_glass_modal.open {
+                    self.break_glass_modal.error = Some(err.message.clone());
+                }
                 // F-17.4: Always clear quitting_for_update on backend error so tray-close behavior stays intact.
                 if self.quitting_for_update {
                     self.quitting_for_update = false;
@@ -6955,6 +6978,40 @@ impl GuiState {
         }
     }
 
+    /// Updates cached daemon status and emits transition toasts once status changes (`DR-38`).
+    fn update_daemon_status(&mut self, status: DaemonStatusInfo) {
+        let was_running = self.daemon_status.running;
+        let prev_pid = self.daemon_status.pid;
+        let now_running = status.running;
+        let new_pid = status.pid;
+        self.daemon_status = status;
+        let lang = self.config.language;
+        if was_running && !now_running {
+            self.push_toast(
+                GuiToastLevel::Info,
+                clustivo_i18n::tr(lang, "daemon.card_title"),
+                clustivo_i18n::tr(lang, "daemon.toast.stopped"),
+            );
+        } else if !was_running && now_running {
+            self.push_toast(
+                GuiToastLevel::Info,
+                clustivo_i18n::tr(lang, "daemon.card_title"),
+                clustivo_i18n::tr(lang, "daemon.toast.started"),
+            );
+        } else if was_running
+            && now_running
+            && prev_pid.is_some()
+            && new_pid.is_some()
+            && prev_pid != new_pid
+        {
+            self.push_toast(
+                GuiToastLevel::Info,
+                clustivo_i18n::tr(lang, "daemon.card_title"),
+                clustivo_i18n::tr(lang, "daemon.toast.restarted"),
+            );
+        }
+    }
+
     /// Applies a real-time [`clustivo_core::daemon::DaemonPushPayload`] pushed over the `F-19`
     /// daemon Pub/Sub stream (`DaemonTopicSet::all()`).
     pub fn apply_daemon_push_payload(
@@ -6964,7 +7021,7 @@ impl GuiState {
         use clustivo_core::daemon::DaemonPushPayload;
         match payload {
             DaemonPushPayload::DaemonStatus(status) => {
-                self.daemon_status = status;
+                self.update_daemon_status(status);
                 self.bump_revision();
                 true
             }
@@ -7945,12 +8002,18 @@ status:
             CoreCommand::LoadUiWorkspaceState { cluster_id } if cluster_id == &cid_b
         )));
 
-        // 3. ToggleLogFollow (pause) dispatches CoreCommand::StopLogStream
+        // 3. ToggleLogFollow (T4-25) pauses auto-scroll without killing live stream;
+        //    explicit StopLogStream dispatches CoreCommand::StopLogStream.
         let log_sid = clustivo_types::LogStreamId::new("logs:prod:api");
         gui.logs.follow = true;
         gui.logs.active_stream_id = Some(log_sid.clone());
-        let cmds = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ToggleLogFollow);
-        assert!(cmds.iter().any(|(_, _, c)| matches!(
+        let follow_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ToggleLogFollow);
+        assert!(!gui.logs.follow);
+        assert!(follow_cmds.is_empty());
+        let stop_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::StopLogStream);
+        assert!(stop_cmds.iter().any(|(_, _, c)| matches!(
             c,
             CoreCommand::StopLogStream { stream_id } if stream_id == &log_sid
         )));
@@ -8219,7 +8282,8 @@ status:
             CoreCommand::HelmUpgrade(ref spec) if spec.release_name == "my-nginx" && spec.atomic
         ));
 
-        // 5. RunLocalTrivyScan dispatches CoreCommand::RunTrivyScan
+        // 5. RunLocalTrivyScan defaults to CVE-only (`include_sbom: false`, T4-03),
+        //    and switching TrivyScanMode to Both sends `include_sbom: true`.
         let trivy_cmds = crate::host::apply_action_local(
             &mut gui,
             &mut tx,
@@ -8228,6 +8292,22 @@ status:
             },
         );
         assert!(trivy_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::RunTrivyScan { target_image: Some(img), include_sbom: false, .. } if img == "nginx:1.27"
+        )));
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetTrivyScanMode(TrivyScanMode::Both),
+        );
+        let trivy_sbom_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::RunLocalTrivyScan {
+                target_image: Some("nginx:1.27".to_owned()),
+            },
+        );
+        assert!(trivy_sbom_cmds.iter().any(|(_, _, c)| matches!(
             c,
             CoreCommand::RunTrivyScan { target_image: Some(img), include_sbom: true, .. } if img == "nginx:1.27"
         )));
@@ -8832,5 +8912,216 @@ status:
         });
         assert_eq!(gui.clusters[&cid].timeline_entries.len(), 1);
         assert_eq!(gui.clusters[&cid].timeline_entries[0].id, "ev-uid-2");
+    }
+
+    #[cfg(feature = "rune-ui")]
+    #[test]
+    fn delta_review_gui_regressions_dr01_dr10_dr18_dr19_dr20_dr38_dr49() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let prod_cid = ClusterId::new("prod-cluster");
+        let dev_cid = ClusterId::new("dev-cluster");
+        gui.clusters.insert(
+            prod_cid.clone(),
+            ClusterRuntimeState {
+                entry: ClusterCatalogEntry {
+                    cluster_id: prod_cid.clone(),
+                    context_name: "prod-cluster".to_owned(),
+                    display_name: "Prod".to_owned(),
+                    read_only: true,
+                    ..ClusterCatalogEntry::default()
+                },
+                ..ClusterRuntimeState::default()
+            },
+        );
+        gui.clusters.insert(
+            dev_cid.clone(),
+            ClusterRuntimeState {
+                entry: ClusterCatalogEntry {
+                    cluster_id: dev_cid.clone(),
+                    context_name: "dev-cluster".to_owned(),
+                    display_name: "Dev".to_owned(),
+                    ..ClusterCatalogEntry::default()
+                },
+                ..ClusterRuntimeState::default()
+            },
+        );
+        gui.cluster_order = vec![prod_cid.clone(), dev_cid.clone()];
+        let mut tx = rune::Tx::default();
+
+        // DR-01 & DR-49: Switching clusters clears orphan_selected_keys & snapshot_active_diff_idx,
+        // and DeleteSelectedOrphans filters keys strictly to active cluster.
+        gui.select_cluster_local(prod_cid.clone());
+        let prod_orphan = ObjectKey {
+            cluster_id: prod_cid.clone(),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "ConfigMap".to_owned(),
+                plural: "configmaps".to_owned(),
+                namespaced: true,
+                short_names: vec!["cm".to_owned()],
+                category: ResourceCategory::Config,
+            },
+            namespace: Some("default".to_owned()),
+            name: "prod-cm".to_owned(),
+            uid: ResourceUid::new("prod-cm-uid"),
+        };
+        gui.orphan_selected_keys.push(prod_orphan.clone());
+        gui.snapshot_active_diff_idx = Some(2);
+        gui.select_cluster_local(dev_cid.clone());
+        assert!(gui.orphan_selected_keys.is_empty());
+        assert_eq!(gui.snapshot_active_diff_idx, None);
+
+        // Even if a foreign-cluster key were injected, DeleteSelectedOrphans must ignore it.
+        gui.orphan_selected_keys.push(prod_orphan);
+        let del_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::DeleteSelectedOrphans {
+                confirmation_name: None,
+            },
+        );
+        assert!(del_cmds.is_empty());
+
+        // DR-10: StartWebServer strips auth_token from persisted config; ConfigureTeamSync clears secret edits.
+        let web_cfg = clustivo_types::WebServerConfig {
+            auth_token: Some(RedactedSecret::new(
+                "super-secret-bearer-token-123456".to_owned(),
+            )),
+            ..clustivo_types::WebServerConfig::default()
+        };
+        let web_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::StartWebServer(web_cfg));
+        assert!(gui.config.web_server.auth_token.is_none());
+        assert!(web_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::StartWebServer(cfg) if cfg.auth_token.is_some()
+        )));
+
+        gui.widgets.team_sync_passphrase_edit = rune::TextEdit::new("my-e2e-passphrase");
+        gui.widgets.team_sync_backend_secret_edit = rune::TextEdit::new("webdav-pw");
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::ConfigureTeamSync {
+                config: TeamSyncConfig::default(),
+                passphrase: Some(RedactedSecret::new("my-e2e-passphrase".to_owned())),
+                backend_secret: Some(RedactedSecret::new("webdav-pw".to_owned())),
+            },
+        );
+        assert!(gui.widgets.team_sync_passphrase_edit.text.is_empty());
+        assert!(gui.widgets.team_sync_backend_secret_edit.text.is_empty());
+
+        // DR-18: StartBlankManifest resets stale inspector fields; InsertYamlTemplate opens inspector & bumps rev.
+        gui.inspector.key = Some(ObjectKey {
+            cluster_id: dev_cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("default".to_owned()),
+            name: "stale-pod".to_owned(),
+            uid: ResourceUid::new("stale-uid"),
+        });
+        let _ = crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::StartBlankManifest);
+        assert!(gui.inspector.open);
+        assert!(gui.inspector.key.is_none());
+        assert!(gui.inspector.yaml_editing);
+        assert!(gui.inspector.yaml_draft.contains("kind: ConfigMap"));
+
+        gui.inspector.open = false;
+        let rev_before = gui.state_revision;
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::InsertYamlTemplate("apiVersion: v1\nkind: Service\n".to_owned()),
+        );
+        assert!(gui.inspector.open);
+        assert!(gui.state_revision > rev_before);
+
+        // DR-19: ApplyPodResize parses current TextEdit values without needing Preview re-click,
+        // and blocks when preview.supported == false.
+        let pod_key = ObjectKey {
+            cluster_id: dev_cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("default".to_owned()),
+            name: "api-0".to_owned(),
+            uid: ResourceUid::new("api-0-uid"),
+        };
+        let _ = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenPodResizeModal(pod_key),
+        );
+        gui.widgets.pod_resize_cpu_req_edit = rune::TextEdit::new("350m");
+        gui.widgets.pod_resize_mem_lim_edit = rune::TextEdit::new("768Mi");
+        let apply_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyPodResize);
+        assert!(apply_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::ResizePodInPlace { container_resizes, .. }
+                if container_resizes.first().and_then(|s| s.cpu_request.as_deref()) == Some("350m")
+                    && container_resizes.first().and_then(|s| s.memory_limit.as_deref()) == Some("768Mi")
+        )));
+
+        gui.pod_resize_modal.preview = Some(clustivo_types::PodResizePreview {
+            supported: false,
+            unsupported_reason: Some("K8s < 1.33".to_owned()),
+            ..Default::default()
+        });
+        let blocked_cmds =
+            crate::host::apply_action_local(&mut gui, &mut tx, GuiAction::ApplyPodResize);
+        assert!(blocked_cmds.is_empty());
+
+        // DR-20: SelectClusterWorkspace triggers hydration + workspace save.
+        gui.config.cluster_workspaces.push(ClusterWorkspaceDef {
+            id: "dev-ws".to_owned(),
+            name: "Dev WS".to_owned(),
+            cluster_ids: vec![dev_cid.clone()],
+            default_namespaces: vec!["payments".to_owned()],
+            color_hex: None,
+        });
+        let ws_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectClusterWorkspace(Some("dev-ws".to_owned())),
+        );
+        assert!(
+            ws_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::ConnectCluster { .. }))
+        );
+        assert!(
+            ws_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::SaveUiWorkspaceState { .. }))
+        );
+
+        // DR-38: Cluster-independent views hydrate when active_cluster is None; Error clears modal loading;
+        // dirty_yaml_guard is included in has_other_modal_open().
+        gui.active_cluster = None;
+        let sync_cmds = crate::host::apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetActiveView(ActiveView::TeamSync),
+        );
+        assert!(
+            sync_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::ListTeamSyncSpaces))
+        );
+
+        gui.global_search.loading = true;
+        gui.pod_resize_modal.loading = true;
+        gui.break_glass_modal.open = true;
+        gui.apply_core_event(CoreEvent::Error(AppError::validation("bad cluster name")));
+        assert!(!gui.global_search.loading);
+        assert!(!gui.pod_resize_modal.loading);
+        assert_eq!(
+            gui.break_glass_modal.error.as_deref(),
+            Some("bad cluster name")
+        );
+
+        gui.break_glass_modal.open = false;
+        gui.pod_resize_modal.open = false;
+        gui.inspector.dirty_yaml_guard = Some(DirtyYamlGuardAction::CloseInspector);
+        assert!(gui.has_other_modal_open());
     }
 }

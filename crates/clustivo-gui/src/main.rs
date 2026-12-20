@@ -230,7 +230,7 @@ fn init_tracing(
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"));
         let stderr_layer = SuppressBenignUpstreamLayer::new(
             tracing_subscriber::fmt::layer()
-                .with_writer(std::io::stderr)
+                .with_writer(ScrubbingLogWriter::new(std::io::stderr()))
                 .with_ansi(false),
         )
         .with_filter(env_filter);

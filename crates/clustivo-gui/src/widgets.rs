@@ -59,7 +59,11 @@ pub struct GuiWidgets {
     pub argo_sync_rev_edit: TextEdit,
     pub snapshot_label_edit: TextEdit,
     pub security_trivy_image_edit: TextEdit,
+    pub ai_endpoint_edit: TextEdit,
     pub ai_model_edit: TextEdit,
+    pub workspace_name_edit: TextEdit,
+    pub extra_kubeconfig_path_edit: TextEdit,
+    pub pvc_vac_edit: TextEdit,
     pub settings_prom_url_edit: TextEdit,
     pub settings_prom_org_edit: TextEdit,
     pub settings_proxy_url_edit: TextEdit,
@@ -111,7 +115,13 @@ pub struct GuiWidgets {
     pub promql_snippet_name_edit: TextEdit,
     pub team_sync_space_edit: TextEdit,
     pub team_sync_passphrase_edit: TextEdit,
+    pub team_sync_location_edit: TextEdit,
+    pub team_sync_extra_edit: TextEdit,
+    pub team_sync_backend_secret_edit: TextEdit,
+    pub falco_webhook_token_edit: TextEdit,
     pub templates_preview_path_edit: TextEdit,
+    pub templates_preview_values_file_edit: TextEdit,
+    pub templates_preview_set_edit: TextEdit,
     pub gitops_pr_repo_edit: TextEdit,
     pub gitops_pr_branch_edit: TextEdit,
     pub local_cluster_name_edit: TextEdit,
@@ -174,7 +184,11 @@ impl Default for GuiWidgets {
             argo_sync_rev_edit: TextEdit::new("HEAD"),
             snapshot_label_edit: TextEdit::new("pre-deploy"),
             security_trivy_image_edit: TextEdit::new(""),
+            ai_endpoint_edit: TextEdit::new(""),
             ai_model_edit: TextEdit::new(""),
+            workspace_name_edit: TextEdit::new(""),
+            extra_kubeconfig_path_edit: TextEdit::new(""),
+            pvc_vac_edit: TextEdit::new(""),
             settings_prom_url_edit: TextEdit::new("https://prometheus.internal:9090"),
             settings_prom_org_edit: TextEdit::new("tenant-prod"),
             settings_proxy_url_edit: TextEdit::new("socks5://127.0.0.1:1080"),
@@ -226,7 +240,13 @@ impl Default for GuiWidgets {
             promql_snippet_name_edit: TextEdit::new(""),
             team_sync_space_edit: TextEdit::new("team-default"),
             team_sync_passphrase_edit: TextEdit::new(""),
+            team_sync_location_edit: TextEdit::new(""),
+            team_sync_extra_edit: TextEdit::new(""),
+            team_sync_backend_secret_edit: TextEdit::new(""),
+            falco_webhook_token_edit: TextEdit::new(""),
             templates_preview_path_edit: TextEdit::new("./k8s"),
+            templates_preview_values_file_edit: TextEdit::new(""),
+            templates_preview_set_edit: TextEdit::new(""),
             gitops_pr_repo_edit: TextEdit::new("."),
             gitops_pr_branch_edit: TextEdit::new("clustivo/optimize"),
             local_cluster_name_edit: TextEdit::new("dev-local"),
@@ -244,5 +264,7 @@ impl Drop for GuiWidgets {
         self.secret_new_val_edit.text.zeroize();
         self.settings_proxy_password_edit.text.zeroize();
         self.team_sync_passphrase_edit.text.zeroize();
+        self.team_sync_backend_secret_edit.text.zeroize();
+        self.falco_webhook_token_edit.text.zeroize();
     }
 }

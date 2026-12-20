@@ -384,25 +384,53 @@ impl RuneAppState {
     /// `CoreBackend::shutdown()` (3 s timeout) so privileged debug pods, SSH tunnels, local PTYs,
     /// ephemeral kubeconfigs, MCP listeners, and SQLite WAL checkpoints complete cleanly (`CONC-06`).
     pub fn shutdown_blocking(&mut self) {
+        self.shutdown_blocking_inner(false);
+    }
+
+    fn shutdown_blocking_inner(&mut self, force_stop_daemon: bool) {
         if self.shutdown_done {
             return;
         }
         self.shutdown_done = true;
         self.tasks.cancel_all();
+        self.pending_hydration_watches.clear();
+        self.pending_table_watches.clear();
         let backend = Arc::clone(self.tasks.backend());
         let rt = self.tasks.rt_handle().clone();
         let cfg = self.gui.config.clone();
         let quitting_for_update = self.gui.quitting_for_update;
+        let paths = backend.paths();
+        let endpoint = backend
+            .daemon_control()
+            .map(|c| c.daemon_endpoint())
+            .or_else(|| clustivo_core::daemon::resolve_daemon_endpoint(&paths).ok());
         rt.block_on(async move {
-            if !quitting_for_update && let Some(ctrl) = backend.daemon_control() {
-                let _ = clustivo_core::daemon::shutdown_daemon_if_idle_on_gui_quit(
-                    ctrl,
-                    &cfg,
-                    Duration::from_millis(1_500),
-                )
-                .await;
+            if force_stop_daemon {
+                // DR-06: Shut down client backend first (marking explicit shutdown so no
+                // background task can auto-respawn the daemon), then run one bounded teardown.
+                drop(tokio::time::timeout(Duration::from_secs(3), backend.shutdown()).await);
+                if let Some(ep) = endpoint {
+                    drop(
+                        tokio::time::timeout(
+                            Duration::from_secs(3),
+                            clustivo_core::daemon::prepare_daemon_for_self_update_endpoint(
+                                &ep, true,
+                            ),
+                        )
+                        .await,
+                    );
+                }
+            } else {
+                if !quitting_for_update && let Some(ctrl) = backend.daemon_control() {
+                    let _ = clustivo_core::daemon::shutdown_daemon_if_idle_on_gui_quit(
+                        ctrl,
+                        &cfg,
+                        Duration::from_millis(1_500),
+                    )
+                    .await;
+                }
+                drop(tokio::time::timeout(Duration::from_secs(3), backend.shutdown()).await);
             }
-            drop(tokio::time::timeout(Duration::from_secs(3), backend.shutdown()).await);
         });
     }
 
@@ -1307,18 +1335,8 @@ fn apply_action_local_inner(
                 gui.inspector.dirty_yaml_guard = Some(DirtyYamlGuardAction::CloseInspector);
                 gui.bump_revision();
             } else {
-                gui.inspector.zeroize_sensitive();
-                {
-                    use zeroize::Zeroize;
-                    gui.widgets.secret_edit_scratch.zeroize();
-                    gui.widgets.secret_new_val_edit.text.zeroize();
-                    gui.widgets.secret_new_val_edit = rune::TextEdit::new("");
-                }
-                gui.inspector.yaml_editing = false;
+                reset_inspector_transient_fields(gui);
                 gui.inspector.open = false;
-                gui.inspector.dirty_yaml_guard = None;
-                gui.pending_apply_yaml_key = None;
-                gui.pending_ego_map_key = None;
                 gui.widgets.inspector_pane.set_open(false);
                 gui.bump_revision();
             }
@@ -3073,17 +3091,23 @@ fn apply_action_local_inner(
                     "YAML template insertion is disabled in Read-Only mode",
                 );
             } else {
+                if !gui.inspector.open {
+                    reset_inspector_transient_fields(gui);
+                }
+                gui.inspector.open = true;
                 gui.inspector.yaml_editing = true;
                 gui.inspector.yaml_draft = yaml.clone();
                 gui.widgets.yaml_editor_edit = rune::TextEdit::new(yaml);
                 gui.inspector.templates_open = false;
                 gui.inspector.tab = InspectorTab::Yaml;
+                gui.widgets.inspector_pane.set_open(true);
                 gui.push_toast(
                     GuiToastLevel::Info,
                     "YAML Template",
                     "Inserted template into YAML editor (click Dry-Run Diff before Apply)",
                 );
             }
+            gui.bump_revision();
         }
         GuiAction::ToggleSecretEditMode => {
             let cid = gui.inspector.key.as_ref().map(|k| &k.cluster_id);
@@ -4560,11 +4584,13 @@ fn apply_action_local_inner(
             if let (Some(left_id), Some(right_id)) =
                 (gui.snapshot_left_id.clone(), gui.snapshot_right_id.clone())
             {
+                gui.snapshot_active_diff_idx = None;
                 cmds.push((
                     TaskSlot::Snapshots,
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::DiffConfigSnapshots { left_id, right_id },
                 ));
+                gui.bump_revision();
             }
         }
         GuiAction::SetSettingsSubTab(tab) => {
@@ -6071,11 +6097,6 @@ fn apply_action_local_inner(
                 SpawnPolicy::AlwaysRun,
                 CoreCommand::StopDaemon,
             ));
-            gui.push_toast(
-                GuiToastLevel::Info,
-                tr(gui.config.language, "daemon.card_title"),
-                tr(gui.config.language, "daemon.toast.stopped"),
-            );
             gui.bump_revision();
         }
         GuiAction::RestartDaemon => {
@@ -6087,11 +6108,8 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::QuitAllAndStopDaemon => {
-            cmds.push((
-                TaskSlot::DaemonControl,
-                SpawnPolicy::AlwaysRun,
-                CoreCommand::StopDaemon,
-            ));
+            // DR-06: Do not race an async StopDaemon against shutdown_blocking_inner(true).
+            gui.quitting_for_update = true;
             gui.bump_revision();
         }
         GuiAction::ToggleDaemonEnabled => {
@@ -6166,17 +6184,25 @@ fn apply_action_local_inner(
                         "SafetyGuard",
                         tr(gui.config.language, "safety.read_only_blocked"),
                     );
-                } else if !gui.orphan_selected_keys.is_empty() {
-                    let keys = gui.orphan_selected_keys.clone();
-                    cmds.push((
-                        TaskSlot::OrphanDelete,
-                        SpawnPolicy::AlwaysRun,
-                        CoreCommand::DeleteOrphanedResources {
-                            cluster_id: cid,
-                            keys,
-                            confirmation_name,
-                        },
-                    ));
+                } else {
+                    // DR-01: Strictly filter selected orphan keys to the active cluster.
+                    let keys: Vec<_> = gui
+                        .orphan_selected_keys
+                        .iter()
+                        .filter(|k| k.cluster_id == cid)
+                        .cloned()
+                        .collect();
+                    if !keys.is_empty() {
+                        cmds.push((
+                            TaskSlot::OrphanDelete,
+                            SpawnPolicy::AlwaysRun,
+                            CoreCommand::DeleteOrphanedResources {
+                                cluster_id: cid,
+                                keys,
+                                confirmation_name,
+                            },
+                        ));
+                    }
                 }
             }
         }
@@ -6256,32 +6282,15 @@ fn apply_action_local_inner(
         }
         GuiAction::PreviewPodResize => {
             if let Some(key) = gui.pod_resize_modal.key.clone() {
-                let container_name = gui
-                    .pod_resize_modal
-                    .container_resizes
-                    .first()
-                    .map(|c| c.container_name.clone())
-                    .unwrap_or_else(|| "main".to_owned());
-                let opt = |s: &str| {
-                    let t = s.trim();
-                    (!t.is_empty()).then(|| t.to_owned())
-                };
-                let spec = PodContainerResizeSpec {
-                    container_name,
-                    cpu_request: opt(&gui.widgets.pod_resize_cpu_req_edit.text),
-                    cpu_limit: opt(&gui.widgets.pod_resize_cpu_lim_edit.text),
-                    memory_request: opt(&gui.widgets.pod_resize_mem_req_edit.text),
-                    memory_limit: opt(&gui.widgets.pod_resize_mem_lim_edit.text),
-                    ..Default::default()
-                };
-                gui.pod_resize_modal.container_resizes = vec![spec.clone()];
+                let specs = parse_pod_resize_specs(gui);
+                gui.pod_resize_modal.container_resizes = specs.clone();
                 gui.pod_resize_modal.loading = true;
                 cmds.push((
                     TaskSlot::PodResizePreview,
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::PreviewResizePodInPlace {
                         key,
-                        container_resizes: vec![spec],
+                        container_resizes: specs,
                     },
                 ));
                 gui.bump_revision();
@@ -6295,7 +6304,21 @@ fn apply_action_local_inner(
                         "SafetyGuard",
                         tr(gui.config.language, "safety.read_only_blocked"),
                     );
+                } else if gui
+                    .pod_resize_modal
+                    .preview
+                    .as_ref()
+                    .is_some_and(|p| !p.supported)
+                {
+                    gui.push_toast(
+                        GuiToastLevel::Warn,
+                        tr(gui.config.language, "resize.dialog_title"),
+                        tr(gui.config.language, "resize.unsupported"),
+                    );
                 } else {
+                    // DR-19: Always parse current widget edits via shared helper.
+                    let specs = parse_pod_resize_specs(gui);
+                    gui.pod_resize_modal.container_resizes = specs.clone();
                     let confirm = {
                         let t = gui.widgets.pod_resize_confirm_edit.text.trim();
                         (!t.is_empty()).then(|| t.to_owned())
@@ -6306,7 +6329,7 @@ fn apply_action_local_inner(
                         SpawnPolicy::AlwaysRun,
                         CoreCommand::ResizePodInPlace {
                             key,
-                            container_resizes: gui.pod_resize_modal.container_resizes.clone(),
+                            container_resizes: specs,
                             confirmation_name: confirm,
                         },
                     ));
@@ -6388,6 +6411,7 @@ fn apply_action_local_inner(
         }
         GuiAction::SelectClusterWorkspace(ws_id) => {
             gui.active_workspace_id = ws_id.clone();
+            let mut hydrated_clusters: Vec<ClusterId> = Vec::new();
             if let Some(id) = ws_id
                 && let Some(ws) = gui
                     .config
@@ -6398,7 +6422,8 @@ fn apply_action_local_inner(
             {
                 if let Some(first) = ws.cluster_ids.first().cloned() {
                     gui.select_cluster_local(first);
-                    gui.selected_clusters = ws.cluster_ids;
+                    gui.selected_clusters = ws.cluster_ids.clone();
+                    hydrated_clusters = ws.cluster_ids;
                 }
                 if ws.default_namespaces.len() == 1 {
                     gui.set_namespace_scope(clustivo_types::NamespaceScope::Named(
@@ -6410,6 +6435,16 @@ fn apply_action_local_inner(
                     ));
                 }
             }
+            // DR-20: Hydrate newly selected workspace clusters, refresh active view, and persist state.
+            let ns = gui.selected_single_namespace();
+            for cid in hydrated_clusters {
+                let already_connected = gui.clusters.get(&cid).is_some_and(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                });
+                enqueue_cluster_hydration_cmds(&cid, &ns, !already_connected, &mut cmds);
+            }
+            enqueue_view_refresh(gui, &mut cmds);
+            enqueue_save_workspace_state(gui, &mut cmds);
             gui.bump_revision();
         }
         GuiAction::OpenGlobalSearch => {
@@ -6510,6 +6545,14 @@ fn apply_action_local_inner(
             backend_secret,
         } => {
             gui.config.team_sync = config.clone();
+            // DR-10: Immediately zeroize & clear plaintext passphrase/credential widgets.
+            {
+                use zeroize::Zeroize;
+                gui.widgets.team_sync_passphrase_edit.text.zeroize();
+                gui.widgets.team_sync_passphrase_edit = rune::TextEdit::new("");
+                gui.widgets.team_sync_backend_secret_edit.text.zeroize();
+                gui.widgets.team_sync_backend_secret_edit = rune::TextEdit::new("");
+            }
             cmds.push((
                 TaskSlot::TeamSync,
                 SpawnPolicy::ReplacePrevious,
@@ -6569,7 +6612,11 @@ fn apply_action_local_inner(
             ));
         }
         GuiAction::StartWebServer(cfg) => {
-            gui.config.web_server = cfg.clone();
+            // DR-10: Never retain plaintext `auth_token` inside `gui.config.web_server`
+            // so subsequent `SaveConfig` calls cannot write bearer tokens to `config.toml`.
+            let mut persisted_cfg = cfg.clone();
+            persisted_cfg.auth_token = None;
+            gui.config.web_server = persisted_cfg;
             cmds.push((
                 TaskSlot::WebServer,
                 SpawnPolicy::ReplacePrevious,
@@ -6802,6 +6849,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::StartFalcoWebhookReceiver { port, auth_token } => {
+            {
+                use zeroize::Zeroize;
+                gui.widgets.falco_webhook_token_edit.text.zeroize();
+                gui.widgets.falco_webhook_token_edit = rune::TextEdit::new("");
+            }
             cmds.push((
                 TaskSlot::FalcoWebhook,
                 SpawnPolicy::ReplacePrevious,
@@ -6922,16 +6974,8 @@ fn apply_action_local_inner(
                 gui.inspector.yaml_draft = gui.inspector.yaml.clone();
                 match pending {
                     DirtyYamlGuardAction::CloseInspector => {
-                        gui.inspector.zeroize_sensitive();
-                        {
-                            use zeroize::Zeroize;
-                            gui.widgets.secret_edit_scratch.zeroize();
-                            gui.widgets.secret_new_val_edit.text.zeroize();
-                            gui.widgets.secret_new_val_edit = rune::TextEdit::new("");
-                        }
+                        reset_inspector_transient_fields(gui);
                         gui.inspector.open = false;
-                        gui.pending_apply_yaml_key = None;
-                        gui.pending_ego_map_key = None;
                         gui.widgets.inspector_pane.set_open(false);
                     }
                     DirtyYamlGuardAction::SwitchKey { key, tab } => {
@@ -7101,10 +7145,7 @@ fn apply_action_local_inner(
         }
         GuiAction::StartBlankManifest => {
             gui.new_manifest_open = false;
-            let cid = gui
-                .active_cluster
-                .clone()
-                .unwrap_or_else(|| ClusterId::from("default"));
+            reset_inspector_transient_fields(gui);
             let ns = gui
                 .selected_single_namespace()
                 .unwrap_or_else(|| "default".to_owned());
@@ -7115,13 +7156,21 @@ fn apply_action_local_inner(
             gui.inspector.tab = InspectorTab::Yaml;
             gui.inspector.yaml = String::new();
             gui.inspector.yaml_draft = blank.clone();
-            gui.inspector.yaml_editing = !gui.is_read_only(Some(&cid));
+            gui.inspector.yaml_editing = !gui.is_read_only(gui.active_cluster.as_ref());
             gui.widgets.yaml_editor_edit = rune::TextEdit::new(blank);
             gui.widgets.inspector_pane.set_open(true);
             gui.bump_revision();
         }
         GuiAction::ToggleTrayOverlay => {
             gui.tray_overlay_visible = !gui.tray_overlay_visible;
+            gui.bump_revision();
+        }
+        GuiAction::ReloadKubeconfigs => {
+            cmds.push((
+                TaskSlot::CatalogWatch,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ReloadKubeconfigs,
+            ));
             gui.bump_revision();
         }
     }
@@ -7149,22 +7198,77 @@ fn enqueue_save_workspace_state(
 }
 
 #[cfg(feature = "rune-ui")]
-fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>) {
-    if gui.active_view == ActiveView::ErrorLogs {
-        cmds.push((
-            TaskSlot::ErrorLogs,
-            SpawnPolicy::ReplacePrevious,
-            CoreCommand::ListAppErrorLogs {
-                filter: gui.current_error_log_filter(),
-            },
-        ));
-        return;
+fn reset_inspector_transient_fields(gui: &mut GuiState) {
+    gui.inspector.zeroize_sensitive();
+    {
+        use zeroize::Zeroize;
+        gui.widgets.secret_edit_scratch.zeroize();
+        gui.widgets.secret_new_val_edit.text.zeroize();
+        gui.widgets.secret_new_val_edit = rune::TextEdit::new("");
     }
-    let Some(cid) = gui.active_cluster.clone() else {
-        return;
+    gui.inspector.key = None;
+    gui.inspector.yaml.clear();
+    gui.inspector.yaml_draft.clear();
+    gui.inspector.yaml_editing = false;
+    gui.inspector.yaml_validation_error = None;
+    gui.inspector.raw_json = None;
+    gui.inspector.triage = None;
+    gui.inspector.used_by.clear();
+    gui.inspector.dry_run_ok = None;
+    gui.inspector.dry_run_warnings.clear();
+    gui.inspector.dry_run_error = None;
+    gui.inspector.blame_report = None;
+    gui.inspector.blame_enabled = false;
+    gui.inspector.blame_manager_filter = None;
+    gui.inspector.conflict_merge = None;
+    gui.inspector.dirty_yaml_guard = None;
+    gui.inspector.startup_waterfall = None;
+    gui.inspector.ego_graph = None;
+    gui.inspector.diff_left.clear();
+    gui.inspector.diff_right.clear();
+    gui.inspector.sa_kubeconfig_yaml = None;
+    gui.inspector.secret_edit_mode = false;
+    gui.inspector.secret_rows.clear();
+    gui.pending_apply_yaml_key = None;
+    gui.pending_ego_map_key = None;
+}
+
+#[cfg(feature = "rune-ui")]
+fn parse_pod_resize_specs(gui: &GuiState) -> Vec<PodContainerResizeSpec> {
+    let container_name = gui
+        .pod_resize_modal
+        .container_resizes
+        .first()
+        .map(|c| c.container_name.clone())
+        .unwrap_or_else(|| "main".to_owned());
+    let opt = |s: &str| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
     };
-    let ns = gui.selected_single_namespace();
+    vec![PodContainerResizeSpec {
+        container_name,
+        cpu_request: opt(&gui.widgets.pod_resize_cpu_req_edit.text),
+        cpu_limit: opt(&gui.widgets.pod_resize_cpu_lim_edit.text),
+        memory_request: opt(&gui.widgets.pod_resize_mem_req_edit.text),
+        memory_limit: opt(&gui.widgets.pod_resize_mem_lim_edit.text),
+        ..Default::default()
+    }]
+}
+
+#[cfg(feature = "rune-ui")]
+fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, CoreCommand)>) {
+    // DR-38: Cluster-independent views hydrate cleanly even when no cluster is active yet.
     match gui.active_view {
+        ActiveView::ErrorLogs => {
+            cmds.push((
+                TaskSlot::ErrorLogs,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListAppErrorLogs {
+                    filter: gui.current_error_log_filter(),
+                },
+            ));
+            return;
+        }
         ActiveView::Catalog => {
             // Same `(TaskSlot::CatalogMeta, ReplacePrevious)` so `dispatch_live` runs both in a
             // single sequential batch without clobbering (`CONC-03`).
@@ -7178,7 +7282,56 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::ListAppProjects,
             ));
+            return;
         }
+        ActiveView::TeamSync => {
+            cmds.push((
+                TaskSlot::TeamSync,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::ListTeamSyncSpaces,
+            ));
+            return;
+        }
+        ActiveView::AiPanel => {
+            cmds.push((
+                TaskSlot::AiSession,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::ListAiAgents,
+            ));
+            return;
+        }
+        ActiveView::LocalClusters => {
+            cmds.push((
+                TaskSlot::LocalClusters,
+                SpawnPolicy::IgnoreIfRunning,
+                CoreCommand::ProbeLocalClusterProviders,
+            ));
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::ClusterApi,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectClusterApi {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+            return;
+        }
+        _ => {}
+    }
+    let Some(cid) = gui.active_cluster.clone() else {
+        return;
+    };
+    let ns = gui.selected_single_namespace();
+    match gui.active_view {
+        ActiveView::Catalog
+        | ActiveView::TeamSync
+        | ActiveView::LocalClusters
+        | ActiveView::AiPanel
+        | ActiveView::ErrorLogs
+        | ActiveView::Settings
+        | ActiveView::TemplatesPreview => {}
         ActiveView::Fleet => {
             cmds.push((
                 TaskSlot::CatalogMeta,
@@ -7467,37 +7620,6 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 },
             ));
         }
-        ActiveView::TemplatesPreview => {}
-        ActiveView::TeamSync => {
-            cmds.push((
-                TaskSlot::TeamSync,
-                SpawnPolicy::IgnoreIfRunning,
-                CoreCommand::ListTeamSyncSpaces,
-            ));
-        }
-        ActiveView::LocalClusters => {
-            cmds.push((
-                TaskSlot::LocalClusters,
-                SpawnPolicy::IgnoreIfRunning,
-                CoreCommand::ProbeLocalClusterProviders,
-            ));
-            cmds.push((
-                TaskSlot::ClusterApi,
-                SpawnPolicy::ReplacePrevious,
-                CoreCommand::InspectClusterApi {
-                    cluster_id: cid,
-                    namespace: ns,
-                },
-            ));
-        }
-        ActiveView::AiPanel => {
-            cmds.push((
-                TaskSlot::AiSession,
-                SpawnPolicy::IgnoreIfRunning,
-                CoreCommand::ListAiAgents,
-            ));
-        }
-        ActiveView::ErrorLogs | ActiveView::Settings => {}
     }
 }
 
@@ -7568,6 +7690,14 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
     let mut pending_os_io: Vec<PendingOsIo> = Vec::new();
     let cmds = apply_action_local_inner(&mut state.gui, tx, action, Some(&mut pending_os_io));
 
+    // F-19 / DR-06: Explicit "Quit All & Stop Daemon" cancels active tasks, shuts down the client
+    // backend (marking explicit shutdown), and runs a single bounded daemon teardown before exit.
+    if is_quit_all_stop_daemon {
+        state.shutdown_blocking_inner(true);
+        tx.quit();
+        return;
+    }
+
     if is_toggle_tray && let Some(ov) = &state.tray_overlay {
         if state.gui.tray_overlay_visible {
             ov.show();
@@ -7589,22 +7719,18 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
     for (slot, policy, cmd) in cmds {
         match &cmd {
             CoreCommand::ApplyStagedUpdate => {
-                // F-19.5 CRITICAL: Always stop any running User-Space Daemon BEFORE launching
-                // the self-update trampoline to prevent Windows ERROR_SHARING_VIOLATION (os error 32).
-                let paths = state.tasks.backend().paths();
-                let endpoint = state
-                    .tasks
-                    .backend()
-                    .daemon_control()
-                    .map(|c| c.daemon_endpoint())
-                    .or_else(|| clustivo_core::daemon::resolve_daemon_endpoint(&paths).ok());
-                if let Some(ep) = endpoint {
-                    let rt = state.tasks.rt_handle().clone();
-                    drop(rt.block_on(tokio::time::timeout(
-                        Duration::from_secs(4),
-                        clustivo_core::daemon::prepare_daemon_for_self_update_endpoint(&ep, true),
-                    )));
-                }
+                // DR-06: Cancel all active GUI tasks first so no background watch/stream can
+                // auto-respawn the daemon while backend `ApplyStagedUpdate` performs async
+                // daemon teardown and launches the update trampoline.
+                state.tasks.cancel_all();
+                state.pending_hydration_watches.clear();
+                state.pending_table_watches.clear();
+            }
+            CoreCommand::StopRuntimeSecurityStream { .. } => {
+                state.tasks.cancel_slot(&TaskSlot::RuntimeSecurityStream);
+            }
+            CoreCommand::StopHubbleFlowStream { .. } => {
+                state.tasks.cancel_slot(&TaskSlot::HubbleFlows);
             }
             CoreCommand::TerminalInput { session_id, data } => {
                 state
@@ -7666,26 +7792,6 @@ pub fn dispatch_live(state: &mut RuneAppState, tx: &mut Tx, action: GuiAction) {
     }
     state.gui.active_task_count = state.tasks.active_count();
     state.sync_tray_overlay();
-
-    // F-19: Explicit "Quit All & Stop Daemon" stops the background daemon and exits cleanly.
-    if is_quit_all_stop_daemon {
-        let paths = state.tasks.backend().paths();
-        let endpoint = state
-            .tasks
-            .backend()
-            .daemon_control()
-            .map(|c| c.daemon_endpoint())
-            .or_else(|| clustivo_core::daemon::resolve_daemon_endpoint(&paths).ok());
-        if let Some(ep) = endpoint {
-            let rt = state.tasks.rt_handle().clone();
-            drop(rt.block_on(tokio::time::timeout(
-                Duration::from_secs(3),
-                clustivo_core::daemon::prepare_daemon_for_self_update_endpoint(&ep, true),
-            )));
-        }
-        state.shutdown_blocking();
-        tx.quit();
-    }
 }
 
 /// Encodes a [`KeyEvent`] into VT100/xterm raw TTY bytes honoring `VtGridSnapshot.{bracketed_paste, app_cursor}`

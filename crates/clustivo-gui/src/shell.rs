@@ -1543,7 +1543,9 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                         text(tr(lang, "shell.select_namespace"))
                             .font(theme.ty_section)
                             .color(k.c.text_base)
+                            .truncate()
                             .grow(1.0)
+                            .shrink()
                             .min_w(0.0),
                     )
                     .child(
@@ -1903,13 +1905,12 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             (ActiveView::Timeline, tr(lang, "nav.timeline")),
             (ActiveView::PromQl, tr(lang, "nav.promql")),
             (ActiveView::XRay, tr(lang, "nav.xray")),
-            (ActiveView::PvcDisk, tr(lang, "dfpv.nav")),
-            (ActiveView::Orphans, tr(lang, "orphans.nav")),
+            (ActiveView::PvcDisk, tr(lang, "nav.volume_usage")),
+            (ActiveView::Orphans, tr(lang, "nav.orphans")),
             (ActiveView::TeamSync, tr(lang, "nav.team_sync")),
             (ActiveView::Catalog, tr(lang, "nav.catalog")),
             (ActiveView::Fleet, tr(lang, "nav.fleet")),
             (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
-            (ActiveView::ErrorLogs, tr(lang, "nav.error_logs")),
         ]
     } else {
         vec![
@@ -1929,14 +1930,14 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             ),
             (ActiveView::PromQl, tr(lang, "nav.promql")),
             (ActiveView::Sanitizer, tr(lang, "nav.sanitizer")),
-            (ActiveView::Orphans, tr(lang, "orphans.nav")),
-            (ActiveView::PolicyReports, tr(lang, "policy_reports.nav")),
-            (ActiveView::AttackPaths, tr(lang, "attack_paths.nav")),
+            (ActiveView::Orphans, tr(lang, "nav.orphans")),
+            (ActiveView::PolicyReports, tr(lang, "nav.policy_reports")),
+            (ActiveView::AttackPaths, tr(lang, "nav.attack_paths")),
             (ActiveView::RuntimeSecurity, tr(lang, "nav.runtime_sec")),
             (ActiveView::Upgrade, tr(lang, "nav.upgrade")),
             (ActiveView::Security, tr(lang, "nav.security")),
             (ActiveView::Capacity, tr(lang, "nav.capacity")),
-            (ActiveView::PvcDisk, tr(lang, "dfpv.nav")),
+            (ActiveView::PvcDisk, tr(lang, "nav.volume_usage")),
             (ActiveView::GitOpsPr, tr(lang, "nav.gitops_pr")),
             (ActiveView::Rbac, tr(lang, "nav.rbac")),
             (ActiveView::Reachability, tr(lang, "nav.reachability")),
@@ -1944,7 +1945,6 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             (ActiveView::LocalClusters, tr(lang, "nav.local_clusters")),
             (ActiveView::TeamSync, tr(lang, "nav.team_sync")),
             (ActiveView::AiPanel, tr(lang, "nav.ai_agent")),
-            (ActiveView::ErrorLogs, tr(lang, "nav.error_logs")),
         ]
     };
     let mut insight_col = col().w_full().min_w(0.0).gap(2.0);
@@ -2123,17 +2123,51 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         nav = nav.child(crd_tree);
     }
 
+    // DR-39: Pin Error Logs & Diagnostics in a compact fixed footer at the bottom of the sidebar
+    // so `nav-view-ErrorLogs` and its unread badge stay visible inside both `1280x800` and `960x620`
+    // viewports regardless of Operator/Developer sidebar list length.
+    let error_logs_footer = col()
+        .key("sidebar-error-logs-footer")
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(4.0)
+        .child(h_divider(k.c.border_weak))
+        .child(sidebar_nav_item_with_danger(
+            "nav-view-ErrorLogs",
+            tr(lang, "nav.error_logs"),
+            None,
+            (gui.unread_error_count > 0).then_some(gui.unread_error_count),
+            gui.active_view == ActiveView::ErrorLogs,
+            gui.workspace_tabs
+                .iter()
+                .any(|t| t.view == ActiveView::ErrorLogs),
+            theme,
+            move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ErrorLogs));
+            },
+        ));
+
     col()
         .w_full()
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .fill(k.c.bg_deep)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(nav)
-        .scroll_bar(k)
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(nav)
+                .scroll_bar(k),
+        )
+        .child(error_logs_footer)
 }
 
 fn sidebar_group_header(label: &str, theme: &ClustivoTheme) -> El {
@@ -2422,7 +2456,10 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(
             text(tr(lang, "audit.history_title"))
                 .font(theme.ty_section)
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(chip_pill("SQLite WAL", theme))
         .child(spacer())
@@ -2475,6 +2512,8 @@ fn render_audit_dock<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .w_full()
                     .min_w(0.0)
                     .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
                     .center_y()
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(
@@ -2607,6 +2646,8 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .px(10.0)
         .py(2.0)
         .gap(6.0)
+        .flex_wrap()
+        .shrink()
         .center_y()
         .clip_soft(0.0)
         .fill(k.c.bg_deep)
@@ -2751,6 +2792,8 @@ fn localized_kind_nav_label(lang: Language, rk: &ResourceKindRef) -> &str {
         "Job" => tr(lang, "nav.jobs"),
         "Service" => tr(lang, "nav.services"),
         "Ingress" => tr(lang, "nav.ingresses"),
+        "VolumeAttributesClass" => tr(lang, "nav.volume_attributes_classes"),
+        "ServiceCIDR" => tr(lang, "nav.service_cidrs"),
         _ => &rk.kind,
     }
 }
@@ -2775,7 +2818,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
             col()
                 .key("dirty-yaml-guard-modal")
                 .role("dialog")
-                .label("Unsaved YAML Edits")
+                .label(tr(lang, "inspector.unsaved_yaml_title"))
                 .w(420.0)
                 .max_w(520.0)
                 .padding(14.0)
@@ -2784,7 +2827,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .fill(k.c.layer_01)
                 .border(1.5, theme.k8s.pending.fg)
                 .child(
-                    text("Unsaved YAML Edits")
+                    text(tr(lang, "inspector.unsaved_yaml_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
                         .wrap()
@@ -2792,7 +2835,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                         .min_w(0.0),
                 )
                 .child(
-                    text("You have unsaved YAML draft changes. Discard them or keep editing?")
+                    text(tr(lang, "inspector.unsaved_yaml_prompt"))
                         .font(k.ty.small)
                         .color(k.c.text_muted)
                         .wrap()
@@ -2893,10 +2936,12 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                         .w_full()
                         .center_y()
                         .child(
-                            text("New Kubernetes Manifest")
+                            text(tr(lang, "inspector.new_manifest_title"))
                                 .font(theme.ty_section)
                                 .color(k.c.text_base)
+                                .truncate()
                                 .grow(1.0)
+                                .shrink()
                                 .min_w(0.0),
                         )
                         .child(
@@ -3021,7 +3066,9 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                             text(tr(lang, "global_search.title"))
                                 .font(theme.ty_section)
                                 .color(k.c.text_base)
+                                .truncate()
                                 .grow(1.0)
+                                .shrink()
                                 .min_w(0.0),
                         )
                         .child(chip_pill(tr(lang, "global_search.shortcut"), theme))
@@ -3108,68 +3155,87 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
             .key("break-glass-reason-input")
             .w_full();
 
-        let dialog = k.elevate(
-            col()
-                .key("break-glass-modal")
-                .role("dialog")
-                .label(tr(lang, "break_glass.dialog_title"))
-                .w(460.0)
-                .max_h(480.0)
-                .padding(14.0)
-                .gap(8.0)
-                .radius(10.0)
-                .fill(k.c.layer_01)
-                .border(1.5, theme.k8s.prod_lock.fg)
-                .child(
-                    text(tr(lang, "break_glass.dialog_title"))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(format!(
-                        "{}: {}",
-                        tr(lang, "break_glass.type_cluster_hint"),
-                        gui.break_glass_modal.cluster_name
-                    ))
-                    .font(k.ty.small)
+        let mut bg_dialog_col = col()
+            .key("break-glass-modal")
+            .role("dialog")
+            .label(tr(lang, "break_glass.dialog_title"))
+            .w(460.0)
+            .max_h(480.0)
+            .padding(14.0)
+            .gap(8.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.5, theme.k8s.prod_lock.fg)
+            .child(
+                text(tr(lang, "break_glass.dialog_title"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                text(format!(
+                    "{}: {}",
+                    tr(lang, "break_glass.type_cluster_hint"),
+                    gui.break_glass_modal.cluster_name
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+            )
+            .child(confirm_input)
+            .child(
+                text(tr(lang, "break_glass.duration"))
+                    .font(k.ty.small_medium)
                     .color(k.c.text_muted)
                     .wrap()
                     .w_full()
                     .min_w(0.0),
-                )
-                .child(confirm_input)
-                .child(dur_row)
-                .child(reason_input)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .min_w(0.0)
-                        .child(spacer())
-                        .child(
-                            Button::new(tr(lang, "action.close"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::CloseBreakGlassModal);
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(tr(lang, "break_glass.unlock_btn"))
-                                .variant(ButtonVariant::Danger)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::SubmitBreakGlassUnlock);
-                                })
-                                .build(k),
-                        ),
-                ),
+            )
+            .child(dur_row)
+            .child(reason_input);
+        if let Some(err) = &gui.break_glass_modal.error {
+            bg_dialog_col = bg_dialog_col.child(
+                text(err.clone())
+                    .key("break-glass-error-banner")
+                    .font(k.ty.small_medium)
+                    .color(theme.k8s.failed.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        let dialog = k.elevate(
+            bg_dialog_col.child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(spacer())
+                    .child(
+                        Button::new(tr(lang, "action.close"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::CloseBreakGlassModal);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "break_glass.unlock_btn"))
+                            .variant(ButtonVariant::Danger)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::SubmitBreakGlassUnlock);
+                            })
+                            .build(k),
+                    ),
+            ),
             &k.elevation.overlay,
         );
         layer.push(
@@ -3202,32 +3268,46 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
             .as_ref()
             .map(|k| k.name.clone())
             .unwrap_or_default();
+        let pod_ro = gui.is_read_only(
+            gui.pod_resize_modal
+                .key
+                .as_ref()
+                .map(|k| &k.cluster_id)
+                .or(gui.active_cluster.as_ref()),
+        );
+        let resize_unsupported = gui
+            .pod_resize_modal
+            .preview
+            .as_ref()
+            .is_some_and(|p| !p.supported);
+        let apply_disabled = pod_ro || resize_unsupported || gui.pod_resize_modal.loading;
+
         let cpu_req = TextInput::new(&gui.widgets.pod_resize_cpu_req_edit)
-            .placeholder("CPU request (e.g. 200m)")
-            .label("CPU Request")
+            .placeholder("200m")
+            .label(tr(lang, "resize.cpu_request"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_cpu_req_edit)
             .build(k)
             .w_full();
         let cpu_lim = TextInput::new(&gui.widgets.pod_resize_cpu_lim_edit)
-            .placeholder("CPU limit (e.g. 500m)")
-            .label("CPU Limit")
+            .placeholder("500m")
+            .label(tr(lang, "resize.cpu_limit"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_cpu_lim_edit)
             .build(k)
             .w_full();
         let mem_req = TextInput::new(&gui.widgets.pod_resize_mem_req_edit)
-            .placeholder("Memory request (e.g. 256Mi)")
-            .label("Memory Request")
+            .placeholder("256Mi")
+            .label(tr(lang, "resize.mem_request"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_mem_req_edit)
             .build(k)
             .w_full();
         let mem_lim = TextInput::new(&gui.widgets.pod_resize_mem_lim_edit)
-            .placeholder("Memory limit (e.g. 512Mi)")
-            .label("Memory Limit")
+            .placeholder("512Mi")
+            .label(tr(lang, "resize.mem_limit"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_mem_lim_edit)
             .build(k)
             .w_full();
         let confirm = TextInput::new(&gui.widgets.pod_resize_confirm_edit)
-            .placeholder(format!("Type pod name `{pod_label}` on Prod clusters"))
+            .placeholder(format!("`{pod_label}`"))
             .label(tr(lang, "resize.confirm_prod"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pod_resize_confirm_edit)
             .build(k)
@@ -3239,82 +3319,119 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                 .clone()
                 .unwrap_or_else(|| tr(lang, "resize.unsupported").to_owned()),
             Some(p) => format!(
-                "Dry-Run OK • RestartContainer: {} • NotRequired: {}",
+                "Dry-Run OK • {}: {} • {}: {}",
+                tr(lang, "resize.policy_restart"),
                 p.will_restart_containers.len(),
+                tr(lang, "resize.policy_no_restart"),
                 p.no_restart_containers.len()
             ),
-            None => "Run Dry-Run Preview before applying in-place resize.".to_owned(),
+            None => tr(lang, "resize.dry_run_preview").to_owned(),
         };
 
+        let mut resize_col = col()
+            .key("pod-resize-modal")
+            .role("dialog")
+            .label(tr(lang, "resize.dialog_title"))
+            .w(500.0)
+            .max_h(560.0)
+            .padding(14.0)
+            .gap(8.0)
+            .radius(10.0)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_strong)
+            .child(
+                text(format!("{} — {pod_label}", tr(lang, "resize.dialog_title")))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(cpu_req)
+            .child(cpu_lim)
+            .child(mem_req)
+            .child(mem_lim)
+            .child(
+                text(preview_summary)
+                    .font(k.ty.small)
+                    .color(if resize_unsupported {
+                        theme.k8s.failed.fg
+                    } else {
+                        k.c.text_muted
+                    })
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+
+        if let Some(st) = &gui.pod_resize_modal.status {
+            let phase = st.status_resize.as_deref().unwrap_or("Applied");
+            let mut status_text = format!("{}: {phase}", tr(lang, "resize.status_label"));
+            if !st.conditions.is_empty() {
+                status_text.push_str(" • ");
+                status_text.push_str(&st.conditions.join("; "));
+            }
+            resize_col = resize_col.child(
+                text(status_text)
+                    .key("pod-resize-status-banner")
+                    .font(k.ty.small_medium)
+                    .color(theme.k8s.running.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+
+        if pod_ro {
+            resize_col = resize_col.child(
+                text(tr(lang, "safety.read_only_blocked"))
+                    .font(k.ty.small)
+                    .color(theme.k8s.failed.fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+
         let dialog = k.elevate(
-            col()
-                .key("pod-resize-modal")
-                .role("dialog")
-                .label(tr(lang, "resize.dialog_title"))
-                .w(500.0)
-                .max_h(520.0)
-                .padding(14.0)
-                .gap(8.0)
-                .radius(10.0)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_strong)
-                .child(
-                    text(format!("{} — {pod_label}", tr(lang, "resize.dialog_title")))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                )
-                .child(cpu_req)
-                .child(cpu_lim)
-                .child(mem_req)
-                .child(mem_lim)
-                .child(
-                    text(preview_summary)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                )
-                .child(confirm)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .flex_wrap()
-                        .shrink()
-                        .min_w(0.0)
-                        .child(spacer())
-                        .child(
-                            Button::new(tr(lang, "action.close"))
-                                .variant(ButtonVariant::Ghost)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::ClosePodResizeModal);
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(tr(lang, "resize.dry_run_preview"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::PreviewPodResize);
-                                })
-                                .build(k),
-                        )
-                        .child(
-                            Button::new(tr(lang, "resize.btn"))
-                                .variant(ButtonVariant::Submit)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::ApplyPodResize);
-                                })
-                                .build(k),
-                        ),
-                ),
+            resize_col.child(confirm).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .min_w(0.0)
+                    .child(spacer())
+                    .child(
+                        Button::new(tr(lang, "action.close"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ClosePodResizeModal);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "resize.dry_run_preview"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::PreviewPodResize);
+                            })
+                            .build(k),
+                    )
+                    .child(
+                        Button::new(tr(lang, "resize.btn"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .disabled(apply_disabled)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::ApplyPodResize);
+                            })
+                            .build(k)
+                            .key("pod-resize-apply-btn"),
+                    ),
+            ),
             &k.elevation.overlay,
         );
         layer.push(
@@ -3362,6 +3479,42 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                     .build(k),
             );
         }
+
+        let mut tool_status_row = row()
+            .key("traffic-intercept-tool-status-row")
+            .w_full()
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .min_w(0.0)
+            .center_y();
+        for st in &gui.traffic_intercept_tools {
+            let name = match st.tool {
+                TrafficInterceptTool::MirrorD => "MirrorD",
+                TrafficInterceptTool::Telepresence => "telepresence",
+                TrafficInterceptTool::KubectlSniff => "kubectl-sniff",
+            };
+            let ver = st
+                .version
+                .as_deref()
+                .map(|v| format!(" {v}"))
+                .unwrap_or_default();
+            let badge_text = if st.available {
+                format!("{name}: OK{ver}")
+            } else {
+                format!("{name}: missing")
+            };
+            tool_status_row = tool_status_row.child(status_pill(
+                &badge_text,
+                if st.available {
+                    theme.k8s.running
+                } else {
+                    theme.k8s.neutral
+                },
+                theme,
+            ));
+        }
+
         let mut mode_row = row().w_full().gap(6.0).flex_wrap().shrink().min_w(0.0);
         for (mode, label) in [
             (
@@ -3390,26 +3543,164 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
             );
         }
 
+        let ports_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .child(
+                TextInput::new(&gui.widgets.intercept_local_port_edit)
+                    .placeholder("8080")
+                    .label(tr(lang, "intercept.local_port"))
+                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_local_port_edit)
+                    .build(k)
+                    .key("intercept-local-port-input")
+                    .grow(1.0)
+                    .min_w(120.0),
+            )
+            .child(
+                TextInput::new(&gui.widgets.intercept_remote_port_edit)
+                    .placeholder("8080")
+                    .label(tr(lang, "intercept.remote_port"))
+                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_remote_port_edit)
+                    .build(k)
+                    .key("intercept-remote-port-input")
+                    .grow(1.0)
+                    .min_w(120.0),
+            );
+
         let header_in = TextInput::new(&gui.widgets.intercept_header_edit)
             .placeholder("X-Dev-User: alice")
             .label(tr(lang, "intercept.header_filter"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_header_edit)
             .build(k)
+            .key("intercept-header-input")
+            .w_full();
+        let path_in = TextInput::new(&gui.widgets.intercept_path_edit)
+            .placeholder("/api/v1/orders")
+            .label(tr(lang, "intercept.path_filter"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_path_edit)
+            .build(k)
+            .key("intercept-path-input")
+            .w_full();
+        let bpf_in = TextInput::new(&gui.widgets.intercept_bpf_edit)
+            .placeholder("tcp port 8080")
+            .label(tr(lang, "intercept.bpf_filter"))
+            .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_bpf_edit)
+            .build(k)
+            .key("intercept-bpf-input")
             .w_full();
         let confirm_in = TextInput::new(&gui.widgets.intercept_confirm_edit)
-            .placeholder("Type target name on Prod clusters")
+            .placeholder("target-workload")
             .label(tr(lang, "intercept.prod_confirm"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.intercept_confirm_edit)
             .build(k)
             .w_full();
+
+        let mut modal_body = col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(
+                text(tr(lang, "intercept.tool"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(tool_row);
+        if !gui.traffic_intercept_tools.is_empty() {
+            modal_body = modal_body.child(tool_status_row);
+        }
+        modal_body = modal_body.child(mode_row);
+
+        if gui.traffic_intercept_modal.mode == TrafficInterceptMode::Steal {
+            modal_body = modal_body.child(
+                col()
+                    .key("traffic-intercept-steal-warning")
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .radius(6.0)
+                    .fill(theme.k8s.failed.bg)
+                    .border(1.0, theme.k8s.failed.border)
+                    .child(
+                        text(tr(lang, "intercept.steal_warning"))
+                            .font(k.ty.small_medium)
+                            .color(theme.k8s.failed.fg)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+
+        modal_body = modal_body
+            .child(ports_row)
+            .child(header_in)
+            .child(path_in)
+            .child(bpf_in)
+            .child(
+                text(tr(lang, "intercept.queue_split"))
+                    .font(k.ty.small)
+                    .color(k.c.text_faint)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(confirm_in);
+
+        if let Some(prev) = &gui.traffic_intercept_modal.preview {
+            let mut prev_card = col()
+                .key("traffic-intercept-preview-card")
+                .w_full()
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(k.c.bg_deep)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(prev.argv.join(" "))
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_base)
+                        .selectable(true)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            for w in &prev.warnings {
+                prev_card = prev_card.child(
+                    text(w.clone())
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            if let Some(cfg_json) = &prev.generated_config_json {
+                prev_card = prev_card.child(
+                    text(cfg_json.clone())
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            modal_body = modal_body.child(prev_card);
+        }
 
         let dialog = k.elevate(
             col()
                 .key("traffic-intercept-modal")
                 .role("dialog")
                 .label(tr(lang, "intercept.dialog_title"))
-                .w(500.0)
-                .max_h(520.0)
+                .w(540.0)
+                .max_h(580.0)
                 .padding(14.0)
                 .gap(8.0)
                 .radius(10.0)
@@ -3423,10 +3714,18 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                         .w_full()
                         .min_w(0.0),
                 )
-                .child(tool_row)
-                .child(mode_row)
-                .child(header_in)
-                .child(confirm_in)
+                .child(
+                    col()
+                        .w_full()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(modal_body)
+                        .scroll_bar(k),
+                )
                 .child(
                     row()
                         .w_full()
@@ -3445,7 +3744,7 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &m
                                 .build(k),
                         )
                         .child(
-                            Button::new("Preview")
+                            Button::new(tr(lang, "intercept.preview_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {

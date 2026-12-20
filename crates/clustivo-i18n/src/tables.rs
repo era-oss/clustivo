@@ -1980,6 +1980,121 @@ define_i18n_catalog! {
         "Run Read-Only ABI v1 Check",
         "Chạy Kiểm Tra Chỉ Đọc ABI v1"
     ),
+
+    // Additional EN/VI labels wired across F-19/F-20/F-23 views, modals & settings
+    DaemonBtnQuitAllStop => (
+        "daemon.btn.quit_all_stop",
+        "Quit All & Stop Daemon",
+        "Thoát Tất Cả & Dừng Daemon"
+    ),
+    InspectorNewManifestDraft => (
+        "inspector.new_manifest_draft",
+        "New Manifest Draft",
+        "Bản Nháp Manifest Mới"
+    ),
+    InspectorNewManifestTitle => (
+        "inspector.new_manifest_title",
+        "New Kubernetes Manifest",
+        "Tạo Manifest Kubernetes Mới"
+    ),
+    InspectorUnsavedYamlTitle => (
+        "inspector.unsaved_yaml_title",
+        "Unsaved YAML Edits",
+        "Chỉnh Sửa YAML Chưa Lưu"
+    ),
+    InspectorUnsavedYamlPrompt => (
+        "inspector.unsaved_yaml_prompt",
+        "You have unsaved YAML draft changes. Discard them or keep editing?",
+        "Bạn có các chỉnh sửa bản nháp YAML chưa lưu. Hủy bỏ hay tiếp tục chỉnh sửa?"
+    ),
+    PvcVacTitle => (
+        "pvc.vac_title",
+        "VolumeAttributesClass",
+        "VolumeAttributesClass"
+    ),
+    PvcVacApply => (
+        "pvc.vac_apply",
+        "Update Class",
+        "Cập Nhật Class"
+    ),
+    OrphansTotal => ("orphans.total", "Total Orphans", "Tổng Tài Nguyên Dư"),
+    OrphansSelected => ("orphans.selected", "Selected", "Đã Chọn"),
+    OrphansProtected => (
+        "orphans.protected",
+        "kor/used Protected",
+        "Được Bảo Vệ (kor/used)"
+    ),
+    ResizeStatusLabel => ("resize.status_label", "Resize Status", "Trạng Thái Điều Chỉnh"),
+    ResizeCpuRequest => ("resize.cpu_request", "CPU Request", "Yêu Cầu CPU"),
+    ResizeCpuLimit => ("resize.cpu_limit", "CPU Limit", "Giới Hạn CPU"),
+    ResizeMemRequest => ("resize.mem_request", "Memory Request", "Yêu Cầu Bộ Nhớ"),
+    ResizeMemLimit => ("resize.mem_limit", "Memory Limit", "Giới Hạn Bộ Nhớ"),
+    InterceptLocalPort => ("intercept.local_port", "Local Port", "Cổng Cục Bộ"),
+    InterceptRemotePort => ("intercept.remote_port", "Remote Port", "Cổng Từ Xa"),
+    InterceptPreviewBtn => ("intercept.preview_btn", "Preview Command", "Xem Trước Lệnh"),
+    TemplatesPreviewSetOverrides => (
+        "templates_preview.set_overrides",
+        "--set Overrides (key=value)",
+        "Ghi Đè --set (key=value)"
+    ),
+    TemplatesPreviewLiveDriftTitle => (
+        "templates_preview.live_drift_title",
+        "Live Cluster Drift",
+        "Sai Lệch So Với Cụm Trực Tiếp"
+    ),
+    SyncBackendLocation => (
+        "sync.backend_location",
+        "Backend Path / Endpoint URL",
+        "Đường Dẫn / Địa Chỉ Backend"
+    ),
+    SyncBackendExtra => (
+        "sync.backend_extra",
+        "Branch / Username / Bucket",
+        "Nhánh / Tên Đăng Nhập / Bucket"
+    ),
+    SyncBackendSecret => (
+        "sync.backend_secret",
+        "Backend Credential (OS Keychain)",
+        "Mật Khẩu / Khóa Backend (OS Keychain)"
+    ),
+    SyncSaveConfigBtn => ("sync.save_config_btn", "Save Config", "Lưu Cấu Hình"),
+    RuntimeSecWebhookToken => (
+        "runtime_sec.webhook_token",
+        "Bearer Token (optional, auto-generated if empty)",
+        "Bearer Token (tùy chọn, tự sinh nếu để trống)"
+    ),
+    RuntimeSecStartStream => ("runtime_sec.start_stream", "Start Stream", "Bật Luồng"),
+    RuntimeSecStopStream => ("runtime_sec.stop_stream", "Stop Stream", "Dừng Luồng"),
+    LocalClustersNameLabel => (
+        "local_clusters.name_label",
+        "Cluster Name",
+        "Tên Cụm"
+    ),
+    LocalClustersVclusterHostHint => (
+        "local_clusters.vcluster_host_hint",
+        "vcluster requires a connected writable active host cluster",
+        "vcluster yêu cầu một cụm chủ đang chọn có quyền ghi"
+    ),
+    SettingsKubeconfigCardTitle => (
+        "settings.kubeconfig_card_title",
+        "Kubeconfig Paths & API Rate Limits",
+        "Đường Dẫn Kubeconfig & Giới Hạn Tốc Độ API"
+    ),
+    SettingsExtraKubeconfigLabel => (
+        "settings.extra_kubeconfig_label",
+        "Extra Kubeconfig Path",
+        "Đường Dẫn Kubeconfig Bổ Sung"
+    ),
+    SettingsAddPathBtn => ("settings.add_path_btn", "+ Add Path", "+ Thêm Đường Dẫn"),
+    SettingsReloadBtn => ("settings.reload_btn", "Reload", "Tải Lại"),
+    SettingsAiEndpointLabel => (
+        "settings.ai_endpoint_label",
+        "AI Endpoint URL",
+        "Địa Chỉ API AI"
+    ),
+    SettingsAiModelLabel => ("settings.ai_model_label", "AI Model", "Mô Hình AI"),
+    SettingsAiApiKeyLabel => ("settings.ai_api_key_label", "AI API Key", "Khóa API AI"),
+    SettingsSaveAiBtn => ("settings.save_ai_btn", "Save AI", "Lưu Cấu Hình AI"),
 }
 
 /// Looks up a static localized string by key.

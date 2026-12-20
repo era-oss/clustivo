@@ -197,6 +197,7 @@ fn render_pvc_row<S: GuiHost>(
     };
 
     let pvc_key_inspect = item.pvc_key.clone();
+    let pvc_key_vac = item.pvc_key.clone();
     let pvc_key_resize = item.pvc_key.clone();
     let suggested = next_size_suggestion(item.capacity_bytes);
 
@@ -300,6 +301,37 @@ fn render_pvc_row<S: GuiHost>(
                             );
                         })
                         .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "pvc.vac_title"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(is_ro)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let class_name = s.gui().widgets.pvc_vac_edit.text.trim().to_owned();
+                            if !class_name.is_empty() {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::UpdatePvcVolumeAttributesClass {
+                                        key: pvc_key_vac.clone(),
+                                        class_name,
+                                        confirmation_name: None,
+                                    },
+                                );
+                            } else {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::OpenInspector {
+                                        key: pvc_key_vac.clone(),
+                                        tab: InspectorTab::Actions,
+                                    },
+                                );
+                            }
+                        })
+                        .build(k)
+                        .key(format!("pvc-disk-vac-btn-{idx}")),
                 )
                 .child(
                     Button::new(format!("{} → {suggested}", tr(lang, "dfpv.resize_btn")))

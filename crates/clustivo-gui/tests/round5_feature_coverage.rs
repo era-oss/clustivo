@@ -864,7 +864,7 @@ mod rune_ui_coverage {
             assert!(
                 texts
                     .iter()
-                    .any(|t| t.contains("2 connected") && t.contains("3 port-forwards"))
+                    .any(|t| t.contains("2 connected") && t.contains("3 PFs"))
             );
         });
     }
@@ -1387,7 +1387,9 @@ mod rune_ui_coverage {
 
             let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
 
-            // PromQL displays pinned cursor timestamp
+            let cursor_hms = clustivo_gui::state::format_utc_hms(cursor_ts);
+
+            // PromQL displays pinned cursor in human HH:MM:SS UTC format (`T4-32`)
             rt.state.active_view = ActiveView::PromQl;
             rt.frame(0.0);
             rt.settle_all();
@@ -1395,19 +1397,19 @@ mod rune_ui_coverage {
             assert!(rt.elements().iter().any(|e| {
                 e.text
                     .as_deref()
-                    .is_some_and(|t| t.contains(&format!("Pinned @{cursor_ts}")))
+                    .is_some_and(|t| t.contains(&format!("Pinned {cursor_hms}")))
             }));
 
-            // Timeline displays synchronized cursor bar
+            // Timeline displays synchronized cursor bar in human HH:MM:SS UTC format (`T4-32`)
             rt.state.active_view = ActiveView::Timeline;
             rt.frame(0.0);
             rt.settle_all();
             rt.frame(0.0);
-            assert!(rt.elements().iter().any(|e| {
-                e.text
-                    .as_deref()
-                    .is_some_and(|t| t.contains(&format!("@{cursor_ts}")))
-            }));
+            assert!(
+                rt.elements()
+                    .iter()
+                    .any(|e| { e.text.as_deref().is_some_and(|t| t.contains(&cursor_hms)) })
+            );
 
             // Logs bottom dock displays synchronized cursor indicator (±60s filter button)
             rt.state.active_view = ActiveView::Workloads;
@@ -1515,7 +1517,8 @@ mod rune_ui_coverage {
 
         let synced_yaml = state.widgets.helm_dry_run_values_edit.text.clone();
         assert!(synced_yaml.contains("replicaCount: 3"));
-        assert!(synced_yaml.contains("service.type: LoadBalancer"));
+        // T4-39: Dotted schema keys merge into proper nested YAML mappings (`service:\n  type: LoadBalancer`).
+        assert!(synced_yaml.contains("service:") && synced_yaml.contains("type: LoadBalancer"));
 
         let mut install_cmds = apply_action_local(
             &mut state,
@@ -1536,7 +1539,8 @@ mod rune_ui_coverage {
                 if spec.cluster_id == cid_b
                     && spec.release_name == "edge-nginx"
                     && spec.values_yaml.contains("replicaCount: 3")
-                    && spec.values_yaml.contains("service.type: LoadBalancer")
+                    && spec.values_yaml.contains("service:")
+                    && spec.values_yaml.contains("type: LoadBalancer")
         )));
 
         let mut upgrade_cmds = apply_action_local(
@@ -1558,7 +1562,8 @@ mod rune_ui_coverage {
                 if spec.cluster_id == cid_b
                     && spec.release_name == "edge-nginx"
                     && spec.values_yaml.contains("replicaCount: 3")
-                    && spec.values_yaml.contains("service.type: LoadBalancer")
+                    && spec.values_yaml.contains("service:")
+                    && spec.values_yaml.contains("type: LoadBalancer")
         )));
     }
 }

@@ -589,7 +589,10 @@ fn mount_error_log_detail_modal<S: GuiHost>(
         .child(
             text(tr(lang, "error_logs.field_message").to_uppercase())
                 .font(theme.ty_overline)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(
             text(entry.message.clone())
@@ -792,7 +795,10 @@ fn mount_error_log_detail_modal<S: GuiHost>(
         .child(
             text(tr(lang, "error_logs.field_report_preview").to_uppercase())
                 .font(theme.ty_overline)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(
             col()

@@ -6,8 +6,8 @@
 
 use clustivo_i18n::tr;
 use clustivo_types::{
-    LocalManifestSourceKind, RenderedTemplateDoc, SanitizerSeverity, TemplateDiagnostic,
-    TemplatePreviewRequest,
+    LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, RenderedTemplateDoc,
+    SanitizerSeverity, TemplateDiagnostic, TemplatePreviewRequest,
 };
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, StateColors, TextInput};
@@ -56,15 +56,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .text
         .trim()
         .to_owned();
-    let values_text = gui.widgets.helm_dry_run_values_edit.text.trim().to_owned();
-    let values_files: Vec<String> = (!values_text.is_empty() && !values_text.contains(':'))
-        .then_some(values_text.clone())
-        .into_iter()
+    // DR-21: Dedicated values-file input (preserves Windows drive letters like `C:\charts\values.yaml`)
+    // separated cleanly from `--set` overrides (`key=value`).
+    let values_files: Vec<String> = gui
+        .widgets
+        .templates_preview_values_file_edit
+        .text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(ToOwned::to_owned)
         .collect();
-    let set_overrides: Vec<(String, String)> = values_text
+    let set_overrides: Vec<(String, String)> = gui
+        .widgets
+        .templates_preview_set_edit
+        .text
         .lines()
         .filter_map(|line| {
-            let (k_part, v_part) = line.split_once(':')?;
+            let trimmed = line.trim();
+            let (k_part, v_part) = trimmed
+                .split_once('=')
+                .or_else(|| trimmed.split_once(':'))?;
             let key = k_part.trim();
             let val = v_part.trim();
             (!key.is_empty() && !val.is_empty()).then(|| (key.to_owned(), val.to_owned()))
@@ -132,14 +144,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .min_w(220.0),
                 )
                 .child(
-                    TextInput::new(&gui.widgets.helm_dry_run_values_edit)
-                        .placeholder("values.yaml or replicaCount: 2")
+                    TextInput::new(&gui.widgets.templates_preview_values_file_edit)
+                        .placeholder("./values-prod.yaml or C:\\charts\\values.yaml")
                         .label(tr(lang, "templates_preview.values_file"))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.helm_dry_run_values_edit)
+                        .on_edit(|s: &mut S| {
+                            &mut s.gui_mut().widgets.templates_preview_values_file_edit
+                        })
                         .build(k)
                         .key("templates-preview-values-input")
                         .grow(1.0)
-                        .min_w(200.0),
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.templates_preview_set_edit)
+                        .placeholder("replicaCount=2")
+                        .label(tr(lang, "templates_preview.set_overrides"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.templates_preview_set_edit)
+                        .build(k)
+                        .key("templates-preview-set-input")
+                        .grow(1.0)
+                        .min_w(160.0),
                 )
                 .child(
                     Button::new(tr(lang, "templates_preview.diff_live"))
@@ -249,6 +273,29 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
     body = body.child(diag_card);
 
+    // Live cluster drift diff cards (`DR-21`)
+    if !report.drift_entries.is_empty() {
+        let mut drift_card = card_shell(theme)
+            .key("templates-preview-drift-card")
+            .gap(8.0)
+            .child(
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "templates_preview.live_drift_title"),
+                    report.drift_entries.len()
+                ))
+                .font(theme.ty_section)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+            );
+        for (idx, entry) in report.drift_entries.iter().enumerate() {
+            drift_card = drift_card.child(render_drift_entry_card(entry, idx, theme));
+        }
+        body = body.child(drift_card);
+    }
+
     // Rendered YAML doc browser
     let mut docs_col = col()
         .key("templates-preview-docs-list")
@@ -322,6 +369,67 @@ fn render_diagnostic_row(d: &TemplateDiagnostic, idx: usize, theme: &ClustivoThe
                 .w_full()
                 .min_w(0.0),
         )
+}
+
+fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &ClustivoTheme) -> El {
+    let k = &theme.kit;
+    let (status_label, status_colors) = match entry.status {
+        LocalDriftStatus::InSync => ("In Sync", theme.k8s.running),
+        LocalDriftStatus::Drifted => ("Drifted", theme.k8s.pending),
+        LocalDriftStatus::LocalOnly => ("Local Only", theme.k8s.pending),
+        LocalDriftStatus::ClusterOnly => ("Cluster Only", theme.k8s.neutral),
+        LocalDriftStatus::ParseError => ("Parse Error", theme.k8s.failed),
+    };
+    let ns = entry.namespace.as_deref().unwrap_or("cluster-scoped");
+    let mut card = col()
+        .key(format!("template-drift-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(4.0)
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(status_label, status_colors, theme))
+                .child(chip_pill(&entry.kind, theme))
+                .child(
+                    text(format!("{ns}/{}", entry.name))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    if !entry.summary.is_empty() {
+        card = card.child(
+            text(entry.summary.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    if let Some(live_yaml) = &entry.live_yaml
+        && !live_yaml.is_empty()
+    {
+        card = card.child(
+            CodeView::new(live_yaml)
+                .language("yaml")
+                .line_numbers(true)
+                .build(k),
+        );
+    }
+    card
 }
 
 fn render_doc_card(doc: &RenderedTemplateDoc, idx: usize, theme: &ClustivoTheme) -> El {

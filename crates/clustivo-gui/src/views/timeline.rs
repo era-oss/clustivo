@@ -1,7 +1,5 @@
 //! Collision-compacted Change & Event Timeline + SQLite Config Snapshot Time-Machine (`F-11.8`, `F-11.9`).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use clustivo_i18n::tr;
 use clustivo_types::{ChangeTimelineEntry, ChangeTimelineKind, SnapshotChangeKind};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
@@ -13,9 +11,6 @@ use crate::state::{GuiAction, TimelineSubTab, format_utc_hms};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, status_pill, view_header,
 };
-
-/// Selected snapshot diff entry index loaded into the interactive `DiffView` (`usize::MAX` = none).
-static SNAPSHOT_ACTIVE_DIFF_IDX: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 struct CompactedGroup<'a> {
     latest: &'a ChangeTimelineEntry,
@@ -389,8 +384,10 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                         text(sn.label.clone())
                             .font(theme.ty_mono_num)
                             .color(k.c.text_base)
+                            .truncate()
                             .grow(1.0)
-                            .min_w(120.0),
+                            .shrink()
+                            .min_w(0.0),
                     )
                     .child(chip_pill(&format!("{} objs", sn.resource_count), theme))
                     .child(
@@ -432,7 +429,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
     }
 
     if let Some(diff) = cs.and_then(|c| c.config_snapshot_diff.as_ref()) {
-        let active_diff_idx = SNAPSHOT_ACTIVE_DIFF_IDX.load(Ordering::Relaxed);
+        let active_diff_idx = gui.snapshot_active_diff_idx;
         content = content.child(
             card_shell(theme).gap(8.0).child(
                 row()
@@ -452,15 +449,20 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                         ))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
                     ),
             ),
         );
 
-        // Interactive rune-kit DiffView for the selected snapshot diff entry (`T4-38`)
-        if active_diff_idx < diff.entries.len() && !gui.widgets.yaml_diff.files().is_empty() {
-            let active_entry = &diff.entries[active_diff_idx];
+        // Interactive rune-kit DiffView for the selected snapshot diff entry (`T4-38`, `DR-49`)
+        if let Some(active_idx) = active_diff_idx
+            && active_idx < diff.entries.len()
+            && !gui.widgets.yaml_diff.files().is_empty()
+        {
+            let active_entry = &diff.entries[active_idx];
             let diff_el = DiffView::new(
                 |s: &S| &s.gui().widgets.yaml_diff,
                 |s: &mut S| &mut s.gui_mut().widgets.yaml_diff,
@@ -493,8 +495,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                                     .variant(ButtonVariant::Ghost)
                                     .control_size(ControlSize::Small)
                                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                        SNAPSHOT_ACTIVE_DIFF_IDX
-                                            .store(usize::MAX, Ordering::Relaxed);
+                                        s.gui_mut().snapshot_active_diff_idx = None;
                                         s.gui_mut().bump_revision();
                                     })
                                     .build(k),
@@ -551,7 +552,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                     .child(status_pill(&format!("-{dels}"), theme.k8s.failed, theme))
                     .child(
                         Button::new("DiffView")
-                            .variant(if active_diff_idx == idx {
+                            .variant(if active_diff_idx == Some(idx) {
                                 ButtonVariant::Submit
                             } else {
                                 ButtonVariant::Outline
@@ -560,7 +561,7 @@ fn render_snapshots_tab<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>)
                             .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
                                 let fd = FileDiff::from_texts(&open_ref, &open_left, &open_right);
                                 s.gui_mut().widgets.yaml_diff.set_files(vec![fd]);
-                                SNAPSHOT_ACTIVE_DIFF_IDX.store(idx, Ordering::Relaxed);
+                                s.gui_mut().snapshot_active_diff_idx = Some(idx);
                                 s.gui_mut().bump_revision();
                             })
                             .build(k)

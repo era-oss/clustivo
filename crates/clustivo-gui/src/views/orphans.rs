@@ -88,7 +88,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .iter()
         .filter(|e| e.suppressed_by_annotation)
         .count();
-    let selected_count = gui.orphan_selected_keys.len();
+    let selected_count = gui
+        .orphan_selected_keys
+        .iter()
+        .filter(|k| active_cluster.is_some_and(|cid| &k.cluster_id == cid))
+        .count();
 
     // 1. KPI Summary Strip
     let kpi_strip = row()
@@ -99,7 +103,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .flex_wrap()
         .shrink()
         .child(kpi_box(
-            "Total Orphans",
+            tr(lang, "orphans.total"),
             &report.entries.len().to_string(),
             theme.k8s.pending,
             theme,
@@ -111,7 +115,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ))
         .child(kpi_box(
-            "Selected",
+            tr(lang, "orphans.selected"),
             &selected_count.to_string(),
             if selected_count > 0 {
                 theme.k8s.failed
@@ -121,7 +125,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ))
         .child(kpi_box(
-            "kor/used Protected",
+            tr(lang, "orphans.protected"),
             &protected_count.to_string(),
             theme.k8s.running,
             theme,

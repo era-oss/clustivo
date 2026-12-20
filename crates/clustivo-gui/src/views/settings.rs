@@ -396,7 +396,9 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     text(tr(lang, "daemon.card_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
                 )
                 .child(status_pill(
@@ -509,6 +511,14 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         ds.active_ssh_tunnels
                     ),
                     theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "{}: {}",
+                        tr(lang, "daemon.field.mcp"),
+                        if ds.mcp_running { "ON" } else { "OFF" }
+                    ),
+                    theme,
                 )),
         )
         .child(kv_row(
@@ -539,14 +549,18 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("settings-daemon-refresh-btn"),
                 )
                 .child(
-                    Button::new(tr(lang, "daemon.btn.restart"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::RestartDaemon);
-                        })
-                        .build(k)
-                        .key("settings-daemon-restart-btn"),
+                    Button::new(if ds.running {
+                        tr(lang, "daemon.btn.restart")
+                    } else {
+                        tr(lang, "daemon.btn.start")
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::RestartDaemon);
+                    })
+                    .build(k)
+                    .key("settings-daemon-restart-btn"),
                 )
                 .child(
                     Button::new(tr(lang, "daemon.btn.stop"))
@@ -558,6 +572,16 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         })
                         .build(k)
                         .key("settings-daemon-stop-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "daemon.btn.quit_all_stop"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::QuitAllAndStopDaemon);
+                        })
+                        .build(k)
+                        .key("settings-daemon-quit-all-btn"),
                 ),
         );
 
@@ -584,7 +608,9 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     text(tr(lang, "web_server.card_title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
                 )
                 .child(status_pill(
@@ -680,43 +706,78 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
+                .gap(8.0)
                 .center_y()
                 .child(
-                    Button::new(if ws.running {
-                        tr(lang, "web_server.stop_btn")
-                    } else {
-                        tr(lang, "web_server.start_btn")
-                    })
-                    .variant(if ws.running {
-                        ButtonVariant::Danger
-                    } else {
-                        ButtonVariant::Submit
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        if s.gui().web_server_state.running {
-                            dispatch(s, tx, GuiAction::StopWebServer);
-                        } else {
-                            let cfg = s.gui().config.web_server.clone();
-                            dispatch(s, tx, GuiAction::StartWebServer(cfg));
-                        }
-                    })
-                    .build(k)
-                    .key("settings-web-server-toggle-btn"),
+                    text(tr(lang, "web_server.allow_remote"))
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
                 )
                 .child(
-                    Button::new(tr(lang, "shell.refresh"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::GetWebServerStatus);
+                    Switch::new(ws_cfg.allow_remote)
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.gui_mut().config.web_server.allow_remote =
+                                !s.gui().config.web_server.allow_remote;
+                            dispatch(s, tx, GuiAction::SaveSettings);
                         })
-                        .build(k),
+                        .build(k)
+                        .label(tr(lang, "web_server.allow_remote")),
                 ),
         );
+    if ws_cfg.allow_remote {
+        web_card = web_card.child(
+            text(tr(lang, "web_server.remote_auth_required"))
+                .font(k.ty.small)
+                .color(theme.k8s.pending.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    web_card = web_card.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                Button::new(if ws.running {
+                    tr(lang, "web_server.stop_btn")
+                } else {
+                    tr(lang, "web_server.start_btn")
+                })
+                .variant(if ws.running {
+                    ButtonVariant::Danger
+                } else {
+                    ButtonVariant::Submit
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if s.gui().web_server_state.running {
+                        dispatch(s, tx, GuiAction::StopWebServer);
+                    } else {
+                        let cfg = s.gui().config.web_server.clone();
+                        dispatch(s, tx, GuiAction::StartWebServer(cfg));
+                    }
+                })
+                .build(k)
+                .key("settings-web-server-toggle-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "shell.refresh"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::GetWebServerStatus);
+                    })
+                    .build(k),
+            ),
+    );
 
     // F-20.8 Saved Workspaces Manager Card
     let mut workspaces_card = card_shell(theme)
@@ -734,7 +795,9 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     text(tr(lang, "workspace.title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
                 )
                 .child(chip_pill(
@@ -751,11 +814,12 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    TextInput::new(&gui.widgets.project_name_edit)
+                    TextInput::new(&gui.widgets.workspace_name_edit)
                         .placeholder("Workspace name (e.g. Prod EU)")
                         .label(tr(lang, "workspace.new"))
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.project_name_edit)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.workspace_name_edit)
                         .build(k)
+                        .key("settings-workspace-name-input")
                         .grow(1.0)
                         .min_w(160.0),
                 )
@@ -764,10 +828,11 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            let name = s.gui().widgets.project_name_edit.text.trim().to_owned();
+                            let name = s.gui().widgets.workspace_name_edit.text.trim().to_owned();
                             if name.is_empty() {
                                 return;
                             }
+                            s.gui_mut().widgets.workspace_name_edit = rune::TextEdit::new("");
                             let id = name
                                 .to_ascii_lowercase()
                                 .chars()
@@ -904,9 +969,12 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .key("settings-kubeconfig-paths-card")
         .gap(8.0)
         .child(
-            text("Kubeconfig Paths & API Rate Limits")
+            text(tr(lang, "settings.kubeconfig_card_title"))
                 .font(theme.ty_section)
-                .color(k.c.text_base),
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
         )
         .child(
             row()
@@ -917,24 +985,32 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    TextInput::new(&gui.widgets.project_desc_edit)
+                    TextInput::new(&gui.widgets.extra_kubeconfig_path_edit)
                         .placeholder("/path/to/kubeconfig or folder")
-                        .label("Extra Kubeconfig Path")
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.project_desc_edit)
+                        .label(tr(lang, "settings.extra_kubeconfig_label"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.extra_kubeconfig_path_edit)
                         .build(k)
+                        .key("settings-extra-kubeconfig-path-input")
                         .grow(1.0)
                         .min_w(180.0),
                 )
                 .child(
-                    Button::new("+ Add Path")
+                    Button::new(tr(lang, "settings.add_path_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            let path = s.gui().widgets.project_desc_edit.text.trim().to_owned();
+                            let path = s
+                                .gui()
+                                .widgets
+                                .extra_kubeconfig_path_edit
+                                .text
+                                .trim()
+                                .to_owned();
                             if !path.is_empty() && !s.gui().config.kubeconfig_paths.contains(&path)
                             {
                                 s.gui_mut().config.kubeconfig_paths.push(path);
-                                s.gui_mut().widgets.project_desc_edit = rune::TextEdit::new("");
+                                s.gui_mut().widgets.extra_kubeconfig_path_edit =
+                                    rune::TextEdit::new("");
                                 dispatch(s, tx, GuiAction::SaveSettings);
                             }
                         })
@@ -942,14 +1018,15 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("settings-add-kubeconfig-path-btn"),
                 )
                 .child(
-                    Button::new("Reload")
+                    Button::new(tr(lang, "settings.reload_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::SaveSettings);
-                            dispatch(s, tx, GuiAction::RefreshActiveView);
+                            dispatch(s, tx, GuiAction::ReloadKubeconfigs);
                         })
-                        .build(k),
+                        .build(k)
+                        .key("settings-reload-kubeconfigs-btn"),
                 ),
         )
         .child(kube_paths_row)
@@ -2243,7 +2320,9 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     text(tr(lang, "ai.title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
                 )
                 .child(status_pill(
@@ -2289,23 +2368,24 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .shrink()
                 .center_y()
                 .child(
-                    TextInput::new(&gui.widgets.settings_prom_url_edit)
+                    TextInput::new(&gui.widgets.ai_endpoint_edit)
                         .placeholder(
                             ai_cfg
                                 .endpoint_url
                                 .as_deref()
                                 .unwrap_or("API Endpoint (optional, e.g. http://127.0.0.1:11434)"),
                         )
-                        .label("AI Endpoint URL")
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_prom_url_edit)
+                        .label(tr(lang, "settings.ai_endpoint_label"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_endpoint_edit)
                         .build(k)
+                        .key("settings-ai-endpoint-input")
                         .grow(1.0)
                         .min_w(160.0),
                 )
                 .child(
                     TextInput::new(&gui.widgets.ai_model_edit)
                         .placeholder(ai_cfg.model.as_deref().unwrap_or("Model ID"))
-                        .label("AI Model")
+                        .label(tr(lang, "settings.ai_model_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_model_edit)
                         .build(k)
                         .w(150.0),
@@ -2313,25 +2393,19 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .child(
                     TextInput::new(&gui.widgets.settings_proxy_password_edit)
                         .placeholder("BYOK API Key (OS Keychain)")
-                        .label("AI API Key")
+                        .label(tr(lang, "settings.ai_api_key_label"))
                         .secure()
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_password_edit)
                         .build(k)
                         .w(170.0),
                 )
                 .child(
-                    Button::new("Save AI")
+                    Button::new(tr(lang, "settings.save_ai_btn"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             let cur = s.gui().config.ai_config.clone();
-                            let ep_raw = s
-                                .gui()
-                                .widgets
-                                .settings_prom_url_edit
-                                .text
-                                .trim()
-                                .to_owned();
+                            let ep_raw = s.gui().widgets.ai_endpoint_edit.text.trim().to_owned();
                             let endpoint = if ep_raw.is_empty() {
                                 cur.endpoint_url.unwrap_or_default()
                             } else {
@@ -2409,7 +2483,9 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     text(tr(lang, "mcp.title"))
                         .font(theme.ty_section)
                         .color(k.c.text_base)
+                        .truncate()
                         .grow(1.0)
+                        .shrink()
                         .min_w(0.0),
                 )
                 .child(chip_pill(tr(lang, "mcp.read_only_badge"), theme))
@@ -2517,7 +2593,9 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     ))
                     .font(theme.ty_section)
                     .color(k.c.text_base)
+                    .truncate()
                     .grow(1.0)
+                    .shrink()
                     .min_w(0.0),
                 )
                 .child(

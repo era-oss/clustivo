@@ -74,12 +74,96 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         let p = gui.widgets.team_sync_passphrase_edit.text.trim();
         (!p.is_empty()).then(|| RedactedSecret::new(p.to_owned()))
     };
+    let backend_secret_opt = {
+        let s = gui.widgets.team_sync_backend_secret_edit.text.trim();
+        (!s.is_empty()).then(|| RedactedSecret::new(s.to_owned()))
+    };
+    let location_val = gui.widgets.team_sync_location_edit.text.trim().to_owned();
+    let extra_val = gui.widgets.team_sync_extra_edit.text.trim().to_owned();
+
+    let resolved_backend = match &sync_cfg.backend {
+        TeamSyncBackendKind::LocalDirectory { path } => TeamSyncBackendKind::LocalDirectory {
+            path: if location_val.is_empty() {
+                path.clone()
+            } else {
+                location_val.clone()
+            },
+        },
+        TeamSyncBackendKind::GitRepo {
+            repo_path,
+            remote_name,
+            branch,
+            subdir,
+        } => TeamSyncBackendKind::GitRepo {
+            repo_path: if location_val.is_empty() {
+                repo_path.clone()
+            } else {
+                location_val.clone()
+            },
+            remote_name: remote_name.clone(),
+            branch: if extra_val.is_empty() {
+                branch.clone()
+            } else {
+                extra_val.clone()
+            },
+            subdir: subdir.clone(),
+        },
+        TeamSyncBackendKind::WebDav {
+            endpoint_url,
+            username,
+            keychain_secret_ref,
+            allow_insecure_http,
+        } => TeamSyncBackendKind::WebDav {
+            endpoint_url: if location_val.is_empty() {
+                endpoint_url.clone()
+            } else {
+                location_val.clone()
+            },
+            username: if extra_val.is_empty() {
+                username.clone()
+            } else {
+                Some(extra_val.clone())
+            },
+            keychain_secret_ref: keychain_secret_ref.clone(),
+            allow_insecure_http: *allow_insecure_http,
+        },
+        TeamSyncBackendKind::S3Compatible {
+            endpoint_url,
+            bucket,
+            region,
+            object_prefix,
+            keychain_access_key_ref,
+            keychain_secret_key_ref,
+            allow_insecure_http,
+        } => TeamSyncBackendKind::S3Compatible {
+            endpoint_url: if location_val.is_empty() {
+                endpoint_url.clone()
+            } else {
+                location_val.clone()
+            },
+            bucket: if extra_val.is_empty() {
+                bucket.clone()
+            } else {
+                extra_val.clone()
+            },
+            region: region.clone(),
+            object_prefix: object_prefix.clone(),
+            keychain_access_key_ref: keychain_access_key_ref.clone(),
+            keychain_secret_key_ref: keychain_secret_key_ref.clone(),
+            allow_insecure_http: *allow_insecure_http,
+        },
+    };
 
     let cfg_to_save = TeamSyncConfig {
         enabled: true,
         space_id: active_space.clone(),
+        backend: resolved_backend,
         ..sync_cfg.clone()
     };
+    let is_local = matches!(sync_cfg.backend, TeamSyncBackendKind::LocalDirectory { .. });
+    let is_git = matches!(sync_cfg.backend, TeamSyncBackendKind::GitRepo { .. });
+    let is_webdav = matches!(sync_cfg.backend, TeamSyncBackendKind::WebDav { .. });
+    let is_s3 = matches!(sync_cfg.backend, TeamSyncBackendKind::S3Compatible { .. });
     let cfg_toggle_plugins = TeamSyncConfig {
         allow_import_plugins: !allow_plugins,
         ..sync_cfg.clone()
@@ -113,10 +197,133 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ),
                     theme,
                 ))
-                .child(chip_pill("Local", theme))
-                .child(chip_pill("Git", theme))
-                .child(chip_pill("WebDAV", theme))
-                .child(chip_pill("S3", theme)),
+                .child(
+                    Button::new("Local")
+                        .variant(if is_local {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            s.gui_mut().config.team_sync.backend =
+                                TeamSyncBackendKind::LocalDirectory {
+                                    path: s.gui().widgets.team_sync_location_edit.text.clone(),
+                                };
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key("team-sync-backend-local"),
+                )
+                .child(
+                    Button::new("Git")
+                        .variant(if is_git {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            s.gui_mut().config.team_sync.backend = TeamSyncBackendKind::GitRepo {
+                                repo_path: s.gui().widgets.team_sync_location_edit.text.clone(),
+                                remote_name: "origin".to_owned(),
+                                branch: "main".to_owned(),
+                                subdir: String::new(),
+                            };
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key("team-sync-backend-git"),
+                )
+                .child(
+                    Button::new("WebDAV")
+                        .variant(if is_webdav {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            s.gui_mut().config.team_sync.backend = TeamSyncBackendKind::WebDav {
+                                endpoint_url: s.gui().widgets.team_sync_location_edit.text.clone(),
+                                username: None,
+                                keychain_secret_ref: None,
+                                allow_insecure_http: false,
+                            };
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key("team-sync-backend-webdav"),
+                )
+                .child(
+                    Button::new("S3")
+                        .variant(if is_s3 {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                            s.gui_mut().config.team_sync.backend =
+                                TeamSyncBackendKind::S3Compatible {
+                                    endpoint_url: s
+                                        .gui()
+                                        .widgets
+                                        .team_sync_location_edit
+                                        .text
+                                        .clone(),
+                                    bucket: s.gui().widgets.team_sync_extra_edit.text.clone(),
+                                    region: "us-east-1".to_owned(),
+                                    object_prefix: String::new(),
+                                    keychain_access_key_ref: None,
+                                    keychain_secret_key_ref: None,
+                                    allow_insecure_http: false,
+                                };
+                            s.gui_mut().bump_revision();
+                        })
+                        .build(k)
+                        .key("team-sync-backend-s3"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.team_sync_location_edit)
+                        .placeholder("/path/to/sync or https://sync.example.com")
+                        .label(tr(lang, "sync.backend_location"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.team_sync_location_edit)
+                        .build(k)
+                        .key("team-sync-location-input")
+                        .grow(1.0)
+                        .min_w(180.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.team_sync_extra_edit)
+                        .placeholder("main / user / bucket")
+                        .label(tr(lang, "sync.backend_extra"))
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.team_sync_extra_edit)
+                        .build(k)
+                        .key("team-sync-extra-input")
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.team_sync_backend_secret_edit)
+                        .placeholder("••••••••••••")
+                        .label(tr(lang, "sync.backend_secret"))
+                        .secure()
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.team_sync_backend_secret_edit)
+                        .build(k)
+                        .key("team-sync-backend-secret-input")
+                        .grow(1.0)
+                        .min_w(160.0),
+                ),
         )
         .child(
             row()
@@ -157,7 +364,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .shrink()
                 .center_y()
                 .child(
-                    Button::new("Save Config")
+                    Button::new(tr(lang, "sync.save_config_btn"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -167,7 +374,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 GuiAction::ConfigureTeamSync {
                                     config: cfg_to_save.clone(),
                                     passphrase: passphrase_opt.clone(),
-                                    backend_secret: None,
+                                    backend_secret: backend_secret_opt.clone(),
                                 },
                             );
                         })

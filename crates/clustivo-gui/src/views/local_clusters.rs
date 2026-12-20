@@ -95,7 +95,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .child(
                     TextInput::new(&gui.widgets.local_cluster_name_edit)
                         .placeholder("dev-local")
-                        .label("Cluster Name")
+                        .label(tr(lang, "local_clusters.name_label"))
                         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.local_cluster_name_edit)
                         .build(k)
                         .key("local-cluster-name-input")
@@ -259,6 +259,16 @@ fn render_provider_card<S: GuiHost>(
     let provider = p.provider;
     let name_base = target_name.to_owned();
     let confirm_opt = delete_confirmed.then(|| typed_confirm.to_owned());
+    let is_vcluster = provider == LocalClusterProvider::VCluster;
+    // DR-02: Bind VCluster actions to the active host cluster and block mutations when no
+    // active cluster is selected or the active host cluster is Read-Only.
+    let vcluster_host_cluster_id = is_vcluster
+        .then(|| ctx.gui.active_cluster.clone())
+        .flatten();
+    let vcluster_blocked = is_vcluster
+        && (vcluster_host_cluster_id.is_none()
+            || ctx.gui.is_read_only(ctx.gui.active_cluster.as_ref()));
+    let mutate_disabled = !p.available || vcluster_blocked;
 
     let mk_action = |kind: LocalClusterActionKind, conf: Option<String>| LocalClusterActionSpec {
         provider,
@@ -266,8 +276,10 @@ fn render_provider_card<S: GuiHost>(
         cluster_name: name_base.clone(),
         workers: 1,
         k8s_image_or_version: None,
-        host_cluster_id: None,
-        host_namespace: None,
+        host_cluster_id: vcluster_host_cluster_id.clone(),
+        host_namespace: is_vcluster
+            .then(|| ctx.gui.selected_single_namespace())
+            .flatten(),
         confirmation_name: conf,
     };
 
@@ -324,7 +336,7 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.create"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .disabled(!p.available)
+                .disabled(mutate_disabled)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(create_spec.clone()));
                 })
@@ -334,7 +346,7 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.start"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(!p.available)
+                .disabled(mutate_disabled)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(start_spec.clone()));
                 })
@@ -344,7 +356,7 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.stop"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(!p.available)
+                .disabled(mutate_disabled)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(stop_spec.clone()));
                 })
@@ -354,7 +366,7 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.import_kubeconfig"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(!p.available)
+                .disabled(!p.available || (is_vcluster && vcluster_host_cluster_id.is_none()))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(import_spec.clone()));
                 })
@@ -365,7 +377,7 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.reset"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .disabled(!p.available || !delete_confirmed)
+                .disabled(mutate_disabled || !delete_confirmed)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(reset_spec.clone()));
                 })
@@ -375,14 +387,14 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.delete"))
                 .variant(ButtonVariant::Danger)
                 .control_size(ControlSize::Small)
-                .disabled(!p.available || !delete_confirmed)
+                .disabled(mutate_disabled || !delete_confirmed)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(delete_spec.clone()));
                 })
                 .build(k),
         );
 
-    col()
+    let mut card = col()
         .key(format!("local-provider-{idx}"))
         .w_full()
         .min_w(0.0)
@@ -392,7 +404,18 @@ fn render_provider_card<S: GuiHost>(
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak)
         .child(header)
-        .child(actions_row)
+        .child(actions_row);
+    if vcluster_blocked {
+        card = card.child(
+            text(tr(lang, "local_clusters.vcluster_host_hint"))
+                .font(k.ty.small)
+                .color(theme.k8s.failed.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    card
 }
 
 fn render_capi_cluster_row<S: GuiHost>(
