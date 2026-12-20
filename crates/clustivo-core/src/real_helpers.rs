@@ -11,7 +11,8 @@ use clustivo_helm::{
     parse_argocd_application_set, parse_gitops_object, parse_helm_storage_name,
 };
 use clustivo_k8s::codec::{
-    base64_decode, json_to_yaml, parse_yaml_documents, strip_neat_gitops_yaml,
+    base64_decode, json_to_yaml, parse_yaml_documents, strip_neat_gitops_fields_in_place,
+    strip_neat_gitops_yaml,
 };
 use clustivo_k8s::{ClusterPool, KubeconfigCatalog, WatchBatch};
 use clustivo_platform::{LocalStore, upsert_keymap_binding};
@@ -739,12 +740,8 @@ pub fn format_resource_export(
                 json_to_yaml(&safe_val)
             }
             ExportFormat::NeatYaml => {
-                let source_yaml = if !yaml.trim().is_empty() {
-                    SafetyGuard::redact_yaml_secrets(yaml)
-                } else {
-                    json_to_yaml(&safe_val)?
-                };
-                strip_neat_gitops_yaml(&source_yaml)
+                strip_neat_gitops_fields_in_place(&mut safe_val);
+                json_to_yaml(&safe_val)
             }
             ExportFormat::Json => Ok(serde_json::to_string_pretty(&safe_val)?),
         };

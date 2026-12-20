@@ -824,7 +824,7 @@ fn is_pem_private_key_end(line: &str) -> bool {
 fn redact_last_applied_value(raw_val: &str) -> String {
     let trimmed = raw_val.trim();
     if trimmed.is_empty() {
-        return REDACTED_MARKER.to_owned();
+        return format!("\"{REDACTED_MARKER}\"");
     }
     // Unwrap YAML single/double-quoted JSON string when present.
     let candidate = if trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2 {
@@ -838,9 +838,9 @@ fn redact_last_applied_value(raw_val: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<Value>(&candidate) {
         let redacted = SafetyGuard::redact_json_secrets(&parsed);
         let serialized = redacted.to_string();
-        serde_json::to_string(&serialized).unwrap_or_else(|_| REDACTED_MARKER.to_owned())
+        serde_json::to_string(&serialized).unwrap_or_else(|_| format!("\"{REDACTED_MARKER}\""))
     } else {
-        REDACTED_MARKER.to_owned()
+        format!("\"{REDACTED_MARKER}\"")
     }
 }
 
@@ -854,6 +854,15 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
         let trimmed = body.trim();
         let indent = body.len().saturating_sub(body.trim_start().len());
         let prefix = format!("{diff_prefix}{}", &body[..indent]);
+
+        // Skip continuation lines of an already-redacted YAML block scalar (`|`, `|-`, `>`, `>-`)
+        // before PEM/block-mapping checks so the redacted YAML remains syntactically valid.
+        if let Some(scalar_indent) = redacted_scalar_indent {
+            if trimmed.is_empty() || indent > scalar_indent {
+                continue;
+            }
+            redacted_scalar_indent = None;
+        }
 
         if is_pem_private_key_begin(body) {
             in_pem_block = true;
@@ -871,18 +880,6 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
             continue;
         }
 
-        if let Some(scalar_indent) = redacted_scalar_indent {
-            if trimmed.is_empty() || indent > scalar_indent {
-                if !trimmed.is_empty() {
-                    out.push(format!("{prefix}{REDACTED_MARKER}"));
-                } else {
-                    out.push(line.to_owned());
-                }
-                continue;
-            }
-            redacted_scalar_indent = None;
-        }
-
         if let Some(block_indent) = secret_block_indent {
             if !trimmed.is_empty() && !trimmed.starts_with('#') && indent <= block_indent {
                 secret_block_indent = None;
@@ -890,14 +887,13 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
                 out.push(line.to_owned());
                 continue;
             } else if let Some((key_part, val_part)) = trimmed.split_once(':') {
-                out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                out.push(format!("{prefix}{key_part}: \"{REDACTED_MARKER}\""));
                 if is_yaml_block_scalar_indicator(val_part) {
                     redacted_scalar_indent = Some(indent);
                 }
                 continue;
             } else {
                 // Multi-line continuation inside Secret `data:` / `stringData:` must never leak.
-                out.push(format!("{prefix}{REDACTED_MARKER}"));
                 continue;
             }
         }
@@ -913,7 +909,7 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
                 }
                 // Flow mapping (`data: { password: "secret" }`) or inline value
                 if val_trimmed != "{}" && val_trimmed != "null" && val_trimmed != "~" {
-                    out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                    out.push(format!("{prefix}{key_part}: \"{REDACTED_MARKER}\""));
                     if is_yaml_block_scalar_indicator(val_trimmed) {
                         redacted_scalar_indent = Some(indent);
                     }
@@ -927,7 +923,7 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
             let val_trimmed = val_part.trim();
             if key_clean == "kubectl.kubernetes.io/last-applied-configuration" {
                 if is_yaml_block_scalar_indicator(val_trimmed) {
-                    out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                    out.push(format!("{prefix}{key_part}: \"{REDACTED_MARKER}\""));
                     redacted_scalar_indent = Some(indent);
                 } else {
                     let redacted_val = redact_last_applied_value(val_trimmed);
@@ -939,7 +935,7 @@ fn redact_yaml_doc_lines(doc_lines: &[&str], is_secret_doc: bool, out: &mut Vec<
                 && !val_trimmed.is_empty()
                 && !val_trimmed.starts_with('#')
             {
-                out.push(format!("{prefix}{key_part}: {REDACTED_MARKER}"));
+                out.push(format!("{prefix}{key_part}: \"{REDACTED_MARKER}\""));
                 if is_yaml_block_scalar_indicator(val_trimmed) {
                     redacted_scalar_indent = Some(indent);
                 }

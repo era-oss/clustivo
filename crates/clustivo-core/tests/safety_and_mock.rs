@@ -4021,6 +4021,62 @@ data: { password: "FLOW_MAP_PASSWORD", key: "FLOW_MAP_KEY" }
 }
 
 #[test]
+fn redact_yaml_secrets_preserves_valid_yaml_for_multiline_block_scalar_last_applied_and_neat_export()
+ {
+    use clustivo_core::format_resource_export;
+    use clustivo_types::ExportFormat;
+
+    // Real Kubernetes objects created via `kubectl apply` serialize `last-applied-configuration`
+    // as a multiline YAML block scalar (`|`). Redacting it must keep valid parseable YAML and
+    // NeatYaml export must succeed on both `raw_json = Some(...)` and `raw_json = None` paths.
+    let live_svc_yaml = r#"apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-http
+  namespace: clustivo-e2e
+  uid: 11111111-2222-3333-4444-555555555555
+  resourceVersion: "4201"
+  annotations:
+    kubectl.kubernetes.io/last-applied-configuration: |
+      {"apiVersion":"v1","kind":"Service","metadata":{"name":"e2e-http","namespace":"clustivo-e2e"},"spec":{"ports":[{"port":80,"targetPort":8080}]}}
+spec:
+  clusterIP: 10.43.13.39
+  clusterIPs:
+    - 10.43.13.39
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+status:
+  loadBalancer: {}
+"#;
+
+    let redacted_yaml = SafetyGuard::redact_yaml_secrets(live_svc_yaml);
+    assert!(redacted_yaml.contains(REDACTED_MARKER));
+    let parsed_docs = clustivo_k8s::codec::parse_yaml_documents(&redacted_yaml)
+        .expect("redacted YAML with block-scalar last-applied-configuration must stay valid YAML");
+    assert_eq!(parsed_docs.len(), 1);
+
+    let neat_from_yaml = format_resource_export(live_svc_yaml, None, ExportFormat::NeatYaml)
+        .expect("NeatYaml export from YAML-only path must succeed");
+    assert!(!neat_from_yaml.contains("last-applied-configuration"));
+    assert!(!neat_from_yaml.contains("resourceVersion:"));
+    assert!(!neat_from_yaml.contains("clusterIP:"));
+    assert!(!neat_from_yaml.contains("\nstatus:"));
+
+    let raw_json = clustivo_k8s::codec::parse_yaml_documents(live_svc_yaml)
+        .unwrap()
+        .remove(0);
+    let neat_from_json =
+        format_resource_export(live_svc_yaml, Some(&raw_json), ExportFormat::NeatYaml)
+            .expect("NeatYaml export from raw_json path must succeed");
+    assert!(!neat_from_json.contains("last-applied-configuration"));
+    assert!(!neat_from_json.contains("resourceVersion:"));
+    assert!(!neat_from_json.contains("clusterIP:"));
+    assert!(!neat_from_json.contains("\nstatus:"));
+}
+
+#[test]
 fn redact_text_secrets_scrubs_compact_json_env_assignments_query_params_and_multiple_bearers() {
     let input = concat!(
         r#"{"token":"ghp_1234567890abcdefghij","other":"ok"}"#,

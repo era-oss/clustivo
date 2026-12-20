@@ -226,8 +226,9 @@ async fn gui01_headless_snapshot_cancels_live_streaming_watches_and_completes() 
 async fn gui01_headless_sanitize_does_not_deadlock_on_more_than_512_events() {
     let dir = tempfile::tempdir().expect("tempdir");
     let out_path = dir.path().join("sanitize.json");
+    let cancelled = Arc::new(AtomicUsize::new(0));
     let backend = StreamingWatchMockBackend {
-        watches_cancelled: Arc::new(AtomicUsize::new(0)),
+        watches_cancelled: Arc::clone(&cancelled),
         burst_events: 700,
     };
 
@@ -241,6 +242,10 @@ async fn gui01_headless_sanitize_does_not_deadlock_on_more_than_512_events() {
 
     assert_eq!(score, 94);
     assert_eq!(findings, 0);
+    assert!(
+        cancelled.load(Ordering::SeqCst) >= 10,
+        "headless --sanitize must hydrate cluster resources before running sanitizer"
+    );
     assert!(out_path.exists());
 }
 

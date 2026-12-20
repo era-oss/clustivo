@@ -15,8 +15,8 @@ use clustivo_platform::updater::trampoline::{
 };
 use clustivo_platform::{StandardPaths, write_export_file_atomic};
 use clustivo_types::{
-    AppError, ClusterId, CoreCommand, CoreEvent, Language, ResourceKindRef, ResourceRecord,
-    RollbackState, ThemeKind,
+    AppError, ClusterId, CoreCommand, CoreEvent, ErrorKind, Language, ResourceCategory,
+    ResourceKindRef, ResourceRecord, RollbackState, ThemeKind,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -631,12 +631,175 @@ pub async fn run_headless_snapshot_with_backend_timeout(
     Ok(total_resources)
 }
 
-/// Runs headless `--sanitize <out.json|out.sarif>` against `backend`, writing structured JSON or
+fn sanitizer_watch_kinds() -> Vec<ResourceKindRef> {
+    let mk = |group: &str,
+              version: &str,
+              kind: &str,
+              plural: &str,
+              namespaced: bool,
+              category: ResourceCategory| ResourceKindRef {
+        group: group.to_owned(),
+        version: version.to_owned(),
+        kind: kind.to_owned(),
+        plural: plural.to_owned(),
+        namespaced,
+        short_names: Vec::new(),
+        category,
+    };
+    vec![
+        ResourceKindRef::node(),
+        ResourceKindRef::pod(),
+        ResourceKindRef::deployment(),
+        mk(
+            "apps",
+            "v1",
+            "StatefulSet",
+            "statefulsets",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        mk(
+            "apps",
+            "v1",
+            "DaemonSet",
+            "daemonsets",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        mk(
+            "apps",
+            "v1",
+            "ReplicaSet",
+            "replicasets",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        mk(
+            "batch",
+            "v1",
+            "Job",
+            "jobs",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        mk(
+            "batch",
+            "v1",
+            "CronJob",
+            "cronjobs",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        ResourceKindRef::service(),
+        mk(
+            "networking.k8s.io",
+            "v1",
+            "Ingress",
+            "ingresses",
+            true,
+            ResourceCategory::Networking,
+        ),
+        mk(
+            "",
+            "v1",
+            "ConfigMap",
+            "configmaps",
+            true,
+            ResourceCategory::Config,
+        ),
+        mk(
+            "",
+            "v1",
+            "Secret",
+            "secrets",
+            true,
+            ResourceCategory::Config,
+        ),
+        mk(
+            "",
+            "v1",
+            "PersistentVolumeClaim",
+            "persistentvolumeclaims",
+            true,
+            ResourceCategory::Storage,
+        ),
+        mk(
+            "policy",
+            "v1",
+            "PodDisruptionBudget",
+            "poddisruptionbudgets",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        mk(
+            "autoscaling",
+            "v2",
+            "HorizontalPodAutoscaler",
+            "horizontalpodautoscalers",
+            true,
+            ResourceCategory::Workloads,
+        ),
+        mk(
+            "",
+            "v1",
+            "ServiceAccount",
+            "serviceaccounts",
+            true,
+            ResourceCategory::Rbac,
+        ),
+        mk(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "Role",
+            "roles",
+            true,
+            ResourceCategory::Rbac,
+        ),
+        mk(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "ClusterRole",
+            "clusterroles",
+            false,
+            ResourceCategory::Rbac,
+        ),
+        mk(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "RoleBinding",
+            "rolebindings",
+            true,
+            ResourceCategory::Rbac,
+        ),
+        mk(
+            "rbac.authorization.k8s.io",
+            "v1",
+            "ClusterRoleBinding",
+            "clusterrolebindings",
+            false,
+            ResourceCategory::Rbac,
+        ),
+    ]
+}
+
+/// Runs headless `--sanitize <out.json|out.sarif>` against `backend`, hydrating cluster resources
+/// into the backend snapshot cache before invoking `RunSanitizer` and writing structured JSON or
 /// SARIF 2.1.0 atomically via [`write_export_file_atomic`].
 pub async fn run_headless_sanitize_with_backend(
     backend: &dyn CoreBackend,
     cluster_id: ClusterId,
     out_path: &Path,
+) -> Result<(u8, usize), AppError> {
+    run_headless_sanitize_with_backend_timeout(backend, cluster_id, out_path, SNAPSHOT_KIND_TIMEOUT)
+        .await
+}
+
+/// Runs headless `--sanitize <out.json|out.sarif>` with an explicit per-kind hydration timeout.
+pub async fn run_headless_sanitize_with_backend_timeout(
+    backend: &dyn CoreBackend,
+    cluster_id: ClusterId,
+    out_path: &Path,
+    per_kind_timeout: Duration,
 ) -> Result<(u8, usize), AppError> {
     let is_sarif = out_path
         .file_name()
@@ -646,8 +809,11 @@ pub async fn run_headless_sanitize_with_backend(
             lower.ends_with(".sarif") || lower.ends_with(".sarif.json")
         });
 
-    let (tx, mut rx) = mpsc::channel(256);
-    let cancel = CancellationToken::new();
+    let (tx, mut rx) = mpsc::channel(512);
+    let root_cancel = CancellationToken::new();
+    let active_watch_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let collector_cancels = Arc::clone(&active_watch_cancels);
 
     // Drain `rx` concurrently so large event bursts never deadlock bounded channel senders (`GUI-01`).
     let collector = tokio::spawn(async move {
@@ -655,6 +821,18 @@ pub async fn run_headless_sanitize_with_backend(
         let mut sarif_json = None;
         while let Some(ev) = rx.recv().await {
             match ev {
+                CoreEvent::ResourceBatch {
+                    kind,
+                    is_reset: true,
+                    ..
+                } => {
+                    let canonical = kind.canonical_key();
+                    if let Ok(mut map) = collector_cancels.lock()
+                        && let Some(tok) = map.remove(&canonical)
+                    {
+                        tok.cancel();
+                    }
+                }
                 CoreEvent::SanitizerCompleted(r) => report = Some(r),
                 CoreEvent::SarifExportReady { sarif_json: s, .. } => sarif_json = Some(s),
                 _ => {}
@@ -663,23 +841,75 @@ pub async fn run_headless_sanitize_with_backend(
         (report, sarif_json)
     });
 
-    let mut cmds = vec![
-        CoreCommand::ConnectCluster {
-            cluster_id: cluster_id.clone(),
-        },
-        CoreCommand::RunSanitizer {
-            cluster_id: cluster_id.clone(),
-        },
-    ];
+    if let Err(err) = backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cluster_id.clone(),
+            },
+            tx.clone(),
+            root_cancel.clone(),
+        )
+        .await
+    {
+        drop(tx);
+        drop(collector.await);
+        return Err(err);
+    }
+
+    // Hydrate every sanitizer resource kind into the backend's snapshot cache before scanning,
+    // cancelling each streaming watch as soon as its initial reset batch arrives. Partial-RBAC
+    // Forbidden / NotFound errors on optional kinds are skipped so partial clusters still sanitize.
+    for kind in sanitizer_watch_kinds() {
+        let canonical = kind.canonical_key();
+        let kind_cancel = root_cancel.child_token();
+        if let Ok(mut map) = active_watch_cancels.lock() {
+            map.insert(canonical.clone(), kind_cancel.clone());
+        }
+
+        let cmd = CoreCommand::WatchResourceKind {
+            cluster_ids: vec![cluster_id.clone()],
+            kind,
+            namespace: None,
+        };
+        let timed = tokio::time::timeout(
+            per_kind_timeout,
+            backend.execute(cmd, tx.clone(), kind_cancel.clone()),
+        )
+        .await;
+
+        if let Ok(mut map) = active_watch_cancels.lock() {
+            map.remove(&canonical);
+        }
+
+        match timed {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if !kind_cancel.is_cancelled()
+                    && !matches!(err.kind, ErrorKind::Forbidden | ErrorKind::NotFound)
+                {
+                    drop(tx);
+                    drop(collector.await);
+                    return Err(err);
+                }
+            }
+            Err(_elapsed) => {
+                kind_cancel.cancel();
+            }
+        }
+    }
+
+    let mut post_cmds = vec![CoreCommand::RunSanitizer {
+        cluster_id: cluster_id.clone(),
+    }];
     if is_sarif {
-        cmds.push(CoreCommand::ExportSarif {
+        post_cmds.push(CoreCommand::ExportSarif {
             cluster_id: cluster_id.clone(),
             pack_id: None,
         });
     }
 
-    for cmd in cmds {
-        if let Err(err) = backend.execute(cmd, tx.clone(), cancel.clone()).await {
+    for cmd in post_cmds {
+        if let Err(err) = backend.execute(cmd, tx.clone(), root_cancel.clone()).await {
             drop(tx);
             drop(collector.await);
             return Err(err);
@@ -764,6 +994,8 @@ pub fn execute_headless_cli(cli: &CliArgs) -> Result<String, AppError> {
                 out_path.display()
             ));
         }
+
+        rt.block_on(backend.shutdown());
     }
 
     Ok(lines.join("\n"))
