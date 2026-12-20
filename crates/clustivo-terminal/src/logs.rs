@@ -1291,6 +1291,16 @@ fn contains_token(haystack: &str, token: &str) -> bool {
     false
 }
 
+/// Alias for [`LogSpan`] exported for callers parsing ANSI SGR spans (`F-07.2`, T1-08).
+pub type AnsiSpan = LogSpan;
+
+/// Strips ANSI escape sequences and parses SGR styling into byte-offset [`AnsiSpan`] ranges
+/// within the returned plain text (`F-07.2`, T1-08).
+#[must_use]
+pub fn strip_and_parse_ansi(raw: &str) -> (String, Vec<AnsiSpan>) {
+    parse_ansi_spans(raw)
+}
+
 /// Parses ANSI SGR escape sequences using `anstyle-parse`, returning plain stripped text
 /// and styled [`LogSpan`] byte ranges within that plain text.
 #[must_use]
@@ -1367,7 +1377,32 @@ impl SpanCollector {
                 100..=107 => self.bg_rgb = Some(ansi16_to_rgb(code - 100 + 8)),
                 38 | 48 => {
                     let is_fg = code == 38;
-                    if let Some(mode_part) = iter.next() {
+                    if part.len() >= 3 && part[1] == 5 {
+                        // Colon-separated 256-color form: `38:5:N` / `48:5:N`.
+                        let rgb = ansi256_to_rgb(u8::try_from(part[2].min(255)).unwrap_or(0));
+                        if is_fg {
+                            self.fg_rgb = Some(rgb);
+                        } else {
+                            self.bg_rgb = Some(rgb);
+                        }
+                    } else if part.len() >= 5 && part[1] == 2 {
+                        // Colon-separated truecolor: `38:2:cs:R:G:B` or `38:2:R:G:B`.
+                        let (r, g, b) = if part.len() >= 6 {
+                            (part[3], part[4], part[5])
+                        } else {
+                            (part[2], part[3], part[4])
+                        };
+                        let rgb = [
+                            u8::try_from(r.min(255)).unwrap_or(0),
+                            u8::try_from(g.min(255)).unwrap_or(0),
+                            u8::try_from(b.min(255)).unwrap_or(0),
+                        ];
+                        if is_fg {
+                            self.fg_rgb = Some(rgb);
+                        } else {
+                            self.bg_rgb = Some(rgb);
+                        }
+                    } else if let Some(mode_part) = iter.next() {
                         match mode_part.first().copied().unwrap_or(0) {
                             5 => {
                                 if let Some(idx_part) = iter.next() {

@@ -6,11 +6,14 @@
 //! and hydrates macOS login-shell `PATH` when discovering the default binary.
 
 use std::ffi::OsStr;
+use std::future::{Future, poll_fn};
 use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
@@ -719,6 +722,15 @@ impl HelmCli {
         let stderr_pipe = child.stderr.take();
         let stdin_pipe = child.stdin.take();
 
+        let mut stdin_task = stdin_payload.zip(stdin_pipe).map(|(payload, mut stdin)| {
+            let payload_bytes = payload.as_bytes().to_vec();
+            AbortOnDrop::new(tokio::spawn(async move {
+                if let Err(err) = stdin.write_all(&payload_bytes).await {
+                    tracing::debug!(error = %err, "failed writing values YAML to helm stdin");
+                }
+                drop(stdin);
+            }))
+        });
         let mut stdout_task = AbortOnDrop::new(tokio::spawn(async move {
             read_pipe_capped(stdout_pipe, max_bytes).await
         }));
@@ -726,50 +738,102 @@ impl HelmCli {
             read_pipe_capped(stderr_pipe, max_bytes).await
         }));
 
+        let mut status: Option<std::process::ExitStatus> = None;
+        let mut stdout_done: Option<Vec<u8>> = None;
+        let mut stderr_done: Option<Vec<u8>> = None;
+
         let exec_res = tokio::time::timeout(effective_timeout, async {
-            if let (Some(payload), Some(mut stdin)) = (stdin_payload, stdin_pipe) {
-                let write_res = stdin.write_all(payload.as_bytes()).await;
-                if let Err(err) = write_res {
-                    tracing::debug!(error = %err, "failed writing values YAML to helm stdin");
+            let mut wait_fut = pin!(child.wait());
+            poll_fn(|cx| {
+                if stdout_done.is_none()
+                    && let Poll::Ready(res) = stdout_task.poll_join(cx, "helm stdout reader")
+                {
+                    match res {
+                        Ok(Ok((bytes, false))) => stdout_done = Some(bytes),
+                        Ok(Ok((_, true))) => {
+                            return Poll::Ready(Err(HelmCliError::Io {
+                                message: format!(
+                                    "helm command output exceeded maximum capture limit of {max_bytes} bytes"
+                                ),
+                            }));
+                        }
+                        Ok(Err(err)) => {
+                            return Poll::Ready(Err(HelmCliError::Io {
+                                message: err.to_string(),
+                            }));
+                        }
+                        Err(err) => return Poll::Ready(Err(err)),
+                    }
                 }
-                drop(stdin);
-            }
 
-            let status = child.wait().await.map_err(|err| HelmCliError::Io {
-                message: err.to_string(),
-            })?;
-            let (stdout_bytes, stdout_exceeded) = stdout_task
-                .join("helm stdout reader")
-                .await?
-                .map_err(|err| HelmCliError::Io {
-                    message: err.to_string(),
-                })?;
-            let (stderr_bytes, stderr_exceeded) = stderr_task
-                .join("helm stderr reader")
-                .await?
-                .map_err(|err| HelmCliError::Io {
-                    message: err.to_string(),
-                })?;
+                if stderr_done.is_none()
+                    && let Poll::Ready(res) = stderr_task.poll_join(cx, "helm stderr reader")
+                {
+                    match res {
+                        Ok(Ok((bytes, false))) => stderr_done = Some(bytes),
+                        Ok(Ok((_, true))) => {
+                            return Poll::Ready(Err(HelmCliError::Io {
+                                message: format!(
+                                    "helm command output exceeded maximum capture limit of {max_bytes} bytes"
+                                ),
+                            }));
+                        }
+                        Ok(Err(err)) => {
+                            return Poll::Ready(Err(HelmCliError::Io {
+                                message: err.to_string(),
+                            }));
+                        }
+                        Err(err) => return Poll::Ready(Err(err)),
+                    }
+                }
 
-            if stdout_exceeded || stderr_exceeded {
-                return Err(HelmCliError::Io {
-                    message: format!(
-                        "helm command output exceeded maximum capture limit of {max_bytes} bytes"
-                    ),
-                });
-            }
+                if status.is_none()
+                    && let Poll::Ready(wait_res) = wait_fut.as_mut().poll(cx)
+                {
+                    match wait_res {
+                        Ok(s) => status = Some(s),
+                        Err(err) => {
+                            return Poll::Ready(Err(HelmCliError::Io {
+                                message: err.to_string(),
+                            }));
+                        }
+                    }
+                }
 
-            Ok((status, stdout_bytes, stderr_bytes))
+                if status.is_some() && stdout_done.is_some() && stderr_done.is_some() {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await
         })
         .await;
 
-        let (status, stdout_bytes, stderr_bytes) = match exec_res {
-            Ok(inner) => inner?,
-            Err(_) => {
+        match exec_res {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                if let Some(task) = stdin_task.as_mut() {
+                    task.abort();
+                }
                 stdout_task.abort();
                 stderr_task.abort();
-                drop(child.start_kill());
-                drop(child.wait().await);
+                if status.is_none() {
+                    drop(child.start_kill());
+                    drop(tokio::time::timeout(Duration::from_secs(2), child.wait()).await);
+                }
+                return Err(err);
+            }
+            Err(_) => {
+                if let Some(task) = stdin_task.as_mut() {
+                    task.abort();
+                }
+                stdout_task.abort();
+                stderr_task.abort();
+                if status.is_none() {
+                    drop(child.start_kill());
+                    drop(tokio::time::timeout(Duration::from_secs(2), child.wait()).await);
+                }
                 return Err(HelmCliError::Io {
                     message: format!(
                         "helm command timed out after {}ms",
@@ -777,7 +841,13 @@ impl HelmCli {
                     ),
                 });
             }
-        };
+        }
+
+        let status = status.ok_or_else(|| HelmCliError::Io {
+            message: "helm command completed without exit status".to_owned(),
+        })?;
+        let stdout_bytes = stdout_done.unwrap_or_default();
+        let stderr_bytes = stderr_done.unwrap_or_default();
 
         let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
@@ -808,17 +878,21 @@ impl<T> AbortOnDrop<T> {
         }
     }
 
-    async fn join(&mut self, label: &str) -> Result<T, HelmCliError> {
+    fn poll_join(&mut self, cx: &mut Context<'_>, label: &str) -> Poll<Result<T, HelmCliError>> {
         let Some(handle) = self.0.as_mut() else {
-            return Err(HelmCliError::Io {
+            return Poll::Ready(Err(HelmCliError::Io {
                 message: format!("{label} already awaited or aborted"),
-            });
+            }));
         };
-        let res = handle.await;
-        self.0 = None;
-        res.map_err(|err| HelmCliError::Io {
-            message: format!("{label} failed: {err}"),
-        })
+        match Pin::new(handle).poll(cx) {
+            Poll::Ready(res) => {
+                self.0 = None;
+                Poll::Ready(res.map_err(|err| HelmCliError::Io {
+                    message: format!("{label} failed: {err}"),
+                }))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 

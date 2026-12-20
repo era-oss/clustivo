@@ -686,11 +686,37 @@ fn run_codesign_sign(target: &Path, identity: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Returns `true` if `path` begins with a 32-bit, 64-bit, or universal Mach-O magic header.
+fn is_macho_binary_file(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    if file.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    let be = u32::from_be_bytes(magic);
+    matches!(
+        be,
+        0xFEED_FACE
+            | 0xCEFA_EDFE
+            | 0xFEED_FACF
+            | 0xCFFA_EDFE
+            | 0xCAFE_BABE
+            | 0xBEBA_FECA
+            | 0xCAFE_BABF
+            | 0xBFBA_FECA
+    )
+}
+
 /// Collects nested binaries/dylibs/frameworks inside `<app>/Contents` deepest-first for
-/// inside-out macOS re-signing.
+/// inside-out macOS re-signing, including extensionless Mach-O helper executables under
+/// `Contents/Helpers/` (and any other nested Mach-O files outside `Contents/MacOS`).
 fn collect_nested_signable_paths(app_bundle: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let contents = app_bundle.join("Contents");
+    let main_macos_dir = contents.join("MacOS");
     let mut stack = vec![contents];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -714,7 +740,12 @@ fn collect_nested_signable_paths(app_bundle: &Path) -> Vec<PathBuf> {
                 {
                     found.push(path);
                 }
-            } else if name.ends_with(".dylib") || name.ends_with(".so") {
+            } else if name.ends_with(".dylib")
+                || name.ends_with(".so")
+                || (meta.file_type().is_file()
+                    && path.parent() != Some(main_macos_dir.as_path())
+                    && is_macho_binary_file(&path))
+            {
                 found.push(path);
             }
         }
@@ -1102,5 +1133,32 @@ TeamIdentifier=ABCD123456
             plan_update_signing_action(&other_signed, &unsigned, &[]),
             UpdateSigningPlan::RefuseDowngrade { .. }
         ));
+    }
+
+    #[test]
+    fn collect_nested_signable_paths_detects_extensionless_macho_helpers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("Clustivo.app");
+        let helpers = app.join("Contents").join("Helpers");
+        let macos = app.join("Contents").join("MacOS");
+        let resources = app.join("Contents").join("Resources");
+        std::fs::create_dir_all(&helpers).unwrap();
+        std::fs::create_dir_all(&macos).unwrap();
+        std::fs::create_dir_all(&resources).unwrap();
+
+        let helper_64 = helpers.join("clustivo-helper");
+        std::fs::write(&helper_64, [0xFE, 0xED, 0xFA, 0xCF, 0x00, 0x00]).unwrap();
+        let helper_fat = helpers.join("clustivo-fat-helper");
+        std::fs::write(&helper_fat, [0xCA, 0xFE, 0xBA, 0xBE, 0x00, 0x00]).unwrap();
+        let plain_txt = resources.join("README");
+        std::fs::write(&plain_txt, b"plain text file").unwrap();
+        let main_exe = macos.join("clustivo");
+        std::fs::write(&main_exe, [0xFE, 0xED, 0xFA, 0xCF, 0x00, 0x00]).unwrap();
+
+        let collected = collect_nested_signable_paths(&app);
+        assert!(collected.contains(&helper_64));
+        assert!(collected.contains(&helper_fat));
+        assert!(!collected.contains(&plain_txt));
+        assert!(!collected.contains(&main_exe));
     }
 }

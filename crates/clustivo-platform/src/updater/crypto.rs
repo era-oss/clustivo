@@ -767,8 +767,9 @@ impl Sha256Hasher {
         }
     }
 
+    /// Finalizes the FIPS 180-4 SHA-256 hash and returns the raw 32-byte digest.
     #[must_use]
-    pub fn finalize_hex(self) -> String {
+    pub fn finalize_bytes(self) -> [u8; 32] {
         let mut state = self.state;
         let mut final_block = [0u8; 64];
         final_block[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
@@ -785,7 +786,12 @@ impl Sha256Hasher {
         for (i, word) in state.iter().enumerate() {
             bytes[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
-        encode_hex(&bytes)
+        bytes
+    }
+
+    #[must_use]
+    pub fn finalize_hex(self) -> String {
+        encode_hex(&self.finalize_bytes())
     }
 }
 

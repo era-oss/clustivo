@@ -1697,6 +1697,48 @@ pub struct PoliciesFile {
     pub packs: Vec<PolicyPack>,
 }
 
+/// Root TOML document persisted to `aliases.toml` (`F-02.2`), supporting global and per-cluster
+/// custom `:command` resource aliases.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AliasesFile {
+    /// Global alias table (`alias -> target`, e.g. `"po" -> "pods"`).
+    #[serde(default)]
+    pub aliases: std::collections::BTreeMap<String, String>,
+    /// Per-cluster alias overrides (`cluster_id -> { alias -> target }`).
+    #[serde(default)]
+    pub clusters: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
+impl AliasesFile {
+    /// Returns the merged alias map for `cluster_id`, with per-cluster overrides taking precedence
+    /// over global aliases.
+    #[must_use]
+    pub fn effective_for_cluster(
+        &self,
+        cluster_id: Option<&str>,
+    ) -> std::collections::BTreeMap<String, String> {
+        let mut merged = self.aliases.clone();
+        if let Some(cid) = cluster_id
+            && let Some(overrides) = self.clusters.get(cid)
+        {
+            for (k, v) in overrides {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+        merged
+    }
+}
+
+/// Loads custom command aliases from `paths.aliases_toml_path()`, defaulting to empty.
+pub fn load_aliases_or_default(paths: &StandardPaths) -> Result<AliasesFile, AppError> {
+    read_toml_or_default(&paths.aliases_toml_path())
+}
+
+/// Atomically saves custom command aliases to `paths.aliases_toml_path()`.
+pub fn save_aliases_atomic(paths: &StandardPaths, file: &AliasesFile) -> Result<(), AppError> {
+    write_toml_atomic(&paths.aliases_toml_path(), file)
+}
+
 /// Loads declarative action plugins from `paths.plugins_toml_path()`, defaulting to empty.
 pub fn load_plugins_or_default(paths: &StandardPaths) -> Result<PluginsFile, AppError> {
     read_toml_or_default(&paths.plugins_toml_path())
@@ -2510,5 +2552,33 @@ mod tests {
         assert_eq!(total_capped, MAX_STORED_APP_ERROR_LOGS);
         assert_eq!(capped.len(), MAX_STORED_APP_ERROR_LOGS);
         assert_eq!(capped[0].id, newest.id);
+    }
+
+    #[test]
+    fn atomic_aliases_toml_round_trip_supports_global_and_per_cluster_tables() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+
+        let initial = load_aliases_or_default(&paths).unwrap();
+        assert!(initial.aliases.is_empty());
+        assert!(initial.clusters.is_empty());
+
+        let mut file = AliasesFile::default();
+        file.aliases.insert("po".to_owned(), "pods".to_owned());
+        file.aliases
+            .insert("dp".to_owned(), "deployments".to_owned());
+        let mut prod_map = std::collections::BTreeMap::new();
+        prod_map.insert("dp".to_owned(), "rollouts".to_owned());
+        prod_map.insert("gw".to_owned(), "gateways".to_owned());
+        file.clusters.insert("prod-east".to_owned(), prod_map);
+
+        save_aliases_atomic(&paths, &file).unwrap();
+        let reloaded = load_aliases_or_default(&paths).unwrap();
+        assert_eq!(reloaded, file);
+
+        let effective = reloaded.effective_for_cluster(Some("prod-east"));
+        assert_eq!(effective.get("po").map(String::as_str), Some("pods"));
+        assert_eq!(effective.get("dp").map(String::as_str), Some("rollouts"));
+        assert_eq!(effective.get("gw").map(String::as_str), Some("gateways"));
     }
 }

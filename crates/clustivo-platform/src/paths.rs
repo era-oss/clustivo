@@ -217,13 +217,17 @@ impl StandardPaths {
         self.state_dir.join("daemon.pid")
     }
 
-    /// Creates `config_dir`, `data_dir`, `state_dir`, and `cache_dir` and enforces `0o700`
-    /// directory permissions on Unix (`SEC-19`).
+    /// Creates `config_dir`, `data_dir`, `state_dir`, `cache_dir`, and (when scoped under `home`,
+    /// e.g. `CLUSTIVO_HOME` sandboxes) `temp_dir`, enforcing `0o700` directory permissions on Unix
+    /// (`SEC-19`, `F-19.1`).
     pub fn ensure_private_dirs(&self) -> Result<(), AppError> {
         ensure_private_dir(&self.config_dir)?;
         ensure_private_dir(&self.data_dir)?;
         ensure_private_dir(&self.state_dir)?;
         ensure_private_dir(&self.cache_dir)?;
+        if self.temp_dir.starts_with(&self.home) && self.temp_dir != self.home {
+            ensure_private_dir(&self.temp_dir)?;
+        }
         Ok(())
     }
 }
@@ -378,5 +382,26 @@ mod tests {
             Some(PathBuf::from(r"C:\Users\alice"))
         );
         assert_eq!(resolve_os_home_dir_from(None, None, true), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dirs_clamps_preexisting_sandbox_temp_dir_to_0700() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        std::fs::create_dir_all(&paths.temp_dir).unwrap();
+        std::fs::set_permissions(&paths.temp_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        paths.ensure_private_dirs().unwrap();
+
+        let mode = std::fs::symlink_metadata(&paths.temp_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        crate::daemon_transport::ensure_secure_socket_dir(&paths.temp_dir).unwrap();
     }
 }

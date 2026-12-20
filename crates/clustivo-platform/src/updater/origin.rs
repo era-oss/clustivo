@@ -128,8 +128,11 @@ where
             if let Some(pkg) = detect_scoop_install(exe) {
                 return InstallOrigin::WindowsScoop { package: pkg };
             }
-            // 11. Windows MSI / Program Files (UNC `\\?\` aware)
-            if is_windows_program_files_path(exe) {
+            // 11. Windows MSI / Program Files, WinGet per-user packages, & per-user MSI (UNC `\\?\` aware)
+            if is_windows_program_files_path(exe)
+                || detect_winget_install(exe).is_some()
+                || is_windows_per_user_msi_path(exe)
+            {
                 return InstallOrigin::WindowsInstaller {
                     exe_path: exe.to_string_lossy().into_owned(),
                 };
@@ -338,6 +341,79 @@ pub fn is_windows_program_files_path(exe: &Path) -> bool {
         .any(|pf| trimmed == pf || trimmed.starts_with(&format!("{pf}/")))
 }
 
+/// Detects Windows WinGet per-user installs (`%LOCALAPPDATA%\Microsoft\WinGet\Packages\<id>\...`).
+#[must_use]
+pub fn detect_winget_install(exe: &Path) -> Option<String> {
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    let trimmed = norm.strip_prefix("//?/").unwrap_or(&norm);
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = lower.find("/microsoft/winget/packages/") {
+        let rest = &trimmed[idx + "/microsoft/winget/packages/".len()..];
+        let pkg_dir = rest.split('/').next()?.trim();
+        if !pkg_dir.is_empty() {
+            let pkg_id = pkg_dir
+                .split_once("__")
+                .map_or(pkg_dir, |(id, _)| id)
+                .trim();
+            if !pkg_id.is_empty() {
+                return Some(pkg_id.to_owned());
+            }
+        }
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let prefix = format!(
+            "{}/microsoft/winget/packages/",
+            local_app_data
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        );
+        if lower.starts_with(&prefix) {
+            let rest = &trimmed[prefix.len()..];
+            let pkg_dir = rest.split('/').next()?.trim();
+            if !pkg_dir.is_empty() {
+                let pkg_id = pkg_dir
+                    .split_once("__")
+                    .map_or(pkg_dir, |(id, _)| id)
+                    .trim();
+                if !pkg_id.is_empty() {
+                    return Some(pkg_id.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `exe` is located under a per-user Windows MSI install directory
+/// (`%LOCALAPPDATA%\Programs\Clustivo\...`).
+#[must_use]
+pub fn is_windows_per_user_msi_path(exe: &Path) -> bool {
+    let norm = exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let trimmed = norm.strip_prefix("//?/").unwrap_or(&norm);
+    if trimmed.contains("/appdata/local/programs/clustivo/") {
+        return true;
+    }
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let prefix = format!(
+            "{}/programs/clustivo/",
+            local_app_data
+                .to_string_lossy()
+                .replace('\\', "/")
+                .trim_end_matches('/')
+                .to_ascii_lowercase()
+        );
+        if trimmed.starts_with(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Detects binaries installed via Cargo (`~/.cargo/bin/...`).
 #[must_use]
 pub fn detect_cargo_install(exe: &Path) -> Option<String> {
@@ -458,7 +534,7 @@ fn probe_command_output(program: &str, args: &[&str], timeout: Duration) -> Opti
                     drop(child.wait());
                     return None;
                 }
-                std::thread::sleep(Duration::from_millis(15));
+                std::thread::park_timeout(Duration::from_millis(15));
             }
             Err(_) => return None,
         }
@@ -822,6 +898,41 @@ mod tests {
             InstallOrigin::LinuxDistroPackage { .. }
         ));
 
+        // 11b. Windows WinGet per-user & per-user MSI installs (`T1-15`)
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                Path::new(r"C:\Users\dev\AppData\Local\Programs\Clustivo\clustivo.exe"),
+                &win,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::WindowsInstaller { .. }
+        ));
+        let winget_exe = Path::new(
+            r"C:\Users\dev\AppData\Local\Microsoft\WinGet\Packages\Clustivo.Clustivo_Microsoft.Winget.Source_8wekyb3d8bbwe\clustivo.exe",
+        );
+        assert_eq!(
+            detect_winget_install(winget_exe).as_deref(),
+            Some("Clustivo.Clustivo_Microsoft.Winget.Source_8wekyb3d8bbwe")
+        );
+        assert!(matches!(
+            detect_install_origin_with_probes(
+                winget_exe,
+                &win,
+                None,
+                None,
+                false,
+                |_| None,
+                |_| false,
+                |_| None,
+            ),
+            InstallOrigin::WindowsInstaller { .. }
+        ));
+
         // 14. Standalone Binary (Linux ~/.local/bin & Windows portable)
         assert!(matches!(
             detect_install_origin_with_probes(
@@ -838,7 +949,7 @@ mod tests {
         ));
         assert!(matches!(
             detect_install_origin_with_probes(
-                Path::new(r"C:\Users\dev\AppData\Local\Programs\clustivo\clustivo.exe"),
+                Path::new(r"C:\Users\dev\Tools\clustivo\clustivo.exe"),
                 &win,
                 None,
                 None,

@@ -405,9 +405,15 @@ pub fn open_external_url(raw_url: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Validates that `path` is an existing regular non-symlink file and opens it in the host OS
-/// default viewer without invoking a shell or flashing a console window on Windows.
+/// Validates that `path` is an absolute, existing regular non-symlink file and opens it in the
+/// host OS default viewer without invoking a shell or flashing a console window on Windows.
 pub fn open_local_file_in_os(path: &Path) -> Result<(), AppError> {
+    if !path.is_absolute() || path.to_string_lossy().starts_with('-') {
+        return Err(AppError::validation(format!(
+            "refusing non-absolute or option-like local file path `{}`",
+            path.display()
+        )));
+    }
     let meta = fs::symlink_metadata(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AppError::not_found(format!("log file not found at `{}`", path.display()))
@@ -545,11 +551,35 @@ pub fn fill_os_random(dest: &mut [u8]) -> Result<(), AppError> {
 
 /// Atomically writes exported bytes (YAML, CSV, JSON, SARIF, PNG, PDF, logs) via a sibling
 /// temporary file + `sync_all` + rename so partial exports are never left on disk.
+///
+/// Refuses symlink targets and symlinked parent directories (`F-16.3`).
 pub fn write_export_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(AppError::validation(format!(
+                "refusing to overwrite symlink export target `{}`",
+                path.display()
+            )));
+        }
+        if !meta.file_type().is_file() {
+            return Err(AppError::validation(format!(
+                "refusing to overwrite non-regular export target `{}`",
+                path.display()
+            )));
+        }
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    if let Ok(pmeta) = fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return Err(AppError::validation(format!(
+            "refusing symlink export directory `{}`",
+            parent.display()
+        )));
+    }
     fs::create_dir_all(parent)
         .map_err(|e| AppError::storage(format!("failed creating export directory: {e}")))?;
 
@@ -716,6 +746,42 @@ mod tests {
 
         write_export_file_atomic(&target, br#"{"v":2}"#).unwrap();
         assert_eq!(fs::read(&target).unwrap(), br#"{"v":2}"#);
+    }
+
+    #[test]
+    fn open_local_file_rejects_relative_and_option_like_paths() {
+        let err = open_local_file_in_os(Path::new("-evil.log"))
+            .expect_err("leading dash relative path must be rejected");
+        assert!(err.message.contains("non-absolute"));
+
+        let err2 = open_local_file_in_os(Path::new("relative/report.log"))
+            .expect_err("relative path must be rejected");
+        assert!(err2.message.contains("non-absolute"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_export_file_atomic_refuses_symlink_target_and_parent() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"original").unwrap();
+
+        let sym_target = tmp.path().join("export-link.txt");
+        symlink(&victim, &sym_target).unwrap();
+        let err = write_export_file_atomic(&sym_target, b"overwritten")
+            .expect_err("symlink export target must be refused");
+        assert!(err.message.contains("symlink"));
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+
+        let real_dir = tmp.path().join("real-dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_dir = tmp.path().join("sym-dir");
+        symlink(&real_dir, &sym_dir).unwrap();
+        let err_dir = write_export_file_atomic(&sym_dir.join("out.txt"), b"data")
+            .expect_err("symlink parent directory must be refused");
+        assert!(err_dir.message.contains("symlink"));
     }
 
     #[test]

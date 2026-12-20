@@ -253,13 +253,15 @@ fn parse_orphan_filename_order(name: &str) -> Option<(i64, u8)> {
         return None;
     }
 
-    // Treat a 2-digit trailing segment as a collision suffix when preceded by a full epoch-ms
-    // timestamp (10+ digits).
+    // Treat a 2-digit trailing segment (`01`..=`99`) as a collision suffix whenever preceded by a
+    // numeric timestamp segment (supporting both full epoch-ms and shorter synthetic timestamps).
     if last.len() == 2
-        && let Some((_, prev)) = prefix.rsplit_once('-')
-        && prev.len() >= 10
+        && let Some((cluster_part, prev)) = prefix.rsplit_once('-')
+        && !cluster_part.is_empty()
+        && !prev.is_empty()
         && prev.bytes().all(|b| b.is_ascii_digit())
         && let (Ok(ts), Ok(seq)) = (prev.parse::<i64>(), last.parse::<u8>())
+        && (1..=MAX_COLLISION_SUFFIX).contains(&seq)
     {
         return Some((ts, seq));
     }
@@ -562,6 +564,30 @@ mod tests {
         assert!(
             remaining.contains(&format!("orphans-prod-{ts}-54.yaml")),
             "newest suffix -54 must be kept"
+        );
+    }
+
+    #[test]
+    fn parse_orphan_filename_order_handles_short_and_epoch_timestamps() {
+        assert_eq!(
+            parse_orphan_filename_order("orphans-prod-1760000000123.yaml"),
+            Some((1_760_000_000_123, 0))
+        );
+        assert_eq!(
+            parse_orphan_filename_order("orphans-prod-1760000000123-07.yaml"),
+            Some((1_760_000_000_123, 7))
+        );
+        assert_eq!(
+            parse_orphan_filename_order("orphans-dev-1000-01.yaml"),
+            Some((1000, 1))
+        );
+        assert_eq!(
+            parse_orphan_filename_order("orphans-dev-0-02.yaml"),
+            Some((0, 2))
+        );
+        assert_eq!(
+            parse_orphan_filename_order("orphans-prod-eu-1-420-12.yaml"),
+            Some((420, 12))
         );
     }
 }

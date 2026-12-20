@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use clustivo_types::{AppError, ErrorKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::paths::{StandardPaths, enforce_private_file_permissions};
+use crate::paths::{StandardPaths, enforce_private_file_permissions, ensure_private_dir};
 use crate::updater::crypto::sha256_hex;
 
 /// Environment variable disabling daemon auto-connect/auto-spawn (`1` / `true` / `yes`).
@@ -112,13 +112,15 @@ impl DaemonEndpoint {
 
         #[cfg(unix)]
         {
+            use std::os::unix::ffi::OsStrExt;
+
             let path = PathBuf::from(trimmed);
             if !path.is_absolute() {
                 return Err(AppError::validation(format!(
                     "{CLUSTIVO_DAEMON_SOCKET_ENV} must be an absolute path: {trimmed}"
                 )));
             }
-            if trimmed.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+            if path.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
                 return Err(AppError::validation(format!(
                     "{CLUSTIVO_DAEMON_SOCKET_ENV} exceeds {MAX_UNIX_SOCKET_PATH_BYTES} byte sun_path limit: {trimmed}"
                 )));
@@ -128,11 +130,7 @@ impl DaemonEndpoint {
 
         #[cfg(windows)]
         {
-            if !trimmed.starts_with(r"\\.\pipe\") && !trimmed.starts_with(r"\\?\pipe\") {
-                return Err(AppError::validation(format!(
-                    "{CLUSTIVO_DAEMON_SOCKET_ENV} must be a Windows named pipe path (\\\\.\\pipe\\...): {trimmed}"
-                )));
-            }
+            validate_windows_pipe_override(trimmed)?;
             Ok(Self::WindowsPipe(trimmed.to_owned()))
         }
     }
@@ -163,6 +161,39 @@ impl fmt::Display for DaemonEndpoint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.as_str_lossy())
     }
+}
+
+/// Validates an explicit Windows named pipe path (`\\.\pipe\<name>` or `\\?\pipe\<name>`),
+/// rejecting empty pipe names, control characters, trailing backslashes, and unsafe segments.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_windows_pipe_override(trimmed: &str) -> Result<(), AppError> {
+    let pipe_name = trimmed
+        .strip_prefix(r"\\.\pipe\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\pipe\"))
+        .ok_or_else(|| {
+            AppError::validation(format!(
+                "{CLUSTIVO_DAEMON_SOCKET_ENV} must be a Windows named pipe path (\\\\.\\pipe\\...): {trimmed}"
+            ))
+        })?;
+    if pipe_name.is_empty()
+        || pipe_name.len() > 240
+        || pipe_name.starts_with('\\')
+        || pipe_name.ends_with('\\')
+        || pipe_name.contains("\\\\")
+        || pipe_name.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+        })
+        || pipe_name
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(AppError::validation(format!(
+            "{CLUSTIVO_DAEMON_SOCKET_ENV} contains an invalid Windows named pipe name: {trimmed}"
+        )));
+    }
+    Ok(())
 }
 
 fn unix_lock_path_for_socket(socket_path: &Path) -> PathBuf {
@@ -279,15 +310,16 @@ pub fn resolve_unix_socket_path_for(
         (candidate, fallback)
     };
 
-    let sock_str = candidate_sock.to_string_lossy();
-    if sock_str.len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+    use std::os::unix::ffi::OsStrExt;
+
+    if candidate_sock.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
         return Ok(candidate_sock);
     }
 
-    let fb_str = fallback_sock.to_string_lossy();
-    if fb_str.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+    if fallback_sock.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
         return Err(AppError::validation(format!(
-            "Unix daemon socket path exceeds {MAX_UNIX_SOCKET_PATH_BYTES} bytes: {fb_str}"
+            "Unix daemon socket path exceeds {MAX_UNIX_SOCKET_PATH_BYTES} bytes: {}",
+            fallback_sock.display()
         )));
     }
     Ok(fallback_sock)
@@ -533,14 +565,22 @@ impl DaemonLock {
         }
     }
 
-    /// Acquires the exclusive daemon lock within `timeout`, yielding between attempts.
+    /// Acquires the exclusive daemon lock within `timeout`, offloading blocking filesystem lock
+    /// probes to `spawn_blocking` and yielding between attempts.
     pub async fn acquire_with_timeout(
         lock_path: &Path,
         timeout: Duration,
     ) -> Result<Self, AppError> {
         let deadline = Instant::now() + timeout;
+        let owned_path = lock_path.to_path_buf();
         loop {
-            if let Some(lock) = Self::try_acquire(lock_path)? {
+            let attempt_path = owned_path.clone();
+            let acquired = tokio::task::spawn_blocking(move || Self::try_acquire(&attempt_path))
+                .await
+                .map_err(|e| {
+                    AppError::internal(format!("daemon lock worker join failed: {e}"))
+                })??;
+            if let Some(lock) = acquired {
                 return Ok(lock);
             }
             if Instant::now() >= deadline {
@@ -625,6 +665,7 @@ impl DaemonListener {
     pub async fn bind(endpoint: &DaemonEndpoint) -> Result<Self, AppError> {
         #[cfg(unix)]
         {
+            use std::os::unix::ffi::OsStrExt;
             use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 
             let DaemonEndpoint::Unix(socket_path) = endpoint else {
@@ -633,10 +674,10 @@ impl DaemonListener {
                 ));
             };
 
-            let sock_str = socket_path.to_string_lossy();
-            if sock_str.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+            if socket_path.as_os_str().as_bytes().len() > MAX_UNIX_SOCKET_PATH_BYTES {
                 return Err(AppError::validation(format!(
-                    "Unix daemon socket path exceeds {MAX_UNIX_SOCKET_PATH_BYTES} bytes: {sock_str}"
+                    "Unix daemon socket path exceeds {MAX_UNIX_SOCKET_PATH_BYTES} bytes: {}",
+                    socket_path.display()
                 )));
             }
 
@@ -1071,7 +1112,29 @@ impl PidFileGuard {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .ok_or_else(|| AppError::validation("daemon PID file path missing parent directory"))?;
-        std::fs::create_dir_all(parent)?;
+        if let Ok(pmeta) = std::fs::symlink_metadata(parent) {
+            if pmeta.file_type().is_symlink() {
+                return Err(AppError::validation(format!(
+                    "refusing symlink daemon PID parent directory: {}",
+                    parent.display()
+                )));
+            }
+            if !pmeta.file_type().is_dir() {
+                return Err(AppError::validation(format!(
+                    "daemon PID parent path is not a directory: {}",
+                    parent.display()
+                )));
+            }
+        }
+        ensure_private_dir(parent)?;
+        if let Ok(pmeta) = std::fs::symlink_metadata(parent)
+            && pmeta.file_type().is_symlink()
+        {
+            return Err(AppError::validation(format!(
+                "refusing symlink daemon PID parent directory: {}",
+                parent.display()
+            )));
+        }
 
         let pid = std::process::id();
         let mut tmp = tempfile::Builder::new()
@@ -1457,6 +1520,25 @@ mod windows_platform {
     }
 
     pub fn try_acquire_lock(lock_path: &Path) -> Result<Option<DaemonLock>, AppError> {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+        if let Ok(meta) = std::fs::symlink_metadata(lock_path) {
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(AppError::validation(format!(
+                    "refusing symlink or reparse-point daemon lockfile: {}",
+                    lock_path.display()
+                )));
+            }
+            if !meta.file_type().is_file() {
+                return Err(AppError::validation(format!(
+                    "refusing non-regular daemon lockfile: {}",
+                    lock_path.display()
+                )));
+            }
+        }
         let file = std::fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -1505,7 +1587,12 @@ mod windows_platform {
         }
         let _guard = HandleGuard(handle);
         // SAFETY: `handle` is a valid process handle opened with `PROCESS_SYNCHRONIZE`.
+        const WAIT_FAILED_CODE: u32 = 0xFFFF_FFFF;
         let wait_rc = unsafe { WaitForSingleObject(handle, 0) };
+        if wait_rc == WAIT_FAILED_CODE {
+            // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+            return unsafe { GetLastError() == ERROR_ACCESS_DENIED };
+        }
         if wait_rc != WAIT_TIMEOUT {
             return false;
         }
@@ -1926,5 +2013,57 @@ mod tests {
                 "short-lived child must exit and be reaped"
             );
         });
+    }
+
+    #[test]
+    fn windows_pipe_override_validation_rejects_unsafe_names() {
+        assert!(validate_windows_pipe_override(r"\\.\pipe\clustivo-daemon-test_1.0").is_ok());
+        assert!(validate_windows_pipe_override(r"\\?\pipe\clustivo\sub-pipe").is_ok());
+
+        for bad in [
+            r"\\.\pipe\",
+            r"\\?\pipe\",
+            r"\\.\pipe\trailing\",
+            r"\\.\pipe\\leading",
+            r"\\.\pipe\a\\b",
+            r"\\.\pipe\..\escape",
+            r"\\.\pipe\bad name",
+            "\\\\.\\pipe\\bad\x07ctrl",
+            r"C:\not-a-pipe",
+        ] {
+            assert!(
+                validate_windows_pipe_override(bad).is_err(),
+                "expected pipe override to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_file_guard_rejects_symlink_parent_and_clamps_parent_0700() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let real_parent = tmp.path().join("real-state");
+        std::fs::create_dir_all(&real_parent).unwrap();
+        let sym_parent = tmp.path().join("sym-state");
+        symlink(&real_parent, &sym_parent).unwrap();
+
+        let err = PidFileGuard::write(&sym_parent.join("daemon.pid"))
+            .err()
+            .expect("symlink parent must be refused");
+        assert!(err.message.contains("symlink"));
+
+        let lax_parent = tmp.path().join("lax-state");
+        std::fs::create_dir_all(&lax_parent).unwrap();
+        std::fs::set_permissions(&lax_parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let guard = PidFileGuard::write(&lax_parent.join("daemon.pid")).unwrap();
+        let mode = std::fs::symlink_metadata(&lax_parent)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700);
+        drop(guard);
     }
 }

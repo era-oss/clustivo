@@ -6,13 +6,16 @@ use std::path::PathBuf;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use clustivo_helm::{
-    ArgoSyncResourceTarget, GitOpsAppDetail, HelmChartOptions, HelmCli, HelmCliError, HelmCliScope,
-    LocalManifestSource, SchemaFieldType, SemVer, VersionSkewLevel, argocd_refresh_patch,
-    argocd_sync_patch, argocd_terminate_patch, build_gitops_fleet_matrix, build_install_args,
-    build_kustomize_args, build_rollback_args, build_show_args, build_template_args,
-    build_uninstall_args, build_upgrade_args, decode_helm_configmap_data, decode_helm_secret_data,
-    decode_helm_secret_data_with_limit, decode_helm_storage_object, detect_local_manifest_source,
-    detect_version_skew, diff_helm_revisions, diff_hunks, extract_schema_json_from_show_all,
+    ArgoSyncResourceTarget, DecodedHelmRelease, GitOpsAppDetail, HelmChartOptions, HelmCli,
+    HelmCliError, HelmCliScope, LocalManifestSource, SchemaFieldType, SemVer, VersionSkewLevel,
+    argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch, build_gitops_fleet_matrix,
+    build_install_args, build_kustomize_args, build_rollback_args, build_show_args,
+    build_template_args, build_uninstall_args, build_upgrade_args, decode_helm_configmap_data,
+    decode_helm_configmap_data_with_schema, decode_helm_secret_data,
+    decode_helm_secret_data_with_limit, decode_helm_secret_data_with_schema,
+    decode_helm_storage_object, decode_helm_storage_object_with_schema,
+    detect_local_manifest_source, detect_version_skew, diff_helm_revisions, diff_hunks,
+    extract_helm_release_schema, extract_schema_json_from_show_all, extract_values_form_schema,
     extract_values_form_schema_from_str, flux_reconcile_patch, flux_suspend_patch,
     format_unified_diff, lookup_fleet_cell, parse_argocd_app_project, parse_argocd_application,
     parse_argocd_application_set, parse_cli_warnings, parse_flux_git_repository,
@@ -1547,4 +1550,139 @@ fn helm_cli_handles_empty_repo_list_null_json_and_v4_atomic_flag() {
     });
 
     std::fs::remove_dir_all(&base).expect("cleanup");
+}
+
+#[test]
+fn decodes_helm_v3_secret_and_configmap_chart_schema_variants() {
+    let cid = ClusterId::from("prod-eks");
+    let schema_obj = json!({
+        "$schema": "https://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "required": ["replicaCount"],
+        "properties": {
+            "replicaCount": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 20
+            },
+            "image": {
+                "type": "object",
+                "properties": {
+                    "tag": { "type": "string" }
+                }
+            }
+        }
+    });
+    let schema_b64 = BASE64_STANDARD.encode(serde_json::to_vec(&schema_obj).expect("schema json"));
+
+    // 1. Secret release with Go []byte base64-encoded `chart.schema`
+    let mut secret_release = sample_release_json(3, 2, "v1.3.0", "deployed");
+    secret_release["chart"]["schema"] = Value::String(schema_b64);
+    let secret_payload = encode_helm_release_payload(&secret_release, true);
+
+    let decoded_secret: DecodedHelmRelease =
+        decode_helm_secret_data_with_schema(&cid, secret_payload.as_bytes())
+            .expect("decode secret with schema");
+    assert_eq!(decoded_secret.detail.summary.revision, 3);
+    assert_eq!(decoded_secret.values_schema_json, Some(schema_obj.clone()));
+
+    // Verify extracted schema plugs directly into values form schema extractor.
+    let form = extract_values_form_schema(
+        decoded_secret
+            .values_schema_json
+            .as_ref()
+            .expect("schema present"),
+    )
+    .expect("extract form schema");
+    assert!(form.fields.iter().any(|f| f.path == "replicaCount"));
+
+    let secret_obj = json!({
+        "kind": "Secret",
+        "metadata": {
+            "name": "sh.helm.release.v1.payments-api.v3",
+            "namespace": "payments"
+        },
+        "data": { "release": secret_payload }
+    });
+    let obj_decoded = decode_helm_storage_object_with_schema(&cid, &secret_obj)
+        .expect("decode storage obj with schema");
+    assert_eq!(obj_decoded.values_schema_json, Some(schema_obj.clone()));
+    assert_eq!(
+        extract_helm_release_schema(&secret_obj).expect("extract schema"),
+        Some(schema_obj.clone())
+    );
+
+    // 2. ConfigMap release with direct JSON object `chart.schema`
+    let mut cm_release = sample_release_json(2, 1, "v1.2.0", "deployed");
+    cm_release["chart"]["schema"] = schema_obj.clone();
+    let cm_payload = encode_helm_release_payload(&cm_release, false);
+    let cm_decoded = decode_helm_configmap_data_with_schema(
+        &cid,
+        cm_payload.as_bytes(),
+        HelmStorageDriver::ConfigMap,
+    )
+    .expect("decode configmap with object schema");
+    assert_eq!(
+        cm_decoded.detail.summary.storage_driver,
+        HelmStorageDriver::ConfigMap
+    );
+    assert_eq!(cm_decoded.values_schema_json, Some(schema_obj.clone()));
+
+    // 3. ConfigMap storage object with raw JSON string `chart.schema`
+    let mut cm_str_release = sample_release_json(4, 1, "v1.4.0", "deployed");
+    cm_str_release["chart"]["schema"] =
+        Value::String(serde_json::to_string(&schema_obj).expect("schema string"));
+    let cm_obj = json!({
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "sh.helm.release.v1.payments-api.v4",
+            "namespace": "payments"
+        },
+        "data": {
+            "release": encode_helm_release_payload(&cm_str_release, false)
+        }
+    });
+    let cm_obj_decoded =
+        decode_helm_storage_object_with_schema(&cid, &cm_obj).expect("decode cm obj with schema");
+    assert_eq!(cm_obj_decoded.values_schema_json, Some(schema_obj));
+
+    // 4. Secret & ConfigMap releases WITHOUT `chart.schema` return `values_schema_json: None`
+    let no_schema_secret = json!({
+        "kind": "Secret",
+        "metadata": {
+            "name": "sh.helm.release.v1.payments-api.v1",
+            "namespace": "payments"
+        },
+        "data": {
+            "release": encode_helm_release_payload(
+                &sample_release_json(1, 1, "v1.0.0", "superseded"),
+                true
+            )
+        }
+    });
+    let decoded_none =
+        decode_helm_storage_object_with_schema(&cid, &no_schema_secret).expect("decode no schema");
+    assert_eq!(decoded_none.values_schema_json, None);
+    assert_eq!(
+        extract_helm_release_schema(&no_schema_secret).expect("extract none schema"),
+        None
+    );
+
+    let no_schema_cm = json!({
+        "kind": "ConfigMap",
+        "metadata": {
+            "name": "sh.helm.release.v1.payments-api.v1",
+            "namespace": "payments"
+        },
+        "data": {
+            "release": encode_helm_release_payload(
+                &sample_release_json(1, 1, "v1.0.0", "superseded"),
+                false
+            )
+        }
+    });
+    assert_eq!(
+        extract_helm_release_schema(&no_schema_cm).expect("extract none cm schema"),
+        None
+    );
 }

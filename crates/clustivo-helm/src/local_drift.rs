@@ -13,15 +13,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
+use std::future::{Future, poll_fn};
 use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::pin::{Pin, pin};
 use std::process::Stdio;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_types::{LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind};
 use serde_json::{Map, Value};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use crate::cli::{
     HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, LocalManifestSource,
@@ -593,7 +596,7 @@ fn apply_effective_namespace(value: &mut Value, effective_ns: Option<&str>) {
     }
 }
 
-fn validate_local_dir(dir: &Path) -> Result<PathBuf, HelmCliError> {
+pub(crate) fn validate_local_dir(dir: &Path) -> Result<PathBuf, HelmCliError> {
     let raw = dir.as_os_str().to_string_lossy();
     if raw.trim().is_empty() {
         return Err(HelmCliError::Io {
@@ -626,7 +629,7 @@ fn validate_local_dir(dir: &Path) -> Result<PathBuf, HelmCliError> {
     })
 }
 
-fn detect_kustomization_filename(dir: &Path) -> String {
+pub(crate) fn detect_kustomization_filename(dir: &Path) -> String {
     for candidate in ["kustomization.yaml", "kustomization.yml", "Kustomization"] {
         if dir.join(candidate).is_file() {
             return candidate.to_owned();
@@ -673,17 +676,21 @@ impl<T> AbortOnDrop<T> {
         }
     }
 
-    async fn join(&mut self, label: &str) -> Result<T, HelmCliError> {
+    fn poll_join(&mut self, cx: &mut Context<'_>, label: &str) -> Poll<Result<T, HelmCliError>> {
         let Some(handle) = self.0.as_mut() else {
-            return Err(HelmCliError::Io {
+            return Poll::Ready(Err(HelmCliError::Io {
                 message: format!("{label} already awaited or aborted"),
-            });
+            }));
         };
-        let res = handle.await;
-        self.0 = None;
-        res.map_err(|err| HelmCliError::Io {
-            message: format!("{label} failed: {err}"),
-        })
+        match Pin::new(handle).poll(cx) {
+            Poll::Ready(res) => {
+                self.0 = None;
+                Poll::Ready(res.map_err(|err| HelmCliError::Io {
+                    message: format!("{label} failed: {err}"),
+                }))
+            }
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -722,11 +729,32 @@ async fn run_external_binary(
     binary: &OsStr,
     args: &[String],
 ) -> Result<(String, String), HelmCliError> {
+    run_external_binary_with_limits(
+        binary,
+        args,
+        None,
+        KUSTOMIZE_TIMEOUT,
+        MAX_KUSTOMIZE_OUTPUT_BYTES,
+    )
+    .await
+}
+
+pub(crate) async fn run_external_binary_with_limits(
+    binary: &OsStr,
+    args: &[String],
+    stdin_payload: Option<&str>,
+    timeout: Duration,
+    max_output_bytes: usize,
+) -> Result<(String, String), HelmCliError> {
     let mut cmd = command_no_window(binary);
     cmd.args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .stdin(Stdio::null())
+        .stdin(if stdin_payload.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .kill_on_drop(true);
 
     if cfg!(target_os = "macos")
@@ -749,55 +777,131 @@ async fn run_external_binary(
 
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+
+    let mut stdin_task = stdin_payload.zip(stdin_pipe).map(|(payload, mut stdin)| {
+        let payload_bytes = payload.as_bytes().to_vec();
+        AbortOnDrop::new(tokio::spawn(async move {
+            if let Err(err) = stdin.write_all(&payload_bytes).await {
+                tracing::debug!(error = %err, "failed writing stdin payload to external command");
+            }
+            drop(stdin);
+        }))
+    });
     let mut stdout_task = AbortOnDrop::new(tokio::spawn(async move {
-        read_pipe_capped(stdout_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await
+        read_pipe_capped(stdout_pipe, max_output_bytes).await
     }));
     let mut stderr_task = AbortOnDrop::new(tokio::spawn(async move {
-        read_pipe_capped(stderr_pipe, MAX_KUSTOMIZE_OUTPUT_BYTES).await
+        read_pipe_capped(stderr_pipe, max_output_bytes).await
     }));
 
-    let exec_res = tokio::time::timeout(KUSTOMIZE_TIMEOUT, async {
-        let status = child.wait().await.map_err(|err| HelmCliError::Io {
-            message: err.to_string(),
-        })?;
-        let (stdout_bytes, stdout_exceeded) = stdout_task
-            .join("stdout reader")
-            .await?
-            .map_err(|err| HelmCliError::Io {
-                message: err.to_string(),
-            })?;
-        let (stderr_bytes, stderr_exceeded) = stderr_task
-            .join("stderr reader")
-            .await?
-            .map_err(|err| HelmCliError::Io {
-                message: err.to_string(),
-            })?;
-        if stdout_exceeded || stderr_exceeded {
-            return Err(HelmCliError::Io {
-                message: format!(
-                    "command output exceeded maximum capture limit of {MAX_KUSTOMIZE_OUTPUT_BYTES} bytes"
-                ),
-            });
-        }
-        Ok((status, stdout_bytes, stderr_bytes))
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut stdout_done: Option<Vec<u8>> = None;
+    let mut stderr_done: Option<Vec<u8>> = None;
+
+    let exec_res = tokio::time::timeout(timeout, async {
+        let mut wait_fut = pin!(child.wait());
+        poll_fn(|cx| {
+            if stdout_done.is_none()
+                && let Poll::Ready(res) = stdout_task.poll_join(cx, "stdout reader")
+            {
+                match res {
+                    Ok(Ok((bytes, false))) => stdout_done = Some(bytes),
+                    Ok(Ok((_, true))) => {
+                        return Poll::Ready(Err(HelmCliError::Io {
+                            message: format!(
+                                "command output exceeded maximum capture limit of {max_output_bytes} bytes"
+                            ),
+                        }));
+                    }
+                    Ok(Err(err)) => {
+                        return Poll::Ready(Err(HelmCliError::Io {
+                            message: err.to_string(),
+                        }));
+                    }
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
+            }
+
+            if stderr_done.is_none()
+                && let Poll::Ready(res) = stderr_task.poll_join(cx, "stderr reader")
+            {
+                match res {
+                    Ok(Ok((bytes, false))) => stderr_done = Some(bytes),
+                    Ok(Ok((_, true))) => {
+                        return Poll::Ready(Err(HelmCliError::Io {
+                            message: format!(
+                                "command output exceeded maximum capture limit of {max_output_bytes} bytes"
+                            ),
+                        }));
+                    }
+                    Ok(Err(err)) => {
+                        return Poll::Ready(Err(HelmCliError::Io {
+                            message: err.to_string(),
+                        }));
+                    }
+                    Err(err) => return Poll::Ready(Err(err)),
+                }
+            }
+
+            if status.is_none()
+                && let Poll::Ready(wait_res) = wait_fut.as_mut().poll(cx)
+            {
+                match wait_res {
+                    Ok(s) => status = Some(s),
+                    Err(err) => {
+                        return Poll::Ready(Err(HelmCliError::Io {
+                            message: err.to_string(),
+                        }));
+                    }
+                }
+            }
+
+            if status.is_some() && stdout_done.is_some() && stderr_done.is_some() {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })
+        .await
     })
     .await;
 
-    let (status, stdout_bytes, stderr_bytes) = match exec_res {
-        Ok(inner) => inner?,
-        Err(_) => {
+    match exec_res {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            if let Some(task) = stdin_task.as_mut() {
+                task.abort();
+            }
             stdout_task.abort();
             stderr_task.abort();
-            drop(child.start_kill());
-            drop(child.wait().await);
+            if status.is_none() {
+                drop(child.start_kill());
+                drop(tokio::time::timeout(Duration::from_secs(2), child.wait()).await);
+            }
+            return Err(err);
+        }
+        Err(_) => {
+            if let Some(task) = stdin_task.as_mut() {
+                task.abort();
+            }
+            stdout_task.abort();
+            stderr_task.abort();
+            if status.is_none() {
+                drop(child.start_kill());
+                drop(tokio::time::timeout(Duration::from_secs(2), child.wait()).await);
+            }
             return Err(HelmCliError::Io {
-                message: format!(
-                    "command timed out after {}ms",
-                    KUSTOMIZE_TIMEOUT.as_millis()
-                ),
+                message: format!("command timed out after {}ms", timeout.as_millis()),
             });
         }
-    };
+    }
+
+    let status = status.ok_or_else(|| HelmCliError::Io {
+        message: "command completed without exit status".to_owned(),
+    })?;
+    let stdout_bytes = stdout_done.unwrap_or_default();
+    let stderr_bytes = stderr_done.unwrap_or_default();
 
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
@@ -813,7 +917,9 @@ async fn run_external_binary(
     Ok((stdout, stderr))
 }
 
-fn read_plain_yaml_files(canonical_dir: &Path) -> Result<Vec<(String, String)>, HelmCliError> {
+pub(crate) fn read_plain_yaml_files(
+    canonical_dir: &Path,
+) -> Result<Vec<(String, String)>, HelmCliError> {
     let entries = std::fs::read_dir(canonical_dir).map_err(|err| HelmCliError::Io {
         message: format!(
             "failed reading directory `{}`: {err}",
@@ -924,4 +1030,97 @@ fn read_plain_yaml_files(canonical_dir: &Path) -> Result<Vec<(String, String)>, 
     }
 
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_external_binary_kills_child_immediately_on_cap_overflow_without_hanging() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        #[cfg(unix)]
+        rt.block_on(async {
+            use std::time::Instant;
+
+            // Child ignores SIGPIPE, floods stdout past the 4 KiB cap, and then sleeps 30s.
+            // Without concurrent pipe + wait polling and immediate kill on overflow, this
+            // would hang until the 15s command timeout.
+            let script = "trap '' PIPE; dd if=/dev/zero bs=1024 count=64 2>/dev/null; sleep 30";
+            let start = Instant::now();
+            let res = run_external_binary_with_limits(
+                OsStr::new("/bin/sh"),
+                &["-c".to_owned(), script.to_owned()],
+                None,
+                Duration::from_secs(15),
+                4096,
+            )
+            .await;
+            let elapsed = start.elapsed();
+
+            let err = res.expect_err("must fail when stdout exceeds capture cap");
+            assert!(
+                matches!(&err, HelmCliError::Io { message } if message.contains("exceeded maximum capture limit")),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "expected immediate kill on cap overflow, but waited {elapsed:?}"
+            );
+
+            // Also verify stderr cap overflow kills child immediately.
+            // Note: `>&2 2>/dev/null` evaluates left-to-right (fd 1 -> original stderr, fd 2 -> /dev/null).
+            let stderr_script =
+                "trap '' PIPE; dd if=/dev/zero bs=1024 count=64 >&2 2>/dev/null; sleep 30";
+            let start_err = Instant::now();
+            let err_res = run_external_binary_with_limits(
+                OsStr::new("/bin/sh"),
+                &["-c".to_owned(), stderr_script.to_owned()],
+                None,
+                Duration::from_secs(15),
+                4096,
+            )
+            .await;
+            let elapsed_err = start_err.elapsed();
+            let stderr_err = err_res.expect_err("must fail when stderr exceeds capture cap");
+            assert!(
+                matches!(&stderr_err, HelmCliError::Io { message } if message.contains("exceeded maximum capture limit")),
+                "unexpected stderr error: {stderr_err:?}"
+            );
+            assert!(
+                elapsed_err < Duration::from_secs(5),
+                "expected immediate kill on stderr cap overflow, but waited {elapsed_err:?}"
+            );
+        });
+
+        #[cfg(windows)]
+        rt.block_on(async {
+            use std::time::Instant;
+
+            let start = Instant::now();
+            let res = run_external_binary_with_limits(
+                OsStr::new("cmd.exe"),
+                &[
+                    "/C".to_owned(),
+                    "for /L %i in (1,1,500) do @echo 0123456789012345678901234567890123456789"
+                        .to_owned(),
+                ],
+                None,
+                Duration::from_secs(15),
+                1024,
+            )
+            .await;
+            let elapsed = start.elapsed();
+            let err = res.expect_err("must fail when stdout exceeds capture cap");
+            assert!(
+                matches!(&err, HelmCliError::Io { message } if message.contains("exceeded maximum capture limit")),
+                "unexpected error: {err:?}"
+            );
+            assert!(elapsed < Duration::from_secs(10));
+        });
+    }
 }

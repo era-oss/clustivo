@@ -261,6 +261,83 @@ pub fn run_version_smoke_probe(staged_bin: &Path) -> Result<(), AppError> {
     }
 }
 
+/// Copies `target_exe` to an isolated trampoline copy inside `stage_dir` so Windows MSI
+/// self-updates never execute the trampoline directly from a locked `Program Files` binary
+/// (`T1-11`).
+pub fn stage_trampoline_copy(target_exe: &Path, stage_dir: &Path) -> Result<PathBuf, AppError> {
+    ensure_regular_non_symlink(target_exe, "target_exe")?;
+    if let Ok(meta) = std::fs::symlink_metadata(stage_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::validation(format!(
+            "refusing symlinked trampoline stage_dir `{}`",
+            stage_dir.display()
+        )));
+    }
+    crate::paths::ensure_private_dir(stage_dir)?;
+
+    let has_exe_ext = target_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    let copy_name = if cfg!(windows) || has_exe_ext {
+        "clustivo-trampoline.exe"
+    } else {
+        "clustivo-trampoline"
+    };
+    let dest = stage_dir.join(copy_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&dest)
+        && meta.file_type().is_symlink()
+    {
+        return Err(AppError::validation(format!(
+            "refusing symlinked trampoline copy destination `{}`",
+            dest.display()
+        )));
+    }
+    ensure_trampoline_not_target_exe(&dest, target_exe)?;
+
+    let mut src = open_regular_non_symlink(target_exe, "target_exe")?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".clustivo-trampoline-")
+        .suffix(".tmp")
+        .tempfile_in(stage_dir)?;
+    std::io::copy(&mut src, tmp.as_file_mut())?;
+    tmp.as_file().sync_all()?;
+    #[cfg(unix)]
+    ensure_executable_mode(tmp.path())?;
+    tmp.persist(&dest).map_err(|e| AppError::from(e.error))?;
+    #[cfg(unix)]
+    ensure_executable_mode(&dest)?;
+    Ok(dest)
+}
+
+/// Guards Windows MSI trampoline execution against running from the live `target_exe` binary
+/// (which would hold an exclusive OS file lock that blocks `msiexec.exe` overwrite, `T1-11`).
+pub fn ensure_trampoline_not_target_exe(
+    current_exe: &Path,
+    target_exe: &Path,
+) -> Result<(), AppError> {
+    let normalize = |p: &Path| -> String {
+        let can = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = can.to_string_lossy().replace('\\', "/");
+        let stripped = s.strip_prefix("//?/").unwrap_or(&s);
+        if cfg!(windows) {
+            stripped.to_ascii_lowercase()
+        } else {
+            stripped.to_owned()
+        }
+    };
+    let cur = normalize(current_exe);
+    let tgt = normalize(target_exe);
+    if !cur.is_empty() && cur == tgt {
+        return Err(AppError::validation(format!(
+            "refusing to execute Windows MSI trampoline from live target executable `{}`; copy trampoline into stage_dir via stage_trampoline_copy first",
+            target_exe.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Spawns the detached pure-Rust trampoline (`<staged_binary> --apply-staged-update --manifest <path>`)
 /// with zero shell scripts and `CREATE_NO_WINDOW` on Windows.
 pub fn spawn_staged_update_trampoline(
@@ -338,7 +415,7 @@ pub fn run_staged_update_trampoline_with_options(
         if let Some(ref msi_str) = manifest.pending_msi {
             verify_file_sha256(Path::new(msi_str), &manifest.sha256_verified, "pending_msi")?;
             #[cfg(windows)]
-            run_windows_msi_direct(Path::new(msi_str))?;
+            run_windows_msi_direct(Path::new(msi_str), &target_path)?;
             #[cfg(not(windows))]
             return Err(AppError::unsupported(format!(
                 "Windows MSI `{msi_str}` can only be installed on Windows"
@@ -389,7 +466,7 @@ pub fn run_staged_update_trampoline_with_options(
     } else if let Some(ref msi_str) = manifest.pending_msi {
         verify_file_sha256(Path::new(msi_str), &manifest.sha256_verified, "pending_msi")?;
         #[cfg(windows)]
-        run_windows_msi_direct(Path::new(msi_str))?;
+        run_windows_msi_direct(Path::new(msi_str), Path::new(&manifest.target_binary))?;
         #[cfg(not(windows))]
         return Err(AppError::unsupported(format!(
             "Windows MSI `{msi_str}` can only be installed on Windows"
@@ -414,9 +491,34 @@ pub fn run_staged_update_trampoline_with_options(
     let mut child = spawn_relaunched_target(&relaunch_exe, &manifest.relaunch_args)?;
     let launched_pid = Some(child.id());
 
-    let verdict = monitor_post_launch_watchdog(&mut child, opts.crash_watchdog_duration)?;
+    let is_macos_bundle = cfg!(target_os = "macos") && is_macos_app_bundle_path(&relaunch_exe);
+    let verdict = if is_macos_bundle {
+        monitor_macos_app_relaunch_watchdog(
+            manifest_path,
+            &mut child,
+            opts.crash_watchdog_duration,
+        )?
+    } else {
+        monitor_post_launch_watchdog(&mut child, opts.crash_watchdog_duration)?
+    };
     match verdict {
         WatchdogVerdict::Healthy => {
+            // Preserve `Confirmed` if the newly launched app already confirmed boot while the
+            // watchdog was running.
+            if let Ok(Some(current)) = read_handoff_manifest(manifest_path)
+                && current.state == RollbackState::Confirmed
+            {
+                return Ok(TrampolineOutcome {
+                    state: RollbackState::Confirmed,
+                    backup_path: current.backup_binary.as_ref().map(PathBuf::from),
+                    launched_pid,
+                    detail: format!(
+                        "updated target `{}` confirmed clean startup within {}ms watchdog",
+                        relaunch_exe.display(),
+                        opts.crash_watchdog_duration.as_millis()
+                    ),
+                });
+            }
             manifest.updated_at_ms = now_epoch_ms();
             write_handoff_manifest_atomic(manifest_path, &manifest)?;
             Ok(TrampolineOutcome {
@@ -971,14 +1073,62 @@ fn monitor_post_launch_watchdog(
     }
 }
 
+fn is_macos_app_bundle_path(path: &Path) -> bool {
+    path.to_string_lossy()
+        .trim_end_matches('/')
+        .to_ascii_lowercase()
+        .ends_with(".app")
+}
+
+/// Post-launch watchdog for macOS `.app` bundle relaunches via `/usr/bin/open -n` (`T1-01`).
+///
+/// `/usr/bin/open -n` exits `0` immediately (~20 ms) after handing off to LaunchServices, so
+/// exit `0` from `open` does NOT prove the updated `.app` survived launch. Instead, we monitor
+/// `update_handoff.json` for up to `watchdog_duration` waiting for the newly launched `.app`
+/// to confirm startup (`RollbackState::Confirmed`), rolling back if `open` fails or if the
+/// bundle fails to confirm before the deadline.
+fn monitor_macos_app_relaunch_watchdog(
+    manifest_path: &Path,
+    open_child: &mut Child,
+    watchdog_duration: Duration,
+) -> Result<WatchdogVerdict, AppError> {
+    if watchdog_duration.is_zero() {
+        return Ok(WatchdogVerdict::Healthy);
+    }
+    let deadline = Instant::now() + watchdog_duration;
+    let mut open_exited = false;
+    loop {
+        if !open_exited && let Some(status) = open_child.try_wait()? {
+            open_exited = true;
+            if !status.success() {
+                return Ok(WatchdogVerdict::Crashed(format!(
+                    "macOS open -n exited with {status}"
+                )));
+            }
+        }
+        if let Ok(Some(current)) = read_handoff_manifest(manifest_path) {
+            if current.state == RollbackState::Confirmed {
+                return Ok(WatchdogVerdict::Healthy);
+            }
+            if current.state == RollbackState::RolledBack {
+                return Ok(WatchdogVerdict::Crashed(
+                    "handoff manifest transitioned to RolledBack".to_owned(),
+                ));
+            }
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(WatchdogVerdict::Crashed(format!(
+                "macOS .app bundle did not confirm startup in update_handoff.json within {}ms",
+                watchdog_duration.as_millis()
+            )));
+        }
+        std::thread::park_timeout(Duration::from_millis(25).min(deadline - now));
+    }
+}
+
 fn spawn_relaunched_target(exe: &Path, args: &[String]) -> Result<Child, AppError> {
-    let mut cmd = if cfg!(target_os = "macos")
-        && exe
-            .to_string_lossy()
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-            .ends_with(".app")
-    {
+    let mut cmd = if cfg!(target_os = "macos") && is_macos_app_bundle_path(exe) {
         let mut c = Command::new("/usr/bin/open");
         c.arg("-n").arg(exe);
         if !args.is_empty() {
@@ -1278,7 +1428,10 @@ fn resolve_windows_msiexec_path(system_root: Option<&str>) -> PathBuf {
 }
 
 #[cfg(windows)]
-fn run_windows_msi_direct(msi: &Path) -> Result<(), AppError> {
+fn run_windows_msi_direct(msi: &Path, target_exe: &Path) -> Result<(), AppError> {
+    if let Ok(current_exe) = std::env::current_exe() {
+        ensure_trampoline_not_target_exe(&current_exe, target_exe)?;
+    }
     ensure_regular_non_symlink(msi, "pending_msi")?;
     let clean_msi = normalize_windows_msi_path(msi)?;
     let system_root = std::env::var("SystemRoot").ok();
@@ -1960,5 +2113,93 @@ fn main() {{
         assert_eq!(new_backup, backup_path);
         assert_eq!(std::fs::read(&target_exe).unwrap(), b"restored-via-swap");
         assert_eq!(std::fs::read(&backup_path).unwrap(), b"healthy-v0.1.0");
+    }
+
+    #[test]
+    fn stage_trampoline_copy_and_self_lock_guard_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_exe = tmp.path().join("clustivo.exe");
+        std::fs::write(&target_exe, b"MZ-fake-pe-binary").unwrap();
+        let stage_dir = tmp.path().join("stage");
+
+        let copied = stage_trampoline_copy(&target_exe, &stage_dir).unwrap();
+        assert_eq!(
+            copied.file_name().and_then(|s| s.to_str()),
+            Some("clustivo-trampoline.exe")
+        );
+        assert_eq!(std::fs::read(&copied).unwrap(), b"MZ-fake-pe-binary");
+
+        // Staged copy is distinct from target_exe -> allowed.
+        ensure_trampoline_not_target_exe(&copied, &target_exe).unwrap();
+
+        // Running directly from target_exe -> refused.
+        let err = ensure_trampoline_not_target_exe(&target_exe, &target_exe)
+            .expect_err("self-locked target_exe must be rejected");
+        assert!(err.message.contains("stage_trampoline_copy"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn macos_app_watchdog_does_not_trust_immediate_open_exit_zero_without_confirmation() {
+        let Some(true_bin) = ["/usr/bin/true", "/bin/true"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest_path = handoff_manifest_path(tmp.path());
+        let mut manifest = UpdateHandoffManifest {
+            schema_version: 1,
+            state: RollbackState::AppliedUnverified,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+            parent_pid: 0,
+            previous_version: "0.1.0".to_owned(),
+            target_version: "0.2.0".to_owned(),
+            sha256_verified: "a".repeat(64),
+            origin: InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            },
+            staged_binary: "/tmp/staged".to_owned(),
+            target_binary: "/Applications/Clustivo.app/Contents/MacOS/clustivo".to_owned(),
+            backup_binary: None,
+            relaunch_target: Some("/Applications/Clustivo.app".to_owned()),
+            relaunch_args: Vec::new(),
+            pending_msi: None,
+            pending_dmg: None,
+            macos_app_bundle: Some("/Applications/Clustivo.app".to_owned()),
+            already_swapped: true,
+            failure_reason: None,
+        };
+        write_handoff_manifest_atomic(&manifest_path, &manifest).unwrap();
+
+        // 1. `open -n` exits 0 immediately, but manifest never confirms -> must report Crashed.
+        let mut fast_exit_child = Command::new(&true_bin).spawn().unwrap();
+        let verdict = monitor_macos_app_relaunch_watchdog(
+            &manifest_path,
+            &mut fast_exit_child,
+            Duration::from_millis(80),
+        )
+        .unwrap();
+        assert!(
+            matches!(verdict, WatchdogVerdict::Crashed(_)),
+            "unconfirmed .app relaunch must trigger rollback even when open -n exits 0"
+        );
+
+        // 2. When updated app confirms `update_handoff.json` -> Healthy promptly.
+        manifest.state = RollbackState::Confirmed;
+        write_handoff_manifest_atomic(&manifest_path, &manifest).unwrap();
+        let mut fast_exit_child2 = Command::new(&true_bin).spawn().unwrap();
+        let verdict2 = monitor_macos_app_relaunch_watchdog(
+            &manifest_path,
+            &mut fast_exit_child2,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert!(matches!(verdict2, WatchdogVerdict::Healthy));
     }
 }

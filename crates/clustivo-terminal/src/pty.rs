@@ -66,6 +66,179 @@ const DEFAULT_UNIX_LOGIN_PATHS: &[&str] = &[
     "/sbin",
 ];
 
+/// Exec credential plugin stanza for an ephemeral single-context kubeconfig (`F-08.3`, T1-07).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EphemeralKubeconfigExec {
+    /// Kubernetes client authentication API version (e.g. `"client.authentication.k8s.io/v1beta1"`).
+    pub api_version: String,
+    /// Executable binary name or path (e.g. `"aws"`, `"gke-gcloud-auth-plugin"`, `"kubelogin"`).
+    pub command: String,
+    /// Explicit argument vector passed to `command`.
+    pub args: Vec<String>,
+    /// Optional environment variables passed to the exec plugin (values redacted in `Debug`).
+    pub env: BTreeMap<String, String>,
+    /// Optional Kubernetes `interactiveMode` (`"Never"`, `"IfAvailable"`, `"Always"`).
+    pub interactive_mode: Option<String>,
+    /// Optional Kubernetes `provideClusterInfo` boolean flag.
+    pub provide_cluster_info: Option<bool>,
+}
+
+impl EphemeralKubeconfigExec {
+    /// Creates a new exec credential plugin stanza with required `api_version` and `command`.
+    #[must_use]
+    pub fn new(api_version: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            api_version: api_version.into(),
+            command: command.into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            interactive_mode: None,
+            provide_cluster_info: None,
+        }
+    }
+
+    /// Sets the exec plugin argument list.
+    #[must_use]
+    pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.args = args.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Inserts an environment variable for the exec plugin.
+    #[must_use]
+    pub fn with_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(name.into(), value.into());
+        self
+    }
+
+    /// Sets `interactiveMode` on the exec plugin stanza.
+    #[must_use]
+    pub fn with_interactive_mode(mut self, mode: impl Into<String>) -> Self {
+        self.interactive_mode = Some(mode.into());
+        self
+    }
+
+    /// Sets `provideClusterInfo` on the exec plugin stanza.
+    #[must_use]
+    pub fn with_provide_cluster_info(mut self, provide: bool) -> Self {
+        self.provide_cluster_info = Some(provide);
+        self
+    }
+}
+
+impl std::fmt::Debug for EphemeralKubeconfigExec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let env_keys: Vec<&str> = self.env.keys().map(String::as_str).collect();
+        f.debug_struct("EphemeralKubeconfigExec")
+            .field("api_version", &self.api_version)
+            .field("command", &self.command)
+            .field("args_len", &self.args.len())
+            .field("env_keys", &env_keys)
+            .field("interactive_mode", &self.interactive_mode)
+            .field("provide_cluster_info", &self.provide_cluster_info)
+            .finish()
+    }
+}
+
+/// Companion authentication and TLS options extending [`EphemeralKubeconfigSpec`] (`F-08.3`, T1-07).
+///
+/// Kept as a separate companion struct so existing callers constructing [`EphemeralKubeconfigSpec`]
+/// struct literals remain 100% backwards-compatible while callers needing `exec` plugins,
+/// file-based client certificates/keys, CA files, or token files can pass full auth metadata.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct EphemeralKubeconfigAuth {
+    /// Path to a CA bundle file (`certificate-authority`) used when `ca_data_b64` is absent.
+    pub certificate_authority: Option<String>,
+    /// Base64-encoded client certificate (`client-certificate-data`), overriding `spec.client_cert_data_b64`.
+    pub client_certificate_data: Option<String>,
+    /// Base64-encoded client private key (`client-key-data`), overriding `spec.client_key_data_b64`.
+    pub client_key_data: Option<String>,
+    /// Path to a client certificate file (`client-certificate`) used when inline cert data is absent.
+    pub client_certificate: Option<String>,
+    /// Path to a client private key file (`client-key`) used when inline key data is absent.
+    pub client_key: Option<String>,
+    /// Bearer token (`token`), overriding `spec.token`.
+    pub token: Option<String>,
+    /// Path to a bearer token file (`tokenFile`).
+    pub token_file: Option<String>,
+    /// Optional basic-auth username.
+    pub username: Option<String>,
+    /// Optional basic-auth password.
+    pub password: Option<String>,
+    /// Optional Kubernetes exec credential plugin stanza (`users[].user.exec`).
+    pub exec: Option<EphemeralKubeconfigExec>,
+}
+
+impl EphemeralKubeconfigAuth {
+    /// Attaches an exec credential plugin stanza.
+    #[must_use]
+    pub fn with_exec(mut self, exec: EphemeralKubeconfigExec) -> Self {
+        self.exec = Some(exec);
+        self
+    }
+
+    /// Sets an inline bearer token.
+    #[must_use]
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = Some(token.into());
+        self
+    }
+
+    /// Sets inline base64-encoded client certificate and key data.
+    #[must_use]
+    pub fn with_client_cert_data(
+        mut self,
+        cert_data_b64: impl Into<String>,
+        key_data_b64: impl Into<String>,
+    ) -> Self {
+        self.client_certificate_data = Some(cert_data_b64.into());
+        self.client_key_data = Some(key_data_b64.into());
+        self
+    }
+
+    /// Sets file-based client certificate and key paths.
+    #[must_use]
+    pub fn with_client_cert_files(
+        mut self,
+        cert_path: impl Into<String>,
+        key_path: impl Into<String>,
+    ) -> Self {
+        self.client_certificate = Some(cert_path.into());
+        self.client_key = Some(key_path.into());
+        self
+    }
+
+    /// Sets a file-based CA bundle path.
+    #[must_use]
+    pub fn with_certificate_authority(mut self, ca_path: impl Into<String>) -> Self {
+        self.certificate_authority = Some(ca_path.into());
+        self
+    }
+}
+
+impl std::fmt::Debug for EphemeralKubeconfigAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralKubeconfigAuth")
+            .field(
+                "has_certificate_authority",
+                &self.certificate_authority.is_some(),
+            )
+            .field(
+                "has_client_certificate_data",
+                &self.client_certificate_data.is_some(),
+            )
+            .field("has_client_key_data", &self.client_key_data.is_some())
+            .field("has_client_certificate", &self.client_certificate.is_some())
+            .field("has_client_key", &self.client_key.is_some())
+            .field("has_token", &self.token.is_some())
+            .field("has_token_file", &self.token_file.is_some())
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("exec", &self.exec)
+            .finish()
+    }
+}
+
 /// Specification for generating an isolated single-context kubeconfig YAML file (`F-08.3`).
 #[derive(Clone, Default)]
 pub struct EphemeralKubeconfigSpec {
@@ -119,6 +292,16 @@ impl EphemeralKubeconfigGuard {
     /// Writes a single-context scoped kubeconfig rendered from `spec` to a private temp file.
     pub fn for_context(spec: &EphemeralKubeconfigSpec) -> Result<Self, AppError> {
         let yaml = render_single_context_kubeconfig(spec)?;
+        Self::from_yaml(&yaml)
+    }
+
+    /// Writes a single-context scoped kubeconfig rendered from `spec` and extended `auth`
+    /// credentials (exec plugin, file/inline certs, token, TLS flags) to a private temp file (`F-08.3`, T1-07).
+    pub fn for_context_with_auth(
+        spec: &EphemeralKubeconfigSpec,
+        auth: &EphemeralKubeconfigAuth,
+    ) -> Result<Self, AppError> {
+        let yaml = render_single_context_kubeconfig_with_auth(spec, auth)?;
         Self::from_yaml(&yaml)
     }
 
@@ -209,6 +392,16 @@ fn remove_file_best_effort(path: &Path) {
 pub fn render_single_context_kubeconfig(
     spec: &EphemeralKubeconfigSpec,
 ) -> Result<String, AppError> {
+    render_single_context_kubeconfig_with_auth(spec, &EphemeralKubeconfigAuth::default())
+}
+
+/// Renders a single-context Kubernetes kubeconfig YAML document preserving full cluster TLS
+/// flags and user authentication credentials (`token`, `tokenFile`, inline/file client cert & key,
+/// basic auth, and `exec` credential plugin stanzas) without mutating `~/.kube/config` (`F-08.3`, T1-07).
+pub fn render_single_context_kubeconfig_with_auth(
+    spec: &EphemeralKubeconfigSpec,
+    auth: &EphemeralKubeconfigAuth,
+) -> Result<String, AppError> {
     if spec.context_name.trim().is_empty() {
         return Err(AppError::validation(
             "ephemeral kubeconfig requires a non-empty context_name",
@@ -218,6 +411,18 @@ pub fn render_single_context_kubeconfig(
         return Err(AppError::validation(
             "ephemeral kubeconfig requires a non-empty server URL",
         ));
+    }
+    if let Some(exec) = &auth.exec {
+        if exec.api_version.trim().is_empty() {
+            return Err(AppError::validation(
+                "ephemeral kubeconfig exec plugin requires a non-empty api_version",
+            ));
+        }
+        if exec.command.trim().is_empty() {
+            return Err(AppError::validation(
+                "ephemeral kubeconfig exec plugin requires a non-empty command",
+            ));
+        }
     }
 
     let cluster_name = spec
@@ -241,11 +446,23 @@ pub fn render_single_context_kubeconfig(
     out.push('\n');
     if spec.insecure_skip_tls_verify {
         out.push_str("      insecure-skip-tls-verify: true\n");
-    } else if let Some(ca) = spec.ca_data_b64.as_deref()
-        && !ca.trim().is_empty()
+    } else if let Some(ca) = spec
+        .ca_data_b64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
     {
         out.push_str("      certificate-authority-data: ");
-        out.push_str(&yaml_quote(ca.trim()));
+        out.push_str(&yaml_quote(ca));
+        out.push('\n');
+    } else if let Some(ca_file) = auth
+        .certificate_authority
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        out.push_str("      certificate-authority: ");
+        out.push_str(&yaml_quote(ca_file));
         out.push('\n');
     }
 
@@ -264,43 +481,156 @@ pub fn render_single_context_kubeconfig(
         out.push('\n');
     }
 
+    let token = auth
+        .token
+        .as_deref()
+        .filter(|t| !t.is_empty())
+        .or_else(|| spec.token.as_deref().filter(|t| !t.is_empty()));
+    let token_file = auth
+        .token_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let client_cert_data = auth
+        .client_certificate_data
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .or_else(|| {
+            spec.client_cert_data_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+        });
+    let client_key_data = auth
+        .client_key_data
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .or_else(|| {
+            spec.client_key_data_b64
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+        });
+    let client_cert_file = if client_cert_data.is_none() {
+        auth.client_certificate
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+    } else {
+        None
+    };
+    let client_key_file = if client_key_data.is_none() {
+        auth.client_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+    } else {
+        None
+    };
+    let username = auth.username.as_deref().filter(|u| !u.is_empty());
+    let password = auth.password.as_deref().filter(|p| !p.is_empty());
+
+    let has_any_auth = token.is_some()
+        || token_file.is_some()
+        || client_cert_data.is_some()
+        || client_key_data.is_some()
+        || client_cert_file.is_some()
+        || client_key_file.is_some()
+        || username.is_some()
+        || password.is_some()
+        || auth.exec.is_some();
+
     out.push_str("users:\n  - name: ");
     out.push_str(&yaml_quote(&user_name));
     out.push_str("\n    user:");
-    let has_token = spec.token.as_deref().is_some_and(|t| !t.is_empty());
-    let has_cert = spec
-        .client_cert_data_b64
-        .as_deref()
-        .is_some_and(|c| !c.trim().is_empty());
-    let has_key = spec
-        .client_key_data_b64
-        .as_deref()
-        .is_some_and(|k| !k.trim().is_empty());
 
-    if !has_token && !has_cert && !has_key {
+    if !has_any_auth {
         out.push_str(" {}\n");
     } else {
         out.push('\n');
-        if let Some(token) = spec.token.as_deref()
-            && !token.is_empty()
-        {
+        if let Some(tok) = token {
             out.push_str("      token: ");
-            out.push_str(&yaml_quote(token));
+            out.push_str(&yaml_quote(tok));
             out.push('\n');
         }
-        if let Some(cert) = spec.client_cert_data_b64.as_deref()
-            && !cert.trim().is_empty()
-        {
+        if let Some(tf) = token_file {
+            out.push_str("      tokenFile: ");
+            out.push_str(&yaml_quote(tf));
+            out.push('\n');
+        }
+        if let Some(cert) = client_cert_data {
             out.push_str("      client-certificate-data: ");
-            out.push_str(&yaml_quote(cert.trim()));
+            out.push_str(&yaml_quote(cert));
             out.push('\n');
         }
-        if let Some(key) = spec.client_key_data_b64.as_deref()
-            && !key.trim().is_empty()
-        {
+        if let Some(key) = client_key_data {
             out.push_str("      client-key-data: ");
-            out.push_str(&yaml_quote(key.trim()));
+            out.push_str(&yaml_quote(key));
             out.push('\n');
+        }
+        if let Some(cert_path) = client_cert_file {
+            out.push_str("      client-certificate: ");
+            out.push_str(&yaml_quote(cert_path));
+            out.push('\n');
+        }
+        if let Some(key_path) = client_key_file {
+            out.push_str("      client-key: ");
+            out.push_str(&yaml_quote(key_path));
+            out.push('\n');
+        }
+        if let Some(user) = username {
+            out.push_str("      username: ");
+            out.push_str(&yaml_quote(user));
+            out.push('\n');
+        }
+        if let Some(pass) = password {
+            out.push_str("      password: ");
+            out.push_str(&yaml_quote(pass));
+            out.push('\n');
+        }
+        if let Some(exec) = &auth.exec {
+            out.push_str("      exec:\n");
+            out.push_str("        apiVersion: ");
+            out.push_str(&yaml_quote(exec.api_version.trim()));
+            out.push('\n');
+            out.push_str("        command: ");
+            out.push_str(&yaml_quote(exec.command.trim()));
+            out.push('\n');
+            if !exec.args.is_empty() {
+                out.push_str("        args:\n");
+                for arg in &exec.args {
+                    out.push_str("          - ");
+                    out.push_str(&yaml_quote(arg));
+                    out.push('\n');
+                }
+            }
+            if !exec.env.is_empty() {
+                out.push_str("        env:\n");
+                for (name, value) in &exec.env {
+                    out.push_str("          - name: ");
+                    out.push_str(&yaml_quote(name));
+                    out.push('\n');
+                    out.push_str("            value: ");
+                    out.push_str(&yaml_quote(value));
+                    out.push('\n');
+                }
+            }
+            if let Some(mode) = exec
+                .interactive_mode
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                out.push_str("        interactiveMode: ");
+                out.push_str(&yaml_quote(mode));
+                out.push('\n');
+            }
+            if let Some(provide_info) = exec.provide_cluster_info {
+                out.push_str("        provideClusterInfo: ");
+                out.push_str(if provide_info { "true\n" } else { "false\n" });
+            }
         }
     }
 

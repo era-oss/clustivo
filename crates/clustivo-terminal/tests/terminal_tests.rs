@@ -5,13 +5,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clustivo_terminal::{
-    EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, KeyModifiers, LocalPtyConfig,
-    LocalPtyTransport, LogEngine, LogExportFormat, LogFilter, LogFilterMode, LogViewOptions,
-    RemoteStreamTransport, RemoteTerminalOptions, TerminalKey, TerminalManager,
-    TerminalOutputSignal, TerminalSession, TerminalTransport, build_raw_lines_clipboard,
-    color_index_for_pod, color_rgb, detect_severity, encode_bracketed_paste, encode_key,
-    hydrate_login_path, looks_like_json, merge_env_for_pty, parse_ansi_spans,
-    parse_relative_since_seconds, pretty_format_json_line, render_single_context_kubeconfig,
+    AnsiSpan, EphemeralKubeconfigAuth, EphemeralKubeconfigExec, EphemeralKubeconfigGuard,
+    EphemeralKubeconfigSpec, KeyModifiers, LocalPtyConfig, LocalPtyTransport, LogEngine,
+    LogExportFormat, LogFilter, LogFilterMode, LogViewOptions, RemoteStreamTransport,
+    RemoteTerminalOptions, TerminalKey, TerminalManager, TerminalOutputSignal, TerminalSession,
+    TerminalTransport, build_raw_lines_clipboard, color_index_for_pod, color_rgb, detect_severity,
+    encode_bracketed_paste, encode_key, hydrate_login_path, looks_like_json, merge_env_for_pty,
+    parse_ansi_spans, parse_relative_since_seconds, pretty_format_json_line,
+    render_single_context_kubeconfig, render_single_context_kubeconfig_with_auth,
+    strip_and_parse_ansi,
 };
 use clustivo_types::{LogSeverity, LogStreamId, TerminalSessionId, TerminalSize, VtColor};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1274,4 +1276,174 @@ fn remote_transport_dsr_handshake_unblocks_output() {
         );
         transport.close().expect("close transport");
     });
+}
+
+#[test]
+fn ephemeral_kubeconfig_renders_exec_plugin_token_certs_and_tls_flags() {
+    // 1. Exec plugin + token + client cert/key data + insecure_skip_tls_verify
+    let spec = EphemeralKubeconfigSpec {
+        context_name: "eks-prod".to_owned(),
+        cluster_name: Some("arn:aws:eks:us-east-1:123456789012:cluster/prod".to_owned()),
+        server: "https://eks-prod.example.com".to_owned(),
+        namespace: Some("checkout".to_owned()),
+        ca_data_b64: Some("IGNORED_WHEN_INSECURE".to_owned()),
+        insecure_skip_tls_verify: true,
+        ..EphemeralKubeconfigSpec::default()
+    };
+    let exec = EphemeralKubeconfigExec::new("client.authentication.k8s.io/v1beta1", "aws")
+        .with_args(["eks", "get-token", "--cluster-name", "prod"])
+        .with_env("AWS_PROFILE", "prod-ro")
+        .with_env("AWS_SECRET_TOKEN", "top-secret-env-value")
+        .with_interactive_mode("IfAvailable")
+        .with_provide_cluster_info(false);
+
+    let auth = EphemeralKubeconfigAuth::default()
+        .with_token("bearer-tok-xyz")
+        .with_client_cert_data("Q0VSVF9EQVRB", "S0VZX0RBVEE=")
+        .with_exec(exec);
+
+    // Ensure Debug redacts secret token, cert/key data, and exec env values.
+    let auth_dbg = format!("{auth:?}");
+    assert!(!auth_dbg.contains("bearer-tok-xyz"));
+    assert!(!auth_dbg.contains("Q0VSVF9EQVRB"));
+    assert!(!auth_dbg.contains("S0VZX0RBVEE="));
+    assert!(!auth_dbg.contains("top-secret-env-value"));
+    assert!(auth_dbg.contains("AWS_PROFILE"));
+
+    let yaml = render_single_context_kubeconfig_with_auth(&spec, &auth).expect("render with auth");
+    assert!(yaml.contains("insecure-skip-tls-verify: true"));
+    assert!(
+        !yaml.contains("certificate-authority-data"),
+        "insecure-skip-tls-verify must not emit certificate-authority-data"
+    );
+    assert!(yaml.contains("token: \"bearer-tok-xyz\""));
+    assert!(yaml.contains("client-certificate-data: \"Q0VSVF9EQVRB\""));
+    assert!(yaml.contains("client-key-data: \"S0VZX0RBVEE=\""));
+    assert!(yaml.contains("exec:\n"));
+    assert!(yaml.contains("apiVersion: \"client.authentication.k8s.io/v1beta1\""));
+    assert!(yaml.contains("command: \"aws\""));
+    assert!(yaml.contains("- \"--cluster-name\""));
+    assert!(yaml.contains("name: \"AWS_PROFILE\""));
+    assert!(yaml.contains("value: \"prod-ro\""));
+    assert!(yaml.contains("interactiveMode: \"IfAvailable\""));
+    assert!(yaml.contains("provideClusterInfo: false"));
+
+    // 2. File-based client cert/key + file-based CA + guard lifecycle
+    let spec_files = EphemeralKubeconfigSpec {
+        context_name: "onprem".to_owned(),
+        server: "https://10.0.0.10:6443".to_owned(),
+        ..EphemeralKubeconfigSpec::default()
+    };
+    let auth_files = EphemeralKubeconfigAuth::default()
+        .with_certificate_authority("/etc/k8s/ca.crt")
+        .with_client_cert_files("/etc/k8s/client.crt", "/etc/k8s/client.key");
+    let yaml_files = render_single_context_kubeconfig_with_auth(&spec_files, &auth_files)
+        .expect("render file-based auth");
+    assert!(yaml_files.contains("certificate-authority: \"/etc/k8s/ca.crt\""));
+    assert!(yaml_files.contains("client-certificate: \"/etc/k8s/client.crt\""));
+    assert!(yaml_files.contains("client-key: \"/etc/k8s/client.key\""));
+
+    let guard_path = {
+        let guard =
+            EphemeralKubeconfigGuard::for_context_with_auth(&spec, &auth).expect("guard with auth");
+        let p = guard.path().to_path_buf();
+        let disk = std::fs::read_to_string(&p).expect("read guard file");
+        assert!(disk.contains("apiVersion: \"client.authentication.k8s.io/v1beta1\""));
+        p
+    };
+    assert!(!guard_path.exists());
+
+    // 3. Reject invalid exec plugin stanza missing command or api_version
+    let bad_exec_auth = EphemeralKubeconfigAuth::default().with_exec(EphemeralKubeconfigExec::new(
+        "client.authentication.k8s.io/v1",
+        "",
+    ));
+    assert!(render_single_context_kubeconfig_with_auth(&spec_files, &bad_exec_auth).is_err());
+
+    let bad_api_auth =
+        EphemeralKubeconfigAuth::default().with_exec(EphemeralKubeconfigExec::new("", "aws"));
+    assert!(render_single_context_kubeconfig_with_auth(&spec_files, &bad_api_auth).is_err());
+}
+
+#[test]
+fn strip_and_parse_ansi_handles_reset_256_color_and_truecolor_and_pod_color_hashing() {
+    // SGR reset (both `\x1b[0m` and bare `\x1b[m`), 256-color fg/bg (`38;5;N`, `48;5;N`),
+    // grayscale 256-color (`38;5;240`), and truecolor fg/bg (`38;2;R;G;B`, `48;2;R;G;B`).
+    let raw = "\x1b[1;38;5;196mRED256\x1b[0m plain \x1b[38;5;240;48;5;21mGRAY\x1b[m \x1b[38;2;12;34;56;48;2;200;150;100mTRUE\x1b[0m";
+    let (plain, spans): (String, Vec<AnsiSpan>) = strip_and_parse_ansi(raw);
+    assert_eq!(plain, "RED256 plain GRAY TRUE");
+    assert_eq!(strip_and_parse_ansi(raw), parse_ansi_spans(raw));
+    assert_eq!(spans.len(), 3);
+
+    // Span 0: bold + 256-color index 196 -> rgb(255, 0, 0)
+    assert_eq!(&plain[spans[0].start..spans[0].end], "RED256");
+    assert!(spans[0].bold);
+    assert_eq!(spans[0].fg_rgb, Some([255, 0, 0]));
+    assert_eq!(spans[0].bg_rgb, None);
+
+    // Span 1: 256-color grayscale index 240 -> rgb(88, 88, 88), bg index 21 -> rgb(0, 0, 255)
+    assert_eq!(&plain[spans[1].start..spans[1].end], "GRAY");
+    assert!(!spans[1].bold);
+    assert_eq!(spans[1].fg_rgb, Some([88, 88, 88]));
+    assert_eq!(spans[1].bg_rgb, Some([0, 0, 255]));
+
+    // Span 2: truecolor fg + bg
+    assert_eq!(&plain[spans[2].start..spans[2].end], "TRUE");
+    assert_eq!(spans[2].fg_rgb, Some([12, 34, 56]));
+    assert_eq!(spans[2].bg_rgb, Some([200, 150, 100]));
+
+    // Colon-separated subparameter SGR forms (`38:5:196`, `38:2::10:20:30`)
+    let (colon_plain, colon_spans) =
+        strip_and_parse_ansi("\x1b[38:5:196mA\x1b[0m\x1b[38:2::10:20:30mB\x1b[0m");
+    assert_eq!(colon_plain, "AB");
+    assert_eq!(colon_spans.len(), 2);
+    assert_eq!(colon_spans[0].fg_rgb, Some([255, 0, 0]));
+    assert_eq!(colon_spans[1].fg_rgb, Some([10, 20, 30]));
+
+    // Deterministic pod+container color hashing stays within palette and differentiates containers.
+    let c_app = color_index_for_pod("checkout-abc", "app");
+    assert_eq!(c_app, color_index_for_pod("checkout-abc", "app"));
+    assert!(usize::from(c_app) < clustivo_terminal::POD_COLOR_PALETTE.len());
+    let distinct_containers: std::collections::BTreeSet<u8> =
+        ["app", "envoy", "init-db", "metrics", "fluentbit"]
+            .into_iter()
+            .map(|c| color_index_for_pod("checkout-abc", c))
+            .collect();
+    assert!(
+        distinct_containers.len() > 1,
+        "color_index_for_pod must incorporate container name into hash"
+    );
+}
+
+#[test]
+fn vt_grid_snapshot_tracks_bracketed_paste_and_app_cursor_modes() {
+    let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+
+    let initial = session.vt_snapshot();
+    assert!(!initial.bracketed_paste);
+    assert!(!initial.app_cursor);
+
+    // Enable bracketed paste (`CSI ?2004h`) only
+    session.process_bytes(b"\x1b[?2004h");
+    let snap = session.vt_snapshot();
+    assert!(snap.bracketed_paste);
+    assert!(!snap.app_cursor);
+
+    // Enable DECCKM application cursor keys (`CSI ?1h`)
+    session.process_bytes(b"\x1b[?1h");
+    let snap = session.vt_snapshot();
+    assert!(snap.bracketed_paste);
+    assert!(snap.app_cursor);
+
+    // Disable bracketed paste (`CSI ?2004l`), keep app_cursor enabled
+    session.process_bytes(b"\x1b[?2004l");
+    let snap = session.vt_snapshot();
+    assert!(!snap.bracketed_paste);
+    assert!(snap.app_cursor);
+
+    // Disable DECCKM (`CSI ?1l`)
+    session.process_bytes(b"\x1b[?1l");
+    let snap = session.vt_snapshot();
+    assert!(!snap.bracketed_paste);
+    assert!(!snap.app_cursor);
 }

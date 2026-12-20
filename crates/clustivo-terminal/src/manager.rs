@@ -12,7 +12,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::emulator::{KeyModifiers, TerminalGridSnapshot, TerminalKey, TerminalSession};
 use crate::pty::{
-    EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, LocalPtyConfig, LocalPtyTransport,
+    EphemeralKubeconfigAuth, EphemeralKubeconfigGuard, EphemeralKubeconfigSpec, LocalPtyConfig,
+    LocalPtyTransport,
 };
 use crate::remote::RemoteStreamTransport;
 use crate::transport::{TerminalOutputSignal, TerminalTransport};
@@ -216,11 +217,33 @@ impl TerminalManager {
     pub fn open_local_scoped(
         &self,
         session_id: TerminalSessionId,
-        mut config: LocalPtyConfig,
+        config: LocalPtyConfig,
         kubeconfig_spec: &EphemeralKubeconfigSpec,
         output_tx: Option<mpsc::Sender<Vec<u8>>>,
     ) -> Result<VtGridSnapshot, AppError> {
-        let guard = Arc::new(EphemeralKubeconfigGuard::for_context(kubeconfig_spec)?);
+        self.open_local_scoped_with_auth(
+            session_id,
+            config,
+            kubeconfig_spec,
+            &EphemeralKubeconfigAuth::default(),
+            output_tx,
+        )
+    }
+
+    /// Opens a local PTY session backed by a freshly generated RAII [`EphemeralKubeconfigGuard`]
+    /// with full authentication metadata (`exec` plugin, certs, token, TLS flags) (`F-08.3`, T1-07).
+    pub fn open_local_scoped_with_auth(
+        &self,
+        session_id: TerminalSessionId,
+        mut config: LocalPtyConfig,
+        kubeconfig_spec: &EphemeralKubeconfigSpec,
+        auth: &EphemeralKubeconfigAuth,
+        output_tx: Option<mpsc::Sender<Vec<u8>>>,
+    ) -> Result<VtGridSnapshot, AppError> {
+        let guard = Arc::new(EphemeralKubeconfigGuard::for_context_with_auth(
+            kubeconfig_spec,
+            auth,
+        )?);
         config.ephemeral_kubeconfig = Some(guard);
         if config.context_name.is_none() {
             config.context_name = Some(kubeconfig_spec.context_name.clone());

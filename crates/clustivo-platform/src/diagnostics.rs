@@ -333,12 +333,14 @@ pub fn scrub_platform_secrets(raw: &str) -> String {
 
     let mut out_lines = Vec::new();
     let mut in_pem = false;
+    let mut yaml_block_parent_indent: Option<usize> = None;
     for line in raw.lines() {
         let upper = line.to_ascii_uppercase();
         if upper.contains("-----BEGIN ")
             && (upper.contains("PRIVATE KEY-----") || upper.contains("CERTIFICATE-----"))
         {
             in_pem = true;
+            yaml_block_parent_indent = None;
             out_lines.push(REDACTED.to_owned());
             if upper.contains("-----END ") {
                 in_pem = false;
@@ -358,6 +360,26 @@ pub fn scrub_platform_secrets(raw: &str) -> String {
             }
         }
 
+        if let Some(parent_indent) = yaml_block_parent_indent {
+            if line.trim().is_empty() {
+                out_lines.push(String::new());
+                continue;
+            }
+            let cur_indent = leading_indent_bytes(line);
+            if cur_indent > parent_indent {
+                let mut redacted_line = String::with_capacity(cur_indent + REDACTED.len());
+                redacted_line.push_str(&line[..cur_indent]);
+                redacted_line.push_str(REDACTED);
+                out_lines.push(redacted_line);
+                continue;
+            }
+            yaml_block_parent_indent = None;
+        }
+
+        if let Some(block_indent) = detect_sensitive_yaml_block_scalar(line) {
+            yaml_block_parent_indent = Some(block_indent);
+        }
+
         let mut s = scrub_url_userinfo(line);
         s = scrub_sensitive_query_params(&s);
         s = scrub_http_auth_schemes(&s);
@@ -372,6 +394,52 @@ pub fn scrub_platform_secrets(raw: &str) -> String {
         joined.push('\n');
     }
     joined
+}
+
+fn leading_indent_bytes(line: &str) -> usize {
+    line.bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count()
+}
+
+fn is_yaml_block_scalar_indicator(val: &str) -> bool {
+    let bytes = val.as_bytes();
+    if bytes.is_empty() || bytes.len() > 3 {
+        return false;
+    }
+    if bytes[0] != b'|' && bytes[0] != b'>' {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| matches!(b, b'-' | b'+' | b'1'..=b'9'))
+}
+
+fn detect_sensitive_yaml_block_scalar(line: &str) -> Option<usize> {
+    let base_indent = leading_indent_bytes(line);
+    let mut trimmed = &line[base_indent..];
+    if let Some(after_dash) = trimmed.strip_prefix("- ") {
+        trimmed = after_dash.trim_start();
+    }
+    let colon_idx = trimmed.find(':')?;
+    if trimmed[colon_idx..].starts_with("://") {
+        return None;
+    }
+    let key = trimmed[..colon_idx].trim();
+    if !is_sensitive_kv_key(key) {
+        return None;
+    }
+    let after_colon = trimmed[colon_idx + 1..].trim_start();
+    let indicator = after_colon
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('#');
+    if is_yaml_block_scalar_indicator(indicator) {
+        Some(base_indent)
+    } else {
+        None
+    }
 }
 
 fn is_url_delimiter(b: u8) -> bool {
@@ -769,10 +837,7 @@ fn scrub_one_sensitive_kv_pair(line: &str) -> Option<String> {
                     && val != "None"
                     && val != "true"
                     && val != "false"
-                    && val != "|"
-                    && val != "|-"
-                    && val != ">"
-                    && val != ">-"
+                    && !is_yaml_block_scalar_indicator(val)
                     && !val.starts_with('{')
                     && !val.starts_with('[')
                 {
@@ -1541,6 +1606,150 @@ where
     }
 }
 
+/// Line-buffering secret-scrubbing writer (`T1-03`) for `clustivo.log` and tracing file layers.
+///
+/// Implements both [`Write`] and [`tracing_subscriber::fmt::MakeWriter`], scrubbing every
+/// complete log event/line with [`scrub_platform_secrets`] before bytes reach the underlying sink
+/// so Bearer tokens, URL userinfo, private keys, and sensitive YAML values never touch disk.
+pub struct ScrubbingLogWriter<W: Write> {
+    inner: Mutex<ScrubbingWriterState<W>>,
+}
+
+struct ScrubbingWriterState<W: Write> {
+    writer: W,
+    pending: Vec<u8>,
+}
+
+/// Hard cap for an un-terminated buffered line before forcing a scrubbed flush (64 KiB).
+const MAX_SCRUBBING_LINE_BUFFER_BYTES: usize = 64 * 1024;
+
+impl<W: Write> ScrubbingLogWriter<W> {
+    /// Wraps `writer` so all emitted log bytes are scrubbed through [`scrub_platform_secrets`].
+    #[must_use]
+    pub fn new(writer: W) -> Self {
+        Self {
+            inner: Mutex::new(ScrubbingWriterState {
+                writer,
+                pending: Vec::new(),
+            }),
+        }
+    }
+
+    /// Flushes any pending buffered bytes (scrubbed) and unwraps the inner writer.
+    pub fn into_inner(self) -> std::io::Result<W> {
+        let mut state = match self.inner.into_inner() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        flush_scrubbed_buffer(&mut state.writer, &mut state.pending)?;
+        state.writer.flush()?;
+        Ok(state.writer)
+    }
+}
+
+fn flush_scrubbed_buffer<W: Write>(writer: &mut W, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    let raw = String::from_utf8_lossy(buf);
+    let scrubbed = scrub_platform_secrets(&raw);
+    writer.write_all(scrubbed.as_bytes())?;
+    buf.clear();
+    Ok(())
+}
+
+impl<W: Write> Write for ScrubbingLogWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.pending.extend_from_slice(buf);
+        if let Some(last_nl) = state.pending.iter().rposition(|&b| b == b'\n') {
+            let mut ready = state.pending.drain(..=last_nl).collect::<Vec<u8>>();
+            flush_scrubbed_buffer(&mut state.writer, &mut ready)?;
+        } else if state.pending.len() >= MAX_SCRUBBING_LINE_BUFFER_BYTES {
+            let mut ready = std::mem::take(&mut state.pending);
+            flush_scrubbed_buffer(&mut state.writer, &mut ready)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut ready = std::mem::take(&mut state.pending);
+        flush_scrubbed_buffer(&mut state.writer, &mut ready)?;
+        state.writer.flush()
+    }
+}
+
+/// Per-event writer guard produced by [`ScrubbingLogWriter`]'s `MakeWriter` implementation.
+pub struct ScrubbingLogGuard<'a, W: Write> {
+    inner: &'a Mutex<ScrubbingWriterState<W>>,
+    event_buf: Vec<u8>,
+}
+
+impl<W: Write> ScrubbingLogGuard<'_, W> {
+    fn commit_event(&mut self) -> std::io::Result<()> {
+        if self.event_buf.is_empty() {
+            return Ok(());
+        }
+        let raw = String::from_utf8_lossy(&self.event_buf);
+        let scrubbed = scrub_platform_secrets(&raw);
+        let mut state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let res = state.writer.write_all(scrubbed.as_bytes());
+        self.event_buf.clear();
+        res
+    }
+}
+
+impl<W: Write> Write for ScrubbingLogGuard<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.event_buf.extend_from_slice(buf);
+        if self.event_buf.len() >= MAX_SCRUBBING_LINE_BUFFER_BYTES
+            && let Some(last_nl) = self.event_buf.iter().rposition(|&b| b == b'\n')
+        {
+            let tail = self.event_buf.split_off(last_nl + 1);
+            let res = self.commit_event();
+            self.event_buf = tail;
+            res?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.commit_event()?;
+        let mut state = match self.inner.lock() {
+            Ok(s) => s,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.writer.flush()
+    }
+}
+
+impl<W: Write> Drop for ScrubbingLogGuard<'_, W> {
+    fn drop(&mut self) {
+        drop(self.commit_event());
+    }
+}
+
+impl<'a, W: Write + 'a> tracing_subscriber::fmt::MakeWriter<'a> for ScrubbingLogWriter<W> {
+    type Writer = ScrubbingLogGuard<'a, W>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        ScrubbingLogGuard {
+            inner: &self.inner,
+            event_buf: Vec::with_capacity(256),
+        }
+    }
+}
+
 /// Wrapper `tracing_subscriber::Layer` suppressing known benign upstream warnings (such as
 /// macOS `winit` invalid display ID warnings) before formatting or disk output.
 pub struct SuppressBenignUpstreamLayer<L> {
@@ -1901,44 +2110,224 @@ fn parse_tracing_fmt_line(line: &str) -> Option<ParsedFmtLine> {
     let after_level = rest[level_end..].trim_start();
 
     // Format produced by `tracing_subscriber::fmt` with `.with_file(true).with_line_number(true)`:
-    // `[span1:span2: ]<target>: [<file>:<line>: ]<message...>`
-    let (prefix_and_target, after_target) = after_level.split_once(": ")?;
-    let mut span_trace = Vec::new();
-    let target;
-
-    if let Some(last_colon_space) = prefix_and_target.rfind(": ") {
-        let spans_raw = &prefix_and_target[..last_colon_space];
-        target = prefix_and_target[last_colon_space + 2..].trim().to_owned();
-        for sp in spans_raw.split(':') {
-            let s = sp.trim();
-            if !s.is_empty() {
-                span_trace.push(s.chars().take(MAX_SPAN_FRAME_CHARS).collect());
-            }
-        }
-    } else {
-        target = prefix_and_target.trim().to_owned();
+    // `[span1{k=v}:span2: ]<target>: [<file.rs>:<line>: ]<message...>`
+    // Iteratively peel `: `-delimited prefix tokens (tracking `{...}` braces so colons inside
+    // span field values are preserved) to locate `<target>` and optional `<file.rs>:<line>`.
+    let (prefix_tokens, tail) = split_tracing_header_tokens(after_level, 12);
+    if prefix_tokens.is_empty() {
+        return None;
     }
 
-    let (callsite, msg_body) = if let Some((maybe_cs, body)) = after_target.split_once(": ")
-        && looks_like_callsite(maybe_cs)
+    // Case 1: Explicit callsite `<file.rs>:<line>` present in prefix tokens.
+    if let Some(cs_idx) = prefix_tokens
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find_map(|(i, (tok, _))| looks_like_callsite(tok).then_some(i))
     {
-        (
-            Some(redact_home_path_segments(maybe_cs.trim())),
-            body.trim(),
-        )
-    } else {
-        (None, after_target.trim())
-    };
+        let target_idx = cs_idx - 1;
+        let mut span_trace = Vec::new();
+        for (raw_span, _) in &prefix_tokens[..target_idx] {
+            push_span_chain(&mut span_trace, raw_span);
+        }
+        let target = prefix_tokens[target_idx].0.trim().to_owned();
+        let callsite = Some(redact_home_path_segments(prefix_tokens[cs_idx].0.trim()));
+        let msg_start = prefix_tokens[cs_idx].1;
+        let msg_body = after_level.get(msg_start..).unwrap_or(tail).trim();
+        return Some(ParsedFmtLine {
+            timestamp_epoch_ms,
+            severity,
+            span_trace,
+            target,
+            callsite,
+            message: msg_body.to_owned(),
+            raw_rest: msg_body.to_owned(),
+        });
+    }
+
+    // Case 2: No callsite segment. Peel leading span chains until we reach `<target>`.
+    let mut target_idx = 0usize;
+    while target_idx + 1 < prefix_tokens.len() {
+        let cur = prefix_tokens[target_idx].0.trim();
+        if looks_like_span_chain(cur) {
+            target_idx += 1;
+            continue;
+        }
+        // Bare span name without fields (e.g. `outer: inner: clustivo_k8s::pool: msg`):
+        // peel only if `cur` has no `::` and a subsequent prefix token is a module path with `::`
+        // (and all intermediate tokens look like spans).
+        if !cur.contains("::")
+            && is_plain_span_or_ident(cur)
+            && let Some(rel_mod_idx) =
+                prefix_tokens[target_idx + 1..].iter().position(|(tok, _)| {
+                    let t = tok.trim();
+                    t.contains("::") && is_tracing_target_token(t)
+                })
+        {
+            let mod_idx = target_idx + 1 + rel_mod_idx;
+            if prefix_tokens[target_idx..mod_idx]
+                .iter()
+                .all(|(t, _)| looks_like_span_chain(t.trim()) || is_plain_span_or_ident(t.trim()))
+            {
+                target_idx = mod_idx;
+            }
+        }
+        break;
+    }
+
+    let mut span_trace = Vec::new();
+    for (raw_span, _) in &prefix_tokens[..target_idx] {
+        push_span_chain(&mut span_trace, raw_span);
+    }
+    let target = prefix_tokens[target_idx].0.trim().to_owned();
+    let msg_start = prefix_tokens[target_idx].1;
+    let msg_body = after_level.get(msg_start..).unwrap_or(tail).trim();
 
     Some(ParsedFmtLine {
         timestamp_epoch_ms,
         severity,
         span_trace,
         target,
-        callsite,
+        callsite: None,
         message: msg_body.to_owned(),
         raw_rest: msg_body.to_owned(),
     })
+}
+
+/// Splits up to `max_tokens` top-level `": "`-delimited header segments from `input`, returning
+/// `(segment_str, byte_offset_after_delim)` pairs plus the unparsed remainder.
+///
+/// Colons inside `{...}` span field blocks or `"..."` quoted strings do not split segments.
+fn split_tracing_header_tokens(input: &str, max_tokens: usize) -> (Vec<(&str, usize)>, &str) {
+    let bytes = input.as_bytes();
+    let mut tokens = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    while i + 1 < bytes.len() && tokens.len() < max_tokens {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b':' if brace_depth == 0 && bytes[i + 1] == b' ' => {
+                let next_start = i + 2;
+                tokens.push((&input[start..i], next_start));
+                start = next_start;
+                i = next_start;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    (tokens, &input[start..])
+}
+
+fn push_span_chain(out: &mut Vec<String>, chain: &str) {
+    let bytes = chain.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => in_quotes = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b':' if brace_depth == 0 => {
+                if bytes.get(i + 1) == Some(&b':') {
+                    // Keep `::` inside a span name intact.
+                    i += 2;
+                    continue;
+                }
+                let frame = chain[start..i].trim();
+                if !frame.is_empty() {
+                    out.push(frame.chars().take(MAX_SPAN_FRAME_CHARS).collect());
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let last = chain[start..].trim();
+    if !last.is_empty() {
+        out.push(last.chars().take(MAX_SPAN_FRAME_CHARS).collect());
+    }
+}
+
+fn looks_like_span_chain(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if token.contains('{') && token.ends_with('}') {
+        return true;
+    }
+    // Nested span chain without spaces (`outer:inner` or `outer{a=1}:inner`), containing a single
+    // `:` (not `::`) at brace depth 0.
+    let bytes = token.as_bytes();
+    let mut i = 0usize;
+    let mut brace_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b':' if brace_depth == 0 => {
+                if bytes.get(i + 1) == Some(&b':') {
+                    i += 2;
+                    continue;
+                }
+                return true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_plain_span_or_ident(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+fn is_tracing_target_token(token: &str) -> bool {
+    !token.is_empty()
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':'))
 }
 
 fn looks_like_callsite(token: &str) -> bool {
@@ -2325,5 +2714,102 @@ mod tests {
         clear_persisted_log_file(&paths, clear_ts).unwrap();
         assert_eq!(load_logs_cleared_after(&paths), Some(clear_ts));
         assert!(read_recent_log_file_after(&log_path, Some(clear_ts), 50).is_empty());
+    }
+
+    #[test]
+    fn parse_tracing_fmt_line_peels_nested_spans_and_callsites() {
+        let nested_with_cs = "2026-04-12T10:02:00.500Z ERROR outer{cluster=\"prod\"}:inner{url=\"https://api:6443\"}: clustivo_k8s::pool: crates/clustivo-k8s/src/pool.rs:99: dial failed: connection refused";
+        let parsed = parse_tracing_fmt_line(nested_with_cs).expect("must parse spanned line");
+        assert_eq!(parsed.severity, AppErrorSeverity::Error);
+        assert_eq!(
+            parsed.span_trace,
+            vec![
+                "outer{cluster=\"prod\"}".to_owned(),
+                "inner{url=\"https://api:6443\"}".to_owned(),
+            ]
+        );
+        assert_eq!(parsed.target, "clustivo_k8s::pool");
+        assert_eq!(
+            parsed.callsite.as_deref(),
+            Some("crates/clustivo-k8s/src/pool.rs:99")
+        );
+        assert_eq!(parsed.message, "dial failed: connection refused");
+
+        let space_separated_spans = "2026-04-12T10:03:00.000Z  WARN sync_loop: refresh_ns: clustivo_core::real: timed out: retry later";
+        let parsed2 =
+            parse_tracing_fmt_line(space_separated_spans).expect("must parse bare nested spans");
+        assert_eq!(
+            parsed2.span_trace,
+            vec!["sync_loop".to_owned(), "refresh_ns".to_owned()]
+        );
+        assert_eq!(parsed2.target, "clustivo_core::real");
+        assert_eq!(parsed2.callsite, None);
+        assert_eq!(parsed2.message, "timed out: retry later");
+    }
+
+    #[test]
+    fn scrubbing_log_writer_never_writes_bearer_tokens_or_url_userinfo_to_disk() {
+        use tracing_subscriber::fmt::MakeWriter as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("scrubbed.log");
+        let file = File::create(&log_path).unwrap();
+        let writer = ScrubbingLogWriter::new(file);
+
+        // Simulate split writes across a single tracing event via MakeWriter guard.
+        {
+            let mut guard = writer.make_writer();
+            guard
+                .write_all(
+                    b"2026-04-12T10:00:00Z ERROR clustivo_k8s: auth header Authorization: Bearer ",
+                )
+                .unwrap();
+            guard
+                .write_all(b"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sig1234567890\n")
+                .unwrap();
+        }
+        {
+            let mut guard = writer.make_writer();
+            guard.write_all(b"2026-04-12T10:00:01Z WARN clustivo_k8s: proxy https://alice:supersecretpass@proxy.internal:8443/v1\n").unwrap();
+        }
+        drop(writer.into_inner().unwrap());
+
+        let on_disk = fs::read_to_string(&log_path).unwrap();
+        assert!(!on_disk.contains("eyJhbGciOiJSUzI1NiJ9"));
+        assert!(!on_disk.contains("supersecretpass"));
+        assert!(!on_disk.contains("alice:supersecretpass"));
+        assert!(on_disk.contains(REDACTED));
+        assert!(on_disk.contains("@proxy.internal:8443/v1"));
+    }
+
+    #[test]
+    fn scrub_platform_secrets_redacts_yaml_block_scalar_continuations() {
+        let yaml = "\
+apiVersion: v1
+data:
+  password: |
+    top-secret-line-one
+    top-secret-line-two
+  username: alice
+  token: |-
+    multiline-token-part-a
+    multiline-token-part-b
+  kubeconfig: |2
+    apiVersion: v1
+    clusters:
+      - name: prod-secret
+  safe_key: visible-value
+";
+        let scrubbed = scrub_platform_secrets(yaml);
+        assert!(!scrubbed.contains("top-secret-line-one"));
+        assert!(!scrubbed.contains("top-secret-line-two"));
+        assert!(!scrubbed.contains("multiline-token-part-a"));
+        assert!(!scrubbed.contains("multiline-token-part-b"));
+        assert!(!scrubbed.contains("prod-secret"));
+        assert!(scrubbed.contains("username: alice"));
+        assert!(scrubbed.contains("safe_key: visible-value"));
+        assert!(scrubbed.contains("password: |"));
+        assert!(scrubbed.contains("token: |-"));
+        assert!(scrubbed.contains(REDACTED));
     }
 }

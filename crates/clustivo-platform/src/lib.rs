@@ -11,6 +11,8 @@ pub mod paths;
 pub mod process;
 pub mod ssh_config;
 pub mod store;
+pub mod sync_crypto;
+pub mod sync_transport;
 pub mod updater;
 
 pub use backup::{MAX_ORPHAN_BACKUP_BUNDLES, write_orphan_backup_bundle};
@@ -24,11 +26,12 @@ pub use daemon_transport::{
 pub use diagnostics::{
     BURST_DEDUP_WINDOW_MS, BreadcrumbRingBuffer, DEFAULT_BREADCRUMB_CAPACITY,
     DEFAULT_DIAGNOSTIC_RING_CAPACITY, DEFAULT_LOG_ROTATE_BYTES, DiagnosticRingBuffer,
-    LOG_TAIL_MAX_BYTES, MAX_SAVED_DIAGNOSTIC_REPORTS, SuppressBenignUpstreamLayer,
-    TracingDiagnosticLayer, clear_persisted_log_file, current_build_target, current_git_sha,
-    current_session_id, global_breadcrumbs, global_diagnostic_ring, infer_app_error_source,
-    init_process_session, install_diagnostic_panic_hook, load_logs_cleared_after,
-    may_contain_secret, read_recent_log_file_after, record_breadcrumb, redact_home_path_segments,
+    LOG_TAIL_MAX_BYTES, MAX_SAVED_DIAGNOSTIC_REPORTS, ScrubbingLogGuard, ScrubbingLogWriter,
+    SuppressBenignUpstreamLayer, TracingDiagnosticLayer, clear_persisted_log_file,
+    current_build_target, current_git_sha, current_session_id, global_breadcrumbs,
+    global_diagnostic_ring, infer_app_error_source, init_process_session,
+    install_diagnostic_panic_hook, load_logs_cleared_after, may_contain_secret,
+    read_recent_log_file_after, record_breadcrumb, redact_home_path_segments,
     rotate_log_file_if_oversized, save_logs_cleared_after, scrub_platform_secrets,
     try_open_log_file,
 };
@@ -53,11 +56,24 @@ pub use ssh_config::{
     discover_vscode_ssh_config_paths, parse_ssh_config_hosts, parse_ssh_config_str,
 };
 pub use store::{
-    APP_ERROR_BURST_WINDOW_MS, AuditLogEntry, KeymapsFile, LATEST_SCHEMA_VERSION, LocalStore,
-    MAX_STORED_APP_ERROR_LOGS, PluginsFile, PoliciesFile, PromQlFile, SanitizerSuppression,
-    app_error_entry_matches_filter, compute_app_error_fingerprint, load_config_or_default,
-    load_keymaps_or_default, load_plugins_or_default, load_policies_or_default,
-    load_promql_snippets_or_default, merge_burst_detail, read_toml_or_default, save_config_atomic,
+    APP_ERROR_BURST_WINDOW_MS, AliasesFile, AuditLogEntry, KeymapsFile, LATEST_SCHEMA_VERSION,
+    LocalStore, MAX_STORED_APP_ERROR_LOGS, PluginsFile, PoliciesFile, PromQlFile,
+    SanitizerSuppression, app_error_entry_matches_filter, compute_app_error_fingerprint,
+    load_aliases_or_default, load_config_or_default, load_keymaps_or_default,
+    load_plugins_or_default, load_policies_or_default, load_promql_snippets_or_default,
+    merge_burst_detail, read_toml_or_default, save_aliases_atomic, save_config_atomic,
     save_keymaps_atomic, save_plugins_atomic, save_policies_atomic, save_promql_snippets_atomic,
     ui_workspace_state_kv_key, upsert_keymap_binding, write_toml_atomic,
+};
+pub use sync_crypto::{
+    DEFAULT_SYNC_KDF_ITERATIONS, MIN_SYNC_KDF_ITERATIONS, SYNC_ENVELOPE_CIPHER, SYNC_ENVELOPE_KDF,
+    SYNC_ENVELOPE_MAGIC, chacha20_xor, constant_time_eq, hkdf_expand_sha256,
+    hkdf_expand_sha256_len, hkdf_extract_sha256, hmac_sha256, open_sync_envelope,
+    pbkdf2_hmac_sha256, seal_sync_envelope, sign_aws_sigv4_headers,
+};
+pub use sync_transport::{
+    MAX_SYNC_ENVELOPE_BYTES, git_sync_pull_and_read, git_sync_write_and_push,
+    list_local_sync_envelopes, read_local_sync_envelope, s3_get_envelope, s3_put_envelope,
+    sync_envelope_filename, validate_git_ref_name, validate_sync_endpoint_url,
+    validate_sync_space_id, webdav_get_envelope, webdav_put_envelope, write_local_sync_envelope,
 };

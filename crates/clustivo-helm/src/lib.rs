@@ -8,6 +8,7 @@ pub mod diff;
 pub mod gitops;
 pub mod local_drift;
 pub mod schema;
+pub mod template_preview;
 
 pub use cli::{
     CliVersionSkewReport, HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, HelmCommandOutput,
@@ -18,10 +19,13 @@ pub use cli::{
     extract_schema_json_from_show_all, parse_cli_warnings, parse_semver,
 };
 pub use decoder::{
-    HELM_RELEASE_NAME_PREFIX, MAX_HELM_RELEASE_BYTES, decode_helm_configmap_data,
-    decode_helm_configmap_data_with_limit, decode_helm_secret_data,
-    decode_helm_secret_data_with_limit, decode_helm_storage_object, parse_helm_storage_name,
-    parse_rfc3339_epoch_ms,
+    DecodedHelmRelease, HELM_RELEASE_NAME_PREFIX, MAX_HELM_RELEASE_BYTES,
+    decode_helm_configmap_data, decode_helm_configmap_data_with_limit,
+    decode_helm_configmap_data_with_schema, decode_helm_configmap_data_with_schema_limit,
+    decode_helm_secret_data, decode_helm_secret_data_with_limit,
+    decode_helm_secret_data_with_schema, decode_helm_secret_data_with_schema_limit,
+    decode_helm_storage_object, decode_helm_storage_object_with_schema,
+    extract_helm_release_schema, parse_helm_storage_name, parse_rfc3339_epoch_ms,
 };
 pub use diff::{HelmDiffHunk, diff_helm_revisions, diff_hunks, diff_text, format_unified_diff};
 pub use gitops::{
@@ -43,4 +47,11 @@ pub use schema::{
     HelmValuesFormSchema, SchemaConstraints, SchemaFieldDescriptor, SchemaFieldType,
     extract_values_form_schema, extract_values_form_schema_from_str,
     validate_values_against_schema,
+};
+pub use template_preview::{
+    TemplatePreviewOutput, build_kubectl_kustomize_preview_args,
+    build_kustomize_build_preview_args, build_template_preview_args, collect_template_source_files,
+    collect_template_source_files_with_limit, parse_rendered_template_docs,
+    render_template_preview, resolve_contained_values_file, validate_set_override,
+    validate_set_override_key,
 };
