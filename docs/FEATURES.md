@@ -37,6 +37,7 @@
    - [4.2 Milestone 2 (M2) — Full Operational Mutations, Tunnels, Metrics & GitOps](#42-milestone-2-m2--full-operational-mutations-tunnels-metrics--gitops)
    - [4.3 Milestone 3 (M3) — Cloud Wizards, Schema Docs, Security, FinOps, AI/MCP & Packaging](#43-milestone-3-m3--cloud-wizards-schema-docs-security-finops-aimcp--packaging)
    - [4.4 Post-v0.1.0 Roadmap (`v0.2.0` — `F-21` P1 & `F-22` P2)](#44-post-v010-roadmap-v020--f-21-p1--f-22-p2)
+5. [Future Research Backlog — Non-Local-First, Agent-Based & Commercial Capabilities (`R-01`–`R-12`)](#5-future-research-backlog--non-local-first-agent-based--commercial-capabilities-r-01r-12)
 
 ---
 
@@ -417,3 +418,24 @@ Deferred cleanly beyond `v0.1.0` (134 features / 20 pillars) so the initial rele
   - `F-22.3` `vCluster` Host↔Virtual Lineage & Opt-In Local CLI Lifecycle Companion
   - `F-22.4` Full Sandboxed WASM Extension Runtime (`wasmtime`) & Daemon-Backed Persistent Background OS Notifications
   - `F-02.6` Secondary OS Window Tab Tear-Out (M1 per-cluster workspace state persistence already shipped in `v0.1.0`)
+
+---
+
+## 5. Future Research Backlog — Non-Local-First, Agent-Based & Commercial Capabilities (`R-01`–`R-12`)
+
+While **Clustivo `v0.1.0`–`v0.2.0`** strictly upholds a **local-first, zero-telemetry, zero-mandatory-agent** desktop architecture (§2), the following **12 non-local-first / agent-based / server-side capability areas** discovered across our 48-tool global competitive benchmarks ([research-commercial-tools.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/research-commercial-tools.md), [research-oss-tools.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/research-oss-tools.md), [research-global-gap-round2.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/research-global-gap-round2.md) §4) are explicitly tracked here so the team can re-evaluate optional/enterprise modules in future releases without losing research context:
+
+| ID | Category (Non-Local-First) | Reference Tools | Current Local-First Equivalent in Clustivo | Future Re-Evaluation Notes |
+| :---: | :--- | :--- | :--- | :--- |
+| `R-01` | **Team / Organization Cloud Sync & Shared Cluster Spaces** | Mirantis Lens Teamwork/Spaces, Rancher Prime, Portainer BE | Sanitized Git-friendly `WorkspacePresetBundle` (`F-16.4`) + saved Workspaces (`F-20.8`) | Re-evaluate end-to-end encrypted opt-in Git/S3/self-hosted team sync server (never mandatory login). |
+| `R-02` | **Self-Hosted Multi-Tenant Web Control Plane / Browser Mode** | Headlamp Web Server, Skopos Enterprise Web, Karpor Server, Kuboard, KubeSphere | Native single binary (`clustivo`) + local User-Space Daemon (`F-19`) | Re-evaluate an optional self-hosted web/SSO gateway mode for organizations requiring browser-only access behind VPN/OIDC. |
+| `R-03` | **Kernel eBPF Observability & Deep Packet / DB Query Tracing** | Groundcover (Flora), Pixie (PXL), Cilium Hubble Relay, Kubeshark always-on | Read-only Hubble/Istio PromQL overlay & opt-in Kubeshark / `kubectl-sniff` launchers (`F-11.10`, `F-21.7`) | Re-evaluate an optional, explicitly installed eBPF collector add-on for zero-code L7/SQL/gRPC/LLM tracing. |
+| `R-04` | **Long-Term Cluster Telemetry Storage & Cloud Billing FinOps** | Kubecost 3.0 (ClickHouse), CloudZero, Datadog K8s Explorer, OpenShift Perses | Local SQLite snapshots (`F-11.9`), Rightsizing (`F-14.1`), offline/OpenCost pricing (`F-14.2`) | Re-evaluate optional self-hosted Prometheus/ClickHouse/OpenCost federation & cloud billing API importers (AWS CUR / GCP BigQuery / Azure Cost). |
+| `R-05` | **Autonomous Cluster Optimization & Live Workload Migration** | CAST AI (autonomous autoscaler & PodMotion), Komodor KAOP auto-remediation, Datadog Bits | Human-in-the-loop `SafetyGuard` diffs (`F-06.4`, `F-20.5` `pods/resize`, `F-22.2` Auto-Fix) | Re-evaluate opt-in GitOps PR bot / policy-bounded controller automation (strictly opt-in, never silent writes). |
+| `R-06` | **Managed Cluster Provisioning & Bundled Local K8s Runtime** | Lens Desktop Kube (`k0s`), Portainer Talos/Sidero Omni, Rancher CAPI/RKE2, `vind` | Local-dev distro auto-detection (`F-01.14`), Cloud Import Wizards (`F-01.10`), vCluster companion (`F-22.3`) | Re-evaluate guided `k3d`/`kind`/`vcluster`/Cluster API lifecycle wizards without bundling a hypervisor into the core binary. |
+| `R-07` | **Operator-Backed Queue Splitting & Database Branching** | MetalBear MirrorD Teams/Enterprise (SQS/Kafka queue split, DB branching) | Zero-agent local `MirrorD` / `telepresence` CLI companion (`F-21.7`) | Re-evaluate optional in-cluster operator integration if multi-developer shared staging isolation becomes a core workflow. |
+| `R-08` | **In-Cluster CI/CD Pipelines & Internal Developer Portal (IDP)** | OpenShift Pipelines/Tekton, Devtron CI, KubeSphere, Portainer IDP, Backstage | Native Argo CD / Flux (`F-12.3`–`F-12.4`), Argo Rollouts / Flagger (`F-21.4`), Local Drift Diff (`F-06.9`) | Re-evaluate optional Tekton / GitHub Actions / GitLab CI pipeline status cards linked to workload annotations. |
+| `R-09` | **Continuous Runtime CNAPP & Container Drift Enforcement** | Wiz, Aqua Security, Snyk Container, Falco runtime blocking | Agentless Attack Path Graph (`F-20.4`), `wgpolicyk8s.io` Policy Hub (`F-20.3`), Trivy (`F-13.6`) | Re-evaluate live Falco / Tetragon runtime security event streams when those agents are already deployed in-cluster. |
+| `R-10` | **Server-Side Fleet Policy & Multi-Cluster GitOps Controller** | Rancher Fleet, Karmada, Open Cluster Management (OCM), Argo CD ApplicationSet hub | Client-side Multi-Cluster Fleet (`F-01.11`), GitOps Matrix (`F-12.4`), Cross-Cluster Search (`F-20.8`) | Re-evaluate native read-only micro-views for Karmada / OCM / Rancher Fleet CRDs. |
+| `R-11` | **Mobile Companion App (iOS / Android On-Call Triage)** | Kubenav Mobile | Desktop Rune GUI + Headless CLI (`F-16.5`) + Local MCP (`F-15.3`) | Re-evaluate read-only mobile/tablet on-call companion if Rune mobile targets mature. |
+| `R-12` | **Full Repository Code IDE & Third-Party JS/Electron Plugin Compatibility** | JetBrains Ultimate Go-template refactor, Lens/Freelens JS extensions, Headlamp JS plugins | Declarative `plugins.toml` (`F-15.1`), `views.toml` (`F-21.5`), Sandboxed WASM ABI (`F-15.4`, `F-22.4`) | Re-evaluate richer Helm/Kustomize LSP integration and WASM plugin marketplace while keeping zero Node.js/Electron runtime in core. |
