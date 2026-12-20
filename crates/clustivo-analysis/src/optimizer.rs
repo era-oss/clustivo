@@ -161,15 +161,61 @@ pub fn build_optimization_plan(
         } else {
             "app"
         };
-        let min_available = if guardrail.single_replica_risk {
-            "1"
-        } else {
-            "50%"
-        };
+        let container_hint = primary_container_name(pod);
+        let is_single_replica =
+            guardrail.single_replica_risk || guardrail.replicas.is_some_and(|r| r <= 1);
         let before_yaml = String::new();
-        let after_yaml = format!(
-            "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: {pdb_name}\n  namespace: {ns}\nspec:\n  minAvailable: \"{min_available}\"\n  selector:\n    matchLabels:\n      {label_key}: {match_label}\n"
-        );
+        let (after_yaml, title, rationale) = if is_single_replica {
+            let pdb_doc = format!(
+                "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: {pdb_name}\n  namespace: {ns}\nspec:\n  minAvailable: 1\n  selector:\n    matchLabels:\n      {label_key}: {match_label}\n"
+            );
+            let yaml = if matches!(
+                guardrail.owner_kind.as_str(),
+                "Deployment" | "StatefulSet" | "ReplicaSet"
+            ) {
+                format!(
+                    "apiVersion: apps/v1\nkind: {}\nmetadata:\n  name: {}\n  namespace: {ns}\nspec:\n  replicas: 2\n---\n{pdb_doc}",
+                    guardrail.owner_kind, guardrail.owner_name
+                )
+            } else {
+                format!(
+                    "# Single-replica {} '{}' requires replicas: 2 (e.g. via a Deployment) before applying this PDB so voluntary node drains are not blocked.\n{pdb_doc}",
+                    guardrail.owner_kind, guardrail.owner_name
+                )
+            };
+            let title = format!(
+                "Scale {}/{}/{} to 2 replicas and add PodDisruptionBudget",
+                guardrail.owner_kind, ns, guardrail.owner_name
+            );
+            let rationale = format!(
+                "{} '{}' (container '{}') is single-replica without a PodDisruptionBudget; scale to replicas: 2 alongside minAvailable: 1 so voluntary node drains remain non-blocking.",
+                guardrail.owner_kind, guardrail.owner_name, container_hint
+            );
+            (yaml, title, rationale)
+        } else {
+            let min_available_yaml = if guardrail.replicas == Some(2) {
+                "1"
+            } else {
+                "\"50%\""
+            };
+            let min_available_label = if guardrail.replicas == Some(2) {
+                "1"
+            } else {
+                "50%"
+            };
+            let yaml = format!(
+                "apiVersion: policy/v1\nkind: PodDisruptionBudget\nmetadata:\n  name: {pdb_name}\n  namespace: {ns}\nspec:\n  minAvailable: {min_available_yaml}\n  selector:\n    matchLabels:\n      {label_key}: {match_label}\n"
+            );
+            let title = format!(
+                "Add PodDisruptionBudget for {}/{}/{}",
+                guardrail.owner_kind, ns, guardrail.owner_name
+            );
+            let rationale = format!(
+                "{} '{}' (container '{}') has no PodDisruptionBudget; add minAvailable={min_available_label} to guard voluntary drains.",
+                guardrail.owner_kind, guardrail.owner_name, container_hint
+            );
+            (yaml, title, rationale)
+        };
         let unified_diff = render_minimal_unified_diff(&suggested_path, &before_yaml, &after_yaml);
         let target = ObjectKey {
             cluster_id: snapshot.cluster_id.clone(),
@@ -186,19 +232,12 @@ pub fn build_optimization_plan(
             name: pdb_name,
             uid: ResourceUid::new(""),
         };
-        let container_hint = primary_container_name(pod);
         proposals.push(OptimizationProposal {
             id: format!("opt:pdb:{ns}:{}", guardrail.owner_name),
             category: OptimizationCategory::ReliabilityPdb,
             target,
-            title: format!(
-                "Add PodDisruptionBudget for {}/{}/{}",
-                guardrail.owner_kind, ns, guardrail.owner_name
-            ),
-            rationale: format!(
-                "{} '{}' (container '{}') has no PodDisruptionBudget; add minAvailable={min_available} to guard voluntary drains.",
-                guardrail.owner_kind, guardrail.owner_name, container_hint
-            ),
+            title,
+            rationale,
             risk_level: "low".to_owned(),
             estimated_monthly_savings_usd: None,
             suggested_file_path: suggested_path,

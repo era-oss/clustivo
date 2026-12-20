@@ -185,6 +185,9 @@ pub struct HttpRequestOptions {
     pub ssrf_policy: SsrfPolicy,
     pub user_agent: String,
     pub allowed_redirect_hosts: Option<Vec<String>>,
+    /// Optional explicit corporate proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`).
+    /// When `None`, direct connections are used without reading ambient proxy env vars.
+    pub proxy_url: Option<String>,
 }
 
 impl HttpRequestOptions {
@@ -207,8 +210,53 @@ impl HttpRequestOptions {
                     .map(|h| (*h).to_owned())
                     .collect(),
             ),
+            proxy_url: None,
         }
     }
+
+    /// Configures an optional explicit corporate proxy URL (`http://`, `https://`, `socks5://`,
+    /// `socks5h://`) on these request options.
+    #[must_use]
+    pub fn with_proxy_url(mut self, proxy_url: Option<String>) -> Self {
+        self.proxy_url = proxy_url;
+        self
+    }
+}
+
+/// Validates an explicit corporate proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`)
+/// without control characters or whitespace.
+pub fn validate_proxy_url(raw: &str) -> Result<String, HttpClientError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(HttpClientError::InvalidUrl(
+            "proxy URL must be non-empty without whitespace or control characters".to_owned(),
+        ));
+    }
+    let uri: Uri = trimmed
+        .parse()
+        .map_err(|e| HttpClientError::InvalidUrl(format!("invalid proxy URL: {e}")))?;
+    let Some(scheme) = uri.scheme_str() else {
+        return Err(HttpClientError::InvalidUrl(
+            "proxy URL missing scheme (expected http://, https://, socks5://, or socks5h://)"
+                .to_owned(),
+        ));
+    };
+    if !matches!(
+        scheme.to_ascii_lowercase().as_str(),
+        "http" | "https" | "socks5" | "socks5h"
+    ) {
+        return Err(HttpClientError::InvalidUrl(format!(
+            "unsupported proxy URL scheme `{scheme}` (expected http, https, socks5, or socks5h)"
+        )));
+    }
+    if uri.authority().is_none() || uri.host().is_none_or(str::is_empty) {
+        return Err(HttpClientError::InvalidUrl(
+            "proxy URL missing host".to_owned(),
+        ));
+    }
+    let _ = ureq::Proxy::new(trimmed)
+        .map_err(|e| HttpClientError::InvalidUrl(format!("invalid proxy URL: {e}")))?;
+    Ok(trimmed.to_owned())
 }
 
 /// Buffered HTTP response returned by [`execute`].
@@ -341,14 +389,72 @@ pub fn is_redirect_host_allowed(host: &str, allowed_hosts: &[String]) -> bool {
     })
 }
 
+fn default_port_for_scheme(scheme: Option<&str>) -> u16 {
+    match scheme.map(str::to_ascii_lowercase).as_deref() {
+        Some("https") => 443,
+        Some("socks5" | "socks5h") => 1080,
+        _ => 80,
+    }
+}
+
+fn check_redirect_uri_policy(
+    uri: &Uri,
+    https_only: bool,
+    allowed_redirect_hosts: Option<&[String]>,
+    rejection: &Arc<Mutex<Option<ResolverRejection>>>,
+) -> Result<(), ureq::Error> {
+    let host = uri.host().unwrap_or_default().to_owned();
+    let is_https = https_only
+        || uri
+            .scheme_str()
+            .is_some_and(|s| s.eq_ignore_ascii_case("https"));
+    if is_https
+        && let Some(port) = uri.port_u16()
+        && port != 443
+    {
+        let target = format!("{host}:{port}");
+        let msg = format!("HTTPS redirect to non-443 port `{target}` is not allowed");
+        if let Ok(mut guard) = rejection.lock() {
+            *guard = Some(ResolverRejection::RedirectHostNotAllowed { host: target });
+        }
+        return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
+    }
+    if let Some(allowed_hosts) = allowed_redirect_hosts
+        && !is_redirect_host_allowed(&host, allowed_hosts)
+    {
+        let msg = format!("redirect host `{host}` is not allowed");
+        if let Ok(mut guard) = rejection.lock() {
+            *guard = Some(ResolverRejection::RedirectHostNotAllowed { host });
+        }
+        return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 struct SsrfSafeResolver {
     policy: SsrfPolicy,
     https_only: bool,
     allowed_redirect_hosts: Option<Vec<String>>,
+    configured_proxy: Option<(String, u16)>,
     resolve_count: AtomicUsize,
     inner: DefaultResolver,
     rejection: Arc<Mutex<Option<ResolverRejection>>>,
+}
+
+impl SsrfSafeResolver {
+    fn is_configured_proxy(&self, uri: &Uri) -> bool {
+        let Some((ref proxy_host, proxy_port)) = self.configured_proxy else {
+            return false;
+        };
+        let Some(host) = uri.host().and_then(normalize_host) else {
+            return false;
+        };
+        let port = uri
+            .port_u16()
+            .unwrap_or_else(|| default_port_for_scheme(uri.scheme_str()));
+        host == *proxy_host && port == proxy_port
+    }
 }
 
 impl Resolver for SsrfSafeResolver {
@@ -358,33 +464,41 @@ impl Resolver for SsrfSafeResolver {
         config: &Config,
         timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
-        let hop_index = self.resolve_count.fetch_add(1, Ordering::SeqCst);
         let host = uri.host().unwrap_or_default().to_owned();
+        if self.is_configured_proxy(uri) {
+            let resolved = self.inner.resolve(uri, config, timeout)?;
+            // Corporate proxies commonly sit on RFC1918 or loopback addresses, so allow
+            // private/loopback IPs for the explicitly configured proxy host while still
+            // blocking cloud-metadata, unspecified, multicast, and reserved ranges.
+            for addr in &resolved {
+                let normalized = match addr.ip() {
+                    IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+                    v4 => v4,
+                };
+                if is_always_blocked_ip(normalized) {
+                    let reason = "non-routable, unspecified, multicast, or cloud-metadata IP blocked by SSRF policy";
+                    let msg = format!("SSRF blocked proxy `{host}` ({}): {reason}", addr.ip());
+                    if let Ok(mut guard) = self.rejection.lock() {
+                        *guard = Some(ResolverRejection::Ssrf {
+                            host,
+                            ip: addr.ip(),
+                            reason: reason.to_owned(),
+                        });
+                    }
+                    return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
+                }
+            }
+            return Ok(resolved);
+        }
+
+        let hop_index = self.resolve_count.fetch_add(1, Ordering::SeqCst);
         if hop_index > 0 {
-            let is_https = self.https_only
-                || uri
-                    .scheme_str()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("https"));
-            if is_https
-                && let Some(port) = uri.port_u16()
-                && port != 443
-            {
-                let target = format!("{host}:{port}");
-                let msg = format!("HTTPS redirect to non-443 port `{target}` is not allowed");
-                if let Ok(mut guard) = self.rejection.lock() {
-                    *guard = Some(ResolverRejection::RedirectHostNotAllowed { host: target });
-                }
-                return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
-            }
-            if let Some(allowed_hosts) = &self.allowed_redirect_hosts
-                && !is_redirect_host_allowed(&host, allowed_hosts)
-            {
-                let msg = format!("redirect host `{host}` is not allowed");
-                if let Ok(mut guard) = self.rejection.lock() {
-                    *guard = Some(ResolverRejection::RedirectHostNotAllowed { host });
-                }
-                return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
-            }
+            check_redirect_uri_policy(
+                uri,
+                self.https_only,
+                self.allowed_redirect_hosts.as_deref(),
+                &self.rejection,
+            )?;
         }
 
         let resolved = self.inner.resolve(uri, config, timeout)?;
@@ -417,6 +531,61 @@ impl Connector<()> for SharedConnector {
         chained: Option<()>,
     ) -> Result<Option<Self::Out>, ureq::Error> {
         self.0.connect(details, chained)
+    }
+}
+
+/// Wraps [`SharedConnector`] to enforce redirect host/port pinning and literal-IP SSRF checks
+/// even when requests tunnel through an explicit HTTP/HTTPS/SOCKS5 proxy (where `ureq` skips
+/// local target DNS resolution).
+#[derive(Debug)]
+struct PolicyEnforcingConnector {
+    inner: SharedConnector,
+    policy: SsrfPolicy,
+    https_only: bool,
+    allowed_redirect_hosts: Option<Vec<String>>,
+    proxied_target_hops: AtomicUsize,
+    rejection: Arc<Mutex<Option<ResolverRejection>>>,
+}
+
+impl Connector<()> for PolicyEnforcingConnector {
+    type Out = <SharedConnector as Connector<()>>::Out;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if details.config.proxy().is_some() {
+            let hop_index = self.proxied_target_hops.fetch_add(1, Ordering::SeqCst);
+            if hop_index > 0 {
+                check_redirect_uri_policy(
+                    details.uri,
+                    self.https_only,
+                    self.allowed_redirect_hosts.as_deref(),
+                    &self.rejection,
+                )?;
+            }
+            if let Some(raw_host) = details.uri.host() {
+                let unbracketed = raw_host
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(raw_host);
+                if let Ok(ip) = unbracketed.parse::<IpAddr>()
+                    && let Err(reason) = self.policy.check_ip(ip)
+                {
+                    let msg = format!("SSRF blocked `{raw_host}` ({ip}): {reason}");
+                    if let Ok(mut guard) = self.rejection.lock() {
+                        *guard = Some(ResolverRejection::Ssrf {
+                            host: raw_host.to_owned(),
+                            ip,
+                            reason: reason.to_owned(),
+                        });
+                    }
+                    return Err(ureq::Error::Other(Box::new(PolicyBlockedMarker(msg))));
+                }
+            }
+        }
+        self.inner.connect(details, chained)
     }
 }
 
@@ -595,7 +764,27 @@ fn validate_request_url(url: &str, https_only: bool) -> Result<(), HttpClientErr
 fn build_agent(
     opts: &HttpRequestOptions,
     rejection: Arc<Mutex<Option<ResolverRejection>>>,
-) -> Agent {
+) -> Result<Agent, HttpClientError> {
+    let (proxy, configured_proxy) = match opts.proxy_url.as_deref() {
+        Some(raw) => {
+            let validated = validate_proxy_url(raw)?;
+            let parsed_uri: Uri = validated
+                .parse()
+                .map_err(|e| HttpClientError::InvalidUrl(format!("invalid proxy URL: {e}")))?;
+            let proxy_host = parsed_uri
+                .host()
+                .and_then(normalize_host)
+                .ok_or_else(|| HttpClientError::InvalidUrl("proxy URL missing host".to_owned()))?;
+            let proxy_port = parsed_uri
+                .port_u16()
+                .unwrap_or_else(|| default_port_for_scheme(parsed_uri.scheme_str()));
+            let ureq_proxy = ureq::Proxy::new(&validated)
+                .map_err(|e| HttpClientError::InvalidUrl(format!("invalid proxy URL: {e}")))?;
+            (Some(ureq_proxy), Some((proxy_host, proxy_port)))
+        }
+        None => (None, None),
+    };
+
     let config = Config::builder()
         .https_only(opts.https_only)
         .http_status_as_error(false)
@@ -603,7 +792,7 @@ fn build_agent(
         .redirect_auth_headers(RedirectAuthHeaders::Never)
         .timeout_global(Some(opts.timeout))
         .timeout_connect(opts.connect_timeout)
-        .proxy(None)
+        .proxy(proxy)
         .user_agent(opts.user_agent.as_str())
         .tls_config(shared_tls_config().clone())
         .build();
@@ -611,11 +800,20 @@ fn build_agent(
         policy: opts.ssrf_policy.clone(),
         https_only: opts.https_only,
         allowed_redirect_hosts: opts.allowed_redirect_hosts.clone(),
+        configured_proxy,
         resolve_count: AtomicUsize::new(0),
         inner: DefaultResolver::default(),
+        rejection: Arc::clone(&rejection),
+    };
+    let connector = PolicyEnforcingConnector {
+        inner: shared_connector(),
+        policy: opts.ssrf_policy.clone(),
+        https_only: opts.https_only,
+        allowed_redirect_hosts: opts.allowed_redirect_hosts.clone(),
+        proxied_target_hops: AtomicUsize::new(0),
         rejection,
     };
-    Agent::with_parts(config, shared_connector(), resolver)
+    Ok(Agent::with_parts(config, connector, resolver))
 }
 
 fn map_ureq_error(
@@ -670,7 +868,7 @@ pub fn execute(
     validate_request_url(&opts.url, opts.https_only)?;
 
     let rejection = Arc::new(Mutex::new(None));
-    let agent = build_agent(opts, Arc::clone(&rejection));
+    let agent = build_agent(opts, Arc::clone(&rejection))?;
     let watcher = CancelWatcher::shared();
     let _guard = CancelGuard {
         watcher,
@@ -725,7 +923,7 @@ pub fn stream_to_writer<W: Write>(
     validate_request_url(&opts.url, opts.https_only)?;
 
     let rejection = Arc::new(Mutex::new(None));
-    let agent = build_agent(opts, Arc::clone(&rejection));
+    let agent = build_agent(opts, Arc::clone(&rejection))?;
     let watcher = CancelWatcher::shared();
     let _guard = CancelGuard {
         watcher,
@@ -946,5 +1144,56 @@ mod tests {
             "expected non-443 HTTPS redirect rejection, got {err:?}"
         );
         drop(handle.join());
+    }
+
+    #[test]
+    fn proxy_url_validation_and_agent_configuration() {
+        for valid in [
+            "http://proxy.corp.local:8080",
+            "https://user:pass@proxy.corp.local:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://proxy.corp.local:1080",
+            "http://[::1]:3128",
+        ] {
+            assert_eq!(
+                validate_proxy_url(valid).unwrap(),
+                valid,
+                "expected valid proxy URL: {valid}"
+            );
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "proxy.corp.local:8080",
+            "ftp://proxy.corp.local:21",
+            "file:///etc/passwd",
+            "socks4://127.0.0.1:1080",
+            "http://",
+            "http://proxy.corp.local:8080\r\nX-Injected: 1",
+            "http://proxy corp.local:8080",
+        ] {
+            assert!(
+                matches!(
+                    validate_proxy_url(invalid),
+                    Err(HttpClientError::InvalidUrl(_))
+                ),
+                "expected InvalidUrl for proxy `{invalid}`"
+            );
+        }
+
+        // Invalid proxy_url fails fast inside execute() before any network call
+        let mut opts = HttpRequestOptions::updater_get("https://api.github.com/repos", 1024)
+            .with_proxy_url(Some("ftp://bad-proxy.local:21".to_owned()));
+        let err = execute(&opts, &CancellationToken::new()).unwrap_err();
+        assert!(
+            matches!(err, HttpClientError::InvalidUrl(_)),
+            "expected InvalidUrl, got {err:?}"
+        );
+
+        // Valid corporate proxy builds agent cleanly with redirect & SSRF guards intact
+        opts.proxy_url = Some("http://127.0.0.1:8080".to_owned());
+        let rejection = Arc::new(Mutex::new(None));
+        assert!(build_agent(&opts, rejection).is_ok());
     }
 }

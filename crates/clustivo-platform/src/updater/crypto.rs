@@ -42,6 +42,16 @@ const TRUSTED_COMMENT_PREFIX: &str = "trusted comment: ";
 /// automatically verify official release signatures without needing the build-time env var.
 pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: Option<&str> = None;
 
+/// Additional compiled-in Minisign public keys accepted alongside
+/// [`DEFAULT_RELEASE_MINISIGN_PUBKEY`] and `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` during
+/// zero-downtime dual-key rotation windows (`F-17.3`).
+///
+/// During a bridge release, add the incoming next-generation `RW...` public key here while
+/// continuing to sign with the current key. Once clients have upgraded onto the bridge release,
+/// promote the new key to [`DEFAULT_RELEASE_MINISIGN_PUBKEY`] and keep the retired key here for
+/// one overlap window before clearing this slice.
+pub const EXTRA_RELEASE_MINISIGN_PUBKEYS: &[&str] = &[];
+
 /// Resolves the active Minisign public key string from an optional build-time override and
 /// compiled-in fallback slot, trimming whitespace and ignoring blank values.
 #[must_use]
@@ -64,6 +74,33 @@ pub const fn resolve_release_minisign_pubkey_str(
     None
 }
 
+/// Resolves all deduplicated Minisign public key strings from an optional build-time override,
+/// compiled-in primary fallback, and dual-key rotation slice (`F-17.3`).
+#[must_use]
+pub fn resolve_release_minisign_pubkeys(
+    env_override: Option<&str>,
+    default_fallback: Option<&str>,
+    extra_keys: &[&str],
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && !keys.iter().any(|existing: &String| existing == trimmed) {
+            keys.push(trimmed.to_owned());
+        }
+    };
+    if let Some(raw) = env_override {
+        push_unique(raw);
+    }
+    if let Some(raw) = default_fallback {
+        push_unique(raw);
+    }
+    for raw in extra_keys {
+        push_unique(raw);
+    }
+    keys
+}
+
 /// Returns the compile-time Minisign public key injected via `CLUSTIVO_RELEASE_MINISIGN_PUBKEY`,
 /// falling back to [`DEFAULT_RELEASE_MINISIGN_PUBKEY`] when unset or blank (`F-17.3`).
 #[must_use]
@@ -72,6 +109,26 @@ pub const fn compiled_release_minisign_pubkey_str() -> Option<&'static str> {
         option_env!("CLUSTIVO_RELEASE_MINISIGN_PUBKEY"),
         DEFAULT_RELEASE_MINISIGN_PUBKEY,
     )
+}
+
+/// Returns all compiled-in release Minisign public key strings (primary build-time override,
+/// [`DEFAULT_RELEASE_MINISIGN_PUBKEY`], and [`EXTRA_RELEASE_MINISIGN_PUBKEYS`]) in priority order
+/// for zero-downtime dual-key rotation (`F-17.3`).
+#[must_use]
+pub fn compiled_release_minisign_pubkeys() -> Vec<String> {
+    resolve_release_minisign_pubkeys(
+        option_env!("CLUSTIVO_RELEASE_MINISIGN_PUBKEY"),
+        DEFAULT_RELEASE_MINISIGN_PUBKEY,
+        EXTRA_RELEASE_MINISIGN_PUBKEYS,
+    )
+}
+
+/// Parses all compiled-in release Minisign public keys for dual-key rotation verification.
+pub fn compiled_release_minisign_public_keys() -> Result<Vec<MinisignPublicKey>, AppError> {
+    compiled_release_minisign_pubkeys()
+        .into_iter()
+        .map(|raw| MinisignPublicKey::parse(&raw))
+        .collect()
 }
 
 /// Parses the compiled-in release Minisign public key, if configured at build time.
@@ -504,6 +561,185 @@ pub fn verify_trusted_comment_binds_filename(
     Ok(())
 }
 
+fn normalize_release_tag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+}
+
+fn looks_like_version_tag_token(token: &str) -> bool {
+    let Some(rest) = token.strip_prefix('v').or_else(|| token.strip_prefix('V')) else {
+        return false;
+    };
+    let core = rest.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.');
+    let Some(major) = parts.next() else {
+        return false;
+    };
+    let Some(minor) = parts.next() else {
+        return false;
+    };
+    let Some(patch) = parts.next() else {
+        return false;
+    };
+    parts.next().is_none()
+        && !major.is_empty()
+        && !minor.is_empty()
+        && !patch.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+        && patch.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Validates that a Minisign `trusted comment` binds `expected_tag` whenever the comment is a
+/// Clustivo release comment (`"clustivo <tag> <filename>"`) or carries a `vX.Y.Z` / `tag:<val>`
+/// version token, blocking cross-release manifest replay against tag-less archive assets
+/// (`BUG-04`, `F-17.3`).
+pub fn verify_trusted_comment_binds_tag(
+    trusted_comment: &str,
+    expected_tag: &str,
+) -> Result<(), AppError> {
+    let expected_trimmed = expected_tag.trim();
+    if expected_trimmed.is_empty() {
+        return Err(AppError::validation("expected release tag is empty"));
+    }
+    let expected_norm = normalize_release_tag(expected_trimmed);
+    let tokens: Vec<&str> = trusted_comment.split_whitespace().collect();
+
+    if tokens
+        .first()
+        .is_some_and(|tok| tok.eq_ignore_ascii_case("clustivo"))
+    {
+        let Some(comment_tag) = tokens.get(1) else {
+            return Err(AppError::validation(format!(
+                "minisign trusted comment is missing release tag (expected `{expected_trimmed}`)"
+            )));
+        };
+        if normalize_release_tag(comment_tag) != expected_norm {
+            return Err(AppError::validation(format!(
+                "minisign trusted comment binds release tag `{comment_tag}`, expected `{expected_trimmed}`"
+            )));
+        }
+    }
+
+    for token in &tokens {
+        if let Some(bound_tag) = token.strip_prefix("tag:") {
+            if normalize_release_tag(bound_tag) != expected_norm {
+                return Err(AppError::validation(format!(
+                    "minisign trusted comment binds tag `{bound_tag}`, expected `{expected_trimmed}`"
+                )));
+            }
+        } else if looks_like_version_tag_token(token)
+            && normalize_release_tag(token) != expected_norm
+        {
+            return Err(AppError::validation(format!(
+                "minisign trusted comment binds release tag `{token}`, expected `{expected_trimmed}`"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+/// Verifies a checksum manifest `.minisig` against `manifest_bytes` using any matching key in
+/// `pubkeys` (supporting zero-downtime dual-key rotation), enforcing both filename binding and
+/// optional release-tag binding (`BUG-03`, `BUG-04`).
+pub fn verify_checksum_manifest_minisig_with_keys(
+    manifest_bytes: &[u8],
+    minisig_text: &str,
+    expected_filename: &str,
+    expected_tag: Option<&str>,
+    pubkeys: &[MinisignPublicKey],
+) -> Result<MinisignVerified, AppError> {
+    if pubkeys.is_empty() {
+        return Err(AppError::validation(
+            "no release Minisign public key compiled in (`CLUSTIVO_RELEASE_MINISIGN_PUBKEY`)",
+        ));
+    }
+    if manifest_bytes.is_empty() {
+        return Err(AppError::validation(
+            "checksum manifest is empty; refusing Minisign verification",
+        ));
+    }
+    if minisig_text.trim().is_empty() {
+        return Err(AppError::validation(
+            "Minisign signature document is empty; refusing unverified update",
+        ));
+    }
+
+    let parsed = MinisignSignature::parse(minisig_text)?;
+    let mut matching_key_found = false;
+    let mut last_err: Option<AppError> = None;
+    let mut verified_result: Option<MinisignVerified> = None;
+
+    for key in pubkeys {
+        if key.key_id != parsed.key_id {
+            continue;
+        }
+        matching_key_found = true;
+        match verify_minisign_signature(key, manifest_bytes, minisig_text) {
+            Ok(verified) => {
+                verified_result = Some(verified);
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let verified = match verified_result {
+        Some(v) => v,
+        None if matching_key_found => {
+            return Err(last_err.unwrap_or_else(|| {
+                AppError::validation("Ed25519 signature verification failed (strict check)")
+            }));
+        }
+        None => {
+            let expected_ids: Vec<String> =
+                pubkeys.iter().map(MinisignPublicKey::key_id_hex).collect();
+            return Err(AppError::validation(format!(
+                "minisign key ID mismatch: expected one of [{}], got {}",
+                expected_ids.join(", "),
+                encode_hex(&parsed.key_id)
+            )));
+        }
+    };
+
+    verify_trusted_comment_binds_filename(&verified.trusted_comment, expected_filename)?;
+    if let Some(tag) = expected_tag {
+        verify_trusted_comment_binds_tag(&verified.trusted_comment, tag)?;
+    }
+    Ok(verified)
+}
+
+/// Verifies a checksum manifest `.minisig` against `manifest_bytes` enforcing BOTH filename
+/// binding and optional release-tag binding (`BUG-03`, `BUG-04`), accepting either an explicit
+/// `pubkey_override` string or the compiled-in rotation key set
+/// ([`compiled_release_minisign_pubkeys`]).
+pub fn verify_checksum_manifest_minisig_with_tag(
+    manifest_bytes: &[u8],
+    minisig_text: &str,
+    expected_filename: &str,
+    expected_tag: Option<&str>,
+    pubkey_override: Option<&str>,
+) -> Result<(), AppError> {
+    let keys = match pubkey_override {
+        Some(raw) => vec![MinisignPublicKey::parse(raw)?],
+        None => compiled_release_minisign_public_keys()?,
+    };
+    let _ = verify_checksum_manifest_minisig_with_keys(
+        manifest_bytes,
+        minisig_text,
+        expected_filename,
+        expected_tag,
+        &keys,
+    )?;
+    Ok(())
+}
+
 /// Verifies a checksum manifest `.minisig` against `manifest_bytes` and asserts that
 /// `trusted_comment` explicitly binds `expected_filename`.
 pub fn verify_checksum_manifest_minisig(
@@ -512,17 +748,17 @@ pub fn verify_checksum_manifest_minisig(
     expected_filename: &str,
     override_pubkey: Option<&MinisignPublicKey>,
 ) -> Result<MinisignVerified, AppError> {
-    let key = match override_pubkey {
-        Some(pk) => pk.clone(),
-        None => compiled_release_minisign_pubkey()?.ok_or_else(|| {
-            AppError::validation(
-                "no release Minisign public key compiled in (`CLUSTIVO_RELEASE_MINISIGN_PUBKEY`)",
-            )
-        })?,
+    let keys = match override_pubkey {
+        Some(pk) => vec![pk.clone()],
+        None => compiled_release_minisign_public_keys()?,
     };
-    let verified = verify_minisign_signature(&key, manifest_bytes, minisig_text)?;
-    verify_trusted_comment_binds_filename(&verified.trusted_comment, expected_filename)?;
-    Ok(verified)
+    verify_checksum_manifest_minisig_with_keys(
+        manifest_bytes,
+        minisig_text,
+        expected_filename,
+        None,
+        &keys,
+    )
 }
 
 /// Verifies `SHA256SUMS.minisig` against `manifest_bytes` using `override_pubkey` or the
@@ -1847,5 +2083,225 @@ mod tests {
             .is_err()
         );
         assert_eq!(std::fs::read(&victim).unwrap(), b"untouched");
+    }
+
+    #[test]
+    fn verify_checksum_manifest_minisig_with_tag_supports_dynamic_filename_and_blocks_replay() {
+        let kp = Ed25519Keypair::from_seed_bytes([0x61; 32]);
+        let key_id = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let pubkey = MinisignPublicKey::from_parts(key_id, kp.public_key());
+        let pubkey_str = pubkey.to_minisign_string();
+        let manifest = b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  clustivo-gui-x86_64-unknown-linux-gnu.tar.xz\n";
+
+        // Dynamic checksum filename `sha256.sum` with matching Clustivo release tag passes
+        let sig_sha256_sum = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo v0.2.0 sha256.sum",
+        );
+        assert!(
+            verify_checksum_manifest_minisig_with_tag(
+                manifest,
+                &sig_sha256_sum,
+                "sha256.sum",
+                Some("v0.2.0"),
+                Some(&pubkey_str),
+            )
+            .is_ok()
+        );
+        // Normalized tag without leading 'v' also matches
+        assert!(
+            verify_checksum_manifest_minisig_with_tag(
+                manifest,
+                &sig_sha256_sum,
+                "sha256.sum",
+                Some("0.2.0"),
+                Some(&pubkey_str),
+            )
+            .is_ok()
+        );
+        // Wrong filename fails closed even when tag matches
+        assert!(
+            verify_checksum_manifest_minisig_with_tag(
+                manifest,
+                &sig_sha256_sum,
+                "SHA256SUMS",
+                Some("v0.2.0"),
+                Some(&pubkey_str),
+            )
+            .is_err()
+        );
+
+        // Cross-release replay: valid v0.1.0 signature presented for target v0.2.0 MUST fail
+        let old_release_sig = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo v0.1.0 SHA256SUMS",
+        );
+        let replay_err = verify_checksum_manifest_minisig_with_tag(
+            manifest,
+            &old_release_sig,
+            "SHA256SUMS",
+            Some("v0.2.0"),
+            Some(&pubkey_str),
+        )
+        .expect_err("must reject cross-release manifest replay");
+        assert!(
+            replay_err.message.contains("release tag"),
+            "unexpected error: {replay_err}"
+        );
+
+        // Clustivo comment missing tag token MUST fail when expected_tag is Some
+        let missing_tag_sig = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo SHA256SUMS",
+        );
+        assert!(
+            verify_checksum_manifest_minisig_with_tag(
+                manifest,
+                &missing_tag_sig,
+                "SHA256SUMS",
+                Some("v0.2.0"),
+                Some(&pubkey_str),
+            )
+            .is_err()
+        );
+
+        // Non-Clustivo comment with an embedded mismatched vX.Y.Z token MUST fail
+        let mismatched_semver_sig = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "timestamp:1760000000\tfile:SHA256SUMS\tv0.1.0",
+        );
+        assert!(
+            verify_checksum_manifest_minisig_with_tag(
+                manifest,
+                &mismatched_semver_sig,
+                "SHA256SUMS",
+                Some("v0.2.0"),
+                Some(&pubkey_str),
+            )
+            .is_err()
+        );
+
+        // Non-Clustivo standard minisign comment without a version token still passes filename binding
+        let generic_minisign_sig = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "timestamp:1760000000\tfile:SHA256SUMS\thashed",
+        );
+        assert!(
+            verify_checksum_manifest_minisig_with_tag(
+                manifest,
+                &generic_minisign_sig,
+                "SHA256SUMS",
+                Some("v0.2.0"),
+                Some(&pubkey_str),
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn dual_key_rotation_resolves_and_verifies_both_active_and_next_keys() {
+        let kp_old = Ed25519Keypair::from_seed_bytes([0x21; 32]);
+        let key_id_old = [0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0xA6, 0xA7, 0xA8];
+        let pk_old = MinisignPublicKey::from_parts(key_id_old, kp_old.public_key());
+
+        let kp_new = Ed25519Keypair::from_seed_bytes([0x22; 32]);
+        let key_id_new = [0xB1, 0xB2, 0xB3, 0xB4, 0xB5, 0xB6, 0xB7, 0xB8];
+        let pk_new = MinisignPublicKey::from_parts(key_id_new, kp_new.public_key());
+
+        let kp_rogue = Ed25519Keypair::from_seed_bytes([0x23; 32]);
+        let key_id_rogue = [0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7, 0xC8];
+
+        let old_str = pk_old.to_minisign_string();
+        let new_str = pk_new.to_minisign_string();
+        let resolved = resolve_release_minisign_pubkeys(
+            Some(&old_str),
+            Some(&old_str),
+            &["  ", &new_str, &old_str],
+        );
+        assert_eq!(resolved, vec![old_str, new_str]);
+        let rotation_keys: Vec<MinisignPublicKey> = resolved
+            .iter()
+            .map(|s| MinisignPublicKey::parse(s).unwrap())
+            .collect();
+
+        let manifest = b"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  clustivo-gui-x86_64-unknown-linux-gnu.tar.xz\n";
+
+        let sig_old = sign_minisig_document(
+            &kp_old,
+            key_id_old,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo v0.2.0 SHA256SUMS",
+        );
+        let sig_new = sign_minisig_document(
+            &kp_new,
+            key_id_new,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo v0.3.0 SHA256SUMS",
+        );
+        let sig_rogue = sign_minisig_document(
+            &kp_rogue,
+            key_id_rogue,
+            MinisignAlgorithm::PrehashedBlake2b,
+            manifest,
+            "clustivo",
+            "clustivo v0.3.0 SHA256SUMS",
+        );
+
+        assert!(
+            verify_checksum_manifest_minisig_with_keys(
+                manifest,
+                &sig_old,
+                "SHA256SUMS",
+                Some("v0.2.0"),
+                &rotation_keys,
+            )
+            .is_ok()
+        );
+        assert!(
+            verify_checksum_manifest_minisig_with_keys(
+                manifest,
+                &sig_new,
+                "SHA256SUMS",
+                Some("v0.3.0"),
+                &rotation_keys,
+            )
+            .is_ok()
+        );
+        let err = verify_checksum_manifest_minisig_with_keys(
+            manifest,
+            &sig_rogue,
+            "SHA256SUMS",
+            Some("v0.3.0"),
+            &rotation_keys,
+        )
+        .expect_err("rogue key must be rejected");
+        assert!(
+            err.message.contains("key ID mismatch"),
+            "unexpected error: {err}"
+        );
     }
 }

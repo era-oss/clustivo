@@ -217,6 +217,82 @@ pub fn strip_neat_gitops_yaml(yaml: &str) -> Result<String, AppError> {
     Ok(rendered.join("\n---\n"))
 }
 
+/// Binary-safe representation of a single Kubernetes `Secret` `.data` / `.stringData` entry
+/// preserving pristine RFC 4648 Base64 bytes alongside optional UTF-8 text (`BUG-P1-01`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedSecretEntry {
+    pub key: String,
+    pub raw_base64: String,
+    pub utf8_text: Option<String>,
+    pub byte_len: usize,
+    pub is_binary: bool,
+}
+
+/// Decodes a Kubernetes `Secret` `.data` and `.stringData` maps into binary-safe
+/// [`DecodedSecretEntry`] records sorted deterministically by key (`BUG-P1-01`).
+///
+/// Non-UTF-8 binary values (such as `.p12`/`.jks` keystores or gzipped Helm payloads) preserve
+/// their exact Base64 payload in `raw_base64` with `utf8_text: None` and `is_binary: true`
+/// instead of being replaced by a lossy placeholder string.
+#[must_use]
+pub fn decode_secret_entries(raw: &Value) -> Vec<DecodedSecretEntry> {
+    let mut entries: BTreeMap<String, DecodedSecretEntry> = BTreeMap::new();
+    if let Some(data_obj) = raw.get("data").and_then(Value::as_object) {
+        for (key, val) in data_obj {
+            if let Some(b64) = val.as_str() {
+                let entry = match base64_decode(b64) {
+                    Ok(bytes) => {
+                        let byte_len = bytes.len();
+                        let canonical_b64 = base64_encode(&bytes);
+                        match String::from_utf8(bytes) {
+                            Ok(utf8) => DecodedSecretEntry {
+                                key: key.clone(),
+                                raw_base64: canonical_b64,
+                                utf8_text: Some(utf8),
+                                byte_len,
+                                is_binary: false,
+                            },
+                            Err(_) => DecodedSecretEntry {
+                                key: key.clone(),
+                                raw_base64: canonical_b64,
+                                utf8_text: None,
+                                byte_len,
+                                is_binary: true,
+                            },
+                        }
+                    }
+                    Err(_) => DecodedSecretEntry {
+                        key: key.clone(),
+                        raw_base64: b64.to_owned(),
+                        utf8_text: None,
+                        byte_len: 0,
+                        is_binary: true,
+                    },
+                };
+                entries.insert(key.clone(), entry);
+            }
+        }
+    }
+    if let Some(string_data) = raw.get("stringData").and_then(Value::as_object) {
+        for (key, val) in string_data {
+            if let Some(s) = val.as_str() {
+                let bytes = s.as_bytes();
+                entries.insert(
+                    key.clone(),
+                    DecodedSecretEntry {
+                        key: key.clone(),
+                        raw_base64: base64_encode(bytes),
+                        utf8_text: Some(s.to_owned()),
+                        byte_len: bytes.len(),
+                        is_binary: false,
+                    },
+                );
+            }
+        }
+    }
+    entries.into_values().collect()
+}
+
 /// Decodes a Kubernetes `Secret` `.data` map from Base64 into UTF-8 strings (non-UTF-8 binary
 /// values are preserved as `<binary: N bytes>` with hex/base64 indicator so nothing panics).
 pub fn decode_secret_data_map(secret_json: &Value) -> Result<BTreeMap<String, String>, AppError> {
@@ -244,6 +320,26 @@ pub fn decode_secret_data_map(secret_json: &Value) -> Result<BTreeMap<String, St
         }
     }
     Ok(decoded)
+}
+
+/// Builds a binary-safe JSON Merge Patch updating Secret `.data` keys from pre-encoded RFC 4648
+/// Base64 payloads (validating Base64 without requiring UTF-8) and setting any keys in `removals`
+/// to `null` so Kubernetes deletes them in place (`BUG-P1-01`).
+pub fn build_secret_data_patch_raw(
+    updates_base64: &BTreeMap<String, String>,
+    removals: &[String],
+) -> Result<Value, AppError> {
+    let mut data_patch = Map::new();
+    for (k, b64) in updates_base64 {
+        let raw_bytes = base64_decode(b64).map_err(|err| {
+            AppError::validation(format!("invalid base64 for secret key `{k}`: {err}"))
+        })?;
+        data_patch.insert(k.clone(), Value::String(base64_encode(&raw_bytes)));
+    }
+    for k in removals {
+        data_patch.insert(k.clone(), Value::Null);
+    }
+    Ok(serde_json::json!({ "data": Value::Object(data_patch) }))
 }
 
 /// Builds a JSON Merge Patch updating Secret `.data` keys (encoding plain UTF-8 values to Base64)
@@ -523,6 +619,68 @@ mod tests {
             Some(base64_encode(b"new-pass").as_str())
         );
         assert!(patch["data"]["old_key"].is_null());
+    }
+
+    #[test]
+    fn binary_safe_secret_entries_and_raw_patch_preserve_p12_and_gzip_bytes() {
+        // Non-UTF-8 PKCS#12 header + gzip magic bytes (`BUG-P1-01`).
+        let p12_bytes: &[u8] = &[0x30, 0x82, 0x05, 0xA1, 0x02, 0x01, 0x03, 0xFF, 0xFE, 0x00];
+        let gzip_bytes: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0xDE, 0xAD, 0xBE, 0xEF];
+        let p12_b64 = base64_encode(p12_bytes);
+        let gzip_b64 = base64_encode(gzip_bytes);
+
+        let secret = serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": { "name": "tls-bundle", "namespace": "prod" },
+            "data": {
+                "keystore.p12": p12_b64,
+                "release.gz": gzip_b64,
+                "password": base64_encode(b"hunter2")
+            }
+        });
+
+        let entries = decode_secret_entries(&secret);
+        assert_eq!(entries.len(), 3);
+
+        let ks = entries.iter().find(|e| e.key == "keystore.p12").unwrap();
+        assert!(ks.is_binary);
+        assert_eq!(ks.utf8_text, None);
+        assert_eq!(ks.byte_len, p12_bytes.len());
+        assert_eq!(ks.raw_base64, p12_b64);
+        assert_eq!(base64_decode(&ks.raw_base64).unwrap(), p12_bytes);
+
+        let gz = entries.iter().find(|e| e.key == "release.gz").unwrap();
+        assert!(gz.is_binary);
+        assert_eq!(gz.utf8_text, None);
+        assert_eq!(gz.byte_len, gzip_bytes.len());
+        assert_eq!(base64_decode(&gz.raw_base64).unwrap(), gzip_bytes);
+
+        let pw = entries.iter().find(|e| e.key == "password").unwrap();
+        assert!(!pw.is_binary);
+        assert_eq!(pw.utf8_text.as_deref(), Some("hunter2"));
+        assert_eq!(pw.byte_len, 7);
+
+        // Patch raw binary bytes directly (with embedded whitespace normalized) without UTF-8 rejection.
+        let mut raw_updates = BTreeMap::new();
+        raw_updates.insert("keystore.p12".to_owned(), format!(" {p12_b64}\n"));
+        raw_updates.insert("release.gz".to_owned(), gzip_b64.clone());
+        let patch = build_secret_data_patch_raw(&raw_updates, &["stale".to_owned()]).unwrap();
+        assert_eq!(
+            patch["data"]["keystore.p12"].as_str(),
+            Some(p12_b64.as_str())
+        );
+        assert_eq!(
+            patch["data"]["release.gz"].as_str(),
+            Some(gzip_b64.as_str())
+        );
+        assert!(patch["data"]["stale"].is_null());
+
+        // Invalid base64 must be rejected cleanly with Validation error.
+        let mut bad = BTreeMap::new();
+        bad.insert("broken".to_owned(), "!!!not-base64!!!".to_owned());
+        let err = build_secret_data_patch_raw(&bad, &[]).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Validation);
     }
 
     #[test]

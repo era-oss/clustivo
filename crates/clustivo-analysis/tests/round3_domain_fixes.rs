@@ -1263,9 +1263,17 @@ fn dom28_rbac_who_can_attribution_resource_names_subresources_and_sanitizer_guar
     assert_eq!(del_secrets[0].subject_name, "alice");
     assert_eq!(del_secrets[0].via_binding, "alice-admin");
 
-    // 2. bob's resourceNames-restricted secret rule must NOT match broad who_can("get", "secrets")
+    // 2. bob's resourceNames-restricted secret rule is surfaced with explicit `(only: only-one)` annotation
     let get_secrets = who_can(&snap, "get", "secrets", Some("dev"));
-    assert!(!get_secrets.iter().any(|m| m.subject_name == "bob"));
+    let bob_match = get_secrets
+        .iter()
+        .find(|m| m.subject_name == "bob")
+        .expect("resourceNames-scoped secret reader must not be silently hidden");
+    assert!(
+        bob_match.via_role.contains("(only: only-one)"),
+        "expected resourceNames annotation, got: {}",
+        bob_match.via_role
+    );
 
     // 3. pods/* matches pods/exec
     let exec_pods = who_can(&snap, "create", "pods/exec", Some("dev"));

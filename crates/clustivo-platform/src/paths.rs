@@ -174,6 +174,13 @@ impl StandardPaths {
         self.log_file_path()
     }
 
+    /// Separate background daemon log file (`<state_dir>/clustivo-daemon.log`) so the GUI and
+    /// user-space daemon never race rotating the same log file (`BUG-07`, `F-18.1`).
+    #[must_use]
+    pub fn clustivo_daemon_log_file(&self) -> PathBuf {
+        self.state_dir.join("clustivo-daemon.log")
+    }
+
     /// Directory storing exported sanitized diagnostic reports (`<state_dir>/reports`).
     #[must_use]
     pub fn diagnostic_reports_dir(&self) -> PathBuf {
@@ -339,6 +346,14 @@ mod tests {
                 .join("state")
                 .join("clustivo")
                 .join("daemon.pid")
+        );
+        assert_eq!(
+            paths.clustivo_daemon_log_file(),
+            tmp.path()
+                .join(".local")
+                .join("state")
+                .join("clustivo")
+                .join("clustivo-daemon.log")
         );
         assert_eq!(
             paths.orphan_backups_dir(),

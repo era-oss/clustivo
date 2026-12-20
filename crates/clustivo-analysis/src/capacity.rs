@@ -163,18 +163,19 @@ pub fn compute_rightsizing_recommendations(
                     }
                     (false, false) => unreachable!(),
                 };
-                let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
-                    generate_rightsizing_patch_yaml(
-                        &guardrail.owner_kind,
-                        &guardrail.owner_name,
-                        &ns,
-                        &container_name,
-                        suggested_cpu,
-                        suggested_mem,
-                        Some(suggested_cpu.saturating_mul(2)),
-                        Some(scale_u64_ratio(suggested_mem, 3, 2)),
-                    )
-                });
+                let patch_yaml =
+                    (!matches!(guardrail.owner_kind.as_str(), "Job" | "Pod")).then(|| {
+                        generate_rightsizing_patch_yaml(
+                            &guardrail.owner_kind,
+                            &guardrail.owner_name,
+                            &ns,
+                            &container_name,
+                            suggested_cpu,
+                            suggested_mem,
+                            Some(suggested_cpu.saturating_mul(2)),
+                            Some(scale_u64_ratio(suggested_mem, 3, 2)),
+                        )
+                    });
                 recs.push(RightsizingRecommendation {
                     cluster_id: snap.cluster_id.clone(),
                     namespace: ns,
@@ -210,18 +211,19 @@ pub fn compute_rightsizing_recommendations(
                     .max(scale_u64_ratio(mu, 5, 4));
                 let suggested_mem_lim = scale_u64_ratio(suggested_mem, 5, 4)
                     .max(mem_lim.saturating_add(64 * 1024 * 1024));
-                let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
-                    generate_rightsizing_patch_yaml(
-                        &guardrail.owner_kind,
-                        &guardrail.owner_name,
-                        &ns,
-                        &container_name,
-                        suggested_cpu,
-                        suggested_mem,
-                        pod.cpu_limit_m,
-                        Some(suggested_mem_lim),
-                    )
-                });
+                let patch_yaml =
+                    (!matches!(guardrail.owner_kind.as_str(), "Job" | "Pod")).then(|| {
+                        generate_rightsizing_patch_yaml(
+                            &guardrail.owner_kind,
+                            &guardrail.owner_name,
+                            &ns,
+                            &container_name,
+                            suggested_cpu,
+                            suggested_mem,
+                            pod.cpu_limit_m,
+                            Some(suggested_mem_lim),
+                        )
+                    });
                 recs.push(RightsizingRecommendation {
                     cluster_id: snap.cluster_id.clone(),
                     namespace: ns,
@@ -302,18 +304,19 @@ pub fn compute_rightsizing_recommendations(
                     } else {
                         RightsizingKind::Overprovisioned
                     };
-                    let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
-                        generate_rightsizing_patch_yaml(
-                            &guardrail.owner_kind,
-                            &guardrail.owner_name,
-                            &ns,
-                            &container_name,
-                            suggested_cpu,
-                            suggested_mem,
-                            pod.cpu_limit_m.map(|l| l.max(suggested_cpu)),
-                            pod.mem_limit_bytes.map(|l| l.max(suggested_mem)),
-                        )
-                    });
+                    let patch_yaml = (!matches!(guardrail.owner_kind.as_str(), "Job" | "Pod"))
+                        .then(|| {
+                            generate_rightsizing_patch_yaml(
+                                &guardrail.owner_kind,
+                                &guardrail.owner_name,
+                                &ns,
+                                &container_name,
+                                suggested_cpu,
+                                suggested_mem,
+                                pod.cpu_limit_m.map(|l| l.max(suggested_cpu)),
+                                pod.mem_limit_bytes.map(|l| l.max(suggested_mem)),
+                            )
+                        });
                     let mut summary = if is_idle {
                         "Pod appears idle (<5% CPU, <15% mem requested).".to_owned()
                     } else if vpa_driven {

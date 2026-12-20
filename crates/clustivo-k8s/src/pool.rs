@@ -25,7 +25,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::benchmark::run_http_benchmark_for_endpoint;
-use crate::codec::{base64_encode, now_epoch_ms};
+use crate::codec::{DecodedSecretEntry, base64_encode, now_epoch_ms};
 use crate::control_plane::ControlPlaneProber;
 use crate::discovery::{DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveryCache, sweep_all_resources};
 use crate::error::{ensure_rustls_provider, is_sign_in_error, map_kube_error};
@@ -45,10 +45,10 @@ use crate::metrics::{
 use crate::mutations::{
     ApplyOutcome, DrainOptions, DrainReport, apply_yaml, cordon_node, delete_resource, drain_node,
     evict_pod, export_service_account_kubeconfig, fetch_resource_yaml, force_finalize,
-    list_container_files, patch_node_taints_labels, patch_secret_data, read_container_file,
-    resize_pvc, reveal_secret, rollout_pause, rollout_restart, rollout_resume, rollout_rollback,
-    scale_workload, set_default_ingress_class, suspend_job_or_cronjob, trigger_cronjob,
-    uncordon_node,
+    list_container_files, patch_node_taints_labels, patch_secret_data, patch_secret_data_raw,
+    read_container_file, resize_pvc, reveal_secret, reveal_secret_entries, rollout_pause,
+    rollout_restart, rollout_resume, rollout_rollback, scale_workload, set_default_ingress_class,
+    suspend_job_or_cronjob, trigger_cronjob, uncordon_node,
 };
 use crate::network::{
     ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, SshTunnelEndpointHook, SshTunnelHandle,
@@ -1631,6 +1631,17 @@ impl ClusterPool {
         force_finalize(&session.client, &session.discovery, key).await
     }
 
+    /// Decodes a Secret's `.data` map into binary-safe [`DecodedSecretEntry`] records preserving
+    /// raw Base64 bytes alongside optional UTF-8 text (`BUG-P1-01`).
+    pub async fn reveal_secret_entries(
+        &self,
+        key: &ObjectKey,
+    ) -> Result<Vec<DecodedSecretEntry>, AppError> {
+        let session = self.session(&key.cluster_id)?;
+        session.rate_limiter.acquire().await;
+        reveal_secret_entries(&session.client, &session.discovery, key).await
+    }
+
     /// Decodes a Secret's `.data` map from Base64 into UTF-8 values.
     pub async fn reveal_secret(
         &self,
@@ -1639,6 +1650,26 @@ impl ClusterPool {
         let session = self.session(&key.cluster_id)?;
         session.rate_limiter.acquire().await;
         reveal_secret(&session.client, &session.discovery, key).await
+    }
+
+    /// Patches a Secret's `.data` keys in place using validated raw Base64 payloads (binary-safe,
+    /// without forcing UTF-8 conversion) and removing listed keys (`BUG-P1-01`).
+    pub async fn patch_secret_data_raw(
+        &self,
+        key: &ObjectKey,
+        updates_base64: &BTreeMap<String, String>,
+        removals: &[String],
+    ) -> Result<Vec<DecodedSecretEntry>, AppError> {
+        let session = self.session(&key.cluster_id)?;
+        session.rate_limiter.acquire().await;
+        patch_secret_data_raw(
+            &session.client,
+            &session.discovery,
+            key,
+            updates_base64,
+            removals,
+        )
+        .await
     }
 
     /// Patches a Secret's `.data` keys in place (encoding values to Base64 and removing listed keys).
@@ -1658,6 +1689,33 @@ impl ClusterPool {
             remove_keys,
         )
         .await
+    }
+
+    /// Executes an authenticated HTTP `GET` against a Kubernetes API Server service proxy path
+    /// (e.g. `/api/v1/namespaces/opencost/services/opencost:9003/proxy/...`) through the cluster's
+    /// `kube::Client`, inheriting its custom CA, mTLS client certs, exec-plugin auth, and
+    /// `NetworkProfile` proxy transport (`BUG-15`).
+    pub async fn proxy_http_get(
+        &self,
+        cluster_id: &ClusterId,
+        proxy_path: &str,
+    ) -> Result<String, AppError> {
+        let validated = validate_service_proxy_path(proxy_path)?;
+        let session = self.session(cluster_id)?;
+        session.rate_limiter.acquire().await;
+        let req = http::Request::builder()
+            .method("GET")
+            .uri(validated)
+            .header(http::header::ACCEPT, "application/json")
+            .body(Vec::new())
+            .map_err(|err| {
+                AppError::validation(format!("invalid Kubernetes proxy request URI: {err}"))
+            })?;
+        session
+            .client
+            .request_text(req)
+            .await
+            .map_err(|err| map_kube_error(&format!("proxy GET {validated}"), &err))
     }
 
     /// Streams single- or multi-pod logs matching `spec` onto `tx`.
@@ -1822,6 +1880,42 @@ impl ClusterPool {
     }
 }
 
+fn validate_service_proxy_path(proxy_path: &str) -> Result<&str, AppError> {
+    if !proxy_path.starts_with("/api/v1/namespaces/") {
+        return Err(AppError::validation(
+            "proxy_path must start with `/api/v1/namespaces/`",
+        ));
+    }
+    if proxy_path.starts_with("//")
+        || proxy_path.contains("://")
+        || proxy_path.contains('\\')
+        || proxy_path
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+    {
+        return Err(AppError::validation(
+            "proxy_path must not contain whitespace, control characters, backslashes, or scheme injection",
+        ));
+    }
+    let path_only = proxy_path.split('?').next().unwrap_or(proxy_path);
+    if path_only.contains('#') {
+        return Err(AppError::validation(
+            "proxy_path must not contain `#` fragments",
+        ));
+    }
+    let lower = path_only.to_ascii_lowercase();
+    if path_only.contains("..")
+        || lower.contains("%2e%2e")
+        || lower.contains("..%2f")
+        || lower.contains("%2f..")
+    {
+        return Err(AppError::validation(
+            "proxy_path must not contain `..` path traversal",
+        ));
+    }
+    Ok(proxy_path)
+}
+
 fn extract_ca_pem_base64(cfg: &kube::Config) -> Option<String> {
     let certs = cfg.root_cert.as_ref()?;
     if certs.is_empty() {
@@ -1876,5 +1970,92 @@ mod tests {
         assert!(final_opts.merge_with_existing_roots);
         assert_eq!(final_opts.insecure_skip_tls_verify, Some(true));
         assert!(final_opts.ca_bundle_path.is_some());
+    }
+
+    #[tokio::test]
+    async fn proxy_http_get_validates_paths_and_forwards_authenticated_kube_client_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        ensure_rustls_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let expected_path = "/api/v1/namespaces/opencost/services/opencost:9003/proxy/allocation/compute?window=24h&aggregate=namespace";
+        let expected_body = r#"{"code":200,"data":[{"default":{"totalCost":12.5}}]}"#;
+
+        let server_task = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let req_text = String::from_utf8_lossy(&buf);
+            let first_line = req_text.lines().next().unwrap_or_default();
+            assert!(
+                first_line.starts_with(&format!("GET {expected_path} HTTP/")),
+                "unexpected request line: {first_line}"
+            );
+            assert!(
+                req_text
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case("authorization: bearer proxy-test-token")),
+                "expected kube::Client bearer token header in proxied request: {req_text}"
+            );
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{expected_body}",
+                expected_body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        cfg.auth_info.token = Some("proxy-test-token".to_owned().into());
+        let client = Client::try_from(cfg).unwrap();
+
+        let pool = ClusterPool::new();
+        let cid = ClusterId::from("opencost-proxy-test");
+        pool.sessions.insert(
+            cid.clone(),
+            Arc::new(ClusterSession::new(
+                cid.clone(),
+                format!("http://{addr}"),
+                client,
+            )),
+        );
+
+        // Invalid / unsafe proxy paths must be rejected before issuing any HTTP request.
+        for bad_path in [
+            "/api/v1/secrets",
+            "https://evil.example/api/v1/namespaces/opencost/services/s:9003/proxy/x",
+            "/api/v1/namespaces/opencost/services/../../secrets",
+            "/api/v1/namespaces/opencost/services/%2e%2e/secrets",
+            "/api/v1/namespaces/opencost/services/opencost:9003/proxy/a b",
+            "/api/v1/namespaces/opencost/services/opencost:9003/proxy/a\r\nInjected: 1",
+            "/api/v1/namespaces/opencost/services/opencost:9003/proxy/http://169.254.169.254/",
+            "/api/v1/namespaces/opencost/services/opencost:9003/proxy/foo\\bar",
+        ] {
+            let err = pool.proxy_http_get(&cid, bad_path).await.unwrap_err();
+            assert_eq!(
+                err.kind,
+                ErrorKind::Validation,
+                "expected Validation error for bad proxy path `{bad_path}`"
+            );
+        }
+
+        // Valid service proxy path succeeds through authenticated kube::Client.
+        let body = pool.proxy_http_get(&cid, expected_path).await.unwrap();
+        assert_eq!(body, expected_body);
+
+        server_task.await.unwrap();
     }
 }

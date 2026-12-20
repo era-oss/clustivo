@@ -721,6 +721,7 @@ fn populate_kind_specific_fields(
         ("resource.k8s.io", "ResourceSlice") => project_resource_slice(data, record),
         ("resource.k8s.io", "ResourceClaim") => project_resource_claim(data, record),
         ("", "PersistentVolumeClaim") | ("", "PersistentVolume") => project_pv_pvc(data, record),
+        ("storage.k8s.io", "StorageClass") => project_storage_class(data, record),
         ("", "Namespace") => project_namespace(data, record),
         ("", "Secret") => project_secret(data, record),
         ("", "ConfigMap") => project_configmap(data, record),
@@ -1243,6 +1244,10 @@ fn project_cronjob(data: &Value, record: &mut ResourceRecord) {
             .extra_columns
             .insert("Schedule".to_owned(), sched.to_owned());
     }
+    record.extra_columns.insert(
+        "Suspend".to_owned(),
+        if suspended { "True" } else { "False" }.to_owned(),
+    );
     record.status_phase = if suspended {
         "Suspended".to_owned()
     } else {
@@ -1686,6 +1691,44 @@ fn project_configmap(data: &Value, record: &mut ResourceRecord) {
     record.health = HealthLevel::Healthy;
 }
 
+fn project_storage_class(data: &Value, record: &mut ResourceRecord) {
+    if let Some(provisioner) = data
+        .get("provisioner")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("Provisioner".to_owned(), provisioner.to_owned());
+    }
+    let reclaim = data
+        .get("reclaimPolicy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Delete");
+    record
+        .extra_columns
+        .insert("ReclaimPolicy".to_owned(), reclaim.to_owned());
+    let binding = data
+        .get("volumeBindingMode")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Immediate");
+    record
+        .extra_columns
+        .insert("VolumeBindingMode".to_owned(), binding.to_owned());
+    let allow_exp = data
+        .get("allowVolumeExpansion")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    record.extra_columns.insert(
+        "AllowVolumeExpansion".to_owned(),
+        if allow_exp { "true" } else { "false" }.to_owned(),
+    );
+    record.status_phase = "Active".to_owned();
+    record.health = HealthLevel::Healthy;
+}
+
 fn project_event(data: &Value, record: &mut ResourceRecord) {
     let ev_type = data.get("type").and_then(Value::as_str).unwrap_or("Normal");
     let reason = data
@@ -1706,6 +1749,38 @@ fn project_event(data: &Value, record: &mut ResourceRecord) {
         record
             .extra_columns
             .insert("Message".to_owned(), msg.to_owned());
+    }
+    if let Some(target) = data.get("involvedObject").or_else(|| data.get("regarding")) {
+        if let Some(uid) = target
+            .get("uid")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            record
+                .extra_columns
+                .insert("InvolvedUID".to_owned(), uid.to_owned());
+        }
+        let obj_kind = target
+            .get("kind")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        let obj_name = target
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+        match (obj_kind, obj_name) {
+            (Some(k), Some(n)) => {
+                record
+                    .extra_columns
+                    .insert("Object".to_owned(), format!("{k}/{n}"));
+            }
+            (None, Some(n)) => {
+                record
+                    .extra_columns
+                    .insert("Object".to_owned(), n.to_owned());
+            }
+            _ => {}
+        }
     }
 }
 
@@ -2293,6 +2368,224 @@ mod tests {
         assert!(
             age.ends_with('d'),
             "expected relative age in days, got {age}"
+        );
+    }
+
+    #[test]
+    fn project_cronjob_populates_suspend_column() {
+        let cj_kind = ResourceKindRef {
+            group: "batch".to_owned(),
+            version: "v1".to_owned(),
+            kind: "CronJob".to_owned(),
+            plural: "cronjobs".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+
+        let suspended_cj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("nightly-db".to_owned()),
+                namespace: Some("prod".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": { "schedule": "0 2 * * *", "suspend": true }
+            }),
+        };
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &cj_kind, &suspended_cj, &[]);
+        assert_eq!(rec.status_phase, "Suspended");
+        assert_eq!(rec.health, HealthLevel::Warning);
+        assert_eq!(
+            rec.extra_columns.get("Suspend").map(String::as_str),
+            Some("True")
+        );
+        assert_eq!(
+            rec.extra_columns.get("Schedule").map(String::as_str),
+            Some("0 2 * * *")
+        );
+
+        let active_cj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("hourly-sync".to_owned()),
+                namespace: Some("prod".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": { "schedule": "0 * * * *" }
+            }),
+        };
+        let rec2 = project_dynamic_object(&ClusterId::from("c1"), &cj_kind, &active_cj, &[]);
+        assert_eq!(rec2.status_phase, "Active");
+        assert_eq!(rec2.health, HealthLevel::Healthy);
+        assert_eq!(
+            rec2.extra_columns.get("Suspend").map(String::as_str),
+            Some("False")
+        );
+    }
+
+    #[test]
+    fn project_event_populates_involved_uid_and_object_for_core_and_events_v1() {
+        let core_ev_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Event".to_owned(),
+            plural: "events".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let core_ev = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("ev-1".to_owned()),
+                namespace: Some("default".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "type": "Warning",
+                "reason": "BackOff",
+                "message": "Back-off restarting failed container",
+                "involvedObject": {
+                    "kind": "Pod",
+                    "name": "api-0",
+                    "uid": "uid-pod-api-0"
+                }
+            }),
+        };
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &core_ev_kind, &core_ev, &[]);
+        assert_eq!(
+            rec.extra_columns.get("InvolvedUID").map(String::as_str),
+            Some("uid-pod-api-0")
+        );
+        assert_eq!(
+            rec.extra_columns.get("Object").map(String::as_str),
+            Some("Pod/api-0")
+        );
+        assert_eq!(
+            rec.extra_columns.get("Message").map(String::as_str),
+            Some("Back-off restarting failed container")
+        );
+
+        let v1_ev_kind = ResourceKindRef {
+            group: "events.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Event".to_owned(),
+            plural: "events".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let v1_ev = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("custom-event-name".to_owned()),
+                namespace: Some("payments".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "type": "Normal",
+                "reason": "ScalingReplicaSet",
+                "note": "Scaled up replica set checkout-abc to 3",
+                "regarding": {
+                    "kind": "Deployment",
+                    "name": "checkout",
+                    "uid": "uid-deploy-checkout"
+                }
+            }),
+        };
+        let rec2 = project_dynamic_object(&ClusterId::from("c1"), &v1_ev_kind, &v1_ev, &[]);
+        assert_eq!(
+            rec2.extra_columns.get("InvolvedUID").map(String::as_str),
+            Some("uid-deploy-checkout")
+        );
+        assert_eq!(
+            rec2.extra_columns.get("Object").map(String::as_str),
+            Some("Deployment/checkout")
+        );
+        assert_eq!(
+            rec2.extra_columns.get("Message").map(String::as_str),
+            Some("Scaled up replica set checkout-abc to 3")
+        );
+    }
+
+    #[test]
+    fn project_storage_class_populates_expansion_and_provisioner_columns() {
+        let sc_kind = ResourceKindRef {
+            group: "storage.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "StorageClass".to_owned(),
+            plural: "storageclasses".to_owned(),
+            namespaced: false,
+            ..ResourceKindRef::default()
+        };
+
+        let expandable = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("gp3".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "provisioner": "ebs.csi.aws.com",
+                "reclaimPolicy": "Retain",
+                "volumeBindingMode": "WaitForFirstConsumer",
+                "allowVolumeExpansion": true
+            }),
+        };
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &sc_kind, &expandable, &[]);
+        assert_eq!(rec.status_phase, "Active");
+        assert_eq!(rec.health, HealthLevel::Healthy);
+        assert_eq!(
+            rec.extra_columns.get("Provisioner").map(String::as_str),
+            Some("ebs.csi.aws.com")
+        );
+        assert_eq!(
+            rec.extra_columns.get("ReclaimPolicy").map(String::as_str),
+            Some("Retain")
+        );
+        assert_eq!(
+            rec.extra_columns
+                .get("VolumeBindingMode")
+                .map(String::as_str),
+            Some("WaitForFirstConsumer")
+        );
+        assert_eq!(
+            rec.extra_columns
+                .get("AllowVolumeExpansion")
+                .map(String::as_str),
+            Some("true")
+        );
+
+        let fixed = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("local-path".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "provisioner": "rancher.io/local-path"
+            }),
+        };
+        let rec2 = project_dynamic_object(&ClusterId::from("c1"), &sc_kind, &fixed, &[]);
+        assert_eq!(
+            rec2.extra_columns.get("Provisioner").map(String::as_str),
+            Some("rancher.io/local-path")
+        );
+        assert_eq!(
+            rec2.extra_columns.get("ReclaimPolicy").map(String::as_str),
+            Some("Delete")
+        );
+        assert_eq!(
+            rec2.extra_columns
+                .get("VolumeBindingMode")
+                .map(String::as_str),
+            Some("Immediate")
+        );
+        assert_eq!(
+            rec2.extra_columns
+                .get("AllowVolumeExpansion")
+                .map(String::as_str),
+            Some("false")
         );
     }
 }

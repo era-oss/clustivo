@@ -171,29 +171,63 @@ pub fn who_can(
 
             let binding_grants_cluster_admin =
                 b.role_name == "cluster-admin" && b.binding_namespace.is_none();
-            let rule_matches = binding_grants_cluster_admin
-                || b.rules.iter().any(|r| {
-                    if !r.resource_names.is_empty() {
-                        return false;
-                    }
-                    let verb_ok = r
-                        .verbs
-                        .iter()
-                        .any(|v| v == "*" || v.eq_ignore_ascii_case(verb));
-                    let res_ok = r
-                        .resources
-                        .iter()
-                        .any(|res| rbac_resource_matches(res, resource));
-                    verb_ok && res_ok
-                });
-
-            if rule_matches {
+            if binding_grants_cluster_admin {
                 matches.push(RbacPermissionMatch {
                     subject_kind: subj.kind,
                     subject_name: subj.name.clone(),
                     subject_namespace: subj.namespace.clone(),
                     via_binding: b.binding_name.clone(),
                     via_role: format!("{}/{}", b.role_kind, b.role_name),
+                    scope_namespace: b.binding_namespace.clone(),
+                });
+                continue;
+            }
+
+            let mut matched_unrestricted = false;
+            let mut matched_resource_names: Vec<String> = Vec::new();
+            for r in &b.rules {
+                let verb_ok = r
+                    .verbs
+                    .iter()
+                    .any(|v| v == "*" || v.eq_ignore_ascii_case(verb));
+                let res_ok = r
+                    .resources
+                    .iter()
+                    .any(|res| rbac_resource_matches(res, resource));
+                if verb_ok && res_ok {
+                    if r.resource_names.is_empty() {
+                        matched_unrestricted = true;
+                        break;
+                    }
+                    for rn in &r.resource_names {
+                        if !matched_resource_names.contains(rn) {
+                            matched_resource_names.push(rn.clone());
+                        }
+                    }
+                }
+            }
+
+            if matched_unrestricted {
+                matches.push(RbacPermissionMatch {
+                    subject_kind: subj.kind,
+                    subject_name: subj.name.clone(),
+                    subject_namespace: subj.namespace.clone(),
+                    via_binding: b.binding_name.clone(),
+                    via_role: format!("{}/{}", b.role_kind, b.role_name),
+                    scope_namespace: b.binding_namespace.clone(),
+                });
+            } else if !matched_resource_names.is_empty() {
+                matches.push(RbacPermissionMatch {
+                    subject_kind: subj.kind,
+                    subject_name: subj.name.clone(),
+                    subject_namespace: subj.namespace.clone(),
+                    via_binding: b.binding_name.clone(),
+                    via_role: format!(
+                        "{}/{} (only: {})",
+                        b.role_kind,
+                        b.role_name,
+                        matched_resource_names.join(",")
+                    ),
                     scope_namespace: b.binding_namespace.clone(),
                 });
             }
@@ -270,7 +304,9 @@ pub fn detect_rbac_escalation_risks(tree: &RbacSubjectTree) -> Vec<RbacRiskFindi
                     });
                 }
                 if !reported_exec
-                    && r.resources.iter().any(|res| res == "pods/exec")
+                    && r.resources
+                        .iter()
+                        .any(|res| rbac_resource_matches(res, "pods/exec"))
                     && r.verbs.iter().any(|v| v == "create" || v == "*")
                 {
                     reported_exec = true;

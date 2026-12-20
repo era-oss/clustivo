@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1014,6 +1014,7 @@ pub fn is_routine_session_banner(message: &str) -> bool {
     let trimmed = message.trim();
     trimmed.starts_with("clustivo-gui session started")
         || trimmed.starts_with("clustivo-cli session started")
+        || trimmed.starts_with("clustivo-daemon session started")
 }
 
 /// Returns `true` for known benign upstream library noise suppressed before file/UI capture.
@@ -1956,27 +1957,61 @@ pub fn save_logs_cleared_after(paths: &StandardPaths, epoch_ms: i64) -> Result<(
     Ok(())
 }
 
-/// Best-effort truncates `clustivo.log` (ignoring Windows open-file lock errors) and atomically
-/// persists the `cleared_at_epoch_ms` watermark so cleared entries never resurrect on reload.
+/// Best-effort truncates `clustivo.log` and `clustivo-daemon.log` (ignoring Windows open-file
+/// lock errors) and atomically persists the `cleared_at_epoch_ms` watermark so cleared entries
+/// never resurrect on reload.
 pub fn clear_persisted_log_file(
     paths: &StandardPaths,
     cleared_at_epoch_ms: i64,
 ) -> Result<(), AppError> {
-    let log_path = paths.clustivo_log_file();
-    if let Ok(meta) = fs::symlink_metadata(&log_path)
-        && !meta.file_type().is_symlink()
-        && meta.file_type().is_file()
-    {
-        // Best-effort truncation: on Windows an actively open tracing file handle may reject
-        // truncation with sharing violation; the durable watermark guarantees clean hiding.
-        drop(
-            OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .open(&log_path),
-        );
+    for log_path in [paths.clustivo_log_file(), paths.clustivo_daemon_log_file()] {
+        if let Ok(meta) = fs::symlink_metadata(&log_path)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_file()
+        {
+            // Best-effort truncation: on Windows an actively open tracing file handle may reject
+            // truncation with sharing violation; the durable watermark guarantees clean hiding.
+            drop(
+                OpenOptions::new()
+                    .write(true)
+                    .truncate(true)
+                    .open(&log_path),
+            );
+        }
     }
     save_logs_cleared_after(paths, cleared_at_epoch_ms)
+}
+
+/// Reads and merges the newest `256 KiB` tails of multiple log files (e.g. `clustivo.log` and
+/// `clustivo-daemon.log`), returning `>= Warn` / `Panic` entries newer than `after_epoch_ms`
+/// sorted chronologically (newest first, matching [`read_recent_log_file_after`]) with unique
+/// synthetic IDs across all merged files (`BUG-07`, `F-18.1`).
+#[must_use]
+pub fn read_recent_log_files_after(
+    paths: &[PathBuf],
+    after_epoch_ms: Option<i64>,
+) -> Vec<AppErrorLogEntry> {
+    let mut merged = Vec::new();
+    for path in paths {
+        merged.extend(read_recent_log_file_after(
+            path,
+            after_epoch_ms,
+            DEFAULT_DIAGNOSTIC_RING_CAPACITY,
+        ));
+    }
+    merged.sort_by(|a, b| {
+        b.timestamp_epoch_ms
+            .cmp(&a.timestamp_epoch_ms)
+            .then_with(|| a.target.cmp(&b.target))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    if merged.len() > DEFAULT_DIAGNOSTIC_RING_CAPACITY {
+        merged.truncate(DEFAULT_DIAGNOSTIC_RING_CAPACITY);
+    }
+    for (idx, entry) in merged.iter_mut().enumerate() {
+        entry.id = (1_u64 << 62) | ((idx as u64).saturating_add(1));
+    }
+    merged
 }
 
 /// Reads and parses the newest `256 KiB` tail of `clustivo.log` without creating or mutating
@@ -2932,5 +2967,52 @@ data:
             &Level::ERROR,
             "failed with status 503 Service Unavailable"
         ));
+    }
+
+    #[test]
+    fn read_recent_log_files_after_merges_gui_and_daemon_logs_chronologically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        paths.ensure_private_dirs().unwrap();
+        let gui_log = paths.clustivo_log_file();
+        let daemon_log = paths.clustivo_daemon_log_file();
+        let missing_log = paths.state_dir.join("missing.log");
+
+        fs::write(
+            &gui_log,
+            "\
+2026-04-12T10:00:00.000Z  INFO clustivo_gui: clustivo-gui session started version=\"0.1.0\" session_id=\"gui-1-aaaaaa\"\n\
+2026-04-12T10:01:00.000Z  WARN clustivo_gui::host: gui warning one\n\
+2026-04-12T10:03:00.000Z ERROR clustivo_gui::host: gui error three\n",
+        )
+        .unwrap();
+        fs::write(
+            &daemon_log,
+            "\
+2026-04-12T10:00:01.000Z  INFO clustivo_daemon: clustivo-daemon session started version=\"0.1.0\" session_id=\"daemon-2-bbbbbb\"\n\
+2026-04-12T10:02:00.000Z ERROR clustivo_core::daemon: daemon error two\n",
+        )
+        .unwrap();
+
+        let merged =
+            read_recent_log_files_after(&[gui_log.clone(), daemon_log.clone(), missing_log], None);
+        assert_eq!(merged.len(), 3);
+        // Newest-first chronological merge across both files
+        assert_eq!(merged[0].message, "gui error three");
+        assert_eq!(merged[0].session_id.as_deref(), Some("gui-1-aaaaaa"));
+        assert_eq!(merged[1].message, "daemon error two");
+        assert_eq!(merged[1].session_id.as_deref(), Some("daemon-2-bbbbbb"));
+        assert_eq!(merged[2].message, "gui warning one");
+
+        // All synthetic IDs must be unique across merged files
+        let unique_ids: std::collections::HashSet<u64> = merged.iter().map(|e| e.id).collect();
+        assert_eq!(unique_ids.len(), 3);
+
+        // Watermark filters both files consistently
+        let cutoff = parse_rfc3339_to_epoch_ms("2026-04-12T10:01:30.000Z").unwrap();
+        let filtered = read_recent_log_files_after(&[gui_log, daemon_log], Some(cutoff));
+        assert_eq!(filtered.len(), 2);
+        assert_eq!(filtered[0].message, "gui error three");
+        assert_eq!(filtered[1].message, "daemon error two");
     }
 }

@@ -77,7 +77,7 @@ pub mod xray;
 
 pub use attack_paths::{
     MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, analyze_attack_paths_with_runtime,
-    canonical_attack_object_key,
+    analyze_attack_paths_with_scope, canonical_attack_object_key,
 };
 pub use blame::compute_yaml_blame;
 pub use capacity::{
@@ -92,8 +92,10 @@ pub use heatmap::{
     build_node_heatmap, build_pod_heatmap,
 };
 pub use hubble_flows::{
-    MAX_HUBBLE_FLOWS, aggregate_hubble_l7_summaries, hubble_summaries_to_traffic_edges,
-    parse_hubble_flow_json_line, parse_hubble_flow_ndjson,
+    MAX_HUBBLE_FLOWS, aggregate_hubble_l7_summaries, hubble_flow_window_secs,
+    hubble_flows_to_traffic_edges, hubble_summaries_to_traffic_edges,
+    hubble_summaries_to_traffic_edges_with_window_secs, parse_hubble_flow_json_line,
+    parse_hubble_flow_ndjson,
 };
 pub use incidents::{INCIDENT_CORRELATION_WINDOW_MS, build_correlated_incidents};
 pub use local_dev::{

@@ -31,9 +31,9 @@ pub use diagnostics::{
     current_build_target, current_git_sha, current_session_id, global_breadcrumbs,
     global_diagnostic_ring, infer_app_error_source, init_process_session,
     install_diagnostic_panic_hook, load_logs_cleared_after, may_contain_secret,
-    read_recent_log_file_after, record_breadcrumb, redact_home_path_segments,
-    rotate_log_file_if_oversized, save_logs_cleared_after, scrub_platform_secrets,
-    try_open_log_file,
+    read_recent_log_file_after, read_recent_log_files_after, record_breadcrumb,
+    redact_home_path_segments, rotate_log_file_if_oversized, save_logs_cleared_after,
+    scrub_platform_secrets, try_open_log_file,
 };
 pub use keychain::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, MockKeychainBackend, OsKeychainBackend,

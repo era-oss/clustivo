@@ -67,6 +67,7 @@ jobs:
       macos_signing_mode: ${{ steps.policy.outputs.macos_signing_mode }}
       require_notarization: ${{ steps.policy.outputs.require_notarization }}
       is_prerelease: ${{ steps.policy.outputs.is_prerelease }}
+      minisign_enabled: ${{ steps.preflight.outputs.minisign_enabled }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -148,9 +149,10 @@ jobs:
             echo "is_prerelease=${is_prerelease}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Preflight signing credentials (required policy only)
-        if: steps.policy.outputs.signing_policy == 'required'
+      - name: Preflight signing credentials & Minisign key validation
+        id: preflight
         env:
+          CLUSTIVO_SIGNING_POLICY: ${{ steps.policy.outputs.signing_policy }}
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
           APPLE_CERTIFICATE_BASE64: ${{ secrets.APPLE_CERTIFICATE_BASE64 }}
@@ -169,34 +171,58 @@ jobs:
           CLUSTIVO_RELEASE_MINISIGN_PUBKEY: ${{ vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY }}
         run: |
           set -euo pipefail
-          missing=()
-          [ -n "${GPG_PRIVATE_KEY:-}" ] || missing+=("secrets.GPG_PRIVATE_KEY")
-          [ -n "${MINISIGN_SECRET_KEY:-}" ] || missing+=("secrets.MINISIGN_SECRET_KEY")
-          [ -n "${CLUSTIVO_RELEASE_MINISIGN_PUBKEY:-}" ] || missing+=("vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY")
-          [ -n "${WINDOWS_SIGN_PFX_BASE64:-}" ] || missing+=("secrets.WINDOWS_SIGN_PFX_BASE64")
-          [ -n "${WINDOWS_SIGN_PASSWORD:-}" ] || missing+=("secrets.WINDOWS_SIGN_PASSWORD")
-          if [[ "${MACOS_SIGNING_MODE}" == "developer-id" || "${MACOS_SIGNING_MODE}" == "auto" ]]; then
-            [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] || missing+=("secrets.APPLE_CERTIFICATE_BASE64")
-            [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] || missing+=("secrets.APPLE_CERTIFICATE_PASSWORD")
-            [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || missing+=("secrets.APPLE_SIGNING_IDENTITY")
-            if [[ "${CLUSTIVO_REQUIRE_NOTARIZATION}" == "1" ]]; then
-              has_api_key="0"
-              has_apple_id="0"
-              if [[ -n "${APPLE_API_KEY_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
-                has_api_key="1"
-              fi
-              if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
-                has_apple_id="1"
-              fi
-              if [[ "$has_api_key" != "1" && "$has_apple_id" != "1" ]]; then
-                missing+=("Apple notarization credentials (APPLE_API_KEY_* or APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID)")
-              fi
-            fi
+          minisign_enabled="false"
+          if [[ "${CLUSTIVO_SIGNING_POLICY}" == "required" || -n "${MINISIGN_SECRET_KEY:-}" ]]; then
+            minisign_enabled="true"
           fi
-          if [ "${#missing[@]}" -gt 0 ]; then
-            echo "::error::CLUSTIVO_SIGNING_POLICY=required but missing: ${missing[*]}" >&2
+
+          RESOLVED_MINISIGN_PUBKEY="$(printf '%s\n' "${CLUSTIVO_RELEASE_MINISIGN_PUBKEY:-}" | grep -v '^untrusted comment:' | tr -d '[:space:]' || true)"
+          if [[ -z "$RESOLVED_MINISIGN_PUBKEY" && -f "crates/clustivo-platform/src/updater/crypto.rs" ]]; then
+            RESOLVED_MINISIGN_PUBKEY="$(python3 -c 'import pathlib, re; src = pathlib.Path("crates/clustivo-platform/src/updater/crypto.rs").read_text(encoding="utf-8"); m = re.search(r"pub\s+const\s+DEFAULT_RELEASE_MINISIGN_PUBKEY\b[^=]*=\s*(.*?);", src, re.S); print("".join(re.findall(r"\"([^\"]+)\"", m.group(1))).strip() if m else "")')"
+          fi
+
+          if [[ -n "$RESOLVED_MINISIGN_PUBKEY" ]]; then
+            if [[ ! "$RESOLVED_MINISIGN_PUBKEY" =~ ^RW[A-Za-z0-9+/=]{40,}$ ]]; then
+              echo "::error::Resolved release Minisign public key is malformed (expected single-line RW... base64 public key matching ^RW[A-Za-z0-9+/=]{40,}$)." >&2
+              exit 1
+            fi
+          elif [[ "$minisign_enabled" == "true" && "${CLUSTIVO_SIGNING_POLICY}" != "required" ]]; then
+            echo "::error::MINISIGN_SECRET_KEY is configured, but neither vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY nor DEFAULT_RELEASE_MINISIGN_PUBKEY in crates/clustivo-platform/src/updater/crypto.rs provides a valid RW... Minisign public key." >&2
             exit 1
           fi
+
+          if [[ "${CLUSTIVO_SIGNING_POLICY}" == "required" ]]; then
+            missing=()
+            [ -n "${GPG_PRIVATE_KEY:-}" ] || missing+=("secrets.GPG_PRIVATE_KEY")
+            [ -n "${MINISIGN_SECRET_KEY:-}" ] || missing+=("secrets.MINISIGN_SECRET_KEY")
+            [ -n "${RESOLVED_MINISIGN_PUBKEY:-}" ] || missing+=("vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY (or pinned DEFAULT_RELEASE_MINISIGN_PUBKEY in crates/clustivo-platform/src/updater/crypto.rs)")
+            [ -n "${WINDOWS_SIGN_PFX_BASE64:-}" ] || missing+=("secrets.WINDOWS_SIGN_PFX_BASE64")
+            [ -n "${WINDOWS_SIGN_PASSWORD:-}" ] || missing+=("secrets.WINDOWS_SIGN_PASSWORD")
+            if [[ "${MACOS_SIGNING_MODE}" == "developer-id" || "${MACOS_SIGNING_MODE}" == "auto" ]]; then
+              [ -n "${APPLE_CERTIFICATE_BASE64:-}" ] || missing+=("secrets.APPLE_CERTIFICATE_BASE64")
+              [ -n "${APPLE_CERTIFICATE_PASSWORD:-}" ] || missing+=("secrets.APPLE_CERTIFICATE_PASSWORD")
+              [ -n "${APPLE_SIGNING_IDENTITY:-}" ] || missing+=("secrets.APPLE_SIGNING_IDENTITY")
+              if [[ "${CLUSTIVO_REQUIRE_NOTARIZATION}" == "1" ]]; then
+                has_api_key="0"
+                has_apple_id="0"
+                if [[ -n "${APPLE_API_KEY_BASE64:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER_ID:-}" ]]; then
+                  has_api_key="1"
+                fi
+                if [[ -n "${APPLE_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" && -n "${APPLE_TEAM_ID:-}" ]]; then
+                  has_apple_id="1"
+                fi
+                if [[ "$has_api_key" != "1" && "$has_apple_id" != "1" ]]; then
+                  missing+=("Apple notarization credentials (APPLE_API_KEY_* or APPLE_ID/APPLE_APP_PASSWORD/APPLE_TEAM_ID)")
+                fi
+              fi
+            fi
+            if [ "${#missing[@]}" -gt 0 ]; then
+              echo "::error::CLUSTIVO_SIGNING_POLICY=required but missing: ${missing[*]}" >&2
+              exit 1
+            fi
+          fi
+
+          echo "minisign_enabled=${minisign_enabled}" >> "$GITHUB_OUTPUT"
 
       - name: Install cargo-dist (SHA-256 verified)
         shell: bash
@@ -963,8 +989,15 @@ jobs:
           fi
 
           EXPECTED_PUBKEY="$(printf '%s\n' "${CLUSTIVO_RELEASE_MINISIGN_PUBKEY:-}" | grep -v '^untrusted comment:' | tr -d '[:space:]' || true)"
+          if [ -z "$EXPECTED_PUBKEY" ] && [ -f "crates/clustivo-platform/src/updater/crypto.rs" ]; then
+            EXPECTED_PUBKEY="$(python3 -c 'import pathlib, re; src = pathlib.Path("crates/clustivo-platform/src/updater/crypto.rs").read_text(encoding="utf-8"); m = re.search(r"pub\s+const\s+DEFAULT_RELEASE_MINISIGN_PUBKEY\b[^=]*=\s*(.*?);", src, re.S); print("".join(re.findall(r"\"([^\"]+)\"", m.group(1))).strip() if m else "")')"
+          fi
           if [ -z "$EXPECTED_PUBKEY" ]; then
-            echo "error: CLUSTIVO_RELEASE_MINISIGN_PUBKEY must be set when MINISIGN_SECRET_KEY is configured." >&2
+            echo "error: failed to resolve release Minisign public key from vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY or DEFAULT_RELEASE_MINISIGN_PUBKEY in crates/clustivo-platform/src/updater/crypto.rs." >&2
+            exit 1
+          fi
+          if [[ ! "$EXPECTED_PUBKEY" =~ ^RW[A-Za-z0-9+/=]{40,}$ ]]; then
+            echo "error: resolved release Minisign public key is malformed (expected ^RW[A-Za-z0-9+/=]{40,}$)." >&2
             exit 1
           fi
 
@@ -1003,20 +1036,38 @@ jobs:
           path: target/distrib
 
       - name: Verify required signatures before publishing release
-        if: needs.plan.outputs.signing_policy == 'required'
+        if: needs.plan.outputs.signing_policy == 'required' || needs.plan.outputs.minisign_enabled == 'true'
+        env:
+          CLUSTIVO_SIGNING_POLICY: ${{ needs.plan.outputs.signing_policy }}
+          MINISIGN_ENABLED: ${{ needs.plan.outputs.minisign_enabled }}
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
         run: |
           set -euo pipefail
-          for req in \
-            target/distrib/SHA256SUMS \
-            target/distrib/SHA256SUMS.minisig \
-            target/distrib/clustivo-release-signing-key.minisign.pub \
-            target/distrib/clustivo-release-signing-key.asc
-          do
+          required_files=(target/distrib/SHA256SUMS)
+          if [[ "${CLUSTIVO_SIGNING_POLICY}" == "required" || "${MINISIGN_ENABLED}" == "true" || -n "${MINISIGN_SECRET_KEY:-}" ]]; then
+            required_files+=(
+              target/distrib/SHA256SUMS.minisig
+              target/distrib/clustivo-release-signing-key.minisign.pub
+            )
+          fi
+          if [[ "${CLUSTIVO_SIGNING_POLICY}" == "required" ]]; then
+            required_files+=(target/distrib/clustivo-release-signing-key.asc)
+          fi
+
+          for req in "${required_files[@]}"; do
             if [ ! -s "$req" ]; then
               echo "::error::Fail-closed publish guard: missing required signature artifact ${req}." >&2
               exit 1
             fi
           done
+
+          if [ -s target/distrib/clustivo-release-signing-key.minisign.pub ]; then
+            pub_line="$(grep -v '^untrusted comment:' target/distrib/clustivo-release-signing-key.minisign.pub | tr -d '[:space:]' || true)"
+            if [[ ! "$pub_line" =~ ^RW[A-Za-z0-9+/=]{40,}$ ]]; then
+              echo "::error::Fail-closed publish guard: clustivo-release-signing-key.minisign.pub does not contain a valid RW... public key." >&2
+              exit 1
+            fi
+          fi
 
       - name: Stage internal release metadata outside upload directory
         run: |

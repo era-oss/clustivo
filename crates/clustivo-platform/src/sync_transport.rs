@@ -386,8 +386,112 @@ fn resolve_safe_git_target_dir(
     Ok(Some(cur))
 }
 
+async fn run_git_status_ok(repo_path: &Path, args: &[&str]) -> Result<bool, AppError> {
+    let status = tokio::time::timeout(
+        GIT_SYNC_TIMEOUT,
+        command_no_window("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!(
+                "git sync command timed out after {}s",
+                GIT_SYNC_TIMEOUT.as_secs()
+            ),
+        )
+    })?
+    .map_err(|e| AppError::internal(format!("failed running git for team sync: {e}")))?;
+    Ok(status.success())
+}
+
+async fn git_remote_branch_exists(
+    repo_path: &Path,
+    remote: &str,
+    branch: &str,
+) -> Result<bool, AppError> {
+    let stdout =
+        run_git_checked(repo_path, &["ls-remote", "--heads", "--", remote, branch]).await?;
+    let expected_ref = format!("refs/heads/{branch}");
+    Ok(stdout.lines().any(|line| {
+        line.split_whitespace()
+            .nth(1)
+            .is_some_and(|ref_name| ref_name == expected_ref)
+    }))
+}
+
+async fn git_current_branch(repo_path: &Path) -> Result<Option<String>, AppError> {
+    let output = tokio::time::timeout(
+        GIT_SYNC_TIMEOUT,
+        command_no_window("git")
+            .arg("-C")
+            .arg(repo_path)
+            .args(["symbolic-ref", "--short", "-q", "HEAD"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .map_err(|_| AppError::new(ErrorKind::Network, "git symbolic-ref timed out"))?
+    .map_err(|e| AppError::internal(format!("failed running git symbolic-ref: {e}")))?;
+
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!name.is_empty()).then_some(name))
+}
+
+/// Ensures `repo_path` has `branch` checked out before pulling or committing so team sync never
+/// mutates whatever unrelated branch happened to be checked out (`BUG-P5-02`).
+async fn ensure_git_branch_checked_out(
+    repo_path: &Path,
+    branch: &str,
+    start_point: Option<&str>,
+) -> Result<(), AppError> {
+    let local_ref = format!("refs/heads/{branch}");
+    let local_branch_exists =
+        run_git_status_ok(repo_path, &["show-ref", "--verify", "--quiet", &local_ref]).await?;
+
+    if local_branch_exists {
+        if git_current_branch(repo_path).await?.as_deref() != Some(branch) {
+            let _ = run_git_checked(repo_path, &["checkout", branch]).await?;
+        }
+        return Ok(());
+    }
+
+    if let Some(start) = start_point {
+        let _ = run_git_checked(repo_path, &["checkout", "-B", branch, start]).await?;
+        return Ok(());
+    }
+
+    let has_head_commit =
+        run_git_status_ok(repo_path, &["rev-parse", "--verify", "--quiet", "HEAD"]).await?;
+    if has_head_commit {
+        let _ = run_git_checked(repo_path, &["checkout", "-B", branch]).await?;
+    } else {
+        // Fresh repository with unborn HEAD: point HEAD directly at the new sync branch.
+        let _ = run_git_checked(repo_path, &["symbolic-ref", "HEAD", &local_ref]).await?;
+    }
+    Ok(())
+}
+
 /// Pulls fast-forward updates from `remote`/`branch` in `repo_path` and reads the encrypted
 /// envelope for `space_id` inside `subdir`.
+///
+/// Probes `git ls-remote --heads` first so bootstrapping a brand-new sync branch that does not yet
+/// exist on `remote` returns `Ok(None)` cleanly instead of failing with `git fetch` exit 128
+/// (`BUG-P5-02`).
 pub async fn git_sync_pull_and_read(
     repo_path: &Path,
     remote: &str,
@@ -407,7 +511,12 @@ pub async fn git_sync_pull_and_read(
     }
     let _ = resolve_safe_git_target_dir(repo_path, &rel_subdir, false)?;
 
+    if !git_remote_branch_exists(repo_path, remote, branch).await? {
+        return Ok(None);
+    }
+
     let _ = run_git_checked(repo_path, &["fetch", "--", remote, branch]).await?;
+    ensure_git_branch_checked_out(repo_path, branch, Some("FETCH_HEAD")).await?;
     let _ = run_git_checked(repo_path, &["pull", "--ff-only", "--", remote, branch]).await?;
 
     let Some(target_dir) = resolve_safe_git_target_dir(repo_path, &rel_subdir, false)? else {
@@ -435,6 +544,9 @@ pub async fn git_sync_write_and_push(
             repo_path.display()
         )));
     }
+    // Fail closed on symlink subdir escapes before invoking git.
+    let _ = resolve_safe_git_target_dir(repo_path, &rel_subdir, false)?;
+    ensure_git_branch_checked_out(repo_path, branch, None).await?;
 
     let target_dir = resolve_safe_git_target_dir(repo_path, &rel_subdir, true)?
         .ok_or_else(|| AppError::storage("failed resolving git sync target directory"))?;
@@ -450,23 +562,13 @@ pub async fn git_sync_write_and_push(
     let _ = run_git_checked(repo_path, &["add", "--", &rel_file_str]).await?;
 
     // Only commit when staged diff is non-empty.
-    let diff_status = tokio::time::timeout(
-        GIT_SYNC_TIMEOUT,
-        command_no_window("git")
-            .arg("-C")
-            .arg(repo_path)
-            .args(["diff", "--cached", "--quiet", "--", &rel_file_str])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .status(),
+    let clean_staged = run_git_status_ok(
+        repo_path,
+        &["diff", "--cached", "--quiet", "--", &rel_file_str],
     )
-    .await
-    .map_err(|_| AppError::new(ErrorKind::Network, "git diff --cached timed out"))?
-    .map_err(|e| AppError::internal(format!("failed running git diff --cached: {e}")))?;
+    .await?;
 
-    if !diff_status.success() {
+    if !clean_staged {
         let msg = format!(
             "chore(clustivo-sync): update space {} rev {}",
             envelope.space_id, envelope.revision
@@ -474,7 +576,7 @@ pub async fn git_sync_write_and_push(
         let _ = run_git_checked(repo_path, &["commit", "-m", &msg, "--", &rel_file_str]).await?;
     }
 
-    let push_ref = format!("HEAD:{branch}");
+    let push_ref = format!("HEAD:refs/heads/{branch}");
     let _ = run_git_checked(repo_path, &["push", "--", remote, &push_ref]).await?;
     Ok(written)
 }
@@ -1054,39 +1156,45 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn git_sync_rejects_intermediate_symlink_subdir_escape() {
+    #[test]
+    fn git_sync_rejects_intermediate_symlink_subdir_escape() {
         use std::os::unix::fs::symlink;
 
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
-        let outside = tmp.path().join("outside");
-        fs::create_dir_all(&repo).unwrap();
-        fs::create_dir_all(outside.join("nested")).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = tmp.path().join("repo");
+            let outside = tmp.path().join("outside");
+            fs::create_dir_all(&repo).unwrap();
+            fs::create_dir_all(outside.join("nested")).unwrap();
 
-        // Intermediate symlink component `repo/link -> outside` with non-symlink leaf `nested`.
-        symlink(&outside, repo.join("link")).unwrap();
+            // Intermediate symlink component `repo/link -> outside` with non-symlink leaf `nested`.
+            symlink(&outside, repo.join("link")).unwrap();
 
-        let rel = validate_safe_subdir("link/nested").unwrap();
-        let err_read = resolve_safe_git_target_dir(&repo, &rel, false)
-            .expect_err("intermediate symlink in git subdir must be rejected on read");
-        assert_eq!(err_read.kind, ErrorKind::Validation);
+            let rel = validate_safe_subdir("link/nested").unwrap();
+            let err_read = resolve_safe_git_target_dir(&repo, &rel, false)
+                .expect_err("intermediate symlink in git subdir must be rejected on read");
+            assert_eq!(err_read.kind, ErrorKind::Validation);
 
-        let err_write = resolve_safe_git_target_dir(&repo, &rel, true)
-            .expect_err("intermediate symlink in git subdir must be rejected on write");
-        assert_eq!(err_write.kind, ErrorKind::Validation);
+            let err_write = resolve_safe_git_target_dir(&repo, &rel, true)
+                .expect_err("intermediate symlink in git subdir must be rejected on write");
+            assert_eq!(err_write.kind, ErrorKind::Validation);
 
-        let env = sample_envelope("team-escape");
-        let push_err = git_sync_write_and_push(&repo, "origin", "main", "link/nested", &env)
-            .await
-            .expect_err("git_sync_write_and_push must reject intermediate symlink subdir");
-        assert_eq!(push_err.kind, ErrorKind::Validation);
-
-        let pull_err =
-            git_sync_pull_and_read(&repo, "origin", "main", "link/nested", "team-escape")
+            let env = sample_envelope("team-escape");
+            let push_err = git_sync_write_and_push(&repo, "origin", "main", "link/nested", &env)
                 .await
-                .expect_err("git_sync_pull_and_read must reject intermediate symlink subdir");
-        assert_eq!(pull_err.kind, ErrorKind::Validation);
+                .expect_err("git_sync_write_and_push must reject intermediate symlink subdir");
+            assert_eq!(push_err.kind, ErrorKind::Validation);
+
+            let pull_err =
+                git_sync_pull_and_read(&repo, "origin", "main", "link/nested", "team-escape")
+                    .await
+                    .expect_err("git_sync_pull_and_read must reject intermediate symlink subdir");
+            assert_eq!(pull_err.kind, ErrorKind::Validation);
+        });
     }
 
     #[test]
@@ -1232,5 +1340,115 @@ mod tests {
         assert_eq!(missing, None);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn git_sync_bootstraps_new_remote_branch_without_mutating_unrelated_branch() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let tmp = tempfile::tempdir().unwrap();
+            let bare_remote = tmp.path().join("remote.git");
+            let work_a = tmp.path().join("work-a");
+            let work_b = tmp.path().join("work-b");
+            fs::create_dir_all(&bare_remote).unwrap();
+            fs::create_dir_all(&work_a).unwrap();
+
+            let _ = run_git_checked(&bare_remote, &["init", "--bare"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(&work_a, &["init", "-b", "main"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(&work_a, &["config", "user.email", "ci@clustivo.dev"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(&work_a, &["config", "user.name", "Clustivo Test"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(
+                &work_a,
+                &["remote", "add", "origin", &bare_remote.to_string_lossy()],
+            )
+            .await
+            .unwrap();
+
+            // 1. Fresh bare repo with unborn HEAD: probing non-existent `clustivo-sync` returns Ok(None)
+            let initial =
+                git_sync_pull_and_read(&work_a, "origin", "clustivo-sync", "spaces", "team-1")
+                    .await
+                    .unwrap();
+            assert_eq!(initial, None);
+
+            // 2. Pushing revision 1 checks out `clustivo-sync` cleanly and creates the remote branch
+            let env_rev1 = seal_sync_envelope(
+                "team-1",
+                1,
+                1_770_000_000_000,
+                br#"{"rev":1}"#,
+                "team-secret-passphrase-123",
+                MIN_SYNC_KDF_ITERATIONS,
+            )
+            .unwrap();
+            let written =
+                git_sync_write_and_push(&work_a, "origin", "clustivo-sync", "spaces", &env_rev1)
+                    .await
+                    .unwrap();
+            assert!(written.exists());
+            assert_eq!(
+                git_current_branch(&work_a).await.unwrap().as_deref(),
+                Some("clustivo-sync")
+            );
+
+            // 3. Second clone starts on an unrelated `main` branch with its own commit; pulling
+            //    `clustivo-sync` checks out `clustivo-sync` cleanly without mutating `main`.
+            fs::create_dir_all(&work_b).unwrap();
+            let _ = run_git_checked(&work_b, &["init", "-b", "main"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(&work_b, &["config", "user.email", "ci@clustivo.dev"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(&work_b, &["config", "user.name", "Clustivo Test"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(
+                &work_b,
+                &["remote", "add", "origin", &bare_remote.to_string_lossy()],
+            )
+            .await
+            .unwrap();
+            fs::write(work_b.join("README.md"), "unrelated main work\n").unwrap();
+            let _ = run_git_checked(&work_b, &["add", "--", "README.md"])
+                .await
+                .unwrap();
+            let _ = run_git_checked(&work_b, &["commit", "-m", "init main"])
+                .await
+                .unwrap();
+            let main_sha_before = run_git_checked(&work_b, &["rev-parse", "refs/heads/main"])
+                .await
+                .unwrap();
+
+            let pulled =
+                git_sync_pull_and_read(&work_b, "origin", "clustivo-sync", "spaces", "team-1")
+                    .await
+                    .unwrap()
+                    .expect("rev 1 envelope must be fetched from newly bootstrapped remote branch");
+            assert_eq!(pulled, env_rev1);
+            assert_eq!(
+                git_current_branch(&work_b).await.unwrap().as_deref(),
+                Some("clustivo-sync")
+            );
+            let main_sha_after = run_git_checked(&work_b, &["rev-parse", "refs/heads/main"])
+                .await
+                .unwrap();
+            assert_eq!(
+                main_sha_before.trim(),
+                main_sha_after.trim(),
+                "unrelated `main` branch must never be mutated by team sync"
+            );
+        });
     }
 }

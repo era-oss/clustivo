@@ -328,31 +328,40 @@ fn build_petgraph(
             .annotations
             .get("argocd.argoproj.io/tracking-id")
             .and_then(|s| s.split(':').next())
+            .filter(|s| !s.is_empty())
             .map(|s| format!("argo:{s}"))
             .or_else(|| {
                 rec.labels
-                    .get("app.kubernetes.io/instance")
-                    .filter(|_| {
-                        rec.labels.contains_key("argocd.argoproj.io/instance")
-                            || rec.labels.contains_key("kustomize.toolkit.fluxcd.io/name")
-                            || rec.labels.contains_key("helm.toolkit.fluxcd.io/name")
-                    })
-                    .cloned()
-            })
-            .or_else(|| {
-                rec.labels
                     .get("argocd.argoproj.io/instance")
+                    .filter(|s| !s.is_empty())
                     .map(|s| format!("argo:{s}"))
             })
             .or_else(|| {
                 rec.labels
                     .get("kustomize.toolkit.fluxcd.io/name")
+                    .filter(|s| !s.is_empty())
                     .map(|s| format!("flux:{s}"))
             })
             .or_else(|| {
                 rec.labels
                     .get("helm.toolkit.fluxcd.io/name")
+                    .filter(|s| !s.is_empty())
                     .map(|s| format!("flux:{s}"))
+            })
+            .or_else(|| {
+                let instance = rec
+                    .labels
+                    .get("app.kubernetes.io/instance")
+                    .filter(|s| !s.is_empty())?;
+                if rec.labels.contains_key("argocd.argoproj.io/instance") {
+                    Some(format!("argo:{instance}"))
+                } else if rec.labels.contains_key("kustomize.toolkit.fluxcd.io/name")
+                    || rec.labels.contains_key("helm.toolkit.fluxcd.io/name")
+                {
+                    Some(format!("flux:{instance}"))
+                } else {
+                    None
+                }
             });
 
         let idx = graph.add_node(NodeData {

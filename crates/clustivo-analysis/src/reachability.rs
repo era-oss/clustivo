@@ -320,6 +320,11 @@ fn eval_direction(
         };
 
         for spec in specs {
+            // Skip host/node-scoped Cilium specs (`nodeSelector` without `endpointSelector`)
+            // so clusterwide node policies never match internal pod workloads.
+            if spec.get("endpointSelector").is_none() && spec.get("nodeSelector").is_some() {
+                continue;
+            }
             let sel = spec
                 .get("endpointSelector")
                 .and_then(LabelSelectorSpec::from_k8s_selector_json)
@@ -336,15 +341,11 @@ fn eval_direction(
                 Direction::Ingress => "ingressDeny",
                 Direction::Egress => "egressDeny",
             };
-            let ep_key = match dir {
-                Direction::Ingress => "fromEndpoints",
-                Direction::Egress => "toEndpoints",
-            };
 
             if let Some(denies) = spec.get(deny_key).and_then(Value::as_array) {
                 result.policies.insert(format!("cilium:{}", pol.key.name));
                 for d in denies {
-                    if cilium_peer_matches(d, ep_key, peer) {
+                    if cilium_peer_matches(d, dir, peer) {
                         explicitly_denied = true;
                     }
                 }
@@ -354,7 +355,7 @@ fn eval_direction(
                 isolated = true;
                 result.policies.insert(format!("cilium:{}", pol.key.name));
                 for a in allows {
-                    if cilium_peer_matches(a, ep_key, peer) {
+                    if cilium_peer_matches(a, dir, peer) {
                         any_allow = true;
                         let (ports, http) = extract_cilium_l4_l7(a);
                         if ports.is_empty() && http.is_empty() {
@@ -486,17 +487,64 @@ fn extract_k8s_ports(rule: &Value) -> Vec<String> {
     out
 }
 
-fn cilium_peer_matches(rule: &Value, ep_key: &str, peer: &WorkloadPeer) -> bool {
-    let Some(eps) = rule.get(ep_key).and_then(Value::as_array) else {
-        // No endpoint restriction means any peer (e.g. L4/L7-only rule).
-        return true;
+fn cilium_peer_matches(rule: &Value, dir: Direction, peer: &WorkloadPeer) -> bool {
+    let (ep_key, entity_key, non_ep_keys): (&str, &str, &[&str]) = match dir {
+        Direction::Ingress => (
+            "fromEndpoints",
+            "fromEntities",
+            &["fromCIDR", "fromCIDRSet", "fromGroups", "fromRequires"],
+        ),
+        Direction::Egress => (
+            "toEndpoints",
+            "toEntities",
+            &[
+                "toCIDR",
+                "toCIDRSet",
+                "toFQDNs",
+                "toServices",
+                "toGroups",
+                "toRequires",
+            ],
+        ),
     };
-    if eps.is_empty() {
-        return true;
+
+    let mut has_peer_constraint = false;
+
+    if let Some(eps) = rule.get(ep_key).and_then(Value::as_array)
+        && !eps.is_empty()
+    {
+        has_peer_constraint = true;
+        if eps.iter().any(|ep| {
+            LabelSelectorSpec::from_k8s_selector_json(ep)
+                .is_some_and(|sel| sel.matches(&peer.labels))
+        }) {
+            return true;
+        }
     }
-    eps.iter().any(|ep| {
-        LabelSelectorSpec::from_k8s_selector_json(ep).is_some_and(|sel| sel.matches(&peer.labels))
-    })
+
+    if let Some(entities) = rule.get(entity_key).and_then(Value::as_array)
+        && !entities.is_empty()
+    {
+        has_peer_constraint = true;
+        if entities.iter().any(|e| {
+            e.as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("cluster") || s.eq_ignore_ascii_case("all"))
+        }) {
+            return true;
+        }
+    }
+
+    if non_ep_keys.iter().any(|k| {
+        rule.get(*k)
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+    }) {
+        has_peer_constraint = true;
+    }
+
+    // Only treat the rule as matching any internal pod peer when NO peer selector
+    // (endpoints/entities/CIDRs/FQDNs/services) was specified (e.g. a pure L4/L7 rule).
+    !has_peer_constraint
 }
 
 fn extract_cilium_l4_l7(rule: &Value) -> (Vec<String>, Vec<String>) {

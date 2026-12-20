@@ -214,15 +214,20 @@ pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
         let mut cpu_req_sum = 0u64;
         let mut mem_req_sum = 0u64;
         let mut gpu_req_sum = 0u32;
+        let mut active_pod_count = 0u64;
         let mut pod_summaries = Vec::with_capacity(node_pods.len());
 
         for p in node_pods {
+            let terminated = is_terminated_pod(p);
             let cpu_req = p.cpu_request_m.unwrap_or(0);
             let mem_req = p.mem_request_bytes.unwrap_or(0);
             let gpu_req = extract_pod_gpu_request(p);
-            cpu_req_sum = cpu_req_sum.saturating_add(cpu_req);
-            mem_req_sum = mem_req_sum.saturating_add(mem_req);
-            gpu_req_sum = gpu_req_sum.saturating_add(gpu_req);
+            if !terminated {
+                cpu_req_sum = cpu_req_sum.saturating_add(cpu_req);
+                mem_req_sum = mem_req_sum.saturating_add(mem_req);
+                gpu_req_sum = gpu_req_sum.saturating_add(gpu_req);
+                active_pod_count = active_pod_count.saturating_add(1);
+            }
 
             pod_summaries.push(NodePodSummary {
                 key: p.key.clone(),
@@ -260,8 +265,8 @@ pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
             memory: ResourceRatio::compute(mem_alloc, mem_req_sum, node.mem_usage_bytes),
             pods_ratio: ResourceRatio::compute(
                 u64::from(pod_alloc),
-                node_pods.len() as u64,
-                Some(node_pods.len() as u64),
+                active_pod_count,
+                Some(active_pod_count),
             ),
             gpu_allocatable: gpu_alloc,
             gpu_requested: gpu_req_sum,
@@ -302,6 +307,18 @@ pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
         total_gpus,
         total_dra_devices,
     }
+}
+
+fn is_terminated_pod(pod: &ResourceRecord) -> bool {
+    let phase = pod
+        .summary_json
+        .as_ref()
+        .and_then(|j| json_str(j, &["status", "phase"]))
+        .filter(|s| !s.is_empty())
+        .unwrap_or(pod.status_phase.as_str());
+    phase.eq_ignore_ascii_case("Succeeded")
+        || phase.eq_ignore_ascii_case("Failed")
+        || phase.eq_ignore_ascii_case("Completed")
 }
 
 pub(crate) fn detect_node_pool(node: &ResourceRecord) -> String {

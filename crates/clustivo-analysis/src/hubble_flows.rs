@@ -225,12 +225,41 @@ pub fn aggregate_hubble_l7_summaries(
     out
 }
 
-/// Converts aggregated [`HubbleServiceLatencySummary`] rows into [`TrafficEdgeMetric`] overlays
-/// consumable directly by the Topology L7 traffic view.
+/// Computes the observed capture time window in seconds from flow timestamps.
+///
+/// Uses `(max_ts_ms - min_ts_ms).max(1000) as f64 / 1000.0` across all flows with a
+/// positive `timestamp_epoch_ms`, defaulting to `1.0` second when timestamps are absent
+/// or span less than 1 second.
 #[must_use]
-pub fn hubble_summaries_to_traffic_edges(
+pub fn hubble_flow_window_secs(flows: &[HubbleFlowRecord]) -> f64 {
+    let mut min_ts: Option<i64> = None;
+    let mut max_ts: Option<i64> = None;
+    for flow in flows {
+        if flow.timestamp_epoch_ms > 0 {
+            min_ts =
+                Some(min_ts.map_or(flow.timestamp_epoch_ms, |m| m.min(flow.timestamp_epoch_ms)));
+            max_ts =
+                Some(max_ts.map_or(flow.timestamp_epoch_ms, |m| m.max(flow.timestamp_epoch_ms)));
+        }
+    }
+    match (min_ts, max_ts) {
+        (Some(lo), Some(hi)) => hi.saturating_sub(lo).max(1_000) as f64 / 1_000.0,
+        _ => 1.0,
+    }
+}
+
+/// Converts aggregated [`HubbleServiceLatencySummary`] rows into [`TrafficEdgeMetric`] overlays
+/// using an explicit capture window duration in seconds (clamped to `>= 1.0`s).
+#[must_use]
+pub fn hubble_summaries_to_traffic_edges_with_window_secs(
     summaries: &[HubbleServiceLatencySummary],
+    window_secs: f64,
 ) -> Vec<TrafficEdgeMetric> {
+    let effective_window = if window_secs.is_finite() && window_secs > 1.0 {
+        window_secs
+    } else {
+        1.0
+    };
     summaries
         .iter()
         .map(|s| TrafficEdgeMetric {
@@ -238,13 +267,33 @@ pub fn hubble_summaries_to_traffic_edges(
             target_workload: s.dest_workload.clone(),
             source_namespace: (!s.source_namespace.is_empty()).then(|| s.source_namespace.clone()),
             target_namespace: (!s.dest_namespace.is_empty()).then(|| s.dest_namespace.clone()),
-            requests_per_sec: s.total_flows as f64,
+            requests_per_sec: s.total_flows as f64 / effective_window,
             error_rate_percent: s.error_rate_percent,
             p95_latency_ms: s.p95_latency_ms,
             protocol: protocol_label(s.protocol).to_owned(),
             source: TrafficOverlaySource::Hubble,
         })
         .collect()
+}
+
+/// Aggregates parsed [`HubbleFlowRecord`]s and converts them directly into windowed
+/// [`TrafficEdgeMetric`] overlays using the batch's observed timestamp span.
+#[must_use]
+pub fn hubble_flows_to_traffic_edges(flows: &[HubbleFlowRecord]) -> Vec<TrafficEdgeMetric> {
+    let summaries = aggregate_hubble_l7_summaries(flows);
+    let window_secs = hubble_flow_window_secs(flows);
+    hubble_summaries_to_traffic_edges_with_window_secs(&summaries, window_secs)
+}
+
+/// Converts aggregated [`HubbleServiceLatencySummary`] rows into [`TrafficEdgeMetric`] overlays
+/// consumable directly by the Topology L7 traffic view (defaulting to a 1-second window when
+/// no capture span is supplied; prefer [`hubble_summaries_to_traffic_edges_with_window_secs`]
+/// or [`hubble_flows_to_traffic_edges`] when flow timestamps are available).
+#[must_use]
+pub fn hubble_summaries_to_traffic_edges(
+    summaries: &[HubbleServiceLatencySummary],
+) -> Vec<TrafficEdgeMetric> {
+    hubble_summaries_to_traffic_edges_with_window_secs(summaries, 1.0)
 }
 
 fn parse_verdict(raw: Option<&str>) -> HubbleVerdict {

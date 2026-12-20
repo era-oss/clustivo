@@ -27,8 +27,9 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 
 use crate::codec::{
-    base64_encode, build_secret_data_patch, decode_secret_data_map, format_rfc3339_utc,
-    json_to_yaml, now_epoch_ms, parse_yaml_documents, strip_managed_fields_in_place,
+    DecodedSecretEntry, base64_encode, build_secret_data_patch, build_secret_data_patch_raw,
+    decode_secret_data_map, decode_secret_entries, format_rfc3339_utc, json_to_yaml, now_epoch_ms,
+    parse_yaml_documents, strip_managed_fields_in_place,
 };
 use crate::discovery::{DiscoveryCache, split_api_version};
 use crate::error::map_kube_error;
@@ -245,6 +246,11 @@ pub async fn apply_yaml(
         }
         if force_conflicts {
             pp = pp.force();
+            // Strip stale `metadata.resourceVersion` on forced SSA apply so optimistic-concurrency
+            // 409 Conflict checks do not reject "Keep Mine & Force SSA Apply" (`BUG-P2-03`).
+            if let Some(meta) = doc.get_mut("metadata").and_then(Value::as_object_mut) {
+                meta.remove("resourceVersion");
+            }
         }
 
         // Always strip `metadata.managedFields` right before Server-Side Apply to avoid HTTP 422.
@@ -2182,6 +2188,23 @@ pub async fn force_finalize(
     Ok(())
 }
 
+/// Fetches a Kubernetes `Secret` and decodes its `.data` keys into binary-safe
+/// [`DecodedSecretEntry`] records (`BUG-P1-01`).
+pub async fn reveal_secret_entries(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+) -> Result<Vec<DecodedSecretEntry>, AppError> {
+    if !(key.kind.group.is_empty() && key.kind.kind == "Secret") {
+        return Err(AppError::validation(format!(
+            "reveal_secret_entries only supports core v1 Secrets, got {}",
+            key.kind.canonical_key()
+        )));
+    }
+    let (_, raw_json) = fetch_resource_yaml(client, discovery, key, true).await?;
+    Ok(decode_secret_entries(&raw_json))
+}
+
 /// Fetches a Kubernetes `Secret` and decodes its `.data` keys from Base64 to UTF-8 strings.
 pub async fn reveal_secret(
     client: &Client,
@@ -2196,6 +2219,34 @@ pub async fn reveal_secret(
     }
     let (_, raw_json) = fetch_resource_yaml(client, discovery, key, true).await?;
     decode_secret_data_map(&raw_json)
+}
+
+/// Updates/deletes keys in a Kubernetes `Secret` in place using validated raw RFC 4648 Base64
+/// payloads without requiring UTF-8 conversion, returning binary-safe [`DecodedSecretEntry`]
+/// records (`BUG-P1-01`).
+pub async fn patch_secret_data_raw(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    key: &ObjectKey,
+    updates_base64: &BTreeMap<String, String>,
+    removals: &[String],
+) -> Result<Vec<DecodedSecretEntry>, AppError> {
+    if !(key.kind.group.is_empty() && key.kind.kind == "Secret") {
+        return Err(AppError::validation(format!(
+            "patch_secret_data_raw only supports core v1 Secrets, got {}",
+            key.kind.canonical_key()
+        )));
+    }
+    let api = dynamic_api_for_key(client, discovery, key)?;
+    let patch = build_secret_data_patch_raw(updates_base64, removals)?;
+    let updated = api
+        .patch(&key.name, &PatchParams::default(), &Patch::Merge(&patch))
+        .await
+        .map_err(|err| {
+            map_kube_error(&format!("patch secret {}", key.display_qualified()), &err)
+        })?;
+    let json = serde_json::to_value(&updated)?;
+    Ok(decode_secret_entries(&json))
 }
 
 /// Updates/deletes keys in a Kubernetes `Secret` in place using Base64-encoded JSON Merge Patch.
@@ -2416,51 +2467,67 @@ async fn list_container_files_with_timeout(
         .ok_or_else(|| AppError::validation("list_container_files requires a namespace"))?;
     let sanitized = sanitize_container_path(path)?;
 
-    let opts = PodExecOptions {
-        namespace: ns.to_owned(),
-        pod: key.name.clone(),
-        container: if container.trim().is_empty() {
-            None
-        } else {
-            Some(container.to_owned())
-        },
-        command: vec![
-            "ls".to_owned(),
-            "-la".to_owned(),
-            "--".to_owned(),
-            sanitized.clone(),
-        ],
-        tty: false,
-        stdin: false,
-        stdout: true,
-        stderr: true,
+    let run_ls = |flag: &str| {
+        let opts = PodExecOptions {
+            namespace: ns.to_owned(),
+            pod: key.name.clone(),
+            container: if container.trim().is_empty() {
+                None
+            } else {
+                Some(container.to_owned())
+            },
+            command: vec![
+                "ls".to_owned(),
+                flag.to_owned(),
+                "--".to_owned(),
+                sanitized.clone(),
+            ],
+            tty: false,
+            stdin: false,
+            stdout: true,
+            stderr: true,
+        };
+        let sanitized_ref = &sanitized;
+        async move {
+            tokio::time::timeout(timeout, async {
+                let mut session = exec_pod(client, &opts).await?;
+                let stdout_bytes = match session.take_stdout() {
+                    Some(mut reader) => {
+                        read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES).await
+                    }
+                    None => Vec::new(),
+                };
+                let stderr_bytes = match session.take_stderr() {
+                    Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+                    None => Vec::new(),
+                };
+                drop(session.join().await);
+                Ok::<(Vec<u8>, Vec<u8>), AppError>((stdout_bytes, stderr_bytes))
+            })
+            .await
+            .map_err(|_| {
+                AppError::new(
+                    ErrorKind::Network,
+                    format!(
+                        "container file listing timed out after {}ms for `{sanitized_ref}`",
+                        timeout.as_millis()
+                    ),
+                )
+            })?
+        }
     };
 
-    let (stdout_bytes, stderr_bytes) = tokio::time::timeout(timeout, async {
-        let mut session = exec_pod(client, &opts).await?;
-        let stdout_bytes = match session.take_stdout() {
-            Some(mut reader) => {
-                read_stream_bounded(&mut reader, MAX_CONTAINER_LIST_OUTPUT_BYTES).await
-            }
-            None => Vec::new(),
-        };
-        let stderr_bytes = match session.take_stderr() {
-            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
-            None => Vec::new(),
-        };
-        drop(session.join().await);
-        Ok::<(Vec<u8>, Vec<u8>), AppError>((stdout_bytes, stderr_bytes))
-    })
-    .await
-    .map_err(|_| {
-        AppError::new(
-            ErrorKind::Network,
-            format!(
-                "container file listing timed out after {}ms for `{sanitized}`",
-                timeout.as_millis()
-            ),
-        )
-    })??;
+    // Prefer `ls -laL` so directory symlinks (e.g. `/var/run`, `/bin`) resolve to `d` entries;
+    // fall back to `ls -la` if `-L` produces empty stdout (e.g. directory containing only dangling
+    // symlinks or minimal `ls` without `-L`).
+    let (mut stdout_bytes, mut stderr_bytes) = run_ls("-laL").await?;
+    if stdout_bytes.is_empty() && !stderr_bytes.is_empty() {
+        let (fb_stdout, fb_stderr) = run_ls("-la").await?;
+        if !fb_stdout.is_empty() || fb_stderr.is_empty() {
+            stdout_bytes = fb_stdout;
+            stderr_bytes = fb_stderr;
+        }
+    }
 
     if stdout_bytes.is_empty() && !stderr_bytes.is_empty() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
@@ -2604,37 +2671,129 @@ where
     out
 }
 
-/// Parses POSIX / BusyBox `ls -la` directory listing lines into [`ContainerFileEntry`] records.
+fn is_iso_date_token(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_tz_offset_token(token: &str) -> bool {
+    let b = token.as_bytes();
+    if token == "Z" {
+        return true;
+    }
+    (b.len() == 5 && (b[0] == b'+' || b[0] == b'-') && b[1..5].iter().all(u8::is_ascii_digit))
+        || (b.len() == 6
+            && (b[0] == b'+' || b[0] == b'-')
+            && b[3] == b':'
+            && b[1..3].iter().all(u8::is_ascii_digit)
+            && b[4..6].iter().all(u8::is_ascii_digit))
+}
+
+fn tokenize_with_spans(line: &str) -> Vec<(usize, &str)> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        tokens.push((start, &line[start..i]));
+    }
+    tokens
+}
+
+/// Parses POSIX, GNU (`--time-style=long-iso` / `--full-time`), and BusyBox/Alpine `ls -la` /
+/// `ls -laL` directory listing lines into [`ContainerFileEntry`] records (`BUG-P1-05`).
 #[must_use]
 pub fn parse_ls_la_output(dir_path: &str, output: &str) -> Vec<ContainerFileEntry> {
     let base = dir_path.trim_end_matches('/');
-    let mut entries = Vec::new();
+    let mut entries: Vec<ContainerFileEntry> = Vec::new();
+    let mut symlink_targets: Vec<(usize, String)> = Vec::new();
 
     for line in output.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with("total ") {
             continue;
         }
-        // Standard `ls -la` columns: mode links owner group size mon day time_or_year name...
-        let parts: Vec<&str> = trimmed.split_whitespace().collect();
-        if parts.len() < 9 {
+        let tokens = tokenize_with_spans(trimmed);
+        // Minimum valid line is 8-column ISO format:
+        // mode links owner group size YYYY-MM-DD HH:MM name...
+        if tokens.len() < 8 {
             continue;
         }
-        let mode = parts[0];
+        let mode = tokens[0].1;
         let first_char = mode.chars().next().unwrap_or('-');
         if !matches!(first_char, '-' | 'd' | 'l' | 'b' | 'c' | 'p' | 's') {
             continue;
         }
-        let size_bytes = parts[4].parse::<u64>().unwrap_or(0);
-        let modified_hint = Some(format!("{} {} {}", parts[5], parts[6], parts[7]));
-        let raw_name = parts[8..].join(" ");
-        let name = if first_char == 'l' {
-            raw_name
-                .split_once(" -> ")
-                .map_or(raw_name.as_str(), |(n, _)| n)
-                .to_owned()
+
+        // Character/block device entries format size as `major, minor` (2 tokens).
+        let (size_bytes, date_idx) =
+            if matches!(first_char, 'b' | 'c') && tokens[4].1.ends_with(',') && tokens.len() >= 9 {
+                (0, 6)
+            } else {
+                (tokens[4].1.parse::<u64>().unwrap_or(0), 5)
+            };
+
+        let (modified_hint, name_idx) =
+            if date_idx + 2 < tokens.len() && is_iso_date_token(tokens[date_idx].1) {
+                // ISO date: either 2 tokens (`YYYY-MM-DD HH:MM`) or 3 tokens (`YYYY-MM-DD HH:MM:SS.nnn +0000`).
+                if date_idx + 3 < tokens.len()
+                    && tokens[date_idx + 1].1.contains(':')
+                    && is_tz_offset_token(tokens[date_idx + 2].1)
+                {
+                    (
+                        Some(format!(
+                            "{} {} {}",
+                            tokens[date_idx].1,
+                            tokens[date_idx + 1].1,
+                            tokens[date_idx + 2].1
+                        )),
+                        date_idx + 3,
+                    )
+                } else {
+                    (
+                        Some(format!("{} {}", tokens[date_idx].1, tokens[date_idx + 1].1)),
+                        date_idx + 2,
+                    )
+                }
+            } else if date_idx + 3 < tokens.len() {
+                // Standard 9-column POSIX date: `Mon DD HH:MM` or `Mon DD YYYY`.
+                (
+                    Some(format!(
+                        "{} {} {}",
+                        tokens[date_idx].1,
+                        tokens[date_idx + 1].1,
+                        tokens[date_idx + 2].1
+                    )),
+                    date_idx + 3,
+                )
+            } else {
+                continue;
+            };
+
+        // Slice directly from the first filename token byte offset so filenames containing single
+        // or multiple consecutive spaces are preserved verbatim.
+        let raw_name = &trimmed[tokens[name_idx].0..];
+        let (name, symlink_target) = if first_char == 'l' {
+            match raw_name.split_once(" -> ") {
+                Some((n, target)) => (n.to_owned(), Some(target.to_owned())),
+                None => (raw_name.to_owned(), None),
+            }
         } else {
-            raw_name
+            (raw_name.to_owned(), None)
         };
         if name == "." || name == ".." || name.is_empty() {
             continue;
@@ -2644,15 +2803,47 @@ pub fn parse_ls_la_output(dir_path: &str, output: &str) -> Vec<ContainerFileEntr
         } else {
             format!("{base}/{name}")
         };
+        let is_dir = first_char == 'd'
+            || symlink_target
+                .as_deref()
+                .is_some_and(|t| t.ends_with('/') || t == "." || t == "..");
+        let idx = entries.len();
+        if let Some(target) = symlink_target
+            && !is_dir
+        {
+            symlink_targets.push((idx, target));
+        }
         entries.push(ContainerFileEntry {
             name,
             path: full_path,
-            is_dir: first_char == 'd',
+            is_dir,
             size_bytes,
             mode: mode.to_owned(),
             modified_hint,
         });
     }
+
+    // Second pass: mark symlink entries as directories when their target matches a known sibling
+    // directory in the same listing (e.g. `active -> conf.d` or `active -> ./conf.d`).
+    if !symlink_targets.is_empty() {
+        let dir_names: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.name.clone())
+            .collect();
+        let dir_paths: HashSet<String> = entries
+            .iter()
+            .filter(|e| e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+        for (idx, target) in symlink_targets {
+            let normalized = target.trim_start_matches("./").trim_end_matches('/');
+            if dir_names.contains(normalized) || dir_paths.contains(normalized) {
+                entries[idx].is_dir = true;
+            }
+        }
+    }
+
     entries
 }
 
@@ -3343,6 +3534,268 @@ items:
                 .get_object("/api/v1/configmaps", "default", "cm-from-list-b")
                 .is_some()
         );
+        server.shutdown();
+    }
+
+    #[test]
+    fn parse_ls_la_supports_iso_8col_full_iso_spaces_and_directory_symlinks() {
+        // GNU `--time-style=long-iso` / BusyBox / Alpine 8-column ISO output + spaces + symlinks (`BUG-P1-05`).
+        let iso_sample = "\
+total 32
+drwxr-xr-x 2 root root 4096 2026-04-12 10:00 .
+drwxr-xr-x 5 root root 4096 2026-04-12 10:00 ..
+drwxr-xr-x 2 root root 4096 2026-04-12 10:01 conf.d
+-rw-r--r-- 1 root root 1024 2026-04-12 10:02 my  spaced file.conf
+lrwxrwxrwx 1 root root    6 2026-04-12 10:03 active-conf -> conf.d
+lrwxrwxrwx 1 root root    5 2026-04-12 10:04 run -> /run/
+lrwxrwxrwx 1 root root   18 2026-04-12 10:05 latest -> my  spaced file.conf
+-rw-r--r-- 1 root root  256 2026-04-12 10:06:05.123456789 +0000 full iso name.log
+crw-rw-rw- 1 root root 1, 3 2026-04-12 10:07 null
+";
+        let entries = parse_ls_la_output("/var", iso_sample);
+        assert_eq!(entries.len(), 7);
+
+        assert_eq!(entries[0].name, "conf.d");
+        assert!(entries[0].is_dir);
+        assert_eq!(
+            entries[0].modified_hint.as_deref(),
+            Some("2026-04-12 10:01")
+        );
+
+        assert_eq!(entries[1].name, "my  spaced file.conf");
+        assert_eq!(entries[1].path, "/var/my  spaced file.conf");
+        assert!(!entries[1].is_dir);
+        assert_eq!(entries[1].size_bytes, 1024);
+
+        assert_eq!(entries[2].name, "active-conf");
+        assert!(
+            entries[2].is_dir,
+            "symlink to sibling directory conf.d should be marked is_dir"
+        );
+
+        assert_eq!(entries[3].name, "run");
+        assert!(
+            entries[3].is_dir,
+            "symlink target ending with `/` should be marked is_dir"
+        );
+
+        assert_eq!(entries[4].name, "latest");
+        assert!(!entries[4].is_dir);
+
+        assert_eq!(entries[5].name, "full iso name.log");
+        assert_eq!(
+            entries[5].modified_hint.as_deref(),
+            Some("2026-04-12 10:06:05.123456789 +0000")
+        );
+
+        assert_eq!(entries[6].name, "null");
+        assert!(!entries[6].is_dir);
+
+        // POSIX 9-column output with year + spaces + dereferenced `ls -laL` directory symlink.
+        let posix_sample = "\
+total 8
+drwxr-xr-x 3 root root 4096 Jan  5  2025 run
+-rw-r--r-- 1 app  app   999 Dec 31 23:59 backup 2025.tar.gz
+";
+        let posix_entries = parse_ls_la_output("/var", posix_sample);
+        assert_eq!(posix_entries.len(), 2);
+        assert_eq!(posix_entries[0].name, "run");
+        assert!(posix_entries[0].is_dir);
+        assert_eq!(posix_entries[0].path, "/var/run");
+        assert_eq!(posix_entries[1].name, "backup 2025.tar.gz");
+        assert_eq!(posix_entries[1].size_bytes, 999);
+    }
+
+    #[tokio::test]
+    async fn apply_yaml_force_conflicts_strips_stale_resource_version() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        crate::error::ensure_rustls_provider();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Mock K8s API server that rejects PATCH carrying stale `metadata.resourceVersion` with
+        // HTTP 409 Conflict (matching real Kubernetes SSA behavior), and accepts PATCH when
+        // `resourceVersion` is stripped and `force=true` (`BUG-P2-03`).
+        let server_task = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdrs = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdrs.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_len
+                    {
+                        break;
+                    }
+                }
+                let end = header_end.unwrap_or(buf.len());
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let first_line = head.lines().next().unwrap_or_default().to_owned();
+                let body_val: Value =
+                    serde_json::from_slice(&buf[end..end + content_len]).unwrap_or(Value::Null);
+                let has_rv = body_val.pointer("/metadata/resourceVersion").is_some();
+
+                let (status, resp_body) = if has_rv {
+                    (
+                        "409 Conflict",
+                        json!({
+                            "kind": "Status",
+                            "apiVersion": "v1",
+                            "status": "Failure",
+                            "message": "Operation cannot be fulfilled: the object has been modified",
+                            "reason": "Conflict",
+                            "code": 409
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    assert!(
+                        first_line.contains("force=true"),
+                        "expected force=true in query: {first_line}"
+                    );
+                    (
+                        "200 OK",
+                        json!({
+                            "apiVersion": "v1",
+                            "kind": "ConfigMap",
+                            "metadata": {
+                                "name": "app-cfg",
+                                "namespace": "default",
+                                "resourceVersion": "99"
+                            },
+                            "data": { "k": "mine" }
+                        })
+                        .to_string(),
+                    )
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let cfg = kube::Config::new(format!("http://{addr}").parse().unwrap());
+        let client = Client::try_from(cfg).unwrap();
+        let discovery = DiscoveryCache::new();
+
+        let yaml_with_stale_rv = r#"
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-cfg
+  namespace: default
+  resourceVersion: "42"
+  managedFields:
+    - manager: kubectl
+data:
+  k: mine
+"#;
+
+        // Without force_conflicts, stale resourceVersion triggers 409 Conflict.
+        let err = apply_yaml(&client, &discovery, yaml_with_stale_rv, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind, ErrorKind::Conflict);
+
+        // With force_conflicts = true, metadata.resourceVersion is stripped so forced SSA succeeds.
+        let outcome = apply_yaml(&client, &discovery, yaml_with_stale_rv, false, true)
+            .await
+            .unwrap();
+        assert_eq!(outcome.applied_objects, vec!["ConfigMap default/app-cfg"]);
+
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn patch_secret_data_raw_preserves_binary_p12_and_gzip_payloads() {
+        use crate::codec::base64_decode;
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+        let discovery = DiscoveryCache::new();
+        discovery.refresh(&client).await.unwrap();
+
+        let p12_bytes: &[u8] = &[0x30, 0x82, 0x05, 0xA1, 0xFF, 0xFE, 0x00, 0x11];
+        let gzip_bytes: &[u8] = &[0x1F, 0x8B, 0x08, 0x00, 0xCA, 0xFE, 0xBA, 0xBE];
+        let p12_b64 = base64_encode(p12_bytes);
+        let gzip_b64 = base64_encode(gzip_bytes);
+
+        server.upsert_object(
+            "/api/v1/secrets",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Secret",
+                "metadata": { "name": "bin-secret", "namespace": "default" },
+                "data": {
+                    "keystore.p12": p12_b64,
+                    "password": base64_encode(b"old-pass")
+                }
+            }),
+        );
+
+        let key = ObjectKey {
+            cluster_id: clustivo_types::ClusterId::from("test"),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                ..ResourceKindRef::default()
+            },
+            namespace: Some("default".to_owned()),
+            name: "bin-secret".to_owned(),
+            uid: clustivo_types::ResourceUid::default(),
+        };
+
+        let mut updates = BTreeMap::new();
+        updates.insert("archive.gz".to_owned(), gzip_b64.clone());
+        updates.insert("password".to_owned(), base64_encode(b"new-pass"));
+
+        let entries = patch_secret_data_raw(&client, &discovery, &key, &updates, &[])
+            .await
+            .unwrap();
+
+        let ks = entries.iter().find(|e| e.key == "keystore.p12").unwrap();
+        assert!(ks.is_binary);
+        assert_eq!(ks.utf8_text, None);
+        assert_eq!(base64_decode(&ks.raw_base64).unwrap(), p12_bytes);
+
+        let gz = entries.iter().find(|e| e.key == "archive.gz").unwrap();
+        assert!(gz.is_binary);
+        assert_eq!(gz.utf8_text, None);
+        assert_eq!(base64_decode(&gz.raw_base64).unwrap(), gzip_bytes);
+
+        let pw = entries.iter().find(|e| e.key == "password").unwrap();
+        assert!(!pw.is_binary);
+        assert_eq!(pw.utf8_text.as_deref(), Some("new-pass"));
+
         server.shutdown();
     }
 }

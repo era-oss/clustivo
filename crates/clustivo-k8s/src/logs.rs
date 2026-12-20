@@ -1159,19 +1159,21 @@ async fn resolve_workload_selector(
     kind: &str,
     name: &str,
 ) -> Result<String, AppError> {
-    let (group, version, plural) = match kind.to_ascii_lowercase().as_str() {
-        "deployment" | "deployments" => ("apps", "v1", "deployments"),
-        "statefulset" | "statefulsets" => ("apps", "v1", "statefulsets"),
-        "daemonset" | "daemonsets" => ("apps", "v1", "daemonsets"),
-        "replicaset" | "replicasets" => ("apps", "v1", "replicasets"),
-        "job" | "jobs" => ("batch", "v1", "jobs"),
-        "service" | "services" => ("", "v1", "services"),
-        _ => ("apps", "v1", "deployments"),
+    let kind_lower = kind.to_ascii_lowercase();
+    let (group, version, plural, canonical_kind) = match kind_lower.as_str() {
+        "deployment" | "deployments" => ("apps", "v1", "deployments", "Deployment"),
+        "statefulset" | "statefulsets" => ("apps", "v1", "statefulsets", "StatefulSet"),
+        "daemonset" | "daemonsets" => ("apps", "v1", "daemonsets", "DaemonSet"),
+        "replicaset" | "replicasets" => ("apps", "v1", "replicasets", "ReplicaSet"),
+        "job" | "jobs" => ("batch", "v1", "jobs", "Job"),
+        "cronjob" | "cronjobs" => ("batch", "v1", "cronjobs", "CronJob"),
+        "service" | "services" => ("", "v1", "services", "Service"),
+        _ => ("apps", "v1", "deployments", kind),
     };
     let kind_ref = ResourceKindRef {
         group: group.to_owned(),
         version: version.to_owned(),
-        kind: kind.to_owned(),
+        kind: canonical_kind.to_owned(),
         plural: plural.to_owned(),
         namespaced: true,
         ..ResourceKindRef::default()
@@ -1182,6 +1184,31 @@ async fn resolve_workload_selector(
         .get(name)
         .await
         .map_err(|err| map_kube_error(&format!("get workload {namespace}/{kind}/{name}"), &err))?;
+
+    if matches!(kind_lower.as_str(), "cronjob" | "cronjobs") {
+        if let Some(labels) = obj
+            .data
+            .pointer("/spec/jobTemplate/spec/template/metadata/labels")
+            .and_then(serde_json::Value::as_object)
+        {
+            let mut parts: Vec<String> = labels
+                .iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
+                .collect();
+            parts.sort();
+            if !parts.is_empty() {
+                return Ok(parts.join(","));
+            }
+        }
+        return resolve_cronjob_owned_jobs_selector(
+            client,
+            discovery,
+            namespace,
+            name,
+            obj.metadata.uid.as_deref(),
+        )
+        .await;
+    }
 
     let match_labels = obj
         .data
@@ -1194,16 +1221,105 @@ async fn resolve_workload_selector(
             "workload {kind}/{name} has no selector.matchLabels"
         )));
     };
-    let parts: Vec<String> = labels
+    let mut parts: Vec<String> = labels
         .iter()
         .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
         .collect();
+    parts.sort();
     if parts.is_empty() {
         return Err(AppError::validation(format!(
             "workload {kind}/{name} selector produced no label predicates"
         )));
     }
     Ok(parts.join(","))
+}
+
+async fn resolve_cronjob_owned_jobs_selector(
+    client: &Client,
+    discovery: &DiscoveryCache,
+    namespace: &str,
+    cronjob_name: &str,
+    cronjob_uid: Option<&str>,
+) -> Result<String, AppError> {
+    let jobs_kind = ResourceKindRef {
+        group: "batch".to_owned(),
+        version: "v1".to_owned(),
+        kind: "Job".to_owned(),
+        plural: "jobs".to_owned(),
+        namespaced: true,
+        ..ResourceKindRef::default()
+    };
+    let (ar, _) = discovery.api_resource_for(&jobs_kind);
+    let jobs_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), namespace, &ar);
+    let list = jobs_api.list(&ListParams::default()).await.map_err(|err| {
+        map_kube_error(
+            &format!("list jobs owned by CronJob {namespace}/{cronjob_name}"),
+            &err,
+        )
+    })?;
+
+    let mut owned: Vec<DynamicObject> = list
+        .items
+        .into_iter()
+        .filter(|job| {
+            job.metadata.owner_references.as_ref().is_some_and(|refs| {
+                refs.iter().any(|r| {
+                    r.kind == "CronJob"
+                        && match cronjob_uid.filter(|u| !u.is_empty()) {
+                            Some(uid) => r.uid == uid,
+                            None => r.name == cronjob_name,
+                        }
+                })
+            })
+        })
+        .collect();
+
+    if owned.is_empty() {
+        return Err(AppError::validation(format!(
+            "CronJob {cronjob_name} has no jobTemplate pod labels or owned Jobs"
+        )));
+    }
+
+    // Sort newest-first so we prioritize the most recent runs.
+    owned.sort_by(|a, b| {
+        let ts_a = a.metadata.creation_timestamp.as_ref().map(|t| t.0);
+        let ts_b = b.metadata.creation_timestamp.as_ref().map(|t| t.0);
+        ts_b.cmp(&ts_a)
+            .then_with(|| b.metadata.name.cmp(&a.metadata.name))
+    });
+
+    if owned.len() == 1
+        && let Some(labels) = owned[0]
+            .data
+            .pointer("/spec/selector/matchLabels")
+            .and_then(serde_json::Value::as_object)
+    {
+        let mut parts: Vec<String> = labels
+            .iter()
+            .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
+            .collect();
+        parts.sort();
+        if !parts.is_empty() {
+            return Ok(parts.join(","));
+        }
+    }
+
+    let job_names: Vec<String> = owned
+        .into_iter()
+        .filter_map(|job| job.metadata.name)
+        .filter(|n| !n.is_empty())
+        .take(16)
+        .collect();
+    if job_names.is_empty() {
+        return Err(AppError::validation(format!(
+            "CronJob {cronjob_name} owned Jobs have no metadata.name"
+        )));
+    }
+    if job_names.len() == 1 {
+        Ok(format!("job-name={}", job_names[0]))
+    } else {
+        Ok(format!("job-name in ({})", job_names.join(",")))
+    }
 }
 
 fn expand_pod_list_targets(
@@ -1352,7 +1468,7 @@ pub fn parse_log_line(
         pod_name: pod_name.to_owned(),
         container_name: container_name.to_owned(),
         pod_color_index,
-        raw_text: raw.to_owned(),
+        raw_text: body.to_owned(),
         plain_text,
         severity,
         is_json,
@@ -1446,10 +1562,150 @@ mod tests {
         assert!(line.is_json);
         assert_eq!(line.severity, LogSeverity::Error);
         assert_eq!(line.plain_text, r#"{"level":"error","msg":"db timeout"}"#);
+        // `BUG-P2-01`: `raw_text` must contain only the timestamp-stripped body (retaining ANSI
+        // escapes) so downstream ANSI re-parsing never re-injects timestamps into `plain_text`.
+        assert_eq!(
+            line.raw_text,
+            "\x1b[31m{\"level\":\"error\",\"msg\":\"db timeout\"}\x1b[0m"
+        );
+        assert!(!line.raw_text.contains("2025-05-01T12:00:00.123456Z"));
 
         let warn = parse_log_line(2, "api-0", "app", 0, "WARN cache miss on key=foo", false);
         assert!(!warn.is_json);
         assert_eq!(warn.severity, LogSeverity::Warn);
+        assert_eq!(warn.raw_text, "WARN cache miss on key=foo");
+    }
+
+    #[tokio::test]
+    async fn resolve_workload_selector_supports_cronjob_template_labels_and_owned_jobs_fallback() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+        let discovery = DiscoveryCache::new();
+        discovery.refresh(&client).await.unwrap();
+
+        // Case 1: CronJob with spec.jobTemplate.spec.template.metadata.labels.
+        server.upsert_object(
+            "/apis/batch/v1/cronjobs",
+            serde_json::json!({
+                "apiVersion": "batch/v1",
+                "kind": "CronJob",
+                "metadata": {
+                    "name": "nightly-report",
+                    "namespace": "default",
+                    "uid": "uid-cj-labeled"
+                },
+                "spec": {
+                    "schedule": "0 3 * * *",
+                    "jobTemplate": {
+                        "spec": {
+                            "template": {
+                                "metadata": {
+                                    "labels": {
+                                        "app": "nightly-report",
+                                        "tier": "batch"
+                                    }
+                                },
+                                "spec": {
+                                    "containers": [{ "name": "worker", "image": "busybox" }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+
+        let sel =
+            resolve_workload_selector(&client, &discovery, "default", "CronJob", "nightly-report")
+                .await
+                .unwrap();
+        assert_eq!(sel, "app=nightly-report,tier=batch");
+
+        // Case 2: CronJob without template labels falls back to Jobs owned by the CronJob.
+        server.upsert_object(
+            "/apis/batch/v1/cronjobs",
+            serde_json::json!({
+                "apiVersion": "batch/v1",
+                "kind": "CronJob",
+                "metadata": {
+                    "name": "unlabeled-cleanup",
+                    "namespace": "default",
+                    "uid": "uid-cj-unlabeled"
+                },
+                "spec": {
+                    "schedule": "*/5 * * * *",
+                    "jobTemplate": {
+                        "spec": {
+                            "template": {
+                                "spec": {
+                                    "containers": [{ "name": "cleanup", "image": "busybox" }]
+                                }
+                            }
+                        }
+                    }
+                }
+            }),
+        );
+        server.upsert_object(
+            "/apis/batch/v1/jobs",
+            serde_json::json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "unlabeled-cleanup-28501",
+                    "namespace": "default",
+                    "creationTimestamp": "2026-04-10T01:00:00Z",
+                    "ownerReferences": [{
+                        "apiVersion": "batch/v1",
+                        "kind": "CronJob",
+                        "name": "unlabeled-cleanup",
+                        "uid": "uid-cj-unlabeled"
+                    }]
+                },
+                "spec": {
+                    "selector": { "matchLabels": { "job-name": "unlabeled-cleanup-28501" } }
+                }
+            }),
+        );
+        server.upsert_object(
+            "/apis/batch/v1/jobs",
+            serde_json::json!({
+                "apiVersion": "batch/v1",
+                "kind": "Job",
+                "metadata": {
+                    "name": "unlabeled-cleanup-28502",
+                    "namespace": "default",
+                    "creationTimestamp": "2026-04-10T02:00:00Z",
+                    "ownerReferences": [{
+                        "apiVersion": "batch/v1",
+                        "kind": "CronJob",
+                        "name": "unlabeled-cleanup",
+                        "uid": "uid-cj-unlabeled"
+                    }]
+                },
+                "spec": {
+                    "selector": { "matchLabels": { "job-name": "unlabeled-cleanup-28502" } }
+                }
+            }),
+        );
+
+        let fallback_sel = resolve_workload_selector(
+            &client,
+            &discovery,
+            "default",
+            "cronjobs",
+            "unlabeled-cleanup",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fallback_sel,
+            "job-name in (unlabeled-cleanup-28502,unlabeled-cleanup-28501)"
+        );
+
+        server.shutdown();
     }
 
     #[test]

@@ -36,6 +36,61 @@ pub fn inspect_federation(snapshot: &ClusterSnapshot, now_ms: i64) -> Federation
         }
     }
 
+    // Pre-index confirmed applied cluster counts from Karmada ResourceBindings /
+    // ClusterResourceBindings keyed by (Option<ns>, policy_name) so PropagationPolicies
+    // reflect real ResourceBinding readiness instead of assuming 100% ready.
+    let mut karmada_policy_confirmed_ready: std::collections::HashMap<
+        (Option<String>, String),
+        u32,
+    > = std::collections::HashMap::new();
+    for rec in all_resources(snapshot) {
+        let group = rec.key.kind.group.to_ascii_lowercase();
+        let kind = rec.key.kind.kind.as_str();
+        if !group.ends_with("karmada.io")
+            || !matches!(kind, "ResourceBinding" | "ClusterResourceBinding")
+        {
+            continue;
+        }
+        let applied_cnt = rec
+            .summary_json
+            .as_ref()
+            .and_then(|v| json_at(v, &["status", "aggregatedStatus"]))
+            .and_then(Value::as_array)
+            .map_or(0u32, |agg| {
+                agg.iter()
+                    .filter(|s| s.get("applied").and_then(Value::as_bool).unwrap_or(false))
+                    .count() as u32
+            });
+        if applied_cnt == 0 {
+            continue;
+        }
+        if let Some(pp_name) = rec
+            .labels
+            .get("propagationpolicy.karmada.io/name")
+            .or_else(|| rec.annotations.get("propagationpolicy.karmada.io/name"))
+            .filter(|s| !s.is_empty())
+        {
+            let entry = karmada_policy_confirmed_ready
+                .entry((rec.key.namespace.clone(), pp_name.clone()))
+                .or_insert(0);
+            *entry = (*entry).max(applied_cnt);
+        }
+        if let Some(cpp_name) = rec
+            .labels
+            .get("clusterpropagationpolicy.karmada.io/name")
+            .or_else(|| {
+                rec.annotations
+                    .get("clusterpropagationpolicy.karmada.io/name")
+            })
+            .filter(|s| !s.is_empty())
+        {
+            let entry = karmada_policy_confirmed_ready
+                .entry((None, cpp_name.clone()))
+                .or_insert(0);
+            *entry = (*entry).max(applied_cnt);
+        }
+    }
+
     for rec in all_resources(snapshot) {
         let group = rec.key.kind.group.to_ascii_lowercase();
         let kind = rec.key.kind.kind.as_str();
@@ -48,7 +103,20 @@ pub fn inspect_federation(snapshot: &ClusterSnapshot, now_ms: i64) -> Federation
                 "PropagationPolicy"
                 | "ClusterPropagationPolicy"
                 | "ResourceBinding"
-                | "ClusterResourceBinding" => bindings.push(parse_karmada_binding(rec)),
+                | "ClusterResourceBinding" => {
+                    let confirmed = if kind == "PropagationPolicy" {
+                        karmada_policy_confirmed_ready
+                            .get(&(rec.key.namespace.clone(), rec.key.name.clone()))
+                            .copied()
+                    } else if kind == "ClusterPropagationPolicy" {
+                        karmada_policy_confirmed_ready
+                            .get(&(None, rec.key.name.clone()))
+                            .copied()
+                    } else {
+                        None
+                    };
+                    bindings.push(parse_karmada_binding(rec, confirmed));
+                }
                 _ => {}
             }
         }
@@ -142,7 +210,10 @@ fn parse_karmada_member(rec: &ResourceRecord) -> FederatedMemberCluster {
     }
 }
 
-fn parse_karmada_binding(rec: &ResourceRecord) -> FederationBindingRow {
+fn parse_karmada_binding(
+    rec: &ResourceRecord,
+    confirmed_policy_ready: Option<u32>,
+) -> FederationBindingRow {
     let j = rec.summary_json.as_ref();
     let kind = rec.key.kind.kind.as_str();
     let mut placed_clusters: Vec<String> = Vec::new();
@@ -172,6 +243,11 @@ fn parse_karmada_binding(rec: &ResourceRecord) -> FederationBindingRow {
     placed_clusters.dedup();
 
     let desired_clusters = u32::try_from(placed_clusters.len()).unwrap_or(u32::MAX);
+    let is_policy = matches!(kind, "PropagationPolicy" | "ClusterPropagationPolicy");
+    let has_aggregated_status = j
+        .and_then(|v| json_at(v, &["status", "aggregatedStatus"]))
+        .and_then(Value::as_array)
+        .is_some();
     let ready_clusters = if let Some(agg) = j
         .and_then(|v| json_at(v, &["status", "aggregatedStatus"]))
         .and_then(Value::as_array)
@@ -179,9 +255,15 @@ fn parse_karmada_binding(rec: &ResourceRecord) -> FederationBindingRow {
         agg.iter()
             .filter(|s| s.get("applied").and_then(Value::as_bool).unwrap_or(false))
             .count() as u32
-    } else if condition_status_true(j, "Scheduled") == Some(true)
-        || matches!(kind, "PropagationPolicy" | "ClusterPropagationPolicy")
-    {
+    } else if is_policy {
+        confirmed_policy_ready.map_or(0, |c| {
+            if desired_clusters > 0 {
+                c.min(desired_clusters)
+            } else {
+                c
+            }
+        })
+    } else if condition_status_true(j, "Scheduled") == Some(true) {
         desired_clusters
     } else {
         0
@@ -205,12 +287,28 @@ fn parse_karmada_binding(rec: &ResourceRecord) -> FederationBindingRow {
         })
         .unwrap_or_else(|| format!("{kind}/{}", rec.key.name));
 
-    let health = if desired_clusters > 0 && ready_clusters >= desired_clusters {
-        HealthLevel::Healthy
-    } else if desired_clusters == 0 {
-        HealthLevel::Pending
+    let (health, status_summary) = if is_policy
+        && !has_aggregated_status
+        && confirmed_policy_ready.is_none()
+    {
+        (
+            HealthLevel::Pending,
+            format!(
+                "Policy defined ({desired_clusters} target cluster(s); awaiting ResourceBinding)"
+            ),
+        )
     } else {
-        HealthLevel::Warning
+        let h = if desired_clusters > 0 && ready_clusters >= desired_clusters {
+            HealthLevel::Healthy
+        } else if desired_clusters == 0 {
+            HealthLevel::Pending
+        } else {
+            HealthLevel::Warning
+        };
+        (
+            h,
+            format!("{ready_clusters}/{desired_clusters} clusters applied"),
+        )
     };
 
     FederationBindingRow {
@@ -222,7 +320,7 @@ fn parse_karmada_binding(rec: &ResourceRecord) -> FederationBindingRow {
         ready_clusters,
         desired_clusters,
         health,
-        status_summary: format!("{ready_clusters}/{desired_clusters} clusters applied"),
+        status_summary,
     }
 }
 
@@ -337,20 +435,28 @@ fn parse_fleet_member(rec: &ResourceRecord) -> FederatedMemberCluster {
     let ready =
         condition_status_true(j, "Ready").unwrap_or_else(|| rec.health == HealthLevel::Healthy);
     let k8s_version = j
-        .and_then(|v| json_str(v, &["status", "agent", "lastSeen"]))
-        .map(|_| String::new())
+        .and_then(|v| {
+            json_str(v, &["status", "agent", "kubernetesVersion"])
+                .or_else(|| json_str(v, &["status", "kubernetesVersion"]))
+        })
         .filter(|s| !s.is_empty())
-        .or_else(|| {
-            j.and_then(|v| json_str(v, &["status", "display", "state"]))
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        });
+        .map(str::to_owned);
+    let display_state = j
+        .and_then(|v| json_str(v, &["status", "display", "state"]))
+        .filter(|s| !s.is_empty());
     let ready_bundles = j
         .and_then(|v| json_i64(v, &["status", "summary", "ready"]))
         .unwrap_or(0);
     let desired_bundles = j
         .and_then(|v| json_i64(v, &["status", "summary", "desiredReady"]))
         .unwrap_or(0);
+
+    let summary = match display_state {
+        Some(state) => {
+            format!("Fleet cluster ({state}): {ready_bundles}/{desired_bundles} bundles ready")
+        }
+        None => format!("Fleet cluster: {ready_bundles}/{desired_bundles} bundles ready"),
+    };
 
     FederatedMemberCluster {
         controller: FederationControllerKind::RancherFleet,
@@ -364,7 +470,7 @@ fn parse_fleet_member(rec: &ResourceRecord) -> FederatedMemberCluster {
         },
         sync_mode: Some("Pull".to_owned()),
         k8s_version,
-        summary: format!("Fleet cluster: {ready_bundles}/{desired_bundles} bundles ready"),
+        summary,
     }
 }
 
@@ -441,21 +547,23 @@ fn parse_fleet_binding(rec: &ResourceRecord) -> FederationBindingRow {
     }
 }
 
-/// Strips embedded `user:password@` credentials from any `scheme://user:pass@host/...` URL so
-/// GitRepo secrets never leak into UI rows, exports, or diagnostics (`F-23.9`).
+/// Strips embedded `user:password@` credentials and URL query/fragment tokens
+/// (`?private_token=...`, `#...`) from any `scheme://...` URL so GitRepo secrets never leak
+/// into UI rows, exports, or diagnostics (`F-23.9`).
 fn strip_url_credentials(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(scheme_end) = trimmed.find("://") {
-        let scheme_part = &trimmed[..scheme_end + 3];
-        let rest = &trimmed[scheme_end + 3..];
-        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some(scheme_end) = without_query.find("://") {
+        let scheme_part = &without_query[..scheme_end + 3];
+        let rest = &without_query[scheme_end + 3..];
+        let auth_end = rest.find('/').unwrap_or(rest.len());
         let authority = &rest[..auth_end];
-        let tail = &rest[auth_end..];
+        let path_tail = &rest[auth_end..];
         if let Some((_, host_part)) = authority.rsplit_once('@') {
-            return format!("{scheme_part}{host_part}{tail}");
+            return format!("{scheme_part}{host_part}{path_tail}");
         }
     }
-    trimmed.to_owned()
+    without_query.to_owned()
 }
 
 fn condition_status_true(root: Option<&Value>, cond_type: &str) -> Option<bool> {

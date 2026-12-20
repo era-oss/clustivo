@@ -26,25 +26,89 @@ pub fn lint_helm_template_sources(
 
     for (path, content) in files {
         let mut current_api_version: Option<(u32, String)> = None;
+        let mut in_comment_line: Option<u32> = None;
+        let mut open_depth: usize = 0;
+        let mut first_open_line: Option<u32> = None;
 
         for (idx, line) in content.lines().enumerate() {
             let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            let started_in_comment = in_comment_line.is_some();
 
-            // TPL-001: Unbalanced `{{` / `}}` delimiters on a line (ignoring multi-line comments
-            // only if the file balances globally; check both per-line imbalance & unclosed).
-            let open_cnt = line.matches("{{").count();
-            let close_cnt = line.matches("}}").count();
-            if open_cnt != close_cnt {
-                diags.push(TemplateDiagnostic {
-                    rule_id: "TPL-001".to_owned(),
-                    severity: SanitizerSeverity::Error,
-                    file_path: path.clone(),
-                    line_no: Some(line_no),
-                    message: format!(
-                        "Unbalanced Helm template delimiters ({open_cnt} '{{{{' vs {close_cnt} '}}}}')."
-                    ),
-                    remediation: "Ensure every '{{' has a matching '}}' delimiter.".to_owned(),
-                });
+            // TPL-001: Track `{{` / `}}` delimiter depth across lines, handling multi-line
+            // `{{/* ... */}}` / `{{- /* ... */ -}}` comments cleanly.
+            let bytes = line.as_bytes();
+            let mut pos = 0usize;
+            while pos < bytes.len() {
+                if in_comment_line.is_some() {
+                    if bytes[pos..].starts_with(b"*/") {
+                        let mut k = pos + 2;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'-' {
+                            k += 1;
+                            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                                k += 1;
+                            }
+                        }
+                        if k + 1 < bytes.len() && bytes[k] == b'}' && bytes[k + 1] == b'}' {
+                            in_comment_line = None;
+                            pos = k + 2;
+                            continue;
+                        }
+                    }
+                    pos += 1;
+                    continue;
+                }
+
+                if pos + 1 < bytes.len() && bytes[pos] == b'{' && bytes[pos + 1] == b'{' {
+                    let mut k = pos + 2;
+                    if k < bytes.len() && bytes[k] == b'-' {
+                        k += 1;
+                    }
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k + 1 < bytes.len() && bytes[k] == b'/' && bytes[k + 1] == b'*' {
+                        in_comment_line = Some(line_no);
+                        pos = k + 2;
+                        continue;
+                    }
+                    open_depth = open_depth.saturating_add(1);
+                    if first_open_line.is_none() {
+                        first_open_line = Some(line_no);
+                    }
+                    pos += 2;
+                    continue;
+                }
+
+                if pos + 1 < bytes.len() && bytes[pos] == b'}' && bytes[pos + 1] == b'}' {
+                    if open_depth == 0 {
+                        diags.push(TemplateDiagnostic {
+                            rule_id: "TPL-001".to_owned(),
+                            severity: SanitizerSeverity::Error,
+                            file_path: path.clone(),
+                            line_no: Some(line_no),
+                            message: "Stray closing '}}' Helm template delimiter without a matching '{{'.".to_owned(),
+                            remediation: "Ensure every '{{' has a matching '}}' delimiter."
+                                .to_owned(),
+                        });
+                    } else {
+                        open_depth -= 1;
+                        if open_depth == 0 {
+                            first_open_line = None;
+                        }
+                    }
+                    pos += 2;
+                    continue;
+                }
+
+                pos += 1;
+            }
+
+            // Skip TPL-002 / TPL-003 on lines strictly inside a multi-line Helm comment block.
+            if started_in_comment && in_comment_line.is_some() {
+                continue;
             }
 
             // TPL-002: `toYaml` without `indent` or `nindent`
@@ -87,6 +151,30 @@ pub fn lint_helm_template_sources(
                     );
                 }
             }
+        }
+
+        if let Some(comment_line) = in_comment_line {
+            diags.push(TemplateDiagnostic {
+                rule_id: "TPL-001".to_owned(),
+                severity: SanitizerSeverity::Error,
+                file_path: path.clone(),
+                line_no: Some(comment_line),
+                message: "Unclosed Helm template comment block '{{/*' reached end of file."
+                    .to_owned(),
+                remediation: "Close every '{{/*' comment block with a matching '*/}}'.".to_owned(),
+            });
+        }
+        if open_depth > 0 {
+            diags.push(TemplateDiagnostic {
+                rule_id: "TPL-001".to_owned(),
+                severity: SanitizerSeverity::Error,
+                file_path: path.clone(),
+                line_no: first_open_line,
+                message: format!(
+                    "Unclosed Helm template delimiter ({open_depth} unmatched '{{{{') reached end of file."
+                ),
+                remediation: "Ensure every '{{' has a matching '}}' delimiter.".to_owned(),
+            });
         }
     }
 

@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use clustivo_types::{
     AttackPathChain, AttackPathReport, AttackPathRiskTag, CloudIamReport, ClusterSnapshot,
-    ObjectKey, RbacSubjectKind, RbacSubjectTree, ReachabilityMatrix, ResourceRecord,
-    RuntimeSecurityAlert, SecurityReportSummary, SecuritySeverity, TopologyGraph,
+    ObjectKey, RbacSubjectKind, RbacSubjectTree, ReachabilityMatrix, ReachabilityVerdict,
+    ResourceRecord, RuntimeSecurityAlert, SecurityReportSummary, SecuritySeverity, TopologyGraph,
 };
 use serde_json::Value;
 
@@ -65,13 +65,47 @@ pub fn analyze_attack_paths(
 pub fn analyze_attack_paths_with_runtime(
     snapshot: &ClusterSnapshot,
     topology: &TopologyGraph,
-    _reachability: &ReachabilityMatrix,
+    reachability: &ReachabilityMatrix,
     rbac: &RbacSubjectTree,
     cloud_iam: &CloudIamReport,
     security: &[SecurityReportSummary],
     runtime_alerts: &[RuntimeSecurityAlert],
     now_ms: i64,
 ) -> AttackPathReport {
+    analyze_attack_paths_with_scope(
+        snapshot,
+        topology,
+        reachability,
+        rbac,
+        cloud_iam,
+        security,
+        runtime_alerts,
+        None,
+        now_ms,
+    )
+}
+
+/// Composes `TopologyGraph`, `ReachabilityMatrix`, `RbacSubjectTree`, `CloudIamReport`,
+/// `SecurityReportSummary`, and active [`RuntimeSecurityAlert`]s into ranked multi-hop
+/// toxic-combination chains, optionally scoped to a single `namespace` (`F-20.4`, `F-23.8`).
+///
+/// When `reachability` contains allowed workload-to-workload cells (`Allow` or `Partial`),
+/// publicly reachable workloads also propagate lateral-movement hop chains to reachable
+/// internal workloads carrying high-impact compromise or privilege risks.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_attack_paths_with_scope(
+    snapshot: &ClusterSnapshot,
+    topology: &TopologyGraph,
+    reachability: &ReachabilityMatrix,
+    rbac: &RbacSubjectTree,
+    cloud_iam: &CloudIamReport,
+    security: &[SecurityReportSummary],
+    runtime_alerts: &[RuntimeSecurityAlert],
+    namespace: Option<&str>,
+    now_ms: i64,
+) -> AttackPathReport {
+    let scoped_ns = namespace.map(str::trim).filter(|s| !s.is_empty());
     let mut tags_map: BTreeMap<String, HashSet<AttackPathRiskTag>> = BTreeMap::new();
 
     // Index all resources by canonical key and by (kind, ns, name).
@@ -440,6 +474,17 @@ pub fn analyze_attack_paths_with_runtime(
         }
     }
 
+    // 5b. Lateral-movement reachability propagation using `ReachabilityMatrix`:
+    // Allowed (`Allow` / `Partial`) workload-to-workload edges extend public exposure from
+    // internet-facing entry workloads to reachable internal workloads.
+    let lateral_hops = compute_lateral_reachability_hops(
+        snapshot,
+        reachability,
+        &by_canon,
+        &upstream_hops,
+        &controller_child_pods,
+    );
+
     let mut chains: Vec<AttackPathChain> = Vec::new();
     let mut seen_chain_ids: HashSet<String> = HashSet::new();
 
@@ -447,6 +492,11 @@ pub fn analyze_attack_paths_with_runtime(
         for rec in resources_of_kind(snapshot, kind) {
             let ck = canonical_attack_object_key(&rec.key);
             let ns = rec_ns(rec);
+            if let Some(req_ns) = scoped_ns
+                && ns != req_ns
+            {
+                continue;
+            }
 
             let child_pods = controller_child_pods
                 .get(&ck)
@@ -541,6 +591,17 @@ pub fn analyze_attack_paths_with_runtime(
             } else {
                 0
             };
+
+            // Lateral movement from an exposed peer via ReachabilityMatrix (`F-20.4`):
+            // only elevate internal workloads carrying a concrete compromise/privilege risk so
+            // benign workloads without NetworkPolicies are not flagged as false positives.
+            if entry_hops.is_none()
+                && !tags.is_empty()
+                && let Some(lat) = lateral_hops.get(&ck)
+            {
+                entry_hops = Some(lat.clone());
+                tags.insert(AttackPathRiskTag::PublicEntrypoint);
+            }
 
             // NoEgressNetPol
             let has_egress_policy = egress_restricted_workloads.contains(&ck)
@@ -647,6 +708,16 @@ pub fn analyze_attack_paths_with_runtime(
     chains.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
     chains.truncate(MAX_ATTACK_PATH_CHAINS);
 
+    if let Some(req_ns) = scoped_ns {
+        let chain_hop_keys: HashSet<String> = chains
+            .iter()
+            .flat_map(|c| c.hops.iter().map(canonical_attack_object_key))
+            .collect();
+        tags_map.retain(|k, _| {
+            chain_hop_keys.contains(k) || k.split('/').nth(1).is_some_and(|ns| ns == req_ns)
+        });
+    }
+
     let tags_by_object: BTreeMap<String, Vec<AttackPathRiskTag>> = tags_map
         .into_iter()
         .map(|(k, set)| (k, order_risk_tags(&set)))
@@ -658,6 +729,125 @@ pub fn analyze_attack_paths_with_runtime(
         tags_by_object,
         scanned_at_epoch_ms: now_ms,
     }
+}
+
+fn compute_lateral_reachability_hops(
+    snapshot: &ClusterSnapshot,
+    reachability: &ReachabilityMatrix,
+    by_canon: &HashMap<String, &ResourceRecord>,
+    upstream_hops: &HashMap<String, Vec<ObjectKey>>,
+    controller_child_pods: &HashMap<String, Vec<&ResourceRecord>>,
+) -> HashMap<String, Vec<ObjectKey>> {
+    if reachability.workloads.is_empty() || reachability.cells.is_empty() {
+        return HashMap::new();
+    }
+    let reach_ns = reachability.namespace.as_str();
+    if reach_ns.is_empty() {
+        return HashMap::new();
+    }
+
+    // Resolve each workload name in `reachability.workloads` to its canonical key inside `reach_ns`.
+    let mut workload_idx_to_ck: Vec<Option<String>> = vec![None; reachability.workloads.len()];
+    let mut name_to_idx: HashMap<&str, usize> = HashMap::new();
+    for (idx, name) in reachability.workloads.iter().enumerate() {
+        name_to_idx.insert(name.as_str(), idx);
+    }
+    for kind in ["Deployment", "StatefulSet", "DaemonSet", "Job", "Pod"] {
+        for rec in resources_of_kind(snapshot, kind) {
+            if rec.key.namespace.as_deref() != Some(reach_ns) {
+                continue;
+            }
+            if let Some(&idx) = name_to_idx.get(rec.key.name.as_str())
+                && workload_idx_to_ck[idx].is_none()
+            {
+                workload_idx_to_ck[idx] = Some(canonical_attack_object_key(&rec.key));
+            }
+        }
+    }
+
+    // Build directed adjacency for allowed (`Allow` / `Partial`) peer-to-peer traffic.
+    let mut reach_adj: HashMap<String, Vec<String>> = HashMap::new();
+    for cell in &reachability.cells {
+        if cell.src_idx == cell.dst_idx
+            || !matches!(
+                cell.verdict,
+                ReachabilityVerdict::Allow | ReachabilityVerdict::Partial
+            )
+        {
+            continue;
+        }
+        if let (Some(Some(src_ck)), Some(Some(dst_ck))) = (
+            workload_idx_to_ck.get(cell.src_idx),
+            workload_idx_to_ck.get(cell.dst_idx),
+        ) {
+            reach_adj
+                .entry(src_ck.clone())
+                .or_default()
+                .push(dst_ck.clone());
+        }
+    }
+    if reach_adj.is_empty() {
+        return HashMap::new();
+    }
+
+    // Seed bounded BFS (up to 2 lateral hops) from workloads already reachable from a public entrypoint.
+    let mut lateral_hops: HashMap<String, Vec<ObjectKey>> = HashMap::new();
+    let mut visited_depth: HashMap<String, usize> = HashMap::new();
+    let mut queue: VecDeque<(String, Vec<ObjectKey>, usize)> = VecDeque::new();
+
+    for ck in workload_idx_to_ck.into_iter().flatten() {
+        let direct_path = upstream_hops.get(&ck).cloned().or_else(|| {
+            controller_child_pods.get(&ck).and_then(|pods| {
+                pods.iter().find_map(|p| {
+                    upstream_hops
+                        .get(&canonical_attack_object_key(&p.key))
+                        .cloned()
+                })
+            })
+        });
+        if let Some(mut path) = direct_path {
+            if let Some(rec) = by_canon.get(&ck)
+                && !path.iter().any(|k| canonical_attack_object_key(k) == ck)
+            {
+                path.push(rec.key.clone());
+            }
+            visited_depth.insert(ck.clone(), 0);
+            queue.push_back((ck, path, 0));
+        }
+    }
+
+    while let Some((curr_ck, curr_path, depth)) = queue.pop_front() {
+        if depth >= 2 {
+            continue;
+        }
+        if let Some(neighbors) = reach_adj.get(&curr_ck) {
+            for next_ck in neighbors {
+                if upstream_hops.contains_key(next_ck) {
+                    continue;
+                }
+                let next_depth = depth + 1;
+                if visited_depth
+                    .get(next_ck)
+                    .is_some_and(|&prev| prev <= next_depth)
+                {
+                    continue;
+                }
+                visited_depth.insert(next_ck.clone(), next_depth);
+                let mut next_path = curr_path.clone();
+                if let Some(rec) = by_canon.get(next_ck)
+                    && !next_path
+                        .iter()
+                        .any(|k| canonical_attack_object_key(k) == *next_ck)
+                {
+                    next_path.push(rec.key.clone());
+                }
+                lateral_hops.insert(next_ck.clone(), next_path.clone());
+                queue.push_back((next_ck.clone(), next_path, next_depth));
+            }
+        }
+    }
+
+    lateral_hops
 }
 
 fn add_tag(
@@ -1077,6 +1267,9 @@ fn compute_egress_restricted_set(snapshot: &ClusterSnapshot) -> HashSet<String> 
 
             let cnp_ns = rec_ns(cnp);
             for spec in spec_entries {
+                if spec.get("endpointSelector").is_none() && spec.get("nodeSelector").is_some() {
+                    continue;
+                }
                 let has_egress = spec.get("egress").is_some_and(|v| !v.is_null())
                     || spec.get("egressDeny").is_some_and(|v| !v.is_null());
                 if !has_egress {

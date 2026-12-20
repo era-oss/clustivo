@@ -30,6 +30,7 @@ pub use benchmark::{
     build_latency_histogram, compute_percentile, run_http_benchmark_for_endpoint,
 };
 pub use codec::{
+    DecodedSecretEntry, build_secret_data_patch_raw, decode_secret_entries,
     strip_neat_gitops_fields, strip_neat_gitops_fields_in_place, strip_neat_gitops_yaml,
 };
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
@@ -81,11 +82,11 @@ pub use mutations::{
     apply_pod_resize, apply_yaml, cordon_node, delete_resource, drain_node, evict_pod,
     export_service_account_kubeconfig, fetch_resource_yaml, force_finalize, list_container_files,
     manifest_dependency_tier, parse_ls_la_output, patch_node_taints_labels, patch_secret_data,
-    preview_pod_resize, read_container_file, resize_pvc, reveal_secret, rollout_pause,
-    rollout_restart, rollout_resume, rollout_rollback, sanitize_container_path, scale_workload,
-    set_default_ingress_class, sort_manifests_by_dependency, suspend_job_or_cronjob,
-    trigger_cronjob, uncordon_node, update_pvc_volume_attributes_class,
-    validate_pod_resize_against_live_pod,
+    patch_secret_data_raw, preview_pod_resize, read_container_file, resize_pvc, reveal_secret,
+    reveal_secret_entries, rollout_pause, rollout_restart, rollout_resume, rollout_rollback,
+    sanitize_container_path, scale_workload, set_default_ingress_class,
+    sort_manifests_by_dependency, suspend_job_or_cronjob, trigger_cronjob, uncordon_node,
+    update_pvc_volume_attributes_class, validate_pod_resize_against_live_pod,
 };
 pub use network::{
     ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook,

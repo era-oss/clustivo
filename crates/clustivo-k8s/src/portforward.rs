@@ -603,12 +603,14 @@ pub async fn resolve_target_pod(
                 map_kube_error(&format!("get service {}/{name}", spec.namespace), &err)
             })?;
 
-            // Resolve numeric targetPort (or port name) from Service.spec.ports.
+            // Resolve ServicePort.name and numeric/named targetPort from Service.spec.ports.
+            let mut service_port_name: Option<String> = None;
             let mut target_port_num: Option<u16> = None;
             let mut target_port_name: Option<String> = None;
             if let Some(ports) = svc.spec.as_ref().and_then(|s| s.ports.as_ref()) {
                 for sp in ports {
                     if sp.port == i32::from(*service_port) {
+                        service_port_name = sp.name.clone();
                         match &sp.target_port {
                             Some(
                                 k8s_openapi::apimachinery::pkg::util::intstr::IntOrString::Int(p),
@@ -638,13 +640,22 @@ pub async fn resolve_target_pod(
                         .ports
                         .as_ref()
                         .and_then(|ports| {
-                            ports
-                                .iter()
-                                .find(|p| {
-                                    target_port_name
-                                        .as_deref()
-                                        .is_some_and(|n| p.name.as_deref() == Some(n))
-                                        || p.port == target_port_num.map(i32::from)
+                            // In Kubernetes, EndpointSlice.ports[].name matches Service.spec.ports[].name
+                            // (not targetPort). Check service_port_name first before falling back to
+                            // targetPort name/number (`BUG-P2-15`).
+                            service_port_name
+                                .as_deref()
+                                .filter(|n| !n.is_empty())
+                                .and_then(|sname| {
+                                    ports.iter().find(|p| p.name.as_deref() == Some(sname))
+                                })
+                                .or_else(|| {
+                                    ports.iter().find(|p| {
+                                        target_port_name
+                                            .as_deref()
+                                            .is_some_and(|n| p.name.as_deref() == Some(n))
+                                            || p.port == target_port_num.map(i32::from)
+                                    })
                                 })
                                 .or_else(|| ports.first())
                                 .and_then(|p| p.port)
@@ -797,5 +808,77 @@ mod tests {
         assert!(!is_loopback_bind_host("0.0.0.0"));
         assert!(!is_loopback_bind_host("::"));
         assert!(!is_loopback_bind_host("127.example.com"));
+    }
+
+    #[tokio::test]
+    async fn resolve_target_pod_matches_multiport_service_port_name_in_endpoint_slice() {
+        use crate::fakekube::FakeKubeServer;
+
+        let server = FakeKubeServer::start().await.unwrap();
+        let client = server.kube_client().unwrap();
+
+        server.upsert_object(
+            "/api/v1/services",
+            serde_json::json!({
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "multi-web", "namespace": "default" },
+                "spec": {
+                    "selector": { "app": "multi-web" },
+                    "ports": [
+                        { "name": "metrics", "port": 9090, "targetPort": 9090 },
+                        { "name": "http", "port": 80, "targetPort": "app-http" }
+                    ]
+                }
+            }),
+        );
+        server.upsert_object(
+            "/apis/discovery.k8s.io/v1/endpointslices",
+            serde_json::json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": "multi-web-abc",
+                    "namespace": "default",
+                    "labels": { "kubernetes.io/service-name": "multi-web" }
+                },
+                "addressType": "IPv4",
+                "ports": [
+                    { "name": "metrics", "port": 9090, "protocol": "TCP" },
+                    { "name": "http", "port": 8080, "protocol": "TCP" }
+                ],
+                "endpoints": [
+                    {
+                        "addresses": ["10.244.0.15"],
+                        "conditions": { "ready": true },
+                        "targetRef": { "kind": "Pod", "name": "multi-web-0", "namespace": "default" }
+                    }
+                ]
+            }),
+        );
+
+        let spec = PortForwardSpec {
+            id: PortForwardId::new("pf-multi"),
+            cluster_id: ClusterId::from("test"),
+            namespace: "default".to_owned(),
+            target: PortForwardTarget::Service {
+                name: "multi-web".to_owned(),
+                service_port: 80,
+            },
+            local_host: "127.0.0.1".to_owned(),
+            local_port: 0,
+            friendly_alias: None,
+            auto_reconnect: false,
+            allow_non_loopback: false,
+        };
+
+        let (pod_name, resolved_port) = resolve_target_pod(&client, &spec).await.unwrap();
+        assert_eq!(pod_name, "multi-web-0");
+        assert_eq!(
+            resolved_port, 8080,
+            "must match ServicePort.name (`http`) -> 8080, not fall back to ports[0] (`metrics`: 9090)"
+        );
+
+        server.shutdown();
     }
 }
