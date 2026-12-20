@@ -273,25 +273,33 @@ impl MetricsClient {
 
         let tenant_org_id = override_cfg.and_then(|c| c.tenant_org_id.clone());
 
-        for ns in CANDIDATE_NAMESPACES {
+        let mut best: Option<(i32, DiscoveredPrometheusService)> = None;
+        for (ns_rank, ns) in CANDIDATE_NAMESPACES.iter().enumerate() {
             let svcs: Api<Service> = Api::namespaced(client.clone(), ns);
             let Ok(list) = svcs.list(&ListParams::default()).await else {
                 continue;
             };
-            if let Some(mut found) =
-                find_prometheus_in_services(ns, &list.items, tenant_org_id.clone())
+            if let Some((score, mut found)) =
+                find_best_prometheus_in_services(ns, &list.items, tenant_org_id.clone())
             {
-                if let Some(ref scheme) = override_scheme {
-                    found.scheme = scheme.clone();
+                // Prefer dedicated observability namespaces (`monitoring`, `prometheus`,
+                // `observability`, `metrics`) over `kube-system`/`default` when tied.
+                let ns_bonus = (CANDIDATE_NAMESPACES.len() as i32 - ns_rank as i32) * 5;
+                let total_score = score + ns_bonus;
+                if best.as_ref().is_none_or(|(s, _)| total_score > *s) {
+                    if let Some(ref scheme) = override_scheme {
+                        found.scheme = scheme.clone();
+                    }
+                    if let Some(ref prefix) = override_prefix {
+                        found.path_prefix = prefix.clone();
+                    }
+                    if found.validate().is_ok() {
+                        best = Some((total_score, found));
+                    }
                 }
-                if let Some(ref prefix) = override_prefix {
-                    found.path_prefix = prefix.clone();
-                }
-                found.validate()?;
-                return Ok(Some(found));
             }
         }
-        Ok(None)
+        Ok(best.map(|(_, found)| found))
     }
 
     /// Executes a PromQL instant query (`/api/v1/query`) routed through the Kubernetes API
@@ -2395,63 +2403,213 @@ async fn execute_prom_proxy_get(
         .map_err(|err| map_kube_error("Prometheus API service proxy query", &err))
 }
 
-fn find_prometheus_in_services(
-    namespace: &str,
-    services: &[Service],
-    tenant_org_id: Option<String>,
-) -> Option<DiscoveredPrometheusService> {
-    for svc in services {
-        let name = svc.metadata.name.as_deref().unwrap_or_default();
-        let lower = name.to_ascii_lowercase();
-        let labels = svc.metadata.labels.as_ref();
-        let matches_name = (lower.contains("prometheus")
-            && !lower.contains("alertmanager")
-            && !lower.contains("operator"))
-            || lower.contains("thanos-query")
-            || lower.contains("vmsingle")
-            || lower.contains("vmselect")
-            || lower.contains("mimir-query-frontend");
-        let matches_label = labels.is_some_and(|l| {
-            l.get("app.kubernetes.io/name")
-                .is_some_and(|v| v == "prometheus" || v == "victoria-metrics" || v == "mimir")
-                || l.get("app")
-                    .is_some_and(|v| v == "kube-prometheus-stack-prometheus" || v == "prometheus")
-        });
+/// Substrings identifying non-PromQL companion services shipped by `kube-prometheus-stack`,
+/// Prometheus Operator, Thanos, Mimir, and VictoriaMetrics charts (scrape targets, exporters,
+/// webhooks, alertmanagers, operators). Never route `/api/v1/query` to these services.
+const NON_PROMQL_SERVICE_TOKENS: &[&str] = &[
+    "kubelet",
+    "alertmanager",
+    "operator",
+    "grafana",
+    "node-exporter",
+    "kube-state-metrics",
+    "coredns",
+    "kube-dns",
+    "etcd",
+    "scheduler",
+    "controller-manager",
+    "kube-proxy",
+    "adapter",
+    "pushgateway",
+    "blackbox",
+    "webhook",
+    "admission",
+    "thanos-sidecar",
+    "thanos-store",
+    "thanos-ruler",
+    "thanos-compact",
+    "thanos-receive",
+    "mimir-ingester",
+    "mimir-distributor",
+    "mimir-compactor",
+    "mimir-store",
+    "mimir-ruler",
+    "vmagent",
+    "vmalert",
+    "vminsert",
+    "vmstorage",
+];
 
-        if !matches_name && !matches_label {
-            continue;
-        }
-
-        let port = svc
-            .spec
-            .as_ref()
-            .and_then(|s| s.ports.as_ref())
-            .and_then(|ports| {
-                ports
-                    .iter()
-                    .find(|p| {
-                        p.port == 9090
-                            || p.port == 8428
-                            || p.port == 8080
-                            || p.name
-                                .as_deref()
-                                .is_some_and(|n| n.contains("http") || n.contains("web"))
+fn select_prometheus_service_port(svc: &Service) -> u16 {
+    let Some(ports) = svc.spec.as_ref().and_then(|s| s.ports.as_ref()) else {
+        return 9090;
+    };
+    let is_reloader = |p: &k8s_openapi::api::core::v1::ServicePort| {
+        p.name
+            .as_deref()
+            .is_some_and(|n| n.to_ascii_lowercase().contains("reloader"))
+    };
+    // Priority: exact PromQL ports (9090/8428/10902/9009) -> web/http-web/prom named port ->
+    // 8080 (excluding config-reloader) -> any non-reloader http port -> first port.
+    let picked = ports
+        .iter()
+        .find(|p| p.port == 9090)
+        .or_else(|| ports.iter().find(|p| p.port == 8428))
+        .or_else(|| ports.iter().find(|p| p.port == 10902 || p.port == 9009))
+        .or_else(|| {
+            ports.iter().find(|p| {
+                !is_reloader(p)
+                    && p.name.as_deref().is_some_and(|n| {
+                        let ln = n.to_ascii_lowercase();
+                        ln == "web" || ln == "http-web" || ln.contains("prom")
                     })
-                    .or_else(|| ports.first())
-                    .and_then(|p| u16::try_from(p.port).ok())
             })
-            .unwrap_or(9090);
+        })
+        .or_else(|| ports.iter().find(|p| !is_reloader(p) && p.port == 8080))
+        .or_else(|| {
+            ports.iter().find(|p| {
+                !is_reloader(p)
+                    && p.name.as_deref().is_some_and(|n| {
+                        let ln = n.to_ascii_lowercase();
+                        ln.contains("http") || ln.contains("web")
+                    })
+            })
+        })
+        .or_else(|| ports.first());
+    picked
+        .and_then(|p| u16::try_from(p.port).ok())
+        .unwrap_or(9090)
+}
 
-        return Some(DiscoveredPrometheusService {
+fn score_prometheus_service(
+    namespace: &str,
+    svc: &Service,
+    tenant_org_id: Option<String>,
+) -> Option<(i32, DiscoveredPrometheusService)> {
+    let name = svc.metadata.name.as_deref().unwrap_or_default().trim();
+    if name.is_empty() {
+        return None;
+    }
+    let lower = name.to_ascii_lowercase();
+    if NON_PROMQL_SERVICE_TOKENS
+        .iter()
+        .any(|tok| lower.contains(tok))
+    {
+        return None;
+    }
+
+    let labels = svc.metadata.labels.as_ref();
+    let excluded_component = labels.is_some_and(|l| {
+        l.get("app.kubernetes.io/component").is_some_and(|v| {
+            let lv = v.to_ascii_lowercase();
+            matches!(
+                lv.as_str(),
+                "kubelet" | "alertmanager" | "operator" | "exporter" | "webhook" | "metrics"
+            )
+        })
+    });
+    if excluded_component {
+        return None;
+    }
+
+    let is_headless = svc
+        .spec
+        .as_ref()
+        .and_then(|s| s.cluster_ip.as_deref())
+        .is_some_and(|ip| ip.eq_ignore_ascii_case("None"));
+
+    let matches_name = lower.contains("prometheus")
+        || lower.contains("thanos-query")
+        || lower.contains("vmsingle")
+        || lower.contains("vmselect")
+        || lower.contains("mimir-query-frontend")
+        || lower.contains("victoria-metrics");
+    let matches_label = labels.is_some_and(|l| {
+        l.get("app.kubernetes.io/name").is_some_and(|v| {
+            matches!(
+                v.as_str(),
+                "prometheus" | "victoria-metrics" | "mimir" | "thanos-query"
+            )
+        }) || l.get("app").is_some_and(|v| {
+            matches!(
+                v.as_str(),
+                "kube-prometheus-stack-prometheus"
+                    | "prometheus"
+                    | "prometheus-server"
+                    | "thanos-query"
+                    | "vmsingle"
+                    | "vmselect"
+            )
+        })
+    });
+
+    if !matches_name && !matches_label {
+        return None;
+    }
+
+    let port = select_prometheus_service_port(svc);
+    let mut score: i32 = 0;
+    if !is_headless {
+        score += 100;
+    } else if lower == "prometheus-operated" {
+        // Prometheus Operator's headless `prometheus-operated` works as a last-resort fallback,
+        // but always prefer the non-headless ClusterIP Service (`kube-prometheus-stack-prometheus`).
+        score -= 50;
+    } else {
+        // Other headless scrape/discovery services frequently have no proxyable ClusterIP or
+        // empty endpoints (e.g. k0s/k3s kubelet targets).
+        return None;
+    }
+
+    if matches_label {
+        score += 50;
+    }
+    if matches!(port, 9090 | 8428 | 10902 | 9009) {
+        score += 40;
+    }
+    if lower.ends_with("-prometheus")
+        || lower == "prometheus"
+        || lower == "prometheus-server"
+        || lower.ends_with("-server")
+        || lower.contains("thanos-query")
+        || lower.contains("vmsingle")
+        || lower.contains("vmselect")
+        || lower.contains("mimir-query-frontend")
+    {
+        score += 30;
+    }
+
+    Some((
+        score,
+        DiscoveredPrometheusService {
             namespace: namespace.to_owned(),
             service_name: name.to_owned(),
             port,
             scheme: "http".to_owned(),
             path_prefix: String::new(),
             tenant_org_id,
-        });
-    }
-    None
+        },
+    ))
+}
+
+fn find_best_prometheus_in_services(
+    namespace: &str,
+    services: &[Service],
+    tenant_org_id: Option<String>,
+) -> Option<(i32, DiscoveredPrometheusService)> {
+    services
+        .iter()
+        .filter_map(|svc| score_prometheus_service(namespace, svc, tenant_org_id.clone()))
+        .max_by_key(|(score, _)| *score)
+}
+
+#[cfg(test)]
+fn find_prometheus_in_services(
+    namespace: &str,
+    services: &[Service],
+    tenant_org_id: Option<String>,
+) -> Option<DiscoveredPrometheusService> {
+    find_best_prometheus_in_services(namespace, services, tenant_org_id).map(|(_, svc)| svc)
 }
 
 /// Parses a standard Prometheus HTTP API `/api/v1/query` (vector) or `/api/v1/query_range`
@@ -3339,5 +3497,108 @@ mod tests {
         .unwrap_err();
         assert_eq!(alert_err.kind, ErrorKind::Internal);
         assert!(alert_err.message.contains("alertmanager unreachable"));
+    }
+
+    #[test]
+    fn prometheus_discovery_skips_kubelet_headless_and_picks_promql_server_port_9090() {
+        use k8s_openapi::api::core::v1::{ServicePort, ServiceSpec};
+        use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
+
+        let mk_svc = |name: &str,
+                      cluster_ip: Option<&str>,
+                      labels: &[(&str, &str)],
+                      ports: &[(&str, i32)]|
+         -> Service {
+            Service {
+                metadata: ObjectMeta {
+                    name: Some(name.to_owned()),
+                    labels: Some(
+                        labels
+                            .iter()
+                            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                            .collect(),
+                    ),
+                    ..Default::default()
+                },
+                spec: Some(ServiceSpec {
+                    cluster_ip: cluster_ip.map(str::to_owned),
+                    ports: Some(
+                        ports
+                            .iter()
+                            .map(|(pname, pnum)| ServicePort {
+                                name: Some((*pname).to_owned()),
+                                port: *pnum,
+                                ..Default::default()
+                            })
+                            .collect(),
+                    ),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        // Real kube-prometheus-stack services sorted alphabetically:
+        // `kube-prometheus-stack-coredns`, `-kube-etcd`, `-kubelet` all sort BEFORE `-prometheus`.
+        let services = vec![
+            mk_svc(
+                "kube-prometheus-stack-alertmanager",
+                Some("10.96.0.10"),
+                &[("app", "kube-prometheus-stack-alertmanager")],
+                &[("http-web", 9093)],
+            ),
+            mk_svc(
+                "kube-prometheus-stack-coredns",
+                Some("None"),
+                &[("app", "kube-prometheus-stack-coredns")],
+                &[("http-metrics", 9153)],
+            ),
+            mk_svc(
+                "kube-prometheus-stack-kubelet",
+                Some("None"),
+                &[("app", "kube-prometheus-stack-kubelet")],
+                &[("https-metrics", 10250), ("http-metrics", 10255)],
+            ),
+            mk_svc(
+                "prometheus-operated",
+                Some("None"),
+                &[("operated-prometheus", "true")],
+                &[("http-web", 9090)],
+            ),
+            mk_svc(
+                "kube-prometheus-stack-prometheus",
+                Some("10.96.0.42"),
+                &[("app", "kube-prometheus-stack-prometheus")],
+                &[("reloader-web", 8080), ("http-web", 9090)],
+            ),
+        ];
+
+        let discovered = find_prometheus_in_services("monitoring", &services, None)
+            .expect("must discover real Prometheus ClusterIP service");
+        assert_eq!(discovered.service_name, "kube-prometheus-stack-prometheus");
+        assert_eq!(
+            discovered.port, 9090,
+            "must prefer 9090 over reloader-web 8080"
+        );
+
+        // A namespace with ONLY kubelet/coredns/etcd scrape services must return None.
+        let kube_system_only = vec![
+            mk_svc(
+                "kube-prometheus-stack-kubelet",
+                Some("None"),
+                &[("app", "kube-prometheus-stack-kubelet")],
+                &[("https-metrics", 10250)],
+            ),
+            mk_svc(
+                "kube-prometheus-stack-kube-proxy",
+                Some("None"),
+                &[],
+                &[("http-metrics", 10249)],
+            ),
+        ];
+        assert!(
+            find_prometheus_in_services("kube-system", &kube_system_only, None).is_none(),
+            "headless kubelet/kube-proxy scrape services must never be selected"
+        );
     }
 }

@@ -2325,15 +2325,6 @@ impl CoreBackend for MockCoreBackend {
                     let cluster = world.clusters.get(&cluster_id).ok_or_else(|| {
                         AppError::not_found(format!("unknown cluster `{cluster_id}`"))
                     })?;
-                    let from = cluster
-                        .helm_revisions
-                        .get(&(namespace.clone(), name.clone(), from_rev))
-                        .map(redact_helm_release_detail)
-                        .ok_or_else(|| {
-                            AppError::not_found(format!(
-                                "helm release `{namespace}/{name}` rev {from_rev} not found"
-                            ))
-                        })?;
                     let to = cluster
                         .helm_revisions
                         .get(&(namespace.clone(), name.clone(), to_rev))
@@ -2343,6 +2334,27 @@ impl CoreBackend for MockCoreBackend {
                                 "helm release `{namespace}/{name}` rev {to_rev} not found"
                             ))
                         })?;
+                    let from = if let Some(exact) =
+                        cluster
+                            .helm_revisions
+                            .get(&(namespace.clone(), name.clone(), from_rev))
+                    {
+                        redact_helm_release_detail(exact)
+                    } else if from_rev < to_rev {
+                        cluster
+                            .helm_revisions
+                            .iter()
+                            .filter(|((ns, rel, rev), _)| {
+                                ns == &namespace && rel == &name && *rev < to_rev
+                            })
+                            .max_by_key(|((_, _, rev), _)| *rev)
+                            .map(|(_, detail)| redact_helm_release_detail(detail))
+                            .unwrap_or_else(|| to.clone())
+                    } else {
+                        return Err(AppError::not_found(format!(
+                            "helm release `{namespace}/{name}` rev {from_rev} not found"
+                        )));
+                    };
                     Self::compute_helm_diff(&from, &to)
                 };
                 drop(events.send(CoreEvent::HelmRevisionDiffReady(diff)).await);

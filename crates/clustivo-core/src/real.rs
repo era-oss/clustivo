@@ -3665,14 +3665,6 @@ impl RealCoreBackend {
                 let map = self
                     .ensure_helm_cache(&cluster_id, Some(&namespace))
                     .await?;
-                let from = map
-                    .get(&(namespace.clone(), name.clone(), from_rev))
-                    .map(redact_helm_release_detail)
-                    .ok_or_else(|| {
-                        AppError::not_found(format!(
-                            "helm release `{namespace}/{name}` rev {from_rev} not found"
-                        ))
-                    })?;
                 let to = map
                     .get(&(namespace.clone(), name.clone(), to_rev))
                     .map(redact_helm_release_detail)
@@ -3681,6 +3673,27 @@ impl RealCoreBackend {
                             "helm release `{namespace}/{name}` rev {to_rev} not found"
                         ))
                     })?;
+                let from =
+                    if let Some(exact) = map.get(&(namespace.clone(), name.clone(), from_rev)) {
+                        redact_helm_release_detail(exact)
+                    } else if from_rev < to_rev {
+                        // Helm `maxHistory` frequently prunes older release Secrets (e.g. rev 104
+                        // deleted while rev 105 remains). Fall back to the nearest existing earlier
+                        // revision, or diff `to` against itself cleanly when `to_rev` is the sole
+                        // remaining revision in the cluster.
+                        let nearest_earlier = map
+                            .iter()
+                            .filter(|((ns, rel, rev), _)| {
+                                ns == &namespace && rel == &name && *rev < to_rev
+                            })
+                            .max_by_key(|((_, _, rev), _)| *rev)
+                            .map(|(_, detail)| redact_helm_release_detail(detail));
+                        nearest_earlier.unwrap_or_else(|| to.clone())
+                    } else {
+                        return Err(AppError::not_found(format!(
+                            "helm release `{namespace}/{name}` rev {from_rev} not found"
+                        )));
+                    };
                 let diff = diff_helm_revisions(&from, &to);
                 drop(events.send(CoreEvent::HelmRevisionDiffReady(diff)).await);
                 Ok(())

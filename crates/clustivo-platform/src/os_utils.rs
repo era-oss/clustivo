@@ -216,15 +216,22 @@ fn run_clipboard_cmd_with_timeout(
     // Never pipe stderr for clipboard tools: on Linux X11/Wayland, `xclip` and `wl-copy` fork
     // a background daemon to serve the selection that inherits open FDs; a piped stderr would
     // never reach EOF and would hang `wait_with_output()` indefinitely (`CONC-07`).
-    let mut child = std_command_no_window(program)
-        .args(args)
+    let mut cmd = std_command_no_window(program);
+    cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            AppError::internal(format!("failed spawning clipboard tool {program}: {e}"))
-        })?;
+        .stderr(Stdio::null());
+    #[cfg(target_os = "macos")]
+    {
+        // Finder/Spotlight-launched macOS `.app` bundles omit LANG/LC_ALL, causing `pbcopy` to
+        // interpret UTF-8 stdin as MacRoman (corrupting Vietnamese and symbols like `›` -> `‚Ä∫`).
+        cmd.env("LANG", "en_US.UTF-8")
+            .env("LC_ALL", "en_US.UTF-8")
+            .env("LC_CTYPE", "UTF-8");
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        AppError::internal(format!("failed spawning clipboard tool {program}: {e}"))
+    })?;
 
     if let Some(mut stdin) = child.stdin.take() {
         let write_res = stdin.write_all(text.as_bytes());

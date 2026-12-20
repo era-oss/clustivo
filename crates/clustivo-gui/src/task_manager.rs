@@ -775,6 +775,7 @@ impl GuiTaskManager {
                     if exec_cancel.is_cancelled() {
                         break;
                     }
+                    let is_connect = matches!(cmd, CoreCommand::ConnectCluster { .. });
                     if let Err(err) = exec_backend
                         .execute(cmd, tx.clone(), exec_cancel.clone())
                         .await
@@ -784,6 +785,11 @@ impl GuiTaskManager {
                             biased;
                             () = exec_cancel.cancelled() => break,
                             _ = tx.send(CoreEvent::Error(err)) => {}
+                        }
+                        if is_connect {
+                            // Abort follow-up hydration commands in this batch when
+                            // `ConnectCluster` fails so we never spam `cluster is not connected`.
+                            break;
                         }
                     }
                 }
@@ -821,6 +827,7 @@ impl GuiTaskManager {
                     if active
                         && let TaskSlot::ClusterConnect(ref cid) = slot_done
                         && state.has_pending_post_connect(cid)
+                        && state.gui.is_cluster_connected(cid)
                     {
                         state.on_cluster_connected(cid);
                     }
@@ -1482,7 +1489,15 @@ mod concurrency_regression_tests {
         });
         let (mut state, _ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
 
-        state.gui.select_cluster_local(ClusterId::from("pulse-dev"));
+        let cid = ClusterId::from("pulse-dev");
+        state.gui.select_cluster_local(cid.clone());
+        state
+            .gui
+            .clusters
+            .entry(cid)
+            .or_default()
+            .entry
+            .connection_state = ClusterConnectionState::Connected;
         let mut tx = rune::Tx::default();
         dispatch_live(
             &mut state,
@@ -1495,6 +1510,93 @@ mod concurrency_regression_tests {
             .expect("PollMetrics must not be dropped by IgnoreIfRunning on Pulse");
         assert!(probed.load(Ordering::Acquire));
         assert!(polled.load(Ordering::Acquire));
+    }
+
+    /// Regression test for live diagnostic bug: navigating to cluster-scoped views while a
+    /// cluster is still `Connecting` or `Disconnected` must NOT dispatch premature cluster probes
+    /// (which fail with `cluster <id> is not connected`); instead `on_cluster_connected` refreshes
+    /// the active view as soon as `ConnectCluster` succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unconnected_cluster_defers_view_refresh_until_connected() {
+        struct CountingBackend {
+            helm_calls: Arc<AtomicUsize>,
+            helm_done: Arc<Notify>,
+        }
+
+        impl CoreBackend for CountingBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if matches!(cmd, CoreCommand::ListHelmReleases { .. }) {
+                        self.helm_calls.fetch_add(1, Ordering::AcqRel);
+                        self.helm_done.notify_one();
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(std::env::temp_dir().join("clustivo-gui-test-unconnected"))
+            }
+        }
+
+        let helm_calls = Arc::new(AtomicUsize::new(0));
+        let helm_done = Arc::new(Notify::new());
+        let backend: Arc<dyn CoreBackend> = Arc::new(CountingBackend {
+            helm_calls: Arc::clone(&helm_calls),
+            helm_done: Arc::clone(&helm_done),
+        });
+        let (mut state, _ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+
+        let cid = ClusterId::from("connecting-k0s");
+        state.gui.select_cluster_local(cid.clone());
+        state
+            .gui
+            .clusters
+            .entry(cid.clone())
+            .or_default()
+            .entry
+            .connection_state = ClusterConnectionState::Connecting;
+        state.pending_hydration_watches.insert(cid.clone());
+
+        let mut tx = rune::Tx::default();
+        let premature_cmds = crate::host::apply_action_local(
+            &mut state.gui,
+            &mut tx,
+            GuiAction::SetActiveView(ActiveView::Helm),
+        );
+        assert!(
+            premature_cmds.is_empty(),
+            "SetActiveView(Helm) must not fire cluster commands while cluster is Connecting"
+        );
+
+        // Once the cluster transitions to Connected, `on_cluster_connected` hydrates the active view.
+        state
+            .gui
+            .clusters
+            .entry(cid.clone())
+            .or_default()
+            .entry
+            .connection_state = ClusterConnectionState::Connected;
+        state.on_cluster_connected(&cid);
+
+        tokio::time::timeout(Duration::from_secs(3), helm_done.notified())
+            .await
+            .expect("on_cluster_connected must trigger deferred Helm refresh once Connected");
+        assert_eq!(helm_calls.load(Ordering::Acquire), 1);
     }
 
     /// CONC-20: Periodic update check schedules ONLY the remaining duration rather than pushing

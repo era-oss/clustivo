@@ -895,6 +895,13 @@ fn redact_prefix_username(input: &str, prefix: &str, case_insensitive: bool) -> 
         if matched {
             out.push_str(&input[i..i + p_bytes.len()]);
             let seg_start = i + p_bytes.len();
+            // Already redacted: skip `<user>` verbatim so `>` in `is_path_terminator`
+            // never turns `/Users/<user>/...` into `/Users/<user>>/...` on a second pass.
+            if input[seg_start..].starts_with("<user>") {
+                out.push_str("<user>");
+                i = seg_start + "<user>".len();
+                continue;
+            }
             let mut seg_end = seg_start;
             while seg_end < bytes.len() && !is_path_terminator(bytes[seg_end]) {
                 seg_end += 1;
@@ -932,6 +939,11 @@ fn redact_windows_users_path(input: &str) -> String {
         {
             out.push_str(&input[i..i + 9]);
             let seg_start = i + 9;
+            if input[seg_start..].starts_with("<user>") {
+                out.push_str("<user>");
+                i = seg_start + "<user>".len();
+                continue;
+            }
             let mut seg_end = seg_start;
             while seg_end < bytes.len() && !is_path_terminator(bytes[seg_end]) {
                 seg_end += 1;
@@ -1007,9 +1019,17 @@ pub fn is_routine_session_banner(message: &str) -> bool {
 /// Returns `true` for known benign upstream library noise suppressed before file/UI capture.
 #[must_use]
 pub fn is_benign_upstream_warning(target: &str, level: &Level, message: &str) -> bool {
-    *level == Level::WARN
+    if *level == Level::WARN
         && target.starts_with("winit::platform_impl::macos::window_delegate")
         && message.contains("got screen with invalid display ID")
+    {
+        return true;
+    }
+    // `kube-client`'s tower HTTP middleware logs `tracing::error!("failed with status ...")`
+    // on EVERY non-2xx response — including optional discovery/Prometheus probes that Clustivo
+    // degrades gracefully on, and real K8s failures that Clustivo already records via
+    // `clustivo_k8s` with cluster_id, error_code, and full context.
+    target == "kube_client::client::builder" && message.starts_with("failed with status ")
 }
 
 /// Bounded, thread-safe live diagnostic ring buffer with 60-second burst deduplication.
@@ -1838,17 +1858,17 @@ where
 
     fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let meta = event.metadata();
-        if *meta.level() == Level::WARN
-            && meta
-                .target()
-                .starts_with("winit::platform_impl::macos::window_delegate")
-        {
+        let target = meta.target();
+        let maybe_benign = (*meta.level() == Level::WARN
+            && target.starts_with("winit::platform_impl::macos::window_delegate"))
+            || target == "kube_client::client::builder";
+        if maybe_benign {
             let mut visitor = MessageOnlyVisitor { message: None };
             event.record(&mut visitor);
             if visitor
                 .message
                 .as_deref()
-                .is_some_and(|m| is_benign_upstream_warning(meta.target(), meta.level(), m))
+                .is_some_and(|m| is_benign_upstream_warning(target, meta.level(), m))
             {
                 return;
             }
@@ -2872,5 +2892,45 @@ data:
         assert!(scrubbed.contains("password: |"));
         assert!(scrubbed.contains("token: |-"));
         assert!(scrubbed.contains(REDACTED));
+    }
+
+    #[test]
+    fn redact_home_path_segments_is_idempotent_without_double_angle_bracket() {
+        let cases = [
+            (
+                "/Users/alice/.cargo/registry/src/kube-client/src/builder.rs:416",
+                "/Users/<user>/.cargo/registry/src/kube-client/src/builder.rs:416",
+            ),
+            ("/home/bob/.kube/config", "/home/<user>/.kube/config"),
+            (
+                r"C:\Users\carol\.cargo\registry\kube.rs:10",
+                r"C:\Users\<user>\.cargo\registry\kube.rs:10",
+            ),
+        ];
+        for (input, expected) in cases {
+            let once = redact_home_path_segments(input);
+            assert_eq!(once, expected, "first pass failed for {input}");
+            let twice = redact_home_path_segments(&once);
+            assert_eq!(twice, expected, "second pass must not emit `<user>>`");
+        }
+    }
+
+    #[test]
+    fn suppresses_noisy_kube_client_http_status_builder_errors() {
+        assert!(is_benign_upstream_warning(
+            "kube_client::client::builder",
+            &Level::ERROR,
+            "failed with status 503 Service Unavailable"
+        ));
+        assert!(is_benign_upstream_warning(
+            "kube_client::client::builder",
+            &Level::ERROR,
+            "failed with status 404 Not Found"
+        ));
+        assert!(!is_benign_upstream_warning(
+            "clustivo_k8s",
+            &Level::ERROR,
+            "failed with status 503 Service Unavailable"
+        ));
     }
 }

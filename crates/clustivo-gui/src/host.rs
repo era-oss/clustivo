@@ -329,7 +329,12 @@ impl RuneAppState {
             self.pending_table_watches.remove(cid);
             let active_key = active_kind.canonical_key();
             let table_clusters = if self.gui.active_cluster.as_ref() == Some(cid) {
-                self.gui.active_table_clusters()
+                let connected = self.gui.connected_table_clusters();
+                if connected.is_empty() {
+                    vec![cid.clone()]
+                } else {
+                    connected
+                }
             } else {
                 vec![cid.clone()]
             };
@@ -361,8 +366,29 @@ impl RuneAppState {
                     }],
                 );
             }
+            if self.gui.active_cluster.as_ref() == Some(cid)
+                && self.gui.active_view != ActiveView::Workloads
+            {
+                let mut refresh_cmds = Vec::new();
+                enqueue_view_refresh(&self.gui, &mut refresh_cmds);
+                let mut batched: Vec<(TaskSlot, SpawnPolicy, Vec<CoreCommand>)> = Vec::new();
+                for (slot, policy, cmd) in refresh_cmds {
+                    if policy != SpawnPolicy::AlwaysRun
+                        && let Some((last_slot, last_policy, last_cmds)) = batched.last_mut()
+                        && *last_slot == slot
+                        && *last_policy == policy
+                    {
+                        last_cmds.push(cmd);
+                    } else {
+                        batched.push((slot, policy, vec![cmd]));
+                    }
+                }
+                for (slot, policy, group) in batched {
+                    self.tasks.spawn_commands(slot, policy, group);
+                }
+            }
         } else if self.pending_table_watches.remove(cid) {
-            let table_clusters = self.gui.active_table_clusters();
+            let table_clusters = self.gui.connected_table_clusters();
             self.tasks.spawn_commands(
                 TaskSlot::ActiveTableWatch(active_kind.canonical_key()),
                 SpawnPolicy::ReplacePrevious,
@@ -1097,20 +1123,22 @@ fn apply_action_local_inner(
                     },
                 ));
             }
-            let cluster_ids = gui.active_table_clusters();
+            let cluster_ids = gui.connected_table_clusters();
             gui.watched_kinds = cluster_ids
                 .iter()
                 .map(|c| (c.clone(), gui.active_kind.clone()))
                 .collect();
-            cmds.push((
-                TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
-                SpawnPolicy::ReplacePrevious,
-                CoreCommand::WatchResourceKind {
-                    cluster_ids,
-                    kind: gui.active_kind.clone(),
-                    namespace: gui.selected_single_namespace(),
-                },
-            ));
+            if !cluster_ids.is_empty() {
+                cmds.push((
+                    TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids,
+                        kind: gui.active_kind.clone(),
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
         }
         GuiAction::ConnectCluster(cid) => {
             cmds.push((
@@ -1138,12 +1166,13 @@ fn apply_action_local_inner(
             gui.ns_picker_open = false;
             if gui.active_cluster.is_some() {
                 enqueue_view_refresh(gui, &mut cmds);
-                if gui.active_view != ActiveView::Workloads {
+                let connected = gui.connected_table_clusters();
+                if gui.active_view != ActiveView::Workloads && !connected.is_empty() {
                     cmds.push((
                         TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                         SpawnPolicy::ReplacePrevious,
                         CoreCommand::WatchResourceKind {
-                            cluster_ids: gui.active_table_clusters(),
+                            cluster_ids: connected,
                             kind: gui.active_kind.clone(),
                             namespace: gui.selected_single_namespace(),
                         },
@@ -1155,12 +1184,13 @@ fn apply_action_local_inner(
             gui.toggle_previous_namespace();
             if gui.active_cluster.is_some() {
                 enqueue_view_refresh(gui, &mut cmds);
-                if gui.active_view != ActiveView::Workloads {
+                let connected = gui.connected_table_clusters();
+                if gui.active_view != ActiveView::Workloads && !connected.is_empty() {
                     cmds.push((
                         TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                         SpawnPolicy::ReplacePrevious,
                         CoreCommand::WatchResourceKind {
-                            cluster_ids: gui.active_table_clusters(),
+                            cluster_ids: connected,
                             kind: gui.active_kind.clone(),
                             namespace: gui.selected_single_namespace(),
                         },
@@ -1205,8 +1235,9 @@ fn apply_action_local_inner(
             gui.selected_key = None;
             gui.sync_active_tab();
             gui.bump_revision();
-            if let Some(first) = cluster_ids.first().cloned() {
-                gui.watched_kinds = cluster_ids
+            let connected_ids = gui.connected_table_clusters();
+            if let Some(first) = connected_ids.first().cloned() {
+                gui.watched_kinds = connected_ids
                     .iter()
                     .map(|c| (c.clone(), kind.clone()))
                     .collect();
@@ -1221,7 +1252,7 @@ fn apply_action_local_inner(
                     TaskSlot::ActiveTableWatch(kind.canonical_key()),
                     SpawnPolicy::ReplacePrevious,
                     CoreCommand::WatchResourceKind {
-                        cluster_ids,
+                        cluster_ids: connected_ids,
                         kind,
                         namespace: gui.selected_single_namespace(),
                     },
@@ -2316,7 +2347,9 @@ fn apply_action_local_inner(
             gui.helm_to_rev = revision;
             gui.helm_from_rev = revision.saturating_sub(1).max(1);
             gui.bump_revision();
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.is_cluster_connected(&cid)
+            {
                 cmds.push((
                     TaskSlot::HelmInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -7323,7 +7356,9 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 SpawnPolicy::IgnoreIfRunning,
                 CoreCommand::ProbeLocalClusterProviders,
             ));
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.is_cluster_connected(&cid)
+            {
                 cmds.push((
                     TaskSlot::ClusterApi,
                     SpawnPolicy::ReplacePrevious,
@@ -7340,7 +7375,20 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
     let Some(cid) = gui.active_cluster.clone() else {
         return;
     };
+    // Never fire cluster-scoped refresh probes while a cluster is still Connecting or Disconnected;
+    // `on_cluster_connected` re-triggers `enqueue_view_refresh` once `ConnectCluster` succeeds.
+    if !gui.is_cluster_connected(&cid) {
+        return;
+    }
     let ns = gui.selected_single_namespace();
+    let connected_table_ids = {
+        let ids = gui.connected_table_clusters();
+        if ids.is_empty() {
+            vec![cid.clone()]
+        } else {
+            ids
+        }
+    };
     match gui.active_view {
         ActiveView::Catalog
         | ActiveView::TeamSync
@@ -7385,7 +7433,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::ActiveTableWatch(gui.active_kind.canonical_key()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
-                    cluster_ids: gui.active_table_clusters(),
+                    cluster_ids: connected_table_ids,
                     kind: gui.active_kind.clone(),
                     namespace: ns,
                 },
@@ -7422,7 +7470,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::ResourceWatch(cid, ResourceKindRef::node().canonical_key()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
-                    cluster_ids: gui.active_table_clusters(),
+                    cluster_ids: connected_table_ids,
                     kind: ResourceKindRef::node(),
                     namespace: None,
                 },
@@ -7433,7 +7481,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::ResourceWatch(cid, ResourceKindRef::pod().canonical_key()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
-                    cluster_ids: gui.active_table_clusters(),
+                    cluster_ids: connected_table_ids,
                     kind: ResourceKindRef::pod(),
                     namespace: ns,
                 },
@@ -7507,7 +7555,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::CapacityBuild,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::ComputeCapacityMatrix {
-                    cluster_ids: gui.active_table_clusters(),
+                    cluster_ids: connected_table_ids,
                 },
             ));
         }
@@ -7542,7 +7590,7 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::ResourceWatch(cid, "/v1/Event".to_owned()),
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::WatchResourceKind {
-                    cluster_ids: gui.active_table_clusters(),
+                    cluster_ids: connected_table_ids,
                     kind: ResourceKindRef {
                         group: String::new(),
                         version: "v1".to_owned(),

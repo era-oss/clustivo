@@ -237,7 +237,7 @@ pub fn format_single_error_markdown(
         .ok();
     }
     if !entry.span_trace.is_empty() {
-        let _ = writeln!(raw, "- **Span Trace:** `{}`", entry.span_trace.join(" › ")).ok();
+        let _ = writeln!(raw, "- **Span Trace:** `{}`", entry.span_trace.join(" > ")).ok();
     }
 
     raw.push_str("\n### Message\n\n");
@@ -307,7 +307,7 @@ pub fn format_bundle_markdown(
                 let _ = writeln!(raw, "- **Callsite:** `{callsite}`").ok();
             }
             if !entry.span_trace.is_empty() {
-                let _ = writeln!(raw, "- **Spans:** `{}`", entry.span_trace.join(" › ")).ok();
+                let _ = writeln!(raw, "- **Spans:** `{}`", entry.span_trace.join(" > ")).ok();
             }
             let _ = writeln!(raw, "- **Message:** {}", entry.message).ok();
             if let Some(ref detail) = entry.detail

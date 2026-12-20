@@ -3341,6 +3341,23 @@ impl GuiState {
         self.cluster_order.clone()
     }
 
+    /// Returns `true` if `cid` is currently in [`ClusterConnectionState::Connected`].
+    #[must_use]
+    pub fn is_cluster_connected(&self, cid: &ClusterId) -> bool {
+        self.clusters
+            .get(cid)
+            .is_some_and(|c| matches!(c.entry.connection_state, ClusterConnectionState::Connected))
+    }
+
+    /// Returns the subset of [`Self::active_table_clusters`] that are currently `Connected`.
+    #[must_use]
+    pub fn connected_table_clusters(&self) -> Vec<ClusterId> {
+        self.active_table_clusters()
+            .into_iter()
+            .filter(|cid| self.is_cluster_connected(cid))
+            .collect()
+    }
+
     /// Returns the active list of cluster IDs included in resource tables (multi-cluster aware).
     #[must_use]
     pub fn active_table_clusters(&self) -> Vec<ClusterId> {
@@ -5554,6 +5571,24 @@ impl GuiState {
             }
             CoreEvent::HelmReleaseDetailLoaded(detail) => {
                 let cid = detail.summary.cluster_id.clone();
+                if self
+                    .helm_selected_release
+                    .as_ref()
+                    .is_some_and(|(ns, name)| {
+                        ns == &detail.summary.namespace && name == &detail.summary.name
+                    })
+                    && !detail.available_revisions.is_empty()
+                    && !detail.available_revisions.contains(&self.helm_from_rev)
+                {
+                    let target_to = self.helm_to_rev;
+                    self.helm_from_rev = detail
+                        .available_revisions
+                        .iter()
+                        .copied()
+                        .filter(|rev| *rev < target_to)
+                        .max()
+                        .unwrap_or(target_to);
+                }
                 let cs = self.clusters.entry(cid).or_default();
                 cs.helm_detail = Some(*detail);
             }

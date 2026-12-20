@@ -4799,3 +4799,58 @@ async fn per_cluster_kubectl_and_helm_path_overrides_persist_and_drive_skew_chec
         assert!(!missing_bin.exists());
     }
 }
+
+#[tokio::test]
+async fn diff_helm_revisions_falls_back_gracefully_when_previous_revision_pruned() {
+    let backend = MockCoreBackend::with_now(FIXED_NOW_MS);
+    let prod = ClusterId::from(PROD_CLUSTER_ID);
+
+    // Mock release `payments/checkout-api` has revisions [1, 2, 3].
+    // Requesting a pruned `from_rev = 0` (< to_rev = 3) or a missing gap rev must fall back
+    // to the nearest existing earlier revision instead of returning `NOTFOUND`.
+    let (res, ev) = run_cmd(
+        &backend,
+        CoreCommand::DiffHelmRevisions {
+            cluster_id: prod.clone(),
+            namespace: "payments".to_owned(),
+            name: "checkout-api".to_owned(),
+            from_rev: 0,
+            to_rev: 3,
+        },
+    )
+    .await;
+    assert!(
+        res.is_ok(),
+        "missing earlier Helm revision must fall back cleanly instead of returning NOTFOUND: {res:?}"
+    );
+    let CoreEvent::HelmRevisionDiffReady(diff) = &ev[0] else {
+        panic!("expected HelmRevisionDiffReady, got {ev:?}");
+    };
+    assert_eq!(diff.from_revision, 2);
+    assert_eq!(diff.to_revision, 3);
+
+    // When `to_rev = 1` has NO earlier revisions at all, requesting `from_rev = 0` emits a
+    // clean zero-change diff (`1 -> 1`) instead of an error.
+    let (res_sole, ev_sole) = run_cmd(
+        &backend,
+        CoreCommand::DiffHelmRevisions {
+            cluster_id: prod,
+            namespace: "payments".to_owned(),
+            name: "checkout-api".to_owned(),
+            from_rev: 0,
+            to_rev: 1,
+        },
+    )
+    .await;
+    assert!(
+        res_sole.is_ok(),
+        "sole revision diff must succeed: {res_sole:?}"
+    );
+    let CoreEvent::HelmRevisionDiffReady(diff_sole) = &ev_sole[0] else {
+        panic!("expected HelmRevisionDiffReady, got {ev_sole:?}");
+    };
+    assert_eq!(diff_sole.from_revision, 1);
+    assert_eq!(diff_sole.to_revision, 1);
+    assert_eq!(diff_sole.values_added, 0);
+    assert_eq!(diff_sole.values_removed, 0);
+}
