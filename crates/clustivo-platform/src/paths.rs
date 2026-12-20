@@ -168,6 +168,24 @@ impl StandardPaths {
         self.state_dir.join("clustivo.log")
     }
 
+    /// Canonical application log file (`<state_dir>/clustivo.log`).
+    #[must_use]
+    pub fn clustivo_log_file(&self) -> PathBuf {
+        self.log_file_path()
+    }
+
+    /// Directory storing exported sanitized diagnostic reports (`<state_dir>/reports`).
+    #[must_use]
+    pub fn diagnostic_reports_dir(&self) -> PathBuf {
+        self.state_dir.join("reports")
+    }
+
+    /// Persisted diagnostics metadata watermark (`<state_dir>/diagnostics_state.json`).
+    #[must_use]
+    pub fn diagnostics_state_path(&self) -> PathBuf {
+        self.state_dir.join("diagnostics_state.json")
+    }
+
     /// Default `~/.kube/config` path relative to `self.home`.
     #[must_use]
     pub fn default_kubeconfig_path(&self) -> PathBuf {

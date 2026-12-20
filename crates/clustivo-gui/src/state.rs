@@ -5208,6 +5208,10 @@ impl GuiState {
                     let _ = self.restore_workspace_state_json(&json);
                 }
             }
+            CoreEvent::AppErrorLogsLoaded { .. }
+            | CoreEvent::AppErrorLogRecorded(_)
+            | CoreEvent::AppErrorLogsCleared { .. }
+            | CoreEvent::DiagnosticReportExported(_) => {}
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }

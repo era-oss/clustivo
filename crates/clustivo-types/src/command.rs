@@ -10,6 +10,10 @@ use crate::ecosystem::{
     PluginExecutionResult, SshConfigHost, WasmExtensionSummary,
 };
 use crate::error::AppError;
+use crate::error_logs::{
+    AppErrorLogEntry, AppErrorLogFilter, DiagnosticBreadcrumb, DiagnosticBundleSummary,
+    DiagnosticExportFormat,
+};
 use crate::helm::{
     ArgoSyncOptions, GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
     HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
@@ -571,6 +575,29 @@ pub enum CoreCommand {
         cluster_id: ClusterId,
     },
 
+    // Application Error Logs & Diagnostics
+    ListAppErrorLogs {
+        filter: AppErrorLogFilter,
+    },
+    RecordAppErrorLog {
+        entry: AppErrorLogEntry,
+    },
+    ClearAppErrorLogs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cleared_before_epoch_ms: Option<i64>,
+    },
+    ExportDiagnosticReport {
+        filter: AppErrorLogFilter,
+        format: DiagnosticExportFormat,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_view: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        breadcrumbs: Vec<DiagnosticBreadcrumb>,
+    },
+    OpenAppLogFile,
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -765,6 +792,11 @@ impl CoreCommand {
             | Self::ListWasmExtensions
             | Self::SaveKeymaps { .. }
             | Self::LoadKeymaps
+            | Self::ListAppErrorLogs { .. }
+            | Self::RecordAppErrorLog { .. }
+            | Self::ClearAppErrorLogs { .. }
+            | Self::ExportDiagnosticReport { .. }
+            | Self::OpenAppLogFile
             | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => None,
         }
@@ -1009,6 +1041,19 @@ pub enum CoreEvent {
         cluster_id: ClusterId,
         state_json: Option<String>,
     },
+
+    // Application Error Logs & Diagnostics
+    AppErrorLogsLoaded {
+        entries: Vec<AppErrorLogEntry>,
+        total_stored: usize,
+        log_file_path: String,
+    },
+    AppErrorLogRecorded(AppErrorLogEntry),
+    AppErrorLogsCleared {
+        deleted_rows: usize,
+        cleared_at_epoch_ms: i64,
+    },
+    DiagnosticReportExported(DiagnosticBundleSummary),
 
     WarningToast(String),
     Error(AppError),
@@ -1404,6 +1449,28 @@ impl std::fmt::Debug for CoreEvent {
                 .field("cluster_id", cluster_id)
                 .field("state_json", state_json)
                 .finish(),
+            Self::AppErrorLogsLoaded {
+                entries,
+                total_stored,
+                log_file_path,
+            } => f
+                .debug_struct("AppErrorLogsLoaded")
+                .field("entries", entries)
+                .field("total_stored", total_stored)
+                .field("log_file_path", log_file_path)
+                .finish(),
+            Self::AppErrorLogRecorded(v) => f.debug_tuple("AppErrorLogRecorded").field(v).finish(),
+            Self::AppErrorLogsCleared {
+                deleted_rows,
+                cleared_at_epoch_ms,
+            } => f
+                .debug_struct("AppErrorLogsCleared")
+                .field("deleted_rows", deleted_rows)
+                .field("cleared_at_epoch_ms", cleared_at_epoch_ms)
+                .finish(),
+            Self::DiagnosticReportExported(v) => {
+                f.debug_tuple("DiagnosticReportExported").field(v).finish()
+            }
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),
         }

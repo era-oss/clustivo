@@ -405,6 +405,66 @@ pub fn open_external_url(raw_url: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Validates that `path` is an existing regular non-symlink file and opens it in the host OS
+/// default viewer without invoking a shell or flashing a console window on Windows.
+pub fn open_local_file_in_os(path: &Path) -> Result<(), AppError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AppError::not_found(format!("log file not found at `{}`", path.display()))
+        } else {
+            AppError::storage(format!(
+                "failed inspecting local file `{}`: {e}",
+                path.display()
+            ))
+        }
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(AppError::validation(format!(
+            "refusing to open symlink `{}`",
+            path.display()
+        )));
+    }
+    if !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing to open non-regular file `{}`",
+            path.display()
+        )));
+    }
+
+    #[cfg(target_os = "macos")]
+    let child = std_command_no_window("open")
+        .arg("--")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::internal(format!("failed opening local file via open: {e}")))?;
+
+    #[cfg(target_os = "windows")]
+    let child = std_command_no_window("explorer.exe")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            AppError::internal(format!("failed opening local file via explorer.exe: {e}"))
+        })?;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let child = std_command_no_window("xdg-open")
+        .arg(path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| AppError::internal(format!("failed opening local file via xdg-open: {e}")))?;
+
+    reap_child_async(child);
+    Ok(())
+}
+
 fn reap_child_async(mut child: Child) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         drop(handle.spawn_blocking(move || {
@@ -680,5 +740,26 @@ mod tests {
             buf_a, buf_b,
             "consecutive 32-byte CSPRNG outputs must be unique"
         );
+    }
+
+    #[test]
+    fn open_local_file_in_os_rejects_missing_dir_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does-not-exist.log");
+        let err = open_local_file_in_os(&missing).unwrap_err();
+        assert_eq!(err.kind, ErrorKind::NotFound);
+
+        let dir_err = open_local_file_in_os(tmp.path()).unwrap_err();
+        assert_eq!(dir_err.kind, ErrorKind::Validation);
+
+        #[cfg(unix)]
+        {
+            let target = tmp.path().join("real.log");
+            fs::write(&target, b"hello").unwrap();
+            let link = tmp.path().join("link.log");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let link_err = open_local_file_in_os(&link).unwrap_err();
+            assert_eq!(link_err.kind, ErrorKind::Validation);
+        }
     }
 }

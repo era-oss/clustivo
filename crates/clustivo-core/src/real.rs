@@ -34,12 +34,12 @@ use clustivo_terminal::{
     RemoteTerminalOptions, TerminalManager, TerminalOutputSignal,
 };
 use clustivo_types::{
-    AppConfig, AppError, ChangeTimelineEntry, ClusterCatalogEntry, ClusterConnectionState,
-    ClusterId, ClusterSnapshot, CoreCommand, CoreEvent, ExportFormat, GitOpsAppSummary,
-    HelmReleaseDetail, HelmReleaseSummary, LogChunk, LogStreamId, LogTarget, MetricUnit,
-    MetricsSeries, ObjectKey, PlatformProfile, PortForwardId, PortForwardSpec, PortForwardState,
-    PortForwardStatus, PortForwardTarget, ResourceKindRef, ResourceRecord, SecurityReportSummary,
-    TerminalSessionId, TerminalSize, TerminalTarget,
+    AppConfig, AppError, AppErrorSource, ChangeTimelineEntry, ClusterCatalogEntry,
+    ClusterConnectionState, ClusterId, ClusterSnapshot, CoreCommand, CoreEvent, ExportFormat,
+    GitOpsAppSummary, HelmReleaseDetail, HelmReleaseSummary, LogChunk, LogStreamId, LogTarget,
+    MetricUnit, MetricsSeries, ObjectKey, PlatformProfile, PortForwardId, PortForwardSpec,
+    PortForwardState, PortForwardStatus, PortForwardTarget, ResourceKindRef, ResourceRecord,
+    SecurityReportSummary, TerminalSessionId, TerminalSize, TerminalTarget,
 };
 use serde_json::Value;
 use tokio::sync::mpsc;
@@ -208,6 +208,10 @@ impl RealCoreBackend {
             .ok()
             .map(|g| g.clone())
             .unwrap_or_default()
+    }
+
+    pub(crate) fn connected_cluster_count(&self) -> usize {
+        self.connected_clusters.read().ok().map_or(0, |g| g.len())
     }
 
     pub(crate) fn snapshot_shard(
@@ -1328,24 +1332,39 @@ impl RealCoreBackend {
                             }
                         }
                         Err(err) => {
-                            let ev = if is_sign_in_error(&err) {
-                                CoreEvent::ClusterStateChanged {
+                            if is_sign_in_error(&err) {
+                                let ev = CoreEvent::ClusterStateChanged {
                                     cluster_id: cid,
                                     state: ClusterConnectionState::SignInNeeded(
                                         err.detail.clone().unwrap_or_else(|| err.message.clone()),
                                     ),
                                     version: None,
+                                };
+                                let sent = tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => false,
+                                    res = events.send(ev) => res.is_ok(),
+                                };
+                                if !sent {
+                                    break;
                                 }
                             } else {
-                                CoreEvent::Error(err)
-                            };
-                            let sent = tokio::select! {
-                                biased;
-                                () = cancel.cancelled() => false,
-                                res = events.send(ev) => res.is_ok(),
-                            };
-                            if !sent {
-                                break;
+                                self.record_app_error(
+                                    events,
+                                    AppErrorSource::K8s,
+                                    "clustivo_k8s::watch",
+                                    Some(cid),
+                                    &err,
+                                )
+                                .await;
+                                let sent = tokio::select! {
+                                    biased;
+                                    () = cancel.cancelled() => false,
+                                    res = events.send(CoreEvent::Error(err)) => res.is_ok(),
+                                };
+                                if !sent {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -2043,19 +2062,13 @@ impl RealCoreBackend {
             join_set.abort_all();
         }
     }
-}
 
-#[async_trait]
-impl CoreBackend for RealCoreBackend {
-    async fn execute(
+    async fn execute_inner(
         &self,
         cmd: CoreCommand,
         events: mpsc::Sender<CoreEvent>,
         cancel: CancellationToken,
     ) -> Result<(), AppError> {
-        if cancel.is_cancelled() {
-            return Err(AppError::cancelled());
-        }
         let current_cfg = self.config();
         SafetyGuard::check_command(&cmd, &current_cfg)?;
 
@@ -3525,7 +3538,60 @@ impl CoreBackend for RealCoreBackend {
                 self.handle_load_ui_workspace_state(cluster_id, &events)
                     .await
             }
+
+            // --- Application Error Logs & Diagnostics ---
+            CoreCommand::ListAppErrorLogs { filter } => {
+                self.handle_list_app_error_logs(filter, &events).await
+            }
+            CoreCommand::RecordAppErrorLog { entry } => {
+                self.handle_record_app_error_log(entry, &events).await
+            }
+            CoreCommand::ClearAppErrorLogs {
+                cleared_before_epoch_ms,
+            } => {
+                self.handle_clear_app_error_logs(cleared_before_epoch_ms, &events)
+                    .await
+            }
+            CoreCommand::ExportDiagnosticReport {
+                filter,
+                format,
+                output_path,
+                active_view,
+                breadcrumbs,
+            } => {
+                self.handle_export_diagnostic_report(
+                    filter,
+                    format,
+                    output_path,
+                    active_view,
+                    breadcrumbs,
+                    &events,
+                )
+                .await
+            }
+            CoreCommand::OpenAppLogFile => self.handle_open_app_log_file().await,
         }
+    }
+}
+
+#[async_trait]
+impl CoreBackend for RealCoreBackend {
+    async fn execute(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled());
+        }
+        let (err_source, err_target, err_cluster) = Self::classify_command_for_error_log(&cmd);
+        let result = self.execute_inner(cmd, events.clone(), cancel).await;
+        if let Err(ref err) = result {
+            self.record_app_error(&events, err_source, err_target, err_cluster, err)
+                .await;
+        }
+        result
     }
 
     async fn shutdown(&self) {

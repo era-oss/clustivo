@@ -6,9 +6,11 @@ use std::path::Path;
 use std::sync::{Condvar, Mutex};
 
 use clustivo_types::{
-    AppConfig, AppError, AppProject, AppProjectSelector, ChangeTimelineEntry, ChangeTimelineKind,
-    ClusterId, ConfigSnapshotMeta, HealthLevel, KeymapEntry, PluginActionDef, PolicyPack,
-    PortForwardId, PortForwardSpec, PortForwardTarget, ResourceUid, SavedPromQlSnippet,
+    AppConfig, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
+    AppErrorSessionFilter, AppErrorSeverity, AppErrorSource, AppProject, AppProjectSelector,
+    ChangeTimelineEntry, ChangeTimelineKind, ClusterId, ConfigSnapshotMeta, ErrorKind, HealthLevel,
+    KeymapEntry, PluginActionDef, PolicyPack, PortForwardId, PortForwardSpec, PortForwardTarget,
+    ResourceUid, SavedPromQlSnippet,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::de::DeserializeOwned;
@@ -17,7 +19,13 @@ use serde::{Deserialize, Serialize};
 use crate::paths::{StandardPaths, enforce_private_file_permissions, ensure_private_dir};
 
 /// Monotonic SQLite schema version stored in `PRAGMA user_version`.
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
+
+/// Maximum number of persisted rows retained in `app_error_logs`.
+pub const MAX_STORED_APP_ERROR_LOGS: usize = 2_000;
+
+/// Sliding window (milliseconds) for collapsing identical burst error log records.
+pub const APP_ERROR_BURST_WINDOW_MS: i64 = 60_000;
 
 /// Number of bounded read-only WAL connections kept for concurrent reads (`CONC-23`).
 const WAL_READER_POOL_SIZE: usize = 4;
@@ -344,6 +352,52 @@ impl LocalStore {
             .map_err(|e| AppError::storage(format!("schema v2 migration failed: {e}")))?;
             tx.commit()
                 .map_err(|e| AppError::storage(format!("schema v2 commit failed: {e}")))?;
+        }
+
+        if current_version < 3 {
+            let tx = conn
+                .transaction()
+                .map_err(|e| AppError::storage(format!("migration v3 tx start failed: {e}")))?;
+            tx.execute_batch(
+                "
+                CREATE TABLE IF NOT EXISTS app_error_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    timestamp_epoch_ms INTEGER NOT NULL,
+                    severity TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    error_kind TEXT,
+                    error_code TEXT,
+                    os_errno INTEGER,
+                    cluster_id TEXT,
+                    message TEXT NOT NULL,
+                    detail TEXT,
+                    callsite TEXT,
+                    thread_name TEXT,
+                    span_trace_json TEXT NOT NULL DEFAULT '[]',
+                    session_id TEXT,
+                    app_version TEXT,
+                    schema_version INTEGER,
+                    origin TEXT NOT NULL DEFAULT 'live',
+                    occurrence_count INTEGER NOT NULL DEFAULT 1,
+                    first_seen_epoch_ms INTEGER,
+                    last_seen_epoch_ms INTEGER,
+                    fingerprint TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_app_error_logs_time
+                    ON app_error_logs (timestamp_epoch_ms DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_app_error_logs_sev_src
+                    ON app_error_logs (severity, source, timestamp_epoch_ms DESC);
+                CREATE INDEX IF NOT EXISTS idx_app_error_logs_fingerprint_time
+                    ON app_error_logs (fingerprint, timestamp_epoch_ms DESC);
+
+                PRAGMA user_version = 3;
+                ",
+            )
+            .map_err(|e| AppError::storage(format!("schema v3 migration failed: {e}")))?;
+            tx.commit()
+                .map_err(|e| AppError::storage(format!("schema v3 commit failed: {e}")))?;
         }
 
         Ok(())
@@ -979,6 +1033,491 @@ impl LocalStore {
         .map_err(|e| AppError::storage(format!("delete_app_project failed: {e}")))?;
         Ok(())
     }
+
+    // --- Schema v3: Application Error Logs & Diagnostics ---
+
+    /// Inserts an [`AppErrorLogEntry`] into `app_error_logs` or collapses it into a matching
+    /// burst record from the same session within [`APP_ERROR_BURST_WINDOW_MS`] (60 s),
+    /// enforcing the [`MAX_STORED_APP_ERROR_LOGS`] (2,000-row) retention cap.
+    pub fn insert_or_collapse_app_error_log(
+        &self,
+        entry: &AppErrorLogEntry,
+    ) -> Result<AppErrorLogEntry, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let tx = conn
+            .transaction()
+            .map_err(|e| AppError::storage(format!("app_error_logs tx start failed: {e}")))?;
+
+        let fingerprint = compute_app_error_fingerprint(entry);
+        let window_start = entry
+            .timestamp_epoch_ms
+            .saturating_sub(APP_ERROR_BURST_WINDOW_MS);
+        let window_end = entry
+            .timestamp_epoch_ms
+            .saturating_add(APP_ERROR_BURST_WINDOW_MS);
+
+        let existing: Option<AppErrorLogEntry> = tx
+            .query_row(
+                "SELECT id, timestamp_epoch_ms, severity, source, target, error_kind, error_code,
+                        os_errno, cluster_id, message, detail, callsite, thread_name,
+                        span_trace_json, session_id, app_version, schema_version, origin,
+                        occurrence_count, first_seen_epoch_ms, last_seen_epoch_ms
+                 FROM app_error_logs
+                 WHERE fingerprint = ?1
+                   AND session_id IS ?2
+                   AND timestamp_epoch_ms BETWEEN ?3 AND ?4
+                 ORDER BY timestamp_epoch_ms DESC, id DESC
+                 LIMIT 1",
+                params![
+                    fingerprint,
+                    entry.session_id.as_deref(),
+                    window_start,
+                    window_end
+                ],
+                map_app_error_log_row,
+            )
+            .optional()
+            .map_err(|e| AppError::storage(format!("app_error_logs burst lookup failed: {e}")))?;
+
+        let saved = if let Some(mut prev) = existing {
+            let add_count = entry.occurrence_count.max(1);
+            prev.occurrence_count = prev.occurrence_count.saturating_add(add_count);
+            let prev_first = prev.first_seen_epoch_ms.unwrap_or(prev.timestamp_epoch_ms);
+            let incoming_first = entry
+                .first_seen_epoch_ms
+                .unwrap_or(entry.timestamp_epoch_ms);
+            let prev_last = prev.last_seen_epoch_ms.unwrap_or(prev.timestamp_epoch_ms);
+            let incoming_last = entry.last_seen_epoch_ms.unwrap_or(entry.timestamp_epoch_ms);
+            prev.first_seen_epoch_ms = Some(prev_first.min(incoming_first));
+            prev.last_seen_epoch_ms = Some(prev_last.max(incoming_last));
+            prev.timestamp_epoch_ms = prev.timestamp_epoch_ms.max(entry.timestamp_epoch_ms);
+
+            if prev.error_kind.is_none() {
+                prev.error_kind = entry.error_kind;
+            }
+            if prev.error_code.is_none() {
+                prev.error_code.clone_from(&entry.error_code);
+            }
+            if prev.os_errno.is_none() {
+                prev.os_errno = entry.os_errno;
+            }
+            if prev.callsite.is_none() {
+                prev.callsite.clone_from(&entry.callsite);
+            }
+            if prev.thread_name.is_none() {
+                prev.thread_name.clone_from(&entry.thread_name);
+            }
+            if prev.span_trace.is_empty() && !entry.span_trace.is_empty() {
+                prev.span_trace.clone_from(&entry.span_trace);
+            }
+            if prev.app_version.is_none() {
+                prev.app_version.clone_from(&entry.app_version);
+            }
+            if prev.schema_version.is_none() {
+                prev.schema_version = entry.schema_version.or(Some(LATEST_SCHEMA_VERSION));
+            }
+            prev.detail = merge_burst_detail(prev.detail.as_deref(), entry.detail.as_deref());
+
+            let error_kind_str = prev.error_kind.map(error_kind_to_str);
+            let span_trace_json = serde_json::to_string(&prev.span_trace)?;
+            tx.execute(
+                "UPDATE app_error_logs
+                 SET timestamp_epoch_ms = ?1,
+                     error_kind = ?2,
+                     error_code = ?3,
+                     os_errno = ?4,
+                     detail = ?5,
+                     callsite = ?6,
+                     thread_name = ?7,
+                     span_trace_json = ?8,
+                     app_version = ?9,
+                     schema_version = ?10,
+                     occurrence_count = ?11,
+                     first_seen_epoch_ms = ?12,
+                     last_seen_epoch_ms = ?13
+                 WHERE id = ?14",
+                params![
+                    prev.timestamp_epoch_ms,
+                    error_kind_str,
+                    prev.error_code.as_deref(),
+                    prev.os_errno,
+                    prev.detail.as_deref(),
+                    prev.callsite.as_deref(),
+                    prev.thread_name.as_deref(),
+                    span_trace_json,
+                    prev.app_version.as_deref(),
+                    prev.schema_version.map(i64::from),
+                    i64::from(prev.occurrence_count),
+                    prev.first_seen_epoch_ms,
+                    prev.last_seen_epoch_ms,
+                    i64::try_from(prev.id).unwrap_or(0),
+                ],
+            )
+            .map_err(|e| AppError::storage(format!("app_error_logs burst update failed: {e}")))?;
+            prev
+        } else {
+            let mut next = entry.clone();
+            next.occurrence_count = next.occurrence_count.max(1);
+            next.first_seen_epoch_ms =
+                Some(next.first_seen_epoch_ms.unwrap_or(next.timestamp_epoch_ms));
+            next.last_seen_epoch_ms =
+                Some(next.last_seen_epoch_ms.unwrap_or(next.timestamp_epoch_ms));
+            if next.schema_version.is_none() {
+                next.schema_version = Some(LATEST_SCHEMA_VERSION);
+            }
+            let error_kind_str = next.error_kind.map(error_kind_to_str);
+            let span_trace_json = serde_json::to_string(&next.span_trace)?;
+
+            tx.execute(
+                "INSERT INTO app_error_logs (
+                    timestamp_epoch_ms, severity, source, target, error_kind, error_code,
+                    os_errno, cluster_id, message, detail, callsite, thread_name,
+                    span_trace_json, session_id, app_version, schema_version, origin,
+                    occurrence_count, first_seen_epoch_ms, last_seen_epoch_ms, fingerprint
+                 ) VALUES (
+                    ?1, ?2, ?3, ?4, ?5, ?6,
+                    ?7, ?8, ?9, ?10, ?11, ?12,
+                    ?13, ?14, ?15, ?16, ?17,
+                    ?18, ?19, ?20, ?21
+                 )",
+                params![
+                    next.timestamp_epoch_ms,
+                    next.severity.as_db_str(),
+                    next.source.as_str(),
+                    next.target,
+                    error_kind_str,
+                    next.error_code.as_deref(),
+                    next.os_errno,
+                    next.cluster_id.as_ref().map(ClusterId::as_str),
+                    next.message,
+                    next.detail.as_deref(),
+                    next.callsite.as_deref(),
+                    next.thread_name.as_deref(),
+                    span_trace_json,
+                    next.session_id.as_deref(),
+                    next.app_version.as_deref(),
+                    next.schema_version.map(i64::from),
+                    next.origin.as_str(),
+                    i64::from(next.occurrence_count),
+                    next.first_seen_epoch_ms,
+                    next.last_seen_epoch_ms,
+                    fingerprint,
+                ],
+            )
+            .map_err(|e| AppError::storage(format!("app_error_logs insert failed: {e}")))?;
+
+            next.id = u64::try_from(tx.last_insert_rowid()).unwrap_or(0);
+
+            let max_rows = i64::try_from(MAX_STORED_APP_ERROR_LOGS).unwrap_or(2_000);
+            tx.execute(
+                "DELETE FROM app_error_logs
+                 WHERE id NOT IN (
+                     SELECT id FROM app_error_logs
+                     ORDER BY timestamp_epoch_ms DESC, id DESC
+                     LIMIT ?1
+                 )",
+                params![max_rows],
+            )
+            .map_err(|e| {
+                AppError::storage(format!("app_error_logs retention prune failed: {e}"))
+            })?;
+            next
+        };
+
+        tx.commit()
+            .map_err(|e| AppError::storage(format!("app_error_logs tx commit failed: {e}")))?;
+        Ok(saved)
+    }
+
+    /// Queries persisted application error logs on the WAL `ReaderPool`, returning
+    /// `(matching_entries, total_stored_rows)`.
+    pub fn list_app_error_logs(
+        &self,
+        filter: &AppErrorLogFilter,
+        current_session_id: Option<&str>,
+    ) -> Result<(Vec<AppErrorLogEntry>, usize), AppError> {
+        self.with_read_conn(|conn| {
+            let total_i64: i64 = conn
+                .query_row("SELECT COUNT(*) FROM app_error_logs", [], |row| row.get(0))
+                .map_err(|e| AppError::storage(format!("app_error_logs count failed: {e}")))?;
+            let total_stored = usize::try_from(total_i64).unwrap_or(0);
+
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, timestamp_epoch_ms, severity, source, target, error_kind, error_code,
+                            os_errno, cluster_id, message, detail, callsite, thread_name,
+                            span_trace_json, session_id, app_version, schema_version, origin,
+                            occurrence_count, first_seen_epoch_ms, last_seen_epoch_ms
+                     FROM app_error_logs
+                     ORDER BY timestamp_epoch_ms DESC, id DESC",
+                )
+                .map_err(|e| AppError::storage(format!("app_error_logs query prepare failed: {e}")))?;
+            let rows = stmt
+                .query_map([], map_app_error_log_row)
+                .map_err(|e| AppError::storage(format!("app_error_logs query failed: {e}")))?;
+
+            let limit = filter.limit.clamp(1, MAX_STORED_APP_ERROR_LOGS);
+            let mut out = Vec::new();
+            for row in rows {
+                let mut entry = row.map_err(|e| {
+                    AppError::storage(format!("app_error_logs row decode failed: {e}"))
+                })?;
+                if entry.origin == AppErrorLogOrigin::Live
+                    && current_session_id.is_some_and(|cur| entry.session_id.as_deref() != Some(cur))
+                {
+                    entry.origin = AppErrorLogOrigin::Database;
+                }
+                if app_error_entry_matches_filter(&entry, filter, current_session_id) {
+                    out.push(entry);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok((out, total_stored))
+        })
+    }
+
+    /// Deletes persisted rows in `app_error_logs` (either up to `cleared_before_epoch_ms` or all).
+    pub fn clear_app_error_logs(
+        &self,
+        cleared_before_epoch_ms: Option<i64>,
+    ) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::storage("sqlite connection mutex poisoned"))?;
+        let deleted = if let Some(before) = cleared_before_epoch_ms {
+            conn.execute(
+                "DELETE FROM app_error_logs WHERE timestamp_epoch_ms <= ?1",
+                params![before],
+            )
+            .map_err(|e| AppError::storage(format!("clear_app_error_logs failed: {e}")))?
+        } else {
+            conn.execute("DELETE FROM app_error_logs", [])
+                .map_err(|e| AppError::storage(format!("clear_app_error_logs failed: {e}")))?
+        };
+        Ok(deleted)
+    }
+}
+
+/// Evaluates whether `entry` satisfies all predicates in `filter`.
+#[must_use]
+pub fn app_error_entry_matches_filter(
+    entry: &AppErrorLogEntry,
+    filter: &AppErrorLogFilter,
+    current_session_id: Option<&str>,
+) -> bool {
+    if let Some(exact) = filter.exact_severity
+        && entry.severity != exact
+    {
+        return false;
+    }
+    if let Some(min) = filter.min_severity
+        && entry.severity < min
+    {
+        return false;
+    }
+    if let Some(source) = filter.source
+        && entry.source != source
+    {
+        return false;
+    }
+    if let Some(ref cid) = filter.cluster_id
+        && entry.cluster_id.as_ref() != Some(cid)
+    {
+        return false;
+    }
+    match filter.session {
+        AppErrorSessionFilter::All => {}
+        AppErrorSessionFilter::CurrentSession => {
+            if let Some(cur) = current_session_id {
+                if entry.session_id.as_deref() != Some(cur) {
+                    return false;
+                }
+            } else if entry.origin != AppErrorLogOrigin::Live {
+                return false;
+            }
+        }
+        AppErrorSessionFilter::History => {
+            if let Some(cur) = current_session_id {
+                if entry.session_id.as_deref() == Some(cur) {
+                    return false;
+                }
+            } else if entry.origin == AppErrorLogOrigin::Live {
+                return false;
+            }
+        }
+    }
+    if let Some(raw_query) = filter.search_query.as_deref() {
+        let needle = raw_query.trim().to_ascii_lowercase();
+        if !needle.is_empty() {
+            let matches_any = entry.message.to_ascii_lowercase().contains(&needle)
+                || entry.target.to_ascii_lowercase().contains(&needle)
+                || entry.source.as_str().contains(&needle)
+                || entry
+                    .detail
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains(&needle))
+                || entry
+                    .error_code
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(&needle))
+                || entry
+                    .cluster_id
+                    .as_ref()
+                    .is_some_and(|c| c.as_str().to_ascii_lowercase().contains(&needle))
+                || entry
+                    .callsite
+                    .as_deref()
+                    .is_some_and(|c| c.to_ascii_lowercase().contains(&needle));
+            if !matches_any {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Computes a deterministic 128-bit hex burst-collapse fingerprint for an error log entry.
+#[must_use]
+pub fn compute_app_error_fingerprint(entry: &AppErrorLogEntry) -> String {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x1000_0000_01b3_cdef;
+    let mut feed = |part: &str| {
+        for &b in part.as_bytes() {
+            h1 ^= u64::from(b);
+            h1 = h1.wrapping_mul(0x0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        }
+        h1 ^= 0xff;
+        h1 = h1.wrapping_mul(0x0100_0000_01b3);
+        h2 ^= 0x55;
+    };
+    feed(entry.severity.as_db_str());
+    feed(entry.source.as_str());
+    feed(&entry.target);
+    feed(&entry.message);
+    feed(entry.callsite.as_deref().unwrap_or(""));
+    feed(entry.cluster_id.as_ref().map_or("", ClusterId::as_str));
+    format!("{h1:016x}{h2:016x}")
+}
+
+/// Merges a burst occurrence's `detail` into an existing record without unbounded growth.
+#[must_use]
+pub fn merge_burst_detail(existing: Option<&str>, incoming: Option<&str>) -> Option<String> {
+    const MAX_SAMPLE_CHARS: usize = 320;
+    match (existing, incoming) {
+        (None, None) => None,
+        (Some(prev), None) => Some(prev.to_owned()),
+        (None, Some(inc)) => Some(inc.to_owned()),
+        (Some(prev), Some(inc)) => {
+            if prev == inc {
+                return Some(prev.to_owned());
+            }
+            let base = prev
+                .split_once("\nlatest_sample: ")
+                .map_or(prev, |(head, _)| head);
+            if base == inc {
+                return Some(prev.to_owned());
+            }
+            let compact: String = inc
+                .replace(['\r', '\n'], " ")
+                .chars()
+                .take(MAX_SAMPLE_CHARS)
+                .collect();
+            Some(format!("{base}\nlatest_sample: {compact}"))
+        }
+    }
+}
+
+const fn error_kind_to_str(kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::Config => "config",
+        ErrorKind::Kubeconfig => "kubeconfig",
+        ErrorKind::Auth => "auth",
+        ErrorKind::SignInNeeded => "sign_in_needed",
+        ErrorKind::Network => "network",
+        ErrorKind::Forbidden => "forbidden",
+        ErrorKind::NotFound => "not_found",
+        ErrorKind::Conflict => "conflict",
+        ErrorKind::ReadOnlyBlocked => "read_only_blocked",
+        ErrorKind::ConfirmationRequired => "confirmation_required",
+        ErrorKind::Validation => "validation",
+        ErrorKind::Helm => "helm",
+        ErrorKind::Terminal => "terminal",
+        ErrorKind::Storage => "storage",
+        ErrorKind::Keychain => "keychain",
+        ErrorKind::UpdateCheckUnavailable => "update_check_unavailable",
+        ErrorKind::Cancelled => "cancelled",
+        ErrorKind::Unsupported => "unsupported",
+        ErrorKind::Internal => "internal",
+    }
+}
+
+fn error_kind_from_str(raw: &str) -> Option<ErrorKind> {
+    match raw {
+        "config" => Some(ErrorKind::Config),
+        "kubeconfig" => Some(ErrorKind::Kubeconfig),
+        "auth" => Some(ErrorKind::Auth),
+        "sign_in_needed" => Some(ErrorKind::SignInNeeded),
+        "network" => Some(ErrorKind::Network),
+        "forbidden" => Some(ErrorKind::Forbidden),
+        "not_found" => Some(ErrorKind::NotFound),
+        "conflict" => Some(ErrorKind::Conflict),
+        "read_only_blocked" => Some(ErrorKind::ReadOnlyBlocked),
+        "confirmation_required" => Some(ErrorKind::ConfirmationRequired),
+        "validation" => Some(ErrorKind::Validation),
+        "helm" => Some(ErrorKind::Helm),
+        "terminal" => Some(ErrorKind::Terminal),
+        "storage" => Some(ErrorKind::Storage),
+        "keychain" => Some(ErrorKind::Keychain),
+        "update_check_unavailable" => Some(ErrorKind::UpdateCheckUnavailable),
+        "cancelled" => Some(ErrorKind::Cancelled),
+        "unsupported" => Some(ErrorKind::Unsupported),
+        "internal" => Some(ErrorKind::Internal),
+        _ => None,
+    }
+}
+
+fn map_app_error_log_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AppErrorLogEntry> {
+    let id_i64: i64 = row.get(0)?;
+    let sev_raw: String = row.get(2)?;
+    let src_raw: String = row.get(3)?;
+    let err_kind_raw: Option<String> = row.get(5)?;
+    let cid_raw: Option<String> = row.get(8)?;
+    let span_json: String = row.get(13)?;
+    let schema_i64: Option<i64> = row.get(16)?;
+    let origin_raw: String = row.get(17)?;
+    let count_i64: i64 = row.get(18)?;
+    let span_trace: Vec<String> = serde_json::from_str(&span_json).unwrap_or_default();
+
+    Ok(AppErrorLogEntry {
+        id: u64::try_from(id_i64).unwrap_or(0),
+        timestamp_epoch_ms: row.get(1)?,
+        severity: AppErrorSeverity::parse_str(&sev_raw).unwrap_or(AppErrorSeverity::Error),
+        source: AppErrorSource::from_str_lossy(&src_raw),
+        target: row.get(4)?,
+        error_kind: err_kind_raw.as_deref().and_then(error_kind_from_str),
+        error_code: row.get(6)?,
+        os_errno: row.get(7)?,
+        cluster_id: cid_raw.map(ClusterId),
+        message: row.get(9)?,
+        detail: row.get(10)?,
+        callsite: row.get(11)?,
+        thread_name: row.get(12)?,
+        span_trace,
+        session_id: row.get(14)?,
+        app_version: row.get(15)?,
+        schema_version: schema_i64.and_then(|v| u32::try_from(v).ok()),
+        origin: AppErrorLogOrigin::from_str_lossy(&origin_raw),
+        occurrence_count: u32::try_from(count_i64).unwrap_or(1).max(1),
+        first_seen_epoch_ms: row.get(19)?,
+        last_seen_epoch_ms: row.get(20)?,
+    })
 }
 
 const fn timeline_kind_to_str(kind: ChangeTimelineKind) -> &'static str {
@@ -1362,9 +1901,9 @@ mod tests {
             .unwrap();
         }
 
-        // Opening via LocalStore must upgrade v1 -> v2 while preserving audit_log.
+        // Opening via LocalStore must upgrade v1 -> v3 while preserving audit_log.
         let store = LocalStore::open_path(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), LATEST_SCHEMA_VERSION);
 
         let cid = ClusterId::from("prod-1");
         let existing_audit = store.list_audit_entries(Some(&cid), 10).unwrap();
@@ -1701,5 +2240,275 @@ mod tests {
             Some("123")
         );
         mem_store.checkpoint_wal().unwrap();
+    }
+
+    fn sample_error_entry(ts: i64, msg: &str, session: Option<&str>) -> AppErrorLogEntry {
+        AppErrorLogEntry {
+            id: 0,
+            timestamp_epoch_ms: ts,
+            severity: AppErrorSeverity::Error,
+            source: AppErrorSource::K8s,
+            target: "clustivo_k8s::watch".to_owned(),
+            error_kind: Some(ErrorKind::Forbidden),
+            error_code: Some("K8S_WATCH_403".to_owned()),
+            os_errno: None,
+            cluster_id: Some(ClusterId::from("prod-us-east")),
+            message: msg.to_owned(),
+            detail: Some("HTTP 403 Forbidden".to_owned()),
+            callsite: Some("crates/clustivo-k8s/src/watch.rs:88".to_owned()),
+            thread_name: Some("worker-1".to_owned()),
+            span_trace: vec!["watch_pods".to_owned()],
+            session_id: session.map(str::to_owned),
+            app_version: Some("0.1.0".to_owned()),
+            schema_version: Some(3),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: Some(ts),
+            last_seen_epoch_ms: Some(ts),
+        }
+    }
+
+    #[test]
+    fn sqlite_v2_to_v3_migration_preserves_all_v2_tables_and_creates_indexes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("legacy_v2.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE saved_port_forwards (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    namespace TEXT NOT NULL,
+                    target_json TEXT NOT NULL,
+                    local_host TEXT NOT NULL,
+                    local_port INTEGER NOT NULL,
+                    friendly_alias TEXT,
+                    auto_reconnect INTEGER NOT NULL DEFAULT 1
+                );
+                CREATE TABLE sanitizer_suppressions (
+                    cluster_id TEXT NOT NULL,
+                    rule_id TEXT NOT NULL,
+                    object_uid TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    created_at_epoch_ms INTEGER NOT NULL,
+                    PRIMARY KEY (cluster_id, rule_id, object_uid)
+                );
+                CREATE TABLE audit_log (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    cluster_id TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    object_ref TEXT NOT NULL,
+                    diff_summary TEXT NOT NULL,
+                    created_at_epoch_ms INTEGER NOT NULL
+                );
+                CREATE TABLE kv_state (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL,
+                    updated_at_epoch_ms INTEGER NOT NULL
+                );
+                CREATE TABLE timeline_events (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    namespace TEXT,
+                    target_uid TEXT,
+                    target_name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    timestamp_epoch_ms INTEGER NOT NULL,
+                    summary TEXT NOT NULL,
+                    detail TEXT,
+                    health TEXT NOT NULL
+                );
+                CREATE TABLE config_snapshots (
+                    id TEXT PRIMARY KEY,
+                    cluster_id TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    resource_count INTEGER NOT NULL,
+                    snapshot_json TEXT NOT NULL,
+                    created_at_epoch_ms INTEGER NOT NULL
+                );
+                CREATE TABLE app_projects (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    color_hex TEXT,
+                    selectors_json TEXT NOT NULL,
+                    created_at_epoch_ms INTEGER NOT NULL,
+                    updated_at_epoch_ms INTEGER NOT NULL
+                );
+                INSERT INTO saved_port_forwards VALUES ('pf-v2', 'prod-1', 'default', '{\"kind\":\"pod\",\"name\":\"web\",\"remote_port\":80}', '127.0.0.1', 8080, 'web', 1);
+                INSERT INTO audit_log (cluster_id, action, object_ref, diff_summary, created_at_epoch_ms) VALUES ('prod-1', 'scale', 'default/api', '1->3', 1750000000);
+                INSERT INTO timeline_events VALUES ('tl-v2', 'prod-1', 'default', NULL, 'api', 'rollout', 1750000010, 'scaled', NULL, 'healthy');
+                INSERT INTO config_snapshots VALUES ('snap-v2', 'prod-1', 'baseline', 5, '{}', 1750000020);
+                INSERT INTO app_projects VALUES ('proj-v2', 'Core', 'desc', NULL, '[]', 1750000030, 1750000030);
+                PRAGMA user_version = 2;
+                ",
+            )
+            .unwrap();
+        }
+
+        let store = LocalStore::open_path(&db_path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+
+        // All v2 tables preserved
+        let cid = ClusterId::from("prod-1");
+        assert_eq!(store.list_port_forwards().unwrap().len(), 1);
+        assert_eq!(store.list_audit_entries(Some(&cid), 10).unwrap().len(), 1);
+        assert_eq!(
+            store
+                .list_timeline_events(&cid, None, None, 10)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(store.list_config_snapshots(&cid, 10).unwrap().len(), 1);
+        assert_eq!(store.list_app_projects().unwrap().len(), 1);
+
+        // Verify all 3 v3 indexes exist
+        let idx_names: Vec<String> = store
+            .with_read_conn(|conn| {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'app_error_logs'",
+                    )
+                    .unwrap();
+                let names = stmt
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| r.unwrap())
+                    .collect();
+                Ok(names)
+            })
+            .unwrap();
+        assert!(idx_names.contains(&"idx_app_error_logs_time".to_owned()));
+        assert!(idx_names.contains(&"idx_app_error_logs_sev_src".to_owned()));
+        assert!(idx_names.contains(&"idx_app_error_logs_fingerprint_time".to_owned()));
+    }
+
+    #[test]
+    fn app_error_logs_burst_collapse_filtering_clear_and_retention_cap() {
+        let store = LocalStore::open_in_memory().unwrap();
+        let base_ts = 1_750_000_000_000_i64;
+
+        // 1. Burst collapse within 60s window for same session & fingerprint
+        let first = store
+            .insert_or_collapse_app_error_log(&sample_error_entry(
+                base_ts,
+                "RBAC forbidden",
+                Some("gui-1-aaa"),
+            ))
+            .unwrap();
+        assert_eq!(first.occurrence_count, 1);
+
+        let mut second_in =
+            sample_error_entry(base_ts + 25_000, "RBAC forbidden", Some("gui-1-aaa"));
+        second_in.detail = Some("HTTP 403 retry #2".to_owned());
+        let collapsed = store.insert_or_collapse_app_error_log(&second_in).unwrap();
+        assert_eq!(collapsed.id, first.id);
+        assert_eq!(collapsed.occurrence_count, 2);
+        assert_eq!(collapsed.first_seen_epoch_ms, Some(base_ts));
+        assert_eq!(collapsed.last_seen_epoch_ms, Some(base_ts + 25_000));
+        assert!(
+            collapsed
+                .detail
+                .as_deref()
+                .is_some_and(|d| d.contains("latest_sample: HTTP 403 retry #2"))
+        );
+
+        // Outside 60s window creates a distinct row
+        let later = store
+            .insert_or_collapse_app_error_log(&sample_error_entry(
+                base_ts + 90_000,
+                "RBAC forbidden",
+                Some("gui-1-aaa"),
+            ))
+            .unwrap();
+        assert_ne!(later.id, first.id);
+
+        // Different session does not collapse
+        let other_sess = store
+            .insert_or_collapse_app_error_log(&sample_error_entry(
+                base_ts + 5_000,
+                "RBAC forbidden",
+                Some("gui-2-bbb"),
+            ))
+            .unwrap();
+        assert_ne!(other_sess.id, first.id);
+
+        // Filtering by session & search
+        let (live_only, total) = store
+            .list_app_error_logs(
+                &AppErrorLogFilter {
+                    session: AppErrorSessionFilter::CurrentSession,
+                    ..AppErrorLogFilter::default()
+                },
+                Some("gui-1-aaa"),
+            )
+            .unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(live_only.len(), 2);
+
+        let (history_only, _) = store
+            .list_app_error_logs(
+                &AppErrorLogFilter {
+                    session: AppErrorSessionFilter::History,
+                    ..AppErrorLogFilter::default()
+                },
+                Some("gui-1-aaa"),
+            )
+            .unwrap();
+        assert_eq!(history_only.len(), 1);
+        assert_eq!(history_only[0].origin, AppErrorLogOrigin::Database);
+
+        // Clear before timestamp
+        let deleted = store.clear_app_error_logs(Some(base_ts + 30_000)).unwrap();
+        assert_eq!(deleted, 2);
+        let (remaining, total_after) = store
+            .list_app_error_logs(&AppErrorLogFilter::default(), None)
+            .unwrap();
+        assert_eq!(total_after, 1);
+        assert_eq!(remaining.len(), 1);
+
+        // Clear all
+        assert_eq!(store.clear_app_error_logs(None).unwrap(), 1);
+
+        // 2. Retention cap at MAX_STORED_APP_ERROR_LOGS (2,000)
+        // Seed 2,005 rows directly inside a single transaction for speed, then verify
+        // insert_or_collapse_app_error_log enforces the 2,000-row retention cap.
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            for i in 0..2_005_i64 {
+                tx.execute(
+                    "INSERT INTO app_error_logs (
+                        timestamp_epoch_ms, severity, source, target, message,
+                        span_trace_json, origin, occurrence_count, fingerprint
+                     ) VALUES (?1, 'error', 'core', 'test', ?2, '[]', 'live', 1, ?3)",
+                    params![base_ts + i, format!("bulk error #{i}"), format!("fp-{i}")],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let newest = store
+            .insert_or_collapse_app_error_log(&sample_error_entry(
+                base_ts + 50_000,
+                "final cap trigger",
+                Some("gui-cap"),
+            ))
+            .unwrap();
+        let (capped, total_capped) = store
+            .list_app_error_logs(
+                &AppErrorLogFilter {
+                    limit: MAX_STORED_APP_ERROR_LOGS,
+                    ..AppErrorLogFilter::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(total_capped, MAX_STORED_APP_ERROR_LOGS);
+        assert_eq!(capped.len(), MAX_STORED_APP_ERROR_LOGS);
+        assert_eq!(capped[0].id, newest.id);
     }
 }

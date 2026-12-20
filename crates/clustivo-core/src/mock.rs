@@ -9,18 +9,21 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use clustivo_k8s::codec::strip_neat_gitops_yaml;
 use clustivo_platform::{
-    CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, LocalStore, MockKeychainBackend, StandardPaths,
+    CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, LATEST_SCHEMA_VERSION, LocalStore,
+    MockKeychainBackend, StandardPaths,
 };
 use clustivo_types::{
-    AppConfig, AppError, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent, ExportFormat,
-    HealthLevel, HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary,
-    HelmRepoEntry, HelmRevisionDiff, InstallOrigin, LogChunk, LogLine, LogSeverity, LogSpan,
-    LogStreamId, LogStreamSpec, LogTarget, ObjectKey, OsKind, PlatformProfile, PortForwardId,
-    PortForwardState, PortForwardStatus, PortForwardTarget, ResourceCategory, ResourceKindRef,
-    ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge,
-    TopologyGraph, TopologyGroupBox, TopologyLayoutKind, TopologyNode, TopologyRelationKind,
-    UpdateReleaseInfo, UpdateState, UpdateStatusSnapshot, VtCell, VtCellFlags, VtColor, VtCursor,
-    VtGridSnapshot, XRayTreeNode,
+    AppConfig, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSeverity,
+    AppErrorSource, ClusterConnectionState, ClusterId, CoreCommand, CoreEvent,
+    DiagnosticBundleSummary, DiagnosticExportFormat, ErrorKind, ExportFormat, HealthLevel,
+    HelmDiffLine, HelmDiffLineKind, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
+    HelmRevisionDiff, InstallOrigin, LogChunk, LogLine, LogSeverity, LogSpan, LogStreamId,
+    LogStreamSpec, LogTarget, ObjectKey, OsKind, PlatformProfile, PortForwardId, PortForwardState,
+    PortForwardStatus, PortForwardTarget, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, TopologyEdge, TopologyGraph,
+    TopologyGroupBox, TopologyLayoutKind, TopologyNode, TopologyRelationKind, UpdateReleaseInfo,
+    UpdateState, UpdateStatusSnapshot, VtCell, VtCellFlags, VtColor, VtCursor, VtGridSnapshot,
+    XRayTreeNode,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -28,10 +31,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::AiApprovalStore;
+use crate::diagnostics::{
+    ClustivoDiagnosticEnv, describe_filter_summary, format_bundle_json, format_bundle_markdown,
+    redact_diagnostic_text, save_diagnostic_report_to_dir, save_diagnostic_report_to_path,
+};
 use crate::mcp::LocalMcpServer;
 use crate::mock_seed::{
-    MockClusterState, MockWorld, b64_decode, build_mock_world, default_mock_config,
-    mock_triage_for_pod,
+    MockClusterState, MockWorld, PROD_CLUSTER_ID, STAGING_CLUSTER_ID, b64_decode, build_mock_world,
+    default_mock_config, mock_triage_for_pod,
 };
 use crate::real_helpers::redact_helm_release_detail;
 use crate::safety::SafetyGuard;
@@ -308,6 +315,7 @@ impl MockCoreBackend {
     }
 
     fn new_inner(now_epoch_ms: i64, config: AppConfig, store: Arc<LocalStore>) -> Self {
+        seed_mock_error_logs(&store, now_epoch_ms);
         Self {
             paths: StandardPaths::for_home(std::env::temp_dir().join("clustivo-mock")),
             profile: PlatformProfile {
@@ -3179,6 +3187,134 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::LoadUiWorkspaceState { cluster_id } => {
                 self.mock_load_ui_workspace_state(cluster_id, &events).await
             }
+
+            // --- Application Error Logs & Diagnostics ---
+            CoreCommand::ListAppErrorLogs { filter } => {
+                let (entries, total_stored) = self
+                    .store
+                    .list_app_error_logs(&filter, Some(MOCK_ERROR_LOG_SESSION_ID))?;
+                let log_file_path = self
+                    .paths
+                    .clustivo_log_file()
+                    .to_string_lossy()
+                    .into_owned();
+                drop(
+                    events
+                        .send(CoreEvent::AppErrorLogsLoaded {
+                            entries,
+                            total_stored,
+                            log_file_path,
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::RecordAppErrorLog { mut entry } => {
+                entry.message = redact_diagnostic_text(&entry.message, false).0;
+                entry.detail = entry
+                    .detail
+                    .as_deref()
+                    .map(|d| redact_diagnostic_text(d, false).0);
+                if entry.session_id.is_none() {
+                    entry.session_id = Some(MOCK_ERROR_LOG_SESSION_ID.to_owned());
+                }
+                if entry.app_version.is_none() {
+                    entry.app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+                }
+                if entry.schema_version.is_none() {
+                    entry.schema_version = Some(LATEST_SCHEMA_VERSION);
+                }
+                let saved = self.store.insert_or_collapse_app_error_log(&entry)?;
+                drop(events.send(CoreEvent::AppErrorLogRecorded(saved)).await);
+                Ok(())
+            }
+            CoreCommand::ClearAppErrorLogs {
+                cleared_before_epoch_ms,
+            } => {
+                let cleared_at_epoch_ms = cleared_before_epoch_ms.unwrap_or_else(current_epoch_ms);
+                let deleted_rows = self.store.clear_app_error_logs(cleared_before_epoch_ms)?;
+                drop(
+                    events
+                        .send(CoreEvent::AppErrorLogsCleared {
+                            deleted_rows,
+                            cleared_at_epoch_ms,
+                        })
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::ExportDiagnosticReport {
+                filter,
+                format,
+                output_path,
+                active_view,
+                breadcrumbs,
+            } => {
+                let now_ms = current_epoch_ms();
+                let (entries, _) = self
+                    .store
+                    .list_app_error_logs(&filter, Some(MOCK_ERROR_LOG_SESSION_ID))?;
+                let cfg = self.config();
+                let connected_clusters = self.world.read().map(|w| w.clusters.len()).unwrap_or(0);
+                let env = ClustivoDiagnosticEnv {
+                    app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    build_target: clustivo_platform::current_build_target(),
+                    git_sha: clustivo_platform::current_git_sha(),
+                    session_id: Some(MOCK_ERROR_LOG_SESSION_ID.to_owned()),
+                    sqlite_schema_version: LATEST_SCHEMA_VERSION,
+                    os_arch: format!("{:?}/{}", self.profile.os, self.profile.arch),
+                    connected_clusters,
+                    global_read_only: cfg.global_read_only,
+                    theme: format!("{:?}", cfg.theme),
+                    locale: format!("{:?}", cfg.language),
+                    active_view,
+                    breadcrumbs,
+                };
+                let filter_summary = describe_filter_summary(&filter);
+                let (content, redacted_lines) = match format {
+                    DiagnosticExportFormat::Markdown => {
+                        format_bundle_markdown(&entries, &self.profile, &env, &filter_summary)
+                    }
+                    DiagnosticExportFormat::Json => {
+                        format_bundle_json(&entries, &self.profile, &env, &filter_summary, now_ms)?
+                    }
+                };
+                let saved_path = if let Some(explicit) = output_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    save_diagnostic_report_to_path(std::path::Path::new(explicit), &content)?
+                } else {
+                    save_diagnostic_report_to_dir(
+                        &self.paths.diagnostic_reports_dir(),
+                        &content,
+                        format.file_extension(),
+                        now_ms,
+                    )?
+                };
+                let preview: String = content.chars().take(1_200).collect();
+                drop(
+                    events
+                        .send(CoreEvent::DiagnosticReportExported(
+                            DiagnosticBundleSummary {
+                                saved_path: saved_path.to_string_lossy().into_owned(),
+                                format,
+                                entry_count: entries.len(),
+                                bytes_written: content.len(),
+                                redacted_lines,
+                                generated_at_epoch_ms: now_ms,
+                                preview,
+                            },
+                        ))
+                        .await,
+                );
+                Ok(())
+            }
+            CoreCommand::OpenAppLogFile => {
+                // Safe no-op in MockCoreBackend so headless tests never launch host apps.
+                Ok(())
+            }
         }
     }
 
@@ -3195,6 +3331,126 @@ impl CoreBackend for MockCoreBackend {
 
     fn paths(&self) -> StandardPaths {
         self.paths.clone()
+    }
+}
+
+const MOCK_ERROR_LOG_SESSION_ID: &str = "gui-mock-000001";
+
+fn seed_mock_error_logs(store: &LocalStore, now_epoch_ms: i64) {
+    if let Ok((_, existing)) = store.list_app_error_logs(&AppErrorLogFilter::default(), None)
+        && existing > 0
+    {
+        return;
+    }
+
+    let entries = [
+        AppErrorLogEntry {
+            id: 0,
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(15_000),
+            severity: AppErrorSeverity::Error,
+            source: AppErrorSource::K8s,
+            target: "clustivo_k8s::watch".to_owned(),
+            error_kind: Some(ErrorKind::Forbidden),
+            error_code: Some("K8S_WATCH_403".to_owned()),
+            os_errno: None,
+            cluster_id: Some(ClusterId::from(PROD_CLUSTER_ID)),
+            message: "RBAC forbidden listing cluster-scoped Secrets (403); falling back to namespace watch"
+                .to_owned(),
+            detail: Some(
+                "HTTP 403 Forbidden: secrets is forbidden at cluster scope\n\
+                 Authorization: Bearer eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyOTk5In0.bW9ja3NpZ25hdHVyZQ\n\
+                 kubeconfig: /Users/operator/.kube/config"
+                    .to_owned(),
+            ),
+            callsite: Some("crates/clustivo-k8s/src/watch.rs:214".to_owned()),
+            thread_name: Some("tokio-runtime-worker".to_owned()),
+            span_trace: vec![
+                "watch_resource_kind{kind=Secret}".to_owned(),
+                "list_fallback".to_owned(),
+            ],
+            session_id: Some(MOCK_ERROR_LOG_SESSION_ID.to_owned()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            schema_version: Some(LATEST_SCHEMA_VERSION),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 4,
+            first_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(48_000)),
+            last_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(15_000)),
+        },
+        AppErrorLogEntry {
+            id: 0,
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(90_000),
+            severity: AppErrorSeverity::Warn,
+            source: AppErrorSource::K8s,
+            target: "clustivo_k8s::pool".to_owned(),
+            error_kind: Some(ErrorKind::Auth),
+            error_code: Some("EXEC_AUTH_TIMEOUT".to_owned()),
+            os_errno: None,
+            cluster_id: Some(ClusterId::from(STAGING_CLUSTER_ID)),
+            message: "Exec credential plugin gke-gcloud-auth-plugin exceeded 5s soft deadline"
+                .to_owned(),
+            detail: Some("Retried token refresh cleanly on attempt 2".to_owned()),
+            callsite: Some("crates/clustivo-k8s/src/pool.rs:142".to_owned()),
+            thread_name: Some("tokio-runtime-worker".to_owned()),
+            span_trace: vec!["connect_cluster".to_owned()],
+            session_id: Some(MOCK_ERROR_LOG_SESSION_ID.to_owned()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            schema_version: Some(LATEST_SCHEMA_VERSION),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(90_000)),
+            last_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(90_000)),
+        },
+        AppErrorLogEntry {
+            id: 0,
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(3_600_000),
+            severity: AppErrorSeverity::Error,
+            source: AppErrorSource::Helm,
+            target: "clustivo_helm::decode".to_owned(),
+            error_kind: Some(ErrorKind::Helm),
+            error_code: Some("HELM_DECODE_CRC".to_owned()),
+            os_errno: None,
+            cluster_id: Some(ClusterId::from(PROD_CLUSTER_ID)),
+            message: "Failed decoding legacy Helm v3 release secret sh.helm.release.v1.payments.v1"
+                .to_owned(),
+            detail: Some("gzip CRC32 mismatch while inflating release payload".to_owned()),
+            callsite: Some("crates/clustivo-helm/src/decode.rs:88".to_owned()),
+            thread_name: Some("tokio-blocking".to_owned()),
+            span_trace: vec!["inspect_helm_release".to_owned()],
+            session_id: Some("gui-prev-000000".to_owned()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            schema_version: Some(LATEST_SCHEMA_VERSION),
+            origin: AppErrorLogOrigin::Database,
+            occurrence_count: 1,
+            first_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(3_600_000)),
+            last_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(3_600_000)),
+        },
+        AppErrorLogEntry {
+            id: 0,
+            timestamp_epoch_ms: now_epoch_ms.saturating_sub(240_000),
+            severity: AppErrorSeverity::Info,
+            source: AppErrorSource::Updater,
+            target: "clustivo_core::updater".to_owned(),
+            error_kind: Some(ErrorKind::UpdateCheckUnavailable),
+            error_code: Some("UPDATE_CHECK_OFFLINE".to_owned()),
+            os_errno: None,
+            cluster_id: None,
+            message: "Skipped background release check while running offline".to_owned(),
+            detail: None,
+            callsite: Some("crates/clustivo-core/src/updater.rs:312".to_owned()),
+            thread_name: Some("tokio-blocking".to_owned()),
+            span_trace: Vec::new(),
+            session_id: Some(MOCK_ERROR_LOG_SESSION_ID.to_owned()),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            schema_version: Some(LATEST_SCHEMA_VERSION),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(240_000)),
+            last_seen_epoch_ms: Some(now_epoch_ms.saturating_sub(240_000)),
+        },
+    ];
+
+    for entry in &entries {
+        drop(store.insert_or_collapse_app_error_log(entry));
     }
 }
 

@@ -7,6 +7,7 @@ pub mod command;
 pub mod config;
 pub mod ecosystem;
 pub mod error;
+pub mod error_logs;
 pub mod filter;
 pub mod helm;
 pub mod identity;
@@ -35,6 +36,11 @@ pub use ecosystem::{
     SshConfigHostSource, WasmExtensionSummary, WorkspacePresetBundle,
 };
 pub use error::{AppError, ErrorKind};
+pub use error_logs::{
+    AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter,
+    AppErrorSeverity, AppErrorSource, DEFAULT_ERROR_LOG_LIMIT, DiagnosticBreadcrumb,
+    DiagnosticBreadcrumbKind, DiagnosticBundleSummary, DiagnosticExportFormat,
+};
 pub use filter::{ColumnFilterExpr, FilterOp, FilterParseError, FilterToken, parse_duration_secs};
 pub use helm::{
     ArgoSyncOptions, GitOpsAppSummary, GitOpsFleetCell, GitOpsFleetMatrix, GitOpsTool,
@@ -737,5 +743,98 @@ mod tests {
         let legacy_plugin: PluginActionDef =
             serde_json::from_str(r#"{"id":"p1","name":"P1","command":"kubectl"}"#).unwrap();
         assert!(!legacy_plugin.read_only_safe);
+    }
+
+    #[test]
+    fn error_log_commands_and_events_serde_round_trip_and_non_mutating() {
+        let entry = AppErrorLogEntry {
+            id: 42,
+            timestamp_epoch_ms: 1_750_000_000_000,
+            severity: AppErrorSeverity::Error,
+            source: AppErrorSource::K8s,
+            target: "clustivo_k8s::watch".to_owned(),
+            error_kind: Some(ErrorKind::Forbidden),
+            error_code: Some("K8S_WATCH_403".to_owned()),
+            os_errno: None,
+            cluster_id: Some(ClusterId::from("prod-us-east")),
+            message: "RBAC forbidden watching secrets".to_owned(),
+            detail: Some("HTTP 403".to_owned()),
+            callsite: Some("crates/clustivo-k8s/src/watch.rs:120".to_owned()),
+            thread_name: Some("tokio-runtime-worker".to_owned()),
+            span_trace: vec!["watch_pods".to_owned()],
+            session_id: Some("gui-1234-abcdef".to_owned()),
+            app_version: Some("0.1.0".to_owned()),
+            schema_version: Some(3),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 3,
+            first_seen_epoch_ms: Some(1_750_000_000_000),
+            last_seen_epoch_ms: Some(1_750_000_020_000),
+        };
+
+        let commands = [
+            CoreCommand::ListAppErrorLogs {
+                filter: AppErrorLogFilter::default(),
+            },
+            CoreCommand::RecordAppErrorLog {
+                entry: entry.clone(),
+            },
+            CoreCommand::ClearAppErrorLogs {
+                cleared_before_epoch_ms: Some(1_750_000_050_000),
+            },
+            CoreCommand::ExportDiagnosticReport {
+                filter: AppErrorLogFilter {
+                    min_severity: Some(AppErrorSeverity::Warn),
+                    ..AppErrorLogFilter::default()
+                },
+                format: DiagnosticExportFormat::Markdown,
+                output_path: None,
+                active_view: Some("error_logs".to_owned()),
+                breadcrumbs: vec![DiagnosticBreadcrumb {
+                    timestamp_epoch_ms: 1_750_000_000_000,
+                    kind: DiagnosticBreadcrumbKind::Nav,
+                    summary: "Opened Error Logs".to_owned(),
+                }],
+            },
+            CoreCommand::OpenAppLogFile,
+        ];
+
+        for cmd in &commands {
+            assert!(
+                !cmd.is_cluster_mutation(),
+                "error log command must never be a cluster mutation: {cmd:?}"
+            );
+            let json = serde_json::to_string(cmd).expect("serialize error log cmd");
+            let back: CoreCommand = serde_json::from_str(&json).expect("deserialize error log cmd");
+            assert_eq!(cmd, &back);
+        }
+
+        let events = [
+            CoreEvent::AppErrorLogsLoaded {
+                entries: vec![entry.clone()],
+                total_stored: 1,
+                log_file_path: "/tmp/clustivo.log".to_owned(),
+            },
+            CoreEvent::AppErrorLogRecorded(entry),
+            CoreEvent::AppErrorLogsCleared {
+                deleted_rows: 5,
+                cleared_at_epoch_ms: 1_750_000_100_000,
+            },
+            CoreEvent::DiagnosticReportExported(DiagnosticBundleSummary {
+                saved_path: "/tmp/reports/diagnostic-report.md".to_owned(),
+                format: DiagnosticExportFormat::Markdown,
+                entry_count: 1,
+                bytes_written: 512,
+                redacted_lines: 2,
+                generated_at_epoch_ms: 1_750_000_100_000,
+                preview: "## Clustivo Diagnostic Report".to_owned(),
+            }),
+        ];
+
+        for evt in &events {
+            let json = serde_json::to_string(evt).expect("serialize error log evt");
+            let back: CoreEvent = serde_json::from_str(&json).expect("deserialize error log evt");
+            assert_eq!(evt, &back);
+            assert!(!format!("{evt:?}").is_empty());
+        }
     }
 }

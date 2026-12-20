@@ -21,17 +21,22 @@ use clustivo_helm::{
 use clustivo_k8s::codec::json_to_yaml;
 use clustivo_k8s::metrics::{promql_cpu_cfs_throttling, promql_oom_kills};
 use clustivo_platform::{
-    CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, load_keymaps_or_default, load_policies_or_default,
-    parse_ssh_config_hosts, save_config_atomic, save_keymaps_atomic,
+    CLUSTIVO_KEYCHAIN_SERVICE, KeymapsFile, LATEST_SCHEMA_VERSION, clear_persisted_log_file,
+    current_build_target, current_git_sha, current_session_id, global_breadcrumbs,
+    global_diagnostic_ring, load_keymaps_or_default, load_logs_cleared_after,
+    load_policies_or_default, open_local_file_in_os, parse_ssh_config_hosts,
+    read_recent_log_file_after, save_config_atomic, save_keymaps_atomic,
 };
 use clustivo_types::{
-    AiEvent, AiSessionId, AppError, AppProject, ArgoSyncOptions, AuditHistoryItem,
+    AiEvent, AiSessionId, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
+    AppErrorSeverity, AppErrorSource, AppProject, ArgoSyncOptions, AuditHistoryItem,
     CloudProviderKind, ClusterId, ClusterSnapshot, ConfigSnapshotMeta, CoreCommand, CoreEvent,
-    DiscoveredCloudCluster, DrainOptions, DrainReport, EphemeralContainerSpec,
-    ExternalPrometheusConfig, GitOpsTool, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry,
-    HelmUpgradeSpec, HttpBenchmarkSpec, KeymapBinding, MetricUnit, NodeTaintLabelPatch, ObjectKey,
-    PortForwardSpec, PromQlQuerySpec, ResourceCategory, ResourceKindRef, ResourceUid,
-    SecretPatchEntry, SweepAllFilter,
+    DiagnosticBreadcrumb, DiagnosticBundleSummary, DiagnosticExportFormat, DiscoveredCloudCluster,
+    DrainOptions, DrainReport, EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig,
+    GitOpsTool, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry, HelmUpgradeSpec,
+    HttpBenchmarkSpec, KeymapBinding, MetricUnit, NodeTaintLabelPatch, ObjectKey, PortForwardSpec,
+    PromQlQuerySpec, ResourceCategory, ResourceKindRef, ResourceUid, SecretPatchEntry,
+    SweepAllFilter,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -43,6 +48,11 @@ use crate::ai_acp::{
     run_ai_prompt_with_keychain_arc,
 };
 use crate::cloud_wizards::{discover_cloud_clusters, import_cloud_cluster_non_destructive};
+use crate::diagnostics::{
+    ClustivoDiagnosticEnv, describe_filter_summary, format_bundle_json, format_bundle_markdown,
+    merge_error_log_sources, redact_diagnostic_text, save_diagnostic_report_to_dir,
+    save_diagnostic_report_to_path,
+};
 use crate::opencost::fetch_opencost_allocations;
 use crate::plugins::{DEFAULT_PLUGIN_TIMEOUT, PluginContext, execute_plugin_action, load_plugins};
 use crate::presets::{export_workspace_preset, import_workspace_preset};
@@ -2587,6 +2597,412 @@ impl RealCoreBackend {
                 })
                 .await,
         );
+        Ok(())
+    }
+
+    // --- Application Error Logs & Diagnostics ---
+
+    pub(crate) fn classify_command_for_error_log(
+        cmd: &CoreCommand,
+    ) -> (AppErrorSource, &'static str, Option<ClusterId>) {
+        let cluster_id = cmd.target_cluster_id().cloned();
+        let (source, target) = match cmd {
+            CoreCommand::ListHelmReleases { .. }
+            | CoreCommand::InspectHelmRelease { .. }
+            | CoreCommand::DiffHelmRevisions { .. }
+            | CoreCommand::HelmListRepos
+            | CoreCommand::HelmAddRepo { .. }
+            | CoreCommand::HelmUpdateRepos
+            | CoreCommand::HelmSearchCharts { .. }
+            | CoreCommand::HelmFetchChartReadme { .. }
+            | CoreCommand::HelmInstall(_)
+            | CoreCommand::HelmUpgrade(_)
+            | CoreCommand::HelmRollback { .. }
+            | CoreCommand::HelmUninstall { .. }
+            | CoreCommand::HelmTemplateDryRun { .. }
+            | CoreCommand::GitOpsSync { .. }
+            | CoreCommand::GitOpsReconcile { .. }
+            | CoreCommand::GitOpsSuspend { .. }
+            | CoreCommand::BuildGitOpsFleetMatrix { .. }
+            | CoreCommand::DiffLocalManifests { .. } => (AppErrorSource::Helm, "clustivo_helm"),
+            CoreCommand::OpenTerminal { .. }
+            | CoreCommand::AttachPod { .. }
+            | CoreCommand::TerminalInput { .. }
+            | CoreCommand::TerminalResize { .. }
+            | CoreCommand::CloseTerminal { .. }
+            | CoreCommand::StartLogStream(_)
+            | CoreCommand::StopLogStream { .. } => (AppErrorSource::Terminal, "clustivo_terminal"),
+            CoreCommand::CheckForUpdates { .. }
+            | CoreCommand::DownloadAndStageUpdate
+            | CoreCommand::ApplyStagedUpdate
+            | CoreCommand::CancelUpdate
+            | CoreCommand::SkipUpdateVersion { .. }
+            | CoreCommand::SetUpdateSettings { .. } => {
+                (AppErrorSource::Updater, "clustivo_core::updater")
+            }
+            CoreCommand::StartMcpServer
+            | CoreCommand::StopMcpServer
+            | CoreCommand::McpServerStatus => (AppErrorSource::Mcp, "clustivo_core::mcp"),
+            CoreCommand::ListAiAgents
+            | CoreCommand::SendAiPrompt { .. }
+            | CoreCommand::ApproveAiAction { .. }
+            | CoreCommand::DenyAiAction { .. } => (AppErrorSource::Ai, "clustivo_core::ai_acp"),
+            CoreCommand::RunPluginAction { .. } | CoreCommand::ListWasmExtensions => {
+                (AppErrorSource::Plugin, "clustivo_core::plugins")
+            }
+            CoreCommand::ReloadKubeconfigs
+            | CoreCommand::ConnectCluster { .. }
+            | CoreCommand::DisconnectCluster { .. }
+            | CoreCommand::ReauthCluster { .. }
+            | CoreCommand::ProbeControlPlane { .. }
+            | CoreCommand::EvaluateRbac { .. }
+            | CoreCommand::WatchResourceKind { .. }
+            | CoreCommand::UnwatchResourceKind { .. }
+            | CoreCommand::FetchResourceFull { .. }
+            | CoreCommand::DiffResources { .. }
+            | CoreCommand::SweepAllResources { .. }
+            | CoreCommand::DryRunApplyYaml { .. }
+            | CoreCommand::ApplyYaml { .. }
+            | CoreCommand::ScaleWorkload { .. }
+            | CoreCommand::RolloutRestart { .. }
+            | CoreCommand::RolloutPause { .. }
+            | CoreCommand::RolloutResume { .. }
+            | CoreCommand::RolloutRollback { .. }
+            | CoreCommand::TriggerCronJob { .. }
+            | CoreCommand::SuspendJobOrCronJob { .. }
+            | CoreCommand::EvictPod { .. }
+            | CoreCommand::ResizePvc { .. }
+            | CoreCommand::SetDefaultIngressClass { .. }
+            | CoreCommand::PatchSecretData { .. }
+            | CoreCommand::DeleteResource { .. }
+            | CoreCommand::ForceFinalize { .. }
+            | CoreCommand::RevealSecret { .. }
+            | CoreCommand::CordonNode { .. }
+            | CoreCommand::UncordonNode { .. }
+            | CoreCommand::DrainNode { .. }
+            | CoreCommand::PatchNodeTaintsLabels { .. }
+            | CoreCommand::AttachEphemeralContainer { .. }
+            | CoreCommand::ListContainerFiles { .. }
+            | CoreCommand::ReadContainerFile { .. }
+            | CoreCommand::StartPortForward(_)
+            | CoreCommand::StopPortForward { .. }
+            | CoreCommand::PollMetrics { .. }
+            | CoreCommand::RunPromQlQuery(_)
+            | CoreCommand::ListPrometheusAlerts { .. }
+            | CoreCommand::FetchKubeletNodeStats { .. }
+            | CoreCommand::FetchOpenApiSchema { .. }
+            | CoreCommand::ExportServiceAccountKubeconfig { .. } => {
+                (AppErrorSource::K8s, "clustivo_k8s")
+            }
+            CoreCommand::SaveConfig(_)
+            | CoreCommand::StoreNetworkProfileSecret { .. }
+            | CoreCommand::SaveKeymaps { .. }
+            | CoreCommand::LoadKeymaps
+            | CoreCommand::SaveUiWorkspaceState { .. }
+            | CoreCommand::LoadUiWorkspaceState { .. }
+            | CoreCommand::OpenAppLogFile => (AppErrorSource::Platform, "clustivo_platform"),
+            _ => (AppErrorSource::Core, "clustivo_core::real"),
+        };
+        (source, target, cluster_id)
+    }
+
+    /// Redacts and persists `err` into SQLite `app_error_logs` and emits
+    /// `CoreEvent::AppErrorLogRecorded`, skipping `ErrorKind::Cancelled`.
+    pub(crate) async fn record_app_error(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+        source: AppErrorSource,
+        target: &str,
+        cluster_id: Option<ClusterId>,
+        err: &AppError,
+    ) {
+        if err.kind == ErrorKind::Cancelled {
+            return;
+        }
+        let severity = if err.kind == ErrorKind::UpdateCheckUnavailable {
+            AppErrorSeverity::Info
+        } else {
+            AppErrorSeverity::Error
+        };
+        let (clean_msg, _) = redact_diagnostic_text(&err.message, false);
+        let clean_detail = err
+            .detail
+            .as_deref()
+            .map(|d| redact_diagnostic_text(d, false).0);
+        let now = current_epoch_ms();
+        let entry = AppErrorLogEntry {
+            id: 0,
+            timestamp_epoch_ms: now,
+            severity,
+            source,
+            target: target.to_owned(),
+            error_kind: Some(err.kind),
+            error_code: Some(format!("{:?}", err.kind).to_ascii_uppercase()),
+            os_errno: None,
+            cluster_id,
+            message: clean_msg,
+            detail: clean_detail,
+            callsite: None,
+            thread_name: std::thread::current().name().map(str::to_owned),
+            span_trace: Vec::new(),
+            session_id: current_session_id().map(str::to_owned),
+            app_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+            schema_version: Some(LATEST_SCHEMA_VERSION),
+            origin: AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: Some(now),
+            last_seen_epoch_ms: Some(now),
+        };
+
+        let store = Arc::clone(self.store());
+        let saved =
+            tokio::task::spawn_blocking(move || store.insert_or_collapse_app_error_log(&entry))
+                .await;
+        if let Ok(Ok(persisted)) = saved {
+            drop(events.send(CoreEvent::AppErrorLogRecorded(persisted)).await);
+        }
+    }
+
+    /// Persists `err` (skipping `ErrorKind::Cancelled`), emits `CoreEvent::AppErrorLogRecorded`,
+    /// and then emits `CoreEvent::Error(err)`.
+    #[allow(dead_code)]
+    pub(crate) async fn emit_and_record_error(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+        source: AppErrorSource,
+        target: &str,
+        cluster_id: Option<ClusterId>,
+        err: AppError,
+    ) {
+        self.record_app_error(events, source, target, cluster_id, &err)
+            .await;
+        drop(events.send(CoreEvent::Error(err)).await);
+    }
+
+    pub(crate) async fn handle_list_app_error_logs(
+        &self,
+        filter: AppErrorLogFilter,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let store = Arc::clone(self.store());
+        let paths = self.paths();
+        let (entries, total_stored, log_file_path) =
+            tokio::task::spawn_blocking(move || -> Result<_, AppError> {
+                let current_sess = current_session_id();
+                let cleared_after = load_logs_cleared_after(&paths);
+                let (db_entries, total_stored) = store.list_app_error_logs(
+                    &AppErrorLogFilter {
+                        limit: clustivo_platform::MAX_STORED_APP_ERROR_LOGS,
+                        ..AppErrorLogFilter::default()
+                    },
+                    current_sess,
+                )?;
+                let live_entries = global_diagnostic_ring().snapshot();
+                let log_path = paths.clustivo_log_file();
+                let file_entries = read_recent_log_file_after(&log_path, cleared_after, 500);
+                let merged = merge_error_log_sources(
+                    db_entries,
+                    live_entries,
+                    file_entries,
+                    cleared_after,
+                    &filter,
+                    current_sess,
+                );
+                Ok((
+                    merged,
+                    total_stored,
+                    log_path.to_string_lossy().into_owned(),
+                ))
+            })
+            .await
+            .map_err(|e| AppError::internal(format!("list_app_error_logs task failed: {e}")))??;
+
+        drop(
+            events
+                .send(CoreEvent::AppErrorLogsLoaded {
+                    entries,
+                    total_stored,
+                    log_file_path,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_record_app_error_log(
+        &self,
+        mut entry: AppErrorLogEntry,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        entry.message = redact_diagnostic_text(&entry.message, false).0;
+        entry.detail = entry
+            .detail
+            .as_deref()
+            .map(|d| redact_diagnostic_text(d, false).0);
+        if entry.session_id.is_none() {
+            entry.session_id = current_session_id().map(str::to_owned);
+        }
+        if entry.app_version.is_none() {
+            entry.app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+        }
+        if entry.schema_version.is_none() {
+            entry.schema_version = Some(LATEST_SCHEMA_VERSION);
+        }
+
+        let store = Arc::clone(self.store());
+        let saved =
+            tokio::task::spawn_blocking(move || store.insert_or_collapse_app_error_log(&entry))
+                .await
+                .map_err(|e| {
+                    AppError::internal(format!("record_app_error_log task failed: {e}"))
+                })??;
+
+        drop(events.send(CoreEvent::AppErrorLogRecorded(saved)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_clear_app_error_logs(
+        &self,
+        cleared_before_epoch_ms: Option<i64>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let cleared_at = cleared_before_epoch_ms.unwrap_or_else(current_epoch_ms);
+        global_diagnostic_ring().clear();
+
+        let store = Arc::clone(self.store());
+        let paths = self.paths();
+        let deleted_rows = tokio::task::spawn_blocking(move || -> Result<usize, AppError> {
+            let deleted = store.clear_app_error_logs(cleared_before_epoch_ms)?;
+            clear_persisted_log_file(&paths, cleared_at)?;
+            Ok(deleted)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("clear_app_error_logs task failed: {e}")))??;
+
+        drop(
+            events
+                .send(CoreEvent::AppErrorLogsCleared {
+                    deleted_rows,
+                    cleared_at_epoch_ms: cleared_at,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_export_diagnostic_report(
+        &self,
+        filter: AppErrorLogFilter,
+        format: DiagnosticExportFormat,
+        output_path: Option<String>,
+        active_view: Option<String>,
+        breadcrumbs: Vec<DiagnosticBreadcrumb>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let store = Arc::clone(self.store());
+        let paths = self.paths();
+        let profile = self.profile();
+        let cfg = self.config();
+        let connected_clusters = self.connected_cluster_count();
+        let now_ms = current_epoch_ms();
+
+        let summary =
+            tokio::task::spawn_blocking(move || -> Result<DiagnosticBundleSummary, AppError> {
+                let current_sess = current_session_id();
+                let cleared_after = load_logs_cleared_after(&paths);
+                let (db_entries, _) = store.list_app_error_logs(
+                    &AppErrorLogFilter {
+                        limit: clustivo_platform::MAX_STORED_APP_ERROR_LOGS,
+                        ..AppErrorLogFilter::default()
+                    },
+                    current_sess,
+                )?;
+                let live_entries = global_diagnostic_ring().snapshot();
+                let file_entries =
+                    read_recent_log_file_after(&paths.clustivo_log_file(), cleared_after, 500);
+                let entries = merge_error_log_sources(
+                    db_entries,
+                    live_entries,
+                    file_entries,
+                    cleared_after,
+                    &filter,
+                    current_sess,
+                );
+
+                let effective_breadcrumbs = if breadcrumbs.is_empty() {
+                    global_breadcrumbs().snapshot()
+                } else {
+                    breadcrumbs
+                };
+                let env = ClustivoDiagnosticEnv {
+                    app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                    build_target: current_build_target(),
+                    git_sha: current_git_sha(),
+                    session_id: current_sess.map(str::to_owned),
+                    sqlite_schema_version: LATEST_SCHEMA_VERSION,
+                    os_arch: format!("{:?}/{}", profile.os, profile.arch),
+                    connected_clusters,
+                    global_read_only: cfg.global_read_only,
+                    theme: format!("{:?}", cfg.theme),
+                    locale: format!("{:?}", cfg.language),
+                    active_view,
+                    breadcrumbs: effective_breadcrumbs,
+                };
+                let filter_summary = describe_filter_summary(&filter);
+
+                let (content, redacted_lines) = match format {
+                    DiagnosticExportFormat::Markdown => {
+                        format_bundle_markdown(&entries, &profile, &env, &filter_summary)
+                    }
+                    DiagnosticExportFormat::Json => {
+                        format_bundle_json(&entries, &profile, &env, &filter_summary, now_ms)?
+                    }
+                };
+
+                let saved_path = if let Some(explicit) = output_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    save_diagnostic_report_to_path(&PathBuf::from(explicit), &content)?
+                } else {
+                    save_diagnostic_report_to_dir(
+                        &paths.diagnostic_reports_dir(),
+                        &content,
+                        format.file_extension(),
+                        now_ms,
+                    )?
+                };
+
+                let preview: String = content.chars().take(1_200).collect();
+                Ok(DiagnosticBundleSummary {
+                    saved_path: saved_path.to_string_lossy().into_owned(),
+                    format,
+                    entry_count: entries.len(),
+                    bytes_written: content.len(),
+                    redacted_lines,
+                    generated_at_epoch_ms: now_ms,
+                    preview,
+                })
+            })
+            .await
+            .map_err(|e| {
+                AppError::internal(format!("export_diagnostic_report task failed: {e}"))
+            })??;
+
+        drop(
+            events
+                .send(CoreEvent::DiagnosticReportExported(summary))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_open_app_log_file(&self) -> Result<(), AppError> {
+        let log_path = self.paths().clustivo_log_file();
+        tokio::task::spawn_blocking(move || open_local_file_in_os(&log_path))
+            .await
+            .map_err(|e| AppError::internal(format!("open_app_log_file task failed: {e}")))??;
         Ok(())
     }
 

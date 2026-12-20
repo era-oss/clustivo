@@ -5,6 +5,7 @@
 
 pub mod ai_acp;
 pub mod cloud_wizards;
+pub mod diagnostics;
 pub mod http_local;
 pub mod mcp;
 pub mod mock;
@@ -36,6 +37,14 @@ pub use cloud_wizards::{
     build_import_command_args, discover_cloud_clusters, import_cloud_cluster_non_destructive,
     parse_aks_clusters_json, parse_eks_clusters_json, parse_gke_clusters_json,
     validate_cloud_cli_token, validate_discovered_cloud_cluster,
+};
+pub use diagnostics::{
+    CLUSTIVO_GITHUB_ISSUES_URL, ClustivoDiagnosticEnv, GITHUB_ISSUE_URL_BUDGET_UNIX,
+    GITHUB_ISSUE_URL_BUDGET_WINDOWS, build_prefilled_github_issue_url,
+    build_prefilled_github_issue_url_with_budget, describe_filter_summary, format_bundle_json,
+    format_bundle_markdown, format_single_error_markdown, format_utc_timestamp,
+    merge_error_log_sources, redact_diagnostic_text, save_diagnostic_report_to_dir,
+    save_diagnostic_report_to_path,
 };
 pub use mcp::{LocalMcpServer, McpDataSource, StaticMcpDataSource, dispatch_jsonrpc_message};
 pub use mock::MockCoreBackend;

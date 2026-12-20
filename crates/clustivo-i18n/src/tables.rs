@@ -1029,6 +1029,151 @@ define_i18n_catalog! {
     CatalogUnpin => ("catalog.unpin", "Unpin", "Bỏ Ghim"),
     CatalogLockRo => ("catalog.lock_ro", "Lock RO", "Khóa Chỉ Đọc"),
     CatalogUnlockRw => ("catalog.unlock_rw", "Unlock RW", "Mở Ghi"),
+
+    // Application Error Logs & Diagnostics
+    NavErrorLogs => ("nav.error_logs", "Error Logs", "Nhật Ký Lỗi"),
+    ErrorLogsTitle => (
+        "error_logs.title",
+        "Application Error & Diagnostic Logs",
+        "Nhật Ký Lỗi & Chẩn Đoán Ứng Dụng"
+    ),
+    ErrorLogsSubtitle => (
+        "error_logs.subtitle",
+        "Captured runtime errors, warnings, panics, and sanitized bug reports",
+        "Lỗi khi chạy, cảnh báo, panic và báo cáo lỗi đã ẩn bí mật"
+    ),
+    ErrorLogsFilterAll => ("error_logs.filter_all", "All", "Tất cả"),
+    ErrorLogsFilterErrors => ("error_logs.filter_errors", "Errors", "Lỗi"),
+    ErrorLogsFilterWarnings => ("error_logs.filter_warnings", "Warnings", "Cảnh báo"),
+    ErrorLogsFilterInfo => ("error_logs.filter_info", "Info", "Thông tin"),
+    ErrorLogsSessionLabel => ("error_logs.session_label", "Session", "Phiên"),
+    ErrorLogsSessionAll => ("error_logs.session_all", "All Sessions", "Tất cả phiên"),
+    ErrorLogsSessionLive => ("error_logs.session_live", "Current Session", "Phiên hiện tại"),
+    ErrorLogsSessionHistory => ("error_logs.session_history", "History", "Lịch sử"),
+    ErrorLogsSourceLabel => ("error_logs.source_label", "Source", "Nguồn"),
+    ErrorLogsSourceAll => ("error_logs.source_all", "All Sources", "Mọi nguồn"),
+    ErrorLogsSearchPlaceholder => (
+        "error_logs.search_placeholder",
+        "Filter error logs by message, code, cluster, or target…",
+        "Lọc nhật ký lỗi theo thông báo, mã lỗi, cụm hoặc nguồn…"
+    ),
+    ErrorLogsEmptyTitle => ("error_logs.empty_title", "No Error Logs", "Không Có Nhật Ký Lỗi"),
+    ErrorLogsEmptyBody => (
+        "error_logs.empty_body",
+        "No diagnostic entries match the current filter.",
+        "Không có mục chẩn đoán nào khớp bộ lọc hiện tại."
+    ),
+    ErrorLogsBadgeLive => ("error_logs.badge_live", "Live", "Trực tiếp"),
+    ErrorLogsBadgeDb => ("error_logs.badge_db", "Stored", "Đã lưu"),
+    ErrorLogsBadgeFile => ("error_logs.badge_file", "Log File", "Tệp nhật ký"),
+    ErrorLogsBtnCopyReport => ("error_logs.btn_copy_report", "Copy Bug Report", "Chép Báo Lỗi"),
+    ErrorLogsBtnCopyAll => (
+        "error_logs.btn_copy_all",
+        "Copy All ({count})",
+        "Chép Tất Cả ({count})"
+    ),
+    ErrorLogsBtnExportMd => ("error_logs.btn_export_md", "Export Markdown", "Xuất Markdown"),
+    ErrorLogsBtnExportJson => ("error_logs.btn_export_json", "Export JSON", "Xuất JSON"),
+    ErrorLogsBtnOpenFile => ("error_logs.btn_open_file", "Open Log File", "Mở Tệp Nhật Ký"),
+    ErrorLogsBtnReload => ("error_logs.btn_reload", "Reload", "Nạp lại"),
+    ErrorLogsBtnClear => ("error_logs.btn_clear", "Clear Logs", "Xóa Nhật Ký"),
+    ErrorLogsBtnGithubIssue => (
+        "error_logs.btn_github_issue",
+        "Open GitHub Issue (Prefilled)",
+        "Mở GitHub Issue (Điền Sẵn)"
+    ),
+    ErrorLogsBtnCopyRaw => ("error_logs.btn_copy_raw", "Copy Raw", "Chép Thô"),
+    ErrorLogsDetailTitle => (
+        "error_logs.detail_title",
+        "Diagnostic Entry Inspector",
+        "Chi Tiết Mục Chẩn Đoán"
+    ),
+    ErrorLogsFieldMessage => ("error_logs.field_message", "Message", "Thông báo"),
+    ErrorLogsFieldSeverity => ("error_logs.field_severity", "Severity", "Mức độ"),
+    ErrorLogsFieldSource => ("error_logs.field_source", "Subsystem", "Phân hệ"),
+    ErrorLogsFieldTarget => ("error_logs.field_target", "Target", "Mô-đun"),
+    ErrorLogsFieldOrigin => ("error_logs.field_origin", "Origin", "Nguồn gốc"),
+    ErrorLogsFieldCluster => ("error_logs.field_cluster", "Cluster", "Cụm"),
+    ErrorLogsFieldTimestamp => ("error_logs.field_timestamp", "Timestamp", "Thời điểm"),
+    ErrorLogsFieldErrorCode => ("error_logs.field_error_code", "Error Code", "Mã lỗi"),
+    ErrorLogsFieldOsErrno => ("error_logs.field_os_errno", "OS Error", "Mã lỗi HĐH"),
+    ErrorLogsFieldCallsite => ("error_logs.field_callsite", "Callsite", "Vị trí mã nguồn"),
+    ErrorLogsFieldThread => ("error_logs.field_thread", "Thread", "Luồng xử lý"),
+    ErrorLogsFieldSpans => ("error_logs.field_spans", "Span Trace", "Chuỗi ngữ cảnh"),
+    ErrorLogsFieldSessionVer => (
+        "error_logs.field_session_ver",
+        "Session / Build",
+        "Phiên / Phiên bản"
+    ),
+    ErrorLogsFieldOccurrences => ("error_logs.field_occurrences", "Occurrences", "Số lần lặp"),
+    ErrorLogsOccurrencesRange => (
+        "error_logs.occurrences_range",
+        "{count}x ({first} — {last})",
+        "{count} lần ({first} — {last})"
+    ),
+    ErrorLogsFieldDetail => ("error_logs.field_detail", "Raw Detail", "Chi tiết gốc"),
+    ErrorLogsFieldReportPreview => (
+        "error_logs.field_report_preview",
+        "Sanitized Bug Report (Redacted)",
+        "Báo Cáo Lỗi Đã Ẩn Dữ Liệu Nhạy Cảm"
+    ),
+    ErrorLogsToastCopied => (
+        "error_logs.toast_copied",
+        "Sanitized bug report copied to clipboard.",
+        "Đã chép báo cáo lỗi đã ẩn bí mật vào bộ nhớ tạm."
+    ),
+    ErrorLogsToastCopiedAll => (
+        "error_logs.toast_copied_all",
+        "Copied {count} redacted error log entries.",
+        "Đã chép {count} mục nhật ký lỗi đã ẩn bí mật."
+    ),
+    ErrorLogsToastCopiedRaw => (
+        "error_logs.toast_copied_raw",
+        "Copied diagnostic detail to clipboard.",
+        "Đã chép chi tiết chẩn đoán vào bộ nhớ tạm."
+    ),
+    ErrorLogsToastExported => (
+        "error_logs.toast_exported",
+        "Diagnostic bundle saved to {path}",
+        "Đã lưu gói chẩn đoán tại {path}"
+    ),
+    ErrorLogsToastCleared => (
+        "error_logs.toast_cleared",
+        "Cleared {count} application error log entries.",
+        "Đã xóa {count} mục nhật ký lỗi ứng dụng."
+    ),
+    ErrorLogsToastOpenedFile => (
+        "error_logs.toast_opened_file",
+        "Opened clustivo.log in default system viewer.",
+        "Đã mở clustivo.log bằng ứng dụng mặc định."
+    ),
+    ErrorLogsToastOpeningIssue => (
+        "error_logs.toast_opening_issue",
+        "Opening prefilled GitHub issue in browser…",
+        "Đang mở trang tạo GitHub Issue điền sẵn…"
+    ),
+    ErrorLogsSrcCore => ("error_logs.src.core", "Core", "Lõi"),
+    ErrorLogsSrcK8s => ("error_logs.src.k8s", "Kubernetes", "Kubernetes"),
+    ErrorLogsSrcHelm => ("error_logs.src.helm", "Helm", "Helm"),
+    ErrorLogsSrcTerminal => ("error_logs.src.terminal", "Terminal", "Thiết bị đầu cuối"),
+    ErrorLogsSrcPlatform => ("error_logs.src.platform", "Platform", "Nền tảng"),
+    ErrorLogsSrcGui => ("error_logs.src.gui", "GUI", "Giao diện"),
+    ErrorLogsSrcUpdater => ("error_logs.src.updater", "Updater", "Cập nhật"),
+    ErrorLogsSrcMcp => ("error_logs.src.mcp", "MCP", "MCP"),
+    ErrorLogsSrcAi => ("error_logs.src.ai", "AI Agent", "Trợ lý AI"),
+    ErrorLogsSrcPlugin => ("error_logs.src.plugin", "Plugin", "Tiện ích"),
+    ErrorLogsSrcTracing => ("error_logs.src.tracing", "Runtime", "Vận hành"),
+    ErrorLogsSrcPanic => ("error_logs.src.panic", "Panic", "Lỗi nghiêm trọng"),
+    SettingsDiagnosticsCard => (
+        "settings.diagnostics_card",
+        "Diagnostics & Error Logs",
+        "Chẩn Đoán & Nhật Ký Lỗi"
+    ),
+    SettingsDiagnosticsDesc => (
+        "settings.diagnostics_desc",
+        "Inspect captured runtime errors, open clustivo.log, or export a secret-redacted diagnostic bundle.",
+        "Xem lỗi khi chạy đã ghi nhận, mở clustivo.log hoặc xuất gói chẩn đoán đã ẩn bí mật."
+    ),
 }
 
 /// Looks up a static localized string by key.

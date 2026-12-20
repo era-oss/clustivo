@@ -4,7 +4,10 @@ pub mod format;
 pub mod tables;
 
 pub use clustivo_types::Language;
-pub use format::{format_age, format_bytes, format_millicores, format_number};
+pub use format::{
+    format_age, format_bytes, format_millicores, format_number, format_utc_datetime_secs,
+    format_utc_time_hms,
+};
 pub use tables::MsgKey;
 
 const fn unknown_sentinel(lang: Language) -> &'static str {
