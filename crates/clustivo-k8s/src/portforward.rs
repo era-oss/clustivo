@@ -687,10 +687,40 @@ pub async fn resolve_target_pod(
                             &err,
                         )
                     })?;
-                if let Some(pod) = pod_list.items.into_iter().next()
-                    && let Some(pod_name) = pod.metadata.name
+                let candidate = pod_list.items.into_iter().find(|pod| {
+                    pod.metadata.deletion_timestamp.is_none()
+                        && pod.status.as_ref().and_then(|s| s.phase.as_deref()) == Some("Running")
+                        && pod
+                            .status
+                            .as_ref()
+                            .and_then(|s| s.conditions.as_ref())
+                            .is_some_and(|conds| {
+                                conds
+                                    .iter()
+                                    .any(|c| c.type_ == "Ready" && c.status == "True")
+                            })
+                });
+                if let Some(pod) = candidate
+                    && let Some(pod_name) = pod.metadata.name.clone()
                 {
-                    return Ok((pod_name, target_port_num.unwrap_or(*service_port)));
+                    let resolved_port = target_port_name
+                        .as_deref()
+                        .and_then(|pname| {
+                            pod.spec.as_ref().and_then(|spec| {
+                                spec.containers.iter().find_map(|c| {
+                                    c.ports.as_ref().and_then(|ports| {
+                                        ports.iter().find_map(|cp| {
+                                            (cp.name.as_deref() == Some(pname))
+                                                .then(|| u16::try_from(cp.container_port).ok())
+                                                .flatten()
+                                        })
+                                    })
+                                })
+                            })
+                        })
+                        .or(target_port_num)
+                        .unwrap_or(*service_port);
+                    return Ok((pod_name, resolved_port));
                 }
             }
 

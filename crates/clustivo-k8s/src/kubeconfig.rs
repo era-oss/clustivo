@@ -123,6 +123,42 @@ pub struct KubeconfigCatalog {
     include_env_defaults: bool,
 }
 
+/// Returns `true` when a directory entry is a plausible kubeconfig YAML file (skipping hidden
+/// files like `.DS_Store`, editor swap/backup files like `*.bak`/`*.swp`/`*~`, and binary files).
+fn is_candidate_kubeconfig_file(path: &Path) -> bool {
+    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if file_name.is_empty()
+        || file_name.starts_with('.')
+        || file_name.ends_with('~')
+        || (file_name.starts_with('#') && file_name.ends_with('#'))
+    {
+        return false;
+    }
+    let lower = file_name.to_ascii_lowercase();
+    const SKIP_SUFFIXES: &[&str] = &[
+        ".bak", ".backup", ".orig", ".swp", ".swo", ".swn", ".tmp", ".temp", ".lock", ".lck",
+        ".log", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".pdf", ".zip", ".tar", ".gz",
+        ".xz", ".bz2", ".zst", ".exe", ".dll", ".so", ".dylib", ".bin", ".db", ".sqlite",
+        ".sqlite3", ".crt", ".cer", ".key", ".pem", ".p12", ".pfx", ".jks", ".pub", ".md",
+    ];
+    if SKIP_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return false;
+    }
+    // Sniff up to 512 bytes to skip binary files (NUL byte) without failing on I/O errors.
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read as _;
+        let mut buf = [0u8; 512];
+        if let Ok(n) = f.read(&mut buf)
+            && buf[..n].contains(&0u8)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl KubeconfigCatalog {
     /// Creates a default catalog discovering `$KUBECONFIG` or `~/.kube/config`.
     #[must_use]
@@ -185,7 +221,7 @@ impl KubeconfigCatalog {
                     let mut dir_files: Vec<PathBuf> = entries
                         .flatten()
                         .map(|e| e.path())
-                        .filter(|p| p.is_file())
+                        .filter(|p| p.is_file() && is_candidate_kubeconfig_file(p))
                         .collect();
                     dir_files.sort();
                     for f in dir_files {

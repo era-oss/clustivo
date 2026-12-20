@@ -118,6 +118,7 @@ pub async fn stream_logs(
     cancel: CancellationToken,
 ) -> Result<(), AppError> {
     if spec.follow
+        && spec.watch_rollout
         && matches!(
             spec.target,
             LogTarget::Workload { .. } | LogTarget::LabelSelector(_)
@@ -293,7 +294,7 @@ pub async fn stream_logs_watching_rollout(
         if is_pod_terminated(&pod) {
             continue;
         }
-        for target in attachable_targets_for_pod(&pod) {
+        for target in attachable_targets_for_pod(&pod, spec.include_init_containers) {
             matching_targets.insert((target.pod_name, target.container_name));
         }
     }
@@ -447,6 +448,7 @@ pub async fn stream_logs_watching_rollout(
                     }
                     let pod_name = pod.metadata.name.clone().unwrap_or_default();
                     let mut notices = Vec::new();
+                    let mut terminated_pods = Vec::new();
                     if is_pod_terminated(&pod) {
                         let detached = detach_pod_streams(
                             &pod_name,
@@ -456,9 +458,13 @@ pub async fn stream_logs_watching_rollout(
                         );
                         if detached > 0 {
                             notices.push(format!("Detached terminated pod `{pod_name}`"));
+                            if !pod_name.is_empty() {
+                                terminated_pods.push(pod_name.clone());
+                            }
                         }
                     } else {
-                        for target in attachable_targets_for_pod(&pod) {
+                        for target in attachable_targets_for_pod(&pod, spec.include_init_containers)
+                        {
                             matching_targets.insert((target.pod_name, target.container_name));
                         }
                     }
@@ -476,7 +482,7 @@ pub async fn stream_logs_watching_rollout(
                         &cancel,
                         &mut notices,
                     );
-                    if !notices.is_empty()
+                    if (!notices.is_empty() || !terminated_pods.is_empty())
                         && !send_chunk_cancellable(
                             &tx,
                             LogChunk {
@@ -485,7 +491,7 @@ pub async fn stream_logs_watching_rollout(
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
-                                terminated_pods: Vec::new(),
+                                terminated_pods,
                             },
                             &cancel,
                         )
@@ -501,6 +507,7 @@ pub async fn stream_logs_watching_rollout(
                     }
                     let pod_name = pod.metadata.name.clone().unwrap_or_default();
                     let mut notices = Vec::new();
+                    let mut terminated_pods = Vec::new();
                     let detached = detach_pod_streams(
                         &pod_name,
                         &mut matching_targets,
@@ -509,6 +516,9 @@ pub async fn stream_logs_watching_rollout(
                     );
                     if detached > 0 {
                         notices.push(format!("Pod `{pod_name}` deleted; detached log stream"));
+                        if !pod_name.is_empty() {
+                            terminated_pods.push(pod_name.clone());
+                        }
                     }
                     reconcile_rollout_streams(
                         &client,
@@ -524,7 +534,7 @@ pub async fn stream_logs_watching_rollout(
                         &cancel,
                         &mut notices,
                     );
-                    if !notices.is_empty()
+                    if (!notices.is_empty() || !terminated_pods.is_empty())
                         && !send_chunk_cancellable(
                             &tx,
                             LogChunk {
@@ -533,7 +543,7 @@ pub async fn stream_logs_watching_rollout(
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
-                                terminated_pods: Vec::new(),
+                                terminated_pods,
                             },
                             &cancel,
                         )
@@ -567,7 +577,9 @@ pub async fn stream_logs_watching_rollout(
                                 if is_pod_terminated(&pod) {
                                     continue;
                                 }
-                                for target in attachable_targets_for_pod(&pod) {
+                                for target in
+                                    attachable_targets_for_pod(&pod, spec.include_init_containers)
+                                {
                                     new_targets.insert((target.pod_name, target.container_name));
                                 }
                             }
@@ -597,6 +609,11 @@ pub async fn stream_logs_watching_rollout(
                                 completed_streams.remove(&key);
                                 detached_pods.insert(key.0);
                             }
+                            let terminated_pods: Vec<String> = detached_pods
+                                .iter()
+                                .filter(|p| !p.is_empty())
+                                .cloned()
+                                .collect();
                             for pod_name in detached_pods {
                                 notices
                                     .push(format!("Pod `{pod_name}` deleted; detached log stream"));
@@ -616,7 +633,7 @@ pub async fn stream_logs_watching_rollout(
                                 &cancel,
                                 &mut notices,
                             );
-                            if !notices.is_empty()
+                            if (!notices.is_empty() || !terminated_pods.is_empty())
                                 && !send_chunk_cancellable(
                                     &tx,
                                     LogChunk {
@@ -625,7 +642,7 @@ pub async fn stream_logs_watching_rollout(
                                         active_pod_count: active_count.load(Ordering::Relaxed),
                                         total_matching_pods: total_count.load(Ordering::Relaxed),
                                         notices,
-                                        terminated_pods: Vec::new(),
+                                        terminated_pods,
                                     },
                                     &cancel,
                                 )
@@ -683,14 +700,20 @@ fn is_pod_terminated(pod: &Pod) -> bool {
 }
 
 fn is_container_waiting_to_start(pod: &Pod, container_name: &str) -> bool {
-    let Some(statuses) = pod
-        .status
-        .as_ref()
-        .and_then(|s| s.container_statuses.as_ref())
-    else {
+    let Some(status) = pod.status.as_ref() else {
         return false;
     };
-    let Some(cs) = statuses.iter().find(|cs| cs.name == container_name) else {
+    let cs = status
+        .container_statuses
+        .as_ref()
+        .and_then(|list| list.iter().find(|cs| cs.name == container_name))
+        .or_else(|| {
+            status
+                .init_container_statuses
+                .as_ref()
+                .and_then(|list| list.iter().find(|cs| cs.name == container_name))
+        });
+    let Some(cs) = cs else {
         return false;
     };
     let Some(state) = cs.state.as_ref() else {
@@ -707,19 +730,19 @@ fn is_container_waiting_to_start(pod: &Pod, container_name: &str) -> bool {
     })
 }
 
-fn attachable_targets_for_pod(pod: &Pod) -> Vec<ResolvedLogTarget> {
-    targets_for_pod(pod)
+fn attachable_targets_for_pod(pod: &Pod, include_init_containers: bool) -> Vec<ResolvedLogTarget> {
+    targets_for_pod(pod, include_init_containers)
         .into_iter()
         .filter(|target| !is_container_waiting_to_start(pod, &target.container_name))
         .collect()
 }
 
-fn targets_for_pod(pod: &Pod) -> Vec<ResolvedLogTarget> {
+fn targets_for_pod(pod: &Pod, include_init_containers: bool) -> Vec<ResolvedLogTarget> {
     let pod_name = pod.metadata.name.clone().unwrap_or_default();
     if pod_name.is_empty() {
         return Vec::new();
     }
-    let containers = pod_container_names(pod);
+    let containers = pod_container_names(pod, include_init_containers);
     if containers.is_empty() {
         vec![ResolvedLogTarget {
             pod_name,
@@ -857,7 +880,7 @@ pub async fn fetch_pod_logs_once(
         .map_err(|err| map_kube_error(&format!("logs {namespace}/{pod_name}"), &err))?;
 
     let container_name = container.unwrap_or("default");
-    let color_idx = deterministic_pod_color_index(pod_name);
+    let color_idx = deterministic_pod_color_index(pod_name, container_name);
     let lines = text
         .lines()
         .enumerate()
@@ -901,7 +924,7 @@ async fn stream_single_container(
         ..LogParams::default()
     };
 
-    let color_idx = deterministic_pod_color_index(&target.pod_name);
+    let color_idx = deterministic_pod_color_index(&target.pod_name, &target.container_name);
     let stream_res = tokio::select! {
         biased;
         () = cancel.cancelled() => return StreamExitReason::Completed,
@@ -1069,7 +1092,7 @@ async fn resolve_log_targets(
             // Fetch the pod spec to fan out across all containers if none was specified.
             match pods_api.get(name).await {
                 Ok(pod) => {
-                    let containers = pod_container_names(&pod);
+                    let containers = pod_container_names(&pod, spec.include_init_containers);
                     let targets: Vec<ResolvedLogTarget> = if containers.is_empty() {
                         vec![ResolvedLogTarget {
                             pod_name: name.clone(),
@@ -1104,7 +1127,12 @@ async fn resolve_log_targets(
                 .list(&lp)
                 .await
                 .map_err(|err| map_kube_error("list pods by label selector", &err))?;
-            Ok(expand_pod_list_targets(list.items, max_streams, notices))
+            Ok(expand_pod_list_targets(
+                list.items,
+                max_streams,
+                notices,
+                spec.include_init_containers,
+            ))
         }
         LogTarget::Workload { kind, name } => {
             let selector =
@@ -1114,7 +1142,12 @@ async fn resolve_log_targets(
                 .list(&lp)
                 .await
                 .map_err(|err| map_kube_error(&format!("list pods for {kind}/{name}"), &err))?;
-            Ok(expand_pod_list_targets(list.items, max_streams, notices))
+            Ok(expand_pod_list_targets(
+                list.items,
+                max_streams,
+                notices,
+                spec.include_init_containers,
+            ))
         }
     }
 }
@@ -1177,11 +1210,12 @@ fn expand_pod_list_targets(
     pods: Vec<Pod>,
     max_streams: usize,
     notices: Vec<String>,
+    include_init_containers: bool,
 ) -> (Vec<ResolvedLogTarget>, usize, Vec<String>) {
     let mut all = Vec::new();
     for pod in pods {
         let pod_name = pod.metadata.name.clone().unwrap_or_default();
-        let containers = pod_container_names(&pod);
+        let containers = pod_container_names(&pod, include_init_containers);
         if containers.is_empty() {
             all.push(ResolvedLogTarget {
                 pod_name,
@@ -1201,15 +1235,89 @@ fn expand_pod_list_targets(
     (all, total, notices)
 }
 
-fn pod_container_names(pod: &Pod) -> Vec<String> {
-    pod.spec
-        .as_ref()
-        .map(|spec| spec.containers.iter().map(|c| c.name.clone()).collect())
-        .unwrap_or_default()
+fn pod_container_names(pod: &Pod, include_init_containers: bool) -> Vec<String> {
+    let Some(spec) = pod.spec.as_ref() else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    if include_init_containers && let Some(inits) = spec.init_containers.as_ref() {
+        for init in inits {
+            if !names.iter().any(|existing| existing == &init.name) {
+                names.push(init.name.clone());
+            }
+        }
+    }
+    for c in &spec.containers {
+        if !names.iter().any(|existing| existing == &c.name) {
+            names.push(c.name.clone());
+        }
+    }
+    names
+}
+
+/// Strips ANSI CSI (`\x1b[...<final>`), OSC (`\x1b]...(\x07|\x1b\\)`), and 2-byte ESC sequences
+/// from a log line body (`F-07.2`).
+#[must_use]
+pub fn strip_ansi_escapes(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return input.to_owned();
+    }
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        if bytes[i] == 0x1b {
+            if i + 1 >= len {
+                break;
+            }
+            match bytes[i + 1] {
+                b'[' => {
+                    // CSI sequence: ESC [ <params 0x30..=0x3F>* <intermediates 0x20..=0x2F>* <final 0x40..=0x7E>
+                    i += 2;
+                    while i < len {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7E).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC sequence: terminated by BEL (0x07) or ST (ESC \)
+                    i += 2;
+                    while i < len {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < len && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => {
+                    // 2-byte ESC sequence
+                    i += 2;
+                }
+            }
+        } else {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != 0x1b {
+                i += 1;
+            }
+            out.push_str(&input[start..i]);
+        }
+    }
+    out
 }
 
 /// Parses a single raw log line (splitting optional leading Kubernetes RFC3339 timestamp,
-/// inferring JSON structure and heuristic severity).
+/// stripping ANSI escapes for `plain_text`, and inferring JSON structure and heuristic severity).
 #[must_use]
 pub fn parse_log_line(
     seq: u64,
@@ -1225,7 +1333,8 @@ pub fn parse_log_line(
         (None, raw)
     };
 
-    let trimmed = body.trim();
+    let plain_text = strip_ansi_escapes(body);
+    let trimmed = plain_text.trim();
     let is_json = trimmed.starts_with('{')
         && trimmed.ends_with('}')
         && serde_json::from_str::<serde_json::Value>(trimmed).is_ok();
@@ -1238,7 +1347,7 @@ pub fn parse_log_line(
         container_name: container_name.to_owned(),
         pod_color_index,
         raw_text: raw.to_owned(),
-        plain_text: body.to_owned(),
+        plain_text,
         severity,
         is_json,
         pod_terminated: false,
@@ -1293,11 +1402,17 @@ fn infer_severity(body: &str, is_json: bool) -> LogSeverity {
     }
 }
 
-/// Deterministic 0..16 badge palette index derived from a pod's name.
+/// Deterministic 0..16 badge palette index derived from `(pod_name, container_name)`.
 #[must_use]
-pub fn deterministic_pod_color_index(pod_name: &str) -> u8 {
+pub fn deterministic_pod_color_index(pod_name: &str, container_name: &str) -> u8 {
     let mut h: u32 = 2_166_136_261;
     for b in pod_name.bytes() {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16_777_619);
+    }
+    h ^= 0x00u32;
+    h = h.wrapping_mul(16_777_619);
+    for b in container_name.bytes() {
         h ^= u32::from(b);
         h = h.wrapping_mul(16_777_619);
     }
@@ -1314,8 +1429,8 @@ mod tests {
             1,
             "api-0",
             "app",
-            deterministic_pod_color_index("api-0"),
-            r#"2025-05-01T12:00:00.123456Z {"level":"error","msg":"db timeout"}"#,
+            deterministic_pod_color_index("api-0", "app"),
+            "2025-05-01T12:00:00.123456Z \x1b[31m{\"level\":\"error\",\"msg\":\"db timeout\"}\x1b[0m",
             true,
         );
         assert_eq!(
@@ -1324,7 +1439,7 @@ mod tests {
         );
         assert!(line.is_json);
         assert_eq!(line.severity, LogSeverity::Error);
-        assert!(line.plain_text.contains("db timeout"));
+        assert_eq!(line.plain_text, r#"{"level":"error","msg":"db timeout"}"#);
 
         let warn = parse_log_line(2, "api-0", "app", 0, "WARN cache miss on key=foo", false);
         assert!(!warn.is_json);

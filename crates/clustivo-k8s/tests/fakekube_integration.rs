@@ -923,11 +923,12 @@ async fn ssh_bastion_tunnel_lifecycle_and_rate_limiter_integration() {
         .await
         .unwrap();
     assert!(session.has_active_ssh_tunnel());
+    assert_eq!(pool.active_ssh_tunnel_count(), 1);
     assert_eq!(session.ssh_tunnel_spec().unwrap().host_alias, "prod-jump");
     assert!(!tunnel_stopped.load(Ordering::SeqCst));
     assert!(proxy_hits.load(Ordering::SeqCst) > 0);
 
-    // Exercise client-side rate limiter deterministically (burst=1, 3 concurrent calls throttle cleanly).
+    // Exercise isolated per-session client-side rate limiter deterministically (burst=1, 3 concurrent calls throttle cleanly).
     pool.set_rate_limit(25.0, 1);
     let (r1, r2, r3) = tokio::join!(
         pool.list_namespaces(&cid),
@@ -935,11 +936,12 @@ async fn ssh_bastion_tunnel_lifecycle_and_rate_limiter_integration() {
         pool.list_namespaces(&cid),
     );
     assert!(r1.is_ok() && r2.is_ok() && r3.is_ok());
-    assert!(pool.rate_limiter().total_acquired() >= 4);
-    assert!(pool.rate_limiter().total_throttled() >= 1);
+    assert!(session.rate_limiter.total_acquired() >= 4);
+    assert!(session.rate_limiter.total_throttled() >= 1);
 
     // Disconnecting cleanly terminates the owned SSH bastion tunnel.
     pool.disconnect(&cid).await.unwrap();
+    assert_eq!(pool.active_ssh_tunnel_count(), 0);
     assert!(tunnel_stopped.load(Ordering::SeqCst));
     proxy_cancel.cancel();
 }

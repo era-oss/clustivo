@@ -34,8 +34,12 @@ pub use codec::{
 };
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
 pub use discovery::{
-    DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache, PrinterColumnSpec,
-    classify_resource_category, list_ip_addresses, list_service_cidrs,
+    CapiRawSnapshot, DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache,
+    FederationRawSnapshot, PipelinesRawSnapshot, PrinterColumnSpec, RuntimeSecurityPodKind,
+    RuntimeSecurityPodTarget, RuntimeSecurityRawSnapshot, classify_resource_category,
+    detect_pipeline_crds, fetch_capi_resources, fetch_federation_resources,
+    fetch_pipeline_resources, fetch_runtime_security_resources, find_runtime_security_pods,
+    has_capi_crds, has_federation_crds, has_tetragon_crds, list_ip_addresses, list_service_cidrs,
     list_volume_attributes_classes, sweep_all_resources,
 };
 pub use error::{
@@ -46,6 +50,7 @@ pub use error::{
 pub use exec::{
     NodeDebugPodSpec, PodExecCleanupGuard, PodExecIoParts, PodExecOptions, PodExecSession,
     attach_ephemeral_container, attach_pod, create_node_debug_pod, delete_node_debug_pod, exec_pod,
+    wait_for_pod_running,
 };
 pub use kubeconfig::{
     DetectedAuthProvider, InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog,
@@ -55,19 +60,21 @@ pub use kubeconfig::{
     stable_cluster_id, wait_for_interactive_exec_plugin,
 };
 pub use logs::{
-    DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, fetch_pod_logs_once, stream_logs,
-    stream_logs_watching_rollout,
+    DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, deterministic_pod_color_index, fetch_pod_logs_once,
+    parse_log_line, stream_logs, stream_logs_watching_rollout, strip_ansi_escapes,
 };
 pub use metrics::{
     CfsAndOomMetrics, DcgmGpuMetrics, DcgmGpuQueries, DiscoveredPrometheusService,
-    ExternalPrometheusClient, ExternalPrometheusClientCert, MetricsClient,
-    PrometheusVolumeStatTuple, PvcVolumePromqlQueries, TrafficEdgePromqlQueries,
-    build_hubble_istio_promql, build_pvc_volume_stats_promql, fetch_kubelet_stats_summary,
-    fetch_prometheus_volume_stats, inject_cluster_label_into_promql,
-    parse_hubble_istio_traffic_edges, parse_kubelet_stats_summary,
-    parse_prometheus_alerts_response, parse_prometheus_response, parse_prometheus_volume_stats,
-    promql_cpu_cfs_throttling, promql_dcgm_gpu_utilization, promql_hubble_istio_edges,
-    promql_node_psi, promql_oom_kills,
+    ExternalPrometheusClient, ExternalPrometheusClientCert, HubbleL7PrometheusSnapshot,
+    HubbleL7PromqlQueries, MetricsClient, PrometheusVolumeStatTuple, PvcVolumePromqlQueries,
+    TrafficEdgePromqlQueries, build_hubble_istio_promql, build_hubble_l7_promql,
+    build_pvc_volume_stats_promql, fetch_kubelet_stats_summary, fetch_prometheus_volume_stats,
+    inject_cluster_label_into_promql, kubelet_node_stats_to_volume_series,
+    parse_hubble_istio_traffic_edges, parse_hubble_l7_prometheus_metrics,
+    parse_kubelet_stats_summary, parse_prometheus_alerts_response, parse_prometheus_response,
+    parse_prometheus_volume_stats, promql_cpu_cfs_throttling, promql_dcgm_gpu_utilization,
+    promql_hubble_istio_edges, promql_node_psi, promql_oom_kills, promql_tetragon_policy_events,
+    query_hubble_l7_metrics,
 };
 pub use mutations::{
     ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES, SSA_FIELD_MANAGER,
@@ -78,6 +85,7 @@ pub use mutations::{
     rollout_restart, rollout_resume, rollout_rollback, sanitize_container_path, scale_workload,
     set_default_ingress_class, sort_manifests_by_dependency, suspend_job_or_cronjob,
     trigger_cronjob, uncordon_node, update_pvc_volume_attributes_class,
+    validate_pod_resize_against_live_pod,
 };
 pub use network::{
     ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook,

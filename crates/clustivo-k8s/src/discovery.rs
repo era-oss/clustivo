@@ -8,6 +8,7 @@ use clustivo_types::{
     AppError, ClusterId, ErrorKind, ResourceCategory, ResourceKindRef, SweepAllFilter,
     SweepAllResult,
 };
+use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams};
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope, verbs};
@@ -584,10 +585,28 @@ async fn list_cluster_resource_with_version_fallback(
     kind: &str,
     plural: &str,
 ) -> Result<Vec<serde_json::Value>, AppError> {
+    list_optional_resource_with_version_fallback(client, group, versions, kind, plural, None).await
+}
+
+/// Lists an optional CRD resource across fallback versions (`404` falls through to next version,
+/// `403` and final `404` return an empty list without failing cluster connect; `401` and
+/// transport errors always propagate).
+async fn list_optional_resource_with_version_fallback(
+    client: &Client,
+    group: &str,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    let ns_scope = namespace.map(str::trim).filter(|s| !s.is_empty());
     for version in versions {
         let gvk = GroupVersionKind::gvk(group, version, kind);
         let ar = ApiResource::from_gvk_with_plural(&gvk, plural);
-        let api: Api<DynamicObject> = Api::all_with(client.clone(), &ar);
+        let api: Api<DynamicObject> = match ns_scope {
+            Some(ns) => Api::namespaced_with(client.clone(), ns, &ar),
+            None => Api::all_with(client.clone(), &ar),
+        };
         match api.list(&ListParams::default()).await {
             Ok(list) => {
                 let api_version = format!("{group}/{version}");
@@ -615,6 +634,654 @@ async fn list_cluster_resource_with_version_fallback(
         }
     }
     Ok(Vec::new())
+}
+
+/// Raw Cluster API (`cluster.x-k8s.io/*` & `controlplane.cluster.x-k8s.io/*`) objects fetched
+/// gracefully on demand (`F-23.5`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CapiRawSnapshot {
+    pub detected: bool,
+    pub clusters: Vec<serde_json::Value>,
+    pub machine_deployments: Vec<serde_json::Value>,
+    pub machine_sets: Vec<serde_json::Value>,
+    pub machines: Vec<serde_json::Value>,
+    pub cluster_classes: Vec<serde_json::Value>,
+    pub kubeadm_control_planes: Vec<serde_json::Value>,
+}
+
+impl CapiRawSnapshot {
+    /// Returns all fetched CAPI raw JSON objects concatenated in deterministic order.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.clusters.len()
+                + self.machine_deployments.len()
+                + self.machine_sets.len()
+                + self.machines.len()
+                + self.cluster_classes.len()
+                + self.kubeadm_control_planes.len(),
+        );
+        out.extend(self.clusters.iter().cloned());
+        out.extend(self.machine_deployments.iter().cloned());
+        out.extend(self.machine_sets.iter().cloned());
+        out.extend(self.machines.iter().cloned());
+        out.extend(self.cluster_classes.iter().cloned());
+        out.extend(self.kubeadm_control_planes.iter().cloned());
+        out
+    }
+}
+
+/// Returns `true` if `cluster.x-k8s.io` or `controlplane.cluster.x-k8s.io` CRDs are cached
+/// in `discovery` (`F-23.5`).
+#[must_use]
+pub fn has_capi_crds(discovery: &DiscoveryCache) -> bool {
+    discovery
+        .list_kinds()
+        .iter()
+        .any(|k| k.group == "cluster.x-k8s.io" || k.group == "controlplane.cluster.x-k8s.io")
+}
+
+/// Gracefully probes and fetches Cluster API (`cluster.x-k8s.io/*`,
+/// `controlplane.cluster.x-k8s.io/*`) resources (`F-23.5`). Returns empty lists on `403`/`404`.
+pub async fn fetch_capi_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<CapiRawSnapshot, AppError> {
+    const CAPI_VERSIONS: &[&str] = &["v1beta1", "v1beta2", "v1alpha4"];
+    let (
+        clusters,
+        machine_deployments,
+        machine_sets,
+        machines,
+        cluster_classes,
+        kubeadm_control_planes,
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.x-k8s.io",
+            CAPI_VERSIONS,
+            "Cluster",
+            "clusters",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.x-k8s.io",
+            CAPI_VERSIONS,
+            "MachineDeployment",
+            "machinedeployments",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.x-k8s.io",
+            CAPI_VERSIONS,
+            "MachineSet",
+            "machinesets",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.x-k8s.io",
+            CAPI_VERSIONS,
+            "Machine",
+            "machines",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.x-k8s.io",
+            CAPI_VERSIONS,
+            "ClusterClass",
+            "clusterclasses",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "controlplane.cluster.x-k8s.io",
+            CAPI_VERSIONS,
+            "KubeadmControlPlane",
+            "kubeadmcontrolplanes",
+            namespace,
+        ),
+    )?;
+
+    let detected = !clusters.is_empty()
+        || !machine_deployments.is_empty()
+        || !machine_sets.is_empty()
+        || !machines.is_empty()
+        || !cluster_classes.is_empty()
+        || !kubeadm_control_planes.is_empty();
+
+    Ok(CapiRawSnapshot {
+        detected,
+        clusters,
+        machine_deployments,
+        machine_sets,
+        machines,
+        cluster_classes,
+        kubeadm_control_planes,
+    })
+}
+
+/// Raw CI/CD pipeline resources fetched gracefully from Tekton (`tekton.dev/v1` fallback
+/// `v1beta1`) and Argo Workflows (`argoproj.io/v1alpha1`) (`F-23.7`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PipelinesRawSnapshot {
+    pub detected_tekton: bool,
+    pub detected_argo: bool,
+    pub tekton_pipelines: Vec<serde_json::Value>,
+    pub tekton_pipeline_runs: Vec<serde_json::Value>,
+    pub tekton_task_runs: Vec<serde_json::Value>,
+    pub argo_workflows: Vec<serde_json::Value>,
+    pub argo_cron_workflows: Vec<serde_json::Value>,
+}
+
+impl PipelinesRawSnapshot {
+    /// Returns all fetched Tekton and Argo Workflows raw JSON objects concatenated.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.tekton_pipelines.len()
+                + self.tekton_pipeline_runs.len()
+                + self.tekton_task_runs.len()
+                + self.argo_workflows.len()
+                + self.argo_cron_workflows.len(),
+        );
+        out.extend(self.tekton_pipelines.iter().cloned());
+        out.extend(self.tekton_pipeline_runs.iter().cloned());
+        out.extend(self.tekton_task_runs.iter().cloned());
+        out.extend(self.argo_workflows.iter().cloned());
+        out.extend(self.argo_cron_workflows.iter().cloned());
+        out
+    }
+}
+
+/// Detects `(has_tekton_crds, has_argo_workflows_crds)` from cached discovery (`F-23.7`).
+#[must_use]
+pub fn detect_pipeline_crds(discovery: &DiscoveryCache) -> (bool, bool) {
+    let kinds = discovery.list_kinds();
+    let has_tekton = kinds.iter().any(|k| k.group == "tekton.dev");
+    let has_argo = kinds.iter().any(|k| {
+        k.group == "argoproj.io" && matches!(k.kind.as_str(), "Workflow" | "CronWorkflow")
+    });
+    (has_tekton, has_argo)
+}
+
+/// Gracefully probes and fetches Tekton (`tekton.dev/v1` fallback `v1beta1`) and Argo Workflows
+/// (`argoproj.io/v1alpha1`) resources (`F-23.7`). Returns empty lists on `403`/`404`.
+pub async fn fetch_pipeline_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<PipelinesRawSnapshot, AppError> {
+    const TEKTON_VERSIONS: &[&str] = &["v1", "v1beta1"];
+    let (
+        tekton_pipelines,
+        tekton_pipeline_runs,
+        tekton_task_runs,
+        argo_workflows,
+        argo_cron_workflows,
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "tekton.dev",
+            TEKTON_VERSIONS,
+            "Pipeline",
+            "pipelines",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "tekton.dev",
+            TEKTON_VERSIONS,
+            "PipelineRun",
+            "pipelineruns",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "tekton.dev",
+            TEKTON_VERSIONS,
+            "TaskRun",
+            "taskruns",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            &["v1alpha1"],
+            "Workflow",
+            "workflows",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            &["v1alpha1"],
+            "CronWorkflow",
+            "cronworkflows",
+            namespace,
+        ),
+    )?;
+
+    let detected_tekton = !tekton_pipelines.is_empty()
+        || !tekton_pipeline_runs.is_empty()
+        || !tekton_task_runs.is_empty();
+    let detected_argo = !argo_workflows.is_empty() || !argo_cron_workflows.is_empty();
+
+    Ok(PipelinesRawSnapshot {
+        detected_tekton,
+        detected_argo,
+        tekton_pipelines,
+        tekton_pipeline_runs,
+        tekton_task_runs,
+        argo_workflows,
+        argo_cron_workflows,
+    })
+}
+
+/// Runtime security sensor engine discovered on a DaemonSet pod (`F-23.8`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RuntimeSecurityPodKind {
+    Falco,
+    Tetragon,
+}
+
+/// Discovered Falco or Tetragon DaemonSet pod eligible for JSON runtime log streaming (`F-23.8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuntimeSecurityPodTarget {
+    pub kind: RuntimeSecurityPodKind,
+    pub namespace: String,
+    pub pod_name: String,
+    pub container_name: Option<String>,
+}
+
+/// Raw Tetragon `TracingPolicy` / `TracingPolicyNamespaced` CRDs and discovered Falco/Tetragon
+/// pods (`F-23.8`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RuntimeSecurityRawSnapshot {
+    pub detected_tetragon: bool,
+    pub detected_falco: bool,
+    pub tracing_policies: Vec<serde_json::Value>,
+    pub tracing_policies_namespaced: Vec<serde_json::Value>,
+    pub pods: Vec<RuntimeSecurityPodTarget>,
+}
+
+impl RuntimeSecurityRawSnapshot {
+    /// Returns all fetched Tetragon tracing policy JSON objects concatenated.
+    #[must_use]
+    pub fn all_policy_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.tracing_policies.len() + self.tracing_policies_namespaced.len(),
+        );
+        out.extend(self.tracing_policies.iter().cloned());
+        out.extend(self.tracing_policies_namespaced.iter().cloned());
+        out
+    }
+}
+
+/// Returns `true` if `cilium.io` `TracingPolicy` / `TracingPolicyNamespaced` CRDs are cached
+/// in `discovery` (`F-23.8`).
+#[must_use]
+pub fn has_tetragon_crds(discovery: &DiscoveryCache) -> bool {
+    discovery.list_kinds().iter().any(|k| {
+        k.group == "cilium.io"
+            && matches!(k.kind.as_str(), "TracingPolicy" | "TracingPolicyNamespaced")
+    })
+}
+
+/// Finds running Falco and Tetragon DaemonSet pods across the cluster using standard labels
+/// (`app.kubernetes.io/name in (falco, tetragon)`, `app in (falco, tetragon)`, or
+/// `k8s-app in (falco, tetragon)`) (`F-23.8`). Tolerates `403`/`404` gracefully.
+pub async fn find_runtime_security_pods(
+    client: &Client,
+) -> Result<Vec<RuntimeSecurityPodTarget>, AppError> {
+    let pods_api: Api<Pod> = Api::all(client.clone());
+    let selectors = [
+        "app.kubernetes.io/name in (falco,tetragon)",
+        "app in (falco,tetragon)",
+        "k8s-app in (falco,tetragon)",
+    ];
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut found: Vec<RuntimeSecurityPodTarget> = Vec::new();
+
+    for selector in selectors {
+        let lp = ListParams::default().labels(selector);
+        let list = match pods_api.list(&lp).await {
+            Ok(l) => l,
+            Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => {
+                continue;
+            }
+            Err(err) => {
+                return Err(map_kube_error("list runtime security pods", &err));
+            }
+        };
+        for pod in list.items {
+            let Some(pod_name) = pod.metadata.name.clone().filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let ns = pod
+                .metadata
+                .namespace
+                .clone()
+                .unwrap_or_else(|| "kube-system".to_owned());
+            if !seen.insert((ns.clone(), pod_name.clone())) {
+                continue;
+            }
+            let labels = pod.metadata.labels.as_ref();
+            let app_label = labels.and_then(|l| {
+                l.get("app.kubernetes.io/name")
+                    .or_else(|| l.get("app"))
+                    .or_else(|| l.get("k8s-app"))
+            });
+            let kind = if app_label.is_some_and(|v| v.eq_ignore_ascii_case("falco")) {
+                RuntimeSecurityPodKind::Falco
+            } else if app_label.is_some_and(|v| v.eq_ignore_ascii_case("tetragon")) {
+                RuntimeSecurityPodKind::Tetragon
+            } else {
+                continue;
+            };
+
+            let container_name = pod.spec.as_ref().and_then(|spec| {
+                let target_name = match kind {
+                    RuntimeSecurityPodKind::Falco => "falco",
+                    RuntimeSecurityPodKind::Tetragon => "export-stdout",
+                };
+                spec.containers
+                    .iter()
+                    .find(|c| c.name == target_name)
+                    .or_else(|| {
+                        if kind == RuntimeSecurityPodKind::Tetragon {
+                            spec.containers.iter().find(|c| c.name == "tetragon")
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| spec.containers.first())
+                    .map(|c| c.name.clone())
+            });
+
+            found.push(RuntimeSecurityPodTarget {
+                kind,
+                namespace: ns,
+                pod_name,
+                container_name,
+            });
+        }
+    }
+
+    found.sort_by(|a, b| {
+        a.namespace
+            .cmp(&b.namespace)
+            .then_with(|| a.pod_name.cmp(&b.pod_name))
+    });
+    Ok(found)
+}
+
+/// Gracefully probes and fetches Tetragon `cilium.io/v1alpha1` `TracingPolicy` /
+/// `TracingPolicyNamespaced` CRDs and discovers Falco/Tetragon DaemonSet pods (`F-23.8`).
+pub async fn fetch_runtime_security_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<RuntimeSecurityRawSnapshot, AppError> {
+    let (tracing_policies, tracing_policies_namespaced, pods) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "cilium.io",
+            &["v1alpha1"],
+            "TracingPolicy",
+            "tracingpolicies",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cilium.io",
+            &["v1alpha1"],
+            "TracingPolicyNamespaced",
+            "tracingpoliciesnamespaced",
+            namespace,
+        ),
+        find_runtime_security_pods(client),
+    )?;
+
+    let detected_tetragon = !tracing_policies.is_empty()
+        || !tracing_policies_namespaced.is_empty()
+        || pods
+            .iter()
+            .any(|p| p.kind == RuntimeSecurityPodKind::Tetragon);
+    let detected_falco = pods.iter().any(|p| p.kind == RuntimeSecurityPodKind::Falco);
+
+    Ok(RuntimeSecurityRawSnapshot {
+        detected_tetragon,
+        detected_falco,
+        tracing_policies,
+        tracing_policies_namespaced,
+        pods,
+    })
+}
+
+/// Raw multi-cluster federation CRDs fetched gracefully from Karmada, Open Cluster Management
+/// (OCM), and Rancher Fleet (`F-23.9`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FederationRawSnapshot {
+    pub detected_karmada: bool,
+    pub detected_ocm: bool,
+    pub detected_fleet: bool,
+    pub karmada_clusters: Vec<serde_json::Value>,
+    pub karmada_propagation_policies: Vec<serde_json::Value>,
+    pub karmada_cluster_propagation_policies: Vec<serde_json::Value>,
+    pub karmada_resource_bindings: Vec<serde_json::Value>,
+    pub karmada_cluster_resource_bindings: Vec<serde_json::Value>,
+    pub ocm_managed_clusters: Vec<serde_json::Value>,
+    pub ocm_placements: Vec<serde_json::Value>,
+    pub ocm_placement_decisions: Vec<serde_json::Value>,
+    pub ocm_manifest_works: Vec<serde_json::Value>,
+    pub fleet_git_repos: Vec<serde_json::Value>,
+    pub fleet_bundles: Vec<serde_json::Value>,
+    pub fleet_bundle_deployments: Vec<serde_json::Value>,
+    pub fleet_clusters: Vec<serde_json::Value>,
+}
+
+impl FederationRawSnapshot {
+    /// Returns all fetched Karmada, OCM, and Rancher Fleet raw JSON objects concatenated.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::new();
+        out.extend(self.karmada_clusters.iter().cloned());
+        out.extend(self.karmada_propagation_policies.iter().cloned());
+        out.extend(self.karmada_cluster_propagation_policies.iter().cloned());
+        out.extend(self.karmada_resource_bindings.iter().cloned());
+        out.extend(self.karmada_cluster_resource_bindings.iter().cloned());
+        out.extend(self.ocm_managed_clusters.iter().cloned());
+        out.extend(self.ocm_placements.iter().cloned());
+        out.extend(self.ocm_placement_decisions.iter().cloned());
+        out.extend(self.ocm_manifest_works.iter().cloned());
+        out.extend(self.fleet_git_repos.iter().cloned());
+        out.extend(self.fleet_bundles.iter().cloned());
+        out.extend(self.fleet_bundle_deployments.iter().cloned());
+        out.extend(self.fleet_clusters.iter().cloned());
+        out
+    }
+}
+
+/// Returns `true` if Karmada, OCM, or Rancher Fleet federation CRDs are cached in `discovery`
+/// (`F-23.9`).
+#[must_use]
+pub fn has_federation_crds(discovery: &DiscoveryCache) -> bool {
+    discovery.list_kinds().iter().any(|k| {
+        matches!(
+            k.group.as_str(),
+            "cluster.karmada.io"
+                | "policy.karmada.io"
+                | "work.karmada.io"
+                | "cluster.open-cluster-management.io"
+                | "work.open-cluster-management.io"
+                | "fleet.cattle.io"
+        )
+    })
+}
+
+/// Gracefully probes and fetches Karmada (`cluster.karmada.io/v1alpha1`,
+/// `policy.karmada.io/v1alpha1`, `work.karmada.io/v1alpha2`), Open Cluster Management
+/// (`cluster.open-cluster-management.io/v1`/`v1beta1`, `work.open-cluster-management.io/v1`),
+/// and Rancher Fleet (`fleet.cattle.io/v1alpha1`) CRDs (`F-23.9`). Returns empty lists on `403`/`404`.
+pub async fn fetch_federation_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<FederationRawSnapshot, AppError> {
+    let (
+        karmada_clusters,
+        karmada_propagation_policies,
+        karmada_cluster_propagation_policies,
+        karmada_resource_bindings,
+        karmada_cluster_resource_bindings,
+        ocm_managed_clusters,
+        ocm_placements,
+        ocm_placement_decisions,
+        ocm_manifest_works,
+        fleet_git_repos,
+        fleet_bundles,
+        fleet_bundle_deployments,
+        fleet_clusters,
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.karmada.io",
+            &["v1alpha1"],
+            "Cluster",
+            "clusters",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "policy.karmada.io",
+            &["v1alpha1"],
+            "PropagationPolicy",
+            "propagationpolicies",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "policy.karmada.io",
+            &["v1alpha1"],
+            "ClusterPropagationPolicy",
+            "clusterpropagationpolicies",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "work.karmada.io",
+            &["v1alpha2"],
+            "ResourceBinding",
+            "resourcebindings",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "work.karmada.io",
+            &["v1alpha2"],
+            "ClusterResourceBinding",
+            "clusterresourcebindings",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.open-cluster-management.io",
+            &["v1"],
+            "ManagedCluster",
+            "managedclusters",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.open-cluster-management.io",
+            &["v1beta1"],
+            "Placement",
+            "placements",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "cluster.open-cluster-management.io",
+            &["v1beta1"],
+            "PlacementDecision",
+            "placementdecisions",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "work.open-cluster-management.io",
+            &["v1"],
+            "ManifestWork",
+            "manifestworks",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "fleet.cattle.io",
+            &["v1alpha1"],
+            "GitRepo",
+            "gitrepos",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "fleet.cattle.io",
+            &["v1alpha1"],
+            "Bundle",
+            "bundles",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "fleet.cattle.io",
+            &["v1alpha1"],
+            "BundleDeployment",
+            "bundledeployments",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "fleet.cattle.io",
+            &["v1alpha1"],
+            "Cluster",
+            "clusters",
+            namespace,
+        ),
+    )?;
+
+    let detected_karmada = !karmada_clusters.is_empty()
+        || !karmada_propagation_policies.is_empty()
+        || !karmada_cluster_propagation_policies.is_empty()
+        || !karmada_resource_bindings.is_empty()
+        || !karmada_cluster_resource_bindings.is_empty();
+    let detected_ocm = !ocm_managed_clusters.is_empty()
+        || !ocm_placements.is_empty()
+        || !ocm_placement_decisions.is_empty()
+        || !ocm_manifest_works.is_empty();
+    let detected_fleet = !fleet_git_repos.is_empty()
+        || !fleet_bundles.is_empty()
+        || !fleet_bundle_deployments.is_empty()
+        || !fleet_clusters.is_empty();
+
+    Ok(FederationRawSnapshot {
+        detected_karmada,
+        detected_ocm,
+        detected_fleet,
+        karmada_clusters,
+        karmada_propagation_policies,
+        karmada_cluster_propagation_policies,
+        karmada_resource_bindings,
+        karmada_cluster_resource_bindings,
+        ocm_managed_clusters,
+        ocm_placements,
+        ocm_placement_decisions,
+        ocm_manifest_works,
+        fleet_git_repos,
+        fleet_bundles,
+        fleet_bundle_deployments,
+        fleet_clusters,
+    })
 }
 
 /// Best-effort fetches `CustomResourceDefinition` objects using paginated `limit=50` requests
@@ -716,6 +1383,8 @@ pub fn extract_printer_columns_from_crd(
             });
         }
         if !specs.is_empty() {
+            // Sort `priority == 0` columns first (stable sort preserves author order within priority tiers).
+            specs.sort_by_key(|c| c.priority);
             by_gvk.insert(format!("{group}/{version_name}/{kind}"), specs);
         }
     }

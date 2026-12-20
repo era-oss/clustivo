@@ -9,10 +9,10 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use clustivo_types::{
-    AppError, ClusterConnectionState, ClusterId, ContainerFileContent, ContainerFileEntry,
-    ControlPlaneHealth, ErrorKind, ExternalPrometheusConfig, HttpBenchmarkResult,
-    HttpBenchmarkSpec, KubeletNodeStats, LogChunk, LogStreamSpec, MetricUnit, MetricsSeries,
-    NetworkProfile, NodeTaintLabelPatch, ObjectKey, OpenApiSchemaDoc, PortForwardId,
+    AppError, ClusterConnectionState, ClusterId, ClusterUserSettings, ContainerFileContent,
+    ContainerFileEntry, ControlPlaneHealth, ErrorKind, ExternalPrometheusConfig,
+    HttpBenchmarkResult, HttpBenchmarkSpec, KubeletNodeStats, LogChunk, LogStreamSpec, MetricUnit,
+    MetricsSeries, NetworkProfile, NodeTaintLabelPatch, ObjectKey, OpenApiSchemaDoc, PortForwardId,
     PortForwardSpec, PortForwardStatus, PromQlQueryKind, PromQlQueryResult, PromQlQuerySpec,
     PrometheusAlert, PrometheusConfig, RbacEffectiveSummary, ResourceKindRef, SweepAllFilter,
     SweepAllResult, TrafficEdgeMetric,
@@ -20,7 +20,7 @@ use clustivo_types::{
 use dashmap::DashMap;
 use k8s_openapi::api::core::v1::Namespace;
 use kube::Client;
-use kube::api::{Api, ListParams};
+use kube::api::{Api, DynamicObject, ListParams, Patch, PatchParams};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -31,7 +31,7 @@ use crate::discovery::{DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveryCache, sweep_all_
 use crate::error::{ensure_rustls_provider, is_sign_in_error, map_kube_error};
 use crate::exec::{
     NodeDebugPodSpec, PodExecOptions, PodExecSession, attach_ephemeral_container, attach_pod,
-    create_node_debug_pod, delete_node_debug_pod, exec_pod,
+    create_node_debug_pod, delete_node_debug_pod, exec_pod, wait_for_pod_running,
 };
 use crate::kubeconfig::{
     InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog, ResolvedKubeContext,
@@ -362,6 +362,7 @@ pub struct ClusterPool {
     connect_cancels: DashMap<ClusterId, (u64, CancellationToken)>,
     ssh_hook: RwLock<Option<Arc<dyn SshTunnelEndpointHook>>>,
     tls_overrides: DashMap<ClusterId, TlsOverrideOptions>,
+    cluster_rate_limits: DashMap<ClusterId, (Option<f32>, Option<u32>)>,
     rate_limiter: Arc<ApiRateLimiter>,
 }
 
@@ -394,15 +395,82 @@ impl ClusterPool {
         }
     }
 
-    /// Updates the live client-side API rate limiter across all connected sessions.
+    /// Updates the default client-side API rate limiter and refreshes live sessions that do not
+    /// have an explicit per-cluster override.
     pub fn set_rate_limit(&self, qps: f32, burst: u32) {
         self.rate_limiter.update(qps, burst);
+        for entry in &self.sessions {
+            let cid = entry.key();
+            let (eff_qps, eff_burst) = self.effective_rate_limit_for(cid);
+            entry.value().rate_limiter.update(eff_qps, eff_burst);
+        }
     }
 
-    /// Returns a shared handle to the pool's client-side [`ApiRateLimiter`].
+    /// Configures or clears per-cluster API rate limit overrides (`ClusterUserSettings.{api_qps, api_burst}`),
+    /// immediately updating any connected [`ClusterSession`]'s isolated [`ApiRateLimiter`] (`F-01.12`).
+    pub fn set_cluster_rate_limit(
+        &self,
+        cluster_id: &ClusterId,
+        api_qps: Option<u32>,
+        api_burst: Option<u32>,
+    ) {
+        let qps_opt = api_qps.filter(|&q| q > 0).map(|q| q as f32);
+        let burst_opt = api_burst.filter(|&b| b > 0);
+        if qps_opt.is_none() && burst_opt.is_none() {
+            self.cluster_rate_limits.remove(cluster_id);
+        } else {
+            self.cluster_rate_limits
+                .insert(cluster_id.clone(), (qps_opt, burst_opt));
+        }
+        if let Some(session) = self.sessions.get(cluster_id) {
+            let (eff_qps, eff_burst) = self.effective_rate_limit_for(cluster_id);
+            session.rate_limiter.update(eff_qps, eff_burst);
+        }
+    }
+
+    /// Applies relevant [`ClusterUserSettings`] overrides (`api_qps`, `api_burst`, `ca_bundle_path`,
+    /// `prometheus`) to the pool and any active session for `cluster_id`.
+    pub fn apply_cluster_user_settings(
+        &self,
+        cluster_id: &ClusterId,
+        settings: &ClusterUserSettings,
+    ) {
+        self.set_cluster_rate_limit(cluster_id, settings.api_qps, settings.api_burst);
+        self.set_cluster_ca_bundle_path(
+            cluster_id,
+            settings.ca_bundle_path.as_deref().map(PathBuf::from),
+        );
+        if let Some(session) = self.sessions.get(cluster_id) {
+            session.set_prometheus_config(settings.prometheus.clone());
+        }
+    }
+
+    fn effective_rate_limit_for(&self, cluster_id: &ClusterId) -> (f32, u32) {
+        let default_qps = self.rate_limiter.qps();
+        let default_burst = self.rate_limiter.burst();
+        match self.cluster_rate_limits.get(cluster_id) {
+            Some(entry) => {
+                let (q_opt, b_opt) = *entry.value();
+                (q_opt.unwrap_or(default_qps), b_opt.unwrap_or(default_burst))
+            }
+            None => (default_qps, default_burst),
+        }
+    }
+
+    /// Returns a shared handle to the pool's default client-side [`ApiRateLimiter`].
     #[must_use]
     pub fn rate_limiter(&self) -> Arc<ApiRateLimiter> {
         Arc::clone(&self.rate_limiter)
+    }
+
+    /// Returns the total number of currently active managed SSH bastion tunnels across all
+    /// connected cluster sessions (`F-19.3`).
+    #[must_use]
+    pub fn active_ssh_tunnel_count(&self) -> usize {
+        self.sessions
+            .iter()
+            .filter(|entry| entry.value().has_active_ssh_tunnel())
+            .count()
     }
 
     /// Configures or clears a per-cluster custom TLS CA / verification override.
@@ -614,11 +682,13 @@ impl ClusterPool {
             }
         };
 
+        let (eff_qps, eff_burst) = self.effective_rate_limit_for(&cluster_id);
+        let session_limiter = Arc::new(ApiRateLimiter::new(eff_qps, eff_burst));
         let session = Arc::new(ClusterSession::with_rate_limiter(
             cluster_id.clone(),
             server_url,
             client,
-            Arc::clone(&self.rate_limiter),
+            session_limiter,
         ));
         session.set_ca_data_base64(ca_b64);
         if let Some(handle) = ssh_tunnel {
@@ -705,6 +775,21 @@ impl ClusterPool {
         proxy_secret: Option<&str>,
         cancel: CancellationToken,
     ) -> Result<Arc<ClusterSession>, AppError> {
+        self.connect_with_options(cluster_id, network_profile, proxy_secret, cancel, false)
+            .await
+    }
+
+    /// Connects a cataloged cluster with explicit network profile, cancellation token, and
+    /// optional `skip_exec_preflight` flag (avoiding redundant consecutive exec-plugin spawns
+    /// immediately after interactive re-authentication, `F-01.8`).
+    pub async fn connect_with_options(
+        &self,
+        cluster_id: &ClusterId,
+        network_profile: Option<&NetworkProfile>,
+        proxy_secret: Option<&str>,
+        cancel: CancellationToken,
+        skip_exec_preflight: bool,
+    ) -> Result<Arc<ClusterSession>, AppError> {
         let ctx = self
             .catalog_contexts
             .get(cluster_id)
@@ -719,7 +804,8 @@ impl ClusterPool {
         self.set_state_if_epoch_current(cluster_id, epoch, ClusterConnectionState::Connecting);
 
         let res = async {
-            if ctx.detected_auth.is_exec_plugin()
+            if !skip_exec_preflight
+                && ctx.detected_auth.is_exec_plugin()
                 && let Err(err) = wait_for_interactive_exec_plugin(
                     &ctx,
                     Duration::from_secs(15),
@@ -1315,6 +1401,41 @@ impl ClusterPool {
         .await
     }
 
+    /// Patches a single Kubernetes object via RFC 7396 JSON Merge Patch (`kube::api::Patch::Merge`),
+    /// ideal for GitOps annotation/spec updates (Argo CD refresh/sync, Flux reconcile/suspend,
+    /// `F-12.3`, `F-12.4`) without Server-Side Apply field-ownership conflicts.
+    pub async fn merge_patch_object(
+        &self,
+        key: &ObjectKey,
+        patch_json: serde_json::Value,
+        dry_run: bool,
+    ) -> Result<serde_json::Value, AppError> {
+        let session = self.session(&key.cluster_id)?;
+        session.rate_limiter.acquire().await;
+        let (ar, _) = session.discovery.api_resource_for(&key.kind);
+        let api: Api<DynamicObject> = if key.kind.namespaced {
+            let ns = key
+                .namespace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| session.client.default_namespace());
+            Api::namespaced_with(session.client.clone(), ns, &ar)
+        } else {
+            Api::all_with(session.client.clone(), &ar)
+        };
+        let mut pp = PatchParams::default();
+        if dry_run {
+            pp = pp.dry_run();
+        }
+        let patched = api
+            .patch(&key.name, &pp, &Patch::Merge(&patch_json))
+            .await
+            .map_err(|err| {
+                map_kube_error(&format!("merge patch {}", key.display_qualified()), &err)
+            })?;
+        Ok(serde_json::to_value(&patched)?)
+    }
+
     /// Scales a workload via its `/scale` subresource.
     pub async fn scale_workload(&self, key: &ObjectKey, replicas: i32) -> Result<i32, AppError> {
         let session = self.session(&key.cluster_id)?;
@@ -1582,6 +1703,21 @@ impl ClusterPool {
     ) -> Result<(String, String), AppError> {
         let session = self.session(cluster_id)?;
         create_node_debug_pod(&session.client, spec).await
+    }
+
+    /// Waits with bounded polling and cooperative cancellation until `namespace/pod_name` reaches
+    /// `status.phase == "Running"`, failing fast on `ImagePullBackOff`/`CrashLoopBackOff` (`F-08.4`).
+    pub async fn wait_for_pod_running(
+        &self,
+        cluster_id: &ClusterId,
+        namespace: &str,
+        pod_name: &str,
+        cancel: CancellationToken,
+        timeout: Duration,
+    ) -> Result<(), AppError> {
+        let session = self.session(cluster_id)?;
+        let (linked, _guard) = link_cancellation(&session.cancel, cancel);
+        wait_for_pod_running(&session.client, namespace, pod_name, linked, timeout).await
     }
 
     /// Cleans up a previously spawned Node Debug Pod.

@@ -334,14 +334,14 @@ async fn f20_5_update_pvc_volume_attributes_class_patches_and_validates() {
     let client = server.kube_client().unwrap();
     let key = pvc_key("default", "data-expandable");
 
-    // Reject invalid DNS labels.
+    // Reject invalid DNS subdomains (dots ARE allowed per storage.k8s.io/v1, e.g. ebs.csi.aws.com-gp3).
     for bad in [
         "",
         "   ",
         "UpperCase",
         "-leading",
         "trailing-",
-        "has.dot",
+        "bad..dots",
         "../evil",
     ] {
         let err = update_pvc_volume_attributes_class(&client, &key, bad)
@@ -353,6 +353,24 @@ async fn f20_5_update_pvc_volume_attributes_class_patches_and_validates() {
             "expected Validation error for class_name `{bad}`"
         );
     }
+
+    // Valid dotted DNS-subdomain VAC name updates spec.volumeAttributesClassName.
+    update_pvc_volume_attributes_class(&client, &key, "ebs.csi.aws.com-gp3-high")
+        .await
+        .unwrap();
+    let updated_dotted = server
+        .get_object(
+            "/api/v1/persistentvolumeclaims",
+            "default",
+            "data-expandable",
+        )
+        .unwrap();
+    assert_eq!(
+        updated_dotted
+            .pointer("/spec/volumeAttributesClassName")
+            .and_then(Value::as_str),
+        Some("ebs.csi.aws.com-gp3-high")
+    );
 
     // Valid DNS-label class name updates spec.volumeAttributesClassName.
     update_pvc_volume_attributes_class(&client, &key, "fast-iops")

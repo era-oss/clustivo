@@ -401,7 +401,7 @@ fn build_field_doc(
         .get("deprecated")
         .and_then(Value::as_bool)
         .unwrap_or(false)
-        || description.to_ascii_lowercase().contains("deprecated:");
+        || description.to_ascii_lowercase().contains("deprecated");
 
     let mut enum_values = extract_enum_values(prop);
 
@@ -430,7 +430,11 @@ fn build_field_doc(
             deprecated = target_schema
                 .get("deprecated")
                 .and_then(Value::as_bool)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || target_schema
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .is_some_and(|d| d.to_ascii_lowercase().contains("deprecated"));
         }
 
         let short_type = ref_name.rsplit('.').next().unwrap_or(ref_name);
@@ -450,6 +454,22 @@ fn build_field_doc(
             deprecated,
             enum_values,
             children,
+        };
+    }
+
+    if prop
+        .get("x-kubernetes-int-or-string")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+    {
+        return OpenApiFieldDoc {
+            name: name.to_owned(),
+            field_type: "int-or-string".to_owned(),
+            description,
+            required,
+            deprecated,
+            enum_values,
+            children: Vec::new(),
         };
     }
 

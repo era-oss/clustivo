@@ -1,5 +1,6 @@
 //! Admission Webhook, `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, and
-//! `wgpolicyk8s.io/v1alpha2` Policy Report / Gatekeeper Constraint fetchers (`F-05.8`, `F-20.3`).
+//! `wgpolicyk8s.io` (`v1beta1` / `v1alpha2`) Policy Report / Gatekeeper Constraint fetchers
+//! (`F-05.8`, `F-20.3`).
 //!
 //! Fetches `MutatingWebhookConfiguration`, `ValidatingWebhookConfiguration`,
 //! `ValidatingAdmissionPolicy`, `MutatingAdmissionPolicy`, `MutatingAdmissionPolicyBinding`,
@@ -146,7 +147,7 @@ pub async fn fetch_admission_webhooks(
 
     match list_admission_resource_with_fallback(
         client,
-        &["v1beta1", "v1alpha1"],
+        &["v1", "v1beta1", "v1alpha1"],
         "MutatingAdmissionPolicy",
         "mutatingadmissionpolicies",
     )
@@ -162,7 +163,7 @@ pub async fn fetch_admission_webhooks(
         ResourceListOutcome::NotFound => {
             snapshot.map_unavailable = true;
             snapshot.warnings.push(
-                "MutatingAdmissionPolicy API (admissionregistration.k8s.io/v1beta1, v1alpha1) is not served by this cluster"
+                "MutatingAdmissionPolicy API (admissionregistration.k8s.io/v1, v1beta1, v1alpha1) is not served by this cluster"
                     .to_owned(),
             );
         }
@@ -170,7 +171,7 @@ pub async fn fetch_admission_webhooks(
 
     match list_admission_resource_with_fallback(
         client,
-        &["v1beta1", "v1alpha1"],
+        &["v1", "v1beta1", "v1alpha1"],
         "MutatingAdmissionPolicyBinding",
         "mutatingadmissionpolicybindings",
     )
@@ -184,7 +185,7 @@ pub async fn fetch_admission_webhooks(
         }
         ResourceListOutcome::NotFound => {
             snapshot.warnings.push(
-                "MutatingAdmissionPolicyBinding API (admissionregistration.k8s.io/v1beta1, v1alpha1) is not served by this cluster"
+                "MutatingAdmissionPolicyBinding API (admissionregistration.k8s.io/v1, v1beta1, v1alpha1) is not served by this cluster"
                     .to_owned(),
             );
         }
@@ -193,8 +194,12 @@ pub async fn fetch_admission_webhooks(
     Ok(snapshot)
 }
 
-/// Lists `wgpolicyk8s.io/v1alpha2` `PolicyReport` (optionally scoped to `namespace`),
-/// `ClusterPolicyReport`, and optional discovered `constraints.gatekeeper.sh/*` objects (`F-20.3`).
+/// Lists `wgpolicyk8s.io` (`v1beta1`, falling back to `v1alpha2`) `PolicyReport` (optionally
+/// scoped to `namespace`), `ClusterPolicyReport`, and optional discovered
+/// `constraints.gatekeeper.sh/*` objects (`F-20.3`).
+///
+/// When `namespace` is `Some(ns)`, cluster-scoped `ClusterPolicyReport` findings and Gatekeeper
+/// constraint violations are filtered to those targeting `ns`.
 ///
 /// Degrades gracefully on `403`/`404` by recording non-fatal warnings without failing the fetch,
 /// while propagating authentication (`401`) and transport errors.
@@ -207,10 +212,10 @@ pub async fn fetch_policy_reports(
     let ns_scope = namespace.map(str::trim).filter(|s| !s.is_empty());
 
     let mut namespaced_unavailable = false;
-    match list_dynamic_resource(
+    match list_dynamic_resource_with_fallback(
         client,
         "wgpolicyk8s.io",
-        "v1alpha2",
+        &["v1beta1", "v1alpha2"],
         "PolicyReport",
         "policyreports",
         ns_scope,
@@ -227,17 +232,17 @@ pub async fn fetch_policy_reports(
         ResourceListOutcome::NotFound => {
             namespaced_unavailable = true;
             snapshot.warnings.push(
-                "PolicyReport API (wgpolicyk8s.io/v1alpha2) is not installed on this cluster"
+                "PolicyReport API (wgpolicyk8s.io/v1beta1, v1alpha2) is not installed on this cluster"
                     .to_owned(),
             );
         }
     }
 
     let mut cluster_unavailable = false;
-    match list_dynamic_resource(
+    match list_dynamic_resource_with_fallback(
         client,
         "wgpolicyk8s.io",
-        "v1alpha2",
+        &["v1beta1", "v1alpha2"],
         "ClusterPolicyReport",
         "clusterpolicyreports",
         None,
@@ -245,7 +250,13 @@ pub async fn fetch_policy_reports(
     .await?
     {
         ResourceListOutcome::Items(items) => {
-            snapshot.cluster_policy_reports = items;
+            snapshot.cluster_policy_reports = match ns_scope {
+                Some(ns) => items
+                    .into_iter()
+                    .filter_map(|report| filter_cluster_policy_report_for_namespace(report, ns))
+                    .collect(),
+                None => items,
+            };
         }
         ResourceListOutcome::Forbidden(msg) => {
             cluster_unavailable = true;
@@ -254,7 +265,7 @@ pub async fn fetch_policy_reports(
         ResourceListOutcome::NotFound => {
             cluster_unavailable = true;
             snapshot.warnings.push(
-                "ClusterPolicyReport API (wgpolicyk8s.io/v1alpha2) is not installed on this cluster"
+                "ClusterPolicyReport API (wgpolicyk8s.io/v1beta1, v1alpha2) is not installed on this cluster"
                     .to_owned(),
             );
         }
@@ -284,7 +295,14 @@ pub async fn fetch_policy_reports(
             .await?
             {
                 ResourceListOutcome::Items(items) => {
-                    snapshot.gatekeeper_constraints.extend(items);
+                    let filtered: Vec<Value> = match ns_scope {
+                        Some(ns) => items
+                            .into_iter()
+                            .filter_map(|c| filter_gatekeeper_constraint_for_namespace(c, ns))
+                            .collect(),
+                        None => items,
+                    };
+                    snapshot.gatekeeper_constraints.extend(filtered);
                 }
                 ResourceListOutcome::Forbidden(msg) => {
                     snapshot.warnings.push(msg);
@@ -295,6 +313,99 @@ pub async fn fetch_policy_reports(
     }
 
     Ok(snapshot)
+}
+
+async fn list_dynamic_resource_with_fallback(
+    client: &Client,
+    group: &str,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+) -> Result<ResourceListOutcome, AppError> {
+    let mut last_forbidden: Option<String> = None;
+    for version in versions {
+        match list_dynamic_resource(client, group, version, kind, plural, namespace).await? {
+            ResourceListOutcome::Items(items) => return Ok(ResourceListOutcome::Items(items)),
+            ResourceListOutcome::Forbidden(msg) => {
+                last_forbidden = Some(msg);
+            }
+            ResourceListOutcome::NotFound => continue,
+        }
+    }
+    if let Some(msg) = last_forbidden {
+        Ok(ResourceListOutcome::Forbidden(msg))
+    } else {
+        Ok(ResourceListOutcome::NotFound)
+    }
+}
+
+fn filter_cluster_policy_report_for_namespace(mut report: Value, namespace: &str) -> Option<Value> {
+    let scope_ns = report
+        .pointer("/scope/namespace")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref sns) = scope_ns
+        && sns != namespace
+    {
+        return None;
+    }
+
+    let results = report.get_mut("results").and_then(Value::as_array_mut)?;
+    let mut filtered_results = Vec::new();
+    for mut res in std::mem::take(results) {
+        if let Some(resources) = res.get_mut("resources").and_then(Value::as_array_mut)
+            && !resources.is_empty()
+        {
+            resources.retain(|target| {
+                target
+                    .get("namespace")
+                    .and_then(Value::as_str)
+                    .is_some_and(|t_ns| t_ns == namespace)
+                    || (target.get("kind").and_then(Value::as_str) == Some("Namespace")
+                        && target.get("name").and_then(Value::as_str) == Some(namespace))
+            });
+            if !resources.is_empty() {
+                filtered_results.push(res);
+            }
+            continue;
+        }
+        let result_ns = res
+            .get("namespace")
+            .and_then(Value::as_str)
+            .or(scope_ns.as_deref());
+        if result_ns == Some(namespace) {
+            filtered_results.push(res);
+        }
+    }
+
+    if filtered_results.is_empty() {
+        return None;
+    }
+    *results = filtered_results;
+    Some(report)
+}
+
+fn filter_gatekeeper_constraint_for_namespace(
+    mut constraint: Value,
+    namespace: &str,
+) -> Option<Value> {
+    let violations = constraint
+        .pointer_mut("/status/violations")
+        .and_then(Value::as_array_mut)?;
+    violations.retain(|v| {
+        v.get("namespace")
+            .and_then(Value::as_str)
+            .is_some_and(|v_ns| v_ns == namespace)
+            || (v.get("kind").and_then(Value::as_str) == Some("Namespace")
+                && v.get("name").and_then(Value::as_str) == Some(namespace))
+    });
+    if violations.is_empty() {
+        None
+    } else {
+        Some(constraint)
+    }
 }
 
 async fn list_admission_resource_with_fallback(

@@ -403,6 +403,22 @@ fn is_watch_gone_410(err: &watcher::Error) -> bool {
     }
 }
 
+fn strip_summary_managed_fields(rec: &mut ResourceRecord) {
+    if let Some(root) = rec
+        .summary_json
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        root.remove("managedFields");
+        if let Some(meta) = root
+            .get_mut("metadata")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            meta.remove("managedFields");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_reflector_loop(
     cluster_id: ClusterId,
@@ -449,13 +465,7 @@ async fn run_reflector_loop(
             }
             Ok(WatcherEvent::InitApply(obj)) => {
                 let mut rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
-                if let Some(meta) = rec
-                    .summary_json
-                    .as_mut()
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    meta.remove("managedFields");
-                }
+                strip_summary_managed_fields(&mut rec);
                 init_buffer.push(rec);
             }
             Ok(WatcherEvent::InitDone) => {
@@ -565,7 +575,8 @@ async fn run_reflector_loop(
             }
             Ok(WatcherEvent::Apply(obj)) => {
                 backoff_ms = 500;
-                let rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                let mut rec = project_dynamic_object(&cluster_id, &kind, &obj, &printer_columns);
+                strip_summary_managed_fields(&mut rec);
                 known_rvs.insert(rec.key.uid.clone(), rec.resource_version.clone());
                 if !send_watch_item(
                     &tx,

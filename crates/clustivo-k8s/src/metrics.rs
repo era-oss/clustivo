@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use clustivo_types::{
-    AppError, ClusterId, ErrorKind, ExternalPrometheusConfig, KubeletNodeStats, KubeletVolumeStat,
-    MetricPoint, MetricUnit, MetricsSeries, MetricsSourceKind, NetworkProfile, PromQlQueryKind,
-    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PrometheusAuthKind,
-    PrometheusConfig, TrafficEdgeMetric, TrafficOverlaySource,
+    AppError, ClusterId, ErrorKind, ExternalPrometheusConfig, HubbleL7Protocol,
+    HubbleServiceLatencySummary, KubeletNodeStats, KubeletVolumeStat, MetricPoint, MetricUnit,
+    MetricsSeries, MetricsSourceKind, NetworkProfile, PromQlQueryKind, PromQlQueryResult,
+    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PrometheusAuthKind, PrometheusConfig,
+    TrafficEdgeMetric, TrafficOverlaySource,
 };
 use http::{HeaderName, HeaderValue, Request, Uri};
 use k8s_metrics::v1beta1::{NodeMetrics, PodMetrics};
@@ -235,6 +236,17 @@ impl MetricsClient {
         client: &Client,
         override_cfg: Option<&PrometheusConfig>,
     ) -> Result<Option<DiscoveredPrometheusService>, AppError> {
+        let override_scheme = override_cfg
+            .and_then(|c| c.scheme.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let override_prefix = override_cfg
+            .and_then(|c| c.path_prefix.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
         if let Some(cfg) = override_cfg
             && let (Some(ns), Some(svc)) = (&cfg.service_namespace, &cfg.service_name)
         {
@@ -242,8 +254,8 @@ impl MetricsClient {
                 namespace: ns.clone(),
                 service_name: svc.clone(),
                 port: cfg.service_port.unwrap_or(9090),
-                scheme: "http".to_owned(),
-                path_prefix: String::new(),
+                scheme: override_scheme.unwrap_or_else(|| "http".to_owned()),
+                path_prefix: override_prefix.unwrap_or_default(),
                 tenant_org_id: cfg.tenant_org_id.clone(),
             };
             discovered.validate()?;
@@ -266,8 +278,16 @@ impl MetricsClient {
             let Ok(list) = svcs.list(&ListParams::default()).await else {
                 continue;
             };
-            if let Some(found) = find_prometheus_in_services(ns, &list.items, tenant_org_id.clone())
+            if let Some(mut found) =
+                find_prometheus_in_services(ns, &list.items, tenant_org_id.clone())
             {
+                if let Some(ref scheme) = override_scheme {
+                    found.scheme = scheme.clone();
+                }
+                if let Some(ref prefix) = override_prefix {
+                    found.path_prefix = prefix.clone();
+                }
+                found.validate()?;
                 return Ok(Some(found));
             }
         }
@@ -439,6 +459,36 @@ pub async fn fetch_kubelet_stats_summary(
         .await
 }
 
+/// Converts scraped [`KubeletNodeStats`] per-PVC volume rows into [`MetricsSeries`] tagged
+/// with [`MetricsSourceKind::KubeletStats`] (`F-20.7`).
+#[must_use]
+pub fn kubelet_node_stats_to_volume_series(stats: &KubeletNodeStats) -> Vec<MetricsSeries> {
+    let mut series = Vec::with_capacity(stats.volumes.len() * 2);
+    for vol in &stats.volumes {
+        series.push(MetricsSeries {
+            id: format!("pvc:{}/{}:used_bytes", vol.namespace, vol.pvc_name),
+            label: format!("PVC {}/{} Used", vol.namespace, vol.pvc_name),
+            unit: MetricUnit::Bytes,
+            source: MetricsSourceKind::KubeletStats,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: stats.collected_at_epoch_ms,
+                value: vol.used_bytes as f64,
+            }],
+        });
+        series.push(MetricsSeries {
+            id: format!("pvc:{}/{}:capacity_bytes", vol.namespace, vol.pvc_name),
+            label: format!("PVC {}/{} Capacity", vol.namespace, vol.pvc_name),
+            unit: MetricUnit::Bytes,
+            source: MetricsSourceKind::KubeletStats,
+            points: vec![MetricPoint {
+                timestamp_epoch_ms: stats.collected_at_epoch_ms,
+                value: vol.capacity_bytes as f64,
+            }],
+        });
+    }
+    series
+}
+
 /// Prometheus PVC volume usage tuple `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)`
 /// matching `clustivo_analysis::compute_pvc_disk_usage` (`F-20.7`).
 pub type PrometheusVolumeStatTuple = (String, String, u64, u64, Option<f64>);
@@ -480,6 +530,10 @@ pub struct DcgmGpuMetrics {
 }
 
 /// PromQL query bundle for Hubble & Istio topology traffic overlay metrics (`F-11.10`).
+///
+/// Note: `hubble_p99_latency_ms` and `istio_p99_latency_ms` retain their struct field names for
+/// backwards compatibility while querying `histogram_quantile(0.95, ...)` to match
+/// [`TrafficEdgeMetric::p95_latency_ms`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrafficEdgePromqlQueries {
     pub hubble_rps: String,
@@ -488,6 +542,38 @@ pub struct TrafficEdgePromqlQueries {
     pub istio_rps: String,
     pub istio_error_rps: String,
     pub istio_p99_latency_ms: String,
+}
+
+/// Extended Hubble L7 (HTTP, DNS, Drops) and optional Tetragon PromQL query bundle
+/// (`F-23.3`, `F-23.8`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HubbleL7PromqlQueries {
+    /// `hubble_http_requests_total` RPS grouped by workload pair and status.
+    pub http_requests_rps: String,
+    /// `hubble_http_requests_total` 5xx error rate ratio (`0..1`).
+    pub http_error_ratio: String,
+    /// `hubble_http_request_duration_seconds_bucket` p95 latency in milliseconds.
+    pub http_p95_latency_ms: String,
+    /// `hubble_dns_queries_total` DNS query RPS.
+    pub dns_queries_rps: String,
+    /// `hubble_dns_responses_total` non-`No Error` DNS error RPS.
+    pub dns_error_responses_rps: String,
+    /// `hubble_drop_total` dropped packet rate grouped by `reason` and workload pair.
+    pub drop_rate_by_reason: String,
+    /// Optional `tetragon_policy_events_total` runtime enforcement rate (`F-23.8`).
+    pub tetragon_policy_events_rate: String,
+}
+
+/// Parsed Prometheus snapshot of Hubble L7 HTTP/DNS/Drop metrics and optional Tetragon
+/// enforcement rate (`F-23.3`, `F-23.8`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HubbleL7PrometheusSnapshot {
+    pub edges: Vec<TrafficEdgeMetric>,
+    pub summaries: Vec<HubbleServiceLatencySummary>,
+    pub drops_by_reason: BTreeMap<String, f64>,
+    pub dns_queries_rps: f64,
+    pub dns_error_responses_rps: f64,
+    pub tetragon_policy_events_rps: Option<f64>,
 }
 
 /// Optional mTLS client certificate + key PEM material for external Prometheus / Mimir / Thanos.
@@ -815,19 +901,21 @@ impl ExternalPrometheusClient {
         })
     }
 
-    /// Queries Hubble & Istio source→destination RPS, error rate %, and p99 latency from an
+    /// Queries Hubble & Istio source→destination RPS, error rate %, and p95 latency from an
     /// external Prometheus / Mimir / Thanos endpoint (`F-11.10`).
     pub async fn query_hubble_istio_edges(
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<TrafficEdgeMetric>, AppError> {
         let q = build_hubble_istio_promql(namespace);
-        let hubble_rps = self.query_instant_raw(&q.hubble_rps).await?;
-        let hubble_err = self.query_instant_raw(&q.hubble_error_rps).await?;
-        let hubble_lat = self.query_instant_raw(&q.hubble_p99_latency_ms).await?;
-        let istio_rps = self.query_instant_raw(&q.istio_rps).await?;
-        let istio_err = self.query_instant_raw(&q.istio_error_rps).await?;
-        let istio_lat = self.query_instant_raw(&q.istio_p99_latency_ms).await?;
+        let (hubble_rps, hubble_err, hubble_lat, istio_rps, istio_err, istio_lat) = tokio::try_join!(
+            self.query_instant_raw(&q.hubble_rps),
+            self.query_instant_raw(&q.hubble_error_rps),
+            self.query_instant_raw(&q.hubble_p99_latency_ms),
+            self.query_instant_raw(&q.istio_rps),
+            self.query_instant_raw(&q.istio_error_rps),
+            self.query_instant_raw(&q.istio_p99_latency_ms),
+        )?;
 
         parse_hubble_istio_traffic_edges(
             Some(&hubble_rps),
@@ -839,19 +927,48 @@ impl ExternalPrometheusClient {
         )
     }
 
-    /// Queries PVC volume capacity, used bytes, available bytes, and inode usage % from an
-    /// external Prometheus / Mimir / Thanos endpoint (`df-pv`, `F-20.7`).
+    /// Queries Hubble L7 HTTP/DNS/Drop metrics and optional Tetragon policy event rate from an
+    /// external Prometheus / Mimir / Thanos endpoint (`F-23.3`, `F-23.8`).
+    pub async fn query_hubble_l7_metrics(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<HubbleL7PrometheusSnapshot, AppError> {
+        let q = build_hubble_l7_promql(namespace);
+        let (http_rps, http_err_ratio, http_p95, dns_q, dns_err, drops, tetragon) = tokio::try_join!(
+            self.query_instant_raw(&q.http_requests_rps),
+            self.query_instant_raw(&q.http_error_ratio),
+            self.query_instant_raw(&q.http_p95_latency_ms),
+            self.query_instant_raw(&q.dns_queries_rps),
+            self.query_instant_raw(&q.dns_error_responses_rps),
+            self.query_instant_raw(&q.drop_rate_by_reason),
+            self.query_instant_raw(&q.tetragon_policy_events_rate),
+        )?;
+        parse_hubble_l7_prometheus_metrics(
+            Some(&http_rps),
+            Some(&http_err_ratio),
+            Some(&http_p95),
+            Some(&dns_q),
+            Some(&dns_err),
+            Some(&drops),
+            Some(&tetragon),
+        )
+    }
+
+    /// Queries PVC volume capacity, used bytes, available bytes, and inode usage % concurrently
+    /// from an external Prometheus / Mimir / Thanos endpoint (`df-pv`, `F-20.7`).
     ///
     /// Returns `(namespace, pvc_name, capacity_bytes, used_bytes, inodes_used_percent)` rows.
-    pub async fn fetch_prometheus_volume_stats(
+    pub async fn fetch_volume_stats(
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
         let q = build_pvc_volume_stats_promql(namespace);
-        let cap_json = self.query_instant_raw(&q.capacity_bytes).await?;
-        let used_json = self.query_instant_raw(&q.used_bytes).await?;
-        let avail_json = self.query_instant_raw(&q.available_bytes).await?;
-        let inodes_json = self.query_instant_raw(&q.inodes_used_percent).await?;
+        let (cap_json, used_json, avail_json, inodes_json) = tokio::try_join!(
+            self.query_instant_raw(&q.capacity_bytes),
+            self.query_instant_raw(&q.used_bytes),
+            self.query_instant_raw(&q.available_bytes),
+            self.query_instant_raw(&q.inodes_used_percent),
+        )?;
 
         parse_prometheus_volume_stats(
             Some(&cap_json),
@@ -859,6 +976,14 @@ impl ExternalPrometheusClient {
             Some(&avail_json),
             Some(&inodes_json),
         )
+    }
+
+    /// Backwards-compatible alias for [`Self::fetch_volume_stats`].
+    pub async fn fetch_prometheus_volume_stats(
+        &self,
+        namespace: Option<&str>,
+    ) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
+        self.fetch_volume_stats(namespace).await
     }
 }
 
@@ -897,7 +1022,7 @@ pub fn promql_dcgm_gpu_utilization(
 
 /// Builds Hubble (`hubble_flows_processed_total`, `hubble_http_request_duration_seconds_bucket`)
 /// and Istio (`istio_requests_total`, `istio_request_duration_milliseconds_bucket`) PromQL queries
-/// for source→destination RPS, error rate %, and p99 latency (`F-11.10`).
+/// for source→destination RPS, error rate %, and p95 latency (`F-11.10`).
 #[must_use]
 pub fn build_hubble_istio_promql(namespace: Option<&str>) -> TrafficEdgePromqlQueries {
     let ns_opt = namespace
@@ -905,7 +1030,7 @@ pub fn build_hubble_istio_promql(namespace: Option<&str>) -> TrafficEdgePromqlQu
         .filter(|s| !s.is_empty())
         .map(escape_promql_label_value);
 
-    let (hubble_rps, hubble_error_rps, hubble_p99_latency_ms) = match &ns_opt {
+    let (hubble_rps, hubble_error_rps, hubble_p95_latency_ms) = match &ns_opt {
         Some(ns) => (
             format!(
                 r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{{source_namespace="{ns}"}}[5m]) or rate(hubble_flows_processed_total{{destination_namespace="{ns}"}}[5m]))"#
@@ -914,17 +1039,17 @@ pub fn build_hubble_istio_promql(namespace: Option<&str>) -> TrafficEdgePromqlQu
                 r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{{source_namespace="{ns}",verdict=~"DROPPED|ERROR"}}[5m]) or rate(hubble_flows_processed_total{{destination_namespace="{ns}",verdict=~"DROPPED|ERROR"}}[5m]))"#
             ),
             format!(
-                r#"histogram_quantile(0.99, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{{source_namespace="{ns}"}}[5m]) or rate(hubble_http_request_duration_seconds_bucket{{destination_namespace="{ns}"}}[5m]))) * 1000"#
+                r#"histogram_quantile(0.95, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{{source_namespace="{ns}"}}[5m]) or rate(hubble_http_request_duration_seconds_bucket{{destination_namespace="{ns}"}}[5m]))) * 1000"#
             ),
         ),
         None => (
             "sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{}[5m]))".to_owned(),
             r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload, protocol) (rate(hubble_flows_processed_total{verdict=~"DROPPED|ERROR"}[5m]))"#.to_owned(),
-            "histogram_quantile(0.99, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{}[5m]))) * 1000".to_owned(),
+            "histogram_quantile(0.95, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{}[5m]))) * 1000".to_owned(),
         ),
     };
 
-    let (istio_rps, istio_error_rps, istio_p99_latency_ms) = match &ns_opt {
+    let (istio_rps, istio_error_rps, istio_p95_latency_ms) = match &ns_opt {
         Some(ns) => (
             format!(
                 r#"sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{{source_workload_namespace="{ns}"}}[5m]) or rate(istio_requests_total{{destination_workload_namespace="{ns}"}}[5m]))"#
@@ -933,41 +1058,283 @@ pub fn build_hubble_istio_promql(namespace: Option<&str>) -> TrafficEdgePromqlQu
                 r#"sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{{source_workload_namespace="{ns}",response_code=~"5.."}}[5m]) or rate(istio_requests_total{{destination_workload_namespace="{ns}",response_code=~"5.."}}[5m]))"#
             ),
             format!(
-                r#"histogram_quantile(0.99, sum by (le, source_workload_namespace, source_workload, destination_workload_namespace, destination_workload) (rate(istio_request_duration_milliseconds_bucket{{source_workload_namespace="{ns}"}}[5m]) or rate(istio_request_duration_milliseconds_bucket{{destination_workload_namespace="{ns}"}}[5m])))"#
+                r#"histogram_quantile(0.95, sum by (le, source_workload_namespace, source_workload, destination_workload_namespace, destination_workload) (rate(istio_request_duration_milliseconds_bucket{{source_workload_namespace="{ns}"}}[5m]) or rate(istio_request_duration_milliseconds_bucket{{destination_workload_namespace="{ns}"}}[5m])))"#
             ),
         ),
         None => (
             "sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{}[5m]))".to_owned(),
             r#"sum by (source_workload_namespace, source_workload, destination_workload_namespace, destination_workload, request_protocol) (rate(istio_requests_total{response_code=~"5.."}[5m]))"#.to_owned(),
-            "histogram_quantile(0.99, sum by (le, source_workload_namespace, source_workload, destination_workload_namespace, destination_workload) (rate(istio_request_duration_milliseconds_bucket{}[5m])))".to_owned(),
+            "histogram_quantile(0.95, sum by (le, source_workload_namespace, source_workload, destination_workload_namespace, destination_workload) (rate(istio_request_duration_milliseconds_bucket{}[5m])))".to_owned(),
         ),
     };
 
     TrafficEdgePromqlQueries {
         hubble_rps,
         hubble_error_rps,
-        hubble_p99_latency_ms,
+        hubble_p99_latency_ms: hubble_p95_latency_ms,
         istio_rps,
         istio_error_rps,
-        istio_p99_latency_ms,
+        istio_p99_latency_ms: istio_p95_latency_ms,
     }
+}
+
+/// Builds PromQL for Tetragon runtime policy events (`tetragon_policy_events_total`) (`F-23.8`).
+#[must_use]
+pub fn promql_tetragon_policy_events(namespace: Option<&str>) -> String {
+    let filter = build_selector_filters(namespace, None, None);
+    format!(
+        "sum by (namespace, policy, hook, action) (rate(tetragon_policy_events_total{{{filter}}}[5m]))"
+    )
+}
+
+/// Builds extended Hubble L7 HTTP/DNS/Drop PromQL queries plus optional Tetragon policy events
+/// (`F-23.3`, `F-23.8`).
+#[must_use]
+pub fn build_hubble_l7_promql(namespace: Option<&str>) -> HubbleL7PromqlQueries {
+    let ns_opt = namespace
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(escape_promql_label_value);
+
+    let (
+        http_requests_rps,
+        http_error_ratio,
+        http_p95_latency_ms,
+        dns_queries_rps,
+        dns_error_responses_rps,
+        drop_rate_by_reason,
+    ) = match &ns_opt {
+        Some(ns) => (
+            format!(
+                r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_requests_total{{source_namespace="{ns}"}}[5m]) or rate(hubble_http_requests_total{{destination_namespace="{ns}"}}[5m]))"#
+            ),
+            format!(
+                r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_requests_total{{source_namespace="{ns}",status=~"5.."}}[5m]) or rate(hubble_http_requests_total{{destination_namespace="{ns}",status=~"5.."}}[5m])) / clamp_min(sum by (source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_requests_total{{source_namespace="{ns}"}}[5m]) or rate(hubble_http_requests_total{{destination_namespace="{ns}"}}[5m])), 1e-9)"#
+            ),
+            format!(
+                r#"histogram_quantile(0.95, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{{source_namespace="{ns}"}}[5m]) or rate(hubble_http_request_duration_seconds_bucket{{destination_namespace="{ns}"}}[5m]))) * 1000"#
+            ),
+            format!(
+                r#"sum by (source_namespace, source_workload) (rate(hubble_dns_queries_total{{source_namespace="{ns}"}}[5m]))"#
+            ),
+            format!(
+                r#"sum by (source_namespace, source_workload, rcode) (rate(hubble_dns_responses_total{{source_namespace="{ns}",rcode!="No Error"}}[5m]))"#
+            ),
+            format!(
+                r#"sum by (reason, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_drop_total{{source_namespace="{ns}"}}[5m]) or rate(hubble_drop_total{{destination_namespace="{ns}"}}[5m]))"#
+            ),
+        ),
+        None => (
+            "sum by (source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_requests_total{}[5m]))".to_owned(),
+            r#"sum by (source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_requests_total{status=~"5.."}[5m])) / clamp_min(sum by (source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_requests_total{}[5m])), 1e-9)"#.to_owned(),
+            "histogram_quantile(0.95, sum by (le, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_http_request_duration_seconds_bucket{}[5m]))) * 1000".to_owned(),
+            "sum by (source_namespace, source_workload) (rate(hubble_dns_queries_total{}[5m]))".to_owned(),
+            r#"sum by (source_namespace, source_workload, rcode) (rate(hubble_dns_responses_total{rcode!="No Error"}[5m]))"#.to_owned(),
+            "sum by (reason, source_namespace, source_workload, destination_namespace, destination_workload) (rate(hubble_drop_total{}[5m]))".to_owned(),
+        ),
+    };
+
+    HubbleL7PromqlQueries {
+        http_requests_rps,
+        http_error_ratio,
+        http_p95_latency_ms,
+        dns_queries_rps,
+        dns_error_responses_rps,
+        drop_rate_by_reason,
+        tetragon_policy_events_rate: promql_tetragon_policy_events(namespace),
+    }
+}
+
+/// Queries in-cluster Prometheus via Kubernetes API Service Proxy for Hubble L7 HTTP/DNS/Drop
+/// metrics and optional Tetragon policy events concurrently (`F-23.3`, `F-23.8`).
+pub async fn query_hubble_l7_metrics(
+    client: &Client,
+    service: &DiscoveredPrometheusService,
+    namespace: Option<&str>,
+) -> Result<HubbleL7PrometheusSnapshot, AppError> {
+    let q = build_hubble_l7_promql(namespace);
+    let (http_rps, http_err_ratio, http_p95, dns_q, dns_err, drops, tetragon) = tokio::try_join!(
+        execute_prom_instant_query(client, service, &q.http_requests_rps),
+        execute_prom_instant_query(client, service, &q.http_error_ratio),
+        execute_prom_instant_query(client, service, &q.http_p95_latency_ms),
+        execute_prom_instant_query(client, service, &q.dns_queries_rps),
+        execute_prom_instant_query(client, service, &q.dns_error_responses_rps),
+        execute_prom_instant_query(client, service, &q.drop_rate_by_reason),
+        execute_prom_instant_query(client, service, &q.tetragon_policy_events_rate),
+    )?;
+    parse_hubble_l7_prometheus_metrics(
+        Some(&http_rps),
+        Some(&http_err_ratio),
+        Some(&http_p95),
+        Some(&dns_q),
+        Some(&dns_err),
+        Some(&drops),
+        Some(&tetragon),
+    )
+}
+
+/// Parses raw Prometheus `/api/v1/query` vector JSON responses for Hubble L7 HTTP/DNS/Drops and
+/// optional Tetragon policy events into a [`HubbleL7PrometheusSnapshot`] (`F-23.3`, `F-23.8`).
+pub fn parse_hubble_l7_prometheus_metrics(
+    http_rps_json: Option<&str>,
+    http_error_ratio_json: Option<&str>,
+    http_p95_latency_json: Option<&str>,
+    dns_queries_json: Option<&str>,
+    dns_error_responses_json: Option<&str>,
+    drops_json: Option<&str>,
+    tetragon_events_json: Option<&str>,
+) -> Result<HubbleL7PrometheusSnapshot, AppError> {
+    #[derive(Default)]
+    struct L7Accum {
+        rps: f64,
+        error_ratio: f64,
+        p95_latency_ms: Option<f64>,
+        dropped_rps: f64,
+    }
+
+    let mut by_edge: BTreeMap<EdgeKey, L7Accum> = BTreeMap::new();
+    let mut drops_by_reason: BTreeMap<String, f64> = BTreeMap::new();
+    let mut dns_queries_rps = 0.0_f64;
+    let mut dns_error_responses_rps = 0.0_f64;
+    let mut tetragon_total: Option<f64> = None;
+
+    if let Some(body) = http_rps_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, _)) = extract_hubble_edge_key(&sample.labels) {
+                by_edge.entry(key).or_default().rps += sample.value.max(0.0);
+            }
+        }
+    }
+    if let Some(body) = http_error_ratio_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, _)) = extract_hubble_edge_key(&sample.labels)
+                && sample.value.is_finite()
+                && sample.value >= 0.0
+            {
+                let ratio = sample.value.clamp(0.0, 1.0);
+                let entry = by_edge.entry(key).or_default();
+                entry.error_ratio = entry.error_ratio.max(ratio);
+            }
+        }
+    }
+    if let Some(body) = http_p95_latency_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if let Some((key, _)) = extract_hubble_edge_key(&sample.labels)
+                && sample.value.is_finite()
+                && sample.value >= 0.0
+            {
+                let entry = by_edge.entry(key).or_default();
+                entry.p95_latency_ms = Some(
+                    entry
+                        .p95_latency_ms
+                        .map_or(sample.value, |prev| prev.max(sample.value)),
+                );
+            }
+        }
+    }
+    if let Some(body) = dns_queries_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if sample.value.is_finite() && sample.value > 0.0 {
+                dns_queries_rps += sample.value;
+            }
+        }
+    }
+    if let Some(body) = dns_error_responses_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if sample.value.is_finite() && sample.value > 0.0 {
+                dns_error_responses_rps += sample.value;
+            }
+        }
+    }
+    if let Some(body) = drops_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if !sample.value.is_finite() || sample.value <= 0.0 {
+                continue;
+            }
+            let reason = non_empty_label(&sample.labels, &["reason"])
+                .unwrap_or_else(|| "POLICY_DENIED".to_owned());
+            *drops_by_reason.entry(reason).or_insert(0.0) += sample.value;
+            if let Some((key, _)) = extract_hubble_edge_key(&sample.labels) {
+                by_edge.entry(key).or_default().dropped_rps += sample.value;
+            }
+        }
+    }
+    if let Some(body) = tetragon_events_json {
+        for sample in parse_prom_vector_samples(body)? {
+            if sample.value.is_finite() && sample.value >= 0.0 {
+                *tetragon_total.get_or_insert(0.0) += sample.value;
+            }
+        }
+    }
+
+    let mut edges = Vec::with_capacity(by_edge.len());
+    let mut summaries = Vec::with_capacity(by_edge.len());
+    for ((src_ns, src_w, dst_ns, dst_w), acc) in by_edge {
+        let total_rps = (acc.rps + acc.dropped_rps).max(0.0);
+        let error_rate_percent = if acc.error_ratio > 0.0 {
+            (acc.error_ratio * 100.0).clamp(0.0, 100.0)
+        } else {
+            compute_error_rate_percent(acc.dropped_rps, total_rps)
+        };
+        let forwarded_flows = acc.rps.round().max(0.0) as u64;
+        let dropped_flows = acc.dropped_rps.round().max(0.0) as u64;
+        let total_flows = forwarded_flows.saturating_add(dropped_flows);
+
+        edges.push(TrafficEdgeMetric {
+            source_workload: src_w.clone(),
+            target_workload: dst_w.clone(),
+            source_namespace: src_ns.clone(),
+            target_namespace: dst_ns.clone(),
+            requests_per_sec: total_rps,
+            error_rate_percent,
+            p95_latency_ms: acc.p95_latency_ms,
+            protocol: "http".to_owned(),
+            source: TrafficOverlaySource::Hubble,
+        });
+        summaries.push(HubbleServiceLatencySummary {
+            source_namespace: src_ns.unwrap_or_else(|| "default".to_owned()),
+            source_workload: src_w,
+            dest_namespace: dst_ns.unwrap_or_else(|| "default".to_owned()),
+            dest_workload: dst_w,
+            protocol: HubbleL7Protocol::Http,
+            total_flows,
+            forwarded_flows,
+            dropped_flows,
+            audit_flows: 0,
+            error_rate_percent,
+            p50_latency_ms: None,
+            p95_latency_ms: acc.p95_latency_ms,
+            p99_latency_ms: None,
+        });
+    }
+
+    Ok(HubbleL7PrometheusSnapshot {
+        edges,
+        summaries,
+        drops_by_reason,
+        dns_queries_rps,
+        dns_error_responses_rps,
+        tetragon_policy_events_rps: tetragon_total,
+    })
 }
 
 /// Queries in-cluster Prometheus via Kubernetes API Service Proxy for Cilium Hubble
 /// (`hubble_flows_processed_total`) and Istio (`istio_requests_total`) source→destination RPS,
-/// error rate %, and p99 latency, returning normalized [`TrafficEdgeMetric`] rows (`F-11.10`).
+/// error rate %, and p95 latency concurrently, returning normalized [`TrafficEdgeMetric`] rows (`F-11.10`).
 pub async fn promql_hubble_istio_edges(
     client: &Client,
     service: &DiscoveredPrometheusService,
     namespace: Option<&str>,
 ) -> Result<Vec<TrafficEdgeMetric>, AppError> {
     let q = build_hubble_istio_promql(namespace);
-    let hubble_rps = execute_prom_instant_query(client, service, &q.hubble_rps).await?;
-    let hubble_err = execute_prom_instant_query(client, service, &q.hubble_error_rps).await?;
-    let hubble_lat = execute_prom_instant_query(client, service, &q.hubble_p99_latency_ms).await?;
-    let istio_rps = execute_prom_instant_query(client, service, &q.istio_rps).await?;
-    let istio_err = execute_prom_instant_query(client, service, &q.istio_error_rps).await?;
-    let istio_lat = execute_prom_instant_query(client, service, &q.istio_p99_latency_ms).await?;
+    let (hubble_rps, hubble_err, hubble_lat, istio_rps, istio_err, istio_lat) = tokio::try_join!(
+        execute_prom_instant_query(client, service, &q.hubble_rps),
+        execute_prom_instant_query(client, service, &q.hubble_error_rps),
+        execute_prom_instant_query(client, service, &q.hubble_p99_latency_ms),
+        execute_prom_instant_query(client, service, &q.istio_rps),
+        execute_prom_instant_query(client, service, &q.istio_error_rps),
+        execute_prom_instant_query(client, service, &q.istio_p99_latency_ms),
+    )?;
 
     parse_hubble_istio_traffic_edges(
         Some(&hubble_rps),
@@ -1024,11 +1391,12 @@ pub async fn fetch_prometheus_volume_stats(
     namespace: Option<&str>,
 ) -> Result<Vec<PrometheusVolumeStatTuple>, AppError> {
     let q = build_pvc_volume_stats_promql(namespace);
-    let cap_json = execute_prom_instant_query(client, prom_endpoint, &q.capacity_bytes).await?;
-    let used_json = execute_prom_instant_query(client, prom_endpoint, &q.used_bytes).await?;
-    let avail_json = execute_prom_instant_query(client, prom_endpoint, &q.available_bytes).await?;
-    let inodes_json =
-        execute_prom_instant_query(client, prom_endpoint, &q.inodes_used_percent).await?;
+    let (cap_json, used_json, avail_json, inodes_json) = tokio::try_join!(
+        execute_prom_instant_query(client, prom_endpoint, &q.capacity_bytes),
+        execute_prom_instant_query(client, prom_endpoint, &q.used_bytes),
+        execute_prom_instant_query(client, prom_endpoint, &q.available_bytes),
+        execute_prom_instant_query(client, prom_endpoint, &q.inodes_used_percent),
+    )?;
 
     parse_prometheus_volume_stats(
         Some(&cap_json),
@@ -2412,7 +2780,8 @@ mod tests {
         assert!(q.hubble_rps.contains(r#"source_namespace="payments""#));
         assert!(q.istio_rps.contains("istio_requests_total"));
         assert!(q.istio_error_rps.contains(r#"response_code=~"5..""#));
-        assert!(q.istio_p99_latency_ms.contains("histogram_quantile(0.99"));
+        assert!(q.hubble_p99_latency_ms.contains("histogram_quantile(0.95"));
+        assert!(q.istio_p99_latency_ms.contains("histogram_quantile(0.95"));
 
         let hubble_rps = r#"{
             "status": "success",

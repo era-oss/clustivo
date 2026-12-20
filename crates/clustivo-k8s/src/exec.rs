@@ -1,7 +1,9 @@
 //! Pod `exec` / `attach` WebSocket stream wrapper (bidirectional stdin/stdout/stderr +
 //! terminal resize channel) and ephemeral/node debug pod helpers.
 
-use clustivo_types::{AppError, TerminalSize};
+use std::time::Duration;
+
+use clustivo_types::{AppError, ErrorKind, TerminalSize};
 use futures_util::SinkExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::Client;
@@ -11,6 +13,7 @@ use kube::api::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadHalf, SimplexStream, WriteHalf};
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::error::map_kube_error;
 
@@ -250,7 +253,7 @@ impl PodExecOptions {
             vec![
                 "/bin/sh".to_owned(),
                 "-c".to_owned(),
-                "command -v bash >/dev/null 2>&1 && exec bash || exec sh".to_owned(),
+                "command -v bash >/dev/null 2>&1 && exec bash || (command -v ash >/dev/null 2>&1 && exec ash) || exec sh".to_owned(),
             ]
         } else {
             command
@@ -335,6 +338,16 @@ pub struct NodeDebugPodSpec {
 impl NodeDebugPodSpec {
     #[must_use]
     pub fn for_node(node_name: impl Into<String>, image: impl Into<String>) -> Self {
+        Self::for_node_in_namespace(node_name, image, None)
+    }
+
+    /// Creates a [`NodeDebugPodSpec`] with an optional namespace override (defaults to `"kube-system"`).
+    #[must_use]
+    pub fn for_node_in_namespace(
+        node_name: impl Into<String>,
+        image: impl Into<String>,
+        namespace: Option<String>,
+    ) -> Self {
         let node = node_name.into();
         let slug: String = node
             .chars()
@@ -348,12 +361,27 @@ impl NodeDebugPodSpec {
             .take(32)
             .collect();
         let suffix = crate::codec::now_epoch_ms().unsigned_abs() % 100_000;
+        let ns = namespace
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "kube-system".to_owned());
         Self {
-            namespace: "kube-system".to_owned(),
+            namespace: ns,
             node_name: node,
             pod_name: format!("clustivo-node-debug-{slug}-{suffix}"),
             image: image.into(),
         }
+    }
+
+    /// Overrides the target namespace for this node debug pod when non-empty.
+    #[must_use]
+    pub fn with_namespace(mut self, namespace: impl Into<String>) -> Self {
+        let ns = namespace.into();
+        let trimmed = ns.trim();
+        if !trimmed.is_empty() {
+            self.namespace = trimmed.to_owned();
+        }
+        self
     }
 
     /// Builds the Kubernetes `Pod` JSON manifest for this node debug pod.
@@ -419,6 +447,131 @@ pub async fn create_node_debug_pod(
         .name
         .unwrap_or_else(|| spec.pod_name.clone());
     Ok((spec.namespace.clone(), name))
+}
+
+/// Container waiting reasons that represent immediate startup failures for a newly spawned Pod.
+const POD_FAIL_FAST_WAITING_REASONS: &[&str] = &[
+    "ImagePullBackOff",
+    "ErrImagePull",
+    "InvalidImageName",
+    "CrashLoopBackOff",
+    "CreateContainerConfigError",
+    "CreateContainerError",
+    "RunContainerError",
+];
+
+fn detect_pod_fail_fast_reason(pod: &Pod) -> Option<String> {
+    let status = pod.status.as_ref()?;
+    if let Some(phase) = status.phase.as_deref()
+        && matches!(phase, "Failed" | "Succeeded")
+    {
+        let reason = status.reason.as_deref().unwrap_or(phase);
+        let msg = status.message.as_deref().unwrap_or_default();
+        return Some(if msg.is_empty() {
+            format!("pod entered terminal phase `{phase}` ({reason})")
+        } else {
+            format!("pod entered terminal phase `{phase}` ({reason}): {msg}")
+        });
+    }
+
+    let check_statuses = |list: Option<&Vec<k8s_openapi::api::core::v1::ContainerStatus>>| {
+        let list = list?;
+        for cs in list {
+            if let Some(waiting) = cs.state.as_ref().and_then(|s| s.waiting.as_ref())
+                && let Some(reason) = waiting.reason.as_deref()
+                && POD_FAIL_FAST_WAITING_REASONS.contains(&reason)
+            {
+                let detail = waiting.message.as_deref().unwrap_or_default();
+                return Some(if detail.is_empty() {
+                    format!("container `{}` failed to start: {reason}", cs.name)
+                } else {
+                    format!(
+                        "container `{}` failed to start ({reason}): {detail}",
+                        cs.name
+                    )
+                });
+            }
+        }
+        None
+    };
+
+    check_statuses(status.init_container_statuses.as_ref())
+        .or_else(|| check_statuses(status.container_statuses.as_ref()))
+}
+
+/// Waits with bounded polling and cooperative cancellation until `namespace/pod_name` reaches
+/// `status.phase == "Running"` (`F-08.4`).
+///
+/// Fails fast on `ImagePullBackOff`, `ErrImagePull`, `CrashLoopBackOff`, or terminal pod phases
+/// (`Failed`/`Succeeded`), and respects `cancel` and `timeout`.
+pub async fn wait_for_pod_running(
+    client: &Client,
+    namespace: &str,
+    pod_name: &str,
+    cancel: CancellationToken,
+    timeout: Duration,
+) -> Result<(), AppError> {
+    let pods: Api<Pod> = Api::namespaced(client.clone(), namespace);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let poll_interval = Duration::from_millis(200);
+
+    loop {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled());
+        }
+
+        let pod_res = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(AppError::cancelled()),
+            res = pods.get(pod_name) => res,
+        };
+
+        match pod_res {
+            Ok(pod) => {
+                if let Some(failure) = detect_pod_fail_fast_reason(&pod) {
+                    return Err(AppError::new(
+                        ErrorKind::Internal,
+                        format!("pod `{namespace}/{pod_name}` failed to become Running: {failure}"),
+                    ));
+                }
+                let phase = pod
+                    .status
+                    .as_ref()
+                    .and_then(|s| s.phase.as_deref())
+                    .unwrap_or("Pending");
+                if phase == "Running" {
+                    return Ok(());
+                }
+            }
+            Err(kube::Error::Api(status)) if status.code == 404 => {
+                // Pod may still be propagating right after create; continue until timeout.
+            }
+            Err(err) => {
+                return Err(map_kube_error(
+                    &format!("wait for pod {namespace}/{pod_name} running"),
+                    &err,
+                ));
+            }
+        }
+
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(AppError::new(
+                ErrorKind::Network,
+                format!(
+                    "timed out after {}s waiting for pod `{namespace}/{pod_name}` to reach Running phase",
+                    timeout.as_secs()
+                ),
+            ));
+        }
+
+        let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(AppError::cancelled()),
+            () = tokio::time::sleep(sleep_dur) => {}
+        }
+    }
 }
 
 /// Deletes a previously created Node Debug Pod cleanly on tab/session close.

@@ -174,26 +174,61 @@ pub async fn apply_yaml(
     let mut rendered_docs = Vec::with_capacity(docs.len());
     let mut warnings = Vec::new();
 
-    for doc in docs {
-        let api_version = doc
-            .get("apiVersion")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::validation("manifest is missing `apiVersion`"))?;
-        let kind = doc
-            .get("kind")
-            .and_then(Value::as_str)
-            .ok_or_else(|| AppError::validation("manifest is missing `kind`"))?;
-        let name = doc
+    for mut doc in docs {
+        let with_applied_summary = |mut err: AppError, applied: &[String]| -> AppError {
+            if !applied.is_empty() {
+                let summary = format!(
+                    " (partial multi-document apply: {} already applied: {})",
+                    applied.len(),
+                    applied.join(", ")
+                );
+                err.message.push_str(&summary);
+                let detail = match err.detail.take() {
+                    Some(prev) => format!("{prev}; already applied: {}", applied.join(", ")),
+                    None => format!("already applied: {}", applied.join(", ")),
+                };
+                err.detail = Some(detail);
+            }
+            err
+        };
+
+        let api_version = match doc.get("apiVersion").and_then(Value::as_str) {
+            Some(v) => v.to_owned(),
+            None => {
+                return Err(with_applied_summary(
+                    AppError::validation("manifest is missing `apiVersion`"),
+                    &applied_objects,
+                ));
+            }
+        };
+        let kind = match doc.get("kind").and_then(Value::as_str) {
+            Some(k) => k.to_owned(),
+            None => {
+                return Err(with_applied_summary(
+                    AppError::validation("manifest is missing `kind`"),
+                    &applied_objects,
+                ));
+            }
+        };
+        let name = match doc
             .pointer("/metadata/name")
             .and_then(Value::as_str)
             .filter(|n| !n.is_empty())
-            .ok_or_else(|| AppError::validation("manifest is missing `metadata.name`"))?;
+        {
+            Some(n) => n.to_owned(),
+            None => {
+                return Err(with_applied_summary(
+                    AppError::validation("manifest is missing `metadata.name`"),
+                    &applied_objects,
+                ));
+            }
+        };
         let namespace = doc
             .pointer("/metadata/namespace")
             .and_then(Value::as_str)
             .map(str::to_owned);
 
-        let (ar, namespaced) = resolve_manifest_api_resource(discovery, api_version, kind);
+        let (ar, namespaced) = resolve_manifest_api_resource(discovery, &api_version, &kind);
         let effective_ns = if namespaced {
             Some(namespace.unwrap_or_else(|| client.default_namespace().to_owned()))
         } else {
@@ -212,10 +247,18 @@ pub async fn apply_yaml(
             pp = pp.force();
         }
 
+        // Always strip `metadata.managedFields` right before Server-Side Apply to avoid HTTP 422.
+        strip_managed_fields_in_place(&mut doc);
+
         let result = api
-            .patch(name, &pp, &Patch::Apply(&doc))
+            .patch(&name, &pp, &Patch::Apply(&doc))
             .await
-            .map_err(|err| map_kube_error(&format!("apply {kind}/{name}"), &err))?;
+            .map_err(|err| {
+                with_applied_summary(
+                    map_kube_error(&format!("apply {kind}/{name}"), &err),
+                    &applied_objects,
+                )
+            })?;
 
         let mut result_json = serde_json::to_value(&result)?;
         strip_managed_fields_in_place(&mut result_json);
@@ -333,120 +376,198 @@ async fn set_deployment_paused(
     Ok(())
 }
 
-/// Rolls a Deployment back to `to_revision` (or the previous ReplicaSet revision when `None`)
-/// by copying the target ReplicaSet's `spec.template` (minus `pod-template-hash`) onto the
-/// Deployment. Returns the revision number rolled back to.
+/// Rolls a `Deployment`, `StatefulSet`, or `DaemonSet` back to `to_revision` (or the previous
+/// revision when `None` / `Some(0)`) by copying the target `ReplicaSet` or `ControllerRevision`'s
+/// `spec.template` onto the workload. Returns the revision number rolled back to.
 pub async fn rollout_rollback(
     client: &Client,
     discovery: &DiscoveryCache,
     key: &ObjectKey,
     to_revision: Option<u32>,
 ) -> Result<u32, AppError> {
-    if key.kind.kind != "Deployment" {
+    let kind_name = key.kind.kind.as_str();
+    if !matches!(kind_name, "Deployment" | "StatefulSet" | "DaemonSet") {
         return Err(AppError::validation(format!(
-            "rollout rollback only supports Deployments, got {}",
-            key.kind.kind
+            "rollout rollback supports Deployment, StatefulSet, and DaemonSet, got {kind_name}"
         )));
     }
     let ns = key
         .namespace
         .as_deref()
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AppError::validation("Deployment rollback requires a namespace"))?;
+        .ok_or_else(|| {
+            AppError::validation(format!("{kind_name} rollback requires a namespace"))
+        })?;
 
-    let deploy_api = dynamic_api_for_key(client, discovery, key)?;
-    let deploy = deploy_api
+    let workload_api = dynamic_api_for_key(client, discovery, key)?;
+    let workload = workload_api
         .get(&key.name)
         .await
         .map_err(|err| map_kube_error(&format!("get {}", key.display_qualified()), &err))?;
-    let deploy_uid = deploy.metadata.uid.as_deref();
+    let workload_uid = workload.metadata.uid.as_deref();
 
-    let rs_kind = ResourceKindRef {
-        group: "apps".to_owned(),
-        version: "v1".to_owned(),
-        kind: "ReplicaSet".to_owned(),
-        plural: "replicasets".to_owned(),
-        namespaced: true,
-        ..ResourceKindRef::default()
-    };
-    let (rs_ar, _) = discovery.api_resource_for(&rs_kind);
-    let rs_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &rs_ar);
-    let rs_list = rs_api
-        .list(&ListParams::default())
-        .await
-        .map_err(|err| map_kube_error(&format!("list replicasets in {ns}"), &err))?;
+    let (target_rev, mut template) = if kind_name == "Deployment" {
+        let rs_kind = ResourceKindRef {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ReplicaSet".to_owned(),
+            plural: "replicasets".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let (rs_ar, _) = discovery.api_resource_for(&rs_kind);
+        let rs_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &rs_ar);
+        let rs_list = rs_api
+            .list(&ListParams::default())
+            .await
+            .map_err(|err| map_kube_error(&format!("list replicasets in {ns}"), &err))?;
 
-    let mut owned_revs: Vec<(u64, DynamicObject)> = Vec::new();
-    for rs in rs_list.items {
-        let is_owned = rs.metadata.owner_references.as_ref().is_some_and(|refs| {
-            refs.iter().any(|owner| {
-                owner.kind == "Deployment"
-                    && owner.controller.unwrap_or(true)
-                    && match deploy_uid {
-                        Some(uid) if !uid.is_empty() => owner.uid == uid,
-                        _ => owner.name == key.name,
-                    }
-            })
-        });
-        if !is_owned {
-            continue;
+        let mut owned_revs: Vec<(u64, DynamicObject)> = Vec::new();
+        for rs in rs_list.items {
+            let is_owned = rs.metadata.owner_references.as_ref().is_some_and(|refs| {
+                refs.iter().any(|owner| {
+                    owner.kind == "Deployment"
+                        && owner.controller.unwrap_or(true)
+                        && match workload_uid {
+                            Some(uid) if !uid.is_empty() => owner.uid == uid,
+                            _ => owner.name == key.name,
+                        }
+                })
+            });
+            if !is_owned {
+                continue;
+            }
+            let rev = rs
+                .metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("deployment.kubernetes.io/revision"))
+                .and_then(|v| v.parse::<u64>().ok());
+            if let Some(r) = rev {
+                owned_revs.push((r, rs));
+            }
         }
-        let rev = rs
-            .metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get("deployment.kubernetes.io/revision"))
-            .and_then(|v| v.parse::<u64>().ok());
-        if let Some(r) = rev {
-            owned_revs.push((r, rs));
-        }
-    }
-    owned_revs.sort_by_key(|(rev, _)| *rev);
+        owned_revs.sort_by_key(|(rev, _)| *rev);
 
-    // Treat `Some(0)` identically to `None` ("previous revision"), matching `kubectl rollout undo`.
-    let (target_rev, target_rs) = match to_revision.filter(|&r| r > 0) {
-        Some(requested) => owned_revs
-            .into_iter()
-            .find(|(rev, _)| *rev == u64::from(requested))
+        // Treat `Some(0)` identically to `None` ("previous revision"), matching `kubectl rollout undo`.
+        let (target_rev, target_rs) = match to_revision.filter(|&r| r > 0) {
+            Some(requested) => owned_revs
+                .into_iter()
+                .find(|(rev, _)| *rev == u64::from(requested))
+                .ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "Deployment `{ns}/{}` has no ReplicaSet for revision {requested}",
+                        key.name
+                    ))
+                })?,
+            None => {
+                if owned_revs.len() < 2 {
+                    return Err(AppError::validation(format!(
+                        "Deployment `{ns}/{}` has no previous revision to roll back to",
+                        key.name
+                    )));
+                }
+                owned_revs.remove(owned_revs.len() - 2)
+            }
+        };
+
+        let tpl = target_rs
+            .data
+            .pointer("/spec/template")
+            .cloned()
             .ok_or_else(|| {
-                AppError::not_found(format!(
-                    "Deployment `{ns}/{}` has no ReplicaSet for revision {requested}",
+                AppError::validation(format!(
+                    "ReplicaSet for revision {target_rev} is missing spec.template"
+                ))
+            })?;
+        (target_rev, tpl)
+    } else {
+        // StatefulSet & DaemonSet history is stored in `apps/v1` `ControllerRevision`.
+        let cr_kind = ResourceKindRef {
+            group: "apps".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ControllerRevision".to_owned(),
+            plural: "controllerrevisions".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let (cr_ar, _) = discovery.api_resource_for(&cr_kind);
+        let cr_api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &cr_ar);
+        let cr_list = cr_api
+            .list(&ListParams::default())
+            .await
+            .map_err(|err| map_kube_error(&format!("list controllerrevisions in {ns}"), &err))?;
+
+        let mut owned_revs: Vec<(u64, DynamicObject)> = Vec::new();
+        for cr in cr_list.items {
+            let is_owned = cr.metadata.owner_references.as_ref().is_some_and(|refs| {
+                refs.iter().any(|owner| {
+                    owner.kind == kind_name
+                        && owner.controller.unwrap_or(true)
+                        && match workload_uid {
+                            Some(uid) if !uid.is_empty() => owner.uid == uid,
+                            _ => owner.name == key.name,
+                        }
+                })
+            });
+            if !is_owned {
+                continue;
+            }
+            let rev = cr.data.get("revision").and_then(Value::as_u64);
+            if let Some(r) = rev {
+                owned_revs.push((r, cr));
+            }
+        }
+        owned_revs.sort_by_key(|(rev, _)| *rev);
+
+        let (target_rev, target_cr) = match to_revision.filter(|&r| r > 0) {
+            Some(requested) => owned_revs
+                .into_iter()
+                .find(|(rev, _)| *rev == u64::from(requested))
+                .ok_or_else(|| {
+                    AppError::not_found(format!(
+                        "{kind_name} `{ns}/{}` has no ControllerRevision for revision {requested}",
+                        key.name
+                    ))
+                })?,
+            None => {
+                if owned_revs.len() < 2 {
+                    return Err(AppError::validation(format!(
+                        "{kind_name} `{ns}/{}` has no previous ControllerRevision to roll back to",
+                        key.name
+                    )));
+                }
+                owned_revs.remove(owned_revs.len() - 2)
+            }
+        };
+
+        let tpl = target_cr
+            .data
+            .pointer("/data/spec/template")
+            .cloned()
+            .ok_or_else(|| {
+                AppError::validation(format!(
+                    "ControllerRevision for {kind_name} `{ns}/{}` revision {target_rev} is missing data.spec.template",
                     key.name
                 ))
-            })?,
-        None => {
-            if owned_revs.len() < 2 {
-                return Err(AppError::validation(format!(
-                    "Deployment `{ns}/{}` has no previous revision to roll back to",
-                    key.name
-                )));
-            }
-            owned_revs.remove(owned_revs.len() - 2)
-        }
+            })?;
+        (target_rev, tpl)
     };
 
-    let mut template = target_rs
-        .data
-        .pointer("/spec/template")
-        .cloned()
-        .ok_or_else(|| {
-            AppError::validation(format!(
-                "ReplicaSet for revision {target_rev} is missing spec.template"
-            ))
-        })?;
-    // Strip pod-template-hash just like `kubectl rollout undo`.
+    // Strip revision/hash labels just like `kubectl rollout undo`.
     if let Some(labels) = template
         .pointer_mut("/metadata/labels")
         .and_then(Value::as_object_mut)
     {
         labels.remove("pod-template-hash");
+        labels.remove("controller-revision-hash");
     }
 
     // Use RFC 6902 JSON Patch (`application/json-patch+json`) to replace `/spec/template`
     // wholesale so fields introduced by newer revisions (e.g. broken nodeSelector/annotations)
     // are genuinely removed rather than preserved by RFC 7396 merge semantics.
     let mut ops = Vec::with_capacity(3);
-    if deploy.metadata.annotations.is_none() {
+    if workload.metadata.annotations.is_none() {
         ops.push(json!({
             "op": "add",
             "path": "/metadata/annotations",
@@ -700,6 +821,18 @@ pub async fn resize_pvc(
         .await
         .map_err(|err| map_kube_error(&format!("get {}", key.display_qualified()), &err))?;
 
+    let pvc_phase = pvc
+        .data
+        .pointer("/status/phase")
+        .and_then(Value::as_str)
+        .unwrap_or("Unknown");
+    if pvc_phase != "Bound" {
+        return Err(AppError::validation(format!(
+            "cannot resize PVC `{}`: current status.phase is `{pvc_phase}` (must be `Bound` before volume expansion; also requires StorageClass allowVolumeExpansion: true)",
+            key.display_qualified()
+        )));
+    }
+
     if let Some(current_str) = pvc
         .data
         .pointer("/spec/resources/requests/storage")
@@ -804,6 +937,7 @@ pub async fn preview_pod_resize(
     validate_pod_container_resizes(container_resizes)?;
 
     let pod_json = fetch_pod_raw_json(client, ns, pod_name).await?;
+    let client_warnings = validate_pod_resize_against_live_pod(&pod_json, container_resizes)?;
     let mut before_clean = pod_json.clone();
     strip_managed_fields_in_place(&mut before_clean);
     let before_yaml = json_to_yaml(&before_clean)?;
@@ -828,7 +962,19 @@ pub async fn preview_pod_resize(
     match client.request_text(req).await {
         Ok(resp_text) => {
             let mut after_json: Value = serde_json::from_str(&resp_text)?;
-            let server_status_resize = extract_pod_status_resize(&after_json);
+            let mut server_status_resize = extract_pod_status_resize(&after_json);
+            if !client_warnings.is_empty() {
+                let warn_summary = client_warnings.join("; ");
+                tracing::warn!(
+                    pod = %key.display_qualified(),
+                    warnings = %warn_summary,
+                    "in-place pod resize preview client-side warning"
+                );
+                server_status_resize = Some(match server_status_resize {
+                    Some(existing) => format!("{existing} (Warning: {warn_summary})"),
+                    None => format!("Warning: {warn_summary}"),
+                });
+            }
             strip_managed_fields_in_place(&mut after_json);
             let after_yaml = json_to_yaml(&after_json)?;
             Ok(PodResizePreview {
@@ -880,6 +1026,7 @@ pub async fn apply_pod_resize(
     validate_pod_container_resizes(container_resizes)?;
 
     let existing_pod = fetch_pod_raw_json(client, ns, pod_name).await?;
+    let _ = validate_pod_resize_against_live_pod(&existing_pod, container_resizes)?;
     let patch_body = build_pod_resize_patch_body(Some(&existing_pod), container_resizes)?;
     let uri = format!("/api/v1/namespaces/{ns}/pods/{pod_name}/resize");
     let req = Request::builder()
@@ -913,8 +1060,9 @@ pub async fn apply_pod_resize(
 /// Updates `spec.volumeAttributesClassName` on a `PersistentVolumeClaim` via JSON Merge Patch
 /// (`F-20.5`, Kubernetes 1.34 GA `VolumeAttributesClass`).
 ///
-/// Validates that `class_name` is a non-empty RFC 1123 DNS label and returns clear guidance if
-/// the cluster or CSI driver does not support `VolumeAttributesClass`.
+/// Validates that `class_name` is a non-empty RFC 1123 DNS subdomain (dots allowed, max 253
+/// chars per `storage.k8s.io/v1`) and returns clear guidance if the cluster or CSI driver does
+/// not support `VolumeAttributesClass`.
 pub async fn update_pvc_volume_attributes_class(
     client: &Client,
     key: &ObjectKey,
@@ -937,7 +1085,7 @@ pub async fn update_pvc_volume_attributes_class(
     validate_rfc1123_dns_subdomain("pvc", &key.name)?;
 
     let trimmed_class = class_name.trim();
-    validate_rfc1123_dns_label("volumeAttributesClassName", trimmed_class)?;
+    validate_rfc1123_dns_subdomain("volumeAttributesClassName", trimmed_class)?;
 
     let uri = format!(
         "/api/v1/namespaces/{ns}/persistentvolumeclaims/{}",
@@ -1019,41 +1167,75 @@ fn validate_pod_container_resizes(
             )));
         }
         let mut any_field = false;
+        let mut parsed_cpu_req: Option<u64> = None;
+        let mut parsed_cpu_lim: Option<u64> = None;
+        let mut parsed_mem_req: Option<u64> = None;
+        let mut parsed_mem_lim: Option<u64> = None;
         if let Some(ref cpu_req) = spec.cpu_request {
             let trimmed = cpu_req.trim();
-            CpuMillicores::parse_k8s(trimmed).map_err(|err| {
-                AppError::validation(format!(
-                    "invalid cpu_request `{trimmed}` for container `{name}`: {err}"
-                ))
-            })?;
+            parsed_cpu_req = Some(
+                CpuMillicores::parse_k8s(trimmed)
+                    .map_err(|err| {
+                        AppError::validation(format!(
+                            "invalid cpu_request `{trimmed}` for container `{name}`: {err}"
+                        ))
+                    })?
+                    .as_millicores(),
+            );
             any_field = true;
         }
         if let Some(ref cpu_lim) = spec.cpu_limit {
             let trimmed = cpu_lim.trim();
-            CpuMillicores::parse_k8s(trimmed).map_err(|err| {
-                AppError::validation(format!(
-                    "invalid cpu_limit `{trimmed}` for container `{name}`: {err}"
-                ))
-            })?;
+            parsed_cpu_lim = Some(
+                CpuMillicores::parse_k8s(trimmed)
+                    .map_err(|err| {
+                        AppError::validation(format!(
+                            "invalid cpu_limit `{trimmed}` for container `{name}`: {err}"
+                        ))
+                    })?
+                    .as_millicores(),
+            );
             any_field = true;
         }
         if let Some(ref mem_req) = spec.memory_request {
             let trimmed = mem_req.trim();
-            MemoryBytes::parse_k8s(trimmed).map_err(|err| {
-                AppError::validation(format!(
-                    "invalid memory_request `{trimmed}` for container `{name}`: {err}"
-                ))
-            })?;
+            parsed_mem_req = Some(
+                MemoryBytes::parse_k8s(trimmed)
+                    .map_err(|err| {
+                        AppError::validation(format!(
+                            "invalid memory_request `{trimmed}` for container `{name}`: {err}"
+                        ))
+                    })?
+                    .as_bytes(),
+            );
             any_field = true;
         }
         if let Some(ref mem_lim) = spec.memory_limit {
             let trimmed = mem_lim.trim();
-            MemoryBytes::parse_k8s(trimmed).map_err(|err| {
-                AppError::validation(format!(
-                    "invalid memory_limit `{trimmed}` for container `{name}`: {err}"
-                ))
-            })?;
+            parsed_mem_lim = Some(
+                MemoryBytes::parse_k8s(trimmed)
+                    .map_err(|err| {
+                        AppError::validation(format!(
+                            "invalid memory_limit `{trimmed}` for container `{name}`: {err}"
+                        ))
+                    })?
+                    .as_bytes(),
+            );
             any_field = true;
+        }
+        if let (Some(req_m), Some(lim_m)) = (parsed_cpu_req, parsed_cpu_lim)
+            && req_m > lim_m
+        {
+            return Err(AppError::validation(format!(
+                "container `{name}` cpu_request ({req_m}m) cannot exceed cpu_limit ({lim_m}m)"
+            )));
+        }
+        if let (Some(req_b), Some(lim_b)) = (parsed_mem_req, parsed_mem_lim)
+            && req_b > lim_b
+        {
+            return Err(AppError::validation(format!(
+                "container `{name}` memory_request ({req_b}B) cannot exceed memory_limit ({lim_b}B)"
+            )));
         }
         if !any_field {
             return Err(AppError::validation(format!(
@@ -1062,6 +1244,186 @@ fn validate_pod_container_resizes(
         }
     }
     Ok(())
+}
+
+/// Validates requested container resizes against the live Pod spec (`cpu_request <= cpu_limit`,
+/// `memory_request <= memory_limit`) and returns client-side warnings if the resize would alter
+/// the Pod's QoS class (`Guaranteed` / `Burstable` / `BestEffort`), which Kubernetes forbids
+/// during in-place vertical scaling (`F-20.5`).
+pub fn validate_pod_resize_against_live_pod(
+    pod_json: &Value,
+    container_resizes: &[PodContainerResizeSpec],
+) -> Result<Vec<String>, AppError> {
+    let parse_cpu_opt = |v: Option<&str>| -> Option<u64> {
+        v.and_then(|s| CpuMillicores::parse_k8s(s.trim()).ok())
+            .map(CpuMillicores::as_millicores)
+    };
+    let parse_mem_opt = |v: Option<&str>| -> Option<u64> {
+        v.and_then(|s| MemoryBytes::parse_k8s(s.trim()).ok())
+            .map(MemoryBytes::as_bytes)
+    };
+
+    let mut resize_by_name: BTreeMap<&str, &PodContainerResizeSpec> = BTreeMap::new();
+    for spec in container_resizes {
+        let name = spec.container_name.trim();
+        resize_by_name.insert(name, spec);
+        if let Some((container, _)) = find_pod_container(pod_json, name) {
+            let eff_cpu_req = spec
+                .cpu_request
+                .as_deref()
+                .and_then(|s| parse_cpu_opt(Some(s)))
+                .or_else(|| {
+                    parse_cpu_opt(
+                        container
+                            .pointer("/resources/requests/cpu")
+                            .and_then(Value::as_str),
+                    )
+                });
+            let eff_cpu_lim = spec
+                .cpu_limit
+                .as_deref()
+                .and_then(|s| parse_cpu_opt(Some(s)))
+                .or_else(|| {
+                    parse_cpu_opt(
+                        container
+                            .pointer("/resources/limits/cpu")
+                            .and_then(Value::as_str),
+                    )
+                });
+            if let (Some(req_m), Some(lim_m)) = (eff_cpu_req, eff_cpu_lim)
+                && req_m > lim_m
+            {
+                return Err(AppError::validation(format!(
+                    "container `{name}` effective cpu_request ({req_m}m) cannot exceed cpu_limit ({lim_m}m)"
+                )));
+            }
+
+            let eff_mem_req = spec
+                .memory_request
+                .as_deref()
+                .and_then(|s| parse_mem_opt(Some(s)))
+                .or_else(|| {
+                    parse_mem_opt(
+                        container
+                            .pointer("/resources/requests/memory")
+                            .and_then(Value::as_str),
+                    )
+                });
+            let eff_mem_lim = spec
+                .memory_limit
+                .as_deref()
+                .and_then(|s| parse_mem_opt(Some(s)))
+                .or_else(|| {
+                    parse_mem_opt(
+                        container
+                            .pointer("/resources/limits/memory")
+                            .and_then(Value::as_str),
+                    )
+                });
+            if let (Some(req_b), Some(lim_b)) = (eff_mem_req, eff_mem_lim)
+                && req_b > lim_b
+            {
+                return Err(AppError::validation(format!(
+                    "container `{name}` effective memory_request ({req_b}B) cannot exceed memory_limit ({lim_b}B)"
+                )));
+            }
+        }
+    }
+
+    let mut warnings = Vec::new();
+    let before_qos = compute_pod_qos_class(pod_json, None);
+    let after_qos = compute_pod_qos_class(pod_json, Some(&resize_by_name));
+    if let (Some(b), Some(a)) = (before_qos, after_qos)
+        && b != a
+    {
+        warnings.push(format!(
+            "Pod QoS class would change from {b} to {a}; Kubernetes forbids changing QoS class via in-place resize"
+        ));
+    }
+    Ok(warnings)
+}
+
+fn compute_pod_qos_class(
+    pod_json: &Value,
+    overrides: Option<&BTreeMap<&str, &PodContainerResizeSpec>>,
+) -> Option<&'static str> {
+    let mut containers: Vec<&Value> = Vec::new();
+    if let Some(arr) = pod_json
+        .pointer("/spec/containers")
+        .and_then(Value::as_array)
+    {
+        containers.extend(arr.iter());
+    }
+    if let Some(arr) = pod_json
+        .pointer("/spec/initContainers")
+        .and_then(Value::as_array)
+    {
+        containers.extend(arr.iter());
+    }
+    if containers.is_empty() {
+        return None;
+    }
+
+    let mut any_resource = false;
+    let mut all_guaranteed = true;
+
+    for c in containers {
+        let cname = c.get("name").and_then(Value::as_str).unwrap_or_default();
+        let ov = overrides.and_then(|map| map.get(cname).copied());
+
+        let cpu_req = ov
+            .and_then(|s| s.cpu_request.as_deref())
+            .or_else(|| c.pointer("/resources/requests/cpu").and_then(Value::as_str))
+            .and_then(|s| CpuMillicores::parse_k8s(s.trim()).ok())
+            .map(CpuMillicores::as_millicores)
+            .filter(|&v| v > 0);
+        let cpu_lim = ov
+            .and_then(|s| s.cpu_limit.as_deref())
+            .or_else(|| c.pointer("/resources/limits/cpu").and_then(Value::as_str))
+            .and_then(|s| CpuMillicores::parse_k8s(s.trim()).ok())
+            .map(CpuMillicores::as_millicores)
+            .filter(|&v| v > 0);
+        let mem_req = ov
+            .and_then(|s| s.memory_request.as_deref())
+            .or_else(|| {
+                c.pointer("/resources/requests/memory")
+                    .and_then(Value::as_str)
+            })
+            .and_then(|s| MemoryBytes::parse_k8s(s.trim()).ok())
+            .map(MemoryBytes::as_bytes)
+            .filter(|&v| v > 0);
+        let mem_lim = ov
+            .and_then(|s| s.memory_limit.as_deref())
+            .or_else(|| {
+                c.pointer("/resources/limits/memory")
+                    .and_then(Value::as_str)
+            })
+            .and_then(|s| MemoryBytes::parse_k8s(s.trim()).ok())
+            .map(MemoryBytes::as_bytes)
+            .filter(|&v| v > 0);
+
+        if cpu_req.is_some() || cpu_lim.is_some() || mem_req.is_some() || mem_lim.is_some() {
+            any_resource = true;
+        }
+        // In Kubernetes, if limit is set and request is omitted, request defaults to limit.
+        let eff_cpu_req = cpu_req.or(cpu_lim);
+        let eff_mem_req = mem_req.or(mem_lim);
+        let is_guaranteed = cpu_lim.is_some()
+            && mem_lim.is_some()
+            && eff_cpu_req == cpu_lim
+            && eff_mem_req == mem_lim;
+        if !is_guaranteed {
+            all_guaranteed = false;
+        }
+    }
+
+    if !any_resource {
+        Some("BestEffort")
+    } else if all_guaranteed {
+        Some("Guaranteed")
+    } else {
+        Some("Burstable")
+    }
 }
 
 async fn fetch_pod_raw_json(
@@ -1218,13 +1580,14 @@ fn build_pod_resize_patch_body(
 fn is_pod_resize_unsupported_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("inplacepodverticalscaling")
-        || lower.contains("feature")
-        || lower.contains("disabled")
-        || lower.contains("not enabled")
-        || lower.contains("unsupported")
-        || lower.contains("subresource")
-        || lower.contains("pod updates may not change")
-        || lower.contains("immutable")
+        || lower.contains("feature gate")
+        || (lower.contains("subresource")
+            && (lower.contains("not found")
+                || lower.contains("not supported")
+                || lower.contains("not enabled")
+                || lower.contains("disabled")
+                || lower.contains("unknown")))
+        || (lower.contains("/resize") && lower.contains("not found"))
 }
 
 fn is_volume_attributes_class_unsupported_message(message: &str) -> bool {

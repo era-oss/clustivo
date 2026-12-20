@@ -644,6 +644,12 @@ fn extract_public_cert_payload(key: &str, raw_val: &str, is_base64: bool) -> Opt
 
 fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value {
     let mut data = obj.data.clone();
+    if let Some(root) = data.as_object_mut() {
+        root.remove("managedFields");
+        if let Some(meta) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+            meta.remove("managedFields");
+        }
+    }
     if kind.group.is_empty() && kind.kind == "Secret" {
         // Never keep decoded/raw Secret payload values, private keys, or sensitive annotations
         // inside cache. Preserve key names (`dataKeys`) and strictly public X.509 certificates
@@ -709,6 +715,11 @@ fn populate_kind_specific_fields(
         ("batch", "Job") => project_job(data, record),
         ("batch", "CronJob") => project_cronjob(data, record),
         ("", "Service") => project_service(data, record),
+        ("networking.k8s.io", "Ingress") => project_ingress(obj, data, record),
+        ("gateway.networking.k8s.io", "Gateway") => project_gateway(data, record),
+        ("gateway.networking.k8s.io", "HTTPRoute") => project_http_route(data, record),
+        ("resource.k8s.io", "ResourceSlice") => project_resource_slice(data, record),
+        ("resource.k8s.io", "ResourceClaim") => project_resource_claim(data, record),
         ("", "PersistentVolumeClaim") | ("", "PersistentVolume") => project_pv_pvc(data, record),
         ("", "Namespace") => project_namespace(data, record),
         ("", "Secret") => project_secret(data, record),
@@ -1276,12 +1287,362 @@ fn project_pv_pvc(data: &Value, record: &mut ResourceRecord) {
     if let Some(cap) = data
         .pointer("/status/capacity/storage")
         .or_else(|| data.pointer("/spec/resources/requests/storage"))
+        .or_else(|| data.pointer("/spec/capacity/storage"))
         .and_then(Value::as_str)
     {
         record
             .extra_columns
             .insert("Capacity".to_owned(), cap.to_owned());
     }
+    if let Some(modes) = data
+        .pointer("/status/accessModes")
+        .or_else(|| data.pointer("/spec/accessModes"))
+        .and_then(Value::as_array)
+    {
+        let joined: Vec<&str> = modes
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|m| match m {
+                "ReadWriteOnce" => "RWO",
+                "ReadOnlyMany" => "ROX",
+                "ReadWriteMany" => "RWX",
+                "ReadWriteOncePod" => "RWOP",
+                other => other,
+            })
+            .collect();
+        if !joined.is_empty() {
+            record
+                .extra_columns
+                .insert("AccessModes".to_owned(), joined.join(","));
+        }
+    }
+    if let Some(sc) = data
+        .pointer("/spec/storageClassName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("StorageClass".to_owned(), sc.to_owned());
+    }
+    if let Some(reclaim) = data
+        .pointer("/spec/persistentVolumeReclaimPolicy")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("ReclaimPolicy".to_owned(), reclaim.to_owned());
+    }
+}
+
+fn project_ingress(obj: &DynamicObject, data: &Value, record: &mut ResourceRecord) {
+    let class = data
+        .pointer("/spec/ingressClassName")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.metadata
+                .annotations
+                .as_ref()
+                .and_then(|a| a.get("kubernetes.io/ingress.class"))
+                .map(String::as_str)
+        });
+    if let Some(cls) = class.filter(|s| !s.is_empty()) {
+        record
+            .extra_columns
+            .insert("Class".to_owned(), cls.to_owned());
+    }
+
+    let hosts: Vec<&str> = data
+        .pointer("/spec/rules")
+        .and_then(Value::as_array)
+        .map(|rules| {
+            rules
+                .iter()
+                .filter_map(|r| r.get("host").and_then(Value::as_str))
+                .filter(|h| !h.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !hosts.is_empty() {
+        record
+            .extra_columns
+            .insert("Hosts".to_owned(), hosts.join(", "));
+    }
+
+    let addrs: Vec<&str> = data
+        .pointer("/status/loadBalancer/ingress")
+        .and_then(Value::as_array)
+        .map(|ing| {
+            ing.iter()
+                .filter_map(|e| {
+                    e.get("ip")
+                        .and_then(Value::as_str)
+                        .or_else(|| e.get("hostname").and_then(Value::as_str))
+                })
+                .filter(|a| !a.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !addrs.is_empty() {
+        record
+            .extra_columns
+            .insert("Address".to_owned(), addrs.join(", "));
+    }
+
+    let has_tls = data
+        .pointer("/spec/tls")
+        .and_then(Value::as_array)
+        .is_some_and(|t| !t.is_empty());
+    record.extra_columns.insert(
+        "Ports".to_owned(),
+        if has_tls { "80, 443" } else { "80" }.to_owned(),
+    );
+
+    record.status_phase = if addrs.is_empty() {
+        "Pending".to_owned()
+    } else {
+        "Active".to_owned()
+    };
+    record.health = if addrs.is_empty() {
+        HealthLevel::Pending
+    } else {
+        HealthLevel::Healthy
+    };
+}
+
+fn project_gateway(data: &Value, record: &mut ResourceRecord) {
+    if let Some(cls) = data
+        .pointer("/spec/gatewayClassName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("Class".to_owned(), cls.to_owned());
+    }
+    let addrs: Vec<&str> = data
+        .pointer("/status/addresses")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|a| a.get("value").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !addrs.is_empty() {
+        record
+            .extra_columns
+            .insert("Address".to_owned(), addrs.join(", "));
+    }
+    let listeners = data
+        .pointer("/spec/listeners")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    record
+        .extra_columns
+        .insert("Listeners".to_owned(), listeners.to_string());
+
+    let programmed = data
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .and_then(|conds| {
+            conds
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("Programmed"))
+                .and_then(|c| c.get("status").and_then(Value::as_str))
+        });
+    match programmed {
+        Some("True") => {
+            record.status_phase = "Programmed".to_owned();
+            record.health = HealthLevel::Healthy;
+        }
+        Some("False") => {
+            record.status_phase = "NotProgrammed".to_owned();
+            record.health = HealthLevel::Warning;
+        }
+        _ => {
+            record.status_phase = "Pending".to_owned();
+            record.health = HealthLevel::Pending;
+        }
+    }
+}
+
+fn project_http_route(data: &Value, record: &mut ResourceRecord) {
+    let hostnames: Vec<&str> = data
+        .pointer("/spec/hostnames")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !hostnames.is_empty() {
+        record
+            .extra_columns
+            .insert("Hostnames".to_owned(), hostnames.join(", "));
+    }
+    let parents: Vec<&str> = data
+        .pointer("/spec/parentRefs")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| p.get("name").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if !parents.is_empty() {
+        record
+            .extra_columns
+            .insert("Parents".to_owned(), parents.join(", "));
+    }
+    let rules_count = data
+        .pointer("/spec/rules")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    record
+        .extra_columns
+        .insert("Rules".to_owned(), rules_count.to_string());
+
+    let accepted = data
+        .pointer("/status/parents")
+        .and_then(Value::as_array)
+        .and_then(|ps| ps.first())
+        .and_then(|p| p.get("conditions").and_then(Value::as_array))
+        .and_then(|conds| {
+            conds
+                .iter()
+                .find(|c| c.get("type").and_then(Value::as_str) == Some("Accepted"))
+                .and_then(|c| c.get("status").and_then(Value::as_str))
+        });
+    match accepted {
+        Some("True") => {
+            record.status_phase = "Accepted".to_owned();
+            record.health = HealthLevel::Healthy;
+        }
+        Some("False") => {
+            record.status_phase = "Rejected".to_owned();
+            record.health = HealthLevel::Error;
+        }
+        _ => {
+            record.status_phase = "Active".to_owned();
+            record.health = HealthLevel::Healthy;
+        }
+    }
+}
+
+fn project_resource_slice(data: &Value, record: &mut ResourceRecord) {
+    if let Some(driver) = data
+        .pointer("/spec/driver")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("Driver".to_owned(), driver.to_owned());
+    }
+    let node_label = data
+        .pointer("/spec/nodeName")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|n| {
+            record.node_name = Some(n.to_owned());
+            n.to_owned()
+        })
+        .or_else(|| {
+            data.pointer("/spec/allNodes")
+                .and_then(Value::as_bool)
+                .filter(|&all| all)
+                .map(|_| "All Nodes".to_owned())
+        });
+    if let Some(node) = node_label {
+        record.extra_columns.insert("Node".to_owned(), node);
+    }
+    if let Some(pool) = data
+        .pointer("/spec/pool/name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        record
+            .extra_columns
+            .insert("Pool".to_owned(), pool.to_owned());
+    }
+    let device_count = data
+        .pointer("/spec/devices")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    record
+        .extra_columns
+        .insert("Devices".to_owned(), device_count.to_string());
+    record.status_phase = "Active".to_owned();
+    record.health = HealthLevel::Healthy;
+}
+
+fn project_resource_claim(data: &Value, record: &mut ResourceRecord) {
+    let alloc_devices = data
+        .pointer("/status/allocation/devices/results")
+        .and_then(Value::as_array);
+    let reserved_count = data
+        .pointer("/status/reservedFor")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let has_allocation = data
+        .pointer("/status/allocation")
+        .is_some_and(|v| !v.is_null());
+
+    let alloc_state = if has_allocation && reserved_count > 0 {
+        "Allocated (In Use)"
+    } else if has_allocation {
+        "Allocated"
+    } else {
+        "Pending"
+    };
+    record
+        .extra_columns
+        .insert("Allocation State".to_owned(), alloc_state.to_owned());
+
+    let driver = alloc_devices
+        .and_then(|arr| arr.first())
+        .and_then(|d| d.get("driver").and_then(Value::as_str))
+        .or_else(|| {
+            data.pointer("/spec/devices/requests/0/deviceClassName")
+                .and_then(Value::as_str)
+        });
+    if let Some(d) = driver.filter(|s| !s.is_empty()) {
+        record
+            .extra_columns
+            .insert("Driver".to_owned(), d.to_owned());
+    }
+
+    let pool = alloc_devices
+        .and_then(|arr| arr.first())
+        .and_then(|d| d.get("pool").and_then(Value::as_str));
+    if let Some(p) = pool.filter(|s| !s.is_empty()) {
+        record.extra_columns.insert("Pool".to_owned(), p.to_owned());
+    }
+
+    let device_count = alloc_devices.map_or_else(
+        || {
+            data.pointer("/spec/devices/requests")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+        },
+        Vec::len,
+    );
+    record
+        .extra_columns
+        .insert("Devices".to_owned(), device_count.to_string());
+
+    record.status_phase = alloc_state.to_owned();
+    record.health = if has_allocation {
+        HealthLevel::Healthy
+    } else {
+        HealthLevel::Pending
+    };
 }
 
 fn project_namespace(data: &Value, record: &mut ResourceRecord) {

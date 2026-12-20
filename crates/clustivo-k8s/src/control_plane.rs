@@ -3,6 +3,7 @@
 
 use clustivo_types::{
     AppError, ControlPlaneComponent, ControlPlaneComponentStatus, ControlPlaneHealth,
+    ControlPlaneProbeState,
 };
 use http::Request;
 use k8s_openapi::api::core::v1::Pod;
@@ -41,12 +42,12 @@ impl ControlPlaneProber {
         };
 
         let mut failing_checks = Vec::new();
-        let (livez_ok, livez_fails) = probe_health_endpoint(client, "/livez?verbose").await;
+        let (livez_state, livez_fails) = probe_health_endpoint(client, "/livez?verbose").await;
         for f in livez_fails {
             failing_checks.push(format!("livez:{f}"));
         }
 
-        let (readyz_ok, readyz_fails) = probe_health_endpoint(client, "/readyz?verbose").await;
+        let (readyz_state, readyz_fails) = probe_health_endpoint(client, "/readyz?verbose").await;
         for f in readyz_fails {
             failing_checks.push(format!("readyz:{f}"));
         }
@@ -56,22 +57,29 @@ impl ControlPlaneProber {
         Ok(ControlPlaneHealth {
             api_server_url: api_server_url.to_owned(),
             version,
-            livez_ok,
-            readyz_ok,
+            livez_ok: livez_state == ControlPlaneProbeState::Ok,
+            readyz_ok: readyz_state == ControlPlaneProbeState::Ok,
+            livez_state: Some(livez_state),
+            readyz_state: Some(readyz_state),
             failing_checks,
             components,
-            ..ControlPlaneHealth::default()
         })
     }
 }
 
-async fn probe_health_endpoint(client: &Client, path: &str) -> (bool, Vec<String>) {
+async fn probe_health_endpoint(
+    client: &Client,
+    path: &str,
+) -> (ControlPlaneProbeState, Vec<String>) {
     let Ok(req) = Request::builder()
         .method("GET")
         .uri(path)
         .body(kube::client::Body::empty())
     else {
-        return (false, vec![format!("invalid probe path `{path}`")]);
+        return (
+            ControlPlaneProbeState::Failing,
+            vec![format!("invalid probe path `{path}`")],
+        );
     };
 
     match client.send(req).await {
@@ -79,34 +87,45 @@ async fn probe_health_endpoint(client: &Client, path: &str) -> (bool, Vec<String
             let status = resp.status();
             let code = status.as_u16();
             if code == 403 || code == 404 {
-                // Endpoint hidden by RBAC or older API server; do not report false-positive failures.
-                return (true, Vec::new());
+                // Endpoint hidden by RBAC or older API server; report honestly as NotVisible.
+                return (ControlPlaneProbeState::NotVisible, Vec::new());
             }
             let body = match resp.into_body().collect_bytes().await {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
-                Err(err) => return (false, vec![err.to_string()]),
+                Err(err) => return (ControlPlaneProbeState::Failing, vec![err.to_string()]),
             };
             let fails = parse_verbose_health_failures(&body);
             if status.is_success() {
                 let ok = fails.is_empty()
                     && (body.contains(" ok") || body.trim().eq_ignore_ascii_case("ok"));
-                (ok, fails)
+                let state = if ok {
+                    ControlPlaneProbeState::Ok
+                } else {
+                    ControlPlaneProbeState::Failing
+                };
+                (state, fails)
             } else if !fails.is_empty() {
-                (false, fails)
+                (ControlPlaneProbeState::Failing, fails)
             } else {
                 let detail = body.lines().next().map(str::trim).unwrap_or_default();
                 if detail.is_empty() {
-                    (false, vec![format!("HTTP {code}")])
+                    (
+                        ControlPlaneProbeState::Failing,
+                        vec![format!("HTTP {code}")],
+                    )
                 } else {
-                    (false, vec![format!("HTTP {code}: {detail}")])
+                    (
+                        ControlPlaneProbeState::Failing,
+                        vec![format!("HTTP {code}: {detail}")],
+                    )
                 }
             }
         }
         Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => {
-            // Endpoint hidden by RBAC or older API server; do not report false-positive failures.
-            (true, Vec::new())
+            // Endpoint hidden by RBAC or older API server; report honestly as NotVisible.
+            (ControlPlaneProbeState::NotVisible, Vec::new())
         }
-        Err(err) => (false, vec![err.to_string()]),
+        Err(err) => (ControlPlaneProbeState::Failing, vec![err.to_string()]),
     }
 }
 

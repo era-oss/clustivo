@@ -457,6 +457,284 @@ impl FakeKubeServer {
         }
     }
 
+    /// Seeds deterministic offline `F-23` expansion fixtures for Cluster API (CAPI), Tekton,
+    /// Argo Workflows, Tetragon `TracingPolicy`/`TracingPolicyNamespaced`, Falco/Tetragon
+    /// DaemonSet pods (with JSON pod logs), and Karmada/OCM/Rancher Fleet federation CRDs.
+    pub fn seed_f23_expansion_fixtures(&self) {
+        // CAPI (`cluster.x-k8s.io/v1beta1` & `controlplane.cluster.x-k8s.io/v1beta1`)
+        self.upsert_object(
+            "/apis/cluster.x-k8s.io/v1beta1/clusters",
+            json!({
+                "apiVersion": "cluster.x-k8s.io/v1beta1",
+                "kind": "Cluster",
+                "metadata": { "name": "workload-prod-eu", "namespace": "capi-system" },
+                "spec": { "topology": { "class": "aws-eks-class", "version": "v1.34.1" } },
+                "status": {
+                    "phase": "Provisioned",
+                    "controlPlaneReady": true,
+                    "infrastructureReady": true
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/cluster.x-k8s.io/v1beta1/machinedeployments",
+            json!({
+                "apiVersion": "cluster.x-k8s.io/v1beta1",
+                "kind": "MachineDeployment",
+                "metadata": {
+                    "name": "workload-prod-eu-md-0",
+                    "namespace": "capi-system",
+                    "labels": { "cluster.x-k8s.io/cluster-name": "workload-prod-eu" }
+                },
+                "spec": { "clusterName": "workload-prod-eu", "replicas": 3 },
+                "status": { "replicas": 3, "readyReplicas": 3 }
+            }),
+        );
+        self.upsert_object(
+            "/apis/cluster.x-k8s.io/v1beta1/machines",
+            json!({
+                "apiVersion": "cluster.x-k8s.io/v1beta1",
+                "kind": "Machine",
+                "metadata": {
+                    "name": "workload-prod-eu-md-0-abc12",
+                    "namespace": "capi-system",
+                    "labels": { "cluster.x-k8s.io/cluster-name": "workload-prod-eu" }
+                },
+                "spec": { "clusterName": "workload-prod-eu", "version": "v1.34.1" },
+                "status": {
+                    "phase": "Running",
+                    "nodeRef": { "name": "ip-10-0-1-42.eu-west-1.compute.internal" }
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/controlplane.cluster.x-k8s.io/v1beta1/kubeadmcontrolplanes",
+            json!({
+                "apiVersion": "controlplane.cluster.x-k8s.io/v1beta1",
+                "kind": "KubeadmControlPlane",
+                "metadata": {
+                    "name": "workload-prod-eu-cp",
+                    "namespace": "capi-system",
+                    "labels": { "cluster.x-k8s.io/cluster-name": "workload-prod-eu" }
+                },
+                "spec": { "version": "v1.34.1", "replicas": 3 },
+                "status": { "ready": true, "readyReplicas": 3 }
+            }),
+        );
+
+        // Tekton (`tekton.dev/v1`)
+        self.upsert_object(
+            "/apis/tekton.dev/v1/pipelines",
+            json!({
+                "apiVersion": "tekton.dev/v1",
+                "kind": "Pipeline",
+                "metadata": { "name": "build-and-deploy", "namespace": "ci" },
+                "spec": { "tasks": [{ "name": "unit-tests" }, { "name": "docker-build" }] }
+            }),
+        );
+        self.upsert_object(
+            "/apis/tekton.dev/v1/pipelineruns",
+            json!({
+                "apiVersion": "tekton.dev/v1",
+                "kind": "PipelineRun",
+                "metadata": { "name": "build-and-deploy-run-42", "namespace": "ci" },
+                "spec": { "pipelineRef": { "name": "build-and-deploy" } },
+                "status": {
+                    "startTime": "2026-03-01T10:00:00Z",
+                    "completionTime": "2026-03-01T10:03:00Z",
+                    "conditions": [{ "type": "Succeeded", "status": "True", "reason": "Succeeded" }]
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/tekton.dev/v1/taskruns",
+            json!({
+                "apiVersion": "tekton.dev/v1",
+                "kind": "TaskRun",
+                "metadata": {
+                    "name": "build-and-deploy-run-42-unit-tests",
+                    "namespace": "ci",
+                    "labels": { "tekton.dev/pipelineRun": "build-and-deploy-run-42" }
+                },
+                "status": {
+                    "podName": "build-and-deploy-run-42-unit-tests-pod",
+                    "steps": [{
+                        "name": "cargo-test",
+                        "container": "step-cargo-test",
+                        "terminated": { "exitCode": 0, "startedAt": "2026-03-01T10:00:05Z", "finishedAt": "2026-03-01T10:01:20Z" }
+                    }]
+                }
+            }),
+        );
+
+        // Argo Workflows (`argoproj.io/v1alpha1`)
+        self.upsert_object(
+            "/apis/argoproj.io/v1alpha1/workflows",
+            json!({
+                "apiVersion": "argoproj.io/v1alpha1",
+                "kind": "Workflow",
+                "metadata": { "name": "nightly-etl-9x8a", "namespace": "ci" },
+                "status": {
+                    "phase": "Succeeded",
+                    "startedAt": "2026-03-01T02:00:00Z",
+                    "finishedAt": "2026-03-01T02:12:00Z",
+                    "progress": "3/3"
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/argoproj.io/v1alpha1/cronworkflows",
+            json!({
+                "apiVersion": "argoproj.io/v1alpha1",
+                "kind": "CronWorkflow",
+                "metadata": { "name": "nightly-etl", "namespace": "ci" },
+                "spec": { "schedule": "0 2 * * *" }
+            }),
+        );
+
+        // Runtime Security: Tetragon TracingPolicies + Falco/Tetragon DaemonSet pods & Falco JSON logs
+        self.upsert_object(
+            "/apis/cilium.io/v1alpha1/tracingpolicies",
+            json!({
+                "apiVersion": "cilium.io/v1alpha1",
+                "kind": "TracingPolicy",
+                "metadata": { "name": "block-etc-shadow-reads" },
+                "spec": {
+                    "kprobes": [{
+                        "call": "security_file_open",
+                        "selectors": [{ "matchActions": [{ "action": "Sigkill" }] }]
+                    }]
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/cilium.io/v1alpha1/tracingpoliciesnamespaced",
+            json!({
+                "apiVersion": "cilium.io/v1alpha1",
+                "kind": "TracingPolicyNamespaced",
+                "metadata": { "name": "audit-payments-exec", "namespace": "payments" },
+                "spec": {
+                    "kprobes": [{ "call": "sys_execve" }]
+                }
+            }),
+        );
+        self.upsert_object(
+            "/api/v1/pods",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "falco-ds-abc",
+                    "namespace": "kube-system",
+                    "labels": { "app.kubernetes.io/name": "falco" }
+                },
+                "spec": {
+                    "containers": [{ "name": "falco", "image": "falcosecurity/falco:0.39.0" }]
+                },
+                "status": {
+                    "phase": "Running",
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            }),
+        );
+        self.upsert_object(
+            "/api/v1/pods",
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": "tetragon-ds-xyz",
+                    "namespace": "kube-system",
+                    "labels": { "app.kubernetes.io/name": "tetragon" }
+                },
+                "spec": {
+                    "containers": [
+                        { "name": "tetragon", "image": "quay.io/cilium/tetragon:v1.3.0" },
+                        { "name": "export-stdout", "image": "quay.io/cilium/hubble-export-stdout:v1.0.3" }
+                    ]
+                },
+                "status": {
+                    "phase": "Running",
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            }),
+        );
+        self.set_pod_logs(
+            "kube-system",
+            "falco-ds-abc",
+            "falco",
+            false,
+            vec![
+                r#"{"output":"10:15:00.123456789: Warning A shell was spawned in a container (user=root k8s.ns=payments k8s.pod=checkout-0 container=app proc.cmdline=/bin/sh)","priority":"Warning","rule":"Terminal shell in container","time":"2026-03-01T10:15:00.123456789Z","output_fields":{"k8s.ns.name":"payments","k8s.pod.name":"checkout-0","container.name":"app","proc.name":"sh"}}"#.to_owned(),
+            ],
+        );
+
+        // Federation: Karmada + OCM + Rancher Fleet
+        self.upsert_object(
+            "/apis/cluster.karmada.io/v1alpha1/clusters",
+            json!({
+                "apiVersion": "cluster.karmada.io/v1alpha1",
+                "kind": "Cluster",
+                "metadata": { "name": "member-eu-west" },
+                "spec": { "syncMode": "Push" },
+                "status": {
+                    "kubernetesVersion": "v1.34.1",
+                    "conditions": [{ "type": "Ready", "status": "True" }]
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/policy.karmada.io/v1alpha1/propagationpolicies",
+            json!({
+                "apiVersion": "policy.karmada.io/v1alpha1",
+                "kind": "PropagationPolicy",
+                "metadata": { "name": "web-propagation", "namespace": "default" },
+                "spec": { "placement": { "clusterAffinity": { "clusterNames": ["member-eu-west"] } } }
+            }),
+        );
+        self.upsert_object(
+            "/apis/work.karmada.io/v1alpha2/resourcebindings",
+            json!({
+                "apiVersion": "work.karmada.io/v1alpha2",
+                "kind": "ResourceBinding",
+                "metadata": { "name": "web-deployment", "namespace": "default" },
+                "spec": { "clusters": [{ "name": "member-eu-west", "replicas": 2 }] }
+            }),
+        );
+        self.upsert_object(
+            "/apis/cluster.open-cluster-management.io/v1/managedclusters",
+            json!({
+                "apiVersion": "cluster.open-cluster-management.io/v1",
+                "kind": "ManagedCluster",
+                "metadata": { "name": "ocm-us-east-1" },
+                "spec": { "hubAcceptsClient": true },
+                "status": {
+                    "version": { "kubernetes": "v1.34.0" },
+                    "conditions": [{ "type": "ManagedClusterConditionAvailable", "status": "True" }]
+                }
+            }),
+        );
+        self.upsert_object(
+            "/apis/work.open-cluster-management.io/v1/manifestworks",
+            json!({
+                "apiVersion": "work.open-cluster-management.io/v1",
+                "kind": "ManifestWork",
+                "metadata": { "name": "platform-config", "namespace": "ocm-us-east-1" },
+                "status": { "conditions": [{ "type": "Applied", "status": "True" }] }
+            }),
+        );
+        self.upsert_object(
+            "/apis/fleet.cattle.io/v1alpha1/gitrepos",
+            json!({
+                "apiVersion": "fleet.cattle.io/v1alpha1",
+                "kind": "GitRepo",
+                "metadata": { "name": "edge-apps", "namespace": "fleet-default" },
+                "spec": { "repo": "https://github.com/example/edge-apps.git", "branch": "main" },
+                "status": { "readyClusters": 2, "desiredReadyClusters": 2 }
+            }),
+        );
+    }
+
     #[must_use]
     pub fn ssar_call_count(&self) -> u64 {
         self.ssar_calls.load(Ordering::SeqCst)
@@ -1216,6 +1494,91 @@ fn match_specialized_promql_vector(query: &str, now_secs: i64) -> Option<Value> 
             }
         }));
     }
+    if query.contains("hubble_http_requests_total") {
+        let is_err_ratio = query.contains(r#"status=~"5..""#);
+        let val = if is_err_ratio { "0.025" } else { "145.0" };
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "default",
+                        "source_workload": "frontend",
+                        "destination_namespace": "default",
+                        "destination_workload": "api"
+                    },
+                    "value": [now_secs, val]
+                }]
+            }
+        }));
+    }
+    if query.contains("hubble_dns_queries_total") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "default",
+                        "source_workload": "frontend"
+                    },
+                    "value": [now_secs, "42.0"]
+                }]
+            }
+        }));
+    }
+    if query.contains("hubble_dns_responses_total") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "source_namespace": "default",
+                        "source_workload": "frontend",
+                        "rcode": "Non-Existent Domain"
+                    },
+                    "value": [now_secs, "1.5"]
+                }]
+            }
+        }));
+    }
+    if query.contains("hubble_drop_total") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "reason": "POLICY_DENIED",
+                        "source_namespace": "default",
+                        "source_workload": "frontend",
+                        "destination_namespace": "payments",
+                        "destination_workload": "db"
+                    },
+                    "value": [now_secs, "3.0"]
+                }]
+            }
+        }));
+    }
+    if query.contains("tetragon_policy_events_total") {
+        return Some(json!({
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [{
+                    "metric": {
+                        "namespace": "payments",
+                        "policy": "block-etc-shadow-reads",
+                        "hook": "security_file_open",
+                        "action": "Sigkill"
+                    },
+                    "value": [now_secs, "0.5"]
+                }]
+            }
+        }));
+    }
     if query.contains("hubble_flows_processed_total") {
         let is_err = query.contains("DROPPED");
         let val = if is_err { "1.5" } else { "75.0" };
@@ -1861,7 +2224,7 @@ fn handle_resource_crud(
             }
             let label_sel = req.query_param("labelSelector");
             let field_sel = req.query_param("fieldSelector");
-            let (items, rv) = ctx
+            let (items, rv, has_other_version) = ctx
                 .state
                 .read()
                 .map(|g| {
@@ -1876,9 +2239,25 @@ fn handle_resource_crud(
                         })
                         .map(|(_, obj)| obj.clone())
                         .collect();
-                    (list, g.next_rv.to_string())
+                    let other_ver = list.is_empty()
+                        && has_objects_in_other_api_version(&g.objects, &route.collection_key);
+                    (list, g.next_rv.to_string(), other_ver)
                 })
-                .unwrap_or_else(|_| (Vec::new(), "1".to_owned()));
+                .unwrap_or_else(|_| (Vec::new(), "1".to_owned(), false));
+
+            if has_other_version {
+                return json_ok(
+                    404,
+                    &status_json(
+                        404,
+                        "NotFound",
+                        &format!(
+                            "API version `{}` not served in fakekube (seeded under another version)",
+                            route.collection_key
+                        ),
+                    ),
+                );
+            }
 
             json_ok(
                 200,
@@ -2926,14 +3305,89 @@ fn strip_nulls_for_merge(v: &Value) -> Value {
     }
 }
 
+fn has_objects_in_other_api_version(
+    objects: &BTreeMap<(String, String, String), Value>,
+    collection_key: &str,
+) -> bool {
+    let Some(rest) = collection_key.strip_prefix("/apis/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let (Some(group), Some(version), Some(plural), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let prefix = format!("/apis/{group}/");
+    let suffix = format!("/{plural}");
+    objects.keys().any(|(coll, _, _)| {
+        coll != collection_key
+            && coll.starts_with(&prefix)
+            && coll.ends_with(&suffix)
+            && coll
+                .strip_prefix(&prefix)
+                .and_then(|s| s.strip_suffix(&suffix))
+                .is_some_and(|other_ver| !other_ver.contains('/') && other_ver != version)
+    })
+}
+
+fn split_label_selector_predicates(sel: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in sel.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                let part = sel[start..idx].trim();
+                if !part.is_empty() {
+                    out.push(part);
+                }
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    let tail = sel[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 fn matches_label_selector(obj: &Value, selector: Option<&str>) -> bool {
     let Some(sel) = selector.filter(|s| !s.trim().is_empty()) else {
         return true;
     };
     let labels = obj.pointer("/metadata/labels").and_then(Value::as_object);
-    for pred in sel.split(',') {
-        let pred = pred.trim();
-        if let Some((k, v)) = pred.split_once("!=") {
+    for pred in split_label_selector_predicates(sel) {
+        if let Some((k, rest)) = pred.split_once(" notin ") {
+            let values: Vec<&str> = rest
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .split(',')
+                .map(str::trim)
+                .collect();
+            if let Some(actual) = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str)
+                && values.contains(&actual)
+            {
+                return false;
+            }
+        } else if let Some((k, rest)) = pred.split_once(" in ") {
+            let values: Vec<&str> = rest
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .split(',')
+                .map(str::trim)
+                .collect();
+            let actual = labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str);
+            if !actual.is_some_and(|v| values.contains(&v)) {
+                return false;
+            }
+        } else if let Some((k, v)) = pred.split_once("!=") {
             if labels.and_then(|m| m.get(k.trim())).and_then(Value::as_str) == Some(v.trim()) {
                 return false;
             }
