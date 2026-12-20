@@ -23,10 +23,14 @@ pub const HELM_RELEASE_NAME_PREFIX: &str = "sh.helm.release.v1.";
 pub fn parse_helm_storage_name(object_name: &str) -> Option<(String, u32)> {
     let rest = object_name.strip_prefix(HELM_RELEASE_NAME_PREFIX)?;
     let (release_name, rev_str) = rest.rsplit_once(".v")?;
-    if release_name.is_empty() || rev_str.is_empty() {
+    if release_name.is_empty() || rev_str.is_empty() || !rev_str.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     let revision = rev_str.parse::<u32>().ok()?;
+    if revision == 0 {
+        return None;
+    }
     Some((release_name.to_owned(), revision))
 }
 
@@ -131,14 +135,29 @@ pub fn decode_helm_storage_object(
     Ok(detail)
 }
 
+/// Standard gzip header magic bytes (`RFC 1952`, deflate method `0x08`) checked by Helm v3.
+const GZIP_MAGIC: [u8; 3] = [0x1f, 0x8b, 0x08];
+
 fn decode_single_b64_gzip_json(
     cluster_id: &ClusterId,
     b64_bytes: &[u8],
     driver: HelmStorageDriver,
     max_bytes: u64,
 ) -> Result<HelmReleaseDetail, AppError> {
-    let gz_bytes = decode_base64_trimmed(b64_bytes, "release base64")?;
-    let json_bytes = inflate_gzip_bounded(&gz_bytes, max_bytes)?;
+    let payload = decode_base64_trimmed(b64_bytes, "release base64")?;
+    let json_bytes = if payload.starts_with(&GZIP_MAGIC) {
+        inflate_gzip_bounded(&payload, max_bytes)?
+    } else {
+        if payload.len() as u64 > max_bytes {
+            return Err(AppError::new(
+                ErrorKind::Helm,
+                format!(
+                    "Helm release payload exceeds maximum decompressed size limit of {max_bytes} bytes"
+                ),
+            ));
+        }
+        payload
+    };
     parse_helm_release_json(cluster_id, &json_bytes, driver)
 }
 
@@ -371,13 +390,21 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct RawHelmRelease {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     namespace: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     version: u32,
     #[serde(default)]
     info: Option<RawHelmInfo>,
@@ -385,7 +412,7 @@ struct RawHelmRelease {
     chart: Option<RawHelmChart>,
     #[serde(default)]
     config: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     manifest: String,
     #[serde(default)]
     hooks: Option<Vec<RawHelmHook>>,
@@ -393,15 +420,15 @@ struct RawHelmRelease {
 
 #[derive(Debug, Default, Deserialize)]
 struct RawHelmInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     first_deployed: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     last_deployed: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     description: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     status: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     notes: String,
 }
 
@@ -415,24 +442,28 @@ struct RawHelmChart {
 
 #[derive(Clone, Debug, Default, Deserialize)]
 struct RawHelmChartMetadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     version: String,
-    #[serde(default, rename = "appVersion")]
+    #[serde(
+        default,
+        rename = "appVersion",
+        deserialize_with = "deserialize_null_default"
+    )]
     app_version: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct RawHelmHook {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     kind: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     events: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     weight: i32,
 }

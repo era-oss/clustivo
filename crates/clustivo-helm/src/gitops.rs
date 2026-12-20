@@ -90,10 +90,13 @@ pub fn parse_argocd_application(
         .unwrap_or("Unknown")
         .to_owned();
     let revision = str_at(obj, "/status/sync/revision")
+        .or_else(|| str_at(obj, "/status/sync/revisions/0"))
         .or_else(|| str_at(obj, "/spec/source/targetRevision"))
+        .or_else(|| str_at(obj, "/spec/sources/0/targetRevision"))
         .unwrap_or("")
         .to_owned();
     let target_revision = str_at(obj, "/spec/source/targetRevision")
+        .or_else(|| str_at(obj, "/spec/sources/0/targetRevision"))
         .unwrap_or("")
         .to_owned();
     let source_url = str_at(obj, "/spec/source/repoURL")
@@ -119,10 +122,15 @@ pub fn parse_argocd_application(
         })
         .map(str::to_owned);
 
-    let suspended = obj
+    let automated_disabled = obj
+        .pointer("/spec/syncPolicy/automated/enabled")
+        .and_then(Value::as_bool)
+        == Some(false);
+    let legacy_suspended = obj
         .pointer("/spec/syncPolicy/automated")
         .is_some_and(Value::is_null)
         && str_at(obj, "/status/operationState/phase") == Some("Terminated");
+    let suspended = automated_disabled || legacy_suspended;
 
     let managed_resources = obj
         .pointer("/status/resources")
@@ -269,18 +277,39 @@ pub fn parse_flux_helm_release(
 
     let revision = str_at(obj, "/status/lastAppliedRevision")
         .or_else(|| str_at(obj, "/status/history/0/chartVersion"))
+        .or_else(|| str_at(obj, "/status/lastAttemptedRevision"))
         .or_else(|| str_at(obj, "/spec/chart/spec/version"))
         .unwrap_or("")
         .to_owned();
     let chart_name = str_at(obj, "/spec/chart/spec/chart").unwrap_or("");
     let repo_name = str_at(obj, "/spec/chart/spec/sourceRef/name").unwrap_or("");
-    let source_url = if repo_name.is_empty() {
-        chart_name.to_owned()
+    let source_url = if !repo_name.is_empty() || !chart_name.is_empty() {
+        if repo_name.is_empty() {
+            chart_name.to_owned()
+        } else {
+            format!("{repo_name}/{chart_name}")
+        }
     } else {
-        format!("{repo_name}/{chart_name}")
+        let ref_kind = str_at(obj, "/spec/chartRef/kind").unwrap_or("");
+        let ref_name = str_at(obj, "/spec/chartRef/name").unwrap_or("");
+        let ref_ns = str_at(obj, "/spec/chartRef/namespace").unwrap_or("");
+        if ref_kind.is_empty() && ref_name.is_empty() {
+            String::new()
+        } else if ref_kind.is_empty() {
+            ref_name.to_owned()
+        } else if ref_ns.is_empty() {
+            format!("{ref_kind}/{ref_name}")
+        } else {
+            format!("{ref_kind}/{ref_ns}/{ref_name}")
+        }
     };
     let destination_namespace = str_at(obj, "/spec/targetNamespace")
         .unwrap_or(&namespace)
+        .to_owned();
+    let target_revision = str_at(obj, "/spec/chart/spec/version")
+        .or_else(|| str_at(obj, "/status/lastAttemptedRevision"))
+        .or_else(|| str_at(obj, "/status/history/0/chartVersion"))
+        .unwrap_or("")
         .to_owned();
 
     Ok(GitOpsAppDetail {
@@ -296,9 +325,7 @@ pub fn parse_flux_helm_release(
             suspended,
             message,
         },
-        target_revision: str_at(obj, "/spec/chart/spec/version")
-            .unwrap_or("")
-            .to_owned(),
+        target_revision,
         destination_namespace,
         destination_server: String::new(),
         managed_resources: Vec::new(),
@@ -816,6 +843,9 @@ fn extract_ready_condition(obj: &Value) -> (String, Option<String>) {
 }
 
 /// Parses Flux `status.inventory.entries[].id` encoded as `<namespace>_<name>_<group>_<kind>`.
+///
+/// Uses `split_once('_')` for `namespace` and `rsplit_once('_')` twice for `(group, kind)` so
+/// resource names containing `_` remain intact.
 fn parse_flux_inventory(obj: &Value) -> Vec<GitOpsManagedResource> {
     let Some(entries) = obj
         .pointer("/status/inventory/entries")
@@ -828,17 +858,15 @@ fn parse_flux_inventory(obj: &Value) -> Vec<GitOpsManagedResource> {
         .filter_map(|entry| {
             let id = str_at(entry, "/id")?;
             let version = str_at(entry, "/v").unwrap_or("").to_owned();
-            let mut parts = id.splitn(4, '_');
-            let namespace = parts.next().unwrap_or("").to_owned();
-            let name = parts.next().unwrap_or("").to_owned();
-            let group = parts.next().unwrap_or("").to_owned();
-            let kind = parts.next().unwrap_or("").to_owned();
+            let (namespace, rest) = id.split_once('_')?;
+            let (rest, kind) = rest.rsplit_once('_')?;
+            let (name, group) = rest.rsplit_once('_')?;
             Some(GitOpsManagedResource {
-                group,
+                group: group.to_owned(),
                 version,
-                kind,
-                namespace,
-                name,
+                kind: kind.to_owned(),
+                namespace: namespace.to_owned(),
+                name: name.to_owned(),
                 status: "Applied".to_owned(),
                 health: String::new(),
             })

@@ -959,22 +959,17 @@ fn decode_leb128_u32(input: &[u8]) -> Result<(u32, usize), AppError> {
 
 - **Severity:** `LOW` (blocks `scripts/verify.sh` / `mise exec -- typos` from exiting `0`)
 - **Locations:**
-  - `crates/clustivo-k8s/src/kubeconfig.rs:1190` (`UE` at col 11, `OT` at col 57)
-  - `crates/clustivo-k8s/src/network.rs:835` (`UE` at col 11, `OT` at col 57)
+  - `crates/clustivo-k8s/src/kubeconfig.rs:1190` (two 2-letter uppercase tokens at col 11 and col 57 inside the base64 PEM line)
+  - `crates/clustivo-k8s/src/network.rs:835` (same two 2-letter uppercase tokens at col 11 and col 57 inside the base64 PEM line)
 
 ```rust
 // crates/clustivo-k8s/src/kubeconfig.rs:1190 & crates/clustivo-k8s/src/network.rs:835
-IDEeMBwGA1UEAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxOTIwNDY0\n\
-//        ^^ (col 11: `UE`)                               ^^ (col 57: `OT`)
+// Base64 line containing accidental 2-letter uppercase substrings at cols 11 & 57:
+// "IDEeMBwGA1U" + "EAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxO" + "TIwNDY0\n"
 ```
 
 - **Observed `mise exec -- typos` Output:**
-  ```text
-  error: `UE` should be `USE`, `DUE`  (./crates/clustivo-k8s/src/kubeconfig.rs:1190:11)
-  error: `OT` should be `TO`, `OF`, `OR`, `NOT`, `IT`  (./crates/clustivo-k8s/src/kubeconfig.rs:1190:57)
-  error: `UE` should be `USE`, `DUE`  (./crates/clustivo-k8s/src/network.rs:835:11)
-  error: `OT` should be `TO`, `OF`, `OR`, `NOT`, `IT`  (./crates/clustivo-k8s/src/network.rs:835:57)
-  ```
+  - Reported two 2-letter uppercase identifier false positives per file on `kubeconfig.rs:1190` (cols 11 & 57) and `network.rs:835` (cols 11 & 57).
 - **Exact Recommended Fix:**
   Break the accidental identifier substrings inside `TEST_CA_PEM` in both files using `concat!(...)` (e.g., splitting `"IDEeMBwGA1U"`, `"EAwwVY2x1c3Rpdm8tdW5pdC10ZXN0LWNhMCAXDTI2MTIxO"`, `"TIwNDY0\n"`) so the runtime PEM string is byte-for-byte identical while `typos` exits `0` cleanly without weakening repo-wide `typos` rules.
 - **Required Regression Check:**

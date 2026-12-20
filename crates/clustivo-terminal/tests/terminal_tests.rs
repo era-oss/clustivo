@@ -1071,3 +1071,96 @@ fn pty_and_remote_burst_output_always_notifies_final_frame_after_backpressure() 
         mgr.close(&pty_sid).await.expect("close pty");
     });
 }
+
+#[test]
+fn emulator_clamps_out_of_bounds_selection_and_sanitizes_bracketed_paste() {
+    let session = TerminalSession::new(TerminalSize { cols: 80, rows: 24 });
+    session.process_bytes(b"hello terminal\r\n");
+
+    // Out-of-bounds selection coordinates must clamp safely without panicking.
+    session.set_selection(500, 500, 999, 999);
+    drop(session.selection_text());
+    let snap = session.snapshot();
+    if let Some(sel) = snap.selection {
+        assert!(sel.start_col < 80);
+        assert!(sel.start_row < 24);
+        assert!(sel.end_col < 80);
+        assert!(sel.end_row < 24);
+    }
+
+    // Shrinking resize after selection must also remain panic-free.
+    session.resize(TerminalSize { cols: 10, rows: 4 });
+    drop(session.selection_text());
+    let resized = session.snapshot();
+    assert_eq!(resized.size, TerminalSize { cols: 10, rows: 4 });
+
+    // Embedded bracketed-paste end/start markers (including nested attempts) must be stripped.
+    let encoded = encode_bracketed_paste("safe\x1b[201~evil\r", true);
+    assert_eq!(encoded, b"\x1b[200~safeevil\r\x1b[201~");
+
+    let nested = encode_bracketed_paste("a\x1b[20\x1b[201~1~b\x1b[200~c", true);
+    assert_eq!(nested, b"\x1b[200~abc\x1b[201~");
+}
+
+#[test]
+fn log_engine_orders_rfc3339_nano_and_mixed_timezones_and_bounds_regex_size() {
+    let engine = LogEngine::new();
+    let sid = LogStreamId::new("nano-order");
+
+    engine.ingest_raw(
+        &sid,
+        "pod-a",
+        "app",
+        "subsecond",
+        Some("2026-01-01T00:00:01.100Z".to_owned()),
+        false,
+    );
+    engine.ingest_raw(
+        &sid,
+        "pod-b",
+        "app",
+        "whole-second",
+        Some("2026-01-01T00:00:01Z".to_owned()),
+        false,
+    );
+    engine.ingest_raw(
+        &sid,
+        "pod-c",
+        "app",
+        "earlier-offset",
+        Some("2026-01-01T01:00:00.500+01:00".to_owned()),
+        false,
+    );
+    engine.ingest_raw(
+        &sid,
+        "pod-d",
+        "app",
+        "microsecond",
+        Some("2026-01-01T00:00:01.000000005Z".to_owned()),
+        false,
+    );
+
+    let merged = engine.merged_lines(&sid);
+    let messages: Vec<&str> = merged.iter().map(|l| l.plain_text.as_str()).collect();
+    assert_eq!(
+        messages,
+        vec!["earlier-offset", "whole-second", "microsecond", "subsecond"]
+    );
+
+    // Oversized regex compilation must be rejected cleanly by size_limit(1 << 20).
+    let huge_pattern = "a{1000}{1000}";
+    assert!(
+        engine
+            .set_include_pattern(&sid, Some(huge_pattern.to_owned()))
+            .is_err()
+    );
+    let filtered = engine.filter(
+        &sid,
+        &LogFilter {
+            query: huge_pattern.to_owned(),
+            mode: LogFilterMode::Regex,
+            ..LogFilter::default()
+        },
+    );
+    assert!(filtered.is_empty());
+}

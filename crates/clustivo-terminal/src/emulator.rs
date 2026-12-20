@@ -177,14 +177,21 @@ pub fn encode_key(key: TerminalKey, mods: KeyModifiers, app_cursor: bool) -> Vec
 
 /// Encodes pasted text, wrapping with DEC bracketed-paste markers (`ESC[200~` / `ESC[201~`)
 /// when `bracketed_paste_mode` is active.
+///
+/// Strips any embedded `ESC[201~` or `ESC[200~` markers from `text` (iteratively to prevent
+/// nested re-assembly) so pasted payloads cannot break out of bracketed paste mode.
 #[must_use]
 pub fn encode_bracketed_paste(text: &str, bracketed_paste_mode: bool) -> Vec<u8> {
     if !bracketed_paste_mode {
         return text.as_bytes().to_vec();
     }
-    let mut out = Vec::with_capacity(text.len() + 12);
+    let mut sanitized = text.to_owned();
+    while sanitized.contains("\x1b[201~") || sanitized.contains("\x1b[200~") {
+        sanitized = sanitized.replace("\x1b[201~", "").replace("\x1b[200~", "");
+    }
+    let mut out = Vec::with_capacity(sanitized.len() + 12);
     out.extend_from_slice(b"\x1b[200~");
-    out.extend_from_slice(text.as_bytes());
+    out.extend_from_slice(sanitized.as_bytes());
     out.extend_from_slice(b"\x1b[201~");
     out
 }
@@ -418,8 +425,17 @@ impl TerminalSession {
     }
 
     /// Starts or updates a simple character selection using viewport `(col, row)` coordinates.
+    ///
+    /// Coordinates are clamped to `(cols - 1, rows - 1)` so out-of-viewport pointer coordinates
+    /// or races against a shrinking `resize()` can never panic `alacritty_terminal`'s grid.
     pub fn set_selection(&self, start_col: u16, start_row: u16, end_col: u16, end_row: u16) {
         if let Ok(mut inner) = self.inner.lock() {
+            let max_col = inner.size.cols.saturating_sub(1);
+            let max_row = inner.size.rows.saturating_sub(1);
+            let start_col = start_col.min(max_col);
+            let start_row = start_row.min(max_row);
+            let end_col = end_col.min(max_col);
+            let end_row = end_row.min(max_row);
             let offset = i32::try_from(inner.term.grid().display_offset()).unwrap_or(0);
             let start = Point::new(
                 Line(i32::from(start_row) - offset),

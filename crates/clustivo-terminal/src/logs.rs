@@ -19,6 +19,9 @@ pub const DEFAULT_MAX_LOG_LINES: usize = 100_000;
 /// Default maximum buffered raw+plain bytes per log stream (`64 MiB`).
 pub const DEFAULT_MAX_LOG_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum compiled NFA/DFA size (`1 MiB`) for user-supplied log regex filters.
+const MAX_LOG_REGEX_SIZE_BYTES: usize = 1 << 20;
+
 /// High-contrast deterministic palette used to distinguish pods/containers in merged log views.
 pub const POD_COLOR_PALETTE: [[u8; 3]; 12] = [
     [97, 175, 239],  // blue
@@ -256,23 +259,45 @@ impl LogEngine {
         self.streams.get(stream_id).map_or(0, |b| b.total_bytes)
     }
 
-    /// Returns all buffered lines merged chronologically by timestamp (falling back to `seq`).
+    /// Returns all buffered lines merged chronologically by parsed RFC3339Nano timestamp
+    /// (falling back to raw timestamp string and `seq`).
     ///
     /// Drops the `DashMap` shard read lock immediately after cloning before sorting, and uses
     /// a strict total-order comparator so mixed timestamped/untimestamped logs never violate
-    /// transitivity (`CONC-13`).
+    /// transitivity (`CONC-13`) and variable-precision fractional seconds or mixed timezone
+    /// offsets sort in exact chronological order (`DOM-30`).
     #[must_use]
     pub fn merged_lines(&self, stream_id: &LogStreamId) -> Vec<LogLine> {
-        let mut lines: Vec<LogLine> = {
+        let mut keyed: Vec<(Option<i128>, LogLine)> = {
             let Some(buf) = self.streams.get(stream_id) else {
                 return Vec::new();
             };
-            buf.lines.iter().cloned().collect()
+            buf.lines
+                .iter()
+                .cloned()
+                .map(|line| {
+                    let ns = line
+                        .timestamp_rfc3339
+                        .as_deref()
+                        .and_then(parse_rfc3339_epoch_ns);
+                    (ns, line)
+                })
+                .collect()
         };
-        lines.sort_by(|a, b| {
-            (a.timestamp_rfc3339.as_deref(), a.seq).cmp(&(b.timestamp_rfc3339.as_deref(), b.seq))
+        keyed.sort_by(|(ns_a, a), (ns_b, b)| {
+            ns_a.cmp(ns_b)
+                .then_with(|| {
+                    if ns_a.is_none() {
+                        a.timestamp_rfc3339
+                            .as_deref()
+                            .cmp(&b.timestamp_rfc3339.as_deref())
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.seq.cmp(&b.seq))
         });
-        lines
+        keyed.into_iter().map(|(_, line)| line).collect()
     }
 
     /// Fast default substring search over plain log lines (case-insensitive).
@@ -299,18 +324,21 @@ impl LogEngine {
         let include_re = filter.include_regex.as_deref().and_then(|p| {
             RegexBuilder::new(p)
                 .case_insensitive(!filter.case_sensitive)
+                .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
                 .build()
                 .ok()
         });
         let exclude_re = filter.exclude_regex.as_deref().and_then(|p| {
             RegexBuilder::new(p)
                 .case_insensitive(!filter.case_sensitive)
+                .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
                 .build()
                 .ok()
         });
         let query_re = if filter.mode == LogFilterMode::Regex && !filter.query.is_empty() {
             match RegexBuilder::new(&filter.query)
                 .case_insensitive(!filter.case_sensitive)
+                .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
                 .build()
             {
                 Ok(re) => Some(re),
@@ -590,6 +618,7 @@ fn normalize_optional_pattern(pattern: Option<String>) -> Result<Option<String>,
     }
     RegexBuilder::new(&raw)
         .case_insensitive(true)
+        .size_limit(MAX_LOG_REGEX_SIZE_BYTES)
         .build()
         .map_err(|err| format!("invalid regex `{raw}`: {err}"))?;
     Ok(Some(raw))
@@ -1102,9 +1131,9 @@ fn current_epoch_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
+fn parse_rfc3339_epoch_ns(input: &str) -> Option<i128> {
     let s = input.trim();
-    if s.len() < 20 {
+    if !s.is_ascii() || s.len() < 20 {
         return None;
     }
     let bytes = s.as_bytes();
@@ -1124,7 +1153,8 @@ fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
     let minute = s.get(14..16)?.parse::<i64>().ok()?;
     let second = s.get(17..19)?.parse::<i64>().ok()?;
 
-    if !(1..=12).contains(&month)
+    if year < 0
+        || !(1..=12).contains(&month)
         || !(1..=31).contains(&day)
         || !(0..=23).contains(&hour)
         || !(0..=59).contains(&minute)
@@ -1134,13 +1164,16 @@ fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
     }
 
     let mut rest = s.get(19..)?;
-    let mut millis: i64 = 0;
+    let mut nanos: i128 = 0;
     if let Some(after_dot) = rest.strip_prefix('.') {
         let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len == 0 {
+            return None;
+        }
         let frac = after_dot.get(..digits_len)?;
-        let mut scale = 100i64;
-        for b in frac.bytes().take(3) {
-            millis += i64::from(b - b'0') * scale;
+        let mut scale: i128 = 100_000_000;
+        for b in frac.bytes().take(9) {
+            nanos += i128::from(b - b'0') * scale;
             scale /= 10;
         }
         rest = after_dot.get(digits_len..)?;
@@ -1155,12 +1188,17 @@ fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
         -parse_tz_offset_secs(off)?
     };
 
-    let days = days_from_civil(year, month, day);
+    let days = i128::from(days_from_civil(year, month, day));
     let total_secs = days
         .checked_mul(86_400)?
-        .checked_add(hour * 3_600 + minute * 60 + second)?
-        .checked_sub(offset_secs)?;
-    total_secs.checked_mul(1_000)?.checked_add(millis)
+        .checked_add(i128::from(hour * 3_600 + minute * 60 + second))?
+        .checked_sub(i128::from(offset_secs))?;
+    total_secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+fn parse_rfc3339_epoch_ms(input: &str) -> Option<i64> {
+    let ns = parse_rfc3339_epoch_ns(input)?;
+    i64::try_from(ns.div_euclid(1_000_000)).ok()
 }
 
 fn parse_tz_offset_secs(off: &str) -> Option<i64> {

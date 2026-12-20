@@ -65,10 +65,26 @@ const CLUSTER_SCOPED_KINDS: &[&str] = &[
     "ValidatingWebhookConfiguration",
     "ValidatingAdmissionPolicy",
     "ValidatingAdmissionPolicyBinding",
+    "MutatingAdmissionPolicy",
+    "MutatingAdmissionPolicyBinding",
     "IngressClass",
+    "GatewayClass",
     "PriorityClass",
     "RuntimeClass",
     "APIService",
+    "VolumeAttachment",
+    "CSIDriver",
+    "CSINode",
+    "DeviceClass",
+    "ResourceSlice",
+    "CertificateSigningRequest",
+    "VolumeSnapshotClass",
+    "FlowSchema",
+    "PriorityLevelConfiguration",
+    "ComponentStatus",
+    "IPAddress",
+    "ServiceCIDR",
+    "ClusterTrustBundle",
     "ClusterIssuer",
     "ClusterSecretStore",
     "NodePool",
@@ -225,21 +241,57 @@ pub fn compute_local_drift(
     default_namespace: Option<&str>,
     include_cluster_only: bool,
 ) -> Vec<LocalDriftEntry> {
-    let mut local_index: BTreeMap<DriftKey, (String, Value)> = BTreeMap::new();
+    let mut live_index: BTreeMap<DriftKey, (String, Value)> = BTreeMap::new();
+    let mut live_cluster_scoped: BTreeSet<(String, String, String)> = BTreeSet::new();
+
+    let mut expanded_live = Vec::new();
+    for live in live_manifests {
+        expand_manifest_value(live, &mut expanded_live, 0);
+    }
+    for live in expanded_live {
+        let (key, api_version) = manifest_drift_key(live, None);
+        if key.kind.is_empty() && key.name.is_empty() {
+            continue;
+        }
+        if key.namespace.is_none() {
+            live_cluster_scoped.insert((key.api_group.clone(), key.kind.clone(), key.name.clone()));
+        }
+        let stripped = strip_volatile_manifest_fields(live);
+        live_index.insert(key, (api_version, canonicalize_manifest_json(&stripped)));
+    }
+
+    let mut local_index: BTreeMap<DriftKey, (String, String, Value)> = BTreeMap::new();
     let mut entries = Vec::new();
 
     for (source_file, raw_yaml) in local_docs {
         match parse_yaml_documents(raw_yaml) {
             Ok(values) => {
                 for doc in values {
-                    let key = manifest_drift_key(&doc, default_namespace);
+                    let raw_api_version =
+                        doc.get("apiVersion").and_then(Value::as_str).unwrap_or("");
+                    let raw_group = api_group_from_version(raw_api_version);
+                    let raw_kind = doc.get("kind").and_then(Value::as_str).unwrap_or("");
+                    let raw_name = doc
+                        .pointer("/metadata/name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let effective_default_ns = if live_cluster_scoped.contains(&(
+                        raw_group,
+                        raw_kind.to_owned(),
+                        raw_name.to_owned(),
+                    )) {
+                        None
+                    } else {
+                        default_namespace
+                    };
+                    let (key, api_version) = manifest_drift_key(&doc, effective_default_ns);
                     if key.kind.is_empty() && key.name.is_empty() {
                         continue;
                     }
                     let mut stripped = strip_volatile_manifest_fields(&doc);
                     apply_effective_namespace(&mut stripped, key.namespace.as_deref());
                     let stripped = canonicalize_manifest_json(&stripped);
-                    local_index.insert(key, (source_file.clone(), stripped));
+                    local_index.insert(key, (source_file.clone(), api_version, stripped));
                 }
             }
             Err(err) => {
@@ -259,20 +311,6 @@ pub fn compute_local_drift(
         }
     }
 
-    let mut live_index: BTreeMap<DriftKey, Value> = BTreeMap::new();
-    for live in live_manifests {
-        if live.is_null() {
-            continue;
-        }
-        let key = manifest_drift_key(live, default_namespace);
-        if key.kind.is_empty() && key.name.is_empty() {
-            continue;
-        }
-        let mut stripped = strip_volatile_manifest_fields(live);
-        apply_effective_namespace(&mut stripped, key.namespace.as_deref());
-        live_index.insert(key, canonicalize_manifest_json(&stripped));
-    }
-
     let mut all_keys: BTreeSet<&DriftKey> = BTreeSet::new();
     all_keys.extend(local_index.keys());
     if include_cluster_only {
@@ -281,12 +319,12 @@ pub fn compute_local_drift(
 
     for key in all_keys {
         match (local_index.get(key), live_index.get(key)) {
-            (Some((source_file, local_val)), Some(live_val)) => {
+            (Some((source_file, local_api_version, local_val)), Some((_, live_val))) => {
                 let local_yaml = render_canonical_manifest_yaml(local_val);
                 let live_yaml = render_canonical_manifest_yaml(live_val);
                 if local_val == live_val {
                     entries.push(LocalDriftEntry {
-                        api_version: key.api_version.clone(),
+                        api_version: local_api_version.clone(),
                         kind: key.kind.clone(),
                         namespace: key.namespace.clone(),
                         name: key.name.clone(),
@@ -300,7 +338,7 @@ pub fn compute_local_drift(
                 } else {
                     let unified = format_drift_unified_diff(&live_yaml, &local_yaml);
                     entries.push(LocalDriftEntry {
-                        api_version: key.api_version.clone(),
+                        api_version: local_api_version.clone(),
                         kind: key.kind.clone(),
                         namespace: key.namespace.clone(),
                         name: key.name.clone(),
@@ -313,10 +351,10 @@ pub fn compute_local_drift(
                     });
                 }
             }
-            (Some((source_file, local_val)), None) => {
+            (Some((source_file, local_api_version, local_val)), None) => {
                 let local_yaml = render_canonical_manifest_yaml(local_val);
                 entries.push(LocalDriftEntry {
-                    api_version: key.api_version.clone(),
+                    api_version: local_api_version.clone(),
                     kind: key.kind.clone(),
                     namespace: key.namespace.clone(),
                     name: key.name.clone(),
@@ -328,11 +366,11 @@ pub fn compute_local_drift(
                     summary: "Present locally only (not found in live cluster)".to_owned(),
                 });
             }
-            (None, Some(live_val)) => {
+            (None, Some((live_api_version, live_val))) => {
                 if include_cluster_only {
                     let live_yaml = render_canonical_manifest_yaml(live_val);
                     entries.push(LocalDriftEntry {
-                        api_version: key.api_version.clone(),
+                        api_version: live_api_version.clone(),
                         kind: key.kind.clone(),
                         namespace: key.namespace.clone(),
                         name: key.name.clone(),
@@ -416,10 +454,10 @@ pub fn strip_volatile_manifest_fields(value: &Value) -> Value {
         }
 
         if is_service && let Some(Value::Object(spec)) = root.get_mut("spec") {
+            spec.remove("clusterIPs");
             let is_headless = spec.get("clusterIP").and_then(Value::as_str) == Some("None");
             if !is_headless {
                 spec.remove("clusterIP");
-                spec.remove("clusterIPs");
             }
         }
     }
@@ -459,18 +497,41 @@ fn render_canonical_manifest_yaml(value: &Value) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct DriftKey {
-    api_version: String,
+    api_group: String,
     kind: String,
     namespace: Option<String>,
     name: String,
 }
 
-fn manifest_drift_key(value: &Value, default_namespace: Option<&str>) -> DriftKey {
+fn api_group_from_version(api_version: &str) -> String {
+    match api_version.split_once('/') {
+        Some((group, _)) => group.to_owned(),
+        None => String::new(),
+    }
+}
+
+fn expand_manifest_value<'a>(value: &'a Value, out: &mut Vec<&'a Value>, depth: usize) {
+    if value.is_null() || depth > 4 {
+        return;
+    }
+    if value.get("kind").and_then(Value::as_str) == Some("List")
+        && let Some(items) = value.get("items").and_then(Value::as_array)
+    {
+        for item in items {
+            expand_manifest_value(item, out, depth + 1);
+        }
+    } else {
+        out.push(value);
+    }
+}
+
+fn manifest_drift_key(value: &Value, default_namespace: Option<&str>) -> (DriftKey, String) {
     let api_version = value
         .get("apiVersion")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
+    let api_group = api_group_from_version(&api_version);
     let kind = value
         .get("kind")
         .and_then(Value::as_str)
@@ -497,12 +558,15 @@ fn manifest_drift_key(value: &Value, default_namespace: Option<&str>) -> DriftKe
         })
     };
 
-    DriftKey {
+    (
+        DriftKey {
+            api_group,
+            kind,
+            namespace,
+            name,
+        },
         api_version,
-        kind,
-        namespace,
-        name,
-    }
+    )
 }
 
 fn is_cluster_scoped_kind(kind: &str) -> bool {

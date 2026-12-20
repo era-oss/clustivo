@@ -8,12 +8,26 @@
 //! - Boolean composition: implicit AND, `&&` / `and`, `||` / `or`, parentheses `(...)`
 //! - Hidden-column match reporting so tables can render match chips beside Name without truncating.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::quantity::{CpuMillicores, MemoryBytes};
 use crate::resource::ResourceRecord;
+
+/// Maximum parenthesis nesting depth permitted in [`ColumnFilterExpr::parse`].
+const MAX_FILTER_DEPTH: usize = 64;
+
+/// Maximum number of compiled case-insensitive regexes cached per thread.
+const MAX_REGEX_CACHE_ENTRIES: usize = 128;
+
+thread_local! {
+    static CASE_INSENSITIVE_REGEX_CACHE: RefCell<HashMap<String, Regex>> =
+        RefCell::new(HashMap::new());
+}
 
 /// Comparison operator for a column predicate in [`ColumnFilterExpr`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -100,6 +114,7 @@ impl ColumnFilterExpr {
         let mut parser = Parser {
             tokens: &tokens,
             pos: 0,
+            depth: 0,
         };
         let expr = parser.parse_or()?;
         if let Some(tok) = parser.peek() {
@@ -162,7 +177,7 @@ impl ColumnFilterExpr {
                 }
             }
             Self::FreeRegex { pattern, negated } => {
-                let Ok(re) = build_case_insensitive_regex(pattern) else {
+                let Ok(re) = get_or_compile_case_insensitive_regex(pattern) else {
                     return false;
                 };
                 let found = find_free_regex_match(record, &re, visible_cols);
@@ -262,12 +277,87 @@ fn build_case_insensitive_regex(pattern: &str) -> Result<Regex, regex::Error> {
         .build()
 }
 
-/// Evaluates standard Kubernetes label selector clauses (`app=api,tier!=db,canary,!debug`).
+fn get_or_compile_case_insensitive_regex(pattern: &str) -> Result<Regex, regex::Error> {
+    if let Some(re) =
+        CASE_INSENSITIVE_REGEX_CACHE.with(|cache| cache.borrow().get(pattern).cloned())
+    {
+        return Ok(re);
+    }
+    let compiled = build_case_insensitive_regex(pattern)?;
+    CASE_INSENSITIVE_REGEX_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_REGEX_CACHE_ENTRIES {
+            map.clear();
+        }
+        map.insert(pattern.to_owned(), compiled.clone());
+    });
+    Ok(compiled)
+}
+
+/// Evaluates a case-sensitive regex match with a strict compiled-size limit.
+pub fn is_regex_match_bounded(
+    pattern: &str,
+    text: &str,
+    size_limit: usize,
+) -> Result<bool, String> {
+    let re = RegexBuilder::new(pattern)
+        .size_limit(size_limit)
+        .build()
+        .map_err(|err| err.to_string())?;
+    Ok(re.is_match(text))
+}
+
+/// Splits a Kubernetes label selector on top-level commas (outside `(...)` sets).
+fn split_selector_clauses(selector: &str) -> Vec<&str> {
+    let mut clauses = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (idx, ch) in selector.char_indices() {
+        match ch {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                clauses.push(&selector[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    clauses.push(&selector[start..]);
+    clauses
+}
+
+/// Evaluates standard Kubernetes equality and set-based label selector clauses
+/// (`app=api,tier!=db,canary,!debug,env in (prod,staging),zone notin (us-west)`).
 fn eval_label_selector(selector: &str, record: &ResourceRecord) -> bool {
-    for raw_clause in selector.split(',') {
+    for raw_clause in split_selector_clauses(selector) {
         let clause = raw_clause.trim();
         if clause.is_empty() {
             continue;
+        }
+        if let Some(paren_idx) = clause.find('(')
+            && clause.ends_with(')')
+        {
+            let prefix = clause[..paren_idx].trim();
+            let inner = &clause[paren_idx + 1..clause.len() - 1];
+            let mut parts = prefix.split_whitespace();
+            if let (Some(key), Some(op), None) = (parts.next(), parts.next(), parts.next())
+                && (op == "in" || op == "notin")
+            {
+                let values: Vec<&str> = inner
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                let present_in_set = record
+                    .labels
+                    .get(key)
+                    .is_some_and(|actual| values.contains(&actual.as_str()));
+                if (op == "in" && !present_in_set) || (op == "notin" && present_in_set) {
+                    return false;
+                }
+                continue;
+            }
         }
         if let Some((k, v)) = clause.split_once("!=") {
             let key = k.trim();
@@ -417,39 +507,49 @@ fn eval_predicate(
 ) -> bool {
     let norm = normalize_column_name(column);
 
-    // Numeric / duration / quantity fast paths for ordering operators or exact numeric equality
+    // Numeric / duration / quantity fast paths for ordering operators or exact numeric equality.
+    // Invalid literals on these typed columns fail evaluation instead of falling back to string order.
     if matches!(
         op,
         FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le | FilterOp::Eq | FilterOp::Neq
     ) {
         match norm.as_str() {
             "restarts" => {
-                if let (Some(actual), Ok(target)) = (record.restarts, value.parse::<u32>()) {
-                    return compare_ord(actual, target, op);
-                }
+                let Ok(target) = value.parse::<u32>() else {
+                    return false;
+                };
+                return match record.restarts {
+                    Some(actual) => compare_ord(actual, target, op),
+                    None => op == FilterOp::Neq,
+                };
             }
             "age" => {
-                if let Some(target_secs) = parse_duration_secs(value) {
-                    let actual_secs = now_epoch_ms
-                        .saturating_sub(record.created_at_epoch_ms)
-                        .max(0) as u64
-                        / 1000;
-                    return compare_ord(actual_secs, target_secs, op);
-                }
+                let Some(target_secs) = parse_duration_secs(value) else {
+                    return false;
+                };
+                let actual_secs = now_epoch_ms
+                    .saturating_sub(record.created_at_epoch_ms)
+                    .max(0) as u64
+                    / 1000;
+                return compare_ord(actual_secs, target_secs, op);
             }
             "cpu" => {
-                if let (Some(actual), Ok(target)) =
-                    (record.cpu_usage_m, CpuMillicores::parse_k8s(value))
-                {
-                    return compare_ord(actual, target.as_millicores(), op);
-                }
+                let Ok(target) = CpuMillicores::parse_k8s(value) else {
+                    return false;
+                };
+                return match record.cpu_usage_m {
+                    Some(actual) => compare_ord(actual, target.as_millicores(), op),
+                    None => op == FilterOp::Neq,
+                };
             }
             "memory" => {
-                if let (Some(actual), Ok(target)) =
-                    (record.mem_usage_bytes, MemoryBytes::parse_k8s(value))
-                {
-                    return compare_ord(actual, target.as_bytes(), op);
-                }
+                let Ok(target) = MemoryBytes::parse_k8s(value) else {
+                    return false;
+                };
+                return match record.mem_usage_bytes {
+                    Some(actual) => compare_ord(actual, target.as_bytes(), op),
+                    None => op == FilterOp::Neq,
+                };
             }
             _ => {}
         }
@@ -471,10 +571,10 @@ fn eval_predicate(
         FilterOp::NotContains => !actual
             .to_ascii_lowercase()
             .contains(&value.to_ascii_lowercase()),
-        FilterOp::Regex => build_case_insensitive_regex(value)
+        FilterOp::Regex => get_or_compile_case_insensitive_regex(value)
             .map(|re| re.is_match(&actual))
             .unwrap_or(false),
-        FilterOp::NotRegex => build_case_insensitive_regex(value)
+        FilterOp::NotRegex => get_or_compile_case_insensitive_regex(value)
             .map(|re| !re.is_match(&actual))
             .unwrap_or(false),
         FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le => {
@@ -554,6 +654,117 @@ fn format_duration_short(secs: u64) -> String {
     }
 }
 
+fn read_quoted_string(input: &str, start_pos: usize) -> Result<(String, usize), FilterParseError> {
+    let bytes = input.as_bytes();
+    let quote = bytes[start_pos];
+    let mut i = start_pos + 1;
+    let mut buf = String::new();
+    let mut closed = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if let Some(esc) = input[i + 1..].chars().next() {
+                buf.push(esc);
+                i += 1 + esc.len_utf8();
+            } else {
+                break;
+            }
+        } else if bytes[i] == quote {
+            i += 1;
+            closed = true;
+            break;
+        } else if let Some(ch) = input[i..].chars().next() {
+            buf.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !closed {
+        return Err(FilterParseError::UnterminatedString(start_pos));
+    }
+    Ok((buf, i))
+}
+
+fn match_set_op_keyword(s: &str) -> Option<usize> {
+    for kw in ["notin", "in"] {
+        if let Some(rest) = s.strip_prefix(kw)
+            && (rest.starts_with('(') || rest.starts_with(|c: char| c.is_ascii_whitespace()))
+        {
+            return Some(kw.len());
+        }
+    }
+    None
+}
+
+fn read_unquoted_label_selector(
+    input: &str,
+    start: usize,
+) -> Result<(String, usize), FilterParseError> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    loop {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'('
+            && bytes[i] != b')'
+        {
+            let ch = input[i..].chars().next().unwrap_or('\0');
+            i += ch.len_utf8();
+        }
+        // Check if followed by a set-based selector (`in (...)` or `notin (...)`).
+        let mut ws = i;
+        while ws < bytes.len() && bytes[ws].is_ascii_whitespace() {
+            ws += 1;
+        }
+        if ws > i
+            && let Some(kw_len) = match_set_op_keyword(&input[ws..])
+        {
+            let mut after_kw = ws + kw_len;
+            while after_kw < bytes.len() && bytes[after_kw].is_ascii_whitespace() {
+                after_kw += 1;
+            }
+            if after_kw < bytes.len() && bytes[after_kw] == b'(' {
+                let mut depth = 0usize;
+                let mut j = after_kw;
+                while j < bytes.len() {
+                    if bytes[j] == b'(' {
+                        depth += 1;
+                        j += 1;
+                    } else if bytes[j] == b')' {
+                        depth -= 1;
+                        j += 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    } else {
+                        let ch = input[j..].chars().next().unwrap_or('\0');
+                        j += ch.len_utf8();
+                    }
+                }
+                if depth != 0 {
+                    return Err(FilterParseError::UnclosedParen);
+                }
+                i = j;
+                // Continue if comma-chained with another label selector clause.
+                let mut next = i;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                if next < bytes.len() && bytes[next] == b',' {
+                    i = next + 1;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        break;
+    }
+    Ok((input[start..i].to_owned(), i))
+}
+
 fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
     let mut out = Vec::new();
     let bytes = input.as_bytes();
@@ -567,6 +778,7 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
             break;
         }
 
+        let after_op = matches!(out.last(), Some(FilterToken::Op(_)));
         let b = bytes[i];
         match b {
             b'(' => {
@@ -581,9 +793,15 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
                 out.push(FilterToken::And);
                 i += 2;
             }
+            b'&' => {
+                return Err(FilterParseError::UnexpectedToken("&".to_owned()));
+            }
             b'|' if i + 1 < bytes.len() && bytes[i + 1] == b'|' => {
                 out.push(FilterToken::Or);
                 i += 2;
+            }
+            b'|' => {
+                return Err(FilterParseError::UnexpectedToken("|".to_owned()));
             }
             b'!' if i + 1 < bytes.len() && bytes[i + 1] == b'=' => {
                 out.push(FilterToken::Op(FilterOp::Neq));
@@ -627,7 +845,7 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
                     i += 1;
                 }
             }
-            b':' => {
+            b':' if !after_op => {
                 out.push(FilterToken::Op(FilterOp::Contains));
                 i += 1;
             }
@@ -636,28 +854,8 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
                 i += 1;
             }
             b'"' | b'\'' => {
-                let quote = b;
-                let start_pos = i;
-                i += 1;
-                let mut buf = String::new();
-                let mut closed = false;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        buf.push(bytes[i + 1] as char);
-                        i += 2;
-                    } else if bytes[i] == quote {
-                        i += 1;
-                        closed = true;
-                        break;
-                    } else {
-                        let ch = input[i..].chars().next().unwrap_or('\0');
-                        buf.push(ch);
-                        i += ch.len_utf8();
-                    }
-                }
-                if !closed {
-                    return Err(FilterParseError::UnterminatedString(start_pos));
-                }
+                let (buf, next_i) = read_quoted_string(input, i)?;
+                i = next_i;
                 out.push(FilterToken::Word(buf));
             }
             b'/' => {
@@ -683,9 +881,11 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
                     return Err(FilterParseError::UnterminatedRegex(start_pos));
                 }
                 // Validate regex at parse time
-                build_case_insensitive_regex(&buf).map_err(|e| FilterParseError::InvalidRegex {
-                    pattern: buf.clone(),
-                    reason: e.to_string(),
+                get_or_compile_case_insensitive_regex(&buf).map_err(|e| {
+                    FilterParseError::InvalidRegex {
+                        pattern: buf.clone(),
+                        reason: e.to_string(),
+                    }
                 })?;
                 out.push(FilterToken::Regex(buf));
             }
@@ -699,22 +899,25 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
                 {
                     out.push(FilterToken::LabelFlag);
                     i += 2;
-                    // Consume whitespace and read the entire label selector token (`app=api,tier!=db`)
                     while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                         i += 1;
                     }
-                    let sel_start = i;
-                    while i < bytes.len()
-                        && !bytes[i].is_ascii_whitespace()
-                        && bytes[i] != b'('
-                        && bytes[i] != b')'
-                    {
-                        i += 1;
-                    }
-                    if i == sel_start {
+                    if i >= bytes.len() {
                         return Err(FilterParseError::MissingValue("-l".to_owned()));
                     }
-                    out.push(FilterToken::Word(input[sel_start..i].to_owned()));
+                    let sel = if bytes[i] == b'"' || bytes[i] == b'\'' {
+                        let (quoted, next_i) = read_quoted_string(input, i)?;
+                        i = next_i;
+                        quoted
+                    } else {
+                        let (unquoted, next_i) = read_unquoted_label_selector(input, i)?;
+                        i = next_i;
+                        unquoted
+                    };
+                    if sel.trim().is_empty() {
+                        return Err(FilterParseError::MissingValue("-l".to_owned()));
+                    }
+                    out.push(FilterToken::Word(sel));
                     continue;
                 }
 
@@ -725,17 +928,24 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
                         || (c == b'!'
                             && i + 1 < bytes.len()
                             && matches!(bytes[i + 1], b'=' | b':' | b'~'))
-                        || (c == b':' && i > start)
+                        || (!after_op && c == b':' && i > start)
                     {
                         break;
                     }
                     let ch = input[i..].chars().next().unwrap_or('\0');
                     i += ch.len_utf8();
                 }
+                if i == start {
+                    let bad = input[i..]
+                        .chars()
+                        .next()
+                        .map_or_else(String::new, |c| c.to_string());
+                    return Err(FilterParseError::UnexpectedToken(bad));
+                }
                 let word = &input[start..i];
-                if word.eq_ignore_ascii_case("and") {
+                if !after_op && word.eq_ignore_ascii_case("and") {
                     out.push(FilterToken::And);
-                } else if word.eq_ignore_ascii_case("or") {
+                } else if !after_op && word.eq_ignore_ascii_case("or") {
                     out.push(FilterToken::Or);
                 } else {
                     out.push(FilterToken::Word(word.to_owned()));
@@ -750,6 +960,7 @@ fn tokenize(input: &str) -> Result<Vec<FilterToken>, FilterParseError> {
 struct Parser<'a> {
     tokens: &'a [FilterToken],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -811,8 +1022,16 @@ impl<'a> Parser<'a> {
     fn parse_atom(&mut self) -> Result<ColumnFilterExpr, FilterParseError> {
         match self.peek() {
             Some(FilterToken::LParen) => {
+                if self.depth >= MAX_FILTER_DEPTH {
+                    return Err(FilterParseError::UnexpectedToken(format!(
+                        "filter nesting depth exceeds maximum of {MAX_FILTER_DEPTH}"
+                    )));
+                }
                 self.next();
-                let inner = self.parse_or()?;
+                self.depth += 1;
+                let inner_res = self.parse_or();
+                self.depth -= 1;
+                let inner = inner_res?;
                 if !matches!(self.next(), Some(FilterToken::RParen)) {
                     return Err(FilterParseError::UnclosedParen);
                 }
@@ -862,12 +1081,44 @@ impl<'a> Parser<'a> {
                         _ => return Err(FilterParseError::MissingValue(format!("{op:?}"))),
                     };
                     if matches!(op, FilterOp::Regex | FilterOp::NotRegex) {
-                        build_case_insensitive_regex(&value).map_err(|e| {
+                        get_or_compile_case_insensitive_regex(&value).map_err(|e| {
                             FilterParseError::InvalidRegex {
                                 pattern: value.clone(),
                                 reason: e.to_string(),
                             }
                         })?;
+                    } else if matches!(
+                        op,
+                        FilterOp::Gt
+                            | FilterOp::Ge
+                            | FilterOp::Lt
+                            | FilterOp::Le
+                            | FilterOp::Eq
+                            | FilterOp::Neq
+                    ) {
+                        match normalize_column_name(&col).as_str() {
+                            "age" if parse_duration_secs(&value).is_none() => {
+                                return Err(FilterParseError::UnexpectedToken(format!(
+                                    "invalid duration `{value}` for `{col}`"
+                                )));
+                            }
+                            "cpu" if CpuMillicores::parse_k8s(&value).is_err() => {
+                                return Err(FilterParseError::UnexpectedToken(format!(
+                                    "invalid CPU quantity `{value}` for `{col}`"
+                                )));
+                            }
+                            "memory" if MemoryBytes::parse_k8s(&value).is_err() => {
+                                return Err(FilterParseError::UnexpectedToken(format!(
+                                    "invalid memory quantity `{value}` for `{col}`"
+                                )));
+                            }
+                            "restarts" if value.parse::<u32>().is_err() => {
+                                return Err(FilterParseError::UnexpectedToken(format!(
+                                    "invalid integer `{value}` for `{col}`"
+                                )));
+                            }
+                            _ => {}
+                        }
                     }
                     Ok(ColumnFilterExpr::Predicate {
                         column: col,
@@ -1007,5 +1258,110 @@ mod tests {
         assert!(ColumnFilterExpr::parse("status =").is_err());
         assert!(ColumnFilterExpr::parse("/[unclosed/").is_err());
         assert!(ColumnFilterExpr::parse("\"unterminated").is_err());
+    }
+
+    #[test]
+    fn rejects_bare_ampersand_and_pipe_without_infinite_loop() {
+        for input in ["a | b", "a & b", "|", "&", "status = Pending |"] {
+            let err = ColumnFilterExpr::parse(input)
+                .expect_err(&format!("expected UnexpectedToken for `{input}`"));
+            assert!(
+                matches!(err, FilterParseError::UnexpectedToken(_)),
+                "unexpected error for `{input}`: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_utf8_quoted_escapes_without_panicking() {
+        let now = 1_750_000_000_000;
+        let pod = sample_pod(now);
+        let vis = ["name", "status"];
+
+        let expr1 = ColumnFilterExpr::parse("\"foo\\é\"").expect("parse utf8 escape");
+        assert_eq!(
+            expr1,
+            ColumnFilterExpr::FreeText {
+                pattern: "fooé".to_owned(),
+                negated: false,
+            }
+        );
+        assert!(expr1.evaluate(&pod, &vis, now).is_none());
+
+        let expr2 = ColumnFilterExpr::parse("\"\\😀\"").expect("parse emoji escape");
+        assert_eq!(
+            expr2,
+            ColumnFilterExpr::FreeText {
+                pattern: "😀".to_owned(),
+                negated: false,
+            }
+        );
+    }
+
+    #[test]
+    fn supports_unquoted_colons_in_rhs_values_and_depth_limit_and_invalid_typed_literals() {
+        let now = 1_750_000_000_000;
+        let mut pod = sample_pod(now);
+        let vis = ["name", "status"];
+
+        let exact_img = ColumnFilterExpr::parse("image = ghcr.io/clustivo/api:v1.2.3")
+            .expect("parse unquoted image tag");
+        assert!(exact_img.evaluate(&pod, &vis, now).is_some());
+
+        let contains_img =
+            ColumnFilterExpr::parse("image : api:v1.2.3").expect("parse contains with colon");
+        assert!(contains_img.evaluate(&pod, &vis, now).is_some());
+
+        pod.pod_ip = Some("fe80::1".to_owned());
+        let ipv6 = ColumnFilterExpr::parse("ip = fe80::1").expect("parse ipv6");
+        assert!(ipv6.evaluate(&pod, &vis, now).is_some());
+
+        pod.pod_ip = Some("::1".to_owned());
+        let ipv6_loopback = ColumnFilterExpr::parse("ip = ::1").expect("parse ipv6 loopback");
+        assert!(ipv6_loopback.evaluate(&pod, &vis, now).is_some());
+
+        // Deeply nested parens must fail cleanly instead of overflowing stack.
+        let deep = format!("{}status = Running{}", "(".repeat(500), ")".repeat(500));
+        assert!(ColumnFilterExpr::parse(&deep).is_err());
+
+        // Invalid duration / quantity / integer literals must be rejected at parse time
+        // and never fall back to string comparison during evaluation.
+        assert!(ColumnFilterExpr::parse("age > 2D").is_err());
+        assert!(ColumnFilterExpr::parse("age > 1.5h").is_err());
+        assert!(ColumnFilterExpr::parse("cpu >= bogus").is_err());
+        assert!(ColumnFilterExpr::parse("mem < 10foo").is_err());
+        assert!(ColumnFilterExpr::parse("restarts > nope").is_err());
+
+        let manually_built = ColumnFilterExpr::Predicate {
+            column: "age".to_owned(),
+            op: FilterOp::Gt,
+            value: "2D".to_owned(),
+        };
+        assert!(manually_built.evaluate(&pod, &vis, now).is_none());
+    }
+
+    #[test]
+    fn evaluates_set_based_label_selectors() {
+        let now = 1_750_000_000_000;
+        let mut pod = sample_pod(now);
+        pod.labels.insert("env".to_owned(), "prod".to_owned());
+        let vis = ["name", "status"];
+
+        let quoted = ColumnFilterExpr::parse("-l 'env in (prod,staging),tier notin (db,cache)'")
+            .expect("parse quoted set selector");
+        assert!(quoted.evaluate(&pod, &vis, now).is_some());
+
+        let unquoted = ColumnFilterExpr::parse(
+            "-l env in (prod,staging),tier notin (db,cache) status = Running",
+        )
+        .expect("parse unquoted set selector");
+        assert!(unquoted.evaluate(&pod, &vis, now).is_some());
+
+        let miss = ColumnFilterExpr::parse("-l 'env in (dev,qa)'").expect("parse non-matching set");
+        assert!(miss.evaluate(&pod, &vis, now).is_none());
+
+        let excluded =
+            ColumnFilterExpr::parse("-l 'env notin (prod,staging)'").expect("parse excluded set");
+        assert!(excluded.evaluate(&pod, &vis, now).is_none());
     }
 }

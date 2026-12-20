@@ -330,7 +330,7 @@ fn helm_cli_arg_builders_pin_scope_without_shell() {
     );
 
     let template = build_template_args(&scope, "api", "repo/api", &opts);
-    assert!(template.contains(&"--dry-run".to_owned()));
+    assert!(template.contains(&"--dry-run=client".to_owned()));
     assert!(!template.contains(&"--wait".to_owned()));
     assert_eq!(
         &template[template.len() - 3..],
@@ -881,9 +881,9 @@ fn show_args_warnings_and_local_manifest_detection() {
     );
 
     let warnings = parse_cli_warnings(
-        "INFO ok\nWARNING: Kubernetes configuration file is group-readable\nlevel=warn\nwarning: deprecated API\n",
+        "INFO ok\nlevel=INFO msg=\"all good\"\nWARNING: Kubernetes configuration file is group-readable\nlevel=WARN msg=\"deprecated flag\"\nwarning: deprecated API\n",
     );
-    assert_eq!(warnings.len(), 2);
+    assert_eq!(warnings.len(), 3);
 
     let show_all = "name: demo\nversion: 1.0.0\n---\n{\"$schema\":\"https://json-schema.org/draft-07/schema#\",\"properties\":{\"replicas\":{\"type\":\"integer\"}}}\n---\n# Demo README\n";
     let extracted = extract_schema_json_from_show_all(show_all).expect("extracted schema");
@@ -1151,6 +1151,402 @@ fn helm_cli_enforces_timeout_and_output_limit() {
                 .to_string()
                 .contains("exceeded maximum capture limit"),
             "expected output limit error, got: {cap_err}"
+        );
+    });
+
+    std::fs::remove_dir_all(&base).expect("cleanup");
+}
+
+fn count_schema_nodes(fields: &[clustivo_helm::SchemaFieldDescriptor]) -> usize {
+    fields
+        .iter()
+        .map(|f| {
+            1 + count_schema_nodes(&f.children)
+                + f.item_schema
+                    .as_deref()
+                    .map_or(0, |item| 1 + count_schema_nodes(&item.children))
+        })
+        .sum()
+}
+
+#[test]
+fn schema_extractor_handles_cyclic_refs_nullable_and_regex_pattern() {
+    use std::time::Instant;
+
+    let cyclic_4branch = json!({
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": {
+                    "a": { "$ref": "#/$defs/node" },
+                    "b": { "$ref": "#/$defs/node" },
+                    "c": { "$ref": "#/$defs/node" },
+                    "d": { "$ref": "#/$defs/node" }
+                }
+            }
+        },
+        "type": "object",
+        "properties": {
+            "root": { "$ref": "#/$defs/node" }
+        }
+    });
+    let started = Instant::now();
+    let form = clustivo_helm::extract_values_form_schema(&cyclic_4branch).expect("cyclic schema");
+    let elapsed = started.elapsed();
+    let total_nodes = count_schema_nodes(&form.fields);
+    assert!(
+        elapsed.as_millis() < 500,
+        "cyclic schema took too long: {elapsed:?}"
+    );
+    assert!(
+        total_nodes <= 20,
+        "expected <= 20 nodes for cyclic schema, got {total_nodes}"
+    );
+
+    // Root self-reference `"$ref": "#"`
+    let root_self_ref = json!({
+        "$ref": "#"
+    });
+    let self_form =
+        clustivo_helm::extract_values_form_schema(&root_self_ref).expect("root self ref");
+    assert!(self_form.fields.is_empty());
+
+    let prop_root_ref = json!({
+        "type": "object",
+        "properties": {
+            "selfNode": { "$ref": "#" }
+        }
+    });
+    let prop_self_form =
+        clustivo_helm::extract_values_form_schema(&prop_root_ref).expect("prop root ref");
+    assert_eq!(count_schema_nodes(&prop_self_form.fields), 1);
+
+    // Nullable union type + pattern validation
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "optionalHost": {
+                "type": ["string", "null"],
+                "pattern": "^[a-z0-9.-]+$"
+            },
+            "tag": {
+                "type": "string",
+                "pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$"
+            }
+        }
+    });
+    let parsed = clustivo_helm::extract_values_form_schema(&schema).expect("nullable/pattern");
+    assert!(
+        validate_values_against_schema(&parsed, &json!({ "optionalHost": null, "tag": "v1.2.3" }))
+            .is_empty()
+    );
+    let errs = validate_values_against_schema(
+        &parsed,
+        &json!({ "optionalHost": "INVALID_HOST!", "tag": "latest" }),
+    );
+    assert_eq!(errs.len(), 2, "expected 2 pattern errors, got: {errs:?}");
+    assert!(errs.iter().all(|e| e.contains("does not match pattern")));
+}
+
+#[test]
+fn decoder_handles_uncompressed_json_explicit_nulls_and_strict_storage_names() {
+    let cid = ClusterId::from("legacy-cluster");
+
+    // 1. Uncompressed Helm v3 JSON release (single base64 for ConfigMap, double for Secret)
+    let raw_json = serde_json::to_vec(&json!({
+        "name": "uncompressed-app",
+        "namespace": "default",
+        "version": 1,
+        "info": {
+            "status": "deployed",
+            "description": null,
+            "notes": null,
+            "first_deployed": null,
+            "last_deployed": null
+        },
+        "chart": {
+            "metadata": {
+                "name": "demo",
+                "version": "1.0.0",
+                "appVersion": null
+            }
+        },
+        "manifest": null,
+        "hooks": [
+            {
+                "name": "pre-hook",
+                "kind": "Job",
+                "path": "templates/hook.yaml",
+                "events": null,
+                "weight": null
+            }
+        ]
+    }))
+    .unwrap();
+    let single_b64 = BASE64_STANDARD.encode(&raw_json);
+    let double_b64 = BASE64_STANDARD.encode(single_b64.as_bytes());
+
+    let detail =
+        decode_helm_secret_data(&cid, double_b64.as_bytes()).expect("decode uncompressed secret");
+    assert_eq!(detail.summary.name, "uncompressed-app");
+    assert_eq!(detail.summary.app_version, "");
+    assert_eq!(detail.manifest_yaml, "");
+    assert_eq!(detail.notes, "");
+    assert_eq!(detail.hooks.len(), 1);
+    assert!(detail.hooks[0].events.is_empty());
+
+    // Enforce max_bytes on uncompressed payloads too
+    let too_big = decode_helm_secret_data_with_limit(&cid, double_b64.as_bytes(), 32)
+        .expect_err("uncompressed payload exceeding limit must fail");
+    assert!(too_big.message.contains("exceeds maximum"));
+
+    // 2. Strict revision parsing in parse_helm_storage_name
+    assert_eq!(parse_helm_storage_name("sh.helm.release.v1.app.v+1"), None);
+    assert_eq!(parse_helm_storage_name("sh.helm.release.v1.app.v0"), None);
+    assert_eq!(parse_helm_storage_name("sh.helm.release.v1.app.v-1"), None);
+    assert_eq!(
+        parse_helm_storage_name("sh.helm.release.v1.app.v1"),
+        Some(("app".to_owned(), 1))
+    );
+}
+
+#[test]
+fn gitops_handles_flux_v2_chart_ref_argo_multisource_and_underscore_inventory() {
+    let cid = ClusterId::from("prod-eu");
+
+    // Flux v2 HelmRelease with spec.chartRef
+    let flux_hr_v2 = json!({
+        "apiVersion": "helm.toolkit.fluxcd.io/v2",
+        "kind": "HelmRelease",
+        "metadata": { "name": "podinfo", "namespace": "apps" },
+        "spec": {
+            "chartRef": {
+                "kind": "OCIRepository",
+                "name": "podinfo-oci",
+                "namespace": "flux-system"
+            }
+        },
+        "status": {
+            "lastAppliedRevision": "6.7.0",
+            "lastAttemptedRevision": "6.7.0",
+            "conditions": [{ "type": "Ready", "status": "True" }]
+        }
+    });
+    let hr = parse_flux_helm_release(&cid, &flux_hr_v2).expect("flux v2 chartRef");
+    assert_eq!(
+        hr.summary.source_url,
+        "OCIRepository/flux-system/podinfo-oci"
+    );
+    assert_eq!(hr.summary.revision, "6.7.0");
+    assert_eq!(hr.target_revision, "6.7.0");
+
+    // Argo CD multi-source Application + automated.enabled == false
+    let argo_multi = json!({
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": { "name": "platform-stack", "namespace": "argocd" },
+        "spec": {
+            "sources": [
+                {
+                    "repoURL": "https://charts.example.com",
+                    "chart": "platform",
+                    "targetRevision": "2.4.0"
+                },
+                {
+                    "repoURL": "https://github.com/org/values.git",
+                    "targetRevision": "main"
+                }
+            ],
+            "syncPolicy": {
+                "automated": {
+                    "enabled": false
+                }
+            },
+            "destination": {
+                "server": "https://kubernetes.default.svc",
+                "namespace": "platform"
+            }
+        },
+        "status": {
+            "sync": {
+                "status": "Synced",
+                "revisions": ["2.4.0", "deadbeef"]
+            },
+            "health": { "status": "Healthy" }
+        }
+    });
+    let argo = parse_argocd_application(&cid, &argo_multi).expect("argo multi-source");
+    assert_eq!(argo.summary.source_url, "https://charts.example.com");
+    assert_eq!(argo.summary.revision, "2.4.0");
+    assert_eq!(argo.target_revision, "2.4.0");
+    assert!(argo.summary.suspended);
+
+    // Flux inventory with underscores in resource name + core group
+    let flux_ks = json!({
+        "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+        "kind": "Kustomization",
+        "metadata": { "name": "rbac-sync", "namespace": "flux-system" },
+        "spec": {
+            "sourceRef": { "kind": "GitRepository", "name": "infra" }
+        },
+        "status": {
+            "conditions": [{ "type": "Ready", "status": "True" }],
+            "inventory": {
+                "entries": [
+                    { "id": "default_my_role_rbac.authorization.k8s.io_Role", "v": "v1" },
+                    { "id": "default_my_cm__ConfigMap", "v": "v1" }
+                ]
+            }
+        }
+    });
+    let ks = parse_flux_kustomization(&cid, &flux_ks).expect("flux inventory");
+    assert_eq!(ks.managed_resources.len(), 2);
+    assert_eq!(ks.managed_resources[0].namespace, "default");
+    assert_eq!(ks.managed_resources[0].name, "my_role");
+    assert_eq!(ks.managed_resources[0].group, "rbac.authorization.k8s.io");
+    assert_eq!(ks.managed_resources[0].kind, "Role");
+    assert_eq!(ks.managed_resources[1].name, "my_cm");
+    assert_eq!(ks.managed_resources[1].group, "");
+    assert_eq!(ks.managed_resources[1].kind, "ConfigMap");
+}
+
+#[test]
+fn helm_v4_cli_warnings_skew_and_hardened_show_all_schema_extraction() {
+    // Helm v4 slog warnings
+    let v4_stderr = "time=2026-12-19T00:00:00Z level=WARN msg=\"--dry-run is deprecated\"\nlevel=INFO msg=\"done\"\nlevel=warn msg=\"custom\"\n";
+    let parsed_warnings = parse_cli_warnings(v4_stderr);
+    assert_eq!(parsed_warnings.len(), 2);
+    assert!(parsed_warnings[0].contains("level=WARN"));
+    assert!(parsed_warnings[1].contains("level=warn"));
+
+    // Helm v4 version skew detection
+    let skew_bad = detect_version_skew("helm", "v4.3.2+g8346aaa", "v1.20.0");
+    assert_eq!(skew_bad.level, VersionSkewLevel::UnsupportedSkew);
+    assert!(skew_bad.minor_delta.is_some());
+
+    let skew_ok = detect_version_skew("helm", "v4.3.2+g8346aaa", "v1.35.0");
+    assert_eq!(skew_ok.level, VersionSkewLevel::Compatible);
+
+    let skew_warn = detect_version_skew("helm", "v4.3.2+g8346aaa", "v1.33.0");
+    assert_eq!(skew_warn.level, VersionSkewLevel::MinorSkewWarning);
+
+    // Hardened extract_schema_json_from_show_all: README snippet must NOT hijack real schema
+    let show_all_with_readme_snippet = r#"name: demo
+version: 1.0.0
+---
+# Demo Chart README
+
+Example JSON snippet:
+```json
+{ "properties": { "fake": { "type": "string" } } }
+```
+---
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "replicas": { "type": "integer", "description": "line1\n---\nline2" }
+  }
+}
+"#;
+    let schema = extract_schema_json_from_show_all(show_all_with_readme_snippet)
+        .expect("must extract real schema");
+    assert!(schema.pointer("/properties/replicas").is_some());
+    assert!(schema.pointer("/properties/fake").is_none());
+
+    // README snippet alone without a real schema must return None
+    let readme_only = "name: demo\n---\n# README\n{ \"properties\": {} }\n";
+    assert!(extract_schema_json_from_show_all(readme_only).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn helm_cli_handles_empty_repo_list_null_json_and_v4_atomic_flag() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = std::env::temp_dir().join(format!(
+        "clustivo-helm-v4-compat-test-{}",
+        std::process::id()
+    ));
+    if base.exists() {
+        std::fs::remove_dir_all(&base).expect("clean stale temp dir");
+    }
+    std::fs::create_dir_all(&base).expect("mkdir");
+
+    let write_script = |name: &str, body: &str| {
+        let path = base.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write script");
+        let mut perms = std::fs::metadata(&path).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&path, perms).expect("chmod");
+        path
+    };
+
+    let empty_v3 = write_script(
+        "helm-empty-v3",
+        "echo 'Error: no repositories to show' >&2\nexit 1",
+    );
+    let null_json = write_script("helm-null-json", "echo 'null'");
+    let helm_v4 = write_script(
+        "helm-v4-mock",
+        r#"if [ "$1" = "version" ]; then echo "v4.3.2+g8346aaa"; else echo "$*"; fi"#,
+    );
+    let helm_v3 = write_script(
+        "helm-v3-mock",
+        r#"if [ "$1" = "version" ]; then echo "v3.16.4+g1234"; else echo "$*"; fi"#,
+    );
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let repos = HelmCli::with_binary(&empty_v3)
+            .repo_list()
+            .await
+            .expect("empty v3 repo list must succeed");
+        assert!(repos.is_empty());
+
+        let null_repos = HelmCli::with_binary(&null_json)
+            .repo_list()
+            .await
+            .expect("null JSON repo list must succeed");
+        assert!(null_repos.is_empty());
+
+        let null_search = HelmCli::with_binary(&null_json)
+            .search_repo("nginx", false)
+            .await
+            .expect("null JSON search must succeed");
+        assert!(null_search.is_empty());
+
+        let opts = HelmChartOptions {
+            atomic: true,
+            dry_run: true,
+            ..HelmChartOptions::default()
+        };
+        let v4_out = HelmCli::with_binary(&helm_v4)
+            .install(&HelmCliScope::default(), "rel", "repo/chart", &opts)
+            .await
+            .expect("v4 install");
+        assert!(
+            v4_out.stdout.contains("--rollback-on-failure"),
+            "expected --rollback-on-failure on Helm v4, got: {}",
+            v4_out.stdout
+        );
+        assert!(
+            v4_out.stdout.contains("--dry-run=client"),
+            "expected --dry-run=client on Helm v4, got: {}",
+            v4_out.stdout
+        );
+
+        let v3_out = HelmCli::with_binary(&helm_v3)
+            .upgrade(&HelmCliScope::default(), "rel", "repo/chart", &opts)
+            .await
+            .expect("v3 upgrade");
+        assert!(
+            v3_out.stdout.contains("--atomic"),
+            "expected --atomic on Helm v3, got: {}",
+            v3_out.stdout
         );
     });
 

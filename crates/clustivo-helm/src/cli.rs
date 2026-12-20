@@ -9,6 +9,8 @@ use std::ffi::OsStr;
 use std::io::{ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::Duration;
 
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
@@ -195,6 +197,7 @@ pub struct HelmCli {
     binary: PathBuf,
     timeout_override: Option<Duration>,
     max_output_bytes: usize,
+    cached_major_version: Arc<AtomicU8>,
 }
 
 impl Default for HelmCli {
@@ -211,6 +214,7 @@ impl HelmCli {
             binary: PathBuf::from("helm"),
             timeout_override: None,
             max_output_bytes: DEFAULT_MAX_HELM_OUTPUT_BYTES,
+            cached_major_version: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -221,6 +225,7 @@ impl HelmCli {
             binary: path.into(),
             timeout_override: None,
             max_output_bytes: DEFAULT_MAX_HELM_OUTPUT_BYTES,
+            cached_major_version: Arc::new(AtomicU8::new(0)),
         }
     }
 
@@ -252,9 +257,23 @@ impl HelmCli {
         Ok(out.stdout.trim().to_owned())
     }
 
+    async fn detect_major_version(&self) -> Option<u32> {
+        let cached = self.cached_major_version.load(Ordering::Relaxed);
+        if cached > 0 {
+            return Some(u32::from(cached));
+        }
+        let raw = self.version().await.ok()?;
+        let semver = parse_semver(&raw)?;
+        let stored = u8::try_from(semver.major.min(u32::from(u8::MAX))).unwrap_or(0);
+        if stored > 0 {
+            self.cached_major_version.store(stored, Ordering::Relaxed);
+        }
+        Some(semver.major)
+    }
+
     /// Executes `helm repo list -o json`.
     pub async fn repo_list(&self) -> Result<Vec<HelmRepoEntry>, HelmCliError> {
-        let out = self
+        let out = match self
             .run(
                 &[
                     "repo".to_owned(),
@@ -264,9 +283,20 @@ impl HelmCli {
                 ],
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(out) => out,
+            Err(HelmCliError::CommandFailed { stderr, .. })
+                if stderr
+                    .to_ascii_lowercase()
+                    .contains("no repositories to show") =>
+            {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err),
+        };
         let trimmed = out.stdout.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed == "null" {
             return Ok(Vec::new());
         }
         serde_json::from_str(trimmed).map_err(|err| HelmCliError::ParseError {
@@ -319,7 +349,7 @@ impl HelmCli {
         args.push(query.to_owned());
         let out = self.run(&args, None).await?;
         let trimmed = out.stdout.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() || trimmed == "null" {
             return Ok(Vec::new());
         }
         serde_json::from_str(trimmed).map_err(|err| HelmCliError::ParseError {
@@ -340,7 +370,12 @@ impl HelmCli {
         validate_helm_arg("release", release)?;
         validate_helm_arg("chart", chart)?;
         validate_helm_chart_options(opts)?;
-        let args = build_install_args(scope, release, chart, opts);
+        let helm_major = if opts.atomic || opts.dry_run {
+            self.detect_major_version().await
+        } else {
+            None
+        };
+        let args = build_install_args_for_major(scope, release, chart, opts, helm_major);
         self.run(&args, opts.values_yaml.as_deref()).await
     }
 
@@ -356,7 +391,12 @@ impl HelmCli {
         validate_helm_arg("release", release)?;
         validate_helm_arg("chart", chart)?;
         validate_helm_chart_options(opts)?;
-        let args = build_upgrade_args(scope, release, chart, opts);
+        let helm_major = if opts.atomic || opts.dry_run {
+            self.detect_major_version().await
+        } else {
+            None
+        };
+        let args = build_upgrade_args_for_major(scope, release, chart, opts, helm_major);
         self.run(&args, opts.values_yaml.as_deref()).await
     }
 
@@ -886,9 +926,19 @@ pub fn build_install_args(
     chart: &str,
     opts: &HelmChartOptions,
 ) -> Vec<String> {
+    build_install_args_for_major(scope, release, chart, opts, None)
+}
+
+fn build_install_args_for_major(
+    scope: &HelmCliScope,
+    release: &str,
+    chart: &str,
+    opts: &HelmChartOptions,
+    helm_major: Option<u32>,
+) -> Vec<String> {
     let mut args = vec!["install".to_owned()];
     append_scope_args(&mut args, scope);
-    append_chart_options(&mut args, opts, false);
+    append_chart_options_with_major(&mut args, opts, false, helm_major);
     args.push("--".to_owned());
     args.push(release.to_owned());
     args.push(chart.to_owned());
@@ -903,12 +953,22 @@ pub fn build_upgrade_args(
     chart: &str,
     opts: &HelmChartOptions,
 ) -> Vec<String> {
+    build_upgrade_args_for_major(scope, release, chart, opts, None)
+}
+
+fn build_upgrade_args_for_major(
+    scope: &HelmCliScope,
+    release: &str,
+    chart: &str,
+    opts: &HelmChartOptions,
+    helm_major: Option<u32>,
+) -> Vec<String> {
     let mut args = vec!["upgrade".to_owned()];
     if opts.install_if_missing {
         args.push("--install".to_owned());
     }
     append_scope_args(&mut args, scope);
-    append_chart_options(&mut args, opts, false);
+    append_chart_options_with_major(&mut args, opts, false, helm_major);
     args.push("--".to_owned());
     args.push(release.to_owned());
     args.push(chart.to_owned());
@@ -969,7 +1029,7 @@ pub fn build_template_args(
 ) -> Vec<String> {
     let mut args = vec!["template".to_owned()];
     append_scope_args(&mut args, scope);
-    append_chart_options(&mut args, opts, true);
+    append_chart_options_with_major(&mut args, opts, true, None);
     args.push("--".to_owned());
     args.push(release.to_owned());
     args.push(chart.to_owned());
@@ -997,7 +1057,7 @@ pub fn build_kustomize_args(dir: &Path) -> Vec<String> {
     vec!["kustomize".to_owned(), dir.display().to_string()]
 }
 
-/// Extracts warning lines from `helm` or `kubectl` stderr output.
+/// Extracts warning lines from `helm` (v3 and v4 `slog`) or `kubectl` stderr output.
 #[must_use]
 pub fn parse_cli_warnings(stderr: &str) -> Vec<String> {
     stderr
@@ -1005,30 +1065,107 @@ pub fn parse_cli_warnings(stderr: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|line| {
             let lower = line.to_ascii_lowercase();
-            lower.starts_with("warning") || lower.contains("warning:")
+            lower.starts_with("warning")
+                || lower.contains("warning:")
+                || contains_slog_warn_level(&lower)
         })
         .map(str::to_owned)
         .collect()
 }
 
+fn contains_slog_warn_level(lower: &str) -> bool {
+    const NEEDLE: &str = "level=warn";
+    let bytes = lower.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = lower[start..].find(NEEDLE) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || bytes[idx - 1].is_ascii_whitespace();
+        let after_idx = idx + NEEDLE.len();
+        let after_ok = after_idx == bytes.len()
+            || bytes[after_idx].is_ascii_whitespace()
+            || (lower[after_idx..].starts_with("ing")
+                && (after_idx + 3 == bytes.len() || bytes[after_idx + 3].is_ascii_whitespace()));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 /// Scans `helm show all` output for an embedded JSON Schema document (`values.schema.json`).
+///
+/// Only accepts standalone JSON document sections (ignoring JSON code blocks inside `README.md`),
+/// survives `---` lines inside JSON string descriptions, and prefers the last section declaring
+/// `"$schema"` (falling back to the last standalone JSON Schema section).
 #[must_use]
 pub fn extract_schema_json_from_show_all(show_all_stdout: &str) -> Option<Value> {
-    for section in show_all_stdout.split("\n---") {
-        let trimmed = section.trim();
-        let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
-            continue;
-        };
-        if end <= start {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<Value>(&trimmed[start..=end])
-            && (val.get("$schema").is_some() || val.get("properties").is_some())
-        {
-            return Some(val);
+    let mut sections: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in show_all_stdout.lines() {
+        if line.trim() == "---" {
+            sections.push(std::mem::take(&mut current));
+        } else {
+            if !current.is_empty() {
+                current.push('\n');
+            }
+            current.push_str(line);
         }
     }
-    None
+    sections.push(current);
+
+    let mut last_with_dollar_schema: Option<Value> = None;
+    let mut last_schema_like: Option<Value> = None;
+
+    let mut idx = 0usize;
+    while idx < sections.len() {
+        let trimmed = sections[idx].trim();
+        if !trimmed.starts_with('{') {
+            idx += 1;
+            continue;
+        }
+
+        // First try the single section directly; if a schema description contained a literal
+        // `\n---\n` line, re-join consecutive sections until the JSON object parses cleanly.
+        let mut parsed: Option<(Value, usize)> = None;
+        if trimmed.ends_with('}')
+            && let Ok(val) = serde_json::from_str::<Value>(trimmed)
+        {
+            parsed = Some((val, idx));
+        } else {
+            let mut combined = sections[idx].clone();
+            let max_end = (idx + 16).min(sections.len());
+            for (end_idx, next_sec) in sections.iter().enumerate().take(max_end).skip(idx + 1) {
+                combined.push_str("\n---\n");
+                combined.push_str(next_sec);
+                let cand = combined.trim();
+                if cand.ends_with('}')
+                    && let Ok(val) = serde_json::from_str::<Value>(cand)
+                {
+                    parsed = Some((val, end_idx));
+                    break;
+                }
+            }
+        }
+
+        if let Some((val, end_idx)) = parsed {
+            if val.is_object() {
+                if val.get("$schema").is_some() {
+                    last_with_dollar_schema = Some(val);
+                } else if val.get("properties").is_some()
+                    || val.get("$defs").is_some()
+                    || val.get("definitions").is_some()
+                {
+                    last_schema_like = Some(val);
+                }
+            }
+            idx = end_idx + 1;
+        } else {
+            idx += 1;
+        }
+    }
+
+    last_with_dollar_schema.or(last_schema_like)
 }
 
 /// Classifies a local directory as a Helm chart, Kustomize overlay, or plain YAML directory (`F-06.9`).
@@ -1219,10 +1356,13 @@ pub fn detect_version_skew(tool: &str, local_raw: &str, cluster_raw: &str) -> Cl
                 ),
             };
         }
-        if local.major == 3 && cluster.major == 1 {
+        if (local.major == 3 || local.major == 4) && cluster.major == 1 {
             // Helm v3 supports roughly Kubernetes minor versions [helm.minor + 12, helm.minor + 15]
             // (e.g. Helm 3.16 <-> K8s 1.28–1.31, Helm 3.17 <-> K8s 1.29–1.32).
-            let max_supported = local.minor.saturating_add(15) as i32;
+            // Helm v4 follows the same n..n-3 skew window anchored at Helm 4.0 <-> K8s 1.31–1.34
+            // (e.g. Helm 4.3 <-> K8s 1.34–1.37).
+            let max_offset = if local.major == 3 { 15 } else { 34 };
+            let max_supported = local.minor.saturating_add(max_offset) as i32;
             let min_supported = max_supported.saturating_sub(3);
             let cluster_minor = cluster.minor as i32;
             let minor_delta = max_supported - cluster_minor;
@@ -1328,7 +1468,12 @@ fn append_scope_args(args: &mut Vec<String>, scope: &HelmCliScope) {
     }
 }
 
-fn append_chart_options(args: &mut Vec<String>, opts: &HelmChartOptions, is_template: bool) {
+fn append_chart_options_with_major(
+    args: &mut Vec<String>,
+    opts: &HelmChartOptions,
+    is_template: bool,
+    helm_major: Option<u32>,
+) {
     if let Some(ver) = &opts.version
         && !ver.is_empty()
     {
@@ -1343,8 +1488,14 @@ fn append_chart_options(args: &mut Vec<String>, opts: &HelmChartOptions, is_temp
         args.push("--set".to_owned());
         args.push(format!("{k}={v}"));
     }
-    if is_template || opts.dry_run {
-        args.push("--dry-run".to_owned());
+    if is_template {
+        args.push("--dry-run=client".to_owned());
+    } else if opts.dry_run {
+        if helm_major.is_some_and(|m| m >= 4) {
+            args.push("--dry-run=client".to_owned());
+        } else {
+            args.push("--dry-run".to_owned());
+        }
     }
     if !is_template {
         if opts.create_namespace {
@@ -1354,7 +1505,11 @@ fn append_chart_options(args: &mut Vec<String>, opts: &HelmChartOptions, is_temp
             args.push("--wait".to_owned());
         }
         if opts.atomic {
-            args.push("--atomic".to_owned());
+            if helm_major.is_some_and(|m| m >= 4) {
+                args.push("--rollback-on-failure".to_owned());
+            } else {
+                args.push("--atomic".to_owned());
+            }
         }
     }
 }

@@ -483,3 +483,135 @@ fn helm_cli_timeout_aborts_pipe_readers_even_when_grandchild_holds_fds() {
         started.elapsed()
     );
 }
+
+#[test]
+fn local_drift_handles_api_version_migration_live_lists_cluster_crds_and_headless_services() {
+    let local_docs = vec![
+        // 1. API version migration: autoscaling/v2beta2 local vs autoscaling/v2 live
+        (
+            "hpa.yaml".to_owned(),
+            r#"
+apiVersion: autoscaling/v2beta2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: api-hpa
+spec:
+  maxReplicas: 10
+"#
+            .to_owned(),
+        ),
+        // 2. Cluster-scoped GatewayClass & custom cluster-scoped CRD with default_namespace = Some("prod")
+        (
+            "gateway-class.yaml".to_owned(),
+            r#"
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: corp-gw
+spec:
+  controllerName: example.io/gw-controller
+---
+apiVersion: custom.example.io/v1
+kind: ClusterWidget
+metadata:
+  name: global-widget
+spec:
+  enabled: true
+"#
+            .to_owned(),
+        ),
+        // 3. Headless Service (local omits clusterIPs; live has clusterIPs: ["None"])
+        (
+            "headless-svc.yaml".to_owned(),
+            r#"
+apiVersion: v1
+kind: Service
+metadata:
+  name: db-headless
+spec:
+  clusterIP: None
+  ports:
+    - port: 5432
+"#
+            .to_owned(),
+        ),
+    ];
+
+    // Live manifests wrapped inside a `kind: List`
+    let live = vec![json!({
+        "apiVersion": "v1",
+        "kind": "List",
+        "items": [
+            {
+                "apiVersion": "autoscaling/v2",
+                "kind": "HorizontalPodAutoscaler",
+                "metadata": { "name": "api-hpa", "namespace": "prod" },
+                "spec": { "maxReplicas": 10 }
+            },
+            {
+                "apiVersion": "gateway.networking.k8s.io/v1",
+                "kind": "GatewayClass",
+                "metadata": { "name": "corp-gw" },
+                "spec": { "controllerName": "example.io/gw-controller" }
+            },
+            {
+                "apiVersion": "custom.example.io/v1",
+                "kind": "ClusterWidget",
+                "metadata": { "name": "global-widget" },
+                "spec": { "enabled": true }
+            },
+            {
+                "apiVersion": "v1",
+                "kind": "Service",
+                "metadata": { "name": "db-headless", "namespace": "prod" },
+                "spec": {
+                    "clusterIP": "None",
+                    "clusterIPs": ["None"],
+                    "ports": [{ "port": 5432 }]
+                }
+            }
+        ]
+    })];
+
+    let entries = compute_local_drift(
+        LocalManifestSourceKind::RawYaml,
+        &local_docs,
+        &live,
+        Some("prod"),
+        true,
+    );
+    assert_eq!(
+        entries.len(),
+        4,
+        "expected 4 matched entries (no duplicate LocalOnly/ClusterOnly), got: {entries:?}"
+    );
+
+    let hpa = entries
+        .iter()
+        .find(|e| e.name == "api-hpa")
+        .expect("hpa entry");
+    assert_eq!(hpa.status, LocalDriftStatus::Drifted);
+    assert!(hpa.summary.contains("autoscaling/v2"));
+
+    let gw = entries
+        .iter()
+        .find(|e| e.name == "corp-gw")
+        .expect("GatewayClass entry");
+    assert_eq!(gw.status, LocalDriftStatus::InSync);
+    assert_eq!(gw.namespace, None);
+    assert!(!gw.local_yaml.contains("namespace:"));
+
+    let crd = entries
+        .iter()
+        .find(|e| e.name == "global-widget")
+        .expect("cluster CRD entry");
+    assert_eq!(crd.status, LocalDriftStatus::InSync);
+    assert_eq!(crd.namespace, None);
+    assert!(!crd.local_yaml.contains("namespace:"));
+
+    let svc = entries
+        .iter()
+        .find(|e| e.name == "db-headless")
+        .expect("headless svc entry");
+    assert_eq!(svc.status, LocalDriftStatus::InSync);
+}

@@ -1,6 +1,6 @@
 //! Pure-Rust Helm `values.schema.json` dynamic form schema extractor and lightweight validator (`F-12.5`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use clustivo_types::{AppError, ErrorKind};
 use serde::{Deserialize, Serialize};
@@ -8,6 +8,12 @@ use serde_json::Value;
 
 /// Maximum JSON Schema nesting depth guarding against cyclic `$ref` or deeply nested payloads.
 const MAX_SCHEMA_DEPTH: usize = 16;
+
+/// Maximum total [`SchemaFieldDescriptor`] nodes extracted from a single `values.schema.json`.
+const MAX_SCHEMA_FIELDS: usize = 2_000;
+
+/// Maximum compiled NFA/DFA size (`1 MiB`) for JSON Schema `pattern` regular expressions.
+const MAX_SCHEMA_REGEX_BYTES: usize = 1 << 20;
 
 /// Strongly-typed UI control kind derived from a JSON Schema property.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -62,6 +68,8 @@ pub struct SchemaFieldDescriptor {
     pub description: Option<String>,
     pub field_type: SchemaFieldType,
     pub required: bool,
+    #[serde(default)]
+    pub nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_value: Option<Value>,
     #[serde(default)]
@@ -103,7 +111,11 @@ pub fn extract_values_form_schema(root: &Value) -> Result<HelmValuesFormSchema, 
             "values.schema.json root must be a JSON object",
         ));
     }
-    let resolved = resolve_ref(root, root, 0);
+    let mut visited = HashSet::new();
+    let mut field_count = 0usize;
+    let (resolved, _pushed, cycle_detected) = resolve_ref(root, root, 0, &mut visited);
+    visited.insert("#".to_owned());
+
     let title = resolved
         .get("title")
         .and_then(Value::as_str)
@@ -112,7 +124,11 @@ pub fn extract_values_form_schema(root: &Value) -> Result<HelmValuesFormSchema, 
         .get("description")
         .and_then(Value::as_str)
         .map(str::to_owned);
-    let fields = extract_object_properties(root, resolved, "", 0);
+    let fields = if cycle_detected {
+        Vec::new()
+    } else {
+        extract_object_properties(root, resolved, "", 0, &mut visited, &mut field_count)
+    };
 
     Ok(HelmValuesFormSchema {
         title,
@@ -154,8 +170,10 @@ fn extract_object_properties<'a>(
     schema: &'a Value,
     parent_path: &str,
     depth: usize,
+    visited: &mut HashSet<String>,
+    field_count: &mut usize,
 ) -> Vec<SchemaFieldDescriptor> {
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || *field_count >= MAX_SCHEMA_FIELDS {
         return Vec::new();
     }
     let required: BTreeSet<&str> = schema
@@ -168,26 +186,31 @@ fn extract_object_properties<'a>(
         return Vec::new();
     };
 
-    props
-        .iter()
-        .map(|(key, prop_val)| {
-            let path = if parent_path.is_empty() {
-                key.clone()
-            } else {
-                format!("{parent_path}.{key}")
-            };
-            extract_field(
-                root,
-                key,
-                &path,
-                prop_val,
-                required.contains(key.as_str()),
-                depth + 1,
-            )
-        })
-        .collect()
+    let mut out = Vec::new();
+    for (key, prop_val) in props {
+        if *field_count >= MAX_SCHEMA_FIELDS {
+            break;
+        }
+        let path = if parent_path.is_empty() {
+            key.clone()
+        } else {
+            format!("{parent_path}.{key}")
+        };
+        out.push(extract_field(
+            root,
+            key,
+            &path,
+            prop_val,
+            required.contains(key.as_str()),
+            depth + 1,
+            visited,
+            field_count,
+        ));
+    }
+    out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract_field<'a>(
     root: &'a Value,
     key: &str,
@@ -195,10 +218,14 @@ fn extract_field<'a>(
     raw_schema: &'a Value,
     required: bool,
     depth: usize,
+    visited: &mut HashSet<String>,
+    field_count: &mut usize,
 ) -> SchemaFieldDescriptor {
-    let schema = resolve_ref(root, raw_schema, depth);
+    *field_count = field_count.saturating_add(1);
+    let (schema, pushed_refs, cycle_detected) = resolve_ref(root, raw_schema, depth, visited);
     let constraints = extract_constraints(schema);
     let field_type = infer_field_type(schema, &constraints);
+    let nullable = is_nullable(schema) || is_nullable(raw_schema);
     let title = schema
         .get("title")
         .and_then(Value::as_str)
@@ -209,27 +236,42 @@ fn extract_field<'a>(
         .map(str::to_owned);
     let default_value = schema.get("default").cloned();
 
-    let children = if field_type == SchemaFieldType::Object && depth < MAX_SCHEMA_DEPTH {
-        extract_object_properties(root, schema, path, depth)
+    let can_recurse =
+        !cycle_detected && depth < MAX_SCHEMA_DEPTH && *field_count < MAX_SCHEMA_FIELDS;
+
+    let children = if field_type == SchemaFieldType::Object && can_recurse {
+        extract_object_properties(root, schema, path, depth, visited, field_count)
     } else {
         Vec::new()
     };
 
-    let item_schema = if field_type == SchemaFieldType::Array && depth < MAX_SCHEMA_DEPTH {
-        schema.get("items").filter(|v| v.is_object()).map(|items| {
-            let item_path = format!("{path}[]");
-            Box::new(extract_field(
-                root,
-                "items",
-                &item_path,
-                items,
-                false,
-                depth + 1,
-            ))
-        })
+    let item_schema = if field_type == SchemaFieldType::Array && can_recurse {
+        schema
+            .get("items")
+            .filter(|v| v.is_object())
+            .and_then(|items| {
+                if *field_count >= MAX_SCHEMA_FIELDS {
+                    return None;
+                }
+                let item_path = format!("{path}[]");
+                Some(Box::new(extract_field(
+                    root,
+                    "items",
+                    &item_path,
+                    items,
+                    false,
+                    depth + 1,
+                    visited,
+                    field_count,
+                )))
+            })
     } else {
         None
     };
+
+    for ref_str in pushed_refs {
+        visited.remove(&ref_str);
+    }
 
     SchemaFieldDescriptor {
         key: key.to_owned(),
@@ -238,6 +280,7 @@ fn extract_field<'a>(
         description,
         field_type,
         required,
+        nullable,
         default_value,
         constraints,
         children,
@@ -245,17 +288,49 @@ fn extract_field<'a>(
     }
 }
 
-fn resolve_ref<'a>(root: &'a Value, schema: &'a Value, depth: usize) -> &'a Value {
-    if depth >= MAX_SCHEMA_DEPTH {
-        return schema;
+fn resolve_ref<'a>(
+    root: &'a Value,
+    schema: &'a Value,
+    depth: usize,
+    visited: &mut HashSet<String>,
+) -> (&'a Value, Vec<String>, bool) {
+    let mut current = schema;
+    let mut pushed = Vec::new();
+    let mut cur_depth = depth;
+    while cur_depth < MAX_SCHEMA_DEPTH {
+        let Some(ref_str) = current.get("$ref").and_then(Value::as_str) else {
+            return (current, pushed, false);
+        };
+        if visited.contains(ref_str) {
+            let preview = ref_str
+                .strip_prefix('#')
+                .and_then(|pointer| root.pointer(pointer))
+                .unwrap_or(current);
+            return (preview, pushed, true);
+        }
+        let Some(pointer) = ref_str.strip_prefix('#') else {
+            return (current, pushed, false);
+        };
+        let Some(target) = root.pointer(pointer) else {
+            return (current, pushed, false);
+        };
+        visited.insert(ref_str.to_owned());
+        pushed.push(ref_str.to_owned());
+        current = target;
+        cur_depth += 1;
     }
-    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str)
-        && let Some(pointer) = ref_str.strip_prefix('#')
-        && let Some(target) = root.pointer(pointer)
-    {
-        return resolve_ref(root, target, depth + 1);
+    (current, pushed, true)
+}
+
+fn is_nullable(schema: &Value) -> bool {
+    if schema.get("nullable").and_then(Value::as_bool) == Some(true) {
+        return true;
     }
-    schema
+    match schema.get("type") {
+        Some(Value::String(s)) => s == "null",
+        Some(Value::Array(arr)) => arr.iter().any(|item| item.as_str() == Some("null")),
+        _ => false,
+    }
 }
 
 fn infer_field_type(schema: &Value, constraints: &SchemaConstraints) -> SchemaFieldType {
@@ -347,6 +422,9 @@ fn extract_constraints(schema: &Value) -> SchemaConstraints {
 }
 
 fn validate_field(field: &SchemaFieldDescriptor, val: &Value, errors: &mut Vec<String>) {
+    if val.is_null() && field.nullable {
+        return;
+    }
     let c = &field.constraints;
     match field.field_type {
         SchemaFieldType::Enum => {
@@ -378,6 +456,27 @@ fn validate_field(field: &SchemaFieldDescriptor, val: &Value, errors: &mut Vec<S
                     "field `{}` length {len} exceeds maxLength {max}",
                     field.path
                 ));
+            }
+            if let Some(pattern) = &c.pattern {
+                match clustivo_types::filter::is_regex_match_bounded(
+                    pattern,
+                    s,
+                    MAX_SCHEMA_REGEX_BYTES,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        errors.push(format!(
+                            "field `{}` value `{s}` does not match pattern `{pattern}`",
+                            field.path
+                        ));
+                    }
+                    Err(err) => {
+                        errors.push(format!(
+                            "field `{}` has invalid or oversized pattern `{pattern}`: {err}",
+                            field.path
+                        ));
+                    }
+                }
             }
         }
         SchemaFieldType::Integer => {

@@ -84,10 +84,11 @@ impl MemoryBytes {
         q.to_memory_bytes()
     }
 
-    /// Formats bytes using Kubernetes binary SI units (`"0B"`, `"512B"`, `"256Mi"`, `"1.5Gi"`).
+    /// Formats bytes using Kubernetes binary SI units (`"0B"`, `"512B"`, `"256Mi"`, `"1.5Gi"`, `"1Ei"`).
     #[must_use]
     pub fn format_binary(self) -> String {
-        const UNITS: [(u64, &str); 5] = [
+        const UNITS: [(u64, &str); 6] = [
+            (1024_u64.pow(6), "Ei"),
             (1024_u64.pow(5), "Pi"),
             (1024_u64.pow(4), "Ti"),
             (1024_u64.pow(3), "Gi"),
@@ -209,11 +210,12 @@ impl Quantity {
 
     /// Converts this quantity to CPU millicores (rounded to nearest millicore; sub-millicore non-zero rounds up to 1m if >= 0.5m).
     pub fn to_cpu_millicores(self) -> Result<CpuMillicores, QuantityParseError> {
+        const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
         if self.raw_value < 0.0 {
             return Err(QuantityParseError::Negative(self.raw_value.to_string()));
         }
         let millis = (self.raw_value * 1000.0).round();
-        if !millis.is_finite() || millis > u64::MAX as f64 {
+        if !millis.is_finite() || millis >= U64_UPPER_BOUND_F64 {
             return Err(QuantityParseError::Overflow(self.raw_value.to_string()));
         }
         Ok(CpuMillicores(millis as u64))
@@ -221,11 +223,12 @@ impl Quantity {
 
     /// Converts this quantity to integer bytes (rounded to nearest byte).
     pub fn to_memory_bytes(self) -> Result<MemoryBytes, QuantityParseError> {
+        const U64_UPPER_BOUND_F64: f64 = 18_446_744_073_709_551_616.0; // 2^64
         if self.raw_value < 0.0 {
             return Err(QuantityParseError::Negative(self.raw_value.to_string()));
         }
         let bytes = self.raw_value.round();
-        if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        if !bytes.is_finite() || bytes >= U64_UPPER_BOUND_F64 {
             return Err(QuantityParseError::Overflow(self.raw_value.to_string()));
         }
         Ok(MemoryBytes(bytes as u64))
@@ -355,5 +358,23 @@ mod tests {
         assert!(Quantity::parse("123Zi").is_err());
         assert!(CpuMillicores::parse_k8s("-500m").is_err());
         assert!(MemoryBytes::parse_k8s("-1Gi").is_err());
+    }
+
+    #[test]
+    fn rejects_16ei_overflow_and_formats_exbibytes() {
+        assert!(matches!(
+            MemoryBytes::parse_k8s("16Ei"),
+            Err(QuantityParseError::Overflow(_))
+        ));
+        assert!(matches!(
+            CpuMillicores::parse_k8s("16Ei"),
+            Err(QuantityParseError::Overflow(_))
+        ));
+        assert_eq!(
+            MemoryBytes::parse_k8s("1Ei").unwrap(),
+            MemoryBytes(1024_u64.pow(6))
+        );
+        assert_eq!(MemoryBytes(1024_u64.pow(6)).format_binary(), "1Ei");
+        assert_eq!(MemoryBytes(2 * 1024_u64.pow(6)).format_binary(), "2Ei");
     }
 }

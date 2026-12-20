@@ -23,7 +23,7 @@
 ### Verified Strong Controls (Audited — No Defect Found)
 - **Zero `std::sync` Lock Guards Held Across `.await`:** Enforced compile-time via workspace `clippy::await_holding_lock = "deny"` and confirmed manually across `clustivo-core`, `clustivo-k8s`, `clustivo-terminal`, `clustivo-platform`, and `clustivo-gui`.
 - **Layer 0 / Pure-Analysis Isolation:** `clustivo-types`, `clustivo-analysis`, and `clustivo-i18n` contain zero `tokio`, zero I/O, and zero global mutexes/channels.
-- **`TerminalSession` Lock Order (`crates/clustivo-terminal/src/emulator.rs`):** Every method (`process_bytes`, `drain_pty_writes`, `snapshot`) acquires `inner` strictly before `events`, preventing AB-BA cycles between emulator state and event proxy.
+- **`TerminalSession` Lock Order (`crates/clustivo-terminal/src/emulator.rs`):** Every method (`process_bytes`, `drain_pty_writes`, `snapshot`) acquires `inner` strictly before `events`, preventing lock-inversion cycles between emulator state and event proxy.
 - **`DashMap` Iteration-Then-Mutate Hygiene:** `WatchManager::stop_watch`/`stop_all`, `PortForwardManager::stop_all`, and `ClusterPool::sweep_all_resources` collect keys into a `Vec` before removing/re-reading entries, avoiding single-thread `DashMap` shard self-deadlocks.
 - **`ApiRateLimiter` (`crates/clustivo-k8s/src/network.rs:265-290`):** Drops its `Mutex` guard before `tokio::time::sleep` and reserves token debt atomically to prevent thundering herds.
 - **K8s Metadata Caches (`DiscoveryCache`, `RbacEvaluator`, `OpenApiSchemaCache`):** Drop all `std::sync::Mutex`/`RwLock` guards strictly prior to every network `.await`.
