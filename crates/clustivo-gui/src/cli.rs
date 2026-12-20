@@ -226,7 +226,12 @@ pub fn process_post_update_startup(
                     .ok()
                     .is_some_and(|s| s.trim() == stamp);
                 if !already_acked {
-                    drop(write_export_file_atomic(&ack_path, stamp.as_bytes()));
+                    if let Err(err) = write_export_file_atomic(&ack_path, stamp.as_bytes()) {
+                        eprintln!(
+                            "clustivo warning: failed to persist update rollback acknowledgement `{}`: {err}",
+                            ack_path.display()
+                        );
+                    }
                     outcome.rollback_notice = Some((
                         before.target_version,
                         before
@@ -265,9 +270,8 @@ pub fn has_available_kubeconfig(cli_path: Option<&PathBuf>) -> bool {
             .into_iter()
             .any(|p| p.exists());
     }
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(|h| PathBuf::from(h).join(".kube").join("config"))
+    clustivo_platform::paths::resolve_os_home_dir()
+        .map(|h| h.join(".kube").join("config"))
         .is_some_and(|p| p.exists())
 }
 

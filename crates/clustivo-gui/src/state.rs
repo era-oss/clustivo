@@ -39,10 +39,10 @@ pub use crate::state_models::{
     SettingsSubTab, SignInHint, StructuredResourceForm, SweepAllState, TimelineSubTab,
     WorkspaceTab, YamlCrossRef, apply_form_to_yaml, build_rightsizing_patch_yaml,
     collect_dynamic_extra_columns, crd_domain_for_group, default_promql_snippets,
-    expand_external_link_template, export_topology_svg, extract_node_taints,
-    extract_pod_containers, extract_yaml_cross_refs, match_traffic_edge,
-    parse_log_timestamp_epoch_ms, parse_sign_in_hint, parse_yaml_to_form, remove_filter_chip,
-    strip_distro_version, tokenize_filter_chips, validate_yaml_syntax,
+    expand_external_link_template, expand_external_link_template_with_context, export_topology_pdf,
+    export_topology_svg, extract_node_taints, extract_pod_containers, extract_yaml_cross_refs,
+    match_traffic_edge, parse_log_timestamp_epoch_ms, parse_sign_in_hint, parse_yaml_to_form,
+    remove_filter_chip, strip_distro_version, tokenize_filter_chips, validate_yaml_syntax,
 };
 
 #[cfg(feature = "rune-ui")]
@@ -71,6 +71,58 @@ fn zeroize_string(buf: &mut String) {
     {
         buf.clear();
     }
+}
+
+/// Case-insensitive fuzzy subsequence scorer for Command Palette ranking (`F-02.3`).
+/// Rewards exact prefix matches, contiguous character runs, word-boundary starts, and concise targets.
+fn fuzzy_match_score(haystack: &str, needle_lower: &str) -> Option<i32> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    let hay_chars: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
+    let needle_chars: Vec<char> = needle_lower.chars().collect();
+    if needle_chars.len() > hay_chars.len() {
+        return None;
+    }
+
+    let mut score = 0_i32;
+    let mut hi = 0_usize;
+    let mut prev_match: Option<usize> = None;
+
+    for &nc in &needle_chars {
+        let mut found = None;
+        while hi < hay_chars.len() {
+            if hay_chars[hi] == nc {
+                found = Some(hi);
+                hi += 1;
+                break;
+            }
+            hi += 1;
+        }
+        let pos = found?;
+        score += 10;
+        if pos == 0 {
+            score += 24;
+        } else if matches!(hay_chars[pos - 1], ' ' | '-' | '_' | '/' | ':' | '.') {
+            score += 14;
+        }
+        if let Some(prev) = prev_match {
+            if pos == prev + 1 {
+                score += 12;
+            } else {
+                score -= (pos - prev - 1).min(8) as i32;
+            }
+        }
+        prev_match = Some(pos);
+    }
+
+    // Bonus for exact substring match and slight preference for shorter titles
+    let hay_str: String = hay_chars.iter().collect();
+    if hay_str.contains(needle_lower) {
+        score += 30;
+    }
+    score -= (hay_chars.len().saturating_sub(needle_chars.len())).min(30) as i32;
+    Some(score)
 }
 
 fn log_line_byte_size(line: &LogLine) -> usize {
@@ -1553,6 +1605,7 @@ pub enum GuiAction {
     SetHeatmapGroupBy(HeatmapGroupBy),
     SetHeatmapColorBy(HeatmapColorBy),
     ToggleTopologyTrafficOverlay,
+    ExportTopologyPdf,
     ExportTopologySvg,
     ExportTopologyPng,
     LaunchKubeshark,
@@ -1603,6 +1656,7 @@ pub enum GuiAction {
         gpu: String,
     },
     RunPluginAction(String),
+    ReloadPlugins,
     ExportWorkspacePreset(String),
     ImportWorkspacePreset(String),
     ListAiAgents,
@@ -1709,6 +1763,7 @@ pub struct GuiState {
     pub cluster_order: Vec<ClusterId>,
     pub clusters: BTreeMap<ClusterId, ClusterRuntimeState>,
     pub active_cluster: Option<ClusterId>,
+    pub previous_cluster: Option<ClusterId>,
     pub selected_clusters: Vec<ClusterId>,
     pub namespace_scope: NamespaceScope,
     pub previous_namespace_scope: NamespaceScope,
@@ -1921,6 +1976,7 @@ impl GuiState {
             cluster_order: Vec::new(),
             clusters: BTreeMap::new(),
             active_cluster: None,
+            previous_cluster: None,
             selected_clusters: Vec::new(),
             namespace_scope: NamespaceScope::All,
             previous_namespace_scope: NamespaceScope::All,
@@ -2877,7 +2933,21 @@ impl GuiState {
                     .record
                     .created_at_epoch_ms
                     .cmp(&b.record.created_at_epoch_ms),
-                _ => a.record.key.name.cmp(&b.record.key.name),
+                col_name => {
+                    if let Some(lbl_key) = col_name.strip_prefix("label:") {
+                        a.record
+                            .labels
+                            .get(lbl_key)
+                            .cmp(&b.record.labels.get(lbl_key))
+                    } else if let Some(extra_key) = col_name.strip_prefix("extra:") {
+                        a.record
+                            .extra_columns
+                            .get(extra_key)
+                            .cmp(&b.record.extra_columns.get(extra_key))
+                    } else {
+                        a.record.key.name.cmp(&b.record.key.name)
+                    }
+                }
             }
             .then_with(|| a.record.key.name.cmp(&b.record.key.name));
             if desc { ord.reverse() } else { ord }
@@ -3507,64 +3577,71 @@ impl GuiState {
             }
             "ctx" | "context" => {
                 if let Some(target) = arg {
-                    let needle = target.to_ascii_lowercase();
-                    if let Some(cid) = self.cluster_order.iter().find(|id| {
-                        id.0.to_ascii_lowercase().contains(&needle)
-                            || self
-                                .cluster_display_name(id)
-                                .to_ascii_lowercase()
-                                .contains(&needle)
-                    }) {
-                        let cid = cid.clone();
-                        let prev_kind = self.active_kind.clone();
-                        for prev_cid in self.active_table_clusters() {
-                            if prev_cid != cid {
-                                cmds.push(CoreCommand::UnwatchResourceKind {
-                                    cluster_id: prev_cid,
-                                    kind: prev_kind.clone(),
-                                });
-                            }
-                        }
-                        let already_connected = self.clusters.get(&cid).is_some_and(|c| {
-                            matches!(c.entry.connection_state, ClusterConnectionState::Connected)
-                        });
-                        let needs_hydration = self
-                            .clusters
-                            .get(&cid)
-                            .is_none_or(|c| c.rbac_summary.is_none() || c.control_plane.is_none());
-                        let ns = self.selected_single_namespace();
-                        self.select_cluster_local(cid.clone());
-                        if !already_connected {
-                            cmds.push(CoreCommand::ConnectCluster {
-                                cluster_id: cid.clone(),
-                            });
-                        }
-                        if !already_connected || needs_hydration {
-                            cmds.push(CoreCommand::ProbeControlPlane {
-                                cluster_id: cid.clone(),
-                            });
-                            cmds.push(CoreCommand::EvaluateRbac {
-                                cluster_id: cid.clone(),
-                                namespace: ns.clone(),
-                            });
-                            cmds.push(CoreCommand::InspectTlsCerts {
-                                cluster_id: cid.clone(),
-                                namespace: ns.clone(),
-                            });
-                            cmds.push(CoreCommand::PollMetrics {
-                                cluster_id: cid.clone(),
-                                namespace: ns.clone(),
-                            });
-                        }
-                        if already_connected {
-                            cmds.push(CoreCommand::WatchResourceKind {
-                                cluster_ids: vec![cid],
-                                kind: self.active_kind.clone(),
-                                namespace: ns,
-                            });
-                        }
+                    let resolved_cid = if target.trim() == "-" {
+                        self.previous_cluster.clone().ok_or_else(|| {
+                            "No previous cluster context available to toggle".to_owned()
+                        })?
                     } else {
-                        return Err(format!("No cluster matching `{target}`"));
+                        let needle = target.to_ascii_lowercase();
+                        self.cluster_order
+                            .iter()
+                            .find(|id| {
+                                id.0.to_ascii_lowercase().contains(&needle)
+                                    || self
+                                        .cluster_display_name(id)
+                                        .to_ascii_lowercase()
+                                        .contains(&needle)
+                            })
+                            .cloned()
+                            .ok_or_else(|| format!("No cluster matching `{target}`"))?
+                    };
+                    let cid = resolved_cid;
+                    let prev_kind = self.active_kind.clone();
+                    for prev_cid in self.active_table_clusters() {
+                        if prev_cid != cid {
+                            cmds.push(CoreCommand::UnwatchResourceKind {
+                                cluster_id: prev_cid,
+                                kind: prev_kind.clone(),
+                            });
+                        }
+                    }
+                    let already_connected = self.clusters.get(&cid).is_some_and(|c| {
+                        matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                    });
+                    let needs_hydration = self
+                        .clusters
+                        .get(&cid)
+                        .is_none_or(|c| c.rbac_summary.is_none() || c.control_plane.is_none());
+                    let ns = self.selected_single_namespace();
+                    self.select_cluster_local(cid.clone());
+                    if !already_connected {
+                        cmds.push(CoreCommand::ConnectCluster {
+                            cluster_id: cid.clone(),
+                        });
+                    }
+                    if !already_connected || needs_hydration {
+                        cmds.push(CoreCommand::ProbeControlPlane {
+                            cluster_id: cid.clone(),
+                        });
+                        cmds.push(CoreCommand::EvaluateRbac {
+                            cluster_id: cid.clone(),
+                            namespace: ns.clone(),
+                        });
+                        cmds.push(CoreCommand::InspectTlsCerts {
+                            cluster_id: cid.clone(),
+                            namespace: ns.clone(),
+                        });
+                        cmds.push(CoreCommand::PollMetrics {
+                            cluster_id: cid.clone(),
+                            namespace: ns.clone(),
+                        });
+                    }
+                    if already_connected {
+                        cmds.push(CoreCommand::WatchResourceKind {
+                            cluster_ids: vec![cid],
+                            kind: self.active_kind.clone(),
+                            namespace: ns,
+                        });
                     }
                 }
             }
@@ -3653,6 +3730,9 @@ impl GuiState {
     /// cluster-scoped transient overlays/selections (`GUI-03`, `GUI-08`).
     pub fn select_cluster_local(&mut self, cluster_id: ClusterId) {
         let changed = self.active_cluster.as_ref() != Some(&cluster_id);
+        if changed && let Some(prev) = self.active_cluster.clone() {
+            self.previous_cluster = Some(prev);
+        }
         self.active_cluster = Some(cluster_id.clone());
         self.selected_clusters = vec![cluster_id];
         if changed {
@@ -3906,6 +3986,50 @@ impl GuiState {
             });
         }
 
+        // Active cluster namespaces (`F-02.3`)
+        if let Some(cs) = self.active_cluster_state() {
+            for ns in cs.namespaces.iter().take(64) {
+                items.push(CommandPaletteItem {
+                    id: format!("ns:{ns}"),
+                    title: format!("Namespace: {ns}"),
+                    subtitle: format!("Scope active table to namespace {ns}"),
+                    badge: "namespace".to_owned(),
+                    shortcut: None,
+                    action: GuiAction::SelectNamespace(NamespaceScope::Named(ns.clone())),
+                });
+            }
+
+            // Live cached resources in the active cluster (Pods, Workloads, Services, etc.)
+            for records in cs.resources_by_kind.values() {
+                for rec in records.iter().take(128) {
+                    let ns_label = rec.key.namespace.as_deref().unwrap_or("cluster");
+                    items.push(CommandPaletteItem {
+                        id: format!("res:{}", rec.key.uid.0),
+                        title: format!("{}/{}", rec.key.kind.kind, rec.key.name),
+                        subtitle: format!("ns: {ns_label} • {}", effective_status_label(rec)),
+                        badge: rec.key.kind.kind.clone(),
+                        shortcut: None,
+                        action: GuiAction::OpenInspector {
+                            key: rec.key.clone(),
+                            tab: InspectorTab::Overview,
+                        },
+                    });
+                }
+            }
+        }
+
+        // Open workspace tabs
+        for tab in &self.workspace_tabs {
+            items.push(CommandPaletteItem {
+                id: format!("tab:{}", tab.id),
+                title: format!("Tab: {}", tab.title),
+                subtitle: format!("Switch to open workspace tab ({:?})", tab.view),
+                badge: "tab".to_owned(),
+                shortcut: None,
+                action: GuiAction::SelectWorkspaceTab(tab.id.clone()),
+            });
+        }
+
         // Quick UI actions
         items.push(CommandPaletteItem {
             id: "act:catalog".to_owned(),
@@ -3968,14 +4092,21 @@ impl GuiState {
             return items;
         }
 
-        items
+        let mut scored: Vec<(i32, usize, CommandPaletteItem)> = items
             .into_iter()
-            .filter(|item| {
-                item.title.to_ascii_lowercase().contains(&query)
-                    || item.subtitle.to_ascii_lowercase().contains(&query)
-                    || item.badge.to_ascii_lowercase().contains(&query)
+            .enumerate()
+            .filter_map(|(idx, item)| {
+                let best = fuzzy_match_score(&item.title, &query)
+                    .map(|s| s + 20)
+                    .into_iter()
+                    .chain(fuzzy_match_score(&item.subtitle, &query))
+                    .chain(fuzzy_match_score(&item.badge, &query))
+                    .max()?;
+                Some((best, idx, item))
             })
-            .collect()
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        scored.into_iter().map(|(_, _, item)| item).collect()
     }
 
     fn prune_toast_heights(&mut self) {

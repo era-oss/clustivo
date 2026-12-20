@@ -126,7 +126,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 )
                 .child(
                     Button::new(if gui.promql_chart_table_view {
-                        "Chart View"
+                        tr(lang, "promql.chart_view")
                     } else {
                         tr(lang, "promql.accessible_table")
                     })
@@ -180,6 +180,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                                 .font(theme.ty_section)
                                 .color(k.c.text_base),
                         )
+                        .child(chip_pill(
+                            if res.series.iter().any(|s| s.points.len() > 1) {
+                                tr(lang, "promql.range")
+                            } else {
+                                tr(lang, "promql.instant")
+                            },
+                            theme,
+                        ))
                         .child(chip_pill(
                             if res.empty_samples {
                                 "0 samples"
@@ -334,10 +342,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
         PromQlSubTab::Alerts => {
             let alerts = cs.map(|c| c.prometheus_alerts.as_slice()).unwrap_or(&[]);
+            let firing_count = alerts
+                .iter()
+                .filter(|a| a.state == PrometheusAlertState::Firing)
+                .count();
+            let pending_count = alerts
+                .iter()
+                .filter(|a| a.state == PrometheusAlertState::Pending)
+                .count();
             content = content.child(
                 row()
                     .w_full()
                     .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
                     .center_y()
                     .child(
                         text(tr(lang, "alerts.title"))
@@ -346,8 +365,16 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                             .grow(1.0)
                             .min_w(0.0),
                     )
+                    .child(chip_pill(
+                        &format!("{}: {firing_count}", tr(lang, "alerts.firing")),
+                        theme,
+                    ))
+                    .child(chip_pill(
+                        &format!("{}: {pending_count}", tr(lang, "alerts.pending")),
+                        theme,
+                    ))
                     .child(
-                        Button::new("Refresh Alerts")
+                        Button::new(tr(lang, "promql.refresh_alerts"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {

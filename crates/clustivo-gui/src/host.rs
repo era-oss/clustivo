@@ -97,6 +97,7 @@ pub(crate) enum PendingOsIo {
     ImportPresetFile {
         path: PathBuf,
     },
+    ReloadPlugins,
 }
 
 /// Shared host contract implemented by both [`GuiState`] (headless tests) and [`RuneAppState`]
@@ -134,7 +135,7 @@ pub struct TrayQuickSwitcherState {
 }
 
 #[cfg(feature = "rune-ui")]
-fn view_tray_quick_switcher(
+pub fn view_tray_quick_switcher(
     state: &TrayQuickSwitcherState,
     cx: &mut Cx<TrayQuickSwitcherState>,
 ) -> El {
@@ -2398,8 +2399,13 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleTrayEnabled => {
             gui.config.tray_enabled = !gui.config.tray_enabled;
-            gui.settings_dirty = true;
+            gui.settings_dirty = false;
             gui.bump_revision();
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(gui.config.clone()),
+            ));
         }
 
         // Real OS Clipboard, Browser & Atomic File Export
@@ -2623,8 +2629,13 @@ fn apply_action_local_inner(
             let gvk = gui.active_kind.canonical_key();
             if let Some(list) = gui.config.custom_label_columns.get_mut(&gvk) {
                 list.retain(|k| k != &label_key);
-                gui.settings_dirty = true;
+                gui.settings_dirty = false;
                 gui.bump_revision();
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SaveConfig(gui.config.clone()),
+                ));
             }
         }
         GuiAction::ToggleSweepAllMode => {
@@ -3891,6 +3902,24 @@ fn apply_action_local_inner(
                 },
             ));
         }
+        GuiAction::ExportTopologyPdf => {
+            if let Some(graph) = gui.active_cluster_state().and_then(|c| c.topology.as_ref()) {
+                let pdf_bytes = crate::state::export_topology_pdf(graph);
+                perform_atomic_export(
+                    gui,
+                    "Topology PDF",
+                    "clustivo-topology.pdf",
+                    &pdf_bytes,
+                    os_io.as_deref_mut(),
+                );
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Warn,
+                    "Topology Export",
+                    "Build a topology map first before exporting PDF.",
+                );
+            }
+        }
         GuiAction::ExportTopologySvg => {
             if let Some(graph) = gui.active_cluster_state().and_then(|c| c.topology.as_ref()) {
                 let svg = crate::state::export_topology_svg(graph);
@@ -4436,7 +4465,12 @@ fn apply_action_local_inner(
                             .then(|| helm_path.trim().to_owned()),
                     },
                 );
-                gui.settings_dirty = true;
+                gui.settings_dirty = false;
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::SaveConfig(gui.config.clone()),
+                ));
                 gui.push_toast(
                     GuiToastLevel::Success,
                     "CLI Overrides",
@@ -4474,6 +4508,18 @@ fn apply_action_local_inner(
                 (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
                     gui.push_toast(GuiToastLevel::Error, "FinOps Pricing", err);
                 }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::ReloadPlugins => {
+            if let Some(queue) = os_io.as_deref_mut() {
+                queue.push(PendingOsIo::ReloadPlugins);
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    "Plugins",
+                    format!("Loaded {} action plugins.", gui.plugin_defs.len()),
+                );
             }
             gui.bump_revision();
         }
@@ -6041,8 +6087,52 @@ pub fn handle_key_capture<S: GuiHost>(host: &mut S, ev: &KeyEvent, tx: &mut Tx) 
     false
 }
 
+/// Evaluates the F-02.7 / F-17 close-request policy: minimizes to system tray when
+/// `tray_enabled` is active unless `quitting_for_update` is armed for a trampoline handoff.
 #[cfg(feature = "rune-ui")]
-fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> bool {
+#[must_use]
+pub fn evaluate_close_request(gui: &GuiState) -> CloseResponse {
+    if gui.config.tray_enabled && !gui.quitting_for_update {
+        CloseResponse::Defer
+    } else {
+        CloseResponse::Close
+    }
+}
+
+/// Applies window visibility changes to background wake timers (`F-01.12`, `F-17.2`, `XPLAT-11`):
+/// pauses all periodic wakes (including `WAKE_UPDATE_CHECK`) when hidden and re-arms them
+/// using monotonic remaining delays when shown again.
+#[cfg(feature = "rune-ui")]
+pub fn apply_visibility_transition(
+    visible_slot: &mut bool,
+    gui: &GuiState,
+    visible: bool,
+    tx: &mut Tx,
+) {
+    *visible_slot = visible;
+    if !visible {
+        tx.cancel_wake(WAKE_AGE_TICK);
+        tx.cancel_wake(WAKE_TOAST_PRUNE);
+        tx.cancel_wake(WAKE_YAML_VALIDATE);
+        tx.cancel_wake(WAKE_UPDATE_CHECK);
+    } else {
+        tx.wake_after_key(WAKE_AGE_TICK, Duration::from_secs(1));
+        if gui.inspector.yaml_validation_deferred {
+            tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(100));
+        }
+        if gui.config.update_settings.auto_check {
+            let delay = compute_next_update_check_delay(
+                gui.last_periodic_update_check_instant,
+                Instant::now(),
+            )
+            .unwrap_or_else(|| Duration::from_secs(1));
+            tx.wake_after_key(WAKE_UPDATE_CHECK, delay);
+        }
+    }
+}
+
+#[cfg(feature = "rune-ui")]
+pub(crate) fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> bool {
     // Deterministic F-17 quit choreography when trampoline handoff is ready (`quitting_for_update`)
     if state.gui.quitting_for_update && state.gui.pending_update_relaunch.is_some() {
         state.gui.pending_update_relaunch = None;
@@ -6060,6 +6150,12 @@ fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> 
         );
         return true;
     }
+
+    // Pause all background poll/update/validation wakes while hidden/minimized (`F-01.12`, `XPLAT-11`).
+    if !state.visible {
+        return false;
+    }
+
     let now_ms = now_epoch_ms();
     let now_instant = Instant::now();
     let mut changed = false;
@@ -6121,9 +6217,6 @@ fn poll_app_state(state: &mut RuneAppState, _elapsed_secs: f64, tx: &mut Tx) -> 
         }
     }
 
-    if !state.visible {
-        return changed;
-    }
     if state.gui.prune_expired_toasts_monotonic(now_instant) {
         changed = true;
     }
@@ -6222,30 +6315,20 @@ pub fn run_gui_with_handle(
             s.field_menu = Some(req);
         })
         .on_visibility(|s, visible, tx| {
-            s.visible = visible;
-            if !visible {
-                tx.cancel_wake(WAKE_AGE_TICK);
-                tx.cancel_wake(WAKE_TOAST_PRUNE);
-                tx.cancel_wake(WAKE_YAML_VALIDATE);
-            } else {
-                tx.wake_after_key(WAKE_AGE_TICK, Duration::from_secs(1));
-                if s.gui.inspector.yaml_validation_deferred {
-                    tx.wake_after_key(WAKE_YAML_VALIDATE, Duration::from_millis(100));
-                }
-            }
+            apply_visibility_transition(&mut s.visible, &s.gui, visible, tx);
         })
         .on_reopen(|s, _has_visible_windows, tx| {
-            s.visible = true;
-            tx.wake_after_key(WAKE_AGE_TICK, Duration::from_millis(250));
+            apply_visibility_transition(&mut s.visible, &s.gui, true, tx);
             true
         })
         .on_close_request(|s, tx| {
-            if s.gui.config.tray_enabled && !s.gui.quitting_for_update {
+            let resp = evaluate_close_request(&s.gui);
+            if resp == CloseResponse::Defer {
                 tx.minimize();
-                return CloseResponse::Defer;
+                return resp;
             }
             s.tasks.cancel_all();
-            CloseResponse::Close
+            resp
         })
         .on_quit(|s, _tx| {
             s.shutdown_blocking();

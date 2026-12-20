@@ -17,6 +17,118 @@ use clustivo_gui::cli::{
     has_available_kubeconfig, process_post_update_startup, validate_explicit_kubeconfig,
 };
 
+/// Standard macOS Homebrew binary prefixes appended when Finder/Spotlight launches provide
+/// only `/usr/bin:/bin:/usr/sbin:/sbin` (`XPLAT-07`).
+#[cfg(any(target_os = "macos", test))]
+const MACOS_STANDARD_BIN_PREFIXES: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// Merges a resolved macOS login-shell `PATH`, standard Homebrew prefixes, and the existing
+/// process `PATH` while preserving precedence and removing duplicates.
+#[cfg(any(target_os = "macos", test))]
+fn merge_macos_login_path(login_path: Option<&str>, current_path: Option<&str>) -> String {
+    let mut merged: Vec<&str> = Vec::new();
+    let iter = login_path
+        .into_iter()
+        .flat_map(|raw| raw.split(':'))
+        .chain(MACOS_STANDARD_BIN_PREFIXES.iter().copied())
+        .chain(current_path.into_iter().flat_map(|raw| raw.split(':')));
+
+    for entry in iter {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !merged.contains(&trimmed) {
+            merged.push(trimmed);
+        }
+    }
+
+    merged.join(":")
+}
+
+/// Synchronously hydrates the macOS GUI process `PATH` from the user's login shell and standard
+/// Homebrew prefixes before constructing the Tokio runtime or spawning any thread (`XPLAT-07`).
+#[cfg(target_os = "macos")]
+fn hydrate_macos_process_path_before_runtime() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/zsh".to_owned());
+
+    let login_path = clustivo_platform::process::std_command_no_window(&shell)
+        .args(["-lc", "printf '%s' \"$PATH\""])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()
+        .and_then(|mut child| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let status = loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => break Some(status),
+                    Ok(None) => {
+                        if Instant::now() >= deadline {
+                            drop(child.kill());
+                            drop(child.wait());
+                            break None;
+                        }
+                        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+                        let _timed_out = rx.recv_timeout(Duration::from_millis(20)).is_err();
+                    }
+                    Err(_) => {
+                        drop(child.kill());
+                        drop(child.wait());
+                        break None;
+                    }
+                }
+            }?;
+            if !status.success() {
+                return None;
+            }
+            let mut stdout = child.stdout.take()?;
+            let mut buf = String::new();
+            stdout.read_to_string(&mut buf).ok()?;
+            let trimmed = buf.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        });
+
+    let current_path = std::env::var("PATH").ok();
+    let merged = merge_macos_login_path(login_path.as_deref(), current_path.as_deref());
+    if !merged.is_empty() {
+        // SAFETY: Called once at the very beginning of `main()` while the process is strictly
+        // single-threaded (before constructing the Tokio runtime or spawning any background
+        // thread), so mutating `PATH` cannot race with concurrent `std::env` reads or writes.
+        unsafe {
+            std::env::set_var("PATH", merged);
+        }
+    }
+}
+
+/// Ensures `kube-client`'s internal exec-credential plugin spawner passes `CREATE_NO_WINDOW`
+/// on Windows GUI builds so token refreshes never flash console windows (`XPLAT-08`).
+#[cfg(windows)]
+fn configure_windows_kube_exec_no_window() {
+    if std::env::var_os("KUBE_RS_UNSTABLE_CREATE_NO_WINDOW").is_none() {
+        // SAFETY: Called once at the very beginning of `main()` while the process is strictly
+        // single-threaded (before constructing the Tokio runtime or spawning any background
+        // thread), so setting `KUBE_RS_UNSTABLE_CREATE_NO_WINDOW` cannot race with concurrent
+        // `std::env` access.
+        unsafe {
+            std::env::set_var("KUBE_RS_UNSTABLE_CREATE_NO_WINDOW", "1");
+        }
+    }
+}
+
+/// Runs single-threaded platform environment bootstrap before any runtime or thread starts.
+fn configure_platform_startup_env() {
+    #[cfg(target_os = "macos")]
+    hydrate_macos_process_path_before_runtime();
+    #[cfg(windows)]
+    configure_windows_kube_exec_no_window();
+}
+
 fn parse_cli_or_exit() -> CliArgs {
     match CliArgs::parse_env() {
         Ok(cli) => cli,
@@ -73,6 +185,8 @@ fn handle_early_cli_modes(cli: &CliArgs) {
 
 #[cfg(feature = "rune-ui")]
 fn main() {
+    configure_platform_startup_env();
+
     use std::sync::Arc;
 
     use clustivo_core::{CoreBackend, MockCoreBackend, RealCoreBackend};
@@ -263,6 +377,8 @@ fn main() {
 
 #[cfg(not(feature = "rune-ui"))]
 fn main() {
+    configure_platform_startup_env();
+
     drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
     drop(
         tracing_subscriber::fmt()
@@ -278,4 +394,24 @@ fn main() {
         "clustivo requires the `rune-ui` feature to launch the desktop UI (or pass --snapshot / --sanitize / --diff / --apply-staged-update)."
     );
     std::process::exit(1);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_macos_login_path;
+
+    #[test]
+    fn macos_path_hydration_merges_login_homebrew_and_existing_without_duplicates() {
+        let merged = merge_macos_login_path(
+            Some("/Users/dev/.local/bin:/opt/homebrew/bin:/usr/bin"),
+            Some("/usr/bin:/bin:/usr/sbin"),
+        );
+        assert_eq!(
+            merged,
+            "/Users/dev/.local/bin:/opt/homebrew/bin:/usr/bin:/usr/local/bin:/bin:/usr/sbin"
+        );
+
+        let fallback = merge_macos_login_path(None, Some("/usr/bin:/bin"));
+        assert_eq!(fallback, "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin");
+    }
 }

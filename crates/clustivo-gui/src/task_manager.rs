@@ -367,6 +367,7 @@ impl GuiTaskManager {
     pub(crate) fn spawn_os_io(&mut self, item: PendingOsIo) {
         let rt = self.rt.clone();
         let handle = self.handle.clone();
+        let backend = Arc::clone(&self.backend);
         self.rt.spawn(async move {
             match item {
                 PendingOsIo::ClipboardCopy {
@@ -536,6 +537,46 @@ impl GuiTaskManager {
                                 );
                             }
                         }
+                        true
+                    });
+                }
+                PendingOsIo::ReloadPlugins => {
+                    let paths = backend.paths();
+                    let res = tokio::task::spawn_blocking(move || {
+                        clustivo_platform::load_plugins_or_default(&paths)
+                    })
+                    .await;
+                    handle.update_state(move |state| {
+                        match res {
+                            Ok(Ok(file)) => {
+                                if !file.plugins.is_empty() {
+                                    state.gui.plugin_defs = file.plugins;
+                                }
+                                state.gui.push_toast(
+                                    GuiToastLevel::Success,
+                                    "Plugins",
+                                    format!(
+                                        "Reloaded plugins.toml ({} actions).",
+                                        state.gui.plugin_defs.len()
+                                    ),
+                                );
+                            }
+                            Ok(Err(err)) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    "Plugins",
+                                    format!("Failed reloading plugins.toml: {err}"),
+                                );
+                            }
+                            Err(err) => {
+                                state.gui.push_toast(
+                                    GuiToastLevel::Error,
+                                    "Plugins",
+                                    format!("Plugin reload worker failed: {err}"),
+                                );
+                            }
+                        }
+                        state.gui.bump_revision();
                         true
                     });
                 }
@@ -1397,6 +1438,105 @@ mod concurrency_regression_tests {
             compute_next_update_check_delay(Some(base), overdue).is_none(),
             "overdue check must fire immediately"
         );
+    }
+
+    /// COV-05 / XPLAT-11 (`F-01.12`, `F-17.2`): Hiding the window via `on_visibility(false)`
+    /// pauses `poll_app_state` background wakes (including `WAKE_UPDATE_CHECK` so `CheckForUpdates`
+    /// is never spawned while hidden), and `on_visibility(true)` re-arms and resumes polling.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cov05_hidden_window_pauses_update_check_and_visible_resumes_it() {
+        struct UpdateCheckSpyBackend {
+            checks: Arc<AtomicUsize>,
+            checked_notify: Arc<Notify>,
+        }
+
+        impl CoreBackend for UpdateCheckSpyBackend {
+            fn execute<'life0, 'async_trait>(
+                &'life0 self,
+                cmd: CoreCommand,
+                _events: mpsc::Sender<CoreEvent>,
+                _cancel: CancellationToken,
+            ) -> ExecFuture<'async_trait>
+            where
+                'life0: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if matches!(cmd, CoreCommand::CheckForUpdates { .. }) {
+                        self.checks.fetch_add(1, Ordering::AcqRel);
+                        self.checked_notify.notify_one();
+                    }
+                    Ok(())
+                })
+            }
+            fn profile(&self) -> PlatformProfile {
+                PlatformProfile::default()
+            }
+            fn config(&self) -> AppConfig {
+                AppConfig::default()
+            }
+            fn paths(&self) -> StandardPaths {
+                StandardPaths::for_home(
+                    std::env::temp_dir().join("clustivo-gui-test-visibility-pause"),
+                )
+            }
+        }
+
+        let checks = Arc::new(AtomicUsize::new(0));
+        let checked_notify = Arc::new(Notify::new());
+        let backend: Arc<dyn CoreBackend> = Arc::new(UpdateCheckSpyBackend {
+            checks: Arc::clone(&checks),
+            checked_notify: Arc::clone(&checked_notify),
+        });
+        let (mut state, _ui_rx) = make_test_harness(tokio::runtime::Handle::current(), backend);
+        state.gui.config.update_settings.auto_check = true;
+        // Simulate an already-overdue 12h periodic check so a visible poll would fire immediately.
+        state.gui.last_periodic_update_check_instant =
+            Instant::now().checked_sub(Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS + 60));
+        if state.gui.last_periodic_update_check_instant.is_none() {
+            // Monotonic clock started <12h ago (e.g. fresh container): force zero remaining by
+            // verifying early return while hidden and non-false poll return when visible.
+            state.gui.last_periodic_update_check_instant = Some(Instant::now());
+        }
+
+        let mut tx = rune::Tx::default();
+        crate::host::apply_visibility_transition(&mut state.visible, &state.gui, false, &mut tx);
+        assert!(!state.visible);
+
+        // While hidden, poll_app_state must short-circuit and spawn zero update checks.
+        let hidden_changed = crate::host::poll_app_state(&mut state, 0.0, &mut tx);
+        assert!(
+            !hidden_changed,
+            "hidden window poll must pause background update checks and return false"
+        );
+        assert_eq!(
+            checks.load(Ordering::Acquire),
+            0,
+            "CheckForUpdates must NOT fire while window is hidden"
+        );
+
+        // Re-showing the window re-arms WAKE_UPDATE_CHECK and allows polling to resume.
+        crate::host::apply_visibility_transition(&mut state.visible, &state.gui, true, &mut tx);
+        assert!(state.visible);
+
+        let overdue =
+            Instant::now().checked_sub(Duration::from_secs(UPDATE_CHECK_INTERVAL_SECS + 60));
+        if let Some(past) = overdue {
+            state.gui.last_periodic_update_check_instant = Some(past);
+            let visible_changed = crate::host::poll_app_state(&mut state, 0.0, &mut tx);
+            assert!(
+                visible_changed,
+                "overdue update check must run once window becomes visible"
+            );
+            tokio::time::timeout(Duration::from_secs(3), checked_notify.notified())
+                .await
+                .expect("CheckForUpdates must execute once window is visible");
+            assert_eq!(checks.load(Ordering::Acquire), 1);
+        } else {
+            // Even on fresh-boot runners with <12h uptime, visible poll runs normally (not blocked).
+            let _ = crate::host::poll_app_state(&mut state, 0.0, &mut tx);
+            assert_eq!(checks.load(Ordering::Acquire), 0);
+        }
     }
 
     /// CONC-22: `CloseTerminalTab` and `StopLogStream` immediately cancel their matching

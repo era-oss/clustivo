@@ -241,7 +241,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         if let Some(dev_info) = local_dev {
             badges = badges.child(status_pill(
-                &format!("⚡ {}", dev_info.badge_label),
+                &format!(
+                    "⚡ {} · {}",
+                    tr(lang, "catalog.local_dev_badge"),
+                    dev_info.badge_label
+                ),
                 theme.k8s.running,
                 theme,
             ));
@@ -268,18 +272,22 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             .min_w(0.0)
             .center_y()
             .child(
-                Button::new(if is_active { "Open (Active)" } else { "Open" })
-                    .variant(if is_active {
-                        ButtonVariant::Submit
-                    } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::SelectCluster(cid_open.clone()));
-                        dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
-                    })
-                    .build(k),
+                Button::new(if is_active {
+                    tr(lang, "catalog.open_active")
+                } else {
+                    tr(lang, "catalog.open")
+                })
+                .variant(if is_active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectCluster(cid_open.clone()));
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
+                })
+                .build(k),
             );
 
         if needs_signin {
@@ -315,22 +323,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         actions = actions
             .child(
-                Button::new(if is_pinned { "Unpin" } else { "Pin" })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::TogglePinHotbar(cid_pin.clone()));
-                    })
-                    .build(k),
+                Button::new(if is_pinned {
+                    tr(lang, "catalog.unpin")
+                } else {
+                    tr(lang, "catalog.pin")
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::TogglePinHotbar(cid_pin.clone()));
+                })
+                .build(k),
             )
             .child(
-                Button::new(if is_ro { "Unlock RW" } else { "Lock RO" })
-                    .variant(ButtonVariant::Ghost)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ToggleClusterReadOnly(cid_ro.clone()));
-                    })
-                    .build(k),
+                Button::new(if is_ro {
+                    tr(lang, "catalog.unlock_rw")
+                } else {
+                    tr(lang, "catalog.lock_ro")
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleClusterReadOnly(cid_ro.clone()));
+                })
+                .build(k),
             );
 
         let card = card_shell(theme)
@@ -409,6 +425,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .font(theme.ty_section)
                         .color(k.c.text_base),
                 )
+                .child(chip_pill(tr(lang, "nav.projects"), theme))
                 .child(chip_pill("Zero CRDs • Local SQLite", theme))
                 .child(spacer()),
         )

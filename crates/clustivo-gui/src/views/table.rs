@@ -58,7 +58,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     // Filter DSL bar + Autocomplete + `:all` + JSONPath + Error Zoom
     let filter_input = TextInput::new(&gui.widgets.filter_edit)
         .placeholder(tr(lang, "shell.filter_placeholder"))
-        .label("Property Filter DSL")
+        .label(tr(lang, "table.filter_dsl_label"))
         .invalid(gui.filter_error.is_some())
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.filter_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
@@ -70,7 +70,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .grow(1.0)
         .min_w(160.0);
 
-    let suggest_btn = Button::new("Suggest ▾")
+    let suggest_btn = Button::new(tr(lang, "table.suggest"))
         .variant(if gui.filter_suggest_open {
             ButtonVariant::Submit
         } else {
@@ -135,7 +135,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     .build(k)
     .key("table-error-zoom-btn");
 
-    let autofit_btn = Button::new("Auto-Fit")
+    let autofit_btn = Button::new(tr(lang, "table.auto_fit"))
         .variant(ButtonVariant::Ghost)
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -197,7 +197,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     if !gui.persisted_column_widths.is_empty() {
         filter_bar = filter_bar.child(
-            Button::new("Reset Cols")
+            Button::new(tr(lang, "table.reset_cols"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -210,7 +210,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     if !gui.filter_query.is_empty() {
         filter_bar = filter_bar.child(
-            Button::new("Clear")
+            Button::new(tr(lang, "table.clear"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -363,7 +363,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .fill(k.c.layer_02)
             .border(1.0, k.c.border_base)
             .child(
-                text("Suggestions:")
+                text(tr(lang, "table.suggestions"))
                     .font(theme.ty_overline)
                     .color(k.c.text_muted),
             );
@@ -432,7 +432,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             );
         }
         sweep_bar = sweep_bar.child(
-            text("Exclude:")
+            text(tr(lang, "table.exclude"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -499,7 +499,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     .child(chip_pill("RFC 9535 JSONPath", theme))
                     .child(jp_input)
                     .child(
-                        Button::new("Run")
+                        Button::new(tr(lang, "table.run"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -509,7 +509,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .build(k),
                     )
                     .child(
-                        Button::new("Export CSV")
+                        Button::new(tr(lang, "table.export_csv"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .disabled(gui.jsonpath_bar.result.is_none())
@@ -519,7 +519,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                             .build(k),
                     )
                     .child(
-                        Button::new("Export JSON")
+                        Button::new(tr(lang, "table.export_json"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .disabled(gui.jsonpath_bar.result.is_none())
@@ -929,11 +929,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     );
             }
             "Service" => {
-                table = table.column(
-                    TableColumn::new("svc_endpoints", "Endpoints")
-                        .width(126.0)
-                        .min(96.0),
-                );
+                table = table
+                    .column(
+                        TableColumn::new("ip", tr(lang, "col.ip"))
+                            .width(116.0)
+                            .min(84.0),
+                    )
+                    .column(
+                        TableColumn::new("svc_endpoints", "Endpoints")
+                            .width(126.0)
+                            .min(96.0),
+                    );
             }
             _ => {}
         }
@@ -954,7 +960,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             table = table.column(
                 TableColumn::new(col_id, format!("lbl:{lbl_key}"))
                     .width(116.0)
-                    .min(78.0),
+                    .min(78.0)
+                    .sortable(),
             );
         }
     }
@@ -1071,6 +1078,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                     } else {
                         Cell::el(pill)
                     }
+                }
+                "ip" => {
+                    let ip_val = rec
+                        .pod_ip
+                        .as_deref()
+                        .or_else(|| rec.extra_columns.get("clusterIP").map(String::as_str))
+                        .or_else(|| rec.extra_columns.get("ip").map(String::as_str))
+                        .unwrap_or("—");
+                    Cell::text(ip_val.to_owned()).mono()
                 }
                 "svc_endpoints" => {
                     let is_zero = rec.ready_ratio.is_some_and(|(r, _)| r == 0)
@@ -1621,7 +1637,7 @@ fn render_operators_microview_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> O
                 r_el = r_el.child(chip_pill(&format!("{col_lbl}: {col_val}"), theme));
             }
             r_el = r_el.child(spacer()).child(
-                Button::new("Inspect")
+                Button::new(tr(lang, "table.inspect"))
                     .variant(ButtonVariant::Ghost)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {

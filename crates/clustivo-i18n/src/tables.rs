@@ -363,6 +363,7 @@ define_i18n_catalog! {
     TopologyEgo2Hop => ("topology.ego_2hop", "2-Hop Ego", "Vùng 2 bước"),
     TopologyBlastRadius => ("topology.blast_radius", "Blast Radius", "Phạm Vi Ảnh Hưởng"),
     TopologyExportPng => ("topology.export_png", "Export PNG", "Xuất PNG"),
+    TopologyExportSvg => ("topology.export_svg", "Export SVG", "Xuất SVG"),
     TopologyExportPdf => ("topology.export_pdf", "Export PDF", "Xuất PDF"),
 
     HeatmapTitle => ("heatmap.title", "Pod & Node Tile Heatmap", "Bản Đồ Nhiệt Pod & Node"),
@@ -949,6 +950,85 @@ define_i18n_catalog! {
     EnumSshVsCodeRemote => ("enum.ssh.vscode_remote", "VS Code Remote-SSH", "VS Code Remote-SSH"),
     EnumSshCoder => ("enum.ssh.coder", "Coder", "Coder"),
     EnumTimeAgo => ("enum.time.ago", "{age} ago", "{age} trước"),
+
+    // Shell, Inspector, Table, PromQL & Catalog localization parity (XPLAT-12)
+    ShellOverviewInsights => (
+        "shell.overview_insights",
+        "Overview & Insights",
+        "Tổng Quan & Phân Tích"
+    ),
+    ShellWhatsNewUpdate => (
+        "shell.whats_new_update",
+        "What's New & Update",
+        "Tính Năng Mới & Cập Nhật"
+    ),
+    ShellOpenSignInPage => (
+        "shell.open_sign_in_page",
+        "Open Sign-In Page",
+        "Mở Trang Đăng Nhập"
+    ),
+    ShellSplitPaneLabel => ("shell.split_pane_label", "Split Pane:", "Khung Chia Đôi:"),
+    ShellResourceKindsFlyout => (
+        "shell.resource_kinds_flyout",
+        "Resource Kinds Flyout",
+        "Danh Sách Loại Tài Nguyên"
+    ),
+    ShellFilterNamespacesPlaceholder => (
+        "shell.filter_namespaces_placeholder",
+        "Filter namespaces…",
+        "Lọc namespace…"
+    ),
+    ShellSelectNamespace => ("shell.select_namespace", "Select Namespace", "Chọn Namespace"),
+    ShellPrevNamespace => (
+        "shell.prev_namespace",
+        "⇄ Previous Namespace (-)",
+        "⇄ Namespace Trước (-)"
+    ),
+    InspectorBack => ("inspector.back", "Back", "Quay Lại"),
+    InspectorTlsExpiry => (
+        "inspector.tls_expiry",
+        "TLS Certificate Expiry",
+        "Hạn Chứng Chỉ TLS"
+    ),
+    InspectorInspectTlsCerts => (
+        "inspector.inspect_tls_certs",
+        "Inspect TLS Certs",
+        "Kiểm Tra Chứng Chỉ TLS"
+    ),
+    InspectorDerivedPodHealth => (
+        "inspector.derived_pod_health",
+        "Derived Child Pod Health",
+        "Tình Trạng Pod Con Suy Diễn"
+    ),
+    InspectorMetadata => ("inspector.metadata", "Metadata", "Siêu Dữ Liệu"),
+    InspectorFindInYamlPlaceholder => (
+        "inspector.find_in_yaml_placeholder",
+        "Find in YAML…",
+        "Tìm trong YAML…"
+    ),
+    TableFilterDslLabel => (
+        "table.filter_dsl_label",
+        "Property Filter DSL",
+        "Bộ Lọc Thuộc Tính DSL"
+    ),
+    TableAutoFit => ("table.auto_fit", "Auto-Fit", "Tự Căn Cột"),
+    TableResetCols => ("table.reset_cols", "Reset Cols", "Đặt Lại Cột"),
+    TableClear => ("table.clear", "Clear", "Xóa Lọc"),
+    TableExportCsv => ("table.export_csv", "Export CSV", "Xuất CSV"),
+    TableExportJson => ("table.export_json", "Export JSON", "Xuất JSON"),
+    TableInspect => ("table.inspect", "Inspect", "Kiểm Tra"),
+    TableSuggest => ("table.suggest", "Suggest ▾", "Gợi Ý ▾"),
+    TableSuggestions => ("table.suggestions", "Suggestions:", "Gợi Ý:"),
+    TableExclude => ("table.exclude", "Exclude:", "Loại Trừ:"),
+    TableRun => ("table.run", "Run", "Chạy"),
+    PromQlChartView => ("promql.chart_view", "Chart View", "Chế Độ Biểu Đồ"),
+    PromQlRefreshAlerts => ("promql.refresh_alerts", "Refresh Alerts", "Làm Mới Cảnh Báo"),
+    CatalogOpen => ("catalog.open", "Open", "Mở"),
+    CatalogOpenActive => ("catalog.open_active", "Open (Active)", "Mở (Đang Chọn)"),
+    CatalogPin => ("catalog.pin", "Pin", "Ghim"),
+    CatalogUnpin => ("catalog.unpin", "Unpin", "Bỏ Ghim"),
+    CatalogLockRo => ("catalog.lock_ro", "Lock RO", "Khóa Chỉ Đọc"),
+    CatalogUnlockRw => ("catalog.unlock_rw", "Unlock RW", "Mở Ghi"),
 }
 
 /// Looks up a static localized string by key.

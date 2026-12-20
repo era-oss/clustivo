@@ -964,6 +964,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .center_y()
                         .child(
                             Button::new(tr(lang, "update.download_btn"))
+                                .help(tr(lang, "update.download_and_restart_btn"))
                                 .variant(ButtonVariant::Submit)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1111,7 +1112,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             .key("update-modal-confirm-restart-btn"),
                     )
                     .child(
-                        Button::new(tr(lang, "action.cancel"))
+                        Button::new(tr(lang, "update.cancel_btn"))
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {

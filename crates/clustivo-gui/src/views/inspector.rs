@@ -23,7 +23,8 @@ use crate::host::GuiHost;
 use crate::state::{
     ConfirmActionKind, DiffSubMode, GuiAction, InspectorTab, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
     MinimizedDrawerTab, RbacPerm, StructuredResourceForm, effective_status_label,
-    expand_external_link_template, extract_node_taints, extract_yaml_cross_refs,
+    expand_external_link_template_with_context, extract_node_taints, extract_pod_containers,
+    extract_yaml_cross_refs,
 };
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, kv_row,
@@ -64,7 +65,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let mut header_controls = row().gap(4.0).center_y().shrink();
     if !gui.inspector.back_stack.is_empty() {
         header_controls = header_controls.child(
-            Button::new("Back")
+            Button::new(tr(lang, "inspector.back"))
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -504,14 +505,14 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                     .shrink()
                     .center_y()
                     .child(
-                        text("TLS Certificate Expiry")
+                        text(tr(lang, "inspector.tls_expiry"))
                             .font(theme.ty_section)
                             .color(k.c.text_base)
                             .grow(1.0)
                             .min_w(0.0),
                     )
                     .child(
-                        Button::new("Inspect TLS Certs")
+                        Button::new(tr(lang, "inspector.inspect_tls_certs"))
                             .variant(ButtonVariant::Outline)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -556,7 +557,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         content = content.child(collapsible_inspector_card(
             ctx,
             "derived_pods",
-            "Derived Child Pod Health",
+            tr(lang, "inspector.derived_pod_health"),
             pod_body,
         ));
     }
@@ -593,7 +594,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
             meta_body = meta_body.child(copyable_kv_row(ctx, "Node", node, false));
         }
         if let Some(ip) = &rec.pod_ip {
-            meta_body = meta_body.child(copyable_kv_row(ctx, "Pod IP", ip, false));
+            meta_body = meta_body.child(copyable_kv_row(ctx, tr(lang, "col.ip"), ip, false));
         }
         if let Some(cpu) = rec.cpu_usage_m {
             meta_body = meta_body.child(kv_row("CPU Usage", &format_millicores(lang, cpu), theme));
@@ -634,10 +635,16 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         }
     }
     content = content.child(collapsible_inspector_card(
-        ctx, "metadata", "Metadata", meta_body,
+        ctx,
+        "metadata",
+        tr(lang, "inspector.metadata"),
+        meta_body,
     ));
 
     // External Tracing & Log Platform Deep Links (`F-07.4`)
+    let primary_container = extract_pod_containers(record, gui.inspector.raw_json.as_ref())
+        .into_iter()
+        .next();
     let links: Vec<ExternalLinkTemplate> = if !gui.config.external_links.is_empty() {
         gui.config.external_links.clone()
     } else {
@@ -658,7 +665,13 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     };
     let mut links_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
     for tpl in links {
-        let expanded = expand_external_link_template(&tpl, key);
+        let expanded = expand_external_link_template_with_context(
+            &tpl,
+            key,
+            primary_container.as_deref(),
+            None,
+            None,
+        );
         links_row = links_row.child(
             Button::new(format!("↗ {}", tpl.name))
                 .variant(ButtonVariant::Outline)
@@ -1399,8 +1412,8 @@ fn render_yaml<S: GuiHost>(
                 .count()
         };
         let find_input = TextInput::new(&gui.widgets.yaml_find_edit)
-            .placeholder("Find in YAML…")
-            .label("Find in YAML")
+            .placeholder(tr(lang, "inspector.find_in_yaml_placeholder"))
+            .label(tr(lang, "inspector.find_in_yaml_placeholder"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.yaml_find_edit)
             .on_change(move |s: &mut S, tx: &mut Tx| {
                 let q = s.gui().widgets.yaml_find_edit.text.clone();
@@ -3248,7 +3261,7 @@ fn render_actions<S: GuiHost>(
         if dd.open {
             let grace_in = TextInput::new(&gui.widgets.drain_grace_edit)
                 .placeholder("30")
-                .label("Grace period (s)")
+                .label(tr(lang, "node.drain_grace_period"))
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.drain_grace_edit)
                 .build(k)
                 .w(68.0);
@@ -3263,9 +3276,9 @@ fn render_actions<S: GuiHost>(
                         .center_y()
                         .child(
                             Button::new(if dd.ignore_daemonsets {
-                                "✓ Ignore DaemonSets"
+                                format!("✓ {}", tr(lang, "node.drain_ignore_daemonsets"))
                             } else {
-                                "Ignore DaemonSets"
+                                tr(lang, "node.drain_ignore_daemonsets").to_owned()
                             })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
@@ -3276,9 +3289,9 @@ fn render_actions<S: GuiHost>(
                         )
                         .child(
                             Button::new(if dd.delete_emptydir_data {
-                                "✓ Delete emptyDir"
+                                format!("✓ {}", tr(lang, "node.drain_delete_emptydir"))
                             } else {
-                                "Delete emptyDir"
+                                tr(lang, "node.drain_delete_emptydir").to_owned()
                             })
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
@@ -3287,7 +3300,11 @@ fn render_actions<S: GuiHost>(
                             })
                             .build(k),
                         )
-                        .child(text("Grace(s):").font(k.ty.small).color(k.c.text_muted))
+                        .child(
+                            text(format!("{}:", tr(lang, "node.drain_grace_period")))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
                         .child(grace_in),
                 )
                 .child(
@@ -3413,7 +3430,7 @@ fn render_actions<S: GuiHost>(
         let mut tl_card = card_shell(theme)
             .key("inspector-node-taints-labels-card")
             .child(
-                text("Node Labels & Taints Editor")
+                text(tr(lang, "node.taints_labels"))
                     .font(theme.ty_section)
                     .color(k.c.text_base),
             )
@@ -3511,9 +3528,18 @@ fn render_actions<S: GuiHost>(
 
     // PVC Safe Resize Dialog (`F-05.2`)
     if key.kind.kind == "PersistentVolumeClaim" {
+        let current_cap = gui
+            .find_record(key)
+            .and_then(|r| {
+                r.extra_columns
+                    .get("capacity")
+                    .or_else(|| r.extra_columns.get("storage"))
+                    .cloned()
+            })
+            .unwrap_or_else(|| "—".to_owned());
         let size_in = TextInput::new(&gui.widgets.pvc_resize_edit)
             .placeholder("50Gi")
-            .label("New PVC size")
+            .label(tr(lang, "pvc.new_size"))
             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.pvc_resize_edit)
             .build(k)
             .w(110.0);
@@ -3525,6 +3551,11 @@ fn render_actions<S: GuiHost>(
                         .font(theme.ty_section)
                         .color(k.c.text_base),
                 )
+                .child(kv_row(
+                    tr(lang, "pvc.current_capacity"),
+                    &current_cap,
+                    theme,
+                ))
                 .child(
                     row()
                         .w_full()
@@ -3533,6 +3564,11 @@ fn render_actions<S: GuiHost>(
                         .shrink()
                         .min_w(0.0)
                         .center_y()
+                        .child(
+                            text(tr(lang, "pvc.new_size"))
+                                .font(k.ty.small)
+                                .color(k.c.text_muted),
+                        )
                         .child(size_in)
                         .child(
                             Button::new(tr(lang, "pvc.resize"))

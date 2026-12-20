@@ -217,17 +217,51 @@ pub fn extract_pod_containers(
     names
 }
 
+/// Percent-encodes a single URL query/path component according to RFC 3986 unreserved characters
+/// so cluster/namespace/pod/container names containing spaces or delimiters stay valid (`F-07.4`).
+fn percent_encode_url_component(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Expands an [`ExternalLinkTemplate`] with optional container and explicit time window (`F-07.4`),
+/// URL-encoding every substituted placeholder value.
+#[must_use]
+pub fn expand_external_link_template_with_context(
+    tpl: &ExternalLinkTemplate,
+    key: &ObjectKey,
+    container: Option<&str>,
+    from: Option<&str>,
+    to: Option<&str>,
+) -> String {
+    let ns = key.namespace.as_deref().unwrap_or("default");
+    let container_val = container.unwrap_or(&key.name);
+    let from_val = from.unwrap_or("now-1h");
+    let to_val = to.unwrap_or("now");
+    tpl.url_template
+        .replace(
+            "{cluster}",
+            &percent_encode_url_component(&key.cluster_id.0),
+        )
+        .replace("{namespace}", &percent_encode_url_component(ns))
+        .replace("{pod}", &percent_encode_url_component(&key.name))
+        .replace("{workload}", &percent_encode_url_component(&key.name))
+        .replace("{container}", &percent_encode_url_component(container_val))
+        .replace("{from}", &percent_encode_url_component(from_val))
+        .replace("{to}", &percent_encode_url_component(to_val))
+}
+
 /// Expands an [`ExternalLinkTemplate`] for a specific Kubernetes resource (`F-07.4`).
 #[must_use]
 pub fn expand_external_link_template(tpl: &ExternalLinkTemplate, key: &ObjectKey) -> String {
-    let ns = key.namespace.as_deref().unwrap_or("default");
-    tpl.url_template
-        .replace("{cluster}", &key.cluster_id.0)
-        .replace("{namespace}", ns)
-        .replace("{pod}", &key.name)
-        .replace("{workload}", &key.name)
-        .replace("{from}", "now-1h")
-        .replace("{to}", "now")
+    expand_external_link_template_with_context(tpl, key, None, None, None)
 }
 
 /// Splits a Property Filter DSL query into removable display tokens (`F-03.2`).
@@ -595,6 +629,191 @@ pub fn export_topology_svg(graph: &clustivo_types::TopologyGraph) -> String {
 
     svg.push_str("</svg>\n");
     svg
+}
+
+/// Escapes a string literal for PDF Type1 Helvetica text operators (`( ... ) Tj`).
+fn pdf_escape_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '(' => out.push_str("\\("),
+            ')' => out.push_str("\\)"),
+            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
+}
+
+/// Renders a self-contained pure-Rust vector PDF 1.4 document (`%PDF-1.4`..`%%EOF`) containing
+/// the title banner, group frames, directional edges, and health-colored resource cards of a
+/// [`clustivo_types::TopologyGraph`] (`F-11.4`, `XPLAT-12`).
+#[must_use]
+pub fn export_topology_pdf(graph: &clustivo_types::TopologyGraph) -> Vec<u8> {
+    let header_h = 48.0_f32;
+    let mut max_x = 960.0_f32;
+    let mut max_y = 540.0_f32;
+    for n in &graph.nodes {
+        max_x = max_x.max(n.x + n.w.max(176.0) + 48.0);
+        max_y = max_y.max(n.y + n.h.max(62.0) + 48.0);
+    }
+    for g in &graph.groups {
+        max_x = max_x.max(g.x + g.w + 32.0);
+        max_y = max_y.max(g.y + g.h + 32.0);
+    }
+    let page_w = max_x.ceil().clamp(612.0, 4096.0);
+    let page_h = (max_y + header_h).ceil().clamp(400.0, 4096.0);
+    let pdf_y = |svg_y: f32| (page_h - header_h - svg_y).max(0.0);
+
+    let mut stream = String::with_capacity(4096);
+    // Dark canvas background
+    stream.push_str(&format!(
+        "0.051 0.067 0.090 rg\n0 0 {page_w:.1} {page_h:.1} re f\n"
+    ));
+
+    // Title header
+    let title = pdf_escape_text(&format!(
+        "Clustivo Resource Topology Map ({} nodes, {} edges)",
+        graph.nodes.len(),
+        graph.edges.len()
+    ));
+    stream.push_str(&format!(
+        "BT /F1 14 Tf 0.902 0.929 0.953 rg\n24.0 {:.1} Td ({title}) Tj ET\n",
+        page_h - 30.0
+    ));
+
+    // Group containers
+    for g in &graph.groups {
+        let rect_y = (page_h - header_h - (g.y + g.h)).max(4.0);
+        let label = pdf_escape_text(&format!("{} ({})", g.title, g.kind));
+        stream.push_str(&format!(
+            "0.086 0.106 0.133 rg 0.188 0.212 0.239 RG 1 w\n\
+             {:.1} {rect_y:.1} {:.1} {:.1} re B\n\
+             BT /F1 9 Tf 0.545 0.580 0.620 rg\n\
+             {:.1} {:.1} Td ({label}) Tj ET\n",
+            g.x,
+            g.w,
+            g.h,
+            g.x + 10.0,
+            pdf_y(g.y + 15.0)
+        ));
+    }
+
+    // Node bounding map for edges
+    let pos: std::collections::HashMap<&str, (f32, f32, f32, f32)> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), (n.x, n.y, n.w.max(176.0), n.h.max(62.0))))
+        .collect();
+
+    // Directed edges + arrowhead wings
+    for e in &graph.edges {
+        let (Some(&(fx, fy, fw, fh)), Some(&(tx, ty, tw, _th))) =
+            (pos.get(e.from.as_str()), pos.get(e.to.as_str()))
+        else {
+            continue;
+        };
+        let (r, g, b) = match e.relation {
+            clustivo_types::TopologyRelationKind::Owner => (0.345, 0.651, 1.000),
+            clustivo_types::TopologyRelationKind::Route => (0.247, 0.725, 0.314),
+            clustivo_types::TopologyRelationKind::Selector => (0.824, 0.600, 0.133),
+            clustivo_types::TopologyRelationKind::Mount => (0.639, 0.443, 0.969),
+            clustivo_types::TopologyRelationKind::Rbac => (0.973, 0.3176, 0.286),
+            clustivo_types::TopologyRelationKind::NetPol => (0.224, 0.773, 0.812),
+            clustivo_types::TopologyRelationKind::Bridged => (0.941, 0.965, 0.988),
+        };
+        let x1 = fx + fw * 0.5;
+        let y1 = pdf_y(fy + fh);
+        let x2 = tx + tw * 0.5;
+        let y2 = pdf_y(ty);
+        let dx = x2 - x1;
+        let dy = y2 - y1;
+        let len = (dx * dx + dy * dy).sqrt().max(0.001);
+        let ux = dx / len;
+        let uy = dy / len;
+        let ax = x2 - ux * 6.0 - uy * 3.0;
+        let ay = y2 - uy * 6.0 + ux * 3.0;
+        let bx = x2 - ux * 6.0 + uy * 3.0;
+        let by = y2 - uy * 6.0 - ux * 3.0;
+        stream.push_str(&format!(
+            "{r:.3} {g:.3} {b:.3} RG 1.4 w\n\
+             {x1:.1} {y1:.1} m {x2:.1} {y2:.1} l S\n\
+             {ax:.1} {ay:.1} m {x2:.1} {y2:.1} l {bx:.1} {by:.1} l S\n"
+        ));
+    }
+
+    // Resource node cards
+    for n in &graph.nodes {
+        let nw = n.w.max(176.0);
+        let nh = n.h.max(62.0);
+        let (br, bg, bb) = match n.health {
+            clustivo_types::HealthLevel::Healthy => (0.247, 0.725, 0.314),
+            clustivo_types::HealthLevel::Warning | clustivo_types::HealthLevel::Pending => {
+                (0.824, 0.600, 0.133)
+            }
+            clustivo_types::HealthLevel::Error => (0.973, 0.3176, 0.286),
+            clustivo_types::HealthLevel::Unknown => (0.431, 0.463, 0.506),
+        };
+        let rect_y = (page_h - header_h - (n.y + nh)).max(4.0);
+        let kind_txt = pdf_escape_text(&n.key.kind.kind);
+        let name_txt = pdf_escape_text(&n.key.name);
+        stream.push_str(&format!(
+            "0.110 0.129 0.157 rg {br:.3} {bg:.3} {bb:.3} RG 1.5 w\n\
+             {:.1} {rect_y:.1} {nw:.1} {nh:.1} re B\n\
+             BT /F1 9 Tf {br:.3} {bg:.3} {bb:.3} rg\n\
+             {:.1} {:.1} Td ({kind_txt}) Tj ET\n\
+             BT /F2 11 Tf 0.902 0.929 0.953 rg\n\
+             {:.1} {:.1} Td ({name_txt}) Tj ET\n",
+            n.x,
+            n.x + 10.0,
+            pdf_y(n.y + 18.0),
+            n.x + 10.0,
+            pdf_y(n.y + 38.0)
+        ));
+        if let Some(ns) = &n.key.namespace
+            && !ns.is_empty()
+        {
+            let ns_txt = pdf_escape_text(ns);
+            stream.push_str(&format!(
+                "BT /F2 8 Tf 0.545 0.580 0.620 rg\n{:.1} {:.1} Td ({ns_txt}) Tj ET\n",
+                n.x + 10.0,
+                pdf_y(n.y + 52.0)
+            ));
+        }
+    }
+
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_owned(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {page_w:.1} {page_h:.1}] /Resources << /Font << /F1 4 0 R /F2 5 0 R >> >> /Contents 6 0 R >>"
+        ),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>".to_owned(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+        format!("<< /Length {} >>\nstream\n{stream}endstream", stream.len()),
+    ];
+
+    let mut pdf = Vec::with_capacity(stream.len() + 1024);
+    pdf.extend_from_slice(b"%PDF-1.4\n");
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (idx, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        let obj_num = idx + 1;
+        pdf.extend_from_slice(format!("{obj_num} 0 obj\n{body}\nendobj\n").as_bytes());
+    }
+
+    let xref_offset = pdf.len();
+    let count = objects.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {count}\n0000000000 65535 f \n").as_bytes());
+    for off in offsets {
+        pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {count} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+            .as_bytes(),
+    );
+    pdf
 }
 
 /// Rasterizes a [`clustivo_types::TopologyGraph`] into real RGBA PNG bytes (`\x89PNG\r\n\x1a\n`)

@@ -84,7 +84,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .gap(12.0)
         .child(view_header(
             tr(lang, "timeline.title"),
-            tr(lang, "snapshots.title"),
+            tr(lang, "nav.snapshots"),
             Some(tabs),
             theme,
         ));

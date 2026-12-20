@@ -346,7 +346,7 @@ fn render_update_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
                         .min_w(140.0),
                     )
                     .child(
-                        Button::new("What's New & Update")
+                        Button::new(tr(lang, "shell.whats_new_update"))
                             .variant(ButtonVariant::Submit)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -605,7 +605,7 @@ fn render_sign_in_banner<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option<El> {
 
     if let Some(url) = hint.url {
         bar = bar.child(
-            Button::new("Open Sign-In Page")
+            Button::new(tr(lang, "shell.open_sign_in_page"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -780,7 +780,7 @@ fn render_split_secondary_header<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .center_y()
         .fill(k.c.layer_01)
         .child(
-            text("Split Pane:")
+            text(tr(ctx.lang, "shell.split_pane_label"))
                 .font(theme.ty_overline)
                 .color(k.c.text_muted),
         );
@@ -845,6 +845,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
             Button::new("»")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
+                .help(tr(lang, "shell.icon_rail"))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
                 })
@@ -893,7 +894,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
         col()
             .key("icon-rail-kinds-flyout-btn")
             .role("button")
-            .label("Resource Kinds Flyout")
+            .label(tr(lang, "shell.resource_kinds_flyout"))
             .w(50.0)
             .py(6.0)
             .center()
@@ -1334,8 +1335,8 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
     let dispatch = ctx.dispatch;
 
     let search = TextInput::new(&gui.widgets.ns_picker_edit)
-        .placeholder("Filter namespaces…")
-        .label("Namespace filter")
+        .placeholder(tr(lang, "shell.filter_namespaces_placeholder"))
+        .label(tr(lang, "shell.select_namespace"))
         .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ns_picker_edit)
         .on_change(move |s: &mut S, tx: &mut Tx| {
             let val = s.gui().widgets.ns_picker_edit.text.clone();
@@ -1367,7 +1368,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                 .build(k),
         )
         .child(
-            Button::new("⇄ Previous Namespace (-)")
+            Button::new(tr(lang, "shell.prev_namespace"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1418,7 +1419,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
                     .w_full()
                     .center_y()
                     .child(
-                        text("Select Namespace")
+                        text(tr(lang, "shell.select_namespace"))
                             .font(theme.ty_section)
                             .color(k.c.text_base)
                             .grow(1.0)
@@ -1706,6 +1707,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             Button::new("«")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .help(tr(lang, "shell.toggle_sidebar"))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::ToggleSidebarIconRail);
                 })
@@ -1723,7 +1725,10 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(persona_bar);
 
     // Overview & Intelligence views ordered by Developer vs Operator persona (`F-02.5`)
-    nav = nav.child(sidebar_group_header("OVERVIEW & INSIGHTS", theme));
+    nav = nav.child(sidebar_group_header(
+        &tr(lang, "shell.overview_insights").to_uppercase(),
+        theme,
+    ));
     let insight_views: Vec<(ActiveView, &str)> = if is_dev_persona {
         vec![
             (ActiveView::Pulse, tr(lang, "nav.pulse")),
@@ -1816,9 +1821,10 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             });
             let rk_cloned = (*rk).clone();
             let badge = (count > 0).then(|| count.to_string());
+            let kind_label = localized_kind_nav_label(lang, rk);
             group_col = group_col.child(sidebar_nav_item(
                 &format!("nav-kind-{}-{}", rk.group, rk.plural),
-                &rk.kind,
+                kind_label,
                 badge,
                 active,
                 has_tab,
@@ -2364,4 +2370,18 @@ fn render_status_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         );
 
     bar
+}
+
+/// Maps well-known Kubernetes resource kinds to their localized sidebar navigation labels.
+fn localized_kind_nav_label(lang: Language, rk: &ResourceKindRef) -> &str {
+    match rk.kind.as_str() {
+        "Pod" => tr(lang, "nav.pods"),
+        "Deployment" => tr(lang, "nav.deployments"),
+        "StatefulSet" => tr(lang, "nav.statefulsets"),
+        "DaemonSet" => tr(lang, "nav.daemonsets"),
+        "Job" => tr(lang, "nav.jobs"),
+        "Service" => tr(lang, "nav.services"),
+        "Ingress" => tr(lang, "nav.ingresses"),
+        _ => &rk.kind,
+    }
 }

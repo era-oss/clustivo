@@ -432,13 +432,19 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let mut proxy_list = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
     for p in &gui.config.network_profiles {
+        let transport_label = match &p.transport {
+            clustivo_types::NetworkTransport::Direct => tr(lang, "network.direct"),
+            clustivo_types::NetworkTransport::HttpProxy { .. } => tr(lang, "network.http_proxy"),
+            clustivo_types::NetworkTransport::Socks5 { .. } => tr(lang, "network.socks5"),
+            clustivo_types::NetworkTransport::SshBastion { .. } => tr(lang, "network.ssh_bastion"),
+        };
         let secret_tag = if p.keychain_secret_ref.is_some() {
             " · keychain"
         } else {
             ""
         };
         proxy_list = proxy_list.child(chip_pill(
-            &format!("{} [{}]{secret_tag}", p.name, p.id),
+            &format!("{} ({transport_label}) [{}]{secret_tag}", p.name, p.id),
             theme,
         ));
     }
@@ -1100,9 +1106,30 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let dispatch = ctx.dispatch;
 
     let mut plugins_card = card_shell(theme).gap(6.0).child(
-        text(tr(lang, "plugins.title"))
-            .font(theme.ty_section)
-            .color(k.c.text_base),
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text(tr(lang, "plugins.title"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .grow(1.0)
+                    .min_w(120.0),
+            )
+            .child(
+                Button::new(tr(lang, "plugins.reload"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ReloadPlugins);
+                    })
+                    .build(k)
+                    .key("settings-reload-plugins-btn"),
+            ),
     );
     for p in &gui.plugin_defs {
         let pid = p.id.clone();
@@ -1139,6 +1166,14 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             text(tr(lang, "presets.title"))
                 .font(theme.ty_section)
                 .color(k.c.text_base),
+        )
+        .child(
+            text(tr(lang, "presets.sanitized_note"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         )
         .child(
             row()
