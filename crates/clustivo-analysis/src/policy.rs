@@ -261,7 +261,7 @@ pub fn export_sarif_2_1_0(
                 "tool": {
                     "driver": {
                         "name": "Clustivo",
-                        "informationUri": "https://github.com/clustivo/clustivo",
+                        "informationUri": "https://github.com/era-oss/clustivo",
                         "version": env!("CARGO_PKG_VERSION"),
                         "rules": rules
                     }

@@ -8,7 +8,8 @@ use clustivo_analysis::{
     build_topology, canonical_attack_object_key, classify_container_role, classify_pod_containers,
     classify_pod_state, compute_pod_startup_waterfall, compute_pvc_disk_usage,
     compute_reachability, compute_yaml_blame, extract_pod_resize_status, global_search_snapshots,
-    index_policy_findings_by_target, parse_policy_reports, scan_orphaned_resources, triage_pod,
+    index_policy_findings_by_target, parse_policy_reports, scan_orphaned_resources,
+    scan_orphaned_resources_with_verified_crds, triage_pod,
 };
 use clustivo_types::{
     AttackPathRiskTag, ClusterId, ClusterSnapshot, ContainerRoleKind, GlobalSearchQuery,
@@ -930,13 +931,30 @@ fn f20_2_orphan_sweeper_cross_references_kinds_skips_defaults_and_honors_annotat
         "unused-crole",
         "empty-rb",
         "unused-pc",
-        "widgets.example.com",
     ] {
         assert!(
             names.contains(&expected),
             "expected orphan {expected}, got {names:?}"
         );
     }
+
+    // Rule #24 CRD orphan MUST NOT fire on unverified partial snapshots, and MUST fire when
+    // explicitly listed in `verified_zero_instance_crds` (T2-01).
+    assert!(
+        !names.contains(&"widgets.example.com"),
+        "unverified CRD must not be flagged in partial snapshot"
+    );
+    let mut verified_crds = std::collections::HashSet::new();
+    verified_crds.insert("widgets.example.com".to_owned());
+    let verified_report =
+        scan_orphaned_resources_with_verified_crds(&snap, None, &[], Some(&verified_crds), NOW_MS);
+    assert!(
+        verified_report
+            .entries
+            .iter()
+            .any(|e| e.key.name == "widgets.example.com"),
+        "verified zero-instance CRD should be flagged"
+    );
 
     // Suppressed annotations recorded with suppressed_by_annotation=true and EXCLUDED from totals.
     let kept_cm_entry = report
@@ -1389,6 +1407,7 @@ fn f20_4_attack_paths_composes_all_5_analyzers_and_caps_at_100() {
         })),
     );
     toxic_pod.labels.insert("app".to_owned(), "api".to_owned());
+    toxic_pod.owner_uids = vec![ResourceUid::new("dep-api")];
     push_record(&mut snap, toxic_pod);
 
     // Hardened workload with Egress NetworkPolicy and no risks
@@ -2092,7 +2111,7 @@ fn f20_7_compute_pvc_disk_usage_joins_metadata_and_sorts_desc_unknown_last() {
 
     // Sorted by used_percent DESC, unknown last
     assert_eq!(rows[0].pvc_key.name, "pg-data");
-    assert_eq!(rows[0].source, MetricsSourceKind::MetricsServer);
+    assert_eq!(rows[0].source, MetricsSourceKind::KubeletStats);
     assert_eq!(rows[0].pod_name.as_deref(), Some("pg-0"));
     assert_eq!(rows[0].node_name.as_deref(), Some("node-a"));
     assert!(rows[0].allow_expansion);

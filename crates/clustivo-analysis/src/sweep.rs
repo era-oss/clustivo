@@ -355,10 +355,18 @@ fn format_json_scalar(v: &Value) -> String {
 }
 
 fn csv_escape(s: &str) -> String {
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    // Neutralize spreadsheet formula injection (CSV/DDE injection) on leading control/formula chars.
+    let neutralized;
+    let cell = if s.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        neutralized = format!("'{s}");
+        neutralized.as_str()
     } else {
-        s.to_owned()
+        s
+    };
+    if cell.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_owned()
     }
 }
 
@@ -1225,30 +1233,7 @@ pub fn global_search_snapshots(
         for rec in all_resources(snap) {
             let matched_fields = match &parsed {
                 Ok(ColumnFilterExpr::MatchAll) => continue,
-                Ok(ColumnFilterExpr::FreeText {
-                    pattern,
-                    negated: false,
-                }) => match_record_substring(rec, pattern),
-                Ok(ColumnFilterExpr::Predicate { column, .. })
-                    if !is_known_filter_column(column) =>
-                {
-                    // Image tags (e.g. `acme/checkout:v4.2`) or `host:port` tokens parse as a
-                    // colon predicate against an unknown column; treat as fast substring search.
-                    match_record_substring(rec, trimmed)
-                }
-                Ok(expr) => {
-                    if let Some(chips) = expr.evaluate(rec, &[], now_ms) {
-                        let mut fields: Vec<String> =
-                            chips.into_iter().map(|(col, _)| col).collect();
-                        if fields.is_empty() {
-                            fields.push("expr".to_owned());
-                        }
-                        dedup_preserve_order(&mut fields);
-                        fields
-                    } else {
-                        Vec::new()
-                    }
-                }
+                Ok(expr) => evaluate_global_search_expr(expr, rec, trimmed, now_ms),
                 Err(_) => {
                     // Graceful fallback while typing partial filter/regex expressions.
                     match_record_substring(rec, trimmed)
@@ -1446,9 +1431,100 @@ fn dedup_preserve_order(items: &mut Vec<String>) {
     items.retain(|item| seen.insert(item.clone()));
 }
 
+fn evaluate_global_search_expr(
+    expr: &ColumnFilterExpr,
+    rec: &ResourceRecord,
+    raw_query: &str,
+    now_ms: i64,
+) -> Vec<String> {
+    match expr {
+        ColumnFilterExpr::MatchAll => Vec::new(),
+        ColumnFilterExpr::FreeText {
+            pattern,
+            negated: false,
+        } => match_record_substring(rec, pattern),
+        ColumnFilterExpr::FreeText {
+            pattern,
+            negated: true,
+        } => {
+            if match_record_substring(rec, pattern).is_empty() {
+                vec!["expr".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }
+        ColumnFilterExpr::Predicate { column, op, value } if !is_known_filter_column(column) => {
+            // Image tags (e.g. `acme/checkout:v4.2`) or `host:port` tokens parse as a
+            // colon predicate against an unknown column; treat as fast substring search
+            // both standalone and inside compound `And(...)` / `Or(...)` queries.
+            let token = match op {
+                clustivo_types::FilterOp::Eq | clustivo_types::FilterOp::Neq => {
+                    format!("{column}={value}")
+                }
+                _ => format!("{column}:{value}"),
+            };
+            let negated = matches!(
+                op,
+                clustivo_types::FilterOp::Neq | clustivo_types::FilterOp::NotContains
+            );
+            let hits = match_record_substring(rec, &token);
+            if negated {
+                if hits.is_empty() {
+                    vec!["expr".to_owned()]
+                } else {
+                    Vec::new()
+                }
+            } else if !hits.is_empty() {
+                hits
+            } else if !raw_query.contains(' ') {
+                match_record_substring(rec, raw_query)
+            } else {
+                Vec::new()
+            }
+        }
+        ColumnFilterExpr::And(children) => {
+            if children.is_empty() {
+                return Vec::new();
+            }
+            let mut combined = Vec::new();
+            for child in children {
+                let child_hits = evaluate_global_search_expr(child, rec, raw_query, now_ms);
+                if child_hits.is_empty() {
+                    return Vec::new();
+                }
+                combined.extend(child_hits);
+            }
+            dedup_preserve_order(&mut combined);
+            combined
+        }
+        ColumnFilterExpr::Or(children) => {
+            let mut combined = Vec::new();
+            for child in children {
+                let child_hits = evaluate_global_search_expr(child, rec, raw_query, now_ms);
+                combined.extend(child_hits);
+            }
+            dedup_preserve_order(&mut combined);
+            combined
+        }
+        _ => {
+            if let Some(chips) = expr.evaluate(rec, &[], now_ms) {
+                let mut fields: Vec<String> = chips.into_iter().map(|(col, _)| col).collect();
+                if fields.is_empty() {
+                    fields.push("expr".to_owned());
+                }
+                dedup_preserve_order(&mut fields);
+                fields
+            } else {
+                Vec::new()
+            }
+        }
+    }
+}
+
 fn is_known_filter_column(col: &str) -> bool {
-    matches!(
-        col.trim().to_ascii_lowercase().as_str(),
+    let lower = col.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
         "name"
             | "ns"
             | "namespace"
@@ -1479,5 +1555,15 @@ fn is_known_filter_column(col: &str) -> bool {
             | "annotations"
             | "image"
             | "ready"
-    )
+    ) {
+        return true;
+    }
+    for prefix in ["label.", "labels.", "annotation.", "annotations."] {
+        if let Some(rest) = lower.strip_prefix(prefix)
+            && !rest.is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }

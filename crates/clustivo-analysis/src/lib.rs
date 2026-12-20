@@ -31,27 +31,41 @@
 //! - [`attack_paths`]: Multi-hop DevSec toxic-combination attack-path analyzer (`F-20.4`)
 //! - [`startup_waterfall`]: Pod startup latency phase breakdown & bottleneck detector (`F-20.6`)
 //! - [`incidents`]: Topology-correlated alert, warning event & workload incident clustering (`F-20.6`)
+//! - [`hubble_flows`]: Cilium Hubble Relay NDJSON parser & L7 latency aggregator (`F-23.3`)
+//! - [`optimizer`]: Autonomous optimization planner & minimal unified diff generator (`F-23.4`)
+//! - [`capi`]: Cluster API (`CAPI`) read-only cluster/machine inventory inspector (`F-23.5`)
+//! - [`pipelines`]: Tekton & Argo Workflows CI/CD parser + `https://`-only IDP cards (`F-23.7`)
+//! - [`runtime_security`]: Falco & Tetragon runtime security stream parser & deduplicator (`F-23.8`)
+//! - [`federation`]: Karmada, OCM & Rancher Fleet multi-cluster federation inspector (`F-23.9`)
+//! - [`template_lint`]: Offline Helm/Kustomize static template & rendered manifest linter (`F-23.10`)
 
 pub mod attack_paths;
 pub mod blame;
 pub mod capacity;
+pub mod capi;
 pub mod cloud_iam;
+pub mod federation;
 pub mod heatmap;
 mod helpers;
+pub mod hubble_flows;
 pub mod incidents;
 pub mod local_dev;
 pub mod node_topology;
 pub mod operators;
+pub mod optimizer;
 pub mod orphans;
+pub mod pipelines;
 pub mod policy;
 pub mod policy_reports;
 pub mod rbac;
 pub mod reachability;
 pub mod rightsizing;
+pub mod runtime_security;
 pub mod sanitizer;
 pub mod snapshot_diff;
 pub mod startup_waterfall;
 pub mod sweep;
+pub mod template_lint;
 pub mod templates;
 pub mod timeline;
 pub mod tls;
@@ -61,16 +75,25 @@ pub mod upgrade;
 pub mod webhooks;
 pub mod xray;
 
-pub use attack_paths::{MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, canonical_attack_object_key};
+pub use attack_paths::{
+    MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, analyze_attack_paths_with_runtime,
+    canonical_attack_object_key,
+};
 pub use blame::compute_yaml_blame;
 pub use capacity::{
     LocalPricingConfig, RightsizingKind, RightsizingRecommendation, compute_capacity_matrix,
     compute_namespace_capacity, compute_pvc_disk_usage, compute_rightsizing_recommendations,
 };
+pub use capi::inspect_cluster_api;
 pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
+pub use federation::inspect_federation;
 pub use heatmap::{
     HeatmapColorBy, HeatmapGroup, HeatmapGroupBy, HeatmapSeverity, HeatmapTile, PodHeatmap,
     build_node_heatmap, build_pod_heatmap,
+};
+pub use hubble_flows::{
+    MAX_HUBBLE_FLOWS, aggregate_hubble_l7_summaries, hubble_summaries_to_traffic_edges,
+    parse_hubble_flow_json_line, parse_hubble_flow_ndjson,
 };
 pub use incidents::{INCIDENT_CORRELATION_WINDOW_MS, build_correlated_incidents};
 pub use local_dev::{
@@ -81,12 +104,16 @@ pub use node_topology::{
     ZoneTopologyGroup, build_node_topology,
 };
 pub use operators::{detect_operators, extract_operator_summary};
-pub use orphans::scan_orphaned_resources;
+pub use optimizer::{build_optimization_plan, render_minimal_unified_diff};
+pub use orphans::{scan_orphaned_resources, scan_orphaned_resources_with_verified_crds};
+pub use pipelines::{extract_workload_idp_cards, inspect_pipelines};
 pub use policy::{
     PolicyEvalOptions, default_pod_security_policy_pack, evaluate_policy_pack,
     evaluate_policy_pack_with_options, export_sarif_2_1_0, export_sarif_2_1_0_string,
 };
-pub use policy_reports::{index_policy_findings_by_target, parse_policy_reports};
+pub use policy_reports::{
+    index_policy_findings_by_target, parse_policy_reports, parse_policy_reports_in_namespace,
+};
 pub use rbac::{
     RbacPermissionMatch, RbacRiskFinding, build_rbac_subject_tree, detect_rbac_escalation_risks,
     who_can,
@@ -98,6 +125,10 @@ pub use rightsizing::{
     generate_rightsizing_patch_yaml, parse_vpa_recommendations, resolve_pod_owner_workload,
     summarize_reliability_guardrails,
 };
+pub use runtime_security::{
+    MAX_RUNTIME_ALERTS, dedup_runtime_alerts, parse_falco_event_json, parse_tetragon_event_json,
+    parse_tetragon_tracing_policies,
+};
 pub use sanitizer::{
     SanitizerContext, SanitizerOptions, SanitizerRule, run_sanitizer, run_sanitizer_with_options,
 };
@@ -108,6 +139,9 @@ pub use sweep::{
     JsonPathError, compute_event_burst_histogram, eval_jsonpath, event_histogram_to_json,
     export_jsonpath_csv, export_jsonpath_json, global_search_snapshots, matches_label_selector_str,
     run_jsonpath_query, sweep_all_resources,
+};
+pub use template_lint::{
+    lint_helm_template_sources, lint_kustomization_yaml, lint_rendered_manifests,
 };
 pub use templates::{BUILTIN_TEMPLATE_COUNT, builtin_yaml_templates, list_yaml_templates};
 pub use timeline::{
@@ -121,8 +155,9 @@ pub use topology::{
     compute_blast_radius, graph_namespaces,
 };
 pub use triage::{
-    RestartAnomaly, classify_container_role, classify_pod_state, derive_workload_status,
-    restart_anomaly_score, triage_pod, triage_pod_with_events,
+    RestartAnomaly, classify_container_role, classify_pod_state, derive_cronjob_status,
+    derive_workload_status, derive_workload_status_from_snapshot, restart_anomaly_score,
+    triage_pod, triage_pod_with_events,
 };
 pub use upgrade::{
     API_DEPRECATION_MATRIX, ApiDeprecationRule, K8sVersion, deprecation_matrix,

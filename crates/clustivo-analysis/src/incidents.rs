@@ -9,12 +9,13 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use clustivo_types::{
     ClusterId, ClusterSnapshot, CorrelatedIncident, HealthLevel, ObjectKey, PrometheusAlert,
     PrometheusAlertState, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
-    TopologyGraph,
+    TopologyGraph, TopologyRelationKind,
 };
 use serde_json::Value;
 
 use crate::helpers::{
-    all_resources, json_str, owner_ref_tuples, parse_rfc3339_epoch_ms, resources_of_kind,
+    all_resources, event_target_obj, extract_event_timestamp_ms as shared_event_timestamp_ms,
+    json_str, owner_ref_tuples, parse_rfc3339_epoch_ms, resources_of_kind,
 };
 
 /// Correlation time window for clustering related failure signals (10 minutes).
@@ -245,7 +246,21 @@ pub fn build_correlated_incidents(
                 continue;
             }
             link_undirected(&mut undirected, from_c, to_c);
-            directed_edges.insert((from_c.clone(), to_c.clone()));
+            // Normalize edge polarity consistently to `child/dependent -> dependency/owner/node`
+            // so root Nodes, Deployments, Services, and PVCs accumulate indegree instead of leaf Pods.
+            match edge.relation {
+                TopologyRelationKind::Owner
+                | TopologyRelationKind::Selector
+                | TopologyRelationKind::NetPol
+                | TopologyRelationKind::Bridged => {
+                    directed_edges.insert((to_c.clone(), from_c.clone()));
+                }
+                TopologyRelationKind::Mount
+                | TopologyRelationKind::Rbac
+                | TopologyRelationKind::Route => {
+                    directed_edges.insert((from_c.clone(), to_c.clone()));
+                }
+            }
         }
     }
 
@@ -518,17 +533,7 @@ fn root_kind_priority(kind: &str) -> u8 {
 }
 
 fn extract_event_ts_ms(ev: &Value) -> Option<i64> {
-    for path in [
-        &["eventTime"][..],
-        &["lastTimestamp"][..],
-        &["firstTimestamp"][..],
-        &["metadata", "creationTimestamp"][..],
-    ] {
-        if let Some(ts) = json_str(ev, path).and_then(parse_rfc3339_epoch_ms) {
-            return Some(ts);
-        }
-    }
-    None
+    shared_event_timestamp_ms(ev, true)
 }
 
 fn resolve_event_target(
@@ -537,9 +542,9 @@ fn resolve_event_target(
     by_uid: &HashMap<&str, &ResourceRecord>,
     by_kind_ns_name: &HashMap<(String, Option<String>, String), &ResourceRecord>,
 ) -> ObjectKey {
-    let involved = ev.get("involvedObject");
-    let uid = involved
-        .and_then(|v| v.get("uid"))
+    let target = event_target_obj(ev);
+    let uid = target
+        .and_then(|m| m.get("uid"))
         .and_then(Value::as_str)
         .unwrap_or("");
     if !uid.is_empty()
@@ -548,19 +553,19 @@ fn resolve_event_target(
         return rec.key.clone();
     }
 
-    let kind = involved
-        .and_then(|v| v.get("kind"))
+    let kind = target
+        .and_then(|m| m.get("kind"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or("Event");
-    let ns = involved
-        .and_then(|v| v.get("namespace"))
+    let ns = target
+        .and_then(|m| m.get("namespace"))
         .and_then(Value::as_str)
         .or_else(|| json_str(ev, &["metadata", "namespace"]))
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-    let name = involved
-        .and_then(|v| v.get("name"))
+    let name = target
+        .and_then(|m| m.get("name"))
         .and_then(Value::as_str)
         .or_else(|| json_str(ev, &["metadata", "name"]))
         .filter(|s| !s.is_empty())

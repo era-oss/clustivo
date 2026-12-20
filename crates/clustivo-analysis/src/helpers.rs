@@ -645,6 +645,117 @@ pub(crate) fn is_workload_kind(kind: &str) -> bool {
     )
 }
 
+/// Extracts the target object reference from either an `events.k8s.io/v1` Event (`regarding`)
+/// or a `core/v1` Event (`involvedObject`). Returns `None` when neither is present or non-empty.
+pub(crate) fn event_target_obj(ev: &Value) -> Option<&serde_json::Map<String, Value>> {
+    let regarding = ev.get("regarding").and_then(Value::as_object).filter(|m| {
+        !m.is_empty()
+            && (m
+                .get("uid")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+                || m.get("name")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                || m.get("kind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()))
+    });
+    if regarding.is_some() {
+        return regarding;
+    }
+    ev.get("involvedObject")
+        .and_then(Value::as_object)
+        .filter(|m| {
+            !m.is_empty()
+                && (m
+                    .get("uid")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || m.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty())
+                    || m.get("kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty()))
+        })
+}
+
+/// Extracts an event timestamp in epoch ms, checking `series.lastObservedTime` first so active
+/// `events.k8s.io/v1` event series are never dropped due to an older initial `eventTime`.
+pub(crate) fn extract_event_timestamp_ms(ev: &Value, prefer_last_timestamp: bool) -> Option<i64> {
+    let paths: [&[&str]; 5] = if prefer_last_timestamp {
+        [
+            &["series", "lastObservedTime"],
+            &["eventTime"],
+            &["lastTimestamp"],
+            &["firstTimestamp"],
+            &["metadata", "creationTimestamp"],
+        ]
+    } else {
+        [
+            &["series", "lastObservedTime"],
+            &["eventTime"],
+            &["firstTimestamp"],
+            &["lastTimestamp"],
+            &["metadata", "creationTimestamp"],
+        ]
+    };
+    for path in paths {
+        if let Some(ts) = json_str(ev, path).and_then(parse_rfc3339_epoch_ms) {
+            return Some(ts);
+        }
+    }
+    None
+}
+
+/// Proper Kubernetes resource pluralizer (e.g. `Ingress -> ingresses`, `NetworkPolicy ->
+/// networkpolicies`, `StorageClass -> storageclasses`, `Endpoints -> endpoints`).
+pub(crate) fn pluralize_k8s_kind(kind: &str) -> String {
+    let lower = kind.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    match lower.as_str() {
+        "endpoints" => return "endpoints".to_owned(),
+        "componentstatus" => return "componentstatuses".to_owned(),
+        "ingress" => return "ingresses".to_owned(),
+        "gateway" => return "gateways".to_owned(),
+        "networkpolicy" => return "networkpolicies".to_owned(),
+        "storageclass" => return "storageclasses".to_owned(),
+        "ingressclass" => return "ingressclasses".to_owned(),
+        "priorityclass" => return "priorityclasses".to_owned(),
+        "runtimeclass" => return "runtimeclasses".to_owned(),
+        "gatewayclass" => return "gatewayclasses".to_owned(),
+        "volumeattributesclass" => return "volumeattributesclasses".to_owned(),
+        "podsecuritypolicy" => return "podsecuritypolicies".to_owned(),
+        "validatingadmissionpolicy" => return "validatingadmissionpolicies".to_owned(),
+        "mutatingadmissionpolicy" => return "mutatingadmissionpolicies".to_owned(),
+        "tracingpolicy" => return "tracingpolicies".to_owned(),
+        "tracingpolicynamespaced" => return "tracingpoliciesnamespaced".to_owned(),
+        _ => {}
+    }
+
+    if let Some(stem) = lower.strip_suffix('y') {
+        let prev_is_vowel = stem
+            .as_bytes()
+            .last()
+            .is_some_and(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u'));
+        if !prev_is_vowel && !stem.is_empty() {
+            return format!("{stem}ies");
+        }
+    }
+    if lower.ends_with('s')
+        || lower.ends_with('x')
+        || lower.ends_with('z')
+        || lower.ends_with("ch")
+        || lower.ends_with("sh")
+    {
+        return format!("{lower}es");
+    }
+    format!("{lower}s")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

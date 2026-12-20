@@ -3,8 +3,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use clustivo_types::{ClusterSnapshot, HealthLevel, ObjectKey, ResourceRecord, XRayTreeNode};
+use serde_json::Value;
 
-use crate::helpers::{all_resources, extract_workload_selector, object_node_id, owner_ref_tuples};
+use crate::helpers::{
+    all_resources, extract_pod_spec, extract_workload_selector, json_at, json_str, object_node_id,
+    owner_ref_tuples,
+};
 
 /// Builds a cycle-safe `ownerReferences` + selector hierarchy tree with health rollups.
 #[must_use]
@@ -98,6 +102,154 @@ pub fn build_xray_tree(
             for (pod, pod_id) in ns_pods {
                 if sel.matches(&pod.labels) {
                     link(&child_id, pod_id, false);
+                }
+            }
+        }
+
+        // 4. Ingress -> Service backend references
+        if rec.key.kind.kind.eq_ignore_ascii_case("Ingress")
+            && let Some(j) = rec.summary_json.as_ref()
+        {
+            if let Some(svc) = json_str(j, &["spec", "defaultBackend", "service", "name"])
+                .or_else(|| json_str(j, &["spec", "backend", "serviceName"]))
+                && let Some(svc_id) = by_ns_kind_name.get(&(
+                    rec.key.namespace.clone(),
+                    "service".to_owned(),
+                    svc.to_owned(),
+                ))
+            {
+                link(&child_id, svc_id, false);
+            }
+            if let Some(rules) = json_at(j, &["spec", "rules"]).and_then(Value::as_array) {
+                for rule in rules {
+                    if let Some(paths) = json_at(rule, &["http", "paths"]).and_then(Value::as_array)
+                    {
+                        for p in paths {
+                            if let Some(svc) = json_str(p, &["backend", "service", "name"])
+                                .or_else(|| json_str(p, &["backend", "serviceName"]))
+                                && let Some(svc_id) = by_ns_kind_name.get(&(
+                                    rec.key.namespace.clone(),
+                                    "service".to_owned(),
+                                    svc.to_owned(),
+                                ))
+                            {
+                                link(&child_id, svc_id, false);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Pod -> ConfigMap / Secret / PVC leaf references
+        if rec.key.kind.kind.eq_ignore_ascii_case("Pod")
+            && let Some(spec) = extract_pod_spec(rec)
+        {
+            if let Some(vols) = spec.get("volumes").and_then(Value::as_array) {
+                for v in vols {
+                    if let Some(name) = json_str(v, &["configMap", "name"])
+                        && let Some(cm_id) = by_ns_kind_name.get(&(
+                            rec.key.namespace.clone(),
+                            "configmap".to_owned(),
+                            name.to_owned(),
+                        ))
+                    {
+                        link(&child_id, cm_id, false);
+                    }
+                    if let Some(name) = json_str(v, &["secret", "secretName"])
+                        && let Some(sec_id) = by_ns_kind_name.get(&(
+                            rec.key.namespace.clone(),
+                            "secret".to_owned(),
+                            name.to_owned(),
+                        ))
+                    {
+                        link(&child_id, sec_id, false);
+                    }
+                    if let Some(name) = json_str(v, &["persistentVolumeClaim", "claimName"])
+                        && let Some(pvc_id) = by_ns_kind_name.get(&(
+                            rec.key.namespace.clone(),
+                            "persistentvolumeclaim".to_owned(),
+                            name.to_owned(),
+                        ))
+                    {
+                        link(&child_id, pvc_id, false);
+                    }
+                    if let Some(sources) =
+                        json_at(v, &["projected", "sources"]).and_then(Value::as_array)
+                    {
+                        for src in sources {
+                            if let Some(name) = json_str(src, &["configMap", "name"])
+                                && let Some(cm_id) = by_ns_kind_name.get(&(
+                                    rec.key.namespace.clone(),
+                                    "configmap".to_owned(),
+                                    name.to_owned(),
+                                ))
+                            {
+                                link(&child_id, cm_id, false);
+                            }
+                            if let Some(name) = json_str(src, &["secret", "name"])
+                                && let Some(sec_id) = by_ns_kind_name.get(&(
+                                    rec.key.namespace.clone(),
+                                    "secret".to_owned(),
+                                    name.to_owned(),
+                                ))
+                            {
+                                link(&child_id, sec_id, false);
+                            }
+                        }
+                    }
+                }
+            }
+            for list_field in ["containers", "initContainers", "ephemeralContainers"] {
+                if let Some(containers) = spec.get(list_field).and_then(Value::as_array) {
+                    for c in containers {
+                        if let Some(env_from) = c.get("envFrom").and_then(Value::as_array) {
+                            for ef in env_from {
+                                if let Some(name) = json_str(ef, &["configMapRef", "name"])
+                                    && let Some(cm_id) = by_ns_kind_name.get(&(
+                                        rec.key.namespace.clone(),
+                                        "configmap".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    link(&child_id, cm_id, false);
+                                }
+                                if let Some(name) = json_str(ef, &["secretRef", "name"])
+                                    && let Some(sec_id) = by_ns_kind_name.get(&(
+                                        rec.key.namespace.clone(),
+                                        "secret".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    link(&child_id, sec_id, false);
+                                }
+                            }
+                        }
+                        if let Some(envs) = c.get("env").and_then(Value::as_array) {
+                            for env in envs {
+                                if let Some(name) =
+                                    json_str(env, &["valueFrom", "configMapKeyRef", "name"])
+                                    && let Some(cm_id) = by_ns_kind_name.get(&(
+                                        rec.key.namespace.clone(),
+                                        "configmap".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    link(&child_id, cm_id, false);
+                                }
+                                if let Some(name) =
+                                    json_str(env, &["valueFrom", "secretKeyRef", "name"])
+                                    && let Some(sec_id) = by_ns_kind_name.get(&(
+                                        rec.key.namespace.clone(),
+                                        "secret".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    link(&child_id, sec_id, false);
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -527,26 +527,103 @@ fn build_petgraph(
                     }
                 }
             }
-        } else if kind == "HTTPRoute"
-            && let Some(j) = rec.summary_json.as_ref()
-            && let Some(rules) = json_at(j, &["spec", "rules"]).and_then(Value::as_array)
+        } else if matches!(
+            kind,
+            "HTTPRoute" | "GRPCRoute" | "TCPRoute" | "TLSRoute" | "UDPRoute"
+        ) && let Some(j) = rec.summary_json.as_ref()
         {
-            for rule in rules {
-                if let Some(backends) = rule.get("backendRefs").and_then(Value::as_array) {
-                    for b in backends {
-                        if let Some(name) = b.get("name").and_then(Value::as_str) {
-                            let bns = b
-                                .get("namespace")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .or_else(|| ns.clone());
-                            if let Some(&svc_idx) =
-                                by_ns_kind_name.get(&(bns, "service".to_owned(), name.to_owned()))
-                            {
-                                add_edge(src_idx, svc_idx, TopologyRelationKind::Route, None);
+            // Gateway -> *Route via `spec.parentRefs`
+            if let Some(parents) = json_at(j, &["spec", "parentRefs"]).and_then(Value::as_array) {
+                for parent in parents {
+                    let p_kind = parent
+                        .get("kind")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Gateway");
+                    if let Some(p_name) = parent.get("name").and_then(Value::as_str) {
+                        let p_ns = parent
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| ns.clone());
+                        if let Some(&gw_idx) = by_ns_kind_name.get(&(
+                            p_ns,
+                            p_kind.to_ascii_lowercase(),
+                            p_name.to_owned(),
+                        )) {
+                            add_edge(gw_idx, src_idx, TopologyRelationKind::Route, None);
+                        }
+                    }
+                }
+            }
+            if let Some(rules) = json_at(j, &["spec", "rules"]).and_then(Value::as_array) {
+                for rule in rules {
+                    if let Some(backends) = rule.get("backendRefs").and_then(Value::as_array) {
+                        for b in backends {
+                            let b_kind = b.get("kind").and_then(Value::as_str).unwrap_or("Service");
+                            if let Some(name) = b.get("name").and_then(Value::as_str) {
+                                let bns = b
+                                    .get("namespace")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                                    .or_else(|| ns.clone());
+                                if let Some(&svc_idx) = by_ns_kind_name.get(&(
+                                    bns,
+                                    b_kind.to_ascii_lowercase(),
+                                    name.to_owned(),
+                                )) {
+                                    add_edge(src_idx, svc_idx, TopologyRelationKind::Route, None);
+                                }
                             }
                         }
                     }
+                }
+            }
+        }
+
+        // 4b. SA -> RoleBinding / ClusterRoleBinding -> Role / ClusterRole
+        if matches!(kind, "RoleBinding" | "ClusterRoleBinding")
+            && let Some(j) = rec.summary_json.as_ref()
+        {
+            if let Some(subjects) = j.get("subjects").and_then(Value::as_array) {
+                for subj in subjects {
+                    if subj.get("kind").and_then(Value::as_str) == Some("ServiceAccount")
+                        && let Some(sa_name) = subj.get("name").and_then(Value::as_str)
+                    {
+                        let sa_ns = subj
+                            .get("namespace")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                            .or_else(|| ns.clone());
+                        if let Some(&sa_idx) = by_ns_kind_name.get(&(
+                            sa_ns,
+                            "serviceaccount".to_owned(),
+                            sa_name.to_owned(),
+                        )) {
+                            add_edge(sa_idx, src_idx, TopologyRelationKind::Rbac, Some("binds"));
+                        }
+                    }
+                }
+            }
+            if let (Some(role_kind), Some(role_name)) = (
+                json_str(j, &["roleRef", "kind"]),
+                json_str(j, &["roleRef", "name"]),
+            ) {
+                let role_ns = if role_kind.eq_ignore_ascii_case("ClusterRole") {
+                    None
+                } else {
+                    ns.clone()
+                };
+                if let Some(&role_idx) = by_ns_kind_name.get(&(
+                    role_ns,
+                    role_kind.to_ascii_lowercase(),
+                    role_name.to_owned(),
+                )) {
+                    add_edge(
+                        src_idx,
+                        role_idx,
+                        TopologyRelationKind::Rbac,
+                        Some("grants"),
+                    );
                 }
             }
         }
@@ -564,19 +641,44 @@ fn build_petgraph(
             add_edge(src_idx, wl_idx, TopologyRelationKind::Route, Some("scales"));
         }
 
-        // 6. PVC -> PV
+        // 6. PVC -> PV and PVC/PV -> StorageClass
         if kind == "PersistentVolumeClaim"
-            && let Some(pv_name) = rec
+            && let Some(j) = rec.summary_json.as_ref()
+        {
+            if let Some(pv_name) = json_str(j, &["spec", "volumeName"])
+                && let Some(&pv_idx) =
+                    by_ns_kind_name.get(&(None, "persistentvolume".to_owned(), pv_name.to_owned()))
+            {
+                add_edge(src_idx, pv_idx, TopologyRelationKind::Mount, None);
+            }
+            if let Some(sc_name) = json_str(j, &["spec", "storageClassName"])
+                && let Some(&sc_idx) =
+                    by_ns_kind_name.get(&(None, "storageclass".to_owned(), sc_name.to_owned()))
+            {
+                add_edge(
+                    src_idx,
+                    sc_idx,
+                    TopologyRelationKind::Mount,
+                    Some("storage-class"),
+                );
+            }
+        } else if kind == "PersistentVolume"
+            && let Some(sc_name) = rec
                 .summary_json
                 .as_ref()
-                .and_then(|j| json_str(j, &["spec", "volumeName"]))
-            && let Some(&pv_idx) =
-                by_ns_kind_name.get(&(None, "persistentvolume".to_owned(), pv_name.to_owned()))
+                .and_then(|j| json_str(j, &["spec", "storageClassName"]))
+            && let Some(&sc_idx) =
+                by_ns_kind_name.get(&(None, "storageclass".to_owned(), sc_name.to_owned()))
         {
-            add_edge(src_idx, pv_idx, TopologyRelationKind::Mount, None);
+            add_edge(
+                src_idx,
+                sc_idx,
+                TopologyRelationKind::Mount,
+                Some("storage-class"),
+            );
         }
 
-        // 7. Pod/Workload -> ConfigMap / Secret / PVC / ServiceAccount
+        // 7. Pod/Workload -> ConfigMap / Secret / PVC / ServiceAccount (volumes, projected, envFrom, valueFrom)
         if let Some(spec) = extract_pod_spec(rec) {
             if let Some(vols) = spec.get("volumes").and_then(Value::as_array) {
                 for v in vols {
@@ -603,6 +705,102 @@ fn build_petgraph(
                         ))
                     {
                         add_edge(src_idx, pvc_idx, TopologyRelationKind::Mount, None);
+                    }
+                    if let Some(sources) =
+                        json_at(v, &["projected", "sources"]).and_then(Value::as_array)
+                    {
+                        for src in sources {
+                            if let Some(name) = json_str(src, &["configMap", "name"])
+                                && let Some(&cm_idx) = by_ns_kind_name.get(&(
+                                    ns.clone(),
+                                    "configmap".to_owned(),
+                                    name.to_owned(),
+                                ))
+                            {
+                                add_edge(src_idx, cm_idx, TopologyRelationKind::Mount, None);
+                            }
+                            if let Some(name) = json_str(src, &["secret", "name"])
+                                && let Some(&sec_idx) = by_ns_kind_name.get(&(
+                                    ns.clone(),
+                                    "secret".to_owned(),
+                                    name.to_owned(),
+                                ))
+                            {
+                                add_edge(src_idx, sec_idx, TopologyRelationKind::Mount, None);
+                            }
+                        }
+                    }
+                }
+            }
+            for list_field in ["containers", "initContainers", "ephemeralContainers"] {
+                if let Some(containers) = spec.get(list_field).and_then(Value::as_array) {
+                    for c in containers {
+                        if let Some(env_from) = c.get("envFrom").and_then(Value::as_array) {
+                            for ef in env_from {
+                                if let Some(name) = json_str(ef, &["configMapRef", "name"])
+                                    && let Some(&cm_idx) = by_ns_kind_name.get(&(
+                                        ns.clone(),
+                                        "configmap".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    add_edge(
+                                        src_idx,
+                                        cm_idx,
+                                        TopologyRelationKind::Mount,
+                                        Some("env"),
+                                    );
+                                }
+                                if let Some(name) = json_str(ef, &["secretRef", "name"])
+                                    && let Some(&sec_idx) = by_ns_kind_name.get(&(
+                                        ns.clone(),
+                                        "secret".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    add_edge(
+                                        src_idx,
+                                        sec_idx,
+                                        TopologyRelationKind::Mount,
+                                        Some("env"),
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(envs) = c.get("env").and_then(Value::as_array) {
+                            for env in envs {
+                                if let Some(name) =
+                                    json_str(env, &["valueFrom", "configMapKeyRef", "name"])
+                                    && let Some(&cm_idx) = by_ns_kind_name.get(&(
+                                        ns.clone(),
+                                        "configmap".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    add_edge(
+                                        src_idx,
+                                        cm_idx,
+                                        TopologyRelationKind::Mount,
+                                        Some("env"),
+                                    );
+                                }
+                                if let Some(name) =
+                                    json_str(env, &["valueFrom", "secretKeyRef", "name"])
+                                    && let Some(&sec_idx) = by_ns_kind_name.get(&(
+                                        ns.clone(),
+                                        "secret".to_owned(),
+                                        name.to_owned(),
+                                    ))
+                                {
+                                    add_edge(
+                                        src_idx,
+                                        sec_idx,
+                                        TopologyRelationKind::Mount,
+                                        Some("env"),
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }

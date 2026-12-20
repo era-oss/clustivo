@@ -11,14 +11,14 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use clustivo_types::{
     AttackPathChain, AttackPathReport, AttackPathRiskTag, CloudIamReport, ClusterSnapshot,
-    ObjectKey, RbacSubjectKind, RbacSubjectTree, ReachabilityMatrix, ReachabilityVerdict,
-    ResourceRecord, SecurityReportSummary, SecuritySeverity, TopologyGraph,
+    ObjectKey, RbacSubjectKind, RbacSubjectTree, ReachabilityMatrix, ResourceRecord,
+    RuntimeSecurityAlert, SecurityReportSummary, SecuritySeverity, TopologyGraph,
 };
 use serde_json::Value;
 
 use crate::helpers::{
-    all_resources, extract_pod_spec, extract_workload_selector, json_at, json_bool, json_str,
-    owner_ref_tuples, resources_of_kind,
+    LabelSelectorSpec, all_resources, extract_pod_spec, extract_workload_selector, json_at,
+    json_bool, json_str, owner_ref_tuples, resources_of_kind,
 };
 use crate::rbac::detect_rbac_escalation_risks;
 
@@ -45,6 +45,33 @@ pub fn analyze_attack_paths(
     security: &[SecurityReportSummary],
     now_ms: i64,
 ) -> AttackPathReport {
+    analyze_attack_paths_with_runtime(
+        snapshot,
+        topology,
+        reachability,
+        rbac,
+        cloud_iam,
+        security,
+        &[],
+        now_ms,
+    )
+}
+
+/// Composes `TopologyGraph`, `ReachabilityMatrix`, `RbacSubjectTree`, `CloudIamReport`,
+/// `SecurityReportSummary`, AND active Falco/Tetragon [`RuntimeSecurityAlert`]s into ranked
+/// multi-hop toxic-combination chains (`F-20.4`, `F-23.8`).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn analyze_attack_paths_with_runtime(
+    snapshot: &ClusterSnapshot,
+    topology: &TopologyGraph,
+    _reachability: &ReachabilityMatrix,
+    rbac: &RbacSubjectTree,
+    cloud_iam: &CloudIamReport,
+    security: &[SecurityReportSummary],
+    runtime_alerts: &[RuntimeSecurityAlert],
+    now_ms: i64,
+) -> AttackPathReport {
     let mut tags_map: BTreeMap<String, HashSet<AttackPathRiskTag>> = BTreeMap::new();
 
     // Index all resources by canonical key and by (kind, ns, name).
@@ -52,6 +79,7 @@ pub fn analyze_attack_paths(
     let mut by_uid: HashMap<&str, &ResourceRecord> = HashMap::new();
     let mut sa_by_ns_name: HashMap<(String, String), &ResourceRecord> = HashMap::new();
     let mut svc_by_ns_name: HashMap<(String, String), &ResourceRecord> = HashMap::new();
+    let mut gw_by_ns_name: HashMap<(String, String), &ResourceRecord> = HashMap::new();
 
     for rec in all_resources(snapshot) {
         let ck = canonical_attack_object_key(&rec.key);
@@ -67,7 +95,33 @@ pub fn analyze_attack_paths(
             "Service" => {
                 svc_by_ns_name.insert((ns, rec.key.name.clone()), rec);
             }
+            "Gateway" => {
+                gw_by_ns_name.insert((ns, rec.key.name.clone()), rec);
+            }
             _ => {}
+        }
+    }
+
+    // Index active runtime security alerts by (namespace, pod_or_workload_name) -> worst severity.
+    let mut runtime_sev_by_ns_name: HashMap<(String, String), SecuritySeverity> = HashMap::new();
+    for alert in runtime_alerts {
+        let Some(ref pod_name) = alert.pod_name else {
+            continue;
+        };
+        if pod_name.is_empty() {
+            continue;
+        }
+        let ns = alert
+            .namespace
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "default".to_owned());
+        let entry = runtime_sev_by_ns_name
+            .entry((ns, pod_name.clone()))
+            .or_insert(alert.severity);
+        // SecuritySeverity derives Ord with Critical < High < Medium < Low < Unknown.
+        if alert.severity < *entry {
+            *entry = alert.severity;
         }
     }
 
@@ -218,8 +272,50 @@ pub fn analyze_attack_paths(
     let mut upstream_hops: HashMap<String, Vec<ObjectKey>> = HashMap::new();
 
     // 4a. Identify direct public entrypoints
-    for kind in ["Ingress", "HTTPRoute", "Gateway"] {
+    for kind in ["Ingress", "Gateway"] {
         for rec in resources_of_kind(snapshot, kind) {
+            let ck = canonical_attack_object_key(&rec.key);
+            public_entry_keys.insert(ck.clone());
+            add_tag(&mut tags_map, &ck, AttackPathRiskTag::PublicEntrypoint);
+            upstream_hops
+                .entry(ck)
+                .or_insert_with(|| vec![rec.key.clone()]);
+        }
+    }
+    for rec in resources_of_kind(snapshot, "HTTPRoute") {
+        let ns = rec_ns(rec);
+        let parents = rec
+            .summary_json
+            .as_ref()
+            .and_then(|j| json_at(j, &["spec", "parentRefs"]))
+            .and_then(Value::as_array);
+        let mark_direct_public = match parents {
+            Some(arr) if !arr.is_empty() => {
+                let mut has_gateway_ref = false;
+                let mut references_present_gateway = false;
+                for p in arr {
+                    let p_kind = p.get("kind").and_then(Value::as_str).unwrap_or("Gateway");
+                    if p_kind.eq_ignore_ascii_case("Gateway") {
+                        has_gateway_ref = true;
+                        if let Some(p_name) = p.get("name").and_then(Value::as_str) {
+                            let p_ns = p
+                                .get("namespace")
+                                .and_then(Value::as_str)
+                                .unwrap_or(ns.as_str());
+                            if gw_by_ns_name.contains_key(&(p_ns.to_owned(), p_name.to_owned())) {
+                                references_present_gateway = true;
+                            }
+                        }
+                    }
+                }
+                // Mesh-internal GAMMA routes (`parentRefs` targeting `Service`) are NOT public.
+                // Routes referencing a Gateway present in snapshot inherit PublicEntrypoint via
+                // `Gateway -> HTTPRoute` BFS so hops begin at the Gateway.
+                has_gateway_ref && !references_present_gateway
+            }
+            _ => true,
+        };
+        if mark_direct_public {
             let ck = canonical_attack_object_key(&rec.key);
             public_entry_keys.insert(ck.clone());
             add_tag(&mut tags_map, &ck, AttackPathRiskTag::PublicEntrypoint);
@@ -256,9 +352,9 @@ pub fn analyze_attack_paths(
         }
     }
 
-    // Augment adjacency directly from snapshot Ingress -> Service, HTTPRoute -> Service,
-    // Service -> Pod/Workload, Workload -> ReplicaSet -> Pod.
-    augment_snapshot_adjacency(snapshot, &svc_by_ns_name, &by_uid, &mut adj);
+    // Augment adjacency directly from snapshot Gateway -> HTTPRoute, Ingress -> Service,
+    // HTTPRoute -> Service, Service -> Pod/Workload, Workload -> ReplicaSet -> Pod.
+    augment_snapshot_adjacency(snapshot, &gw_by_ns_name, &svc_by_ns_name, &by_uid, &mut adj);
 
     // BFS from all public entrypoints to propagate PublicEntrypoint reachability and shortest hop path.
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -300,8 +396,8 @@ pub fn analyze_attack_paths(
         }
     }
 
-    // 5. Egress NetworkPolicy coverage
-    let egress_restricted_workloads = compute_egress_restricted_set(snapshot, reachability);
+    // 5. Egress NetworkPolicy coverage (strictly from Egress NetworkPolicy / Cilium egress rules)
+    let egress_restricted_workloads = compute_egress_restricted_set(snapshot);
 
     // 6. Evaluate every candidate workload / standalone Pod for toxic combinations
     let candidate_kinds = [
@@ -313,16 +409,22 @@ pub fn analyze_attack_paths(
         "Pod",
     ];
 
-    // Track Pods belonging to a Deployment/StatefulSet/DaemonSet so we don't duplicate
-    // identical chains for every replica if the owning controller is already present.
+    // Track Pods genuinely owned (via ownerReferences / owner_uids, directly or via ReplicaSet)
+    // by a Deployment/StatefulSet/DaemonSet so standalone privileged Pods sharing labels are
+    // NEVER suppressed.
     let mut pods_covered_by_controller: HashSet<String> = HashSet::new();
     let controller_records: Vec<&ResourceRecord> = ["Deployment", "StatefulSet", "DaemonSet"]
         .iter()
         .flat_map(|k| resources_of_kind(snapshot, k))
         .collect();
+    let replica_sets = resources_of_kind(snapshot, "ReplicaSet");
+    let mut rs_by_ns_name: HashMap<(String, String), &ResourceRecord> = HashMap::new();
+    for rs in &replica_sets {
+        rs_by_ns_name.insert((rec_ns(rs), rs.key.name.clone()), rs);
+    }
     let all_pods = resources_of_kind(snapshot, "Pod");
 
-    // Map controller canonical key -> matching child pods (to inherit Pod-level CVEs/PublicEntrypoint)
+    // Map controller canonical key -> owned child pods (to inherit Pod-level CVEs/PublicEntrypoint/RuntimeAlerts)
     let mut controller_child_pods: HashMap<String, Vec<&ResourceRecord>> = HashMap::new();
     for pod in &all_pods {
         let pod_ns = rec_ns(pod);
@@ -330,9 +432,7 @@ pub fn analyze_attack_paths(
             if rec_ns(ctrl) != pod_ns {
                 continue;
             }
-            let matched = extract_workload_selector(ctrl)
-                .is_some_and(|sel| !sel.is_empty() && sel.matches(&pod.labels));
-            if matched {
+            if pod_owned_by_controller(pod, ctrl, &by_uid, &rs_by_ns_name) {
                 let ctrl_ck = canonical_attack_object_key(&ctrl.key);
                 controller_child_pods.entry(ctrl_ck).or_default().push(pod);
                 pods_covered_by_controller.insert(canonical_attack_object_key(&pod.key));
@@ -389,11 +489,21 @@ pub fn analyze_attack_paths(
             }
 
             // ServiceAccount + RBAC + Cloud IAM
+            // Honor both Pod-level and ServiceAccount-level `automountServiceAccountToken`
+            // (Pod overrides ServiceAccount; `false` on SA disables automount when Pod leaves it unset).
             let sa_name = extract_service_account_name(rec);
-            let automount_disabled = extract_pod_spec(rec)
-                .and_then(|s| json_bool(s, &["automountServiceAccountToken"]))
-                == Some(false);
             let sa_pair = (ns.clone(), sa_name.clone());
+            let pod_automount =
+                extract_pod_spec(rec).and_then(|s| json_bool(s, &["automountServiceAccountToken"]));
+            let sa_automount = sa_by_ns_name
+                .get(&sa_pair)
+                .and_then(|sa_rec| sa_rec.summary_json.as_ref())
+                .and_then(|j| json_bool(j, &["automountServiceAccountToken"]));
+            let automount_disabled = match pod_automount {
+                Some(false) => true,
+                Some(true) => false,
+                None => sa_automount == Some(false),
+            };
             if !automount_disabled {
                 if sa_privileged.contains(&sa_pair) {
                     tags.insert(AttackPathRiskTag::PrivilegedSa);
@@ -408,6 +518,29 @@ pub fn analyze_attack_paths(
                     tags.insert(AttackPathRiskTag::CloudIamRole);
                 }
             }
+
+            // Active Runtime Security Alerts (Falco / Tetragon, `F-23.8`)
+            let mut worst_runtime_sev: Option<SecuritySeverity> = runtime_sev_by_ns_name
+                .get(&(ns.clone(), rec.key.name.clone()))
+                .copied();
+            for cp in child_pods {
+                if let Some(&sev) = runtime_sev_by_ns_name.get(&(rec_ns(cp), cp.key.name.clone())) {
+                    worst_runtime_sev = Some(match worst_runtime_sev {
+                        Some(prev) if prev < sev => prev,
+                        _ => sev,
+                    });
+                }
+            }
+            let runtime_boost: u8 = if let Some(sev) = worst_runtime_sev {
+                tags.insert(AttackPathRiskTag::ActiveRuntimeAlert);
+                match sev {
+                    SecuritySeverity::Critical | SecuritySeverity::High => 25,
+                    SecuritySeverity::Medium => 10,
+                    SecuritySeverity::Low | SecuritySeverity::Unknown => 5,
+                }
+            } else {
+                0
+            };
 
             // NoEgressNetPol
             let has_egress_policy = egress_restricted_workloads.contains(&ck)
@@ -445,7 +578,7 @@ pub fn analyze_attack_paths(
                 continue;
             }
 
-            let score = compute_risk_score(&tags);
+            let score = compute_risk_score(&tags, runtime_boost);
             if score == 0 {
                 continue;
             }
@@ -558,10 +691,41 @@ fn is_public_service(rec: &ResourceRecord) -> bool {
 
 fn augment_snapshot_adjacency(
     snapshot: &ClusterSnapshot,
+    gw_by_ns_name: &HashMap<(String, String), &ResourceRecord>,
     svc_by_ns_name: &HashMap<(String, String), &ResourceRecord>,
     by_uid: &HashMap<&str, &ResourceRecord>,
     adj: &mut HashMap<String, Vec<String>>,
 ) {
+    // Gateway -> HTTPRoute via `spec.parentRefs`
+    for hr in resources_of_kind(snapshot, "HTTPRoute") {
+        let ns = rec_ns(hr);
+        let hr_ck = canonical_attack_object_key(&hr.key);
+        if let Some(parents) = hr
+            .summary_json
+            .as_ref()
+            .and_then(|j| json_at(j, &["spec", "parentRefs"]))
+            .and_then(Value::as_array)
+        {
+            for p in parents {
+                let p_kind = p.get("kind").and_then(Value::as_str).unwrap_or("Gateway");
+                if !p_kind.eq_ignore_ascii_case("Gateway") {
+                    continue;
+                }
+                if let Some(p_name) = p.get("name").and_then(Value::as_str) {
+                    let p_ns = p
+                        .get("namespace")
+                        .and_then(Value::as_str)
+                        .unwrap_or(ns.as_str());
+                    if let Some(gw) = gw_by_ns_name.get(&(p_ns.to_owned(), p_name.to_owned())) {
+                        adj.entry(canonical_attack_object_key(&gw.key))
+                            .or_default()
+                            .push(hr_ck.clone());
+                    }
+                }
+            }
+        }
+    }
+
     // Ingress -> Service
     for ing in resources_of_kind(snapshot, "Ingress") {
         let ns = rec_ns(ing);
@@ -791,39 +955,79 @@ fn extract_service_account_name(rec: &ResourceRecord) -> String {
         .to_owned()
 }
 
-fn compute_egress_restricted_set(
-    snapshot: &ClusterSnapshot,
-    reachability: &ReachabilityMatrix,
-) -> HashSet<String> {
-    let mut restricted: HashSet<String> = HashSet::new();
+fn pod_owned_by_controller(
+    pod: &ResourceRecord,
+    ctrl: &ResourceRecord,
+    by_uid: &HashMap<&str, &ResourceRecord>,
+    rs_by_ns_name: &HashMap<(String, String), &ResourceRecord>,
+) -> bool {
+    let ctrl_uid = ctrl.key.uid.as_str();
+    let ctrl_kind = ctrl.key.kind.kind.as_str();
+    let ctrl_name = ctrl.key.name.as_str();
+    let pod_ns = rec_ns(pod);
 
-    // 1. Check ReachabilityMatrix cells: if any outgoing cell for a workload has a policy or Deny/Partial,
-    // treat that workload as egress-governed.
-    if !reachability.workloads.is_empty() {
-        let mut restricted_names: HashSet<&str> = HashSet::new();
-        for cell in &reachability.cells {
-            if let Some(src_name) = reachability.workloads.get(cell.src_idx)
-                && (!cell.policies.is_empty()
-                    || matches!(
-                        cell.verdict,
-                        ReachabilityVerdict::Deny | ReachabilityVerdict::Partial
-                    ))
-            {
-                restricted_names.insert(src_name.as_str());
-            }
+    let matches_ctrl = |uid: &str, kind: &str, name: &str| -> bool {
+        (!ctrl_uid.is_empty() && uid == ctrl_uid)
+            || (kind.eq_ignore_ascii_case(ctrl_kind) && name == ctrl_name)
+    };
+
+    // 1. Direct owner_uids match on controller or owning ReplicaSet
+    for uid in &pod.owner_uids {
+        if !ctrl_uid.is_empty() && uid.as_str() == ctrl_uid {
+            return true;
         }
-        for rec in all_resources(snapshot) {
-            if rec.key.namespace.as_deref() == Some(reachability.namespace.as_str())
-                && restricted_names.contains(rec.key.name.as_str())
+        if let Some(parent) = by_uid.get(uid.as_str())
+            && parent.key.kind.kind.eq_ignore_ascii_case("ReplicaSet")
+            && rs_owned_by_controller(parent, ctrl)
+        {
+            return true;
+        }
+    }
+
+    // 2. metadata.ownerReferences match (direct or transitive via ReplicaSet)
+    for (uid, kind, name) in owner_ref_tuples(pod) {
+        if matches_ctrl(&uid, &kind, &name) {
+            return true;
+        }
+        if kind.eq_ignore_ascii_case("ReplicaSet") {
+            let rs_rec = (!uid.is_empty())
+                .then(|| by_uid.get(uid.as_str()).copied())
+                .flatten()
+                .or_else(|| rs_by_ns_name.get(&(pod_ns.clone(), name.clone())).copied());
+            if let Some(rs) = rs_rec
+                && rs_owned_by_controller(rs, ctrl)
             {
-                restricted.insert(canonical_attack_object_key(&rec.key));
+                return true;
+            }
+            // Fallback when ReplicaSet object itself isn't cached: ReplicaSet name `<deploy>-<hash>`
+            if ctrl_kind.eq_ignore_ascii_case("Deployment")
+                && let Some((prefix, _)) = name.rsplit_once('-')
+                && prefix == ctrl_name
+            {
+                return true;
             }
         }
     }
 
-    // 2. Check NetworkPolicy objects directly in snapshot for Egress policyTypes.
-    let netpols = resources_of_kind(snapshot, "NetworkPolicy");
-    for np in netpols {
+    false
+}
+
+fn rs_owned_by_controller(rs: &ResourceRecord, ctrl: &ResourceRecord) -> bool {
+    let ctrl_uid = ctrl.key.uid.as_str();
+    if !ctrl_uid.is_empty() && rs.owner_uids.iter().any(|u| u.as_str() == ctrl_uid) {
+        return true;
+    }
+    owner_ref_tuples(rs).iter().any(|(uid, kind, name)| {
+        (!ctrl_uid.is_empty() && uid == ctrl_uid)
+            || (kind.eq_ignore_ascii_case(&ctrl.key.kind.kind) && name.as_str() == ctrl.key.name)
+    })
+}
+
+fn compute_egress_restricted_set(snapshot: &ClusterSnapshot) -> HashSet<String> {
+    let mut restricted: HashSet<String> = HashSet::new();
+
+    // 1. Standard Kubernetes NetworkPolicy objects with Egress policyTypes or spec.egress.
+    for np in resources_of_kind(snapshot, "NetworkPolicy") {
         let Some(j) = np.summary_json.as_ref() else {
             continue;
         };
@@ -833,7 +1037,7 @@ fn compute_egress_restricted_set(
                 arr.iter()
                     .any(|t| t.as_str().is_some_and(|s| s.eq_ignore_ascii_case("Egress")))
             })
-            || json_at(j, &["spec", "egress"]).is_some();
+            || json_at(j, &["spec", "egress"]).is_some_and(|v| !v.is_null());
         if !has_egress {
             continue;
         }
@@ -855,10 +1059,53 @@ fn compute_egress_restricted_set(
         }
     }
 
+    // 2. CiliumNetworkPolicy (namespaced) & CiliumClusterwideNetworkPolicy (cluster-scoped)
+    // with `egress` or `egressDeny` rules.
+    for cilium_kind in ["CiliumNetworkPolicy", "CiliumClusterwideNetworkPolicy"] {
+        let clusterwide = cilium_kind == "CiliumClusterwideNetworkPolicy";
+        for cnp in resources_of_kind(snapshot, cilium_kind) {
+            let Some(j) = cnp.summary_json.as_ref() else {
+                continue;
+            };
+            let mut spec_entries: Vec<&Value> = Vec::new();
+            if let Some(spec) = j.get("spec").filter(|v| v.is_object()) {
+                spec_entries.push(spec);
+            }
+            if let Some(specs) = j.get("specs").and_then(Value::as_array) {
+                spec_entries.extend(specs.iter().filter(|v| v.is_object()));
+            }
+
+            let cnp_ns = rec_ns(cnp);
+            for spec in spec_entries {
+                let has_egress = spec.get("egress").is_some_and(|v| !v.is_null())
+                    || spec.get("egressDeny").is_some_and(|v| !v.is_null());
+                if !has_egress {
+                    continue;
+                }
+                let sel = spec
+                    .get("endpointSelector")
+                    .and_then(LabelSelectorSpec::from_k8s_selector_json)
+                    .unwrap_or_default();
+                for rec in all_resources(snapshot) {
+                    if !clusterwide && rec_ns(rec) != cnp_ns {
+                        continue;
+                    }
+                    let template_labels = extract_template_labels(rec);
+                    if sel.is_empty()
+                        || sel.matches(&rec.labels)
+                        || (!template_labels.is_empty() && sel.matches(&template_labels))
+                    {
+                        restricted.insert(canonical_attack_object_key(&rec.key));
+                    }
+                }
+            }
+        }
+    }
+
     restricted
 }
 
-fn compute_risk_score(tags: &HashSet<AttackPathRiskTag>) -> u8 {
+fn compute_risk_score(tags: &HashSet<AttackPathRiskTag>, runtime_boost: u8) -> u8 {
     let mut score: u16 = 0;
     for tag in tags {
         score += match tag {
@@ -870,7 +1117,7 @@ fn compute_risk_score(tags: &HashSet<AttackPathRiskTag>) -> u8 {
             AttackPathRiskTag::CriticalCve => 15,
             AttackPathRiskTag::SecretReadAccess => 15,
             AttackPathRiskTag::NoEgressNetPol => 10,
-            AttackPathRiskTag::ActiveRuntimeAlert => 25,
+            AttackPathRiskTag::ActiveRuntimeAlert => u16::from(runtime_boost),
         };
     }
 

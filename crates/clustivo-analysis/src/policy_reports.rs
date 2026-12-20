@@ -14,7 +14,9 @@ use clustivo_types::{
 };
 use serde_json::Value;
 
-use crate::helpers::{all_resources, json_at, json_i64, json_str, parse_rfc3339_epoch_ms};
+use crate::helpers::{
+    all_resources, json_at, json_i64, json_str, parse_rfc3339_epoch_ms, pluralize_k8s_kind,
+};
 
 /// Parses raw `wgpolicyk8s.io` `PolicyReport` / `ClusterPolicyReport` objects and Gatekeeper
 /// `Constraint` objects into a unified [`PolicyReportSummary`] correlated against `snapshot`
@@ -25,6 +27,20 @@ pub fn parse_policy_reports(
     raw_reports: &[Value],
     now_ms: i64,
 ) -> PolicyReportSummary {
+    parse_policy_reports_in_namespace(snapshot, raw_reports, None, now_ms)
+}
+
+/// Parses raw `wgpolicyk8s.io` `PolicyReport` / `ClusterPolicyReport` objects and Gatekeeper
+/// `Constraint` objects into a unified [`PolicyReportSummary`], enforcing optional `namespace`
+/// scoping on findings (`F-20.3`).
+#[must_use]
+pub fn parse_policy_reports_in_namespace(
+    snapshot: &ClusterSnapshot,
+    raw_reports: &[Value],
+    namespace: Option<&str>,
+    now_ms: i64,
+) -> PolicyReportSummary {
+    let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
     let lookup = SnapshotObjectLookup::build(snapshot);
     let mut findings: Vec<PolicyReportFinding> = Vec::new();
     let mut detected_sources: BTreeSet<String> = BTreeSet::new();
@@ -84,6 +100,13 @@ pub fn parse_policy_reports(
                 &mut detected_sources,
             );
         } else {
+            let report_ns = json_str(raw, &["metadata", "namespace"]);
+            if let Some(req_ns) = ns_filter
+                && kind.eq_ignore_ascii_case("PolicyReport")
+                && report_ns.is_some_and(|rns| rns != req_ns)
+            {
+                continue;
+            }
             let extra_counts = parse_wgpolicy_report(
                 &snapshot.cluster_id,
                 raw,
@@ -91,12 +114,21 @@ pub fn parse_policy_reports(
                 &mut findings,
                 &mut detected_sources,
             );
-            summary_pass = summary_pass.saturating_add(extra_counts.0);
-            summary_fail = summary_fail.saturating_add(extra_counts.1);
-            summary_warn = summary_warn.saturating_add(extra_counts.2);
-            summary_error = summary_error.saturating_add(extra_counts.3);
-            summary_skip = summary_skip.saturating_add(extra_counts.4);
+            let include_summary_counts = ns_filter.is_none_or(|req_ns| {
+                report_ns == Some(req_ns) || json_str(raw, &["scope", "namespace"]) == Some(req_ns)
+            });
+            if include_summary_counts {
+                summary_pass = summary_pass.saturating_add(extra_counts.0);
+                summary_fail = summary_fail.saturating_add(extra_counts.1);
+                summary_warn = summary_warn.saturating_add(extra_counts.2);
+                summary_error = summary_error.saturating_add(extra_counts.3);
+                summary_skip = summary_skip.saturating_add(extra_counts.4);
+            }
         }
+    }
+
+    if let Some(req_ns) = ns_filter {
+        findings.retain(|f| f.target.as_ref().and_then(|t| t.namespace.as_deref()) == Some(req_ns));
     }
 
     // Tally counts from parsed findings + summary-only reports.
@@ -229,7 +261,7 @@ impl<'a> SnapshotObjectLookup<'a> {
                 group,
                 version,
                 kind: kind.to_owned(),
-                plural: format!("{}s", kind.to_ascii_lowercase()),
+                plural: pluralize_k8s_kind(kind),
                 namespaced: ns_opt.is_some(),
                 short_names: Vec::new(),
                 category: ResourceCategory::Workloads,
@@ -258,10 +290,17 @@ fn parse_wgpolicy_report(
         .or_else(|| json_str(raw, &["source"]))
         .map(normalize_source);
 
+    let report_kind = json_str(raw, &["kind"]).unwrap_or("PolicyReport");
+    let is_namespaced_report =
+        report_kind.eq_ignore_ascii_case("PolicyReport") && report_ns.is_some();
+
     let report_scope_target = raw.get("scope").and_then(|s| {
         let kind = s.get("kind").and_then(Value::as_str)?;
         let name = s.get("name").and_then(Value::as_str)?;
         let ns = s.get("namespace").and_then(Value::as_str).or(report_ns);
+        if is_namespaced_report && ns != report_ns {
+            return None;
+        }
         let api_version = s.get("apiVersion").and_then(Value::as_str);
         let uid = s.get("uid").and_then(Value::as_str);
         Some(lookup.resolve(cluster_id, api_version, kind, ns, name, uid))
@@ -328,9 +367,13 @@ fn parse_wgpolicy_report(
         let resources = item.get("resources").and_then(Value::as_array);
         if let Some(res_arr) = resources.filter(|a| !a.is_empty()) {
             for r in res_arr {
+                let explicit_ns = r.get("namespace").and_then(Value::as_str);
+                if is_namespaced_report && explicit_ns.is_some_and(|ns| Some(ns) != report_ns) {
+                    continue;
+                }
                 let target = r.get("kind").and_then(Value::as_str).and_then(|kind| {
                     let name = r.get("name").and_then(Value::as_str)?;
-                    let ns = r.get("namespace").and_then(Value::as_str).or(report_ns);
+                    let ns = explicit_ns.or(report_ns);
                     let api_version = r.get("apiVersion").and_then(Value::as_str);
                     let uid = r.get("uid").and_then(Value::as_str);
                     Some(lookup.resolve(cluster_id, api_version, kind, ns, name, uid))

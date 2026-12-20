@@ -1,0 +1,485 @@
+//! Pure-Rust Multi-Cluster Fleet & Federation Controller Inspector (`F-23.9`).
+//!
+//! Strictly read-only parser for:
+//! - **Karmada** (`cluster.karmada.io/*`, `policy.karmada.io/*`, `work.karmada.io/*`)
+//! - **Open Cluster Management (OCM)** (`cluster.open-cluster-management.io/*`, `work.open-cluster-management.io/*`)
+//! - **Rancher Fleet** (`fleet.cattle.io/*`: `Cluster`, `GitRepo`, `Bundle`, `BundleDeployment`)
+//!
+//! Strips embedded credentials (`user:pass@`) from GitRepo URLs before emitting status summaries.
+
+use std::collections::BTreeSet;
+
+use clustivo_types::{
+    ClusterSnapshot, FederatedMemberCluster, FederationBindingRow, FederationControllerKind,
+    FederationReport, HealthLevel, ResourceRecord,
+};
+use serde_json::Value;
+
+use crate::helpers::{all_resources, json_at, json_bool, json_i64, json_str};
+
+/// Inspects a hub [`ClusterSnapshot`] for Karmada, Open Cluster Management (OCM), and Rancher
+/// Fleet federation resources (`F-23.9`).
+#[must_use]
+pub fn inspect_federation(snapshot: &ClusterSnapshot, now_ms: i64) -> FederationReport {
+    let mut controllers: BTreeSet<u8> = BTreeSet::new();
+    let mut member_clusters: Vec<FederatedMemberCluster> = Vec::new();
+    let mut bindings: Vec<FederationBindingRow> = Vec::new();
+
+    for dk in &snapshot.discovered_kinds {
+        let g = dk.group.to_ascii_lowercase();
+        if g.ends_with("karmada.io") {
+            controllers.insert(0);
+        } else if g.ends_with("open-cluster-management.io") {
+            controllers.insert(1);
+        } else if g == "fleet.cattle.io" {
+            controllers.insert(2);
+        }
+    }
+
+    for rec in all_resources(snapshot) {
+        let group = rec.key.kind.group.to_ascii_lowercase();
+        let kind = rec.key.kind.kind.as_str();
+
+        // 1. Karmada
+        if group.ends_with("karmada.io") {
+            controllers.insert(0);
+            match kind {
+                "Cluster" => member_clusters.push(parse_karmada_member(rec)),
+                "PropagationPolicy"
+                | "ClusterPropagationPolicy"
+                | "ResourceBinding"
+                | "ClusterResourceBinding" => bindings.push(parse_karmada_binding(rec)),
+                _ => {}
+            }
+        }
+        // 2. Open Cluster Management (OCM)
+        else if group.ends_with("open-cluster-management.io") {
+            controllers.insert(1);
+            match kind {
+                "ManagedCluster" => member_clusters.push(parse_ocm_member(rec)),
+                "ManifestWork" | "Placement" | "PlacementDecision" => {
+                    bindings.push(parse_ocm_binding(rec));
+                }
+                _ => {}
+            }
+        }
+        // 3. Rancher Fleet
+        else if group == "fleet.cattle.io" {
+            controllers.insert(2);
+            match kind {
+                "Cluster" => member_clusters.push(parse_fleet_member(rec)),
+                "GitRepo" | "Bundle" | "BundleDeployment" => {
+                    bindings.push(parse_fleet_binding(rec));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    member_clusters.sort_by(|a, b| {
+        controller_rank(a.controller)
+            .cmp(&controller_rank(b.controller))
+            .then_with(|| a.member_name.cmp(&b.member_name))
+    });
+
+    bindings.sort_by(|a, b| {
+        controller_rank(a.controller)
+            .cmp(&controller_rank(b.controller))
+            .then_with(|| a.key.namespace.cmp(&b.key.namespace))
+            .then_with(|| a.key.name.cmp(&b.key.name))
+    });
+
+    let detected_controllers: Vec<FederationControllerKind> = controllers
+        .into_iter()
+        .map(|code| match code {
+            0 => FederationControllerKind::Karmada,
+            1 => FederationControllerKind::OpenClusterManagement,
+            _ => FederationControllerKind::RancherFleet,
+        })
+        .collect();
+
+    FederationReport {
+        hub_cluster_id: snapshot.cluster_id.clone(),
+        detected_controllers,
+        member_clusters,
+        bindings,
+        scanned_at_epoch_ms: now_ms,
+    }
+}
+
+fn parse_karmada_member(rec: &ResourceRecord) -> FederatedMemberCluster {
+    let j = rec.summary_json.as_ref();
+    let ready =
+        condition_status_true(j, "Ready").unwrap_or_else(|| rec.health == HealthLevel::Healthy);
+    let sync_mode = j
+        .and_then(|v| json_str(v, &["spec", "syncMode"]))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let k8s_version = j
+        .and_then(|v| json_str(v, &["status", "kubernetesVersion"]))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let health = if ready {
+        HealthLevel::Healthy
+    } else {
+        HealthLevel::Error
+    };
+    let summary = format!(
+        "Karmada member ({}) — {}",
+        sync_mode.as_deref().unwrap_or("Push"),
+        if ready { "Ready" } else { "NotReady" }
+    );
+
+    FederatedMemberCluster {
+        controller: FederationControllerKind::Karmada,
+        key: rec.key.clone(),
+        member_name: rec.key.name.clone(),
+        ready,
+        health,
+        sync_mode,
+        k8s_version,
+        summary,
+    }
+}
+
+fn parse_karmada_binding(rec: &ResourceRecord) -> FederationBindingRow {
+    let j = rec.summary_json.as_ref();
+    let kind = rec.key.kind.kind.as_str();
+    let mut placed_clusters: Vec<String> = Vec::new();
+
+    if let Some(arr) = j
+        .and_then(|v| json_at(v, &["spec", "clusters"]))
+        .and_then(Value::as_array)
+    {
+        for c in arr {
+            if let Some(name) = c.get("name").and_then(Value::as_str) {
+                placed_clusters.push(name.to_owned());
+            }
+        }
+    }
+    if placed_clusters.is_empty()
+        && let Some(arr) = j
+            .and_then(|v| json_at(v, &["spec", "placement", "clusterAffinity", "clusterNames"]))
+            .and_then(Value::as_array)
+    {
+        for c in arr {
+            if let Some(name) = c.as_str() {
+                placed_clusters.push(name.to_owned());
+            }
+        }
+    }
+    placed_clusters.sort();
+    placed_clusters.dedup();
+
+    let desired_clusters = u32::try_from(placed_clusters.len()).unwrap_or(u32::MAX);
+    let ready_clusters = if let Some(agg) = j
+        .and_then(|v| json_at(v, &["status", "aggregatedStatus"]))
+        .and_then(Value::as_array)
+    {
+        agg.iter()
+            .filter(|s| s.get("applied").and_then(Value::as_bool).unwrap_or(false))
+            .count() as u32
+    } else if condition_status_true(j, "Scheduled") == Some(true)
+        || matches!(kind, "PropagationPolicy" | "ClusterPropagationPolicy")
+    {
+        desired_clusters
+    } else {
+        0
+    };
+
+    let target_resource = j
+        .and_then(|v| {
+            let rk = json_str(v, &["spec", "resource", "kind"])?;
+            let rn = json_str(v, &["spec", "resource", "name"])?;
+            Some(format!("{rk}/{rn}"))
+        })
+        .or_else(|| {
+            j.and_then(|v| json_at(v, &["spec", "resourceSelectors"]))
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|s| {
+                    let rk = s.get("kind").and_then(Value::as_str)?;
+                    let rn = s.get("name").and_then(Value::as_str).unwrap_or("*");
+                    Some(format!("{rk}/{rn}"))
+                })
+        })
+        .unwrap_or_else(|| format!("{kind}/{}", rec.key.name));
+
+    let health = if desired_clusters > 0 && ready_clusters >= desired_clusters {
+        HealthLevel::Healthy
+    } else if desired_clusters == 0 {
+        HealthLevel::Pending
+    } else {
+        HealthLevel::Warning
+    };
+
+    FederationBindingRow {
+        controller: FederationControllerKind::Karmada,
+        key: rec.key.clone(),
+        policy_or_repo_name: rec.key.name.clone(),
+        target_resource,
+        placed_clusters,
+        ready_clusters,
+        desired_clusters,
+        health,
+        status_summary: format!("{ready_clusters}/{desired_clusters} clusters applied"),
+    }
+}
+
+fn parse_ocm_member(rec: &ResourceRecord) -> FederatedMemberCluster {
+    let j = rec.summary_json.as_ref();
+    let ready = condition_status_true(j, "ManagedClusterConditionAvailable")
+        .or_else(|| condition_status_true(j, "Ready"))
+        .unwrap_or(rec.health == HealthLevel::Healthy);
+    let hub_accepts = j
+        .and_then(|v| json_bool(v, &["spec", "hubAcceptsClient"]))
+        .unwrap_or(false);
+    let sync_mode = Some(if hub_accepts {
+        "HubAcceptsClient".to_owned()
+    } else {
+        "PendingAccept".to_owned()
+    });
+    let k8s_version = j
+        .and_then(|v| json_str(v, &["status", "version", "kubernetes"]))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let health = if ready {
+        HealthLevel::Healthy
+    } else if !hub_accepts {
+        HealthLevel::Pending
+    } else {
+        HealthLevel::Error
+    };
+    let summary = format!(
+        "OCM ManagedCluster — {}",
+        if ready { "Available" } else { "Unavailable" }
+    );
+
+    FederatedMemberCluster {
+        controller: FederationControllerKind::OpenClusterManagement,
+        key: rec.key.clone(),
+        member_name: rec.key.name.clone(),
+        ready,
+        health,
+        sync_mode,
+        k8s_version,
+        summary,
+    }
+}
+
+fn parse_ocm_binding(rec: &ResourceRecord) -> FederationBindingRow {
+    let j = rec.summary_json.as_ref();
+    let kind = rec.key.kind.kind.as_str();
+
+    let mut placed_clusters: Vec<String> = Vec::new();
+    if kind == "ManifestWork" {
+        if let Some(ns) = rec.key.namespace.as_deref() {
+            placed_clusters.push(ns.to_owned());
+        }
+    } else if let Some(decisions) = j
+        .and_then(|v| json_at(v, &["status", "decisions"]))
+        .and_then(Value::as_array)
+    {
+        for d in decisions {
+            if let Some(cn) = d.get("clusterName").and_then(Value::as_str) {
+                placed_clusters.push(cn.to_owned());
+            }
+        }
+    }
+    placed_clusters.sort();
+    placed_clusters.dedup();
+
+    let desired_clusters = j
+        .and_then(|v| json_i64(v, &["status", "numberOfSelectedClusters"]))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or_else(|| u32::try_from(placed_clusters.len()).unwrap_or(u32::MAX));
+
+    let applied_ok = condition_status_true(j, "Applied")
+        .or_else(|| condition_status_true(j, "Available"))
+        .or_else(|| condition_status_true(j, "PlacementSatisfied"))
+        .unwrap_or(rec.health == HealthLevel::Healthy);
+    let ready_clusters = if applied_ok { desired_clusters } else { 0 };
+
+    let target_resource = j
+        .and_then(|v| json_at(v, &["spec", "workload", "manifests"]))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(|m| {
+            let mk = m.get("kind").and_then(Value::as_str)?;
+            let mn = json_str(m, &["metadata", "name"]).unwrap_or("*");
+            Some(format!("{mk}/{mn}"))
+        })
+        .unwrap_or_else(|| format!("{kind}/{}", rec.key.name));
+
+    let health = if desired_clusters > 0 && ready_clusters >= desired_clusters {
+        HealthLevel::Healthy
+    } else if desired_clusters == 0 {
+        HealthLevel::Pending
+    } else {
+        HealthLevel::Warning
+    };
+
+    FederationBindingRow {
+        controller: FederationControllerKind::OpenClusterManagement,
+        key: rec.key.clone(),
+        policy_or_repo_name: rec.key.name.clone(),
+        target_resource,
+        placed_clusters,
+        ready_clusters,
+        desired_clusters,
+        health,
+        status_summary: format!("OCM {kind}: {ready_clusters}/{desired_clusters} ready"),
+    }
+}
+
+fn parse_fleet_member(rec: &ResourceRecord) -> FederatedMemberCluster {
+    let j = rec.summary_json.as_ref();
+    let ready =
+        condition_status_true(j, "Ready").unwrap_or_else(|| rec.health == HealthLevel::Healthy);
+    let k8s_version = j
+        .and_then(|v| json_str(v, &["status", "agent", "lastSeen"]))
+        .map(|_| String::new())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            j.and_then(|v| json_str(v, &["status", "display", "state"]))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+    let ready_bundles = j
+        .and_then(|v| json_i64(v, &["status", "summary", "ready"]))
+        .unwrap_or(0);
+    let desired_bundles = j
+        .and_then(|v| json_i64(v, &["status", "summary", "desiredReady"]))
+        .unwrap_or(0);
+
+    FederatedMemberCluster {
+        controller: FederationControllerKind::RancherFleet,
+        key: rec.key.clone(),
+        member_name: rec.key.name.clone(),
+        ready,
+        health: if ready {
+            HealthLevel::Healthy
+        } else {
+            HealthLevel::Warning
+        },
+        sync_mode: Some("Pull".to_owned()),
+        k8s_version,
+        summary: format!("Fleet cluster: {ready_bundles}/{desired_bundles} bundles ready"),
+    }
+}
+
+fn parse_fleet_binding(rec: &ResourceRecord) -> FederationBindingRow {
+    let j = rec.summary_json.as_ref();
+    let kind = rec.key.kind.kind.as_str();
+
+    let desired_clusters = j
+        .and_then(|v| json_i64(v, &["status", "desiredReadyClusters"]))
+        .or_else(|| j.and_then(|v| json_i64(v, &["status", "summary", "desiredReady"])))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+    let ready_clusters = j
+        .and_then(|v| json_i64(v, &["status", "readyClusters"]))
+        .or_else(|| j.and_then(|v| json_i64(v, &["status", "summary", "ready"])))
+        .and_then(|n| u32::try_from(n).ok())
+        .unwrap_or(0);
+
+    let mut placed_clusters: Vec<String> = Vec::new();
+    if let Some(cluster_label) = rec.labels.get("fleet.cattle.io/cluster") {
+        placed_clusters.push(cluster_label.clone());
+    } else if let Some(targets) = j
+        .and_then(|v| json_at(v, &["spec", "targets"]))
+        .and_then(Value::as_array)
+    {
+        for t in targets {
+            if let Some(name) = t
+                .get("clusterName")
+                .or_else(|| t.get("clusterGroup"))
+                .or_else(|| t.get("name"))
+                .and_then(Value::as_str)
+                && !name.is_empty()
+            {
+                placed_clusters.push(name.to_owned());
+            }
+        }
+    }
+    placed_clusters.sort();
+    placed_clusters.dedup();
+
+    let target_resource = if kind == "GitRepo" {
+        let raw_repo = j.and_then(|v| json_str(v, &["spec", "repo"])).unwrap_or("");
+        let branch = j
+            .and_then(|v| json_str(v, &["spec", "branch"]))
+            .unwrap_or("main");
+        let safe_repo = strip_url_credentials(raw_repo);
+        if safe_repo.is_empty() {
+            format!("GitRepo/{}", rec.key.name)
+        } else {
+            format!("{safe_repo}@{branch}")
+        }
+    } else {
+        format!("{kind}/{}", rec.key.name)
+    };
+
+    let health = if desired_clusters > 0 && ready_clusters >= desired_clusters {
+        HealthLevel::Healthy
+    } else if desired_clusters == 0 && ready_clusters == 0 {
+        HealthLevel::Pending
+    } else {
+        HealthLevel::Warning
+    };
+
+    FederationBindingRow {
+        controller: FederationControllerKind::RancherFleet,
+        key: rec.key.clone(),
+        policy_or_repo_name: rec.key.name.clone(),
+        target_resource,
+        placed_clusters,
+        ready_clusters,
+        desired_clusters,
+        health,
+        status_summary: format!("Fleet {kind}: {ready_clusters}/{desired_clusters} clusters ready"),
+    }
+}
+
+/// Strips embedded `user:password@` credentials from any `scheme://user:pass@host/...` URL so
+/// GitRepo secrets never leak into UI rows, exports, or diagnostics (`F-23.9`).
+fn strip_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(scheme_end) = trimmed.find("://") {
+        let scheme_part = &trimmed[..scheme_end + 3];
+        let rest = &trimmed[scheme_end + 3..];
+        let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..auth_end];
+        let tail = &rest[auth_end..];
+        if let Some((_, host_part)) = authority.rsplit_once('@') {
+            return format!("{scheme_part}{host_part}{tail}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn condition_status_true(root: Option<&Value>, cond_type: &str) -> Option<bool> {
+    let arr = root
+        .and_then(|v| json_at(v, &["status", "conditions"]))
+        .and_then(Value::as_array)?;
+    for c in arr {
+        if c.get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t.eq_ignore_ascii_case(cond_type))
+        {
+            return c
+                .get("status")
+                .and_then(Value::as_str)
+                .map(|s| s.eq_ignore_ascii_case("True"));
+        }
+    }
+    None
+}
+
+fn controller_rank(c: FederationControllerKind) -> u8 {
+    match c {
+        FederationControllerKind::Karmada => 0,
+        FederationControllerKind::OpenClusterManagement => 1,
+        FederationControllerKind::RancherFleet => 2,
+    }
+}

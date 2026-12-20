@@ -3,12 +3,14 @@
 use std::collections::{BTreeMap, HashSet};
 
 use clustivo_types::{
-    ContainerRoleKind, DerivedPodHealth, HealthLevel, PodStateBreakdown, PodTriageCard,
-    PodTriageCause, ResourceRecord, WorkloadDerivedStatus,
+    ClusterSnapshot, ContainerRoleKind, DerivedPodHealth, HealthLevel, PodStateBreakdown,
+    PodTriageCard, PodTriageCause, ResourceRecord, WorkloadDerivedStatus,
 };
 use serde_json::Value;
 
-use crate::helpers::{extract_workload_selector, json_at, json_i64, json_str, owner_ref_tuples};
+use crate::helpers::{
+    extract_workload_selector, json_at, json_i64, json_str, owner_ref_tuples, resources_of_kind,
+};
 
 /// Restart-rate anomaly assessment for a Pod or workload.
 #[derive(Clone, Debug, PartialEq)]
@@ -213,8 +215,10 @@ pub fn classify_pod_state(pod: &ResourceRecord) -> (String, HealthLevel) {
 ///
 /// Matches Pods by:
 /// 1. Direct `owner_uids` / `metadata.ownerReferences` pointing to `workload.key.uid`,
-/// 2. Transitive ownership via `intermediate_rs_uids` (e.g. Deployment -> ReplicaSet -> Pod),
-/// 3. Namespace + label selector match when present.
+/// 2. Transitive ownership via `intermediate_owner_uids` (e.g. `Deployment -> ReplicaSet -> Pod`
+///    or `CronJob -> Job -> Pod`),
+/// 3. Namespace + label selector match when present (including `CronJob` job-template labels when
+///    no explicit intermediate Job UIDs are passed).
 #[must_use]
 pub fn derive_workload_status(
     workload: &ResourceRecord,
@@ -328,6 +332,154 @@ pub fn derive_workload_status(
         total_pods: u32::try_from(matched_pods.len()).unwrap_or(u32::MAX),
         total_restarts,
         breakdown,
+    }
+}
+
+/// Computes `WorkloadDerivedStatus` for a `CronJob` by traversing `CronJob -> Job -> Pod`
+/// ownership chains (matching child Jobs by `owner_uids` or `metadata.ownerReferences`) (`F-04.2`).
+#[must_use]
+pub fn derive_cronjob_status(
+    cronjob: &ResourceRecord,
+    jobs: &[&ResourceRecord],
+    pods: &[&ResourceRecord],
+) -> WorkloadDerivedStatus {
+    let cj_uid = cronjob.key.uid.as_str();
+    let cj_ns = cronjob.key.namespace.as_deref();
+    let cj_name = cronjob.key.name.as_str();
+
+    let mut owned_job_uids: Vec<&str> = Vec::new();
+    let mut owned_job_names: HashSet<&str> = HashSet::new();
+    for job in jobs {
+        if job.key.namespace.as_deref() != cj_ns {
+            continue;
+        }
+        let owned = (!cj_uid.is_empty() && job.owner_uids.iter().any(|u| u.as_str() == cj_uid))
+            || owner_ref_tuples(job).iter().any(|(uid, kind, name)| {
+                (!cj_uid.is_empty() && uid == cj_uid)
+                    || (kind.eq_ignore_ascii_case("CronJob") && name == cj_name)
+            });
+        if owned {
+            if !job.key.uid.as_str().is_empty() {
+                owned_job_uids.push(job.key.uid.as_str());
+            }
+            owned_job_names.insert(job.key.name.as_str());
+        }
+    }
+
+    if owned_job_uids.is_empty() && !owned_job_names.is_empty() {
+        // Fallback when child Jobs lack UIDs: match Pods via `ownerReferences` Job name or
+        // `job-name` label and roll up via a synthetic pass.
+        let matching_pods: Vec<&ResourceRecord> = pods
+            .iter()
+            .copied()
+            .filter(|pod| {
+                if pod.key.namespace.as_deref() != cj_ns {
+                    return false;
+                }
+                owner_ref_tuples(pod).iter().any(|(_, kind, name)| {
+                    kind.eq_ignore_ascii_case("Job") && owned_job_names.contains(name.as_str())
+                }) || pod
+                    .labels
+                    .get("job-name")
+                    .is_some_and(|jn| owned_job_names.contains(jn.as_str()))
+            })
+            .collect();
+        if !matching_pods.is_empty() {
+            let synth_owner_uids: Vec<&str> = matching_pods
+                .iter()
+                .flat_map(|p| p.owner_uids.iter().map(|u| u.as_str()))
+                .collect();
+            if !synth_owner_uids.is_empty() {
+                return derive_workload_status(cronjob, &matching_pods, &synth_owner_uids);
+            }
+            // Roll up matched pods directly using the same severity sorting.
+            let mut counts: BTreeMap<String, (u32, HealthLevel)> = BTreeMap::new();
+            let mut ready_pods = 0u32;
+            let mut total_restarts = 0u32;
+            for pod in &matching_pods {
+                let (state, health) = classify_pod_state(pod);
+                let entry = counts.entry(state).or_insert((0, health));
+                entry.0 += 1;
+                total_restarts = total_restarts.saturating_add(pod.restarts.unwrap_or(0));
+                let is_ready = match pod.ready_ratio {
+                    Some((r, t)) if t > 0 => r == t,
+                    _ => health == HealthLevel::Healthy && pod.status_phase == "Running",
+                };
+                if is_ready {
+                    ready_pods += 1;
+                }
+            }
+            let mut breakdown: Vec<PodStateBreakdown> = counts
+                .into_iter()
+                .map(|(state, (count, health))| PodStateBreakdown {
+                    state,
+                    count,
+                    health,
+                })
+                .collect();
+            breakdown.sort_by(|a, b| {
+                let ra = state_severity_rank(&a.state).0;
+                let rb = state_severity_rank(&b.state).0;
+                rb.cmp(&ra)
+                    .then_with(|| b.count.cmp(&a.count))
+                    .then_with(|| a.state.cmp(&b.state))
+            });
+            let worst = breakdown.first();
+            return DerivedPodHealth {
+                worst_state: worst.map_or_else(|| "Unknown".to_owned(), |w| w.state.clone()),
+                worst_count: worst.map_or(0, |w| w.count),
+                other_problem_count: breakdown
+                    .iter()
+                    .skip(1)
+                    .filter(|b| b.health != HealthLevel::Healthy)
+                    .map(|b| b.count)
+                    .sum(),
+                ready_pods,
+                total_pods: u32::try_from(matching_pods.len()).unwrap_or(u32::MAX),
+                total_restarts,
+                breakdown,
+            };
+        }
+    }
+
+    derive_workload_status(cronjob, pods, &owned_job_uids)
+}
+
+/// Computes `WorkloadDerivedStatus` for any workload (`Deployment`, `StatefulSet`, `DaemonSet`,
+/// `ReplicaSet`, `Job`, `CronJob`) directly from a [`ClusterSnapshot`] (`F-04.2`).
+#[must_use]
+pub fn derive_workload_status_from_snapshot(
+    snapshot: &ClusterSnapshot,
+    workload: &ResourceRecord,
+) -> WorkloadDerivedStatus {
+    let pods = resources_of_kind(snapshot, "Pod");
+    match workload.key.kind.kind.as_str() {
+        "CronJob" => {
+            let jobs = resources_of_kind(snapshot, "Job");
+            derive_cronjob_status(workload, &jobs, &pods)
+        }
+        "Deployment" => {
+            let rss = resources_of_kind(snapshot, "ReplicaSet");
+            let wl_uid = workload.key.uid.as_str();
+            let wl_ns = workload.key.namespace.as_deref();
+            let rs_uids: Vec<&str> = rss
+                .iter()
+                .filter(|rs| {
+                    rs.key.namespace.as_deref() == wl_ns
+                        && ((!wl_uid.is_empty()
+                            && rs.owner_uids.iter().any(|u| u.as_str() == wl_uid))
+                            || owner_ref_tuples(rs).iter().any(|(uid, kind, name)| {
+                                (!wl_uid.is_empty() && uid == wl_uid)
+                                    || (kind.eq_ignore_ascii_case("Deployment")
+                                        && name.as_str() == workload.key.name)
+                            }))
+                })
+                .map(|rs| rs.key.uid.as_str())
+                .filter(|u| !u.is_empty())
+                .collect();
+            derive_workload_status(workload, &pods, &rs_uids)
+        }
+        _ => derive_workload_status(workload, &pods, &[]),
     }
 }
 

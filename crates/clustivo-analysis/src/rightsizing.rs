@@ -331,20 +331,25 @@ pub fn assess_workload_reliability(
         }
     }
 
-    let has_pod_anti_affinity = pod
+    let anti_affinity_val = pod
         .summary_json
         .as_ref()
         .and_then(|j| json_at(j, &["spec", "affinity", "podAntiAffinity"]))
-        .is_some()
-        || owner_rec
-            .and_then(|r| r.summary_json.as_ref())
-            .and_then(|j| {
-                json_at(
-                    j,
-                    &["spec", "template", "spec", "affinity", "podAntiAffinity"],
-                )
-            })
-            .is_some();
+        .or_else(|| {
+            owner_rec
+                .and_then(|r| r.summary_json.as_ref())
+                .and_then(|j| {
+                    json_at(
+                        j,
+                        &["spec", "template", "spec", "affinity", "podAntiAffinity"],
+                    )
+                })
+        });
+    let has_pod_anti_affinity = anti_affinity_val.is_some();
+    let has_required_anti_affinity = anti_affinity_val
+        .and_then(|aa| aa.get("requiredDuringSchedulingIgnoredDuringExecution"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty());
 
     let mut warnings = Vec::new();
     if single_replica_risk {
@@ -362,6 +367,21 @@ pub fn assess_workload_reliability(
             "PodDisruptionBudget '{p}' currently allows 0 disruptions and will block eviction."
         ));
     }
+    if has_required_anti_affinity && !is_daemonset {
+        let schedulable_nodes = count_schedulable_nodes(snapshot, None);
+        if schedulable_nodes > 0
+            && replicas.is_some_and(|r| r > 0 && schedulable_nodes <= r as usize)
+        {
+            warnings.push(format!(
+                "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {owner_kind} '{owner_name}' leaves no spare schedulable node ({schedulable_nodes} schedulable node(s) for {} replica(s)); drain or rolling update may stall.",
+                replicas.unwrap_or(1)
+            ));
+        } else {
+            warnings.push(format!(
+                "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {owner_kind} '{owner_name}' constrains rescheduling during node drain."
+            ));
+        }
+    }
 
     WorkloadReliabilityGuardrail {
         owner_kind,
@@ -377,9 +397,13 @@ pub fn assess_workload_reliability(
 }
 
 /// Computes PDB & single-replica drain preview risks for every Pod scheduled on `node_name` (`F-14.3`).
+/// Computes PDB, single-replica, and hard `podAntiAffinity` drain preview risks for every Pod
+/// scheduled on `node_name` (`F-14.3`).
 #[must_use]
 pub fn assess_drain_pdb_risks(snapshot: &ClusterSnapshot, node_name: &str) -> Vec<DrainPdbRisk> {
     let mut risks = Vec::new();
+    let total_nodes = resources_of_kind(snapshot, "Node").len();
+    let remaining_schedulable_nodes = count_schedulable_nodes(snapshot, Some(node_name));
 
     for pod in resources_of_kind(snapshot, "Pod") {
         if pod.node_name.as_deref() != Some(node_name) {
@@ -397,11 +421,18 @@ pub fn assess_drain_pdb_risks(snapshot: &ClusterSnapshot, node_name: &str) -> Ve
             continue;
         }
 
+        let has_hard_anti_affinity = has_required_pod_anti_affinity(snapshot, pod);
+        let anti_affinity_blocked = has_hard_anti_affinity
+            && (total_nodes == 0
+                || guardrail
+                    .replicas
+                    .is_some_and(|r| r > 0 && remaining_schedulable_nodes < r as usize));
+
         if guardrail.pdb_blocks_disruption {
             risks.push(DrainPdbRisk {
                 pod_name: pod.key.name.clone(),
-                namespace: ns,
-                pdb_name: guardrail.pdb_name,
+                namespace: ns.clone(),
+                pdb_name: guardrail.pdb_name.clone(),
                 is_single_replica: guardrail.single_replica_risk,
                 reason: format!(
                     "PDB blocks eviction (disruptionsAllowed == 0) for {}/{}",
@@ -411,18 +442,29 @@ pub fn assess_drain_pdb_risks(snapshot: &ClusterSnapshot, node_name: &str) -> Ve
         } else if guardrail.single_replica_risk {
             risks.push(DrainPdbRisk {
                 pod_name: pod.key.name.clone(),
-                namespace: ns,
-                pdb_name: guardrail.pdb_name,
+                namespace: ns.clone(),
+                pdb_name: guardrail.pdb_name.clone(),
                 is_single_replica: true,
                 reason: format!(
                     "Single-replica {} '{}' will experience downtime if evicted",
                     guardrail.owner_kind, guardrail.owner_name
                 ),
             });
+        } else if anti_affinity_blocked {
+            risks.push(DrainPdbRisk {
+                pod_name: pod.key.name.clone(),
+                namespace: ns.clone(),
+                pdb_name: guardrail.pdb_name.clone(),
+                is_single_replica: false,
+                reason: format!(
+                    "Hard podAntiAffinity (requiredDuringSchedulingIgnoredDuringExecution) on {} '{}' cannot reschedule onto {remaining_schedulable_nodes} remaining schedulable node(s)",
+                    guardrail.owner_kind, guardrail.owner_name
+                ),
+            });
         } else if !guardrail.pdb_protected && !is_platform_namespace(&ns) {
             risks.push(DrainPdbRisk {
                 pod_name: pod.key.name.clone(),
-                namespace: ns,
+                namespace: ns.clone(),
                 pdb_name: None,
                 is_single_replica: false,
                 reason: format!(
@@ -621,22 +663,22 @@ pub fn extract_pod_resize_status(pod: &ResourceRecord) -> Option<PodResizeStatus
     }
 
     let mut allocated_resources: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    if let Some(statuses) =
-        json_at(json, &["status", "containerStatuses"]).and_then(Value::as_array)
-    {
-        for cs in statuses {
-            let Some(cname) = cs.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if let Some(alloc) = cs.get("allocatedResources").and_then(Value::as_object) {
-                let mut res_map = BTreeMap::new();
-                for (k, v) in alloc {
-                    if let Some(s) = v.as_str() {
-                        res_map.insert(k.clone(), s.to_owned());
+    for status_field in ["containerStatuses", "initContainerStatuses"] {
+        if let Some(statuses) = json_at(json, &["status", status_field]).and_then(Value::as_array) {
+            for cs in statuses {
+                let Some(cname) = cs.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if let Some(alloc) = cs.get("allocatedResources").and_then(Value::as_object) {
+                    let mut res_map = BTreeMap::new();
+                    for (k, v) in alloc {
+                        if let Some(s) = v.as_str() {
+                            res_map.insert(k.clone(), s.to_owned());
+                        }
                     }
-                }
-                if !res_map.is_empty() {
-                    allocated_resources.insert(cname.to_owned(), res_map);
+                    if !res_map.is_empty() {
+                        allocated_resources.insert(cname.to_owned(), res_map);
+                    }
                 }
             }
         }
@@ -652,4 +694,43 @@ pub fn extract_pod_resize_status(pod: &ResourceRecord) -> Option<PodResizeStatus
         allocated_resources,
         conditions,
     })
+}
+
+fn count_schedulable_nodes(snapshot: &ClusterSnapshot, exclude_node: Option<&str>) -> usize {
+    resources_of_kind(snapshot, "Node")
+        .into_iter()
+        .filter(|n| {
+            if exclude_node.is_some_and(|ex| n.key.name == ex) {
+                return false;
+            }
+            let unschedulable = n
+                .summary_json
+                .as_ref()
+                .and_then(|j| json_at(j, &["spec", "unschedulable"]).and_then(Value::as_bool))
+                .unwrap_or(false)
+                || n.status_phase.contains("SchedulingDisabled");
+            !unschedulable
+        })
+        .count()
+}
+
+fn has_required_pod_anti_affinity(snapshot: &ClusterSnapshot, pod: &ResourceRecord) -> bool {
+    let (_, _, _, owner_rec) = resolve_pod_owner_workload(snapshot, pod);
+    let aa = pod
+        .summary_json
+        .as_ref()
+        .and_then(|j| json_at(j, &["spec", "affinity", "podAntiAffinity"]))
+        .or_else(|| {
+            owner_rec
+                .and_then(|r| r.summary_json.as_ref())
+                .and_then(|j| {
+                    json_at(
+                        j,
+                        &["spec", "template", "spec", "affinity", "podAntiAffinity"],
+                    )
+                })
+        });
+    aa.and_then(|v| v.get("requiredDuringSchedulingIgnoredDuringExecution"))
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
 }

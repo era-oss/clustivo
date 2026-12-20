@@ -132,14 +132,37 @@ pub fn compute_rightsizing_recommendations(
             let vpa_target_cpu_m = vpa.and_then(|v| v.total_target_cpu_m());
             let vpa_target_mem_bytes = vpa.and_then(|v| v.total_target_mem_bytes());
 
-            // Missing requests
-            if cpu_req == 0 && mem_req == 0 {
-                let suggested_cpu = vpa_target_cpu_m
-                    .or_else(|| cpu_use.map(|u| scale_u64_ratio(u, 5, 4).max(25)))
-                    .unwrap_or(100);
-                let suggested_mem = vpa_target_mem_bytes
-                    .or_else(|| mem_use.map(|u| scale_u64_ratio(u, 5, 4).max(32 * 1024 * 1024)))
-                    .unwrap_or(128 * 1024 * 1024);
+            // Missing requests (either CPU or memory request unset)
+            if cpu_req == 0 || mem_req == 0 {
+                let suggested_cpu = if cpu_req > 0 {
+                    vpa_target_cpu_m.unwrap_or(cpu_req)
+                } else {
+                    vpa_target_cpu_m
+                        .or_else(|| cpu_use.map(|u| scale_u64_ratio(u, 5, 4).max(25)))
+                        .unwrap_or(100)
+                };
+                let suggested_mem = if mem_req > 0 {
+                    vpa_target_mem_bytes.unwrap_or(mem_req)
+                } else {
+                    vpa_target_mem_bytes
+                        .or_else(|| mem_use.map(|u| scale_u64_ratio(u, 5, 4).max(32 * 1024 * 1024)))
+                        .unwrap_or(128 * 1024 * 1024)
+                };
+                let summary = match (cpu_req == 0, mem_req == 0) {
+                    (true, true) => {
+                        "No CPU/memory requests set; scheduling efficiency cannot be guaranteed."
+                            .to_owned()
+                    }
+                    (true, false) => {
+                        "No CPU request set; CPU scheduling efficiency cannot be guaranteed."
+                            .to_owned()
+                    }
+                    (false, true) => {
+                        "No memory request set; memory scheduling and eviction safety cannot be guaranteed."
+                            .to_owned()
+                    }
+                    (false, false) => unreachable!(),
+                };
                 let patch_yaml = (guardrail.owner_kind != "Job").then(|| {
                     generate_rightsizing_patch_yaml(
                         &guardrail.owner_kind,
@@ -157,17 +180,15 @@ pub fn compute_rightsizing_recommendations(
                     namespace: ns,
                     pod_name: pod.key.name.clone(),
                     kind: RightsizingKind::MissingRequests,
-                    current_cpu_request_m: 0,
-                    current_mem_request_bytes: 0,
+                    current_cpu_request_m: cpu_req,
+                    current_mem_request_bytes: mem_req,
                     observed_cpu_usage_m: cpu_use.unwrap_or(0),
                     observed_mem_usage_bytes: mem_use.unwrap_or(0),
                     suggested_cpu_request_m: suggested_cpu,
                     suggested_mem_request_bytes: suggested_mem,
                     estimated_monthly_savings_usd: 0.0,
                     estimated: true,
-                    summary:
-                        "No CPU/memory requests set; scheduling efficiency cannot be guaranteed."
-                            .to_owned(),
+                    summary,
                     vpa_target_cpu_m,
                     vpa_target_mem_bytes,
                     single_replica_risk: guardrail.single_replica_risk,
@@ -884,13 +905,21 @@ pub fn compute_pvc_disk_usage(
         }
     }
 
-    // 4. Index kubelet volume stats by (ns, pvc_name) -> (node_name, &KubeletVolumeStat)
+    // 4. Index kubelet volume stats by (ns, pvc_name) -> (node_name, &KubeletVolumeStat).
+    // For RWX PVCs mounted across multiple nodes, prefer the entry with higher `used_bytes`,
+    // breaking ties by non-zero / larger `capacity_bytes`.
     let mut kubelet_by_pvc: HashMap<(String, String), (&str, &KubeletVolumeStat)> = HashMap::new();
     for node_stat in kubelet_stats {
         for vol in &node_stat.volumes {
-            kubelet_by_pvc
-                .entry((vol.namespace.clone(), vol.pvc_name.clone()))
-                .or_insert((node_stat.node_name.as_str(), vol));
+            let key = (vol.namespace.clone(), vol.pvc_name.clone());
+            let replace = kubelet_by_pvc.get(&key).is_none_or(|(_, existing)| {
+                vol.used_bytes > existing.used_bytes
+                    || (vol.used_bytes == existing.used_bytes
+                        && vol.capacity_bytes > existing.capacity_bytes)
+            });
+            if replace {
+                kubelet_by_pvc.insert(key, (node_stat.node_name.as_str(), vol));
+            }
         }
     }
 
@@ -1010,7 +1039,7 @@ pub fn compute_pvc_disk_usage(
                 Some(avail),
                 pct,
                 inodes_pct,
-                MetricsSourceKind::MetricsServer,
+                MetricsSourceKind::KubeletStats,
                 None,
             )
         } else if let Some(&(p_cap, p_used, p_inodes)) = prom_by_pvc.get(&lookup_key) {

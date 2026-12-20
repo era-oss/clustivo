@@ -547,9 +547,18 @@ fn matches_associative_key(key_json_str: &str, item: &Value) -> bool {
         return false;
     }
     key_map.iter().all(|(k, expected)| {
-        item_obj
-            .get(k)
-            .is_some_and(|actual| json_values_equivalent(actual, expected))
+        if let Some(actual) = item_obj.get(k) {
+            json_values_equivalent(actual, expected)
+        } else if k == "protocol"
+            && expected
+                .as_str()
+                .is_some_and(|s| s.eq_ignore_ascii_case("TCP"))
+        {
+            // Kubernetes defaults omitted containerPort / service port `protocol` to `"TCP"`.
+            true
+        } else {
+            false
+        }
     })
 }
 
@@ -578,19 +587,20 @@ fn json_values_equivalent(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// Detects overlapping Server-Side Apply field ownership (`> 1` distinct `Apply` managers
-/// claiming the same leaf/atomic field).
+/// Detects overlapping Server-Side Apply field ownership: at least one `Apply` manager AND at
+/// least one other distinct manager (`Apply` or `Update`) co-owning the same leaf/atomic field.
 fn detect_ssa_conflict(claims: &[MatchedClaim<'_>], is_leaf: bool) -> bool {
-    let mut apply_leaf_managers: BTreeSet<&str> = BTreeSet::new();
+    let mut has_apply_manager = false;
+    let mut leaf_managers: BTreeSet<&str> = BTreeSet::new();
     for c in claims {
-        if !c.entry.operation.eq_ignore_ascii_case("Apply") {
-            continue;
-        }
         if c.claim == ClaimKind::Leaf || (is_leaf && c.claim == ClaimKind::ContainerDot) {
-            apply_leaf_managers.insert(c.entry.manager.as_str());
+            if c.entry.operation.eq_ignore_ascii_case("Apply") {
+                has_apply_manager = true;
+            }
+            leaf_managers.insert(c.entry.manager.as_str());
         }
     }
-    apply_leaf_managers.len() > 1
+    has_apply_manager && leaf_managers.len() > 1
 }
 
 /// Picks the deterministic winning manager for a YAML line:
@@ -657,18 +667,38 @@ fn format_inline_scalar(v: &Value) -> String {
     }
 }
 
+fn escape_yaml_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = u32::from(c);
+                if code <= 0xFF {
+                    out.push_str(&format!("\\x{code:02X}"));
+                } else {
+                    out.push_str(&format!("\\u{code:04X}"));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn yaml_key(k: &str) -> String {
     if k.is_empty()
-        || k.contains([':', ' ', '#', '\n', '\r', '"', '\''])
+        || k.chars()
+            .any(|c| c.is_control() || matches!(c, ':' | ' ' | '#' | '"' | '\'' | '\t'))
         || k.starts_with(['-', '?', '*', '&', '!', '[', '{'])
     {
-        format!(
-            "\"{}\"",
-            k.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        )
+        escape_yaml_double_quoted(k)
     } else {
         k.to_owned()
     }
@@ -679,20 +709,33 @@ fn yaml_scalar_str(s: &str) -> String {
     if s.is_empty()
         || matches!(
             lower.as_str(),
-            "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off"
+            "true"
+                | "false"
+                | "null"
+                | "~"
+                | "yes"
+                | "no"
+                | "y"
+                | "n"
+                | "on"
+                | "off"
+                | ".inf"
+                | "+.inf"
+                | "-.inf"
+                | ".nan"
         )
-        || s.contains([':', '#', '\n', '\r', '"', '\'', '[', ']', '{', '}', ','])
-        || s.starts_with([' ', '-', '?', '*', '&', '!'])
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(
+                    c,
+                    ':' | '#' | '"' | '\'' | '[' | ']' | '{' | '}' | ',' | '\t'
+                )
+        })
+        || s.starts_with([' ', '-', '?', '*', '&', '!', '|', '>', '%', '@', '`'])
         || s.ends_with(' ')
         || s.parse::<f64>().is_ok()
     {
-        format!(
-            "\"{}\"",
-            s.replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-        )
+        escape_yaml_double_quoted(s)
     } else {
         s.to_owned()
     }

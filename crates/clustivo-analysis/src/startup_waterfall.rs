@@ -11,7 +11,10 @@ use std::collections::HashMap;
 use clustivo_types::{ObjectKey, PodStartupPhase, PodStartupWaterfall};
 use serde_json::Value;
 
-use crate::helpers::{json_at, json_str, parse_rfc3339_epoch_ms};
+use crate::helpers::{
+    event_target_obj, extract_event_timestamp_ms as shared_event_timestamp_ms, json_at, json_str,
+    parse_rfc3339_epoch_ms,
+};
 
 /// Computes an ordered Pod Startup Latency Waterfall breakdown from a Pod's JSON and its
 /// correlated Kubernetes Event JSON objects (`F-20.6`).
@@ -74,7 +77,8 @@ pub fn compute_pod_startup_waterfall(
     // Extract init & main container timestamps.
     let (init_earliest_start, init_latest_finish, init_count) =
         extract_init_container_span(pod_json);
-    let (main_earliest_start, main_latest_start) = extract_main_container_span(pod_json);
+    let (main_earliest_start, main_latest_start, any_restarted) =
+        extract_main_container_span(pod_json);
 
     // Determine anchor timeline start (Pod creationTimestamp or earliest observed event/status).
     let base_start_ms = created_ms
@@ -197,7 +201,16 @@ pub fn compute_pod_startup_waterfall(
     }
 
     // 5. ContainerStart
-    let container_start_end = main_latest_start.or(pod_events.started_ms);
+    // When a container has restarted (`restartCount > 0`), prefer `lastState.terminated.startedAt`
+    // or the earliest `Started`/`Pulled` event timestamps rather than the latest restart time.
+    let container_start_end = if any_restarted {
+        main_latest_start
+            .or(pod_events.first_started_ms)
+            .or(pod_events.pulled_ms)
+            .or(pod_events.started_ms)
+    } else {
+        main_latest_start.or(pod_events.started_ms)
+    };
     if let Some(end_ms) = container_start_end {
         let start = pod_events
             .created_ms
@@ -305,6 +318,7 @@ struct PodEventSignals {
     pulled_ms: Option<i64>,
     pull_detail: Option<String>,
     created_ms: Option<i64>,
+    first_started_ms: Option<i64>,
     started_ms: Option<i64>,
     started_detail: Option<String>,
     unhealthy_detail: Option<String>,
@@ -372,6 +386,7 @@ fn extract_pod_event_signals(key: &ObjectKey, events: &[Value]) -> PodEventSigna
                 sig.created_ms = Some(sig.created_ms.map_or(ts, |p| p.min(ts)));
             }
             "Started" => {
+                sig.first_started_ms = Some(sig.first_started_ms.map_or(ts, |p| p.min(ts)));
                 sig.started_ms = Some(sig.started_ms.map_or(ts, |p| p.max(ts)));
                 if !message.is_empty() {
                     sig.started_detail = Some(message.to_owned());
@@ -388,23 +403,26 @@ fn extract_pod_event_signals(key: &ObjectKey, events: &[Value]) -> PodEventSigna
 }
 
 fn event_matches_pod(key: &ObjectKey, ev: &Value) -> bool {
-    let Some(involved) = ev.get("involvedObject").and_then(Value::as_object) else {
-        // Caller already pre-filtered events for this Pod when `involvedObject` is omitted.
-        return true;
+    let Some(target) = event_target_obj(ev) else {
+        // Never leak untargeted or foreign events into a Pod waterfall.
+        return false;
     };
-    if let Some(ev_uid) = involved.get("uid").and_then(Value::as_str)
+    if let Some(ev_uid) = target.get("uid").and_then(Value::as_str)
         && !ev_uid.is_empty()
         && !key.uid.as_str().is_empty()
     {
         return ev_uid == key.uid.as_str();
     }
-    if let Some(ev_name) = involved.get("name").and_then(Value::as_str)
+    if let Some(ev_name) = target.get("name").and_then(Value::as_str)
         && !ev_name.is_empty()
-        && ev_name != key.name
     {
+        if ev_name != key.name {
+            return false;
+        }
+    } else {
         return false;
     }
-    if let Some(ev_ns) = involved.get("namespace").and_then(Value::as_str)
+    if let Some(ev_ns) = target.get("namespace").and_then(Value::as_str)
         && !ev_ns.is_empty()
         && let Some(ref pod_ns) = key.namespace
         && ev_ns != pod_ns
@@ -415,17 +433,7 @@ fn event_matches_pod(key: &ObjectKey, ev: &Value) -> bool {
 }
 
 fn extract_event_timestamp_ms(ev: &Value) -> Option<i64> {
-    for path in [
-        &["eventTime"][..],
-        &["firstTimestamp"][..],
-        &["lastTimestamp"][..],
-        &["metadata", "creationTimestamp"][..],
-    ] {
-        if let Some(ts) = json_str(ev, path).and_then(parse_rfc3339_epoch_ms) {
-            return Some(ts);
-        }
-    }
-    None
+    shared_event_timestamp_ms(ev, false)
 }
 
 fn extract_init_container_span(pod_json: &Value) -> (Option<i64>, Option<i64>, usize) {
@@ -479,17 +487,26 @@ fn extract_init_container_span(pod_json: &Value) -> (Option<i64>, Option<i64>, u
     (earliest_start, latest_finish, count)
 }
 
-fn extract_main_container_span(pod_json: &Value) -> (Option<i64>, Option<i64>) {
+fn extract_main_container_span(pod_json: &Value) -> (Option<i64>, Option<i64>, bool) {
     let mut earliest: Option<i64> = None;
     let mut latest: Option<i64> = None;
+    let mut any_restarted = false;
 
     if let Some(statuses) =
         json_at(pod_json, &["status", "containerStatuses"]).and_then(Value::as_array)
     {
         for cs in statuses {
-            let started = json_str(cs, &["state", "running", "startedAt"])
-                .or_else(|| json_str(cs, &["state", "terminated", "startedAt"]))
-                .and_then(parse_rfc3339_epoch_ms);
+            let restart_count = cs.get("restartCount").and_then(Value::as_u64).unwrap_or(0);
+            let started = if restart_count > 0 {
+                any_restarted = true;
+                // Prefer the prior terminated run's `startedAt` over the post-restart `running.startedAt`.
+                json_str(cs, &["lastState", "terminated", "startedAt"])
+                    .and_then(parse_rfc3339_epoch_ms)
+            } else {
+                json_str(cs, &["state", "running", "startedAt"])
+                    .or_else(|| json_str(cs, &["state", "terminated", "startedAt"]))
+                    .and_then(parse_rfc3339_epoch_ms)
+            };
             if let Some(s) = started {
                 earliest = Some(earliest.map_or(s, |p| p.min(s)));
                 latest = Some(latest.map_or(s, |p| p.max(s)));
@@ -497,7 +514,7 @@ fn extract_main_container_span(pod_json: &Value) -> (Option<i64>, Option<i64>) {
         }
     }
 
-    (earliest, latest)
+    (earliest, latest, any_restarted)
 }
 
 fn saturating_delta_ms(start: i64, end: i64) -> u64 {

@@ -18,11 +18,29 @@ use crate::helpers::{
 
 /// Scans a [`ClusterSnapshot`] for orphaned or unused Kubernetes resources across 25 kinds
 /// (`F-20.2`).
+///
+/// CustomResourceDefinitions are NOT flagged by default because a partial `ClusterSnapshot`
+/// cannot prove a CRD has zero live instances. Use [`scan_orphaned_resources_with_verified_crds`]
+/// when the caller has explicitly verified zero-instance CRDs via cluster discovery/list probes.
 #[must_use]
 pub fn scan_orphaned_resources(
     snapshot: &ClusterSnapshot,
     namespace: Option<&str>,
     include_kinds: &[String],
+    now_ms: i64,
+) -> OrphanSweepReport {
+    scan_orphaned_resources_with_verified_crds(snapshot, namespace, include_kinds, None, now_ms)
+}
+
+/// Scans a [`ClusterSnapshot`] for orphaned or unused Kubernetes resources (`F-20.2`),
+/// optionally gating Rule #24 (CustomResourceDefinitions) behind `verified_zero_instance_crds`
+/// containing CRD names or kinds confirmed to have zero live instances on the cluster.
+#[must_use]
+pub fn scan_orphaned_resources_with_verified_crds(
+    snapshot: &ClusterSnapshot,
+    namespace: Option<&str>,
+    include_kinds: &[String],
+    verified_zero_instance_crds: Option<&HashSet<String>>,
     now_ms: i64,
 ) -> OrphanSweepReport {
     let ns_filter = namespace.map(str::trim).filter(|s| !s.is_empty());
@@ -175,7 +193,14 @@ pub fn scan_orphaned_resources(
             }
             let matched_pods = match extract_workload_selector(rec) {
                 Some(sel) if !sel.is_empty() => count_matching_pods(&ctx.pods_by_ns, &ns, &sel),
-                _ => 0,
+                _ => {
+                    // Selector-less Services (e.g. external DBs with manual Endpoints) cannot be
+                    // proven orphaned unless Endpoints or EndpointSlice inventory is loaded.
+                    if !ctx.has_endpoint_inventory {
+                        continue;
+                    }
+                    0
+                }
             };
             if matched_pods == 0 {
                 push_orphan(
@@ -219,12 +244,16 @@ pub fn scan_orphaned_resources(
                 continue;
             }
             let ns = rec_ns(rec);
-            let backends = extract_httproute_backend_services(rec, &ns);
-            let any_exists = backends
+            let info = inspect_httproute_backends(rec, &ns);
+            if info.has_redirect_or_direct_response || info.has_non_service_backend_ref {
+                continue;
+            }
+            let any_exists = info
+                .service_backends
                 .iter()
                 .any(|(b_ns, svc)| ctx.existing_services.contains(&(b_ns.clone(), svc.clone())));
-            if backends.is_empty() || !any_exists {
-                let reason = if backends.is_empty() {
+            if info.service_backends.is_empty() || !any_exists {
+                let reason = if info.service_backends.is_empty() {
                     "HTTPRoute defines no backendRefs"
                 } else {
                     "All HTTPRoute backendRef Services are missing"
@@ -619,7 +648,11 @@ pub fn scan_orphaned_resources(
     }
 
     // 24. CustomResourceDefinitions (cluster-scoped)
-    if ns_filter.is_none() && kind_allowed("CustomResourceDefinition", &kind_filter) {
+    // Strictly gated behind `verified_zero_instance_crds` so partial snapshots never flag live CRDs.
+    if ns_filter.is_none()
+        && kind_allowed("CustomResourceDefinition", &kind_filter)
+        && let Some(verified_crds) = verified_zero_instance_crds
+    {
         for rec in resources_of_kind(snapshot, "CustomResourceDefinition") {
             let crd_kind = rec
                 .summary_json
@@ -629,15 +662,17 @@ pub fn scan_orphaned_resources(
             if crd_kind.is_empty() {
                 continue;
             }
-            if !ctx
-                .present_resource_kinds
-                .contains(&crd_kind.to_ascii_lowercase())
-            {
+            let crd_kind_lower = crd_kind.to_ascii_lowercase();
+            let verified_zero = verified_crds.contains(&rec.key.name)
+                || verified_crds.contains(&rec.key.name.to_ascii_lowercase())
+                || verified_crds.contains(crd_kind)
+                || verified_crds.contains(&crd_kind_lower);
+            if verified_zero && !ctx.present_resource_kinds.contains(&crd_kind_lower) {
                 push_orphan(
                     &mut entries,
                     rec,
                     "Cluster",
-                    &format!("CustomResourceDefinition '{crd_kind}' has 0 instances in snapshot"),
+                    &format!("CustomResourceDefinition '{crd_kind}' has 0 verified instances"),
                     None,
                     now_ms,
                 );
@@ -701,6 +736,7 @@ struct UsageIndex<'a> {
     active_job_uids: HashSet<String>,
     pod_owner_uids: HashSet<String>,
     services_with_ready_endpoints: HashSet<(String, String)>,
+    has_endpoint_inventory: bool,
     pods_by_ns: HashMap<String, Vec<&'a ResourceRecord>>,
     present_resource_kinds: HashSet<String>,
 }
@@ -726,6 +762,7 @@ impl<'a> UsageIndex<'a> {
             active_job_uids: HashSet::new(),
             pod_owner_uids: HashSet::new(),
             services_with_ready_endpoints: HashSet::new(),
+            has_endpoint_inventory: false,
             pods_by_ns: HashMap::new(),
             present_resource_kinds: HashSet::new(),
         };
@@ -807,7 +844,11 @@ impl<'a> UsageIndex<'a> {
         }
 
         // Index Endpoints & EndpointSlices for Service readiness
-        for ep in resources_of_kind(snapshot, "EndpointSlice") {
+        let endpoint_slices = resources_of_kind(snapshot, "EndpointSlice");
+        let legacy_endpoints = resources_of_kind(snapshot, "Endpoints");
+        idx.has_endpoint_inventory = !endpoint_slices.is_empty() || !legacy_endpoints.is_empty();
+
+        for ep in endpoint_slices {
             let ns = rec_ns(ep);
             let Some(j) = ep.summary_json.as_ref() else {
                 continue;
@@ -835,7 +876,7 @@ impl<'a> UsageIndex<'a> {
                     .insert((ns, svc_name.to_owned()));
             }
         }
-        for ep in resources_of_kind(snapshot, "Endpoints") {
+        for ep in legacy_endpoints {
             let ns = rec_ns(ep);
             let has_ready = ep
                 .summary_json
@@ -1346,20 +1387,38 @@ fn extract_ingress_backend_services(rec: &ResourceRecord) -> Vec<String> {
     svcs
 }
 
-fn extract_httproute_backend_services(
-    rec: &ResourceRecord,
-    default_ns: &str,
-) -> Vec<(String, String)> {
-    let mut svcs = Vec::new();
+struct HttpRouteBackendInfo {
+    service_backends: Vec<(String, String)>,
+    has_redirect_or_direct_response: bool,
+    has_non_service_backend_ref: bool,
+}
+
+fn inspect_httproute_backends(rec: &ResourceRecord, default_ns: &str) -> HttpRouteBackendInfo {
+    let mut info = HttpRouteBackendInfo {
+        service_backends: Vec::new(),
+        has_redirect_or_direct_response: false,
+        has_non_service_backend_ref: false,
+    };
     let Some(j) = rec.summary_json.as_ref() else {
-        return svcs;
+        return info;
     };
     if let Some(rules) = json_at(j, &["spec", "rules"]).and_then(Value::as_array) {
         for rule in rules {
+            if let Some(filters) = rule.get("filters").and_then(Value::as_array) {
+                for f in filters {
+                    if let Some(ty) = f.get("type").and_then(Value::as_str)
+                        && (ty.eq_ignore_ascii_case("RequestRedirect")
+                            || ty.eq_ignore_ascii_case("DirectResponse"))
+                    {
+                        info.has_redirect_or_direct_response = true;
+                    }
+                }
+            }
             if let Some(backends) = rule.get("backendRefs").and_then(Value::as_array) {
                 for b in backends {
                     let kind = b.get("kind").and_then(Value::as_str).unwrap_or("Service");
-                    if !kind.eq_ignore_ascii_case("Service") {
+                    if !kind.is_empty() && !kind.eq_ignore_ascii_case("Service") {
+                        info.has_non_service_backend_ref = true;
                         continue;
                     }
                     if let Some(name) = b.get("name").and_then(Value::as_str) {
@@ -1367,13 +1426,13 @@ fn extract_httproute_backend_services(
                             .get("namespace")
                             .and_then(Value::as_str)
                             .unwrap_or(default_ns);
-                        svcs.push((ns.to_owned(), name.to_owned()));
+                        info.service_backends.push((ns.to_owned(), name.to_owned()));
                     }
                 }
             }
         }
     }
-    svcs
+    info
 }
 
 fn check_binding_orphan_reason(

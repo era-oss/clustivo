@@ -9,6 +9,7 @@ use clustivo_types::{
 use serde_json::Value;
 
 use crate::helpers::{json_at, json_str, json_u64, resources_of_kind};
+use crate::upgrade::parse_k8s_version;
 
 /// Allocatable vs requested vs actual utilization ratio for a scalar resource.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -63,6 +64,11 @@ pub struct NodeTopologyCard {
     pub key: ObjectKey,
     pub node_name: String,
     pub node_pool: String,
+    pub zone: String,
+    pub arch: Option<String>,
+    pub is_spot: bool,
+    pub kubelet_version: Option<String>,
+    pub kubelet_version_skew: bool,
     pub health: HealthLevel,
     pub status: String,
     pub schedulable: bool,
@@ -142,6 +148,19 @@ pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
         }
     }
 
+    // Determine reference Kubernetes control-plane version for kubelet version-skew detection.
+    let reference_k8s_version = snapshot
+        .server_version
+        .as_deref()
+        .and_then(parse_k8s_version)
+        .or_else(|| {
+            nodes
+                .iter()
+                .filter_map(|n| extract_node_kubelet_version(n))
+                .filter_map(|v| parse_k8s_version(&v))
+                .max()
+        });
+
     // Region -> Zone -> Vec<NodeTopologyCard>
     let mut tree: BTreeMap<String, BTreeMap<String, Vec<NodeTopologyCard>>> = BTreeMap::new();
     let mut total_pods = 0usize;
@@ -163,6 +182,20 @@ pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
             .unwrap_or_else(|| "unknown-zone".to_owned());
 
         let node_pool = detect_node_pool(node);
+        let arch = extract_node_arch(node);
+        let is_spot = is_spot_node(node);
+        let kubelet_version = extract_node_kubelet_version(node);
+        let kubelet_version_skew = match (
+            reference_k8s_version,
+            kubelet_version.as_deref().and_then(parse_k8s_version),
+        ) {
+            (Some(ref_ver), Some(kver)) => {
+                kver.major != ref_ver.major
+                    || kver.minor > ref_ver.minor
+                    || ref_ver.minor.saturating_sub(kver.minor) > 2
+            }
+            _ => false,
+        };
         let roles = extract_node_roles(node);
         let taints = extract_node_taints(node);
         let schedulable = !node
@@ -213,6 +246,11 @@ pub fn build_node_topology(snapshot: &ClusterSnapshot) -> NodeTopology {
             key: node.key.clone(),
             node_name: node.key.name.clone(),
             node_pool,
+            zone: zone.clone(),
+            arch,
+            is_spot,
+            kubelet_version,
+            kubelet_version_skew,
             health: node.health,
             status: node.status_phase.clone(),
             schedulable,
@@ -272,6 +310,7 @@ pub(crate) fn detect_node_pool(node: &ResourceRecord) -> String {
         "karpenter.sh/nodepool",
         "cloud.google.com/gke-nodepool",
         "kubernetes.azure.com/agentpool",
+        "agentpool",
         "node.clustivo.io/pool",
     ] {
         if let Some(val) = node.labels.get(key)
@@ -281,6 +320,50 @@ pub(crate) fn detect_node_pool(node: &ResourceRecord) -> String {
         }
     }
     "default-pool".to_owned()
+}
+
+fn extract_node_arch(node: &ResourceRecord) -> Option<String> {
+    node.labels
+        .get("kubernetes.io/arch")
+        .or_else(|| node.labels.get("beta.kubernetes.io/arch"))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .or_else(|| {
+            node.summary_json
+                .as_ref()
+                .and_then(|j| json_str(j, &["status", "nodeInfo", "architecture"]))
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+fn is_spot_node(node: &ResourceRecord) -> bool {
+    let label_eq = |k: &str, expected: &str| {
+        node.labels
+            .get(k)
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case(expected))
+    };
+    label_eq("eks.amazonaws.com/capacityType", "SPOT")
+        || label_eq("karpenter.sh/capacity-type", "spot")
+        || label_eq("cloud.google.com/gke-spot", "true")
+        || label_eq("cloud.google.com/gke-preemptible", "true")
+        || label_eq("kubernetes.azure.com/scalesetpriority", "spot")
+        || label_eq("node-lifecycle", "spot")
+}
+
+fn extract_node_kubelet_version(node: &ResourceRecord) -> Option<String> {
+    node.summary_json
+        .as_ref()
+        .and_then(|j| json_str(j, &["status", "nodeInfo", "kubeletVersion"]))
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            node.extra_columns
+                .get("Version")
+                .or_else(|| node.extra_columns.get("version"))
+                .filter(|s| !s.is_empty())
+                .cloned()
+        })
 }
 
 fn extract_node_roles(node: &ResourceRecord) -> Vec<String> {
