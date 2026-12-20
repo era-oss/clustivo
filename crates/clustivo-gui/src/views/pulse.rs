@@ -884,6 +884,7 @@ fn source_label(src: MetricsSourceKind) -> &'static str {
         MetricsSourceKind::PrometheusExternal => "Prometheus",
         MetricsSourceKind::MetricsServer => "metrics.k8s.io",
         MetricsSourceKind::RequestsLimits => "Requests/Limits",
+        MetricsSourceKind::KubeletStats => "Kubelet Stats",
     }
 }
 

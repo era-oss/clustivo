@@ -18,6 +18,16 @@ use crate::error_logs::{
     AppErrorLogEntry, AppErrorLogFilter, DiagnosticBreadcrumb, DiagnosticBundleSummary,
     DiagnosticExportFormat,
 };
+use crate::expansion::{
+    CapiInventoryReport, FalcoWebhookReceiverState, FederationReport, GitOpsPrRequest,
+    GitOpsPrResult, HubbleFlowBatch, HubbleStreamFilter, LocalClusterActionResult,
+    LocalClusterActionSpec, LocalClusterProvider, LocalClusterProviderStatus, OptimizationPlan,
+    PipelineHubReport, RuntimeSecurityAlert, RuntimeSecurityReport, SyncConflictResolution,
+    TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport,
+    TemplatePreviewRequest, TrafficInterceptLaunchPreview, TrafficInterceptSpec,
+    TrafficInterceptToolStatus, WasmExtensionInstallSpec, WasmHostDispatchRequest,
+    WasmHostDispatchResult, WebServerConfig, WebServerState,
+};
 use crate::helm::{
     ArgoSyncOptions, GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
     HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
@@ -116,6 +126,7 @@ impl Drop for RedactedSecret {
 /// Command dispatched from thin frontends (`clustivo-gui`, tests) into `CoreBackend`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "cmd", content = "data", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CoreCommand {
     // Catalog & Clusters
     ReloadKubeconfigs,
@@ -681,6 +692,94 @@ pub enum CoreCommand {
         cluster_id: ClusterId,
     },
 
+    // F-23 Pillar 3.21 Opt-In Expansion (F-23.1 through F-23.10)
+    ConfigureTeamSync {
+        config: TeamSyncConfig,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        passphrase: Option<RedactedSecret>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_secret: Option<RedactedSecret>,
+    },
+    ListTeamSyncSpaces,
+    PreviewTeamSyncDiff {
+        space_id: String,
+    },
+    PullTeamSyncSpace {
+        space_id: String,
+        #[serde(default)]
+        allow_import_plugins: bool,
+    },
+    PushTeamSyncSpace {
+        space_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    ResolveTeamSyncConflict {
+        space_id: String,
+        resolution: SyncConflictResolution,
+    },
+    StartWebServer(WebServerConfig),
+    StopWebServer,
+    GetWebServerStatus,
+    FetchHubbleL7Flows(HubbleStreamFilter),
+    StartHubbleFlowStream(HubbleStreamFilter),
+    StopHubbleFlowStream {
+        cluster_id: ClusterId,
+    },
+    BuildOptimizationPlan {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    CreateGitOpsPr(GitOpsPrRequest),
+    ProbeLocalClusterProviders,
+    RunLocalClusterAction(LocalClusterActionSpec),
+    InspectClusterApi {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    ProbeTrafficInterceptTools,
+    PreviewTrafficIntercept(TrafficInterceptSpec),
+    LaunchTrafficIntercept {
+        session_id: TerminalSessionId,
+        spec: TrafficInterceptSpec,
+        size: TerminalSize,
+    },
+    InspectPipelines {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    InspectRuntimeSecurity {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    StartRuntimeSecurityStream {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    StopRuntimeSecurityStream {
+        cluster_id: ClusterId,
+    },
+    StartFalcoWebhookReceiver {
+        port: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_token: Option<RedactedSecret>,
+    },
+    StopFalcoWebhookReceiver,
+    InspectFederation {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    RenderTemplatePreview(TemplatePreviewRequest),
+    InstallWasmExtension(WasmExtensionInstallSpec),
+    SetWasmExtensionEnabled {
+        extension_id: String,
+        enabled: bool,
+    },
+    RemoveWasmExtension {
+        extension_id: String,
+    },
+    DispatchWasmExtensionReadOnly(WasmHostDispatchRequest),
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -721,19 +820,170 @@ impl CoreCommand {
             | Self::GitOpsSuspend { .. }
             | Self::DeleteOrphanedResources { .. }
             | Self::ResizePodInPlace { .. }
-            | Self::UpdatePvcVolumeAttributesClass { .. } => true,
-            Self::OpenTerminal {
-                target:
-                    TerminalTarget::NodeDebugShell { .. }
-                    | TerminalTarget::PodExec { .. }
-                    | TerminalTarget::PodAttach { .. },
-                ..
-            } => true,
+            | Self::UpdatePvcVolumeAttributesClass { .. }
+            | Self::LaunchTrafficIntercept { .. } => true,
+            Self::OpenTerminal { target, .. } => match target {
+                TerminalTarget::NodeDebugShell { .. }
+                | TerminalTarget::PodExec { .. }
+                | TerminalTarget::PodAttach { .. } => true,
+                TerminalTarget::LocalContextShell { .. } => false,
+            },
             Self::DrainNode { options, .. } => !options.dry_run,
             Self::HelmInstall(spec) => !spec.dry_run,
             Self::HelmUpgrade(spec) => !spec.dry_run,
             Self::GitOpsSync { options, .. } => !options.dry_run,
-            _ => false,
+            Self::RunLocalClusterAction(spec) => {
+                matches!(spec.provider, LocalClusterProvider::VCluster)
+                    && spec.host_cluster_id.is_some()
+            }
+            Self::ReloadKubeconfigs
+            | Self::ConnectCluster { .. }
+            | Self::DisconnectCluster { .. }
+            | Self::ReauthCluster { .. }
+            | Self::ProbeControlPlane { .. }
+            | Self::EvaluateRbac { .. }
+            | Self::WatchResourceKind { .. }
+            | Self::UnwatchResourceKind { .. }
+            | Self::FetchResourceFull { .. }
+            | Self::DiffResources { .. }
+            | Self::SweepAllResources { .. }
+            | Self::RunJsonPathQuery { .. }
+            | Self::DryRunApplyYaml { .. }
+            | Self::RevealSecret { .. }
+            | Self::StartLogStream(_)
+            | Self::StopLogStream { .. }
+            | Self::ListContainerFiles { .. }
+            | Self::ReadContainerFile { .. }
+            | Self::TerminalInput { .. }
+            | Self::TerminalResize { .. }
+            | Self::CloseTerminal { .. }
+            | Self::StartPortForward(_)
+            | Self::StopPortForward { .. }
+            | Self::SavePortForwardPreset(_)
+            | Self::LoadSavedPortForwards
+            | Self::RunHttpBenchmark(_)
+            | Self::BuildChangeTimeline { .. }
+            | Self::BuildNodeTopology { .. }
+            | Self::LoadAuditHistory { .. }
+            | Self::SaveConfigSnapshot { .. }
+            | Self::ListConfigSnapshots { .. }
+            | Self::DiffConfigSnapshots { .. }
+            | Self::SaveAppProject(_)
+            | Self::ListAppProjects
+            | Self::DeleteAppProject { .. }
+            | Self::ListHelmReleases { .. }
+            | Self::InspectHelmRelease { .. }
+            | Self::DiffHelmRevisions { .. }
+            | Self::HelmListRepos
+            | Self::HelmAddRepo { .. }
+            | Self::HelmUpdateRepos
+            | Self::HelmSearchCharts { .. }
+            | Self::HelmFetchChartReadme { .. }
+            | Self::HelmTemplateDryRun { .. }
+            | Self::BuildGitOpsFleetMatrix { .. }
+            | Self::RunSanitizer { .. }
+            | Self::BuildTopology { .. }
+            | Self::BuildXRayTree { .. }
+            | Self::ComputeCapacityMatrix { .. }
+            | Self::ComputeReachability { .. }
+            | Self::BuildRbacSubjectTree { .. }
+            | Self::PollMetrics { .. }
+            | Self::RunPromQlQuery(_)
+            | Self::ListPrometheusAlerts { .. }
+            | Self::FetchKubeletNodeStats { .. }
+            | Self::ConfigureExternalPrometheus { .. }
+            | Self::RunUpgradeReadinessScan { .. }
+            | Self::InspectTlsCerts { .. }
+            | Self::AnalyzeCloudIam { .. }
+            | Self::RunTrivyScan { .. }
+            | Self::ListSecurityReports { .. }
+            | Self::RunCustomPolicyPack { .. }
+            | Self::ExportSarif { .. }
+            | Self::FetchOpenApiSchema { .. }
+            | Self::ListYamlTemplates { .. }
+            | Self::ComputeRightsizing { .. }
+            | Self::FetchOpenCostAllocation { .. }
+            | Self::DiscoverCloudClusters { .. }
+            | Self::ImportCloudCluster { .. }
+            | Self::ListSshConfigHosts
+            | Self::ListLocalDevClusters
+            | Self::ExportWorkspacePreset { .. }
+            | Self::ImportWorkspacePreset { .. }
+            | Self::ListAiAgents
+            | Self::SendAiPrompt { .. }
+            | Self::ApproveAiAction { .. }
+            | Self::DenyAiAction { .. }
+            | Self::StartMcpServer
+            | Self::StopMcpServer
+            | Self::McpServerStatus
+            | Self::CheckForUpdates { .. }
+            | Self::DownloadAndStageUpdate
+            | Self::ApplyStagedUpdate
+            | Self::CancelUpdate
+            | Self::SkipUpdateVersion { .. }
+            | Self::SetUpdateSettings { .. }
+            | Self::ListWasmExtensions
+            | Self::SaveKeymaps { .. }
+            | Self::LoadKeymaps
+            | Self::FetchTrafficOverlay { .. }
+            | Self::DiffLocalManifests { .. }
+            | Self::InspectWebhooks { .. }
+            | Self::InspectOperators { .. }
+            | Self::SaveUiWorkspaceState { .. }
+            | Self::LoadUiWorkspaceState { .. }
+            | Self::ListAppErrorLogs { .. }
+            | Self::RecordAppErrorLog { .. }
+            | Self::ClearAppErrorLogs { .. }
+            | Self::ExportDiagnosticReport { .. }
+            | Self::OpenAppLogFile
+            | Self::GetDaemonStatus
+            | Self::StopDaemon
+            | Self::RestartDaemon
+            | Self::ComputeYamlBlame { .. }
+            | Self::ScanOrphanedResources { .. }
+            | Self::InspectPolicyReports { .. }
+            | Self::AnalyzeAttackPaths { .. }
+            | Self::PreviewResizePodInPlace { .. }
+            | Self::ComputePodStartupWaterfall { .. }
+            | Self::BuildIncidents { .. }
+            | Self::ComputePvcDiskUsage { .. }
+            | Self::SaveClusterWorkspace(_)
+            | Self::DeleteClusterWorkspace { .. }
+            | Self::GlobalSearchAcrossClusters(_)
+            | Self::UnlockClusterTemporarily { .. }
+            | Self::RelockCluster { .. }
+            | Self::ConfigureTeamSync { .. }
+            | Self::ListTeamSyncSpaces
+            | Self::PreviewTeamSyncDiff { .. }
+            | Self::PullTeamSyncSpace { .. }
+            | Self::PushTeamSyncSpace { .. }
+            | Self::ResolveTeamSyncConflict { .. }
+            | Self::StartWebServer(_)
+            | Self::StopWebServer
+            | Self::GetWebServerStatus
+            | Self::FetchHubbleL7Flows(_)
+            | Self::StartHubbleFlowStream(_)
+            | Self::StopHubbleFlowStream { .. }
+            | Self::BuildOptimizationPlan { .. }
+            | Self::CreateGitOpsPr(_)
+            | Self::ProbeLocalClusterProviders
+            | Self::InspectClusterApi { .. }
+            | Self::ProbeTrafficInterceptTools
+            | Self::PreviewTrafficIntercept(_)
+            | Self::InspectPipelines { .. }
+            | Self::InspectRuntimeSecurity { .. }
+            | Self::StartRuntimeSecurityStream { .. }
+            | Self::StopRuntimeSecurityStream { .. }
+            | Self::StartFalcoWebhookReceiver { .. }
+            | Self::StopFalcoWebhookReceiver
+            | Self::InspectFederation { .. }
+            | Self::RenderTemplatePreview(_)
+            | Self::InstallWasmExtension(_)
+            | Self::SetWasmExtensionEnabled { .. }
+            | Self::RemoveWasmExtension { .. }
+            | Self::DispatchWasmExtensionReadOnly(_)
+            | Self::StoreNetworkProfileSecret { .. }
+            | Self::SaveConfig(_) => false,
         }
     }
 
@@ -797,7 +1047,15 @@ impl CoreCommand {
             | Self::BuildIncidents { cluster_id, .. }
             | Self::ComputePvcDiskUsage { cluster_id, .. }
             | Self::UnlockClusterTemporarily { cluster_id, .. }
-            | Self::RelockCluster { cluster_id } => Some(cluster_id),
+            | Self::RelockCluster { cluster_id }
+            | Self::StopHubbleFlowStream { cluster_id }
+            | Self::BuildOptimizationPlan { cluster_id, .. }
+            | Self::InspectClusterApi { cluster_id, .. }
+            | Self::InspectPipelines { cluster_id, .. }
+            | Self::InspectRuntimeSecurity { cluster_id, .. }
+            | Self::StartRuntimeSecurityStream { cluster_id, .. }
+            | Self::StopRuntimeSecurityStream { cluster_id }
+            | Self::InspectFederation { cluster_id, .. } => Some(cluster_id),
             Self::LoadAuditHistory { cluster_id, .. }
             | Self::ListYamlTemplates { cluster_id }
             | Self::SendAiPrompt { cluster_id, .. } => cluster_id.as_ref(),
@@ -840,6 +1098,16 @@ impl CoreCommand {
             Self::HelmInstall(spec) => Some(&spec.cluster_id),
             Self::HelmUpgrade(spec) => Some(&spec.cluster_id),
             Self::RunPromQlQuery(spec) => Some(&spec.cluster_id),
+            Self::FetchHubbleL7Flows(filter) | Self::StartHubbleFlowStream(filter) => {
+                Some(&filter.cluster_id)
+            }
+            Self::CreateGitOpsPr(req) => Some(&req.cluster_id),
+            Self::RunLocalClusterAction(spec) => spec.host_cluster_id.as_ref(),
+            Self::PreviewTrafficIntercept(spec) | Self::LaunchTrafficIntercept { spec, .. } => {
+                Some(&spec.target.cluster_id)
+            }
+            Self::RenderTemplatePreview(req) => req.cluster_id.as_ref(),
+            Self::DispatchWasmExtensionReadOnly(req) => req.cluster_id.as_ref(),
             Self::OpenTerminal { target, .. } => match target {
                 crate::terminal::TerminalTarget::LocalContextShell { cluster_id, .. }
                 | crate::terminal::TerminalTarget::PodExec { cluster_id, .. }
@@ -902,6 +1170,22 @@ impl CoreCommand {
             | Self::SaveClusterWorkspace(_)
             | Self::DeleteClusterWorkspace { .. }
             | Self::GlobalSearchAcrossClusters(_)
+            | Self::ConfigureTeamSync { .. }
+            | Self::ListTeamSyncSpaces
+            | Self::PreviewTeamSyncDiff { .. }
+            | Self::PullTeamSyncSpace { .. }
+            | Self::PushTeamSyncSpace { .. }
+            | Self::ResolveTeamSyncConflict { .. }
+            | Self::StartWebServer(_)
+            | Self::StopWebServer
+            | Self::GetWebServerStatus
+            | Self::ProbeLocalClusterProviders
+            | Self::ProbeTrafficInterceptTools
+            | Self::StartFalcoWebhookReceiver { .. }
+            | Self::StopFalcoWebhookReceiver
+            | Self::InstallWasmExtension(_)
+            | Self::SetWasmExtensionEnabled { .. }
+            | Self::RemoveWasmExtension { .. }
             | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => None,
         }
@@ -1177,6 +1461,29 @@ pub enum CoreEvent {
     ClusterWorkspacesUpdated(Vec<ClusterWorkspaceDef>),
     GlobalSearchResults(Vec<GlobalSearchHit>),
     BreakGlassStateUpdated(Vec<BreakGlassUnlockState>),
+
+    // F-23 Pillar 3.21 Opt-In Expansion Events (F-23.1 through F-23.10)
+    TeamSyncStatusUpdated(TeamSyncStatusReport),
+    TeamSyncSpacesListed(Vec<TeamSyncSpaceSummary>),
+    WebServerStatusUpdated(WebServerState),
+    HubbleFlowBatchReady(HubbleFlowBatch),
+    OptimizationPlanReady(OptimizationPlan),
+    GitOpsPrCompleted(GitOpsPrResult),
+    LocalClusterProvidersReady(Vec<LocalClusterProviderStatus>),
+    LocalClusterActionCompleted(LocalClusterActionResult),
+    ClusterApiReady(CapiInventoryReport),
+    TrafficInterceptToolsReady(Vec<TrafficInterceptToolStatus>),
+    TrafficInterceptPreviewReady(TrafficInterceptLaunchPreview),
+    PipelinesReady(PipelineHubReport),
+    RuntimeSecurityReady(RuntimeSecurityReport),
+    RuntimeSecurityAlertsBatch {
+        cluster_id: ClusterId,
+        alerts: Vec<RuntimeSecurityAlert>,
+    },
+    FalcoWebhookStatusUpdated(FalcoWebhookReceiverState),
+    FederationReady(FederationReport),
+    TemplatePreviewReady(TemplatePreviewReport),
+    WasmHostDispatchReady(WasmHostDispatchResult),
 
     WarningToast(String),
     Error(AppError),
@@ -1619,6 +1926,58 @@ impl std::fmt::Debug for CoreEvent {
             Self::GlobalSearchResults(v) => f.debug_tuple("GlobalSearchResults").field(v).finish(),
             Self::BreakGlassStateUpdated(v) => {
                 f.debug_tuple("BreakGlassStateUpdated").field(v).finish()
+            }
+            Self::TeamSyncStatusUpdated(v) => {
+                f.debug_tuple("TeamSyncStatusUpdated").field(v).finish()
+            }
+            Self::TeamSyncSpacesListed(v) => {
+                f.debug_tuple("TeamSyncSpacesListed").field(v).finish()
+            }
+            Self::WebServerStatusUpdated(v) => {
+                f.debug_tuple("WebServerStatusUpdated").field(v).finish()
+            }
+            Self::HubbleFlowBatchReady(v) => {
+                f.debug_tuple("HubbleFlowBatchReady").field(v).finish()
+            }
+            Self::OptimizationPlanReady(v) => {
+                f.debug_tuple("OptimizationPlanReady").field(v).finish()
+            }
+            Self::GitOpsPrCompleted(v) => f.debug_tuple("GitOpsPrCompleted").field(v).finish(),
+            Self::LocalClusterProvidersReady(v) => f
+                .debug_tuple("LocalClusterProvidersReady")
+                .field(v)
+                .finish(),
+            Self::LocalClusterActionCompleted(v) => f
+                .debug_tuple("LocalClusterActionCompleted")
+                .field(v)
+                .finish(),
+            Self::ClusterApiReady(v) => f.debug_tuple("ClusterApiReady").field(v).finish(),
+            Self::TrafficInterceptToolsReady(v) => f
+                .debug_tuple("TrafficInterceptToolsReady")
+                .field(v)
+                .finish(),
+            Self::TrafficInterceptPreviewReady(v) => f
+                .debug_tuple("TrafficInterceptPreviewReady")
+                .field(v)
+                .finish(),
+            Self::PipelinesReady(v) => f.debug_tuple("PipelinesReady").field(v).finish(),
+            Self::RuntimeSecurityReady(v) => {
+                f.debug_tuple("RuntimeSecurityReady").field(v).finish()
+            }
+            Self::RuntimeSecurityAlertsBatch { cluster_id, alerts } => f
+                .debug_struct("RuntimeSecurityAlertsBatch")
+                .field("cluster_id", cluster_id)
+                .field("alerts", alerts)
+                .finish(),
+            Self::FalcoWebhookStatusUpdated(v) => {
+                f.debug_tuple("FalcoWebhookStatusUpdated").field(v).finish()
+            }
+            Self::FederationReady(v) => f.debug_tuple("FederationReady").field(v).finish(),
+            Self::TemplatePreviewReady(v) => {
+                f.debug_tuple("TemplatePreviewReady").field(v).finish()
+            }
+            Self::WasmHostDispatchReady(v) => {
+                f.debug_tuple("WasmHostDispatchReady").field(v).finish()
             }
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),

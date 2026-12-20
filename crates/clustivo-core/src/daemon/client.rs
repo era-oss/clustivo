@@ -232,7 +232,24 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::ComputePodStartupWaterfall { .. }
         | CoreCommand::BuildIncidents { .. }
         | CoreCommand::ComputePvcDiskUsage { .. }
-        | CoreCommand::GlobalSearchAcrossClusters(_) => true,
+        | CoreCommand::GlobalSearchAcrossClusters(_)
+        // F-23 read-only queries (`docs/spec-f23-expansion.md` §3.3)
+        | CoreCommand::ListTeamSyncSpaces
+        | CoreCommand::PreviewTeamSyncDiff { .. }
+        | CoreCommand::GetWebServerStatus
+        | CoreCommand::FetchHubbleL7Flows(_)
+        | CoreCommand::StartHubbleFlowStream(_)
+        | CoreCommand::BuildOptimizationPlan { .. }
+        | CoreCommand::ProbeLocalClusterProviders
+        | CoreCommand::InspectClusterApi { .. }
+        | CoreCommand::ProbeTrafficInterceptTools
+        | CoreCommand::PreviewTrafficIntercept(_)
+        | CoreCommand::InspectPipelines { .. }
+        | CoreCommand::InspectRuntimeSecurity { .. }
+        | CoreCommand::StartRuntimeSecurityStream { .. }
+        | CoreCommand::InspectFederation { .. }
+        | CoreCommand::RenderTemplatePreview(_)
+        | CoreCommand::DispatchWasmExtensionReadOnly(_) => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
         CoreCommand::DisconnectCluster { .. }
@@ -311,6 +328,23 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::DeleteClusterWorkspace { .. }
         | CoreCommand::UnlockClusterTemporarily { .. }
         | CoreCommand::RelockCluster { .. }
+        // F-23 mutations & stateful/local-write commands (`docs/spec-f23-expansion.md` §3.3)
+        | CoreCommand::ConfigureTeamSync { .. }
+        | CoreCommand::PullTeamSyncSpace { .. }
+        | CoreCommand::PushTeamSyncSpace { .. }
+        | CoreCommand::ResolveTeamSyncConflict { .. }
+        | CoreCommand::StartWebServer(_)
+        | CoreCommand::StopWebServer
+        | CoreCommand::StopHubbleFlowStream { .. }
+        | CoreCommand::CreateGitOpsPr(_)
+        | CoreCommand::RunLocalClusterAction(_)
+        | CoreCommand::LaunchTrafficIntercept { .. }
+        | CoreCommand::StopRuntimeSecurityStream { .. }
+        | CoreCommand::StartFalcoWebhookReceiver { .. }
+        | CoreCommand::StopFalcoWebhookReceiver
+        | CoreCommand::InstallWasmExtension(_)
+        | CoreCommand::SetWasmExtensionEnabled { .. }
+        | CoreCommand::RemoveWasmExtension { .. }
         | CoreCommand::StoreNetworkProfileSecret { .. }
         | CoreCommand::SaveConfig(_) => false,
     }

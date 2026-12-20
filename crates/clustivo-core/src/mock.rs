@@ -242,6 +242,8 @@ impl MockTerminalState {
             },
             title: self.title.clone(),
             alt_screen: false,
+            bracketed_paste: false,
+            app_cursor: false,
             rows: grid,
         }
     }
@@ -752,6 +754,7 @@ impl MockCoreBackend {
                 active_pod_count: 0,
                 total_matching_pods: 0,
                 notices,
+                terminated_pods: Vec::new(),
             };
         }
 
@@ -813,6 +816,7 @@ impl MockCoreBackend {
             active_pod_count: active_pods.len(),
             total_matching_pods: total_matching,
             notices,
+            terminated_pods: Vec::new(),
         }
     }
 
@@ -3409,6 +3413,41 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::RelockCluster { .. } => Err(AppError::unsupported(
                 "mock command handler is scheduled for Wave 2/3 implementation",
             )),
+            // --- F-23 Pillar 3.21 Stubs (implemented in Wave B) ---
+            CoreCommand::ConfigureTeamSync { .. }
+            | CoreCommand::ListTeamSyncSpaces
+            | CoreCommand::PreviewTeamSyncDiff { .. }
+            | CoreCommand::PullTeamSyncSpace { .. }
+            | CoreCommand::PushTeamSyncSpace { .. }
+            | CoreCommand::ResolveTeamSyncConflict { .. }
+            | CoreCommand::StartWebServer(_)
+            | CoreCommand::StopWebServer
+            | CoreCommand::GetWebServerStatus
+            | CoreCommand::FetchHubbleL7Flows(_)
+            | CoreCommand::StartHubbleFlowStream(_)
+            | CoreCommand::StopHubbleFlowStream { .. }
+            | CoreCommand::BuildOptimizationPlan { .. }
+            | CoreCommand::CreateGitOpsPr(_)
+            | CoreCommand::ProbeLocalClusterProviders
+            | CoreCommand::RunLocalClusterAction(_)
+            | CoreCommand::InspectClusterApi { .. }
+            | CoreCommand::ProbeTrafficInterceptTools
+            | CoreCommand::PreviewTrafficIntercept(_)
+            | CoreCommand::LaunchTrafficIntercept { .. }
+            | CoreCommand::InspectPipelines { .. }
+            | CoreCommand::InspectRuntimeSecurity { .. }
+            | CoreCommand::StartRuntimeSecurityStream { .. }
+            | CoreCommand::StopRuntimeSecurityStream { .. }
+            | CoreCommand::StartFalcoWebhookReceiver { .. }
+            | CoreCommand::StopFalcoWebhookReceiver
+            | CoreCommand::InspectFederation { .. }
+            | CoreCommand::RenderTemplatePreview(_)
+            | CoreCommand::InstallWasmExtension(_)
+            | CoreCommand::SetWasmExtensionEnabled { .. }
+            | CoreCommand::RemoveWasmExtension { .. }
+            | CoreCommand::DispatchWasmExtensionReadOnly(_) => {
+                Err(AppError::unsupported("F-23 handler pending Wave B"))
+            }
         }
     }
 

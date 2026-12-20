@@ -402,6 +402,7 @@ pub fn loaded_extension_to_summary(loaded: &LoadedWasmExtension) -> WasmExtensio
         wasm_bytes: loaded.binary_info.byte_len,
         valid: true,
         error: None,
+        ..WasmExtensionSummary::default()
     }
 }
 
@@ -455,6 +456,7 @@ pub fn discover_wasm_extension_summaries(paths: &StandardPaths) -> Vec<WasmExten
                     wasm_bytes: 0,
                     valid: false,
                     error: Some(err.message),
+                    ..WasmExtensionSummary::default()
                 },
             }
         })

@@ -251,7 +251,7 @@ pub struct McpServerState {
     pub last_error: Option<String>,
 }
 
-/// Summary of a discovered sandboxed WASM extension under `<config_dir>/extensions/` (`F-15.4`).
+/// Summary of a discovered sandboxed WASM extension under `<config_dir>/extensions/` (`F-15.4`, `F-23.10`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WasmExtensionSummary {
     pub id: String,
@@ -271,4 +271,12 @@ pub struct WasmExtensionSummary {
     pub valid: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub sha256_hex: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub has_abi_v1_descriptor: bool,
 }

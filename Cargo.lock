@@ -832,6 +832,8 @@ dependencies = [
  "clustivo-terminal",
  "clustivo-types",
  "k8s-openapi",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "tempfile",

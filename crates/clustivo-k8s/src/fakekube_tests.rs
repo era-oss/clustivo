@@ -422,6 +422,8 @@ async fn fakekube_streaming_logs_single_and_workload_with_timestamps_and_previou
         tail_lines: Some(50),
         since_seconds: None,
         max_concurrent_streams: 20,
+        include_init_containers: false,
+        watch_rollout: true,
     };
     pool.stream_logs(spec, tx, CancellationToken::new())
         .await
@@ -452,6 +454,8 @@ async fn fakekube_streaming_logs_single_and_workload_with_timestamps_and_previou
         tail_lines: Some(10),
         since_seconds: None,
         max_concurrent_streams: 20,
+        include_init_containers: false,
+        watch_rollout: true,
     };
     pool.stream_logs(prev_spec, prev_tx, CancellationToken::new())
         .await
@@ -685,6 +689,7 @@ async fn fakekube_rbac_ssar_shortcut_ssrr_lru_cache_control_plane_and_metrics_pr
         external_url: None,
         tenant_org_id: Some("tenant-prod-eu".to_owned()),
         allow_insecure_http: false,
+        ..PrometheusConfig::default()
     }));
     let prom_svc = pool.discover_prometheus(&cid).await.unwrap().unwrap();
     assert_eq!(prom_svc.namespace, "monitoring");

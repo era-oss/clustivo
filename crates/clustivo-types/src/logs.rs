@@ -71,6 +71,10 @@ pub struct LogLine {
     pub spans: Vec<LogSpan>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Parameters controlling a single or multi-pod log stream.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LogStreamSpec {
@@ -85,6 +89,12 @@ pub struct LogStreamSpec {
     pub since_seconds: Option<i64>,
     /// Defaults to 20 concurrent pod log streams to prevent API server overload.
     pub max_concurrent_streams: usize,
+    /// Include init containers alongside main containers (`F-07.1`).
+    #[serde(default)]
+    pub include_init_containers: bool,
+    /// Automatically follow replacement pods during rolling updates (`F-07.1`).
+    #[serde(default = "default_true")]
+    pub watch_rollout: bool,
 }
 
 /// Lifecycle state for a log stream.
@@ -109,4 +119,7 @@ pub struct LogChunk {
     pub total_matching_pods: usize,
     #[serde(default)]
     pub notices: Vec<String>,
+    /// Pod names observed terminating so the UI can flag `[term]` markers (`F-07.1`).
+    #[serde(default)]
+    pub terminated_pods: Vec<String>,
 }

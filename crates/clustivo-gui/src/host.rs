@@ -1397,6 +1397,8 @@ fn apply_action_local_inner(
                     tail_lines: Some(200),
                     since_seconds: gui.logs.since_seconds,
                     max_concurrent_streams: 20,
+                    include_init_containers: false,
+                    watch_rollout: gui.logs.watch_rollout,
                 }),
             ));
         }
@@ -1439,6 +1441,8 @@ fn apply_action_local_inner(
                         tail_lines: Some(200),
                         since_seconds: gui.logs.since_seconds,
                         max_concurrent_streams: 20,
+                        include_init_containers: false,
+                        watch_rollout: gui.logs.watch_rollout,
                     }),
                 ));
             }
@@ -1489,6 +1493,8 @@ fn apply_action_local_inner(
                         tail_lines: Some(200),
                         since_seconds: gui.logs.since_seconds,
                         max_concurrent_streams: 20,
+                        include_init_containers: false,
+                        watch_rollout: gui.logs.watch_rollout,
                     }),
                 ));
             }
@@ -3187,6 +3193,8 @@ fn apply_action_local_inner(
                         tail_lines: Some(200),
                         since_seconds: secs,
                         max_concurrent_streams: 20,
+                        include_init_containers: false,
+                        watch_rollout: gui.logs.watch_rollout,
                     }),
                 ));
             }

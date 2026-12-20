@@ -870,6 +870,7 @@ fn compute_risk_score(tags: &HashSet<AttackPathRiskTag>) -> u8 {
             AttackPathRiskTag::CriticalCve => 15,
             AttackPathRiskTag::SecretReadAccess => 15,
             AttackPathRiskTag::NoEgressNetPol => 10,
+            AttackPathRiskTag::ActiveRuntimeAlert => 25,
         };
     }
 
@@ -908,6 +909,7 @@ fn tag_order_rank(tag: AttackPathRiskTag) -> u8 {
         AttackPathRiskTag::SecretReadAccess => 5,
         AttackPathRiskTag::CloudIamRole => 6,
         AttackPathRiskTag::NoEgressNetPol => 7,
+        AttackPathRiskTag::ActiveRuntimeAlert => 8,
     }
 }
 
@@ -939,6 +941,7 @@ fn build_chain_summary(
             AttackPathRiskTag::SecretReadAccess => "SecretReadAccess",
             AttackPathRiskTag::CloudIamRole => "CloudIamRole",
             AttackPathRiskTag::NoEgressNetPol => "NoEgressNetPol",
+            AttackPathRiskTag::ActiveRuntimeAlert => "ActiveRuntimeAlert",
         })
         .collect::<Vec<_>>()
         .join(" + ");
@@ -991,6 +994,9 @@ fn build_chain_remediation(tags: &[AttackPathRiskTag], sa_name: &str) -> String 
             }
             AttackPathRiskTag::NoEgressNetPol => {
                 steps.push("Attach a default-deny Egress NetworkPolicy allowing only required DNS and downstream endpoints".to_owned());
+            }
+            AttackPathRiskTag::ActiveRuntimeAlert => {
+                steps.push("Investigate active Falco/Tetragon runtime security alerts and isolate the affected workload".to_owned());
             }
         }
     }

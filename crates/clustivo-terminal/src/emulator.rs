@@ -67,6 +67,8 @@ impl TerminalGridSnapshot {
             },
             title: self.title,
             alt_screen: self.alt_screen,
+            bracketed_paste: self.bracketed_paste,
+            app_cursor: self.app_cursor,
             rows: self.rows,
         }
     }

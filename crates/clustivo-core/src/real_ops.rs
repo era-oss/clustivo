@@ -1441,6 +1441,7 @@ impl RealCoreBackend {
             external_url: Some(prom_config.external_url.clone()),
             tenant_org_id: prom_config.tenant_org_id.clone(),
             allow_insecure_http: prom_config.allow_insecure_http,
+            ..clustivo_types::PrometheusConfig::default()
         });
         let paths = self.paths();
         let cfg_save = cfg.clone();

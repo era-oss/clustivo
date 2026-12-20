@@ -761,6 +761,8 @@ async fn mock_logs_terminal_and_port_forward_lifecycles() {
                     tail_lines: Some(50),
                     since_seconds: None,
                     max_concurrent_streams: 3,
+                    include_init_containers: false,
+                    watch_rollout: true,
                 }),
                 tx,
                 cancel_task,

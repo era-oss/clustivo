@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::command::RedactedSecret;
+use crate::expansion::{TeamSyncConfig, WebServerConfig};
 use crate::identity::ClusterId;
 use crate::ops::AppProject;
 use crate::update::UpdateSettings;
@@ -108,6 +109,12 @@ pub struct PrometheusConfig {
     pub service_namespace: Option<String>,
     pub service_name: Option<String>,
     pub service_port: Option<u16>,
+    /// Optional proxy scheme override (`"http"` or `"https"`) (`F-10.4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<String>,
+    /// Optional base URL path prefix (e.g. `"/prometheus"`) (`F-10.4`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_prefix: Option<String>,
     pub external_url: Option<String>,
     /// Multi-tenant Mimir / Cortex `X-Scope-OrgID` header.
     pub tenant_org_id: Option<String>,
@@ -129,6 +136,12 @@ pub struct ClusterUserSettings {
     /// Optional custom PEM CA bundle file path override (`F-01.8`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_bundle_path: Option<String>,
+    /// Optional per-cluster Kubernetes API QPS rate limit override (`F-01.12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_qps: Option<u32>,
+    /// Optional per-cluster Kubernetes API burst rate limit override (`F-01.12`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_burst: Option<u32>,
 }
 
 /// k9s-style `:alias` mapping to a canonical GVK or built-in view.
@@ -520,6 +533,15 @@ pub struct AppConfig {
     /// port-forwards, SSH tunnels, and local MCP persist across reopens (`F-19`).
     #[serde(default = "default_true")]
     pub daemon_keep_alive_on_close: bool,
+    /// Opt-in encrypted team/org sync settings (`F-23.1`).
+    #[serde(default)]
+    pub team_sync: TeamSyncConfig,
+    /// Opt-in self-hosted multi-tenant web console settings (`F-23.2`).
+    #[serde(default)]
+    pub web_server: WebServerConfig,
+    /// Enabled sandboxed WASM extension IDs (`F-23.10`).
+    #[serde(default)]
+    pub enabled_wasm_extensions: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -568,6 +590,9 @@ impl Default for AppConfig {
             update_settings: UpdateSettings::default(),
             daemon_enabled: true,
             daemon_keep_alive_on_close: true,
+            team_sync: TeamSyncConfig::default(),
+            web_server: WebServerConfig::default(),
+            enabled_wasm_extensions: Vec::new(),
         }
     }
 }

@@ -1321,6 +1321,7 @@ impl MockCoreBackend {
                 external_url: Some(prom_config.external_url.clone()),
                 tenant_org_id: prom_config.tenant_org_id,
                 allow_insecure_http: prom_config.allow_insecure_http,
+                ..clustivo_types::PrometheusConfig::default()
             });
         }
         drop(
@@ -2002,6 +2003,7 @@ impl MockCoreBackend {
                 wasm_bytes: 48_128,
                 valid: true,
                 error: None,
+                ..WasmExtensionSummary::default()
             },
             WasmExtensionSummary {
                 id: "cost-efficiency-rules".to_owned(),
@@ -2021,6 +2023,7 @@ impl MockCoreBackend {
                 wasm_bytes: 61_440,
                 valid: true,
                 error: None,
+                ..WasmExtensionSummary::default()
             },
         ];
         for ext in built_ins {

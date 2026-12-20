@@ -158,6 +158,7 @@ pub async fn stream_logs(
                 active_pod_count: 0,
                 total_matching_pods,
                 notices,
+                terminated_pods: Vec::new(),
             },
             &cancel,
         )
@@ -174,6 +175,7 @@ pub async fn stream_logs(
                 active_pod_count,
                 total_matching_pods,
                 notices: std::mem::take(&mut notices),
+                terminated_pods: Vec::new(),
             },
             &cancel,
         )
@@ -334,6 +336,7 @@ pub async fn stream_logs_watching_rollout(
                 active_pod_count: active_count.load(Ordering::Relaxed),
                 total_matching_pods: total_count.load(Ordering::Relaxed),
                 notices: initial_notices,
+                terminated_pods: Vec::new(),
             },
             &cancel,
         )
@@ -374,6 +377,7 @@ pub async fn stream_logs_watching_rollout(
                             active_pod_count: active_count.load(Ordering::Relaxed),
                             total_matching_pods: total_count.load(Ordering::Relaxed),
                             notices: vec![app_err.message],
+                            terminated_pods: Vec::new(),
                         },
                         &cancel,
                     )
@@ -422,6 +426,7 @@ pub async fn stream_logs_watching_rollout(
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
+                                terminated_pods: Vec::new(),
                             },
                             &cancel,
                         )
@@ -480,6 +485,7 @@ pub async fn stream_logs_watching_rollout(
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
+                                terminated_pods: Vec::new(),
                             },
                             &cancel,
                         )
@@ -527,6 +533,7 @@ pub async fn stream_logs_watching_rollout(
                                 active_pod_count: active_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_count.load(Ordering::Relaxed),
                                 notices,
+                                terminated_pods: Vec::new(),
                             },
                             &cancel,
                         )
@@ -618,6 +625,7 @@ pub async fn stream_logs_watching_rollout(
                                         active_pod_count: active_count.load(Ordering::Relaxed),
                                         total_matching_pods: total_count.load(Ordering::Relaxed),
                                         notices,
+                                        terminated_pods: Vec::new(),
                                     },
                                     &cancel,
                                 )
@@ -917,6 +925,7 @@ async fn stream_single_container(
                     active_pod_count: active_pod_count.load(Ordering::Relaxed),
                     total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                     notices: vec![app_err.message],
+                    terminated_pods: Vec::new(),
                 },
                 &cancel,
             )
@@ -946,6 +955,7 @@ async fn stream_single_container(
                             active_pod_count: active_pod_count.load(Ordering::Relaxed),
                             total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                             notices: Vec::new(),
+                            terminated_pods: Vec::new(),
                         },
                         &cancel,
                     )
@@ -977,6 +987,7 @@ async fn stream_single_container(
                                     active_pod_count: active_pod_count.load(Ordering::Relaxed),
                                     total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                                     notices: Vec::new(),
+                                    terminated_pods: Vec::new(),
                                 },
                                 &cancel,
                             )
@@ -1001,6 +1012,7 @@ async fn stream_single_container(
                                 active_pod_count: active_pod_count.load(Ordering::Relaxed),
                                 total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                                 notices: vec![notice],
+                                terminated_pods: Vec::new(),
                             },
                             &cancel,
                         )
@@ -1022,6 +1034,7 @@ async fn stream_single_container(
                 active_pod_count: active_pod_count.load(Ordering::Relaxed),
                 total_matching_pods: total_matching_pods.load(Ordering::Relaxed),
                 notices: Vec::new(),
+                terminated_pods: Vec::new(),
             },
             &cancel,
         )

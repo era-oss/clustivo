@@ -543,6 +543,7 @@ pub enum AttackPathRiskTag {
     CloudIamRole,
     NoEgressNetPol,
     CriticalCve,
+    ActiveRuntimeAlert,
 }
 
 /// Ranked toxic-combination attack chain composed from topology, reachability, RBAC, IAM & CVEs (`F-20.4`).

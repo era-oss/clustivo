@@ -1645,6 +1645,8 @@ mod concurrency_regression_tests {
                 tail_lines: Some(50),
                 since_seconds: None,
                 max_concurrent_streams: 4,
+                include_init_containers: false,
+                watch_rollout: true,
             })],
         );
 

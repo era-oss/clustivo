@@ -580,6 +580,7 @@ fn gui09_catalog_pruning_disconnect_cache_clear_timeline_log_bytes_and_ai_caps()
             active_pod_count: 1,
             total_matching_pods: 1,
             notices: Vec::new(),
+            terminated_pods: Vec::new(),
             lines: vec![LogLine {
                 seq,
                 timestamp_rfc3339: None,

@@ -391,6 +391,8 @@ async fn real_backend_e2e_watch_inspect_secret_logs_analysis_helm() {
                 tail_lines: Some(50),
                 since_seconds: None,
                 max_concurrent_streams: 4,
+                include_init_containers: false,
+                watch_rollout: true,
             }),
             tx,
             CancellationToken::new(),

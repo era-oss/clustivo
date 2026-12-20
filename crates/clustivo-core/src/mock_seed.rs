@@ -142,6 +142,7 @@ pub fn default_mock_config() -> AppConfig {
             network_profile_id: None,
             prometheus: None,
             ca_bundle_path: None,
+            ..ClusterUserSettings::default()
         },
     );
     cfg.cluster_overrides.insert(
@@ -155,6 +156,7 @@ pub fn default_mock_config() -> AppConfig {
             network_profile_id: None,
             prometheus: None,
             ca_bundle_path: None,
+            ..ClusterUserSettings::default()
         },
     );
     cfg.cluster_overrides.insert(
@@ -168,6 +170,7 @@ pub fn default_mock_config() -> AppConfig {
             network_profile_id: None,
             prometheus: None,
             ca_bundle_path: None,
+            ..ClusterUserSettings::default()
         },
     );
     cfg
@@ -2785,6 +2788,8 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
         version: "v1.31.6-eks-a1b2c3d".to_owned(),
         livez_ok: true,
         readyz_ok: true,
+        livez_state: None,
+        readyz_state: None,
         failing_checks: Vec::new(),
         components: vec![
             ControlPlaneComponent {
@@ -3567,6 +3572,8 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             version: "v1.32.2-gke.1100".to_owned(),
             livez_ok: true,
             readyz_ok: true,
+            livez_state: None,
+            readyz_state: None,
             failing_checks: Vec::new(),
             components: vec![
                 ControlPlaneComponent {
@@ -3930,6 +3937,8 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             version: "v1.32.1+k3s1".to_owned(),
             livez_ok: true,
             readyz_ok: true,
+            livez_state: None,
+            readyz_state: None,
             failing_checks: Vec::new(),
             components: vec![
                 ControlPlaneComponent {

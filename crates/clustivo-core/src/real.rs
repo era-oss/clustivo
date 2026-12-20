@@ -3795,6 +3795,41 @@ impl RealCoreBackend {
             | CoreCommand::RelockCluster { .. } => Err(AppError::unsupported(
                 "command handler is scheduled for Wave 2/3 implementation",
             )),
+            // --- F-23 Pillar 3.21 Stubs (implemented in Wave B) ---
+            CoreCommand::ConfigureTeamSync { .. }
+            | CoreCommand::ListTeamSyncSpaces
+            | CoreCommand::PreviewTeamSyncDiff { .. }
+            | CoreCommand::PullTeamSyncSpace { .. }
+            | CoreCommand::PushTeamSyncSpace { .. }
+            | CoreCommand::ResolveTeamSyncConflict { .. }
+            | CoreCommand::StartWebServer(_)
+            | CoreCommand::StopWebServer
+            | CoreCommand::GetWebServerStatus
+            | CoreCommand::FetchHubbleL7Flows(_)
+            | CoreCommand::StartHubbleFlowStream(_)
+            | CoreCommand::StopHubbleFlowStream { .. }
+            | CoreCommand::BuildOptimizationPlan { .. }
+            | CoreCommand::CreateGitOpsPr(_)
+            | CoreCommand::ProbeLocalClusterProviders
+            | CoreCommand::RunLocalClusterAction(_)
+            | CoreCommand::InspectClusterApi { .. }
+            | CoreCommand::ProbeTrafficInterceptTools
+            | CoreCommand::PreviewTrafficIntercept(_)
+            | CoreCommand::LaunchTrafficIntercept { .. }
+            | CoreCommand::InspectPipelines { .. }
+            | CoreCommand::InspectRuntimeSecurity { .. }
+            | CoreCommand::StartRuntimeSecurityStream { .. }
+            | CoreCommand::StopRuntimeSecurityStream { .. }
+            | CoreCommand::StartFalcoWebhookReceiver { .. }
+            | CoreCommand::StopFalcoWebhookReceiver
+            | CoreCommand::InspectFederation { .. }
+            | CoreCommand::RenderTemplatePreview(_)
+            | CoreCommand::InstallWasmExtension(_)
+            | CoreCommand::SetWasmExtensionEnabled { .. }
+            | CoreCommand::RemoveWasmExtension { .. }
+            | CoreCommand::DispatchWasmExtensionReadOnly(_) => {
+                Err(AppError::unsupported("F-23 handler pending Wave B"))
+            }
         }
     }
 }

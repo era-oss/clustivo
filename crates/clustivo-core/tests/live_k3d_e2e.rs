@@ -944,6 +944,8 @@ async fn live_k3d_full_stack_e2e() {
             tail_lines: None,
             since_seconds: None,
             max_concurrent_streams: 4,
+            include_init_containers: false,
+            watch_rollout: true,
         }),
     )
     .await
@@ -986,6 +988,8 @@ async fn live_k3d_full_stack_e2e() {
             tail_lines: Some(20),
             since_seconds: None,
             max_concurrent_streams: 4,
+            include_init_containers: false,
+            watch_rollout: true,
         }),
     )
     .await
@@ -1027,6 +1031,8 @@ async fn live_k3d_full_stack_e2e() {
             tail_lines: Some(20),
             since_seconds: None,
             max_concurrent_streams: 4,
+            include_init_containers: false,
+            watch_rollout: true,
         }),
     )
     .await;

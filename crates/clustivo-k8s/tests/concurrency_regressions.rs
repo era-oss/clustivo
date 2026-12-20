@@ -295,6 +295,8 @@ async fn rollout_log_watch_attaches_pod_transitioning_from_pending_to_running_an
         tail_lines: None,
         since_seconds: None,
         max_concurrent_streams: 2,
+        include_init_containers: false,
+        watch_rollout: true,
     };
 
     let task = tokio::spawn({
@@ -487,6 +489,8 @@ async fn rollout_log_watch_410_relist_reconciles_deleted_and_added_pods_with_bac
         tail_lines: None,
         since_seconds: None,
         max_concurrent_streams: 10,
+        include_init_containers: false,
+        watch_rollout: true,
     };
 
     let task = tokio::spawn({
@@ -580,6 +584,8 @@ async fn log_stream_cancel_exits_promptly_when_receiver_full() {
         tail_lines: None,
         since_seconds: None,
         max_concurrent_streams: 4,
+        include_init_containers: false,
+        watch_rollout: true,
     };
 
     let task = tokio::spawn({
@@ -946,6 +952,8 @@ async fn pool_stream_logs_and_watch_cancel_bridges_exit_when_session_cancels_or_
         tail_lines: Some(10),
         since_seconds: None,
         max_concurrent_streams: 4,
+        include_init_containers: false,
+        watch_rollout: true,
     };
     pool.stream_logs(log_spec, log_tx, log_cancel.clone())
         .await

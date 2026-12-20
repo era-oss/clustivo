@@ -1465,6 +1465,521 @@ define_i18n_catalog! {
         "Global Read-Only mode cannot be bypassed by Break-Glass unlock",
         "Chế độ Chỉ Đọc Toàn Cục không thể bị vượt qua bởi Mở Khóa Khẩn Cấp"
     ),
+
+    // T4-42: Shell banner, theme switcher & pagination accessibility parity
+    UpdateBannerAvailableDetail => (
+        "update.banner_available_detail",
+        "v{current} → v{latest} • Verified via Minisign Ed25519 + SHA-256",
+        "v{current} → v{latest} • Đã xác minh qua Minisign Ed25519 + SHA-256"
+    ),
+    UpdateBannerStagedDetail => (
+        "update.banner_staged_detail",
+        "Clustivo v{ver} verified & staged. Ready to restart.",
+        "Clustivo v{ver} đã xác minh và chuẩn bị sẵn. Sẵn sàng khởi động lại."
+    ),
+    UpdatePackageManagerFallback => (
+        "update.package_manager_fallback",
+        "package manager",
+        "trình quản lý gói"
+    ),
+    UpdateBannerExternalAvailable => (
+        "update.banner_external_available",
+        "Clustivo v{ver} available",
+        "Đã có Clustivo v{ver}"
+    ),
+    UpdateCopyCommandToast => (
+        "update.copy_command_toast",
+        "Upgrade command copied to clipboard",
+        "Đã sao chép lệnh nâng cấp vào khay nhớ tạm"
+    ),
+    ThemeShortAdaptive => ("theme.short.adaptive", "Dark", "Tối"),
+    ThemeShortStudioLight => ("theme.short.studio_light", "Light", "Sáng"),
+    ThemeShortHighContrast => ("theme.short.high_contrast", "AAA", "AAA"),
+    ThemeShortK9sDense => ("theme.short.k9s_dense", "k9s", "k9s"),
+    A11yPreviousPage => ("a11y.previous_page", "Previous page", "Trang trước"),
+    A11yNextPage => ("a11y.next_page", "Next page", "Trang sau"),
+
+    // F-23 Pillar 3.21 Navigation entries
+    NavPipelines => ("nav.pipelines", "CI/CD Pipelines", "Quy Trình CI/CD"),
+    NavRuntimeSecurity => (
+        "nav.runtime_sec",
+        "Runtime Security",
+        "Bảo Mật Thời Gian Thực"
+    ),
+    NavFederation => (
+        "nav.federation",
+        "Multi-Cluster Federation",
+        "Liên Kết Đa Cụm"
+    ),
+    NavGitOpsPr => (
+        "nav.gitops_pr",
+        "GitOps PR Optimizer",
+        "Tối Ưu & Tạo PR GitOps"
+    ),
+    NavTemplatesPreview => (
+        "nav.templates_preview",
+        "Template Preview",
+        "Xem Trước Mẫu"
+    ),
+    NavTeamSync => (
+        "nav.team_sync",
+        "Encrypted Team Sync",
+        "Đồng Bộ Nhóm Mã Hóa"
+    ),
+    NavLocalClusters => (
+        "nav.local_clusters",
+        "Local Clusters & CAPI",
+        "Cụm Cục Bộ & CAPI"
+    ),
+
+    // F-23.1: Encrypted Team/Org Sync & Shared Spaces
+    SyncNav => ("sync.nav", "Team Sync", "Đồng Bộ Nhóm"),
+    SyncTitle => (
+        "sync.title",
+        "Encrypted Team Sync",
+        "Đồng Bộ Nhóm Mã Hóa"
+    ),
+    SyncBackend => ("sync.backend", "Sync Backend", "Kho Lưu Trữ Đồng Bộ"),
+    SyncSpaceId => ("sync.space_id", "Space ID", "Mã Không Gian"),
+    SyncPassphrase => ("sync.passphrase", "Encryption Passphrase", "Mật Khẩu Mã Hóa"),
+    SyncPull => ("sync.pull", "Pull Space", "Tải Về"),
+    SyncPush => ("sync.push", "Push Space", "Đẩy Lên"),
+    SyncPreview => ("sync.preview", "Preview Diff", "Xem Trước Khác Biệt"),
+    SyncConflictTitle => (
+        "sync.conflict_title",
+        "Conflict Detected",
+        "Phát Hiện Xung Đột"
+    ),
+    SyncAcceptRemote => (
+        "sync.accept_remote",
+        "Accept Remote",
+        "Chấp Nhận Bản Từ Xa"
+    ),
+    SyncKeepLocal => (
+        "sync.keep_local",
+        "Keep Local (Force Push)",
+        "Giữ Bản Cục Bộ (Ghi Đè)"
+    ),
+    SyncMerge => (
+        "sync.merge",
+        "Merge Non-Conflicting",
+        "Gộp Phần Không Xung Đột"
+    ),
+    SyncAllowPluginsWarn => (
+        "sync.allow_plugins_warn",
+        "Importing plugins from shared spaces executes local commands; enable only for trusted teams.",
+        "Nhập plugin từ không gian dùng chung có thể chạy lệnh cục bộ; chỉ bật với nhóm tin cậy."
+    ),
+    SyncEncryptedBadge => (
+        "sync.encrypted_badge",
+        "E2E Encrypted",
+        "Mã Hóa Đầu Cuối"
+    ),
+
+    // F-23.2: Self-Hosted Multi-Tenant Web Mode
+    WebServerCardTitle => (
+        "web_server.card_title",
+        "Self-Hosted Web Server",
+        "Máy Chủ Web Tự Lưu Trữ"
+    ),
+    WebServerStatusRunning => (
+        "web_server.status_running",
+        "Running",
+        "Đang Chạy"
+    ),
+    WebServerStatusStopped => (
+        "web_server.status_stopped",
+        "Stopped",
+        "Đã Dừng"
+    ),
+    WebServerBindAddr => (
+        "web_server.bind_addr",
+        "Bind Address",
+        "Địa Chỉ Lắng Nghe"
+    ),
+    WebServerAllowRemote => (
+        "web_server.allow_remote",
+        "Allow Remote Bind",
+        "Cho Phép Kết Nối Từ Xa"
+    ),
+    WebServerReadOnly => (
+        "web_server.read_only",
+        "Read-Only Mode",
+        "Chế Độ Chỉ Đọc"
+    ),
+    WebServerTlsBadge => (
+        "web_server.tls_badge",
+        "TLS Enabled",
+        "Đã Bật TLS"
+    ),
+    WebServerAuthMode => (
+        "web_server.auth_mode",
+        "Authentication Mode",
+        "Chế Độ Xác Thực"
+    ),
+    WebServerStartBtn => (
+        "web_server.start_btn",
+        "Start Web Server",
+        "Khởi Động Máy Chủ Web"
+    ),
+    WebServerStopBtn => (
+        "web_server.stop_btn",
+        "Stop Web Server",
+        "Dừng Máy Chủ Web"
+    ),
+    WebServerRemoteAuthRequired => (
+        "web_server.remote_auth_required",
+        "Remote bind requires auth",
+        "Mở từ xa cần xác thực"
+    ),
+
+    // F-23.3: eBPF / Cilium Hubble Relay & L7 Flow Inspector
+    HubbleNav => ("hubble.nav", "Hubble L7 Flows", "Luồng L7 Hubble"),
+    HubbleTitle => (
+        "hubble.title",
+        "Hubble L7 Flow Inspector",
+        "Trình Kiểm Tra Luồng L7 Hubble"
+    ),
+    HubbleStartStream => (
+        "hubble.start_stream",
+        "Start Live Flows",
+        "Bắt Đầu Luồng Trực Tiếp"
+    ),
+    HubbleStopStream => (
+        "hubble.stop_stream",
+        "Stop Flows",
+        "Dừng Luồng"
+    ),
+    HubbleVerdictForwarded => (
+        "hubble.verdict_forwarded",
+        "Forwarded",
+        "Chuyển Tiếp"
+    ),
+    HubbleVerdictDropped => (
+        "hubble.verdict_dropped",
+        "Dropped",
+        "Bị Chặn"
+    ),
+    HubbleVerdictAudit => ("hubble.verdict_audit", "Audit", "Kiểm Toán"),
+    HubbleP50 => ("hubble.p50", "p50", "p50"),
+    HubbleP95 => ("hubble.p95", "p95", "p95"),
+    HubbleP99 => ("hubble.p99", "p99", "p99"),
+    HubbleErrorRate => ("hubble.error_rate", "Error Rate", "Tỷ Lệ Lỗi"),
+    HubbleL7Overlay => (
+        "hubble.l7_overlay",
+        "L7 Overlay",
+        "Lớp Phủ L7"
+    ),
+
+    // F-23.4: Autonomous Optimization & Diff-Gated GitOps PR Generator
+    GitOpsPrNav => (
+        "gitops_pr.nav",
+        "GitOps PR Optimizer",
+        "Tối Ưu & Tạo PR GitOps"
+    ),
+    GitOpsPrTitle => (
+        "gitops_pr.title",
+        "GitOps Optimization & PR Generator",
+        "Tối Ưu Hóa & Tạo PR GitOps"
+    ),
+    GitOpsPrGeneratePlan => (
+        "gitops_pr.generate_plan",
+        "Generate Optimization Plan",
+        "Tạo Kế Hoạch Tối Ưu"
+    ),
+    GitOpsPrMonthlySavings => (
+        "gitops_pr.monthly_savings",
+        "Est. Monthly Savings",
+        "Tiết Kiệm Ước Tính / Tháng"
+    ),
+    GitOpsPrRepoPath => (
+        "gitops_pr.repo_path",
+        "Local Git Repository",
+        "Kho Git Cục Bộ"
+    ),
+    GitOpsPrBranch => ("gitops_pr.branch", "Target Branch", "Nhánh Đích"),
+    GitOpsPrDraftPr => ("gitops_pr.draft_pr", "Draft PR", "PR Nháp"),
+    GitOpsPrDryRunBtn => (
+        "gitops_pr.dry_run_btn",
+        "Dry-Run Preview",
+        "Xem Trước Dry-Run"
+    ),
+    GitOpsPrCreatePrBtn => (
+        "gitops_pr.create_pr_btn",
+        "Create Draft PR",
+        "Tạo PR Nháp"
+    ),
+    GitOpsPrProtectedBranchErr => (
+        "gitops_pr.protected_branch_err",
+        "Direct push to protected branch is blocked",
+        "Chặn đẩy trực tiếp vào nhánh được bảo vệ"
+    ),
+
+    // F-23.5: Local K8s Lifecycle & Cluster API (CAPI)
+    LocalClustersNav => (
+        "local_clusters.nav",
+        "Local Clusters & CAPI",
+        "Cụm Cục Bộ & CAPI"
+    ),
+    LocalClustersTitle => (
+        "local_clusters.title",
+        "Local Clusters & Cluster API (CAPI)",
+        "Cụm Cục Bộ & Cluster API (CAPI)"
+    ),
+    LocalClustersProviders => (
+        "local_clusters.providers",
+        "Detected Providers",
+        "Trình Quản Lý Cụm Phát Hiện"
+    ),
+    LocalClustersCreate => ("local_clusters.create", "Create Cluster", "Tạo Cụm"),
+    LocalClustersStart => ("local_clusters.start", "Start", "Khởi Chạy"),
+    LocalClustersStop => ("local_clusters.stop", "Stop", "Dừng"),
+    LocalClustersReset => ("local_clusters.reset", "Reset", "Đặt Lại"),
+    LocalClustersDelete => ("local_clusters.delete", "Delete", "Xóa"),
+    LocalClustersImportKubeconfig => (
+        "local_clusters.import_kubeconfig",
+        "Import Kubeconfig",
+        "Nhập Kubeconfig"
+    ),
+    LocalClustersConfirmDelete => (
+        "local_clusters.confirm_delete",
+        "Type cluster name to confirm delete/reset",
+        "Nhập tên cụm để xác nhận xóa/đặt lại"
+    ),
+    CapiSectionTitle => (
+        "capi.section_title",
+        "Cluster API (CAPI) Inventory",
+        "Danh Mục Cluster API (CAPI)"
+    ),
+    CapiControlPlane => ("capi.control_plane", "Control Plane", "Mặt Phẳng Điều Khiển"),
+    CapiMachines => ("capi.machines", "Machines", "Máy Chủ (Machines)"),
+    CapiPhase => ("capi.phase", "Phase", "Giai Đoạn"),
+
+    // F-23.6: Staging Traffic Intercept & Queue/Header Isolation
+    InterceptBtn => (
+        "intercept.btn",
+        "Traffic Intercept",
+        "Chặn & Phản Chiếu Lưu Lượng"
+    ),
+    InterceptDialogTitle => (
+        "intercept.dialog_title",
+        "Launch Traffic Intercept Session",
+        "Khởi Chạy Phiên Chặn/Phản Chiếu Lưu Lượng"
+    ),
+    InterceptTool => ("intercept.tool", "Intercept Tool", "Công Cụ"),
+    InterceptModeMirror => (
+        "intercept.mode_mirror",
+        "Mirror (Copy)",
+        "Phản Chiếu (Sao Chép)"
+    ),
+    InterceptModeSteal => (
+        "intercept.mode_steal",
+        "Steal (Intercept)",
+        "Chặn Trực Tiếp (Steal)"
+    ),
+    InterceptStealWarning => (
+        "intercept.steal_warning",
+        "Steal Mode Warning: live traffic matching this filter will be diverted from the cluster pod to your local workstation.",
+        "Cảnh Báo Chế Độ Chặn: lưu lượng khớp bộ lọc sẽ được chuyển hướng khỏi pod trên cụm về máy cục bộ của bạn."
+    ),
+    InterceptHeaderFilter => (
+        "intercept.header_filter",
+        "HTTP Header Filter",
+        "Bộ Lọc HTTP Header"
+    ),
+    InterceptPathFilter => (
+        "intercept.path_filter",
+        "HTTP Path Filter",
+        "Bộ Lọc Đường Dẫn HTTP"
+    ),
+    InterceptQueueSplit => (
+        "intercept.queue_split",
+        "Queue Split Filters",
+        "Bộ Lọc Tách Hàng Đợi"
+    ),
+    InterceptBpfFilter => (
+        "intercept.bpf_filter",
+        "BPF Capture Filter",
+        "Bộ Lọc Bắt Gói BPF"
+    ),
+    InterceptLaunchBtn => (
+        "intercept.launch_btn",
+        "Launch in Terminal",
+        "Chạy Trong Terminal"
+    ),
+    InterceptProdConfirm => (
+        "intercept.prod_confirm",
+        "Type target workload name to confirm production intercept",
+        "Nhập tên workload để xác nhận chặn lưu lượng trên Production"
+    ),
+
+    // F-23.7: In-Cluster CI/CD Pipelines & IDP Status Cards
+    PipelinesNav => ("pipelines.nav", "CI/CD Pipelines", "Quy Trình CI/CD"),
+    PipelinesTitle => (
+        "pipelines.title",
+        "In-Cluster CI/CD Pipelines",
+        "Quy Trình CI/CD Trong Cụm"
+    ),
+    PipelinesTekton => ("pipelines.tekton", "Tekton", "Tekton"),
+    PipelinesArgoWorkflows => (
+        "pipelines.argo_workflows",
+        "Argo Workflows",
+        "Argo Workflows"
+    ),
+    PipelinesSteps => ("pipelines.steps", "Steps", "Các Bước"),
+    PipelinesDuration => ("pipelines.duration", "Duration", "Thời Lượng"),
+    PipelinesOpenStepLogs => (
+        "pipelines.open_step_logs",
+        "Open Step Logs",
+        "Mở Nhật Ký Bước"
+    ),
+    PipelinesIdpLinks => (
+        "pipelines.idp_links",
+        "IDP Deep Links",
+        "Liên Kết Nhanh IDP"
+    ),
+    PipelinesHttpsOnlyNote => (
+        "pipelines.https_only_note",
+        "Only verified https:// external IDP links are shown",
+        "Chỉ hiển thị các liên kết IDP bên ngoài sử dụng https:// hợp lệ"
+    ),
+
+    // F-23.8: Live Runtime Security Streams (Falco / Tetragon)
+    RuntimeSecNav => (
+        "runtime_sec.nav",
+        "Runtime Security",
+        "Bảo Mật Thời Gian Thực"
+    ),
+    RuntimeSecTitle => (
+        "runtime_sec.title",
+        "Runtime Security (Falco & Tetragon)",
+        "Bảo Mật Thời Gian Thực (Falco & Tetragon)"
+    ),
+    RuntimeSecFalco => ("runtime_sec.falco", "Falco", "Falco"),
+    RuntimeSecTetragon => ("runtime_sec.tetragon", "Tetragon", "Tetragon"),
+    RuntimeSecTracingPolicies => (
+        "runtime_sec.tracing_policies",
+        "Tracing Policies",
+        "Chính Sách Theo Dõi"
+    ),
+    RuntimeSecWebhookStart => (
+        "runtime_sec.webhook_start",
+        "Start Loopback Webhook",
+        "Bật Webhook Cục Bộ"
+    ),
+    RuntimeSecWebhookStop => (
+        "runtime_sec.webhook_stop",
+        "Stop Webhook",
+        "Tắt Webhook"
+    ),
+    RuntimeSecActiveAlertBadge => (
+        "runtime_sec.active_alert_badge",
+        "Active Runtime Alert",
+        "Cảnh Báo Thời Gian Thực"
+    ),
+    RuntimeSecAttackPathBoost => (
+        "runtime_sec.attack_path_boost",
+        "Boosts Attack Path risk score",
+        "Tăng điểm rủi ro Đường Tấn Công"
+    ),
+
+    // F-23.9: Multi-Cluster Fleet & Federation Controllers
+    FederationNav => (
+        "federation.nav",
+        "Multi-Cluster Federation",
+        "Liên Kết Đa Cụm"
+    ),
+    FederationTitle => (
+        "federation.title",
+        "Multi-Cluster Federation Hub",
+        "Trung Tâm Liên Kết Đa Cụm"
+    ),
+    FederationKarmada => ("federation.karmada", "Karmada", "Karmada"),
+    FederationOcm => (
+        "federation.ocm",
+        "Open Cluster Management",
+        "Open Cluster Management"
+    ),
+    FederationRancherFleet => (
+        "federation.rancher_fleet",
+        "Rancher Fleet",
+        "Rancher Fleet"
+    ),
+    FederationMemberClusters => (
+        "federation.member_clusters",
+        "Member Clusters",
+        "Cụm Thành Viên"
+    ),
+    FederationBindings => (
+        "federation.bindings",
+        "Propagation Bindings",
+        "Liên Kết Phân Phối"
+    ),
+    FederationReadyClusters => (
+        "federation.ready_clusters",
+        "Ready Clusters",
+        "Cụm Sẵn Sàng"
+    ),
+
+    // F-23.10: Helm/Kustomize Template Preview & WASM Extension Registry
+    TemplatesPreviewNav => (
+        "templates_preview.nav",
+        "Template Preview",
+        "Xem Trước Mẫu"
+    ),
+    TemplatesPreviewTitle => (
+        "templates_preview.title",
+        "Helm / Kustomize Template Preview",
+        "Xem Trước Mẫu Helm / Kustomize"
+    ),
+    TemplatesPreviewSourcePath => (
+        "templates_preview.source_path",
+        "Chart or Kustomize Directory",
+        "Thư Mục Chart Hoặc Kustomize"
+    ),
+    TemplatesPreviewRenderBtn => (
+        "templates_preview.render_btn",
+        "Render Preview",
+        "Kết Xuất Xem Trước"
+    ),
+    TemplatesPreviewDiffLive => (
+        "templates_preview.diff_live",
+        "Diff Against Live Cluster",
+        "So Sánh Với Cụm Trực Tiếp"
+    ),
+    TemplatesPreviewDiagnostics => (
+        "templates_preview.diagnostics",
+        "Static Diagnostics",
+        "Chẩn Đoán Tĩnh"
+    ),
+    TemplatesPreviewValuesFile => (
+        "templates_preview.values_file",
+        "Values File",
+        "Tệp Values"
+    ),
+    WasmRegistryTitle => (
+        "wasm.registry_title",
+        "WASM Extension Registry",
+        "Kho Tiện Ích WASM"
+    ),
+    WasmInstallBtn => (
+        "wasm.install_btn",
+        "Install Extension",
+        "Cài Đặt Tiện Ích"
+    ),
+    WasmEnable => ("wasm.enable", "Enable", "Bật"),
+    WasmDisable => ("wasm.disable", "Disable", "Tắt"),
+    WasmRemove => ("wasm.remove", "Remove", "Gỡ Bỏ"),
+    WasmSha256Verified => (
+        "wasm.sha256_verified",
+        "SHA-256 Verified",
+        "Đã Xác Minh SHA-256"
+    ),
+    WasmAbiV1Dispatch => (
+        "wasm.abi_v1_dispatch",
+        "Run Read-Only ABI v1 Check",
+        "Chạy Kiểm Tra Chỉ Đọc ABI v1"
+    ),
 }
 
 /// Looks up a static localized string by key.

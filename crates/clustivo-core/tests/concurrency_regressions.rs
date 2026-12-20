@@ -541,6 +541,8 @@ async fn disconnect_cluster_cancels_terminals_logs_port_forwards_and_deletes_deb
                     tail_lines: Some(50),
                     since_seconds: None,
                     max_concurrent_streams: 4,
+                    include_init_containers: false,
+                    watch_rollout: true,
                 }),
                 log_tx,
                 CancellationToken::new(),
@@ -950,6 +952,8 @@ async fn restart_log_stream_same_id_keeps_new_cancel_token_and_stop_frees_log_en
         tail_lines: Some(50),
         since_seconds: None,
         max_concurrent_streams: 4,
+        include_init_containers: false,
+        watch_rollout: true,
     };
 
     // Start stream #1

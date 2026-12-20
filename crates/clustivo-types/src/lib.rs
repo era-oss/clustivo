@@ -9,6 +9,7 @@ pub mod daemon;
 pub mod ecosystem;
 pub mod error;
 pub mod error_logs;
+pub mod expansion;
 pub mod filter;
 pub mod helm;
 pub mod identity;
@@ -44,6 +45,23 @@ pub use error_logs::{
     AppErrorSeverity, AppErrorSource, DEFAULT_ERROR_LOG_LIMIT, DiagnosticBreadcrumb,
     DiagnosticBreadcrumbKind, DiagnosticBundleSummary, DiagnosticExportFormat,
 };
+pub use expansion::{
+    CapiClusterSummary, CapiInventoryReport, CapiMachineRow, EncryptedSyncEnvelope,
+    FalcoWebhookReceiverState, FederatedMemberCluster, FederationBindingRow,
+    FederationControllerKind, FederationReport, GitForgeCliKind, GitOpsPrRequest, GitOpsPrResult,
+    HubbleFlowBatch, HubbleFlowRecord, HubbleL7Protocol, HubbleServiceLatencySummary,
+    HubbleStreamFilter, HubbleVerdict, IdpDeepLinkCard, LocalClusterActionKind,
+    LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProvider,
+    LocalClusterProviderStatus, OptimizationCategory, OptimizationPlan, OptimizationProposal,
+    PipelineEngineKind, PipelineHubReport, PipelineRunSummary, PipelineStepSpan,
+    RenderedTemplateDoc, RuntimeAlertCategory, RuntimeSecurityAlert, RuntimeSecurityReport,
+    RuntimeSecuritySource, SyncConflictResolution, TeamSpacePayload, TeamSyncBackendKind,
+    TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport, TemplateDiagnostic,
+    TemplatePreviewReport, TemplatePreviewRequest, TetragonPolicySummary,
+    TrafficInterceptLaunchPreview, TrafficInterceptMode, TrafficInterceptSpec,
+    TrafficInterceptTool, TrafficInterceptToolStatus, WasmExtensionInstallSpec,
+    WasmHostDispatchRequest, WasmHostDispatchResult, WebAuthMode, WebServerConfig, WebServerState,
+};
 pub use filter::{ColumnFilterExpr, FilterOp, FilterParseError, FilterToken, parse_duration_secs};
 pub use helm::{
     ArgoSyncOptions, GitOpsAppSummary, GitOpsFleetCell, GitOpsFleetMatrix, GitOpsTool,
@@ -69,10 +87,10 @@ pub use logs::{
 };
 pub use metrics::{
     CapacityRow, CapacityRowLevel, ControlPlaneComponent, ControlPlaneComponentStatus,
-    ControlPlaneHealth, KubeletNodeStats, KubeletVolumeStat, MetricPoint, MetricUnit,
-    MetricsSeries, MetricsSourceKind, OpenCostAllocation, PromQlQueryKind, PromQlQueryResult,
-    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PvcDiskUsageRow, RightsizingKind,
-    RightsizingRecommendation, SavedPromQlSnippet,
+    ControlPlaneHealth, ControlPlaneProbeState, KubeletNodeStats, KubeletVolumeStat, MetricPoint,
+    MetricUnit, MetricsSeries, MetricsSourceKind, OpenCostAllocation, PromQlQueryKind,
+    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PvcDiskUsageRow,
+    RightsizingKind, RightsizingRecommendation, SavedPromQlSnippet,
 };
 pub use ops::{
     AppProject, AppProjectSelector, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotDiffEntry,
@@ -423,6 +441,7 @@ mod tests {
                     wasm_bytes: 1024,
                     valid: true,
                     error: None,
+                    ..WasmExtensionSummary::default()
                 }],
             },
             CoreEvent::KeymapsLoaded {
@@ -1285,6 +1304,430 @@ mod tests {
         for evt in &events {
             let json = serde_json::to_string(evt).expect("serialize f19/f20 evt");
             let back: CoreEvent = serde_json::from_str(&json).expect("deserialize f19/f20 evt");
+            assert_eq!(evt, &back);
+            assert!(!format!("{evt:?}").is_empty());
+        }
+    }
+
+    #[test]
+    fn f23_commands_events_redaction_and_t1_backcompat_round_trip() {
+        let cid = ClusterId::from("prod-eu");
+        let pod_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout-0".to_owned(),
+            uid: ResourceUid::from("uid-pod-0"),
+        };
+
+        // Verify fail-safe defaults on WebServerConfig and GitOpsPrRequest
+        let web_default = WebServerConfig::default();
+        assert!(!web_default.enabled);
+        assert_eq!(web_default.bind_address, "127.0.0.1:8787");
+        assert!(!web_default.allow_remote);
+        assert!(web_default.read_only);
+        assert_eq!(
+            web_default.trusted_proxy_cidrs,
+            vec!["127.0.0.1/32", "::1/128"]
+        );
+
+        let pr_default = GitOpsPrRequest::default();
+        assert!(pr_default.draft);
+        assert!(pr_default.dry_run);
+
+        // Legacy JSON backcompat for T1-09, T1-17, T1-18, F-23 AppConfig & WasmExtensionSummary
+        let legacy_vt: VtGridSnapshot = serde_json::from_str(
+            r#"{"size":{"cols":80,"rows":24},"cursor":{"col":0,"row":0,"visible":true},"title":"","alt_screen":false,"rows":[]}"#,
+        )
+        .expect("legacy VtGridSnapshot");
+        assert!(!legacy_vt.bracketed_paste);
+        assert!(!legacy_vt.app_cursor);
+
+        let legacy_log_spec: LogStreamSpec = serde_json::from_str(
+            r#"{"stream_id":"s1","cluster_id":"dev","namespace":"default","target":{"type":"pod","data":{"name":"web","container":null}},"follow":true,"previous":false,"timestamps":true,"tail_lines":100,"since_seconds":null,"max_concurrent_streams":20}"#,
+        )
+        .expect("legacy LogStreamSpec");
+        assert!(!legacy_log_spec.include_init_containers);
+        assert!(legacy_log_spec.watch_rollout);
+
+        let legacy_log_chunk: LogChunk = serde_json::from_str(
+            r#"{"stream_id":"s1","lines":[],"active_pod_count":1,"total_matching_pods":1}"#,
+        )
+        .expect("legacy LogChunk");
+        assert!(legacy_log_chunk.terminated_pods.is_empty());
+
+        let legacy_cp: ControlPlaneHealth = serde_json::from_str(
+            r#"{"api_server_url":"https://k8s","version":"v1.34.0","livez_ok":true,"readyz_ok":false}"#,
+        )
+        .expect("legacy ControlPlaneHealth");
+        assert_eq!(
+            legacy_cp.effective_livez_state(),
+            ControlPlaneProbeState::Ok
+        );
+        assert_eq!(
+            legacy_cp.effective_readyz_state(),
+            ControlPlaneProbeState::Failing
+        );
+        let not_vis_cp = ControlPlaneHealth {
+            livez_state: Some(ControlPlaneProbeState::NotVisible),
+            readyz_state: Some(ControlPlaneProbeState::NotVisible),
+            ..legacy_cp
+        };
+        assert_eq!(
+            not_vis_cp.effective_livez_state(),
+            ControlPlaneProbeState::NotVisible
+        );
+        assert_eq!(
+            not_vis_cp.effective_readyz_state(),
+            ControlPlaneProbeState::NotVisible
+        );
+
+        let legacy_cfg: AppConfig = serde_json::from_str("{}").expect("empty AppConfig");
+        assert!(!legacy_cfg.team_sync.enabled);
+        assert_eq!(legacy_cfg.web_server.bind_address, "127.0.0.1:8787");
+        assert!(legacy_cfg.web_server.read_only);
+        assert!(legacy_cfg.enabled_wasm_extensions.is_empty());
+
+        // RedactedSecret Debug redaction across F-23 commands and configs
+        let sync_pass = "super-secret-team-passphrase-123";
+        let sync_backend_secret = "s3-secret-access-key-456";
+        let web_bearer = "web-console-bearer-secret-789";
+        let falco_bearer = "falco-webhook-bearer-secret-012";
+
+        let cfg_sync_cmd = CoreCommand::ConfigureTeamSync {
+            config: TeamSyncConfig::default(),
+            passphrase: Some(RedactedSecret::new(sync_pass)),
+            backend_secret: Some(RedactedSecret::new(sync_backend_secret)),
+        };
+        let cfg_sync_dbg = format!("{cfg_sync_cmd:?}");
+        assert!(!cfg_sync_dbg.contains(sync_pass));
+        assert!(!cfg_sync_dbg.contains(sync_backend_secret));
+        assert!(cfg_sync_dbg.contains("[REDACTED]"));
+
+        let web_cmd = CoreCommand::StartWebServer(WebServerConfig {
+            auth_token: Some(RedactedSecret::new(web_bearer)),
+            ..WebServerConfig::default()
+        });
+        let web_dbg = format!("{web_cmd:?}");
+        assert!(!web_dbg.contains(web_bearer));
+        assert!(web_dbg.contains("[REDACTED]"));
+
+        let falco_cmd = CoreCommand::StartFalcoWebhookReceiver {
+            port: 9099,
+            auth_token: Some(RedactedSecret::new(falco_bearer)),
+        };
+        let falco_dbg = format!("{falco_cmd:?}");
+        assert!(!falco_dbg.contains(falco_bearer));
+        assert!(falco_dbg.contains("[REDACTED]"));
+
+        // Exact (command, is_cluster_mutation, target_cluster_id) matrix for all 32 F-23 commands
+        let hubble_filter = HubbleStreamFilter {
+            cluster_id: cid.clone(),
+            namespace: Some("payments".to_owned()),
+            ..HubbleStreamFilter::default()
+        };
+        let intercept_spec = TrafficInterceptSpec {
+            tool: TrafficInterceptTool::MirrorD,
+            mode: TrafficInterceptMode::Mirror,
+            target: pod_key.clone(),
+            ..TrafficInterceptSpec::default()
+        };
+        let vcluster_live = LocalClusterActionSpec {
+            provider: LocalClusterProvider::VCluster,
+            action: LocalClusterActionKind::Create,
+            cluster_name: "dev-vc".to_owned(),
+            host_cluster_id: Some(cid.clone()),
+            host_namespace: Some("vcluster".to_owned()),
+            ..LocalClusterActionSpec::default()
+        };
+        let k3d_local = LocalClusterActionSpec {
+            provider: LocalClusterProvider::K3d,
+            action: LocalClusterActionKind::Create,
+            cluster_name: "local-dev".to_owned(),
+            ..LocalClusterActionSpec::default()
+        };
+
+        let command_cases: Vec<(CoreCommand, bool, Option<&ClusterId>)> = vec![
+            (cfg_sync_cmd, false, None),
+            (CoreCommand::ListTeamSyncSpaces, false, None),
+            (
+                CoreCommand::PreviewTeamSyncDiff {
+                    space_id: "platform".to_owned(),
+                },
+                false,
+                None,
+            ),
+            (
+                CoreCommand::PullTeamSyncSpace {
+                    space_id: "platform".to_owned(),
+                    allow_import_plugins: false,
+                },
+                false,
+                None,
+            ),
+            (
+                CoreCommand::PushTeamSyncSpace {
+                    space_id: "platform".to_owned(),
+                    force: false,
+                },
+                false,
+                None,
+            ),
+            (
+                CoreCommand::ResolveTeamSyncConflict {
+                    space_id: "platform".to_owned(),
+                    resolution: SyncConflictResolution::MergeNonConflicting,
+                },
+                false,
+                None,
+            ),
+            (web_cmd, false, None),
+            (CoreCommand::StopWebServer, false, None),
+            (CoreCommand::GetWebServerStatus, false, None),
+            (
+                CoreCommand::FetchHubbleL7Flows(hubble_filter.clone()),
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::StartHubbleFlowStream(hubble_filter),
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::StopHubbleFlowStream {
+                    cluster_id: cid.clone(),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::BuildOptimizationPlan {
+                    cluster_id: cid.clone(),
+                    namespace: Some("payments".to_owned()),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::CreateGitOpsPr(GitOpsPrRequest {
+                    cluster_id: cid.clone(),
+                    repo_path: "/tmp/gitops".to_owned(),
+                    branch_name: "clustivo/opt-1".to_owned(),
+                    base_branch: "main".to_owned(),
+                    ..GitOpsPrRequest::default()
+                }),
+                false,
+                Some(&cid),
+            ),
+            (CoreCommand::ProbeLocalClusterProviders, false, None),
+            (
+                CoreCommand::RunLocalClusterAction(vcluster_live),
+                true,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::InspectClusterApi {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (CoreCommand::ProbeTrafficInterceptTools, false, None),
+            (
+                CoreCommand::PreviewTrafficIntercept(intercept_spec.clone()),
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::LaunchTrafficIntercept {
+                    session_id: TerminalSessionId::new("intercept-1"),
+                    spec: intercept_spec,
+                    size: TerminalSize::default(),
+                },
+                true,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::InspectPipelines {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::InspectRuntimeSecurity {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::StartRuntimeSecurityStream {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::StopRuntimeSecurityStream {
+                    cluster_id: cid.clone(),
+                },
+                false,
+                Some(&cid),
+            ),
+            (falco_cmd, false, None),
+            (CoreCommand::StopFalcoWebhookReceiver, false, None),
+            (
+                CoreCommand::InspectFederation {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::RenderTemplatePreview(TemplatePreviewRequest {
+                    local_path: "./charts/app".to_owned(),
+                    cluster_id: Some(cid.clone()),
+                    ..TemplatePreviewRequest::default()
+                }),
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::InstallWasmExtension(WasmExtensionInstallSpec {
+                    source_path: "./ext/demo".to_owned(),
+                    ..WasmExtensionInstallSpec::default()
+                }),
+                false,
+                None,
+            ),
+            (
+                CoreCommand::SetWasmExtensionEnabled {
+                    extension_id: "demo".to_owned(),
+                    enabled: true,
+                },
+                false,
+                None,
+            ),
+            (
+                CoreCommand::RemoveWasmExtension {
+                    extension_id: "demo".to_owned(),
+                },
+                false,
+                None,
+            ),
+            (
+                CoreCommand::DispatchWasmExtensionReadOnly(WasmHostDispatchRequest {
+                    extension_id: "demo".to_owned(),
+                    capability: "custom_column".to_owned(),
+                    cluster_id: Some(cid.clone()),
+                    input_json: "{}".to_owned(),
+                }),
+                false,
+                Some(&cid),
+            ),
+        ];
+
+        assert_eq!(command_cases.len(), 32);
+        for (cmd, expected_mutation, expected_target) in &command_cases {
+            assert_eq!(
+                cmd.is_cluster_mutation(),
+                *expected_mutation,
+                "mutation classification mismatch for {cmd:?}"
+            );
+            assert_eq!(
+                cmd.target_cluster_id(),
+                *expected_target,
+                "target cluster mismatch for {cmd:?}"
+            );
+            let json = serde_json::to_string(cmd).expect("serialize f23 command");
+            let back: CoreCommand = serde_json::from_str(&json).expect("deserialize f23 command");
+            assert_eq!(cmd, &back);
+        }
+
+        // Local non-vcluster action must not be classified as a live cluster mutation.
+        let local_cmd = CoreCommand::RunLocalClusterAction(k3d_local);
+        assert!(!local_cmd.is_cluster_mutation());
+        assert_eq!(local_cmd.target_cluster_id(), None);
+
+        // All 18 new F-23 events round-trip + Debug
+        let events = [
+            CoreEvent::TeamSyncStatusUpdated(TeamSyncStatusReport::default()),
+            CoreEvent::TeamSyncSpacesListed(vec![TeamSyncSpaceSummary::default()]),
+            CoreEvent::WebServerStatusUpdated(WebServerState::default()),
+            CoreEvent::HubbleFlowBatchReady(HubbleFlowBatch {
+                cluster_id: cid.clone(),
+                flows: vec![HubbleFlowRecord::default()],
+                service_summaries: vec![HubbleServiceLatencySummary::default()],
+                topology_edges: Vec::new(),
+            }),
+            CoreEvent::OptimizationPlanReady(OptimizationPlan {
+                cluster_id: cid.clone(),
+                proposals: vec![OptimizationProposal::default()],
+                ..OptimizationPlan::default()
+            }),
+            CoreEvent::GitOpsPrCompleted(GitOpsPrResult::default()),
+            CoreEvent::LocalClusterProvidersReady(vec![LocalClusterProviderStatus::default()]),
+            CoreEvent::LocalClusterActionCompleted(LocalClusterActionResult::default()),
+            CoreEvent::ClusterApiReady(CapiInventoryReport {
+                cluster_id: cid.clone(),
+                detected: true,
+                clusters: vec![CapiClusterSummary {
+                    machines: vec![CapiMachineRow::default()],
+                    ..CapiClusterSummary::default()
+                }],
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::TrafficInterceptToolsReady(vec![TrafficInterceptToolStatus::default()]),
+            CoreEvent::TrafficInterceptPreviewReady(TrafficInterceptLaunchPreview::default()),
+            CoreEvent::PipelinesReady(PipelineHubReport {
+                cluster_id: cid.clone(),
+                detected_engines: vec![PipelineEngineKind::Tekton],
+                runs: vec![PipelineRunSummary {
+                    steps: vec![PipelineStepSpan::default()],
+                    ..PipelineRunSummary::default()
+                }],
+                idp_cards: vec![IdpDeepLinkCard::default()],
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::RuntimeSecurityReady(RuntimeSecurityReport {
+                cluster_id: cid.clone(),
+                detected_sources: vec![RuntimeSecuritySource::FalcoPodLogs],
+                tracing_policies: vec![TetragonPolicySummary::default()],
+                alerts: vec![RuntimeSecurityAlert::default()],
+                webhook_state: FalcoWebhookReceiverState::default(),
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::RuntimeSecurityAlertsBatch {
+                cluster_id: cid.clone(),
+                alerts: vec![RuntimeSecurityAlert::default()],
+            },
+            CoreEvent::FalcoWebhookStatusUpdated(FalcoWebhookReceiverState::default()),
+            CoreEvent::FederationReady(FederationReport {
+                hub_cluster_id: cid,
+                detected_controllers: vec![FederationControllerKind::Karmada],
+                member_clusters: vec![FederatedMemberCluster::default()],
+                bindings: vec![FederationBindingRow::default()],
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::TemplatePreviewReady(TemplatePreviewReport {
+                documents: vec![RenderedTemplateDoc::default()],
+                diagnostics: vec![TemplateDiagnostic::default()],
+                ..TemplatePreviewReport::default()
+            }),
+            CoreEvent::WasmHostDispatchReady(WasmHostDispatchResult::default()),
+        ];
+
+        assert_eq!(events.len(), 18);
+        for evt in &events {
+            let json = serde_json::to_string(evt).expect("serialize f23 event");
+            let back: CoreEvent = serde_json::from_str(&json).expect("deserialize f23 event");
             assert_eq!(evt, &back);
             assert!(!format!("{evt:?}").is_empty());
         }

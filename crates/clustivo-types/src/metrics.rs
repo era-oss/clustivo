@@ -16,6 +16,8 @@ pub enum MetricUnit {
     Bytes,
     Percent,
     CountPerSec,
+    /// Unscaled raw numeric sample (e.g. ad-hoc PromQL queries).
+    Raw,
 }
 
 /// Data source backing a [`MetricsSeries`].
@@ -27,6 +29,8 @@ pub enum MetricsSourceKind {
     #[default]
     MetricsServer,
     RequestsLimits,
+    /// Kubelet `/stats/summary` node/volume metrics proxy (`F-20.7`).
+    KubeletStats,
 }
 
 /// Single `(timestamp_epoch_ms, value)` observation.
@@ -103,6 +107,16 @@ pub struct ControlPlaneComponent {
     pub detail: Option<String>,
 }
 
+/// Tri-state probe result for `/livez` and `/readyz` distinguishing RBAC/managed hidden endpoints (`F-10.1`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlPlaneProbeState {
+    Ok,
+    Failing,
+    #[default]
+    NotVisible,
+}
+
 /// Aggregated control-plane probe results (`/version`, `/livez`, `/readyz`, system pods).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlPlaneHealth {
@@ -110,10 +124,48 @@ pub struct ControlPlaneHealth {
     pub version: String,
     pub livez_ok: bool,
     pub readyz_ok: bool,
+    /// Optional explicit `/livez` probe state distinguishing `403`/`404` (`NotVisible`) from `Ok`/`Failing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub livez_state: Option<ControlPlaneProbeState>,
+    /// Optional explicit `/readyz` probe state distinguishing `403`/`404` (`NotVisible`) from `Ok`/`Failing`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub readyz_state: Option<ControlPlaneProbeState>,
     #[serde(default)]
     pub failing_checks: Vec<String>,
     #[serde(default)]
     pub components: Vec<ControlPlaneComponent>,
+}
+
+impl ControlPlaneHealth {
+    /// Returns the resolved `/livez` probe state, falling back to `livez_ok` when `livez_state` is unset.
+    #[must_use]
+    pub const fn effective_livez_state(&self) -> ControlPlaneProbeState {
+        match self.livez_state {
+            Some(state) => state,
+            None => {
+                if self.livez_ok {
+                    ControlPlaneProbeState::Ok
+                } else {
+                    ControlPlaneProbeState::Failing
+                }
+            }
+        }
+    }
+
+    /// Returns the resolved `/readyz` probe state, falling back to `readyz_ok` when `readyz_state` is unset.
+    #[must_use]
+    pub const fn effective_readyz_state(&self) -> ControlPlaneProbeState {
+        match self.readyz_state {
+            Some(state) => state,
+            None => {
+                if self.readyz_ok {
+                    ControlPlaneProbeState::Ok
+                } else {
+                    ControlPlaneProbeState::Failing
+                }
+            }
+        }
+    }
 }
 
 /// PromQL execution mode (`instant` vs `range`) (`F-10.7`).

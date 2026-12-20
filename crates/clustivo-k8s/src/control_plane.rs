@@ -60,6 +60,7 @@ impl ControlPlaneProber {
             readyz_ok,
             failing_checks,
             components,
+            ..ControlPlaneHealth::default()
         })
     }
 }

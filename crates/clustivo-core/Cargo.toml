@@ -23,6 +23,8 @@ clustivo-k8s = { workspace = true }
 clustivo-platform = { workspace = true }
 clustivo-terminal = { workspace = true }
 clustivo-types = { workspace = true }
+rustls = { workspace = true }
+rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = [

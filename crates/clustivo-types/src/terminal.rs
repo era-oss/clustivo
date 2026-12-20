@@ -118,5 +118,9 @@ pub struct VtGridSnapshot {
     pub cursor: VtCursor,
     pub title: String,
     pub alt_screen: bool,
+    #[serde(default)]
+    pub bracketed_paste: bool,
+    #[serde(default)]
+    pub app_cursor: bool,
     pub rows: Vec<Vec<VtCell>>,
 }

@@ -266,6 +266,7 @@ fn normalize_column_name(col: &str) -> String {
         "health" => "health".to_owned(),
         "label" | "labels" => "labels".to_owned(),
         "annotation" | "annotations" => "annotations".to_owned(),
+        "image" | "images" => "image".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -455,6 +456,54 @@ fn effective_status(record: &ResourceRecord) -> &str {
     &record.status_phase
 }
 
+fn extract_pod_spec_from_summary(record: &ResourceRecord) -> Option<&serde_json::Value> {
+    let json = record.summary_json.as_ref()?;
+    match record.key.kind.kind.as_str() {
+        "Pod" => json.get("spec"),
+        "Deployment"
+        | "ReplicaSet"
+        | "StatefulSet"
+        | "DaemonSet"
+        | "Job"
+        | "ReplicationController" => json.pointer("/spec/template/spec"),
+        "CronJob" => json.pointer("/spec/jobTemplate/spec/template/spec"),
+        _ => json
+            .pointer("/spec/template/spec")
+            .or_else(|| json.pointer("/spec/jobTemplate/spec/template/spec"))
+            .or_else(|| json.get("spec")),
+    }
+}
+
+fn extract_record_images(record: &ResourceRecord) -> Vec<String> {
+    let mut images = Vec::new();
+    if let Some(spec) = extract_pod_spec_from_summary(record) {
+        for field in ["containers", "initContainers", "ephemeralContainers"] {
+            if let Some(arr) = spec.get(field).and_then(serde_json::Value::as_array) {
+                for container in arr {
+                    if let Some(img) = container.get("image").and_then(serde_json::Value::as_str) {
+                        let trimmed = img.trim();
+                        if !trimmed.is_empty() && !images.iter().any(|existing| existing == trimmed)
+                        {
+                            images.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (k, v) in &record.extra_columns {
+        if k.eq_ignore_ascii_case("image") || k.eq_ignore_ascii_case("images") {
+            for part in v.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && !images.iter().any(|existing| existing == trimmed) {
+                    images.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+    images
+}
+
 fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64) -> Option<String> {
     if let Some(label_key) = column
         .strip_prefix("label.")
@@ -483,6 +532,26 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
         "memory" => record
             .mem_usage_bytes
             .map(|b| MemoryBytes(b).format_binary()),
+        "image" => {
+            let imgs = extract_record_images(record);
+            (!imgs.is_empty()).then(|| imgs.join(", "))
+        }
+        "labels" => (!record.labels.is_empty()).then(|| {
+            record
+                .labels
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }),
+        "annotations" => (!record.annotations.is_empty()).then(|| {
+            record
+                .annotations
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }),
         "age" => {
             let secs = now_epoch_ms
                 .saturating_sub(record.created_at_epoch_ms)
@@ -495,6 +564,66 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case(other) || k.eq_ignore_ascii_case(column))
             .map(|(_, v)| v.clone()),
+    }
+}
+
+fn eval_str_predicate(actual: &str, op: FilterOp, value: &str) -> bool {
+    match op {
+        FilterOp::Eq => actual.eq_ignore_ascii_case(value),
+        FilterOp::Neq => !actual.eq_ignore_ascii_case(value),
+        FilterOp::Contains => actual
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        FilterOp::NotContains => !actual
+            .to_ascii_lowercase()
+            .contains(&value.to_ascii_lowercase()),
+        FilterOp::Regex => get_or_compile_case_insensitive_regex(value)
+            .map(|re| re.is_match(actual))
+            .unwrap_or(false),
+        FilterOp::NotRegex => get_or_compile_case_insensitive_regex(value)
+            .map(|re| !re.is_match(actual))
+            .unwrap_or(false),
+        FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le => {
+            if let (Ok(a), Ok(b)) = (actual.parse::<f64>(), value.parse::<f64>()) {
+                match op {
+                    FilterOp::Gt => a > b,
+                    FilterOp::Ge => a >= b,
+                    FilterOp::Lt => a < b,
+                    FilterOp::Le => a <= b,
+                    _ => false,
+                }
+            } else {
+                compare_ord(actual.to_ascii_lowercase(), value.to_ascii_lowercase(), op)
+            }
+        }
+    }
+}
+
+fn eval_map_predicate(
+    map: &std::collections::BTreeMap<String, String>,
+    op: FilterOp,
+    value: &str,
+) -> bool {
+    if map.is_empty() {
+        return matches!(
+            op,
+            FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+        );
+    }
+    let entry_matches = |k: &str, v: &str, pos_op: FilterOp| {
+        eval_str_predicate(k, pos_op, value)
+            || eval_str_predicate(v, pos_op, value)
+            || eval_str_predicate(&format!("{k}={v}"), pos_op, value)
+    };
+    match op {
+        FilterOp::Neq => !map.iter().any(|(k, v)| entry_matches(k, v, FilterOp::Eq)),
+        FilterOp::NotContains => !map
+            .iter()
+            .any(|(k, v)| entry_matches(k, v, FilterOp::Contains)),
+        FilterOp::NotRegex => !map
+            .iter()
+            .any(|(k, v)| entry_matches(k, v, FilterOp::Regex)),
+        other => map.iter().any(|(k, v)| entry_matches(k, v, other)),
     }
 }
 
@@ -555,6 +684,36 @@ fn eval_predicate(
         }
     }
 
+    // Multi-valued columns: container/init/ephemeral images and bare labels/annotations maps.
+    let is_prefixed_meta = column.starts_with("label.")
+        || column.starts_with("labels.")
+        || column.starts_with("annotation.")
+        || column.starts_with("annotations.");
+    if !is_prefixed_meta {
+        match norm.as_str() {
+            "image" => {
+                let imgs = extract_record_images(record);
+                if imgs.is_empty() {
+                    return matches!(
+                        op,
+                        FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+                    );
+                }
+                return if matches!(
+                    op,
+                    FilterOp::Neq | FilterOp::NotContains | FilterOp::NotRegex
+                ) {
+                    imgs.iter().all(|img| eval_str_predicate(img, op, value))
+                } else {
+                    imgs.iter().any(|img| eval_str_predicate(img, op, value))
+                };
+            }
+            "labels" => return eval_map_predicate(&record.labels, op, value),
+            "annotations" => return eval_map_predicate(&record.annotations, op, value),
+            _ => {}
+        }
+    }
+
     let Some(actual) = extract_column_text(record, column, now_epoch_ms) else {
         return matches!(
             op,
@@ -562,35 +721,7 @@ fn eval_predicate(
         );
     };
 
-    match op {
-        FilterOp::Eq => actual.eq_ignore_ascii_case(value),
-        FilterOp::Neq => !actual.eq_ignore_ascii_case(value),
-        FilterOp::Contains => actual
-            .to_ascii_lowercase()
-            .contains(&value.to_ascii_lowercase()),
-        FilterOp::NotContains => !actual
-            .to_ascii_lowercase()
-            .contains(&value.to_ascii_lowercase()),
-        FilterOp::Regex => get_or_compile_case_insensitive_regex(value)
-            .map(|re| re.is_match(&actual))
-            .unwrap_or(false),
-        FilterOp::NotRegex => get_or_compile_case_insensitive_regex(value)
-            .map(|re| !re.is_match(&actual))
-            .unwrap_or(false),
-        FilterOp::Gt | FilterOp::Ge | FilterOp::Lt | FilterOp::Le => {
-            if let (Ok(a), Ok(b)) = (actual.parse::<f64>(), value.parse::<f64>()) {
-                match op {
-                    FilterOp::Gt => a > b,
-                    FilterOp::Ge => a >= b,
-                    FilterOp::Lt => a < b,
-                    FilterOp::Le => a <= b,
-                    _ => false,
-                }
-            } else {
-                compare_ord(actual.to_ascii_lowercase(), value.to_ascii_lowercase(), op)
-            }
-        }
-    }
+    eval_str_predicate(&actual, op, value)
 }
 
 fn compare_ord<T: Ord>(a: T, b: T, op: FilterOp) -> bool {
@@ -1363,5 +1494,128 @@ mod tests {
         let excluded =
             ColumnFilterExpr::parse("-l 'env notin (prod,staging)'").expect("parse excluded set");
         assert!(excluded.evaluate(&pod, &vis, now).is_none());
+    }
+
+    #[test]
+    fn evaluates_image_across_containers_init_and_ephemeral_and_bare_labels_annotations() {
+        let now = 1_750_000_000_000;
+        let mut pod = sample_pod(now);
+        pod.extra_columns.clear();
+        pod.annotations
+            .insert("prometheus.io/scrape".to_owned(), "true".to_owned());
+        pod.annotations
+            .insert("owner".to_owned(), "platform-team".to_owned());
+        pod.summary_json = Some(serde_json::json!({
+            "spec": {
+                "initContainers": [
+                    { "name": "migrate", "image": "ghcr.io/acme/db-migrate:v2" }
+                ],
+                "containers": [
+                    { "name": "web", "image": "nginx:1.27-alpine" },
+                    { "name": "sidecar", "image": "envoyproxy/envoy:v1.30" }
+                ],
+                "ephemeralContainers": [
+                    { "name": "dbg", "image": "busybox:latest" }
+                ]
+            }
+        }));
+        let vis = ["name", "status"];
+
+        // Matches main, init, and ephemeral containers.
+        assert!(
+            ColumnFilterExpr::parse("image : nginx")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("image = ghcr.io/acme/db-migrate:v2")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("image : busybox")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        // Negation must fail if ANY container matches.
+        assert!(
+            ColumnFilterExpr::parse("image !: latest")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_none()
+        );
+        assert!(
+            ColumnFilterExpr::parse("image !: redis")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+
+        // Deployment pod template images also resolve.
+        let mut deploy = sample_pod(now);
+        deploy.key.kind = crate::identity::ResourceKindRef::deployment();
+        deploy.extra_columns.clear();
+        deploy.summary_json = Some(serde_json::json!({
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [{ "name": "api", "image": "ghcr.io/acme/api:v3" }]
+                    }
+                }
+            }
+        }));
+        assert!(
+            ColumnFilterExpr::parse("image : acme/api:v3")
+                .unwrap()
+                .evaluate(&deploy, &vis, now)
+                .is_some()
+        );
+
+        // Bare label/labels and annotation/annotations match any key, value, or key=value substring.
+        assert!(
+            ColumnFilterExpr::parse("label : backend")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("labels : \"app=api\"")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("labels !: canary")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("labels !: backend")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_none()
+        );
+        assert!(
+            ColumnFilterExpr::parse("annotation : prometheus.io/scrape")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("annotations : platform-team")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_some()
+        );
+        assert!(
+            ColumnFilterExpr::parse("annotations !: platform")
+                .unwrap()
+                .evaluate(&pod, &vis, now)
+                .is_none()
+        );
     }
 }
