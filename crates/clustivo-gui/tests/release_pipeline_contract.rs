@@ -503,3 +503,53 @@ fn snap_cask_ci_and_nextest_hygiene() {
         "fakekube_integration.rs must exist"
     );
 }
+
+#[test]
+fn macos_icns_asset_has_valid_multi_resolution_png_chunks_and_ci_uses_it() {
+    let bytes = read_repo_bytes("assets/icons/clustivo.icns");
+    assert!(bytes.len() > 8, "clustivo.icns is too small");
+    assert_eq!(&bytes[0..4], b"icns", "clustivo.icns magic must be 'icns'");
+    let total_len = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+    assert_eq!(
+        total_len,
+        bytes.len(),
+        "clustivo.icns header length mismatch"
+    );
+
+    let mut pos = 8usize;
+    let mut tags = Vec::new();
+    while pos + 8 <= bytes.len() {
+        let tag = std::str::from_utf8(&bytes[pos..pos + 4]).unwrap_or("");
+        let chunk_len = u32::from_be_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        assert!(chunk_len >= 8 && pos + chunk_len <= bytes.len());
+        let payload = &bytes[pos + 8..pos + chunk_len];
+        assert!(
+            payload.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "ICNS chunk '{tag}' must contain PNG payload"
+        );
+        tags.push(tag.to_owned());
+        pos += chunk_len;
+    }
+    assert_eq!(
+        pos,
+        bytes.len(),
+        "ICNS chunks must tile the container exactly"
+    );
+    for required in ["ic07", "ic08", "ic09", "ic10"] {
+        assert!(
+            tags.iter().any(|t| t == required),
+            "clustivo.icns missing required chunk {required} (found {tags:?})"
+        );
+    }
+
+    let release_yml = read_repo_text(".github/workflows/release.yml");
+    assert!(
+        release_yml.contains("assets/icons/clustivo.icns"),
+        "release.yml must package pre-built assets/icons/clustivo.icns directly (avoiding qlmanage inset)"
+    );
+}

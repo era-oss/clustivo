@@ -571,21 +571,13 @@ jobs:
           /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${APP_VER}" "$APP/Contents/Info.plist"
           /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${APP_VER}" "$APP/Contents/Info.plist"
           cp assets/clustivo.svg "$APP/Contents/Resources/clustivo.svg"
-          if [[ -f assets/clustivo.icns ]]; then
+          if [[ -f assets/icons/clustivo.icns ]]; then
+            cp assets/icons/clustivo.icns "$APP/Contents/Resources/clustivo.icns"
+          elif [[ -f assets/clustivo.icns ]]; then
             cp assets/clustivo.icns "$APP/Contents/Resources/clustivo.icns"
-          elif command -v qlmanage >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1 && command -v sips >/dev/null 2>&1; then
-            ICON_STAGE="$STAGE/icon"
-            ICONSET="$ICON_STAGE/clustivo.iconset"
-            mkdir -p "$ICONSET"
-            if qlmanage -t -s 1024 -o "$ICON_STAGE" assets/clustivo.svg >/dev/null 2>&1 && [[ -f "$ICON_STAGE/clustivo.svg.png" ]]; then
-              BASE_PNG="$ICON_STAGE/clustivo.svg.png"
-              for sz in 16 32 128 256 512; do
-                sips -z "$sz" "$sz" "$BASE_PNG" --out "$ICONSET/icon_${sz}x${sz}.png" >/dev/null
-                sz2=$((sz * 2))
-                sips -z "$sz2" "$sz2" "$BASE_PNG" --out "$ICONSET/icon_${sz}x${sz}@2x.png" >/dev/null
-              done
-              iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/clustivo.icns" || true
-            fi
+          else
+            echo "error: pre-built assets/icons/clustivo.icns is missing" >&2
+            exit 1
           fi
 
           DMG="target/distrib/clustivo-gui-${TAG}-${TARGET}.dmg"
