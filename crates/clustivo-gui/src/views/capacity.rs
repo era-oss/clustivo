@@ -157,16 +157,25 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
         ));
     }
 
-    let overprov: Vec<&CapacityRow> = gui
-        .capacity_rows
-        .iter()
-        .filter(|r| r.overprovisioned_warning)
-        .collect();
+    let overprov = select_overprovisioned_savings_rows(&gui.capacity_rows);
     let oom_risks: Vec<&CapacityRow> = gui
         .capacity_rows
         .iter()
-        .filter(|r| r.oom_risk_warning)
+        .filter(|r| r.level == CapacityRowLevel::Pod && r.oom_risk_warning)
         .collect();
+    let oom_risk_count = if oom_risks.is_empty()
+        && !gui
+            .capacity_rows
+            .iter()
+            .any(|r| r.level == CapacityRowLevel::Pod)
+    {
+        gui.capacity_rows
+            .iter()
+            .filter(|r| r.oom_risk_warning)
+            .count()
+    } else {
+        oom_risks.len()
+    };
     let est_monthly_savings = estimate_matrix_monthly_savings_usd(&overprov, &gui.config.pricing);
     let savings_label = if est_monthly_savings >= 100.0 {
         format!("~${est_monthly_savings:.0}/mo")
@@ -195,7 +204,7 @@ fn render_matrix<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> El 
             ))
             .child(finops_kpi(
                 "OOM RISK",
-                &oom_risks.len().to_string(),
+                &oom_risk_count.to_string(),
                 theme.k8s.failed.fg,
                 theme,
             ))
@@ -693,37 +702,68 @@ fn render_opencost<S: GuiHost>(mut content: El, ctx: &ViewRenderCtx<'_, S>) -> E
     }
 
     for a in allocs {
-        content = content.child(
-            card_shell(theme).child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
+        // BUG-16 (Part 3): Surface OpenCost/Kubecost GPU, Network, and Efficiency % chips
+        // whenever present in the allocation breakdown so Total is fully explained.
+        let mut alloc_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text(a.name.clone())
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
                     .shrink()
-                    .center_y()
-                    .child(
-                        text(a.name.clone())
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(120.0),
-                    )
-                    .child(chip_pill(&format!("CPU ${:.2}", a.cpu_cost_usd), theme))
-                    .child(chip_pill(&format!("RAM ${:.2}", a.ram_cost_usd), theme))
-                    .child(chip_pill(&format!("PV ${:.2}", a.pv_cost_usd), theme))
-                    .child(status_pill(
-                        &format!("Total ${:.2}", a.total_cost_usd),
-                        theme.k8s.running,
-                        theme,
-                    ))
-                    .child(if a.estimated {
-                        chip_pill(tr(ctx.lang, "finops.estimated_badge"), theme)
-                    } else {
-                        chip_pill("OpenCost", theme)
-                    }),
-            ),
-        );
+                    .grow(1.0)
+                    .min_w(120.0),
+            )
+            .child(chip_pill(&format!("CPU ${:.2}", a.cpu_cost_usd), theme))
+            .child(chip_pill(&format!("RAM ${:.2}", a.ram_cost_usd), theme))
+            .child(chip_pill(&format!("PV ${:.2}", a.pv_cost_usd), theme));
+
+        if a.gpu_cost_usd > 0.0 {
+            alloc_row = alloc_row.child(status_pill(
+                &format!("GPU ${:.2}", a.gpu_cost_usd),
+                theme.kit.c.info,
+                theme,
+            ));
+        }
+        if a.network_cost_usd > 0.0 {
+            alloc_row =
+                alloc_row.child(chip_pill(&format!("Net ${:.2}", a.network_cost_usd), theme));
+        }
+        if let Some(eff) = a.efficiency.filter(|v| v.is_finite() && *v >= 0.0) {
+            let eff_pct = if eff <= 1.0 { eff * 100.0 } else { eff };
+            let eff_colors = if eff_pct >= 60.0 {
+                theme.k8s.running
+            } else if eff_pct >= 30.0 {
+                theme.k8s.pending
+            } else {
+                theme.k8s.failed
+            };
+            alloc_row = alloc_row.child(status_pill(
+                &format!("Eff {eff_pct:.0}%"),
+                eff_colors,
+                theme,
+            ));
+        }
+
+        alloc_row = alloc_row
+            .child(status_pill(
+                &format!("Total ${:.2}", a.total_cost_usd),
+                theme.k8s.running,
+                theme,
+            ))
+            .child(if a.estimated {
+                chip_pill(tr(ctx.lang, "finops.estimated_badge"), theme)
+            } else {
+                chip_pill("OpenCost", theme)
+            });
+
+        content = content.child(card_shell(theme).child(alloc_row));
     }
 
     content
@@ -832,6 +872,28 @@ fn legend_swatch(label: &str, color: Color, theme: &crate::theme::ClustivoTheme)
         )
 }
 
+/// Selects a single non-overlapping hierarchy level for overprovisioned monthly savings
+/// calculations (`BUG-P2-16`) so child `Pod` rows and their aggregated parent `Node`/`NodePool`
+/// rollups are never double-counted.
+#[must_use]
+fn select_overprovisioned_savings_rows(rows: &[CapacityRow]) -> Vec<&CapacityRow> {
+    let has_pod_rows = rows.iter().any(|r| r.level == CapacityRowLevel::Pod);
+    if has_pod_rows {
+        rows.iter()
+            .filter(|r| r.level == CapacityRowLevel::Pod && r.overprovisioned_warning)
+            .collect()
+    } else {
+        let has_node_rows = rows.iter().any(|r| r.level == CapacityRowLevel::Node);
+        if has_node_rows {
+            rows.iter()
+                .filter(|r| r.level == CapacityRowLevel::Node && r.overprovisioned_warning)
+                .collect()
+        } else {
+            rows.iter().filter(|r| r.overprovisioned_warning).collect()
+        }
+    }
+}
+
 /// Computes estimated monthly savings from overprovisioned Capacity Matrix rows using the
 /// configured [`LocalPricingConfig`] sheet (`T4-31`).
 #[must_use]
@@ -897,6 +959,53 @@ mod tests {
         };
         let savings = estimate_matrix_monthly_savings_usd(&[&row], &pricing);
         // 1.0 vCPU * 0.10 + 1.0 GiB * 0.02 = 0.12 * 730 = 87.60
+        assert!((savings - 87.60).abs() < 1e-6);
+    }
+
+    #[test]
+    fn matrix_savings_does_not_double_count_node_and_child_pod_rollups() {
+        let pod_row = CapacityRow {
+            id: "pod-1".to_owned(),
+            parent_id: Some("node-1".to_owned()),
+            cluster_id: ClusterId::new("c1"),
+            level: CapacityRowLevel::Pod,
+            depth: 2,
+            name: "api-0".to_owned(),
+            namespace: Some("default".to_owned()),
+            cpu_allocatable_m: None,
+            cpu_request_m: 2_000,
+            cpu_limit_m: 4_000,
+            cpu_usage_m: Some(1_000),
+            mem_allocatable_bytes: None,
+            mem_request_bytes: 2 * 1_073_741_824,
+            mem_limit_bytes: 4 * 1_073_741_824,
+            mem_usage_bytes: Some(1_073_741_824),
+            pod_count: 1,
+            pod_capacity: None,
+            gpu_count: None,
+            overprovisioned_warning: true,
+            oom_risk_warning: false,
+        };
+        let node_row = CapacityRow {
+            id: "node-1".to_owned(),
+            parent_id: None,
+            level: CapacityRowLevel::Node,
+            depth: 1,
+            name: "worker-1".to_owned(),
+            namespace: None,
+            ..pod_row.clone()
+        };
+        let pricing = LocalPricingConfig {
+            cpu_per_core_hour_usd: 0.10,
+            memory_per_gib_hour_usd: 0.02,
+            gpu_per_hour_usd: 1.0,
+            hours_per_month: 730.0,
+        };
+        let rows = vec![node_row, pod_row];
+        let selected = select_overprovisioned_savings_rows(&rows);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].level, CapacityRowLevel::Pod);
+        let savings = estimate_matrix_monthly_savings_usd(&selected, &pricing);
         assert!((savings - 87.60).abs() < 1e-6);
     }
 }

@@ -153,14 +153,28 @@ fn render_reports<S: GuiHost>(
         .shrink()
         .center_y()
         .child(
-            text("Scan Mode:")
-                .font(theme.ty_overline)
-                .color(k.c.text_muted),
+            text(if ctx.lang == Language::Vi {
+                "Chế độ quét:"
+            } else {
+                "Scan Mode:"
+            })
+            .font(theme.ty_overline)
+            .color(k.c.text_muted),
         );
     for mode in TrivyScanMode::ALL {
         let active = gui.trivy_scan_mode == mode;
+        let label = match mode {
+            TrivyScanMode::SbomOnly => {
+                if ctx.lang == Language::Vi {
+                    "Chỉ SBOM (CycloneDX)"
+                } else {
+                    "SBOM Only (CycloneDX)"
+                }
+            }
+            _ => mode.label(),
+        };
         mode_row = mode_row.child(
-            Button::new(mode.label())
+            Button::new(label)
                 .variant(if active {
                     ButtonVariant::Submit
                 } else {
@@ -174,6 +188,41 @@ fn render_reports<S: GuiHost>(
                 .key(format!("security-trivy-mode-{mode:?}")),
         );
     }
+    if gui.trivy_scan_mode == TrivyScanMode::SbomOnly {
+        mode_row = mode_row.child(status_pill(
+            if ctx.lang == Language::Vi {
+                "skip_cve: chỉ tạo CycloneDX SBOM"
+            } else {
+                "skip_cve: CycloneDX SBOM only"
+            },
+            theme.kit.c.info,
+            theme,
+        ));
+    }
+
+    let primary_scan_label = match gui.trivy_scan_mode {
+        TrivyScanMode::SbomOnly => {
+            if ctx.lang == Language::Vi {
+                "Tạo CycloneDX SBOM"
+            } else {
+                "Generate CycloneDX SBOM"
+            }
+        }
+        TrivyScanMode::Both => {
+            if ctx.lang == Language::Vi {
+                "Quét CVE + SBOM"
+            } else {
+                "Scan CVE + SBOM"
+            }
+        }
+        TrivyScanMode::CveOnly => {
+            if ctx.lang == Language::Vi {
+                "Quét CVE (Trivy CLI)"
+            } else {
+                "Scan CVEs (Trivy CLI)"
+            }
+        }
+    };
 
     let scan_bar = card_shell(theme).gap(8.0).child(mode_row).child(
         row()
@@ -195,7 +244,7 @@ fn render_reports<S: GuiHost>(
                     .min_w(200.0),
             )
             .child(
-                Button::new("Scan with Trivy CLI")
+                Button::new(primary_scan_label)
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -214,7 +263,37 @@ fn render_reports<S: GuiHost>(
                             },
                         );
                     })
-                    .build(k),
+                    .build(k)
+                    .key("security-trivy-scan-primary-btn"),
+            )
+            .child(
+                Button::new(if ctx.lang == Language::Vi {
+                    "Chỉ SBOM (Không CVE)"
+                } else {
+                    "SBOM-Only Scan"
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    // BUG-13: 1-click CycloneDX SBOM generation with `skip_cve: true`.
+                    dispatch(s, tx, GuiAction::SetTrivyScanMode(TrivyScanMode::SbomOnly));
+                    let img = s
+                        .gui()
+                        .widgets
+                        .security_trivy_image_edit
+                        .text
+                        .trim()
+                        .to_owned();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RunLocalTrivyScan {
+                            target_image: (!img.is_empty()).then_some(img),
+                        },
+                    );
+                })
+                .build(k)
+                .key("security-trivy-sbom-only-btn"),
             ),
     );
 

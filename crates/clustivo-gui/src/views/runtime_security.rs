@@ -6,7 +6,7 @@
 
 use clustivo_i18n::tr;
 use clustivo_types::{
-    RedactedSecret, RuntimeSecurityAlert, RuntimeSecuritySource, SecuritySeverity,
+    Language, RedactedSecret, RuntimeSecurityAlert, RuntimeSecuritySource, SecuritySeverity,
     TetragonPolicySummary,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
@@ -78,22 +78,41 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             theme,
         ));
 
-    // Loopback Falcosidekick webhook receiver & live stream controls
+    // Loopback Falcosidekick webhook receiver & live stream controls (`BUG-P5-24`)
     let wh = &gui.falco_webhook_state;
     let wh_running = wh.running;
     let stream_active = gui.runtime_security_streaming;
-    let bind_display = if wh.bind_address.is_empty() {
-        format!("127.0.0.1:{}", if wh.port == 0 { 8765 } else { wh.port })
+    let parsed_port = gui
+        .widgets
+        .falco_webhook_port_edit
+        .text
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|&p| p >= 1024);
+    let port_input_invalid =
+        !gui.widgets.falco_webhook_port_edit.text.trim().is_empty() && parsed_port.is_none();
+    let webhook_port = parsed_port.unwrap_or(if wh.port == 0 { 8765 } else { wh.port });
+    let active_bind_port = if wh.running && wh.port > 0 {
+        wh.port
     } else {
-        format!("{}:{}", wh.bind_address, wh.port)
+        webhook_port
     };
-    let webhook_port = if wh.port == 0 { 8765 } else { wh.port };
+    let bind_display = if wh.bind_address.is_empty() {
+        format!("127.0.0.1:{active_bind_port}")
+    } else {
+        format!("{}:{active_bind_port}", wh.bind_address)
+    };
+    let active_cluster_label = gui
+        .active_cluster
+        .as_ref()
+        .map(|cid| gui.cluster_display_name(cid));
     let webhook_token_opt = {
         let t = gui.widgets.falco_webhook_token_edit.text.trim();
         (!t.is_empty()).then(|| RedactedSecret::new(t.to_owned()))
     };
 
-    let controls_bar = row()
+    let mut controls_bar = row()
         .key("runtime-sec-controls-bar")
         .w_full()
         .min_w(0.0)
@@ -103,7 +122,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .center_y()
         .child(status_pill(
             if wh.running {
-                "Webhook Running"
+                if lang == Language::Vi {
+                    "Webhook Đang Chạy"
+                } else {
+                    "Webhook Running"
+                }
+            } else if lang == Language::Vi {
+                "Webhook Đã Dừng"
             } else {
                 "Webhook Stopped"
             },
@@ -123,78 +148,161 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             },
             theme,
         ))
-        .child(chip_pill(&format!("Events: {}", wh.received_events), theme))
-        .child(spacer())
-        .child(
-            Button::new(if stream_active {
-                tr(lang, "runtime_sec.stop_stream")
+        .child(chip_pill(&format!("Events: {}", wh.received_events), theme));
+
+    if let Some(cluster_lbl) = &active_cluster_label {
+        controls_bar = controls_bar.child(chip_pill(&format!("Cluster: {cluster_lbl}"), theme));
+    }
+
+    controls_bar = controls_bar.child(spacer()).child(
+        Button::new(if stream_active {
+            tr(lang, "runtime_sec.stop_stream")
+        } else {
+            tr(lang, "runtime_sec.start_stream")
+        })
+        .variant(if stream_active {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                if stream_active {
+                    GuiAction::StopRuntimeSecurityStream
+                } else {
+                    GuiAction::StartRuntimeSecurityStream
+                },
+            );
+        })
+        .build(k)
+        .key("runtime-sec-stream-toggle-btn"),
+    );
+
+    if wh.running {
+        controls_bar = controls_bar.child(
+            Button::new(if lang == Language::Vi {
+                "Sao Chép Token Webhook"
             } else {
-                tr(lang, "runtime_sec.start_stream")
+                "Copy Webhook Token"
             })
-            .variant(if stream_active {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Outline
-            })
+            .variant(ButtonVariant::Outline)
             .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(
                     s,
                     tx,
-                    if stream_active {
-                        GuiAction::StopRuntimeSecurityStream
-                    } else {
-                        GuiAction::StartRuntimeSecurityStream
+                    GuiAction::CopyEphemeralAuthToken {
+                        service: "falco".to_owned(),
+                        as_mcp_json: false,
                     },
                 );
             })
             .build(k)
-            .key("runtime-sec-stream-toggle-btn"),
-        )
-        .child(
-            Button::new(if wh.running {
-                tr(lang, "runtime_sec.webhook_stop")
-            } else {
-                tr(lang, "runtime_sec.webhook_start")
-            })
-            .variant(if wh.running {
-                ButtonVariant::Danger
-            } else {
-                ButtonVariant::Submit
-            })
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(
-                    s,
-                    tx,
-                    if wh_running {
-                        GuiAction::StopFalcoWebhookReceiver
-                    } else {
-                        GuiAction::StartFalcoWebhookReceiver {
-                            port: webhook_port,
-                            auth_token: webhook_token_opt.clone(),
-                        }
-                    },
-                );
-            })
-            .build(k)
-            .key("runtime-sec-webhook-toggle-btn"),
+            .key("runtime-sec-copy-webhook-token-btn"),
         );
+    }
+
+    controls_bar = controls_bar.child(
+        Button::new(if wh.running {
+            tr(lang, "runtime_sec.webhook_stop")
+        } else {
+            tr(lang, "runtime_sec.webhook_start")
+        })
+        .variant(if wh.running {
+            ButtonVariant::Danger
+        } else {
+            ButtonVariant::Submit
+        })
+        .control_size(ControlSize::Small)
+        .disabled(!wh.running && port_input_invalid)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                if wh_running {
+                    GuiAction::StopFalcoWebhookReceiver
+                } else {
+                    GuiAction::StartFalcoWebhookReceiver {
+                        port: webhook_port,
+                        auth_token: webhook_token_opt.clone(),
+                    }
+                },
+            );
+        })
+        .build(k)
+        .key("runtime-sec-webhook-toggle-btn"),
+    );
 
     let mut controls_card = card_shell(theme)
         .key("runtime-sec-webhook-card")
         .gap(6.0)
         .child(controls_bar)
         .child(
-            TextInput::new(&gui.widgets.falco_webhook_token_edit)
-                .placeholder("•••••••••••• (min 16 chars, optional)")
-                .label(tr(lang, "runtime_sec.webhook_token"))
-                .secure()
-                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.falco_webhook_token_edit)
-                .build(k)
-                .key("runtime-sec-webhook-token-input")
-                .w_full(),
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    TextInput::new(&gui.widgets.falco_webhook_port_edit)
+                        .placeholder("8765")
+                        .label(if lang == Language::Vi {
+                            "Cổng Webhook (1024-65535)"
+                        } else {
+                            "Webhook Port (1024-65535)"
+                        })
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.falco_webhook_port_edit)
+                        .build(k)
+                        .key("runtime-sec-webhook-port-input")
+                        .w(160.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.falco_webhook_token_edit)
+                        .placeholder("•••••••••••• (min 16 chars, optional)")
+                        .label(tr(lang, "runtime_sec.webhook_token"))
+                        .secure()
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.falco_webhook_token_edit)
+                        .build(k)
+                        .key("runtime-sec-webhook-token-input")
+                        .grow(1.0)
+                        .min_w(200.0),
+                ),
         );
+
+    if port_input_invalid {
+        controls_card = controls_card.child(
+            text(if lang == Language::Vi {
+                "Cổng webhook phải là số nguyên không đặc quyền trong khoảng 1024..=65535."
+            } else {
+                "Webhook port must be a valid non-privileged port in 1024..=65535."
+            })
+            .font(k.ty.small)
+            .color(theme.k8s.failed.fg)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    }
+
+    if wh.running {
+        controls_card = controls_card.child(
+            text(if lang == Language::Vi {
+                "Cấu hình Falco http_output.custom_headers: Authorization: Bearer <token> (bấm Sao Chép Token Webhook để sao chép vào khay nhớ tạm tự xóa)."
+            } else {
+                "Configure Falco http_output.custom_headers: Authorization: Bearer <token> (click Copy Webhook Token to copy into auto-clearing clipboard)."
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    }
 
     if let Some(err) = &wh.last_error {
         controls_card = controls_card.child(

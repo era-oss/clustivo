@@ -6,7 +6,7 @@
 
 use clustivo_i18n::tr;
 use clustivo_types::{
-    LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, RenderedTemplateDoc,
+    Language, LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, RenderedTemplateDoc,
     SanitizerSeverity, TemplateDiagnostic, TemplatePreviewRequest,
 };
 use rune::{El, ScrollSpec, Tx, col, row, text};
@@ -169,6 +169,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     Button::new(tr(lang, "templates_preview.diff_live"))
                         .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
+                        .disabled(gui.active_cluster.is_none())
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::RenderTemplatePreview(drift_req.clone()));
                         })
@@ -178,6 +179,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     root = root.child(form_card);
 
+    // BUG-P5-27: Fall back to `gui.last_template_preview` so offline Helm/Kustomize preview
+    // renders identically when no cluster is selected or connected.
+    let offline_mode = gui.active_cluster.is_none();
     let Some(report) = gui
         .active_cluster_state()
         .and_then(|cs| cs.template_preview.as_ref())
@@ -193,7 +197,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let mut body = col().w_full().min_w(0.0).gap(12.0);
 
     // Summary bar
-    let summary_row = row()
+    let mut summary_row = row()
         .key("templates-preview-summary-strip")
         .w_full()
         .min_w(0.0)
@@ -202,7 +206,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(chip_pill(source_kind_label(report.source_kind), theme))
-        .child(chip_pill(&report.source_path, theme))
+        .child(chip_pill(&report.source_path, theme));
+    if offline_mode {
+        summary_row = summary_row.child(status_pill(
+            if lang == Language::Vi {
+                "Xem Trước Ngoại Tuyến"
+            } else {
+                "Offline Preview"
+            },
+            theme.kit.c.info,
+            theme,
+        ));
+    }
+    summary_row = summary_row
         .child(chip_pill(
             &format!("Docs: {}", report.documents.len()),
             theme,
@@ -420,17 +436,149 @@ fn render_drift_entry_card(entry: &LocalDriftEntry, idx: usize, theme: &Clustivo
                 .min_w(0.0),
         );
     }
-    if let Some(live_yaml) = &entry.live_yaml
-        && !live_yaml.is_empty()
-    {
-        card = card.child(
-            CodeView::new(live_yaml)
-                .language("yaml")
-                .line_numbers(true)
-                .build(k),
-        );
+    // BUG-P5-29: Render unified live-vs-local drift diff lines cleanly (colored `+` / `-` lines)
+    // for Drifted, LocalOnly, and ClusterOnly entries instead of raw live YAML.
+    let live_str = entry.live_yaml.as_deref().unwrap_or("");
+    let local_str = entry.local_yaml.as_str();
+    if !live_str.is_empty() || !local_str.is_empty() {
+        let diff_lines =
+            build_unified_drift_diff(&format!("{ns}/{}.yaml", entry.name), live_str, local_str);
+        let added = diff_lines
+            .iter()
+            .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+            .count();
+        let removed = diff_lines
+            .iter()
+            .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+            .count();
+        let mut diff_box = col()
+            .key(format!("template-drift-diff-{idx}"))
+            .w_full()
+            .min_w(0.0)
+            .padding(8.0)
+            .gap(2.0)
+            .radius(6.0)
+            .fill(k.c.bg_base)
+            .border(1.0, k.c.border_weak)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(&format!("+{added}"), theme.k8s.running, theme))
+                    .child(status_pill(&format!("-{removed}"), theme.k8s.failed, theme))
+                    .child(chip_pill("live → local unified diff", theme)),
+            );
+        for line in diff_lines.iter().take(120) {
+            let (fg, bg) = if line.starts_with("+++") || line.starts_with("---") {
+                (k.c.text_muted, None)
+            } else if line.starts_with("@@") {
+                (k.c.text_accent, None)
+            } else if line.starts_with('+') {
+                (theme.k8s.running.fg, Some(theme.k8s.running.bg))
+            } else if line.starts_with('-') {
+                (theme.k8s.failed.fg, Some(theme.k8s.failed.bg))
+            } else {
+                (k.c.text_muted, None)
+            };
+            let mut line_el = row().w_full().min_w(0.0).px(4.0).py(1.0).radius(3.0).child(
+                text(line.clone())
+                    .font(theme.ty_mono_code)
+                    .color(fg)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+            if let Some(fill_c) = bg {
+                line_el = line_el.fill(fill_c);
+            }
+            diff_box = diff_box.child(line_el);
+        }
+        if diff_lines.len() > 120 {
+            diff_box = diff_box.child(
+                text(format!("… {} more diff lines", diff_lines.len() - 120))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        card = card.child(diff_box);
     }
     card
+}
+
+/// Computes a minimal line-oriented unified diff (`--- live/...`, `+++ local/...`, `@@`, `-`, `+`)
+/// between live cluster YAML and rendered local template YAML (`BUG-P5-29`).
+fn build_unified_drift_diff(path: &str, live_yaml: &str, local_yaml: &str) -> Vec<String> {
+    let before: Vec<&str> = if live_yaml.is_empty() {
+        Vec::new()
+    } else {
+        live_yaml.lines().collect()
+    };
+    let after: Vec<&str> = if local_yaml.is_empty() {
+        Vec::new()
+    } else {
+        local_yaml.lines().collect()
+    };
+
+    let mut out = vec![format!("--- live/{path}"), format!("+++ local/{path}")];
+    if before == after {
+        out.push("@@ -1,0 +1,0 @@ (no drift)".to_owned());
+        return out;
+    }
+
+    // Bounded LCS for readable unified diff hunks without quadratic blowup on huge manifests.
+    let n = before.len();
+    let m = after.len();
+    if n.saturating_mul(m) <= 65_536 {
+        let mut dp = vec![vec![0_u32; m + 1]; n + 1];
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i][j] = if before[i] == after[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        out.push(format!("@@ -1,{n} +1,{m} @@"));
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if before[i] == after[j] {
+                out.push(format!(" {}", before[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                out.push(format!("-{}", before[i]));
+                i += 1;
+            } else {
+                out.push(format!("+{}", after[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            out.push(format!("-{}", before[i]));
+            i += 1;
+        }
+        while j < m {
+            out.push(format!("+{}", after[j]));
+            j += 1;
+        }
+    } else {
+        out.push(format!("@@ -1,{n} +1,{m} @@"));
+        for line in before {
+            out.push(format!("-{line}"));
+        }
+        for line in after {
+            out.push(format!("+{line}"));
+        }
+    }
+    out
 }
 
 fn render_doc_card(doc: &RenderedTemplateDoc, idx: usize, theme: &ClustivoTheme) -> El {
@@ -466,4 +614,31 @@ fn render_doc_card(doc: &RenderedTemplateDoc, idx: usize, theme: &ClustivoTheme)
                 .line_numbers(true)
                 .build(k),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unified_drift_diff_emits_removed_and_added_lines() {
+        let live = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 2\n";
+        let local = "apiVersion: apps/v1\nkind: Deployment\nspec:\n  replicas: 3\n";
+        let lines = build_unified_drift_diff("default/api.yaml", live, local);
+        assert!(lines.iter().any(|l| l == "--- live/default/api.yaml"));
+        assert!(lines.iter().any(|l| l == "+++ local/default/api.yaml"));
+        assert!(lines.iter().any(|l| l == "-  replicas: 2"));
+        assert!(lines.iter().any(|l| l == "+  replicas: 3"));
+    }
+
+    #[test]
+    fn unified_drift_diff_handles_local_only_manifests() {
+        let lines = build_unified_drift_diff("default/new.yaml", "", "kind: ConfigMap\n");
+        assert!(lines.iter().any(|l| l == "+kind: ConfigMap"));
+        assert!(
+            !lines
+                .iter()
+                .any(|l| l.starts_with('-') && !l.starts_with("---"))
+        );
+    }
 }

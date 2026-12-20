@@ -3688,4 +3688,71 @@ mod tests {
             "headless kubelet/kube-proxy scrape services must never be selected"
         );
     }
+
+    #[test]
+    fn normalize_prometheus_usage_series_emits_canonical_pod_and_node_ids() {
+        let pod_cpu_json = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    { "metric": { "namespace": "apps", "pod": "apprise-0" }, "value": [1750000000, "42.5"] }
+                ]
+            }
+        }"#;
+        let pod_mem_json = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    { "metric": { "namespace": "apps", "pod": "apprise-0" }, "value": [1750000000, "134217728"] }
+                ]
+            }
+        }"#;
+        let node_cpu_json = r#"{
+            "status": "success",
+            "data": {
+                "resultType": "vector",
+                "result": [
+                    { "metric": { "node": "k0s-worker-1" }, "value": [1750000000, "750"] }
+                ]
+            }
+        }"#;
+
+        let pcpu = normalize_prometheus_usage_series(
+            parse_prometheus_response(
+                pod_cpu_json,
+                MetricUnit::Millicores,
+                MetricsSourceKind::PrometheusProxy,
+            )
+            .unwrap(),
+            true,
+        );
+        assert_eq!(pcpu.len(), 1);
+        assert_eq!(pcpu[0].id, "pod:apps/apprise-0:cpu");
+
+        let pmem = normalize_prometheus_usage_series(
+            parse_prometheus_response(
+                pod_mem_json,
+                MetricUnit::Bytes,
+                MetricsSourceKind::PrometheusProxy,
+            )
+            .unwrap(),
+            true,
+        );
+        assert_eq!(pmem.len(), 1);
+        assert_eq!(pmem[0].id, "pod:apps/apprise-0:memory");
+
+        let ncpu = normalize_prometheus_usage_series(
+            parse_prometheus_response(
+                node_cpu_json,
+                MetricUnit::Millicores,
+                MetricsSourceKind::PrometheusProxy,
+            )
+            .unwrap(),
+            false,
+        );
+        assert_eq!(ncpu.len(), 1);
+        assert_eq!(ncpu[0].id, "node:k0s-worker-1:cpu");
+    }
 }

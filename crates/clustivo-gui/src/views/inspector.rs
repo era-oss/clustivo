@@ -10,21 +10,24 @@
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
 use clustivo_types::{
-    ExternalLinkKind, ExternalLinkTemplate, LocalDriftStatus, ObjectKey, OpenApiFieldDoc,
-    ResourceCategory, ResourceKindRef, ResourceUid, TlsCertStatus, YamlTemplateCategory,
+    HealthLevel, LocalDriftStatus, ObjectKey, OpenApiFieldDoc, PolicyReportResult,
+    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, TlsCertInfo, TlsCertStatus,
+    YamlTemplateCategory,
 };
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, ScrollBar, TextInput,
+    Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, DescriptionList,
+    ScrollBar, TextInput,
 };
 
 use crate::host::GuiHost;
 use crate::state::{
-    ActiveView, ConfirmActionKind, DiffSubMode, GuiAction, InspectorTab,
-    LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES, MinimizedDrawerTab, RbacPerm, StructuredResourceForm,
-    derive_workload_name_from_raw_json, effective_status_label, expand_external_link_template_full,
-    extract_node_taints, extract_pod_containers, extract_yaml_cross_refs, format_utc_hms,
+    ActiveView, ConfirmActionKind, DiffSubMode, GuiAction, InspectorPresentationMode, InspectorTab,
+    InspectorYamlSubMode, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES, MinimizedDrawerTab, RbacPerm,
+    StructuredResourceForm, derive_workload_name_from_raw_json, effective_status_label,
+    expand_external_link_template_full, extract_node_taints, extract_pod_containers,
+    extract_yaml_cross_refs, format_utc_hms,
 };
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, format_record_age, h_divider, kv_row,
@@ -94,18 +97,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     theme,
                 ));
             }
+            let is_wide = gui.inspector.presentation == InspectorPresentationMode::WideModal;
             let draft_header = col()
                 .key("inspector-draft-header")
                 .w_full()
                 .min_w(0.0)
-                .padding(12.0)
-                .gap(6.0)
+                .px(12.0)
+                .py(8.0)
+                .gap(5.0)
                 .fill(k.c.layer_01)
                 .child(
                     row()
                         .w_full()
                         .min_w(0.0)
-                        .gap(8.0)
+                        .gap(6.0)
                         .center_y()
                         .child(
                             col()
@@ -130,6 +135,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                                 ),
                         )
                         .child(
+                            Button::new(if is_wide { "⤡" } else { "⤢" })
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .help(if is_wide {
+                                    tr(lang, "inspector.dock_side")
+                                } else {
+                                    tr(lang, "inspector.expand_modal")
+                                })
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleInspectorWideModal);
+                                })
+                                .build(k)
+                                .key("inspector-wide-toggle-btn")
+                                .label(if is_wide {
+                                    tr(lang, "inspector.dock_side")
+                                } else {
+                                    tr(lang, "inspector.expand_modal")
+                                }),
+                        )
+                        .child(
                             Button::new("×")
                                 .variant(ButtonVariant::Ghost)
                                 .control_size(ControlSize::Small)
@@ -147,13 +172,13 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .w_full()
                 .min_w(0.0)
                 .px(12.0)
-                .py(6.0)
+                .py(5.0)
                 .gap(4.0)
                 .flex_wrap()
                 .shrink()
                 .fill(k.c.layer_01)
                 .child(
-                    Button::new(tr(lang, "inspector.tab_yaml"))
+                    Button::new(tr(lang, "inspector.yaml"))
                         .variant(if gui.inspector.tab != InspectorTab::Diff {
                             ButtonVariant::Submit
                         } else {
@@ -167,7 +192,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("inspector-draft-tab-yaml"),
                 )
                 .child(
-                    Button::new(tr(lang, "inspector.tab_diff"))
+                    Button::new(tr(lang, "inspector.diff"))
                         .variant(if gui.inspector.tab == InspectorTab::Diff {
                             ButtonVariant::Submit
                         } else {
@@ -219,168 +244,248 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .unwrap_or(theme.k8s.neutral);
     let ro = gui.is_read_only(Some(&key.cluster_id));
     let is_prod = gui.is_production(Some(&key.cluster_id));
+    let is_wide = gui.inspector.presentation == InspectorPresentationMode::WideModal;
+    let is_pinned = !gui.inspector_click_outside_close;
 
-    let mut header_controls = row().gap(4.0).center_y().shrink();
+    // Sticky 2-Row Inspector Header (~72px):
+    // Row 1: [←] [Kind] Truncated Name (click copies) · Health Pill · [⤢/⤡] [⤓] [📌] [×]
+    let mut row1 = row().w_full().min_w(0.0).gap(5.0).center_y();
+
     if !gui.inspector.back_stack.is_empty() {
-        header_controls = header_controls.child(
-            Button::new(tr(lang, "inspector.back"))
+        row1 = row1.child(
+            Button::new("←")
                 .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
+                .help(tr(lang, "inspector.back"))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::InspectorNavigateBack);
                 })
                 .build(k)
-                .key("inspector-back-btn"),
+                .key("inspector-back-btn")
+                .label(tr(lang, "inspector.back")),
         );
     }
-    header_controls = header_controls
+
+    let copy_name = key.name.clone();
+    let full_name_help = key.name.clone();
+    row1 = row1
+        .child(chip_pill(short_kind_label(&key.kind.kind), theme))
         .child(
-            Button::new(if gui.inspector_click_outside_close {
-                tr(lang, "inspector.pin_drawer")
-            } else {
-                tr(lang, "inspector.unpin_drawer")
-            })
-            .variant(if gui.inspector_click_outside_close {
-                ButtonVariant::Ghost
-            } else {
-                ButtonVariant::Outline
-            })
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleInspectorPin);
-            })
-            .build(k)
-            .key("inspector-pin-btn"),
-        )
-        .child(
-            Button::new(tr(lang, "inspector.minimize_to_dock"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
+            row()
+                .role("button")
+                .label(format!("{} {}", key.kind.kind, key.name))
+                .help(full_name_help)
+                .grow(1.0)
+                .min_w(0.0)
+                .center_y()
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::MinimizeInspectorToDock);
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::CopyText {
+                            label: "Name".to_owned(),
+                            text: copy_name.clone(),
+                            sensitive: false,
+                        },
+                    );
                 })
-                .build(k)
-                .key("inspector-minimize-btn")
-                .label(tr(lang, "a11y.minimize_inspector")),
+                .child(
+                    text(key.name.clone())
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
         )
+        .child(status_pill(&status_label, status_colors, theme))
         .child(
-            Button::new("×")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::CloseInspector);
-                })
-                .build(k)
-                .key("inspector-close-btn")
-                .label(tr(lang, "a11y.close_inspector")),
+            row()
+                .gap(2.0)
+                .shrink_by(0.0)
+                .center_y()
+                .child(
+                    Button::new(if is_wide { "⤡" } else { "⤢" })
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(if is_wide {
+                            tr(lang, "inspector.dock_side")
+                        } else {
+                            tr(lang, "inspector.expand_modal")
+                        })
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleInspectorWideModal);
+                        })
+                        .build(k)
+                        .key("inspector-wide-toggle-btn")
+                        .label(if is_wide {
+                            tr(lang, "inspector.dock_side")
+                        } else {
+                            tr(lang, "inspector.expand_modal")
+                        }),
+                )
+                .child(
+                    Button::new("⤓")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(tr(lang, "inspector.minimize_to_dock"))
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::MinimizeInspectorToDock);
+                        })
+                        .build(k)
+                        .key("inspector-minimize-btn")
+                        .label(tr(lang, "a11y.minimize_inspector")),
+                )
+                .child(
+                    Button::new("📌")
+                        .variant(if is_pinned {
+                            ButtonVariant::Outline
+                        } else {
+                            ButtonVariant::Ghost
+                        })
+                        .control_size(ControlSize::Small)
+                        .help(if is_pinned {
+                            tr(lang, "inspector.unpin_drawer")
+                        } else {
+                            tr(lang, "inspector.pin_drawer")
+                        })
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ToggleInspectorPin);
+                        })
+                        .build(k)
+                        .key("inspector-pin-btn")
+                        .label(if is_pinned {
+                            tr(lang, "inspector.unpin_drawer")
+                        } else {
+                            tr(lang, "inspector.pin_drawer")
+                        }),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CloseInspector);
+                        })
+                        .build(k)
+                        .key("inspector-close-btn")
+                        .label(tr(lang, "a11y.close_inspector")),
+                ),
         );
 
-    let mut badge_strip = row()
+    // Row 2: Muted single-line context (`cluster · ns · age` + PROD/RO when active) + <=4 contextual actions
+    let age_str = record
+        .map(|r| format_record_age(lang, r.created_at_epoch_ms, ctx.now_ms))
+        .unwrap_or_else(|| "—".to_owned());
+    let context_str = format!(
+        "{} · {} · {age_str}",
+        gui.cluster_display_name(&key.cluster_id),
+        key.namespace.as_deref().unwrap_or("cluster")
+    );
+    let mut row2 = row()
         .w_full()
         .min_w(0.0)
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .child(status_pill(&status_label, status_colors, theme))
-        .child(chip_pill(&key.kind.api_version(), theme));
+        .child(
+            text(context_str)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .grow(1.0)
+                .min_w(110.0),
+        );
     if is_prod {
-        badge_strip = badge_strip.child(status_pill(
+        row2 = row2.child(status_pill(
             tr(lang, "shell.prod_badge"),
             theme.k8s.prod_lock,
             theme,
         ));
     }
     if ro {
-        badge_strip = badge_strip.child(status_pill(
+        row2 = row2.child(status_pill(
             tr(lang, "shell.read_only_badge"),
             theme.k8s.read_only,
             theme,
         ));
     }
+    row2 = row2.child(render_header_primary_actions(ctx, &key, record, ro));
 
     let header = col()
         .key("inspector-header")
         .w_full()
         .min_w(0.0)
-        .padding(12.0)
-        .gap(6.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(5.0)
         .fill(k.c.layer_01)
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .gap(2.0)
-                        .child(
-                            text(format!("{} / {}", key.kind.kind, key.name))
-                                .font(theme.ty_section)
-                                .color(k.c.text_base)
-                                .truncate()
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(
-                            text(format!(
-                                "{}  •  ns: {}",
-                                gui.cluster_display_name(&key.cluster_id),
-                                key.namespace.as_deref().unwrap_or("cluster-scoped")
-                            ))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                        ),
-                )
-                .child(header_controls),
-        )
-        .child(badge_strip);
+        .child(row1)
+        .child(row2);
 
-    // 9 wrapping Inspector Tabs (including Bidirectional Form <-> YAML)
-    let tab_defs: [(InspectorTab, &str); 9] = [
-        (InspectorTab::Overview, tr(lang, "inspector.overview")),
-        (InspectorTab::Form, tr(lang, "inspector.form")),
-        (InspectorTab::Yaml, tr(lang, "inspector.yaml")),
-        (InspectorTab::Diff, tr(lang, "inspector.diff")),
-        (InspectorTab::Events, tr(lang, "inspector.events")),
-        (InspectorTab::EgoMap, tr(lang, "inspector.ego_map")),
-        (InspectorTab::Files, tr(lang, "inspector.files")),
-        (InspectorTab::Secrets, tr(lang, "inspector.secrets")),
-        (InspectorTab::Actions, tr(lang, "inspector.actions")),
-    ];
+    // Smart Contextual Tabs (4–5 tabs max, ZERO dead-end tabs!)
+    let (event_count, has_warn_events) = count_matching_events(gui, &key);
+    let visible_tabs = visible_inspector_tabs(&key.kind.kind);
     let mut tab_bar = row()
         .key("inspector-tabs")
         .w_full()
         .min_w(0.0)
         .px(10.0)
-        .py(6.0)
+        .py(5.0)
         .gap(4.0)
         .flex_wrap()
         .shrink()
         .center_y()
         .fill(k.c.bg_deep);
-    for (tab, label) in tab_defs {
-        let active = gui.inspector.tab == tab;
-        tab_bar = tab_bar.child(
-            Button::new(label)
-                .variant(if active {
-                    ButtonVariant::Submit
+    for tab in visible_tabs {
+        let active = if tab == InspectorTab::Yaml {
+            matches!(
+                gui.inspector.tab,
+                InspectorTab::Yaml | InspectorTab::Form | InspectorTab::Diff
+            )
+        } else {
+            gui.inspector.tab == tab
+        };
+        let label = match tab {
+            InspectorTab::Overview => tr(lang, "inspector.overview").to_owned(),
+            InspectorTab::Secrets => tr(lang, "inspector.data").to_owned(),
+            InspectorTab::Yaml => tr(lang, "inspector.yaml").to_owned(),
+            InspectorTab::Events => {
+                if event_count > 0 {
+                    format!("{} ({event_count})", tr(lang, "inspector.events"))
                 } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetInspectorTab(tab));
-                })
-                .build(k)
-                .key(format!("inspector-tab-{tab:?}")),
-        );
+                    tr(lang, "inspector.events").to_owned()
+                }
+            }
+            InspectorTab::Files => tr(lang, "inspector.files").to_owned(),
+            InspectorTab::Actions => tr(lang, "inspector.actions").to_owned(),
+            InspectorTab::Form => tr(lang, "inspector.form").to_owned(),
+            InspectorTab::Diff => tr(lang, "inspector.diff").to_owned(),
+            InspectorTab::EgoMap => tr(lang, "inspector.ego_map").to_owned(),
+        };
+        let mut tab_el = Button::new(label)
+            .variant(if active {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetInspectorTab(tab));
+            })
+            .build(k)
+            .key(format!("inspector-tab-{tab:?}"));
+        if tab == InspectorTab::Events && has_warn_events && !active {
+            tab_el = row()
+                .shrink_by(0.0)
+                .center_y()
+                .radius(6.0)
+                .fill(theme.k8s.pending.bg)
+                .border(1.0, theme.k8s.pending.border)
+                .child(tab_el);
+        }
+        tab_bar = tab_bar.child(tab_el);
     }
 
     let body = match gui.inspector.tab {
@@ -407,6 +512,409 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .child(tab_bar)
         .child(h_divider(k.c.border_weak))
         .child(col().w_full().grow(1.0).min_w(0.0).min_h(0.0).child(body))
+}
+
+/// Short readable Kind pill label for the compact Inspector header.
+#[must_use]
+fn short_kind_label(kind: &str) -> &str {
+    match kind {
+        "Deployment" => "Deploy",
+        "StatefulSet" => "Sts",
+        "DaemonSet" => "DS",
+        "ReplicaSet" => "RS",
+        "Service" => "Svc",
+        "Ingress" => "Ing",
+        "PersistentVolumeClaim" => "PVC",
+        "PersistentVolume" => "PV",
+        "ConfigMap" => "CM",
+        "ServiceAccount" => "SA",
+        other => other,
+    }
+}
+
+/// Returns the 4–5 smart contextual top-level tabs for `kind` with zero dead-end tabs.
+#[must_use]
+fn visible_inspector_tabs(kind: &str) -> Vec<InspectorTab> {
+    let mut tabs = Vec::with_capacity(5);
+    tabs.push(InspectorTab::Overview);
+    if kind == "Secret" {
+        tabs.push(InspectorTab::Secrets);
+    }
+    tabs.push(InspectorTab::Yaml);
+    tabs.push(InspectorTab::Events);
+    if matches!(kind, "Pod" | "PersistentVolumeClaim") {
+        tabs.push(InspectorTab::Files);
+    }
+    tabs.push(InspectorTab::Actions);
+    tabs
+}
+
+/// Returns `true` when `kind` supports the structured bidirectional Form sub-mode.
+#[must_use]
+fn supports_structured_form(kind: &str) -> bool {
+    matches!(kind, "Deployment" | "Service" | "Ingress" | "ConfigMap")
+}
+
+/// Contextual primary quick actions in Row 2 of the sticky Inspector header (<=4 buttons).
+fn render_header_primary_actions<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+    record: Option<&ResourceRecord>,
+    read_only: bool,
+) -> El {
+    let gui = ctx.gui;
+    let k = &ctx.theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true);
+    let pf_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::PortForward, false);
+    let mutate_gate =
+        gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true);
+    let secret_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ReadSecrets, false);
+    let write_disabled = read_only || mutate_gate.is_some();
+
+    let mut actions = row().gap(4.0).flex_wrap().shrink().min_w(0.0).center_y();
+    match key.kind.kind.as_str() {
+        "Pod" => {
+            let k_logs = key.clone();
+            let k_sh = key.clone();
+            let k_pf = key.clone();
+            actions = actions
+                .child(
+                    Button::new(tr(lang, "action.logs"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::StartLogsForKey {
+                                    key: k_logs.clone(),
+                                    previous: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key("inspector-hdr-logs-btn"),
+                )
+                .child(
+                    Button::new("Shell")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(exec_gate.is_some())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenTerminalForPod { key: k_sh.clone() });
+                        })
+                        .build(k)
+                        .key("inspector-hdr-shell-btn"),
+                )
+                .child(
+                    Button::new("Forward")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(pf_gate.is_some())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
+                        })
+                        .build(k)
+                        .key("inspector-hdr-pf-btn"),
+                );
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" => {
+            let k_logs = key.clone();
+            let k_restart = key.clone();
+            actions = actions
+                .child(
+                    Button::new(tr(lang, "action.logs"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::StartLogsForKey {
+                                    key: k_logs.clone(),
+                                    previous: false,
+                                },
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.restart"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::RolloutRestart {
+                                    key: k_restart.clone(),
+                                }),
+                            );
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "action.scale"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Actions));
+                        })
+                        .build(k),
+                );
+        }
+        "Service" => {
+            let k_pf = key.clone();
+            let k_int = key.clone();
+            actions = actions
+                .child(
+                    Button::new("Forward")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .disabled(pf_gate.is_some())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
+                        })
+                        .build(k),
+                )
+                .child(
+                    Button::new("Intercept")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenTrafficInterceptModal(k_int.clone()));
+                        })
+                        .build(k),
+                );
+        }
+        "Node" => {
+            let is_cordoned = record.is_some_and(|r| r.status_phase.contains("SchedulingDisabled"));
+            let cid = key.cluster_id.clone();
+            let node_name = key.name.clone();
+            actions = actions
+                .child(
+                    Button::new(if is_cordoned {
+                        tr(lang, "node.uncordon")
+                    } else {
+                        tr(lang, "node.cordon")
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestMutation(ConfirmActionKind::CordonNode {
+                                cluster_id: cid.clone(),
+                                node_name: node_name.clone(),
+                                cordon: !is_cordoned,
+                            }),
+                        );
+                    })
+                    .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "node.drain"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Actions));
+                            if !s.gui().inspector.drain_dialog.open {
+                                dispatch(s, tx, GuiAction::ToggleDrainDialog);
+                            }
+                        })
+                        .build(k),
+                );
+        }
+        "Secret" => {
+            let revealed = gui.inspector.secrets_revealed;
+            actions = actions
+                .child(
+                    Button::new(if revealed {
+                        tr(lang, "action.hide_secret")
+                    } else {
+                        tr(lang, "action.reveal_secret")
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(secret_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Secrets));
+                        dispatch(s, tx, GuiAction::ToggleSecretReveal);
+                    })
+                    .build(k),
+                )
+                .child(
+                    Button::new(tr(lang, "secret.edit"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(read_only || secret_gate.is_some())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Secrets));
+                            if !s.gui().inspector.secret_edit_mode {
+                                dispatch(s, tx, GuiAction::ToggleSecretEditMode);
+                            }
+                        })
+                        .build(k),
+                );
+        }
+        "CronJob" | "Job" => {
+            let k_logs = key.clone();
+            actions = actions.child(
+                Button::new(tr(lang, "action.logs"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: k_logs.clone(),
+                                previous: false,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+            if key.kind.kind == "CronJob" {
+                let k_trig = key.clone();
+                actions = actions.child(
+                    Button::new(tr(lang, "action.trigger_cronjob"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(ConfirmActionKind::TriggerCronJob {
+                                    key: k_trig.clone(),
+                                }),
+                            );
+                        })
+                        .build(k),
+                );
+            }
+        }
+        "IngressClass" => {
+            let k_def = key.clone();
+            actions = actions.child(
+                Button::new(tr(lang, "action.set_default_ingress_class"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestMutation(ConfirmActionKind::SetDefaultIngressClass {
+                                key: k_def.clone(),
+                            }),
+                        );
+                    })
+                    .build(k),
+            );
+        }
+        "PersistentVolumeClaim" => {
+            actions = actions.child(
+                Button::new(tr(lang, "pvc.resize"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Actions));
+                    })
+                    .build(k),
+            );
+        }
+        kind_other => {
+            if supports_structured_form(kind_other) {
+                actions = actions.child(
+                    Button::new(tr(lang, "inspector.form"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Form),
+                            );
+                        })
+                        .build(k),
+                );
+            }
+            actions = actions.child(
+                Button::new(format!("✨ {}", tr(lang, "inspector.ask_ai")))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::AskAiAboutResource);
+                    })
+                    .build(k),
+            );
+        }
+    }
+    actions
+}
+
+/// Counts Kubernetes events matching `key` and returns `(total_count, has_warning_or_error)`.
+fn count_matching_events(gui: &crate::state::GuiState, key: &ObjectKey) -> (usize, bool) {
+    let Some(cs) = gui.clusters.get(&key.cluster_id) else {
+        return (0, false);
+    };
+    let mut count = 0usize;
+    let mut has_warn = false;
+    for ev in cs.resources_by_kind.get("/v1/Event").into_iter().flatten() {
+        if event_matches_object(ev, key) {
+            count += 1;
+            if matches!(ev.health, HealthLevel::Warning | HealthLevel::Error) {
+                has_warn = true;
+            }
+        }
+    }
+    (count, has_warn)
+}
+
+/// Exact UID or `(kind, name)` Event matching (`T4-16`, shared by badge counter & Events tab).
+fn event_matches_object(e: &ResourceRecord, key: &ObjectKey) -> bool {
+    if e.key.namespace != key.namespace {
+        return false;
+    }
+    let uid_match = !key.uid.0.is_empty()
+        && e.extra_columns
+            .get("InvolvedUID")
+            .or_else(|| e.extra_columns.get("involvedUid"))
+            .or_else(|| e.extra_columns.get("regardingUid"))
+            .is_some_and(|u| u == &key.uid.0);
+    if uid_match {
+        return true;
+    }
+    let obj_col = e
+        .extra_columns
+        .get("Object")
+        .or_else(|| e.extra_columns.get("InvolvedObject"))
+        .or_else(|| e.extra_columns.get("object"))
+        .map(String::as_str);
+    if let Some(obj) = obj_col {
+        let exact_kind_name = format!("{}/{}", key.kind.kind, key.name);
+        let exact_lower = format!("{}/{}", key.kind.kind.to_ascii_lowercase(), key.name);
+        return obj == exact_kind_name
+            || obj == exact_lower
+            || obj == key.name
+            || obj.split_once('/').is_some_and(|(k_part, n_part)| {
+                k_part.eq_ignore_ascii_case(&key.kind.kind) && n_part == key.name
+            });
+    }
+    e.key
+        .name
+        .strip_prefix(&format!("{}.", key.name))
+        .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('-'))
 }
 
 /// Renders a minimized drawer tab inside the Bottom Dock with a 1-click "Open as Drawer" button.
@@ -487,102 +995,144 @@ pub fn render_minimized_dock_tab<S: GuiHost>(
         )
 }
 
-fn copyable_kv_row<S: GuiHost>(
-    ctx: &ViewRenderCtx<'_, S>,
-    label: &str,
-    value: &str,
-    sensitive: bool,
-) -> El {
-    let k = &ctx.theme.kit;
-    let dispatch = ctx.dispatch;
-    let copy_label = label.to_owned();
-    let copy_val = value.to_owned();
-    let a11y_copy = format!("{}: {label}", tr(ctx.lang, "action.copy"));
-    row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(kv_row(label, value, ctx.theme)),
-        )
-        .child(
-            Button::new("⧉")
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::CopyText {
-                            label: copy_label.clone(),
-                            text: copy_val.clone(),
-                            sensitive,
-                        },
-                    );
-                })
-                .build(k)
-                .label(a11y_copy),
-        )
+/// Matches TLS certificate entries accurately by `(kind, namespace, name)` (`BUG-12`),
+/// supporting both `Secret`/`Certificate` resources and `Ingress` resources (direct match or
+/// via `spec.tls[*].secretName`), while never leaking certs onto unrelated kinds sharing a name.
+#[must_use]
+fn matching_tls_certs<'a>(
+    certs: &'a [TlsCertInfo],
+    key: &ObjectKey,
+    raw_json: Option<&serde_json::Value>,
+) -> Vec<&'a TlsCertInfo> {
+    let kind = key.kind.kind.as_str();
+    if kind.eq_ignore_ascii_case("Secret") || kind.eq_ignore_ascii_case("Certificate") {
+        return certs
+            .iter()
+            .filter(|c| {
+                c.key.kind.kind.eq_ignore_ascii_case(kind)
+                    && c.key.name == key.name
+                    && c.key.namespace == key.namespace
+            })
+            .collect();
+    }
+    if kind.eq_ignore_ascii_case("Ingress") {
+        let mut referenced_secrets = std::collections::BTreeSet::new();
+        if let Some(tls_arr) = raw_json
+            .and_then(|v| v.pointer("/spec/tls"))
+            .and_then(serde_json::Value::as_array)
+        {
+            for entry in tls_arr {
+                if let Some(sec_name) = entry
+                    .get("secretName")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    referenced_secrets.insert(sec_name.to_owned());
+                }
+            }
+        }
+        return certs
+            .iter()
+            .filter(|c| {
+                if c.key.namespace != key.namespace {
+                    return false;
+                }
+                (c.key.kind.kind.eq_ignore_ascii_case("Ingress") && c.key.name == key.name)
+                    || (c.key.kind.kind.eq_ignore_ascii_case("Secret")
+                        && referenced_secrets.contains(&c.key.name))
+            })
+            .collect();
+    }
+    Vec::new()
 }
 
-fn render_tls_cert_card<S: GuiHost>(
-    ctx: &ViewRenderCtx<'_, S>,
-    key: &clustivo_types::ObjectKey,
-) -> Option<El> {
+/// Renders flat (no nested `card_shell`) TLS certificate summary rows for all matching certs (`BUG-12`).
+fn render_tls_cert_card<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &ObjectKey) -> Option<El> {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
-    let lang = ctx.lang;
     let cs = gui.clusters.get(&key.cluster_id)?;
-    let cert = cs
-        .tls_certs
-        .iter()
-        .find(|c| c.key.name == key.name && c.key.namespace == key.namespace)?;
-
-    let (st_label, st_colors) = match cert.status {
-        TlsCertStatus::Valid => ("Valid", theme.k8s.running),
-        TlsCertStatus::ExpiringSoon => ("Expiring Soon", theme.k8s.pending),
-        TlsCertStatus::Expired => ("Expired", theme.k8s.failed),
-        TlsCertStatus::ParseError => ("Parse Error", theme.k8s.failed),
-    };
-    let days_str = cert
-        .days_remaining
-        .map(|d| format!("{d} days remaining"))
-        .unwrap_or_else(|| "Unknown expiry".to_owned());
-
-    let mut card = card_shell(theme)
-        .key("inspector-tls-cert-card")
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(
-                    text(tr(lang, "inspector.tls_cert"))
-                        .font(theme.ty_section)
-                        .color(k.c.text_base),
-                )
-                .child(status_pill(st_label, st_colors, theme))
-                .child(chip_pill(&days_str, theme)),
-        )
-        .child(kv_row("Subject", &cert.subject, theme))
-        .child(kv_row("Issuer", &cert.issuer, theme));
-
-    if !cert.sans.is_empty() {
-        let mut san_bar = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
-        for san in cert.sans.iter().take(6) {
-            san_bar = san_bar.child(chip_pill(san, theme));
-        }
-        card = card.child(san_bar);
+    let certs = matching_tls_certs(&cs.tls_certs, key, gui.inspector.raw_json.as_ref());
+    if certs.is_empty() {
+        return None;
     }
-    Some(card)
+
+    let mut out = col()
+        .key("inspector-tls-cert-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0);
+
+    for (idx, cert) in certs.into_iter().enumerate() {
+        if idx > 0 {
+            out = out.child(h_divider(k.c.border_muted));
+        }
+        let (st_label, st_colors) = match cert.status {
+            TlsCertStatus::Valid => ("Valid", theme.k8s.running),
+            TlsCertStatus::ExpiringSoon => ("Expiring Soon", theme.k8s.pending),
+            TlsCertStatus::Expired => ("Expired", theme.k8s.failed),
+            TlsCertStatus::ParseError => ("Parse Error", theme.k8s.failed),
+        };
+        let days_str = cert
+            .days_remaining
+            .map(|d| format!("{d}d remaining"))
+            .unwrap_or_else(|| "Unknown expiry".to_owned());
+
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(st_label, st_colors, theme))
+            .child(chip_pill(&days_str, theme));
+        if !cert.secret_key.is_empty() {
+            hdr = hdr.child(chip_pill(&cert.secret_key, theme));
+        }
+        if key.kind.kind.eq_ignore_ascii_case("Ingress")
+            && cert.key.kind.kind.eq_ignore_ascii_case("Secret")
+        {
+            hdr = hdr.child(chip_pill(&format!("Secret/{}", cert.key.name), theme));
+        }
+
+        let mut item = col().w_full().min_w(0.0).gap(4.0).child(hdr);
+        if let Some(err) = cert.error.as_deref().filter(|s| !s.trim().is_empty()) {
+            item = item.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(theme.k8s.failed.bg)
+                    .border(1.0, theme.k8s.failed.border)
+                    .child(
+                        text(err.to_owned())
+                            .font(k.ty.small)
+                            .color(theme.k8s.failed.fg)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        if !cert.subject.is_empty() {
+            item = item.child(kv_row("Subject", &cert.subject, theme));
+        }
+        if !cert.issuer.is_empty() {
+            item = item.child(kv_row("Issuer", &cert.issuer, theme));
+        }
+        if !cert.sans.is_empty() {
+            let mut san_bar = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+            for san in cert.sans.iter().take(6) {
+                san_bar = san_bar.child(chip_pill(san, theme));
+            }
+            item = item.child(san_bar);
+        }
+        out = out.child(item);
+    }
+    Some(out)
 }
 
 fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::ObjectKey) -> El {
@@ -771,282 +1321,1296 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         content = content.child(triage_card);
     }
 
-    // F-20.5 Containers & Native Sidecar Badges + Resize In-Place / F-23.6 Traffic Intercept launchers
-    if matches!(
-        key.kind.kind.as_str(),
-        "Pod" | "Deployment" | "StatefulSet" | "DaemonSet" | "Service"
-    ) {
-        let mut quick_bar = row()
+    // BUG-16: Inline PolicyReport Violation Badges & Findings Banner for this object (`F-20.3`)
+    if let Some(policy_banner) = render_policy_violations_banner(ctx, key) {
+        content = content.child(policy_banner);
+    }
+
+    let is_wide = gui.inspector.presentation == InspectorPresentationMode::WideModal;
+    let raw_json = gui.inspector.raw_json.as_ref();
+
+    // Compact 2-Column Summary (`rune_kit::DescriptionList`, zero outer card box, no redundant Name/Namespace)
+    let summary_section = render_overview_summary_list(ctx, key, record, raw_json);
+
+    // Single-Row Wrapping Conditions Pill Strip (`tr(lang, "inspector.conditions")`)
+    let conditions_section = render_conditions_strip(ctx, raw_json);
+
+    // Interactive Pod Containers `(ready/total)` OR Workload Derived Health / Service Quick Ops
+    let primary_kind_section = render_primary_kind_section(ctx, key, record, raw_json);
+
+    // Pod Startup Latency Waterfall (collapsed by default when healthy; auto-open when unhealthy or slow)
+    let waterfall_section = render_startup_waterfall_section(ctx, key, record);
+
+    // TLS Cert Section (`BUG-12`, flat inner content inside hairline collapsible — ZERO box-in-box!)
+    let tls_section = if let Some(tls_inner) = render_tls_cert_card(ctx, key) {
+        Some(flat_collapsible_section(
+            ctx,
+            "tls_cert",
+            tr(lang, "inspector.tls_cert"),
+            true,
+            None,
+            tls_inner,
+        ))
+    } else if key.kind.kind == "Secret" || key.kind.kind == "Ingress" {
+        Some(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(h_divider(k.c.border_weak))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .py(4.0)
+                        .child(
+                            text(tr(lang, "inspector.tls_expiry"))
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new(tr(lang, "inspector.inspect_tls_certs"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::InspectTlsCerts);
+                                })
+                                .build(k)
+                                .key("inspector-inspect-tls-btn"),
+                        ),
+                ),
+        )
+    } else {
+        None
+    };
+
+    // Collapsed-by-default Labels & Annotations section (`Labels (N) · Annotations (M)`)
+    let labels_ann_section = render_labels_and_annotations_section(ctx, record, raw_json);
+
+    // Relationships section (OwnerReferences + Used By + Open Object Map button)
+    let relationships_section = render_relationships_section(ctx, key, raw_json);
+
+    // External Links section (collapsed by default; suppresses fake grafana.local/jaeger.local!)
+    let external_links_section = render_external_links_section(ctx, key, record, raw_json);
+
+    if is_wide {
+        // Wide Modal 2-Column Split (`45%` Summary/Conditions/Metadata/Relationships | `55%` Containers/Waterfall/Events)
+        let mut left_col = content.child(summary_section);
+        if let Some(cond) = conditions_section {
+            left_col = left_col.child(cond);
+        }
+        if let Some(tls) = tls_section {
+            left_col = left_col.child(tls);
+        }
+        left_col = left_col
+            .child(labels_ann_section)
+            .child(relationships_section)
+            .child(external_links_section);
+
+        let mut right_col = col().w_full().min_w(0.0).gap(10.0);
+        if let Some(primary) = primary_kind_section {
+            right_col = right_col.child(primary);
+        }
+        if let Some(wf) = waterfall_section {
+            right_col = right_col.child(wf);
+        }
+        right_col = right_col.child(render_wide_recent_events_preview(ctx, key));
+
+        let split_body = row()
+            .key("inspector-overview-wide-split")
+            .w_full()
+            .min_w(0.0)
+            .padding(14.0)
+            .gap(16.0)
+            .child(left_col.grow(45.0).min_w(0.0).padding(0.0))
+            .child(el().w(1.0).h_full().fill(k.c.border_weak).a11y_hidden())
+            .child(right_col.grow(55.0).min_w(0.0));
+
+        col()
+            .w_full()
+            .grow(1.0)
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(split_body)
+            .scroll_bar(k)
+    } else {
+        content = content.child(summary_section);
+        if let Some(cond) = conditions_section {
+            content = content.child(cond);
+        }
+        if let Some(primary) = primary_kind_section {
+            content = content.child(primary);
+        }
+        if let Some(tls) = tls_section {
+            content = content.child(tls);
+        }
+        if let Some(wf) = waterfall_section {
+            content = content.child(wf);
+        }
+        content = content
+            .child(labels_ann_section)
+            .child(relationships_section)
+            .child(external_links_section);
+
+        col()
+            .w_full()
+            .grow(1.0)
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar(k)
+    }
+}
+
+/// Flat hairline collapsible section (`Collapsible::ghost()`, ZERO heavy outer card border).
+/// Supports both `default_open = true` and `default_open = false` using `collapsed_inspector_cards`
+/// as a symmetric user-toggle set keyed by `(gvk, card_id)`.
+fn flat_collapsible_section<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    card_id: &str,
+    title: &str,
+    default_open: bool,
+    trailing: Option<El>,
+    body: El,
+) -> El {
+    let k = &ctx.theme.kit;
+    let dispatch = ctx.dispatch;
+    let gvk_prefix = ctx
+        .gui
+        .inspector
+        .key
+        .as_ref()
+        .map(|k_obj| format!("{}/{}", k_obj.kind.api_version(), k_obj.kind.kind))
+        .unwrap_or_else(|| "global".to_owned());
+    let scoped_id = format!("{gvk_prefix}:{card_id}");
+    let toggled = ctx.gui.collapsed_inspector_cards.contains(&scoped_id);
+    let open = if default_open { !toggled } else { toggled };
+
+    let mut coll = Collapsible::new(title, open)
+        .ghost()
+        .control_size(ControlSize::Small)
+        .arrow_always()
+        .arrow_end()
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleInspectorCard(scoped_id.clone()));
+        })
+        .child(col().w_full().min_w(0.0).pt(6.0).gap(6.0).child(body));
+    if let Some(tr_el) = trailing {
+        coll = coll.trailing(tr_el);
+    }
+
+    col()
+        .key(format!("inspector-card-{card_id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(h_divider(k.c.border_weak))
+        .child(coll.build(k))
+}
+
+/// Finds PolicyReport findings targeting `key` (`BUG-16`).
+#[must_use]
+fn matching_policy_findings<'a>(
+    summary: &'a clustivo_types::PolicyReportSummary,
+    key: &ObjectKey,
+) -> Vec<&'a clustivo_types::PolicyReportFinding> {
+    summary
+        .findings
+        .iter()
+        .filter(|f| {
+            let Some(t) = f.target.as_ref() else {
+                return false;
+            };
+            if !key.uid.0.is_empty() && !t.uid.0.is_empty() && t.uid == key.uid {
+                return true;
+            }
+            t.kind.kind.eq_ignore_ascii_case(&key.kind.kind)
+                && t.name == key.name
+                && t.namespace == key.namespace
+        })
+        .collect()
+}
+
+/// Renders inline PolicyReport Fail/Warn badges + top violated rules on Overview (`BUG-16`).
+fn render_policy_violations_banner<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+) -> Option<El> {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let summary = gui
+        .clusters
+        .get(&key.cluster_id)
+        .and_then(|cs| cs.policy_reports.as_ref())?;
+    let matches = matching_policy_findings(summary, key);
+    let violations: Vec<_> = matches
+        .into_iter()
+        .filter(|f| {
+            matches!(
+                f.result,
+                PolicyReportResult::Fail | PolicyReportResult::Error | PolicyReportResult::Warn
+            )
+        })
+        .collect();
+    if violations.is_empty() {
+        return None;
+    }
+
+    let fail_cnt = violations
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.result,
+                PolicyReportResult::Fail | PolicyReportResult::Error
+            )
+        })
+        .count();
+    let warn_cnt = violations
+        .iter()
+        .filter(|f| f.result == PolicyReportResult::Warn)
+        .count();
+    let banner_colors = if fail_cnt > 0 {
+        theme.k8s.failed
+    } else {
+        theme.k8s.pending
+    };
+
+    let mut hdr = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y();
+    if fail_cnt > 0 {
+        hdr = hdr.child(status_pill(
+            &format!("Policy Fail: {fail_cnt}"),
+            theme.k8s.failed,
+            theme,
+        ));
+    }
+    if warn_cnt > 0 {
+        hdr = hdr.child(status_pill(
+            &format!("Policy Warn: {warn_cnt}"),
+            theme.k8s.pending,
+            theme,
+        ));
+    }
+    hdr = hdr.child(spacer()).child(
+        Button::new(tr(lang, "nav.policy_reports"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetActiveView(ActiveView::PolicyReports));
+            })
+            .build(k)
+            .key("inspector-policy-open-btn"),
+    );
+
+    let mut card = col()
+        .key("inspector-policy-violations-card")
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(5.0)
+        .radius(8.0)
+        .fill(banner_colors.bg)
+        .border(1.0, banner_colors.border)
+        .child(hdr);
+
+    for f in violations.iter().take(4) {
+        let title = if f.rule.is_empty() {
+            f.policy.clone()
+        } else {
+            format!("{} / {}", f.policy, f.rule)
+        };
+        let detail = if f.message.trim().is_empty() {
+            format!("[{}] {title}", f.source)
+        } else {
+            format!("[{}] {title}: {}", f.source, f.message)
+        };
+        card = card.child(
+            text(detail)
+                .font(k.ty.small)
+                .color(k.c.text_base)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+    Some(card)
+}
+
+/// Compact flat 2-column summary using `rune_kit::DescriptionList` (omits redundant Name/Namespace).
+fn render_overview_summary_list<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let mut list = DescriptionList::new()
+        .key("inspector-summary-list")
+        .control_size(ControlSize::Small)
+        .label_width(104.0)
+        .dividers(false)
+        .selectable(true)
+        .item_mono("API", key.kind.api_version());
+
+    if let Some(rec) = record {
+        list = list.item_mono(
+            "Age",
+            format_record_age(lang, rec.created_at_epoch_ms, ctx.now_ms),
+        );
+    }
+
+    match key.kind.kind.as_str() {
+        "Pod" => {
+            if let Some(node_name) = record.and_then(|r| r.node_name.as_deref()).or_else(|| {
+                raw_json
+                    .and_then(|v| v.pointer("/spec/nodeName"))
+                    .and_then(|s| s.as_str())
+            }) {
+                let node_key = ObjectKey {
+                    cluster_id: key.cluster_id.clone(),
+                    kind: ResourceKindRef::node(),
+                    namespace: None,
+                    name: node_name.to_owned(),
+                    uid: ResourceUid::new(String::new()),
+                };
+                list = list.item_el(
+                    "Node",
+                    Button::new(format!("{node_name} ↗"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: node_key.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+            }
+            let pod_ip = record.and_then(|r| r.pod_ip.as_deref()).or_else(|| {
+                raw_json
+                    .and_then(|v| v.pointer("/status/podIP"))
+                    .and_then(|s| s.as_str())
+            });
+            let host_ip = raw_json
+                .and_then(|v| v.pointer("/status/hostIP"))
+                .and_then(|s| s.as_str());
+            if let Some(ip) = pod_ip {
+                let ip_val = match host_ip {
+                    Some(h) if !h.is_empty() && h != ip => format!("{ip}  (Host {h})"),
+                    _ => ip.to_owned(),
+                };
+                list = list.item_mono(tr(lang, "col.ip"), ip_val);
+            }
+            if let Some(qos) = raw_json
+                .and_then(|v| v.pointer("/status/qosClass"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("QoS", qos);
+            }
+            if let Some(sa) = raw_json
+                .and_then(|v| v.pointer("/spec/serviceAccountName"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("ServiceAccount", sa);
+            }
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" => {
+            if let Some(rec) = record
+                && let Some((ready, desired)) = rec.ready_ratio
+            {
+                list = list.item_mono("Replicas", format!("{ready} / {desired} ready"));
+            }
+            if let Some(strategy) = raw_json
+                .and_then(|v| {
+                    v.pointer("/spec/strategy/type")
+                        .or_else(|| v.pointer("/spec/updateStrategy/type"))
+                })
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("Strategy", strategy);
+            }
+            if let Some(sel_obj) = raw_json
+                .and_then(|v| v.pointer("/spec/selector/matchLabels"))
+                .and_then(|v| v.as_object())
+            {
+                let sel_str: String = sel_obj
+                    .iter()
+                    .filter_map(|(sk, sv)| sv.as_str().map(|val| format!("{sk}={val}")))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if !sel_str.is_empty() {
+                    list = list.item_mono("Selector", sel_str);
+                }
+            }
+        }
+        "Service" => {
+            if let Some(st) = raw_json
+                .and_then(|v| v.pointer("/spec/type"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("Type", st);
+            }
+            if let Some(cip) = raw_json
+                .and_then(|v| v.pointer("/spec/clusterIP"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("Cluster IP", cip);
+            }
+            if let Some(ports) = raw_json
+                .and_then(|v| v.pointer("/spec/ports"))
+                .and_then(|v| v.as_array())
+            {
+                let summary: Vec<String> = ports
+                    .iter()
+                    .filter_map(|p| {
+                        let port = p.get("port")?.as_u64()?;
+                        let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
+                        let target = p
+                            .get("targetPort")
+                            .map(|t| match t {
+                                serde_json::Value::Number(n) => n.to_string(),
+                                serde_json::Value::String(s) => s.clone(),
+                                _ => port.to_string(),
+                            })
+                            .unwrap_or_else(|| port.to_string());
+                        Some(format!("{port}→{target}/{proto}"))
+                    })
+                    .collect();
+                if !summary.is_empty() {
+                    list = list.item_mono("Ports", summary.join(", "));
+                }
+            }
+        }
+        "Ingress" => {
+            let live_class = raw_json
+                .and_then(|v| v.pointer("/spec/ingressClassName"))
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    raw_json
+                        .and_then(|v| {
+                            v.pointer("/metadata/annotations/kubernetes.io~1ingress.class")
+                        })
+                        .and_then(|s| s.as_str())
+                })
+                .unwrap_or("—");
+            list = list.item_mono("IngressClass", live_class);
+            if let Some(rules) = raw_json
+                .and_then(|v| v.pointer("/spec/rules"))
+                .and_then(|v| v.as_array())
+            {
+                let hosts: Vec<&str> = rules
+                    .iter()
+                    .filter_map(|r| r.get("host").and_then(|h| h.as_str()))
+                    .collect();
+                if !hosts.is_empty() {
+                    list = list.item_mono("Hosts", hosts.join(", "));
+                }
+            }
+        }
+        "IngressClass" => {
+            if let Some(ctrl) = raw_json
+                .and_then(|v| v.pointer("/spec/controller"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("Controller", ctrl);
+            }
+            let is_default = raw_json
+                .and_then(|v| {
+                    v.pointer("/metadata/annotations/ingressclass.kubernetes.io~1is-default-class")
+                })
+                .and_then(|s| s.as_str())
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+            list = list.item_mono("Default Class", if is_default { "Yes" } else { "No" });
+        }
+        "Node" => {
+            if let Some(kubelet) = raw_json
+                .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
+                .and_then(|s| s.as_str())
+                .or_else(|| record.and_then(|r| r.extra_columns.get("Version").map(String::as_str)))
+            {
+                list = list.item_mono("Kubelet", kubelet);
+            }
+            if let Some(os_img) = raw_json
+                .and_then(|v| v.pointer("/status/nodeInfo/osImage"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("OS", os_img);
+            }
+            if let Some(rt) = raw_json
+                .and_then(|v| v.pointer("/status/nodeInfo/containerRuntimeVersion"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("Runtime", rt);
+            }
+            if let Some(rec) = record {
+                if let Some(cpu_a) = rec.cpu_limit_m {
+                    list = list.item_mono("Alloc CPU", format_millicores(lang, cpu_a));
+                }
+                if let Some(mem_a) = rec.mem_limit_bytes {
+                    list = list.item_mono("Alloc Mem", format_bytes(lang, mem_a));
+                }
+            }
+        }
+        "PersistentVolumeClaim" => {
+            if let Some(sc) = raw_json
+                .and_then(|v| v.pointer("/spec/storageClassName"))
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    record.and_then(|r| r.extra_columns.get("StorageClass").map(String::as_str))
+                })
+            {
+                list = list.item_mono("StorageClass", sc);
+            }
+            if let Some(cap) = raw_json
+                .and_then(|v| v.pointer("/status/capacity/storage"))
+                .and_then(|s| s.as_str())
+                .or_else(|| {
+                    record.and_then(|r| r.extra_columns.get("Capacity").map(String::as_str))
+                })
+            {
+                list = list.item_mono("Capacity", cap);
+            }
+            if let Some(vol) = raw_json
+                .and_then(|v| v.pointer("/spec/volumeName"))
+                .and_then(|s| s.as_str())
+            {
+                list = list.item_mono("Volume", vol);
+            }
+        }
+        "Secret" => {
+            if let Some(sec_type) = raw_json
+                .and_then(|v| v.get("type"))
+                .and_then(|s| s.as_str())
+                .or_else(|| record.and_then(|r| r.extra_columns.get("Type").map(String::as_str)))
+            {
+                list = list.item_mono("Type", sec_type);
+            }
+            if let Some(n_keys) = raw_json
+                .and_then(|v| v.get("data"))
+                .and_then(|d| d.as_object())
+                .map(serde_json::Map::len)
+            {
+                list = list.item_mono("Keys", format!("{n_keys} keys"));
+            }
+        }
+        _ => {}
+    }
+
+    if let Some(rec) = record {
+        let mut res_parts = Vec::new();
+        if let Some(cpu) = rec.cpu_usage_m {
+            res_parts.push(format!("CPU {}", format_millicores(lang, cpu)));
+        } else if let Some(cpu_req) = rec.cpu_request_m {
+            res_parts.push(format!("CPU req {}", format_millicores(lang, cpu_req)));
+        }
+        if let Some(mem) = rec.mem_usage_bytes {
+            res_parts.push(format!("Mem {}", format_bytes(lang, mem)));
+        } else if let Some(mem_req) = rec.mem_request_bytes {
+            res_parts.push(format!("Mem req {}", format_bytes(lang, mem_req)));
+        }
+        if !res_parts.is_empty() {
+            list = list.item_mono("Resources", res_parts.join(" · "));
+        }
+    }
+
+    if !key.uid.0.is_empty() {
+        let uid_copy = key.uid.0.clone();
+        let uid_short = if key.uid.0.len() > 18 {
+            format!("{}…", &key.uid.0[..18])
+        } else {
+            key.uid.0.clone()
+        };
+        list = list.item_el(
+            "UID",
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(
+                    text(uid_short)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("⧉")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(key.uid.0.clone())
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "UID".to_owned(),
+                                    text: uid_copy.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .label(format!("{}: UID", tr(lang, "action.copy"))),
+                ),
+        );
+    }
+
+    list.build(k)
+}
+
+/// Single-row wrapping Conditions Pill Strip extracted from `/status/conditions`.
+fn render_conditions_strip<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    raw_json: Option<&serde_json::Value>,
+) -> Option<El> {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let conds = raw_json
+        .and_then(|v| v.pointer("/status/conditions"))
+        .and_then(serde_json::Value::as_array)?;
+    if conds.is_empty() {
+        return None;
+    }
+
+    let mut pills = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+    let mut rendered = 0usize;
+    for c in conds {
+        let Some(ctype) = c.get("type").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let status = c
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Unknown");
+        let reason = c
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let message = c
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+
+        // For Pressure / ReplicaFailure / NetworkUnavailable, "False" is healthy and "True" is bad.
+        let inverted = ctype.ends_with("Pressure")
+            || ctype == "ReplicaFailure"
+            || ctype == "NetworkUnavailable";
+        let is_good = if inverted {
+            status.eq_ignore_ascii_case("False")
+        } else {
+            status.eq_ignore_ascii_case("True")
+        };
+        let is_unknown = status.eq_ignore_ascii_case("Unknown");
+
+        let (label, colors) = if is_good {
+            (format!("{ctype} ✓"), theme.k8s.running)
+        } else if is_unknown {
+            let lbl = if reason.is_empty() {
+                format!("{ctype} ?")
+            } else {
+                format!("{ctype} ? {reason}")
+            };
+            (lbl, theme.k8s.pending)
+        } else {
+            let lbl = if reason.is_empty() {
+                format!("{ctype} ✕")
+            } else {
+                format!("{ctype} ✕ {reason}")
+            };
+            (lbl, theme.k8s.failed)
+        };
+
+        let tooltip = if !message.is_empty() {
+            format!("{ctype}={status} ({reason}): {message}")
+        } else if !reason.is_empty() {
+            format!("{ctype}={status} ({reason})")
+        } else {
+            format!("{ctype}={status}")
+        };
+        pills = pills.child(status_pill(&label, colors, theme).help(tooltip));
+        rendered += 1;
+    }
+
+    if rendered == 0 {
+        return None;
+    }
+
+    Some(
+        col()
+            .key("inspector-conditions-strip")
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .child(h_divider(k.c.border_weak))
+            .child(
+                text(tr(lang, "inspector.conditions"))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            )
+            .child(pills),
+    )
+}
+
+struct PodContainerDetail {
+    name: String,
+    role: &'static str, // "main" | "sidecar" | "init"
+    image: String,
+    ready: bool,
+    restarts: u64,
+    state_label: String,
+    state_health: HealthLevel,
+    state_detail: Option<String>,
+    ports: Vec<String>,
+    requests_summary: Option<String>,
+    limits_summary: Option<String>,
+    probes: Vec<String>,
+    mounts: Vec<String>,
+}
+
+fn extract_pod_container_details(raw_json: Option<&serde_json::Value>) -> Vec<PodContainerDetail> {
+    let Some(raw) = raw_json else {
+        return Vec::new();
+    };
+    let Some(spec) = raw.get("spec") else {
+        return Vec::new();
+    };
+
+    let status_map = |field: &str| -> std::collections::HashMap<&str, &serde_json::Value> {
+        raw.pointer(field)
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|s| s.get("name").and_then(|n| n.as_str()).map(|n| (n, s)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let main_statuses = status_map("/status/containerStatuses");
+    let init_statuses = status_map("/status/initContainerStatuses");
+
+    let parse_one = |c: &serde_json::Value,
+                     role: &'static str,
+                     statuses: &std::collections::HashMap<&str, &serde_json::Value>|
+     -> Option<PodContainerDetail> {
+        let name = c.get("name")?.as_str()?.to_owned();
+        let image = c
+            .get("image")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("—")
+            .to_owned();
+        let st = statuses.get(name.as_str()).copied();
+        let ready = st
+            .and_then(|s| s.get("ready"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let restarts = st
+            .and_then(|s| s.get("restartCount"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+
+        let (state_label, state_health, state_detail) =
+            if let Some(state_obj) = st.and_then(|s| s.get("state")) {
+                if state_obj.get("running").is_some() {
+                    (
+                        if ready {
+                            "Running".to_owned()
+                        } else {
+                            "Running (NotReady)".to_owned()
+                        },
+                        if ready {
+                            HealthLevel::Healthy
+                        } else {
+                            HealthLevel::Pending
+                        },
+                        None,
+                    )
+                } else if let Some(w) = state_obj.get("waiting") {
+                    let reason = w
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Waiting");
+                    let msg = w
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                    let h = if reason.contains("CrashLoop")
+                        || reason.contains("Err")
+                        || reason.contains("Invalid")
+                    {
+                        HealthLevel::Error
+                    } else {
+                        HealthLevel::Pending
+                    };
+                    (reason.to_owned(), h, msg)
+                } else if let Some(t) = state_obj.get("terminated") {
+                    let reason = t
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("Terminated");
+                    let code = t.get("exitCode").and_then(serde_json::Value::as_i64);
+                    let msg = t
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| code.map(|ec| format!("Exit code {ec}")));
+                    let h = if code == Some(0) || reason.eq_ignore_ascii_case("Completed") {
+                        HealthLevel::Healthy
+                    } else {
+                        HealthLevel::Error
+                    };
+                    (reason.to_owned(), h, msg)
+                } else {
+                    ("Unknown".to_owned(), HealthLevel::Unknown, None)
+                }
+            } else {
+                ("Configured".to_owned(), HealthLevel::Unknown, None)
+            };
+
+        let ports = c
+            .get("ports")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|p| {
+                        let port = p.get("containerPort")?.as_u64()?;
+                        let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
+                        let pname = p.get("name").and_then(|v| v.as_str());
+                        Some(match pname {
+                            Some(n) if !n.is_empty() => format!("{port}/{proto} ({n})"),
+                            _ => format!("{port}/{proto}"),
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let fmt_res = |ptr: &str| -> Option<String> {
+            let cpu = c.pointer(&format!("{ptr}/cpu")).and_then(|v| v.as_str());
+            let mem = c.pointer(&format!("{ptr}/memory")).and_then(|v| v.as_str());
+            match (cpu, mem) {
+                (Some(cp), Some(mm)) => Some(format!("CPU {cp} · Mem {mm}")),
+                (Some(cp), None) => Some(format!("CPU {cp}")),
+                (None, Some(mm)) => Some(format!("Mem {mm}")),
+                (None, None) => None,
+            }
+        };
+        let requests_summary = fmt_res("/resources/requests");
+        let limits_summary = fmt_res("/resources/limits");
+
+        let mut probes = Vec::new();
+        for (label, field) in [
+            ("Liveness", "livenessProbe"),
+            ("Readiness", "readinessProbe"),
+            ("Startup", "startupProbe"),
+        ] {
+            if let Some(p) = c.get(field) {
+                let desc = if let Some(http) = p.get("httpGet") {
+                    let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                    let port = http
+                        .get("port")
+                        .map(|v| v.to_string().trim_matches('"').to_owned())
+                        .unwrap_or_default();
+                    format!("{label}: HTTP :{port}{path}")
+                } else if let Some(tcp) = p.get("tcpSocket") {
+                    let port = tcp
+                        .get("port")
+                        .map(|v| v.to_string().trim_matches('"').to_owned())
+                        .unwrap_or_default();
+                    format!("{label}: TCP :{port}")
+                } else if p.get("exec").is_some() {
+                    format!("{label}: exec")
+                } else if p.get("grpc").is_some() {
+                    format!("{label}: gRPC")
+                } else {
+                    format!("{label}: configured")
+                };
+                probes.push(desc);
+            }
+        }
+
+        let mounts = c
+            .get("volumeMounts")
+            .and_then(serde_json::Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|m| {
+                        let vn = m.get("name")?.as_str()?;
+                        let mp = m.get("mountPath")?.as_str()?;
+                        let ro = m
+                            .get("readOnly")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        Some(if ro {
+                            format!("{vn} → {mp} (ro)")
+                        } else {
+                            format!("{vn} → {mp}")
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Some(PodContainerDetail {
+            name,
+            role,
+            image,
+            ready,
+            restarts,
+            state_label,
+            state_health,
+            state_detail,
+            ports,
+            requests_summary,
+            limits_summary,
+            probes,
+            mounts,
+        })
+    };
+
+    let mut out = Vec::new();
+    if let Some(mains) = spec.get("containers").and_then(serde_json::Value::as_array) {
+        for c in mains {
+            if let Some(det) = parse_one(c, "main", &main_statuses) {
+                out.push(det);
+            }
+        }
+    }
+    if let Some(inits) = spec
+        .get("initContainers")
+        .and_then(serde_json::Value::as_array)
+    {
+        for c in inits {
+            let is_sidecar = c
+                .get("restartPolicy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|rp| rp.eq_ignore_ascii_case("Always"));
+            let role = if is_sidecar { "sidecar" } else { "init" };
+            if let Some(det) = parse_one(c, role, &init_statuses) {
+                out.push(det);
+            }
+        }
+    }
+    out
+}
+
+/// Kind-specific primary interactive section: Pod Containers, Workload Derived Health, or Service Quick Ops.
+fn render_primary_kind_section<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
+) -> Option<El> {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    if key.kind.kind == "Pod" {
+        let containers = extract_pod_container_details(raw_json);
+        let ready_cnt = containers.iter().filter(|c| c.ready).count();
+        let total_cnt = containers.len();
+        let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true);
+        let pf_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::PortForward, false);
+
+        let resize_key = key.clone();
+        let intercept_key = key.clone();
+        let mut body = col()
             .key("inspector-f20-f23-quick-bar")
             .w_full()
             .min_w(0.0)
             .gap(6.0)
-            .flex_wrap()
-            .shrink()
-            .center_y();
-        if key.kind.kind == "Pod" {
-            let resize_key = key.clone();
-            quick_bar = quick_bar.child(
-                Button::new(tr(lang, "resize.btn"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::OpenPodResizeModal(resize_key.clone()));
-                    })
-                    .build(k)
-                    .key("inspector-pod-resize-btn"),
-            );
-        }
-        let intercept_key = key.clone();
-        quick_bar = quick_bar.child(
-            Button::new(tr(lang, "intercept.btn"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::OpenTrafficInterceptModal(intercept_key.clone()),
-                    );
-                })
-                .build(k)
-                .key("inspector-traffic-intercept-btn"),
-        );
-
-        let mut container_pills = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
-        let mut has_container_pills = false;
-        if key.kind.kind == "Pod"
-            && let Some(raw) = gui.inspector.raw_json.as_ref()
-            && let Some(spec) = raw.get("spec")
-        {
-            if let Some(inits) = spec.get("initContainers").and_then(|v| v.as_array()) {
-                for c in inits {
-                    if let Some(name) = c.get("name").and_then(|v| v.as_str()) {
-                        has_container_pills = true;
-                        let is_sidecar = c
-                            .get("restartPolicy")
-                            .and_then(|v| v.as_str())
-                            .is_some_and(|rp| rp.eq_ignore_ascii_case("Always"));
-                        if is_sidecar {
-                            container_pills = container_pills.child(status_pill(
-                                &format!("{name} · {}", tr(lang, "pod.role_sidecar")),
-                                k.c.info,
-                                theme,
-                            ));
-                        } else {
-                            container_pills =
-                                container_pills.child(chip_pill(&format!("init:{name}"), theme));
-                        }
-                    }
-                }
-            }
-            if let Some(mains) = spec.get("containers").and_then(|v| v.as_array()) {
-                for c in mains {
-                    if let Some(name) = c.get("name").and_then(|v| v.as_str()) {
-                        has_container_pills = true;
-                        container_pills = container_pills.child(chip_pill(name, theme));
-                    }
-                }
-            }
-        }
-
-        let mut card_el = card_shell(theme).gap(6.0).child(quick_bar);
-        if has_container_pills {
-            card_el = card_el.child(container_pills);
-        }
-        content = content.child(card_el);
-    }
-
-    // F-20.6 Pod Startup Latency Waterfall Card
-    if key.kind.kind == "Pod" {
-        let wf_key = key.clone();
-        let mut wf_body = col().w_full().min_w(0.0).gap(6.0);
-        wf_body = wf_body.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(
-                    Button::new(tr(lang, "shell.refresh"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
-                        })
-                        .build(k)
-                        .key("inspector-waterfall-refresh-btn"),
-                ),
-        );
-        if let Some(wf) = &gui.inspector.startup_waterfall {
-            let total_ms = wf.total_duration_ms.max(1);
-            wf_body = wf_body.child(
+            .child(
                 row()
                     .w_full()
                     .min_w(0.0)
                     .gap(6.0)
                     .flex_wrap()
                     .shrink()
-                    .child(chip_pill(
-                        &format!(
-                            "{}: {} ms",
-                            tr(lang, "waterfall.total"),
-                            wf.total_duration_ms
-                        ),
-                        theme,
-                    ))
-                    .child(status_pill(
-                        if wf.is_ready {
-                            tr(lang, "waterfall.phase_ready")
-                        } else {
-                            "Not Ready"
-                        },
-                        if wf.is_ready {
-                            theme.k8s.running
+                    .center_y()
+                    .child(
+                        Button::new(tr(lang, "resize.btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::OpenPodResizeModal(resize_key.clone()));
+                            })
+                            .build(k)
+                            .key("inspector-pod-resize-btn"),
+                    )
+                    .child(
+                        Button::new(tr(lang, "intercept.btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::OpenTrafficInterceptModal(intercept_key.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key("inspector-traffic-intercept-btn"),
+                    ),
+            );
+
+        if containers.is_empty() {
+            let fallback_names = extract_pod_containers(record, raw_json);
+            if !fallback_names.is_empty() {
+                let mut pills = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                for cname in fallback_names {
+                    pills = pills.child(chip_pill(&cname, theme));
+                }
+                body = body.child(pills);
+            }
+        } else {
+            for c in containers {
+                let expanded = gui.inspector.expanded_containers.contains(&c.name);
+                let toggle_name = c.name.clone();
+                let logs_key = key.clone();
+                let logs_container = c.name.clone();
+                let sh_key = key.clone();
+                let dot_col = theme.status_colors(&c.state_label, c.state_health).fg;
+                let image_short = c.image.rsplit('/').next().unwrap_or(&c.image).to_owned();
+
+                let mut c_hdr = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        row()
+                            .role("button")
+                            .label(format!("Container {} ({})", c.name, c.state_label))
+                            .grow(1.0)
+                            .min_w(120.0)
+                            .gap(6.0)
+                            .center_y()
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ToggleInspectorContainerRow(toggle_name.clone()),
+                                );
+                            })
+                            .child(
+                                text(if expanded { "▾" } else { "▸" })
+                                    .font(k.ty.small)
+                                    .color(k.c.text_faint),
+                            )
+                            .child(
+                                el().size(7.0, 7.0)
+                                    .radius(4.0)
+                                    .fill(dot_col)
+                                    .shrink_by(0.0)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(c.name.clone())
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
+                    );
+
+                if c.role == "sidecar" {
+                    c_hdr = c_hdr.child(status_pill(tr(lang, "pod.role_sidecar"), k.c.info, theme));
+                } else if c.role == "init" {
+                    c_hdr = c_hdr.child(chip_pill("init", theme));
+                }
+
+                if c.restarts > 0 {
+                    c_hdr = c_hdr.child(status_pill(
+                        &format!("{}↺", c.restarts),
+                        if c.restarts >= 3 {
+                            theme.k8s.failed
                         } else {
                             theme.k8s.pending
                         },
                         theme,
-                    )),
-            );
-            for phase in &wf.phases {
-                let frac = (phase.duration_ms as f32 / total_ms as f32).clamp(0.04, 1.0);
-                let bar_col = if phase.bottleneck {
-                    theme.k8s.failed.fg
-                } else {
-                    k.c.text_accent
-                };
-                let phase_display = match phase.phase_name.to_ascii_lowercase().as_str() {
-                    s if s.contains("schedule") || s.contains("scheduling") => {
-                        tr(lang, "waterfall.phase_scheduling")
-                    }
-                    s if s.contains("volume") || s.contains("attach") => {
-                        tr(lang, "waterfall.phase_volume_attach")
-                    }
-                    s if s.contains("image") || s.contains("pull") => {
-                        tr(lang, "waterfall.phase_image_pull")
-                    }
-                    s if s.contains("init") => tr(lang, "waterfall.phase_init_containers"),
-                    s if s.contains("start") => tr(lang, "waterfall.phase_container_start"),
-                    s if s.contains("readiness") || s.contains("probe") => {
-                        tr(lang, "waterfall.phase_readiness_probe")
-                    }
-                    _ => phase.phase_name.as_str(),
-                };
-                let mut ph_hdr = row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
+                    ));
+                }
+
+                c_hdr = c_hdr
                     .child(
-                        text(phase_display)
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_base)
+                        text(image_short)
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
                             .truncate()
                             .shrink()
                             .min_w(0.0),
                     )
-                    .child(chip_pill(&format!("{} ms", phase.duration_ms), theme));
-                if phase.bottleneck {
-                    ph_hdr = ph_hdr.child(status_pill(
-                        tr(lang, "waterfall.bottleneck"),
-                        theme.k8s.failed,
-                        theme,
-                    ));
+                    .child(
+                        Button::new("Logs")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::StartContainerLogs {
+                                        key: logs_key.clone(),
+                                        container: Some(logs_container.clone()),
+                                        previous: false,
+                                    },
+                                );
+                            })
+                            .build(k),
+                    );
+                if c.role != "init" {
+                    c_hdr = c_hdr.child(
+                        Button::new("Sh")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .disabled(exec_gate.is_some())
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::OpenTerminalForPod {
+                                        key: sh_key.clone(),
+                                    },
+                                );
+                            })
+                            .build(k),
+                    );
                 }
-                wf_body = wf_body.child(
-                    col()
+
+                let mut c_box = col()
+                    .key(format!("inspector-container-row-{}", c.name))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(5.0)
+                    .radius(6.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(c_hdr);
+
+                if expanded {
+                    let mut det = col()
                         .w_full()
                         .min_w(0.0)
-                        .gap(3.0)
-                        .child(ph_hdr)
-                        .child(
-                            row()
-                                .w_full()
-                                .h(5.0)
-                                .radius(3.0)
-                                .fill(k.c.layer_03)
-                                .child(
-                                    el().grow(frac)
-                                        .h_full()
-                                        .radius(3.0)
-                                        .fill(bar_col)
-                                        .a11y_hidden(),
-                                )
-                                .child(el().grow((1.0 - frac).max(0.0)).h_full().a11y_hidden()),
-                        )
-                        .child(
-                            text(phase.detail.clone())
+                        .pl(12.0)
+                        .gap(4.0)
+                        .child(kv_row("State", &c.state_label, theme))
+                        .child(kv_row("Image", &c.image, theme));
+                    if let Some(msg) = &c.state_detail {
+                        det = det.child(
+                            text(msg.clone())
                                 .font(k.ty.small)
-                                .color(k.c.text_muted)
+                                .color(theme.k8s.failed.fg)
                                 .wrap()
                                 .w_full()
                                 .min_w(0.0),
-                        ),
-                );
+                        );
+                    }
+                    if let Some(req) = &c.requests_summary {
+                        det = det.child(kv_row(tr(lang, "overview.requests"), req, theme));
+                    }
+                    if let Some(lim) = &c.limits_summary {
+                        det = det.child(kv_row(tr(lang, "overview.limits"), lim, theme));
+                    }
+                    if !c.ports.is_empty() {
+                        let pf_key = key.clone();
+                        let mut p_row = row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(5.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(text("Ports:").font(k.ty.small).color(k.c.text_muted));
+                        for p in &c.ports {
+                            p_row = p_row.child(chip_pill(p, theme));
+                        }
+                        p_row = p_row.child(
+                            Button::new("PF")
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .disabled(pf_gate.is_some())
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::StartPortForwardForKey(pf_key.clone()),
+                                    );
+                                })
+                                .build(k),
+                        );
+                        det = det.child(p_row);
+                    }
+                    if !c.probes.is_empty() {
+                        det = det.child(kv_row("Probes", &c.probes.join(" · "), theme));
+                    }
+                    if !c.mounts.is_empty() {
+                        det = det.child(kv_row("Mounts", &c.mounts.join(", "), theme));
+                    }
+                    c_box = c_box.child(h_divider(k.c.border_muted)).child(det);
+                }
+
+                body = body.child(c_box);
             }
-        } else {
-            wf_body = wf_body.child(
-                text("Click Refresh to compute Pod scheduling, image pull, and readiness phase latencies.")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .w_full()
-                    .min_w(0.0),
-            );
         }
-        content = content.child(collapsible_inspector_card(
+
+        let title = if total_cnt > 0 {
+            format!(
+                "{} ({ready_cnt}/{total_cnt})",
+                tr(lang, "inspector.containers")
+            )
+        } else {
+            tr(lang, "inspector.containers").to_owned()
+        };
+        return Some(flat_collapsible_section(
             ctx,
-            "startup_waterfall",
-            tr(lang, "waterfall.title"),
-            wf_body,
+            "containers",
+            &title,
+            true,
+            None,
+            body,
         ));
     }
 
-    // TLS Cert Expiry Card (`F-05.4`)
-    if let Some(tls_card) = render_tls_cert_card(ctx, key) {
-        content = content.child(collapsible_inspector_card(
-            ctx,
-            "tls_cert",
-            tr(lang, "inspector.tls_cert"),
-            tls_card,
-        ));
-    } else if key.kind.kind == "Secret" {
-        content = content.child(
-            card_shell(theme).child(
-                row()
-                    .w_full()
-                    .min_w(0.0)
-                    .gap(6.0)
-                    .flex_wrap()
-                    .shrink()
-                    .center_y()
-                    .child(
-                        text(tr(lang, "inspector.tls_expiry"))
-                            .font(theme.ty_section)
-                            .color(k.c.text_base)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .child(
-                        Button::new(tr(lang, "inspector.inspect_tls_certs"))
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                dispatch(s, tx, GuiAction::InspectTlsCerts);
-                            })
-                            .build(k)
-                            .key("inspector-inspect-tls-btn"),
-                    ),
-            ),
-        );
-    }
-
-    // Derived Worst-Pod Health Breakdown Card (for Workloads)
     if let Some(rec) = record
         && let Some(derived) = &rec.derived_pod_health
     {
@@ -1075,68 +2639,336 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
             }
             pod_body = pod_body.child(pills);
         }
-        content = content.child(collapsible_inspector_card(
+        if matches!(
+            key.kind.kind.as_str(),
+            "Deployment" | "StatefulSet" | "DaemonSet" | "Service"
+        ) {
+            let intercept_key = key.clone();
+            pod_body = pod_body.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .child(
+                        Button::new(tr(lang, "intercept.btn"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::OpenTrafficInterceptModal(intercept_key.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key("inspector-traffic-intercept-btn"),
+                    ),
+            );
+        }
+        return Some(flat_collapsible_section(
             ctx,
             "derived_pods",
             tr(lang, "inspector.derived_pod_health"),
+            true,
+            None,
             pod_body,
         ));
     }
 
-    // Metadata Card w/ click-to-copy fields & chips (`F-06.1`)
-    let mut meta_body = col().w_full().min_w(0.0).gap(4.0);
-    meta_body = meta_body
-        .child(copyable_kv_row(ctx, "Name", &key.name, false))
-        .child(copyable_kv_row(
-            ctx,
-            "Namespace",
-            key.namespace.as_deref().unwrap_or("cluster-scoped"),
-            false,
-        ))
-        .child(copyable_kv_row(ctx, "UID", &key.uid.0, false));
-
-    if let Some(rec) = record {
-        meta_body = meta_body
-            .child(kv_row(
-                "Age",
-                &format_record_age(lang, rec.created_at_epoch_ms, ctx.now_ms),
-                theme,
-            ))
-            .child(kv_row(
-                "ResourceVersion",
-                if rec.resource_version.is_empty() {
-                    "—"
-                } else {
-                    &rec.resource_version
-                },
-                theme,
-            ));
-        if let Some(node) = &rec.node_name {
-            meta_body = meta_body.child(copyable_kv_row(ctx, "Node", node, false));
-        }
-        if let Some(ip) = &rec.pod_ip {
-            meta_body = meta_body.child(copyable_kv_row(ctx, tr(lang, "col.ip"), ip, false));
-        }
-        if let Some(cpu) = rec.cpu_usage_m {
-            meta_body = meta_body.child(kv_row("CPU Usage", &format_millicores(lang, cpu), theme));
-        }
-        if let Some(mem) = rec.mem_usage_bytes {
-            meta_body = meta_body.child(kv_row("Memory Usage", &format_bytes(lang, mem), theme));
-        }
-        if !rec.labels.is_empty() {
-            let mut label_bar = row()
+    if matches!(
+        key.kind.kind.as_str(),
+        "Deployment" | "StatefulSet" | "DaemonSet" | "Service"
+    ) {
+        let intercept_key = key.clone();
+        return Some(
+            col()
                 .w_full()
                 .min_w(0.0)
-                .gap(5.0)
+                .gap(6.0)
+                .child(h_divider(k.c.border_weak))
+                .child(
+                    row()
+                        .key("inspector-f20-f23-quick-bar")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .py(4.0)
+                        .child(
+                            Button::new(tr(lang, "intercept.btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(
+                                        s,
+                                        tx,
+                                        GuiAction::OpenTrafficInterceptModal(intercept_key.clone()),
+                                    );
+                                })
+                                .build(k)
+                                .key("inspector-traffic-intercept-btn"),
+                        ),
+                ),
+        );
+    }
+
+    None
+}
+
+/// Pod Startup Latency Waterfall (auto-opened only when unhealthy/NotReady or slow >10s).
+fn render_startup_waterfall_section<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+    record: Option<&ResourceRecord>,
+) -> Option<El> {
+    if key.kind.kind != "Pod" {
+        return None;
+    }
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+    let wf_key = key.clone();
+
+    let pod_unhealthy = record.is_some_and(|r| {
+        matches!(
+            r.health,
+            HealthLevel::Error | HealthLevel::Warning | HealthLevel::Pending
+        )
+    });
+    let wf_slow_or_unready = gui
+        .inspector
+        .startup_waterfall
+        .as_ref()
+        .is_some_and(|wf| !wf.is_ready || wf.total_duration_ms > 10_000);
+    let default_open = pod_unhealthy || wf_slow_or_unready;
+
+    let trailing = gui
+        .inspector
+        .startup_waterfall
+        .as_ref()
+        .map(|wf| chip_pill(&format!("{} ms", wf.total_duration_ms), theme));
+
+    let mut wf_body = col().w_full().min_w(0.0).gap(6.0).child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                Button::new(tr(lang, "shell.refresh"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
+                    })
+                    .build(k)
+                    .key("inspector-waterfall-refresh-btn"),
+            ),
+    );
+
+    if let Some(wf) = &gui.inspector.startup_waterfall {
+        let total_ms = wf.total_duration_ms.max(1);
+        wf_body = wf_body.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
                 .flex_wrap()
                 .shrink()
-                .pt(4.0);
-            for (lk, lv) in &rec.labels {
+                .child(chip_pill(
+                    &format!(
+                        "{}: {} ms",
+                        tr(lang, "waterfall.total"),
+                        wf.total_duration_ms
+                    ),
+                    theme,
+                ))
+                .child(status_pill(
+                    if wf.is_ready {
+                        tr(lang, "waterfall.phase_ready")
+                    } else {
+                        "Not Ready"
+                    },
+                    if wf.is_ready {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.pending
+                    },
+                    theme,
+                )),
+        );
+        for phase in &wf.phases {
+            let frac = (phase.duration_ms as f32 / total_ms as f32).clamp(0.04, 1.0);
+            let bar_col = if phase.bottleneck {
+                theme.k8s.failed.fg
+            } else {
+                k.c.text_accent
+            };
+            let phase_display = match phase.phase_name.to_ascii_lowercase().as_str() {
+                s if s.contains("schedule") || s.contains("scheduling") => {
+                    tr(lang, "waterfall.phase_scheduling")
+                }
+                s if s.contains("volume") || s.contains("attach") => {
+                    tr(lang, "waterfall.phase_volume_attach")
+                }
+                s if s.contains("image") || s.contains("pull") => {
+                    tr(lang, "waterfall.phase_image_pull")
+                }
+                s if s.contains("init") => tr(lang, "waterfall.phase_init_containers"),
+                s if s.contains("start") => tr(lang, "waterfall.phase_container_start"),
+                s if s.contains("readiness") || s.contains("probe") => {
+                    tr(lang, "waterfall.phase_readiness_probe")
+                }
+                _ => phase.phase_name.as_str(),
+            };
+            let mut ph_hdr = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(phase_display)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&format!("{} ms", phase.duration_ms), theme));
+            if phase.bottleneck {
+                ph_hdr = ph_hdr.child(status_pill(
+                    tr(lang, "waterfall.bottleneck"),
+                    theme.k8s.failed,
+                    theme,
+                ));
+            }
+            wf_body = wf_body.child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(3.0)
+                    .child(ph_hdr)
+                    .child(
+                        row()
+                            .w_full()
+                            .h(5.0)
+                            .radius(3.0)
+                            .fill(k.c.layer_03)
+                            .child(
+                                el().grow(frac)
+                                    .h_full()
+                                    .radius(3.0)
+                                    .fill(bar_col)
+                                    .a11y_hidden(),
+                            )
+                            .child(el().grow((1.0 - frac).max(0.0)).h_full().a11y_hidden()),
+                    )
+                    .child(
+                        text(phase.detail.clone())
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    } else {
+        wf_body = wf_body.child(
+            text("Click Refresh to compute Pod scheduling, image pull, and readiness phase latencies.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    Some(flat_collapsible_section(
+        ctx,
+        "startup_waterfall",
+        tr(lang, "waterfall.title"),
+        default_open,
+        trailing,
+        wf_body,
+    ))
+}
+
+/// Collapsed-by-default Labels & Annotations section (`Labels (N) · Annotations (M)`).
+fn render_labels_and_annotations_section<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let mut labels: std::collections::BTreeMap<String, String> =
+        record.map(|r| r.labels.clone()).unwrap_or_default();
+    if labels.is_empty()
+        && let Some(obj) = raw_json
+            .and_then(|v| v.pointer("/metadata/labels"))
+            .and_then(serde_json::Value::as_object)
+    {
+        for (lk, lv) in obj {
+            if let Some(s) = lv.as_str() {
+                labels.insert(lk.clone(), s.to_owned());
+            }
+        }
+    }
+
+    let mut annotations: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
+    if let Some(obj) = raw_json
+        .and_then(|v| v.pointer("/metadata/annotations"))
+        .and_then(serde_json::Value::as_object)
+    {
+        for (ak, av) in obj {
+            if ak == "kubectl.kubernetes.io/last-applied-configuration" {
+                continue;
+            }
+            if let Some(s) = av.as_str() {
+                annotations.insert(ak.clone(), s.to_owned());
+            }
+        }
+    }
+
+    let count_badge = chip_pill(
+        &format!(
+            "Labels ({}) · Annotations ({})",
+            labels.len(),
+            annotations.len()
+        ),
+        theme,
+    );
+
+    let mut body = col().w_full().min_w(0.0).gap(8.0);
+    if labels.is_empty() && annotations.is_empty() {
+        body = body.child(
+            text("No labels or annotations.")
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else {
+        if !labels.is_empty() {
+            let mut label_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+            for (lk, lv) in &labels {
                 let kv = format!("{lk}={lv}");
                 let kv_copy = kv.clone();
                 label_bar = label_bar.child(
                     Button::new(kv)
-                        .variant(ButtonVariant::Ghost)
+                        .variant(ButtonVariant::Outline)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(
@@ -1152,76 +2984,63 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                         .build(k),
                 );
             }
-            meta_body = meta_body.child(label_bar);
+            body = body.child(label_bar);
+        }
+        if !annotations.is_empty() {
+            let mut ann_col = col().w_full().min_w(0.0).gap(4.0).child(
+                text(format!("Annotations ({})", annotations.len()))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_faint),
+            );
+            for (ak, av) in annotations.iter().take(12) {
+                let compact_val = if av.len() > 80 {
+                    format!("{}…", &av[..80])
+                } else {
+                    av.clone()
+                };
+                ann_col = ann_col.child(kv_row(ak, &compact_val, theme));
+            }
+            body = body.child(ann_col);
         }
     }
-    content = content.child(collapsible_inspector_card(
-        ctx,
-        "metadata",
-        tr(lang, "inspector.metadata"),
-        meta_body,
-    ));
 
-    // External Tracing & Log Platform Deep Links (`F-07.4`, `T4-26`: derive `{workload}` + pass time cursor)
-    let primary_container = extract_pod_containers(record, gui.inspector.raw_json.as_ref())
-        .into_iter()
-        .next();
-    let derived_workload = derive_workload_name_from_raw_json(key, gui.inspector.raw_json.as_ref());
-    let (from_opt, to_opt) = if let Some(cursor_ms) = gui.synced_time_cursor_ms {
-        let from_ms = cursor_ms.saturating_sub(900_000);
-        let to_ms = cursor_ms.saturating_add(900_000);
-        (Some(from_ms.to_string()), Some(to_ms.to_string()))
-    } else if let Some(since_s) = gui.logs.since_seconds {
-        (Some(format!("now-{since_s}s")), Some("now".to_owned()))
-    } else {
-        (None, None)
-    };
-    let links: Vec<ExternalLinkTemplate> = if !gui.config.external_links.is_empty() {
-        gui.config.external_links.clone()
-    } else {
-        vec![
-            ExternalLinkTemplate {
-                id: "default-grafana".to_owned(),
-                name: "Grafana Logs".to_owned(),
-                kind: ExternalLinkKind::Grafana,
-                url_template: "https://grafana.local/explore?namespace={namespace}&pod={pod}&from={from}&to={to}".to_owned(),
-            },
-            ExternalLinkTemplate {
-                id: "default-jaeger".to_owned(),
-                name: "Jaeger Traces".to_owned(),
-                kind: ExternalLinkKind::Jaeger,
-                url_template: "https://jaeger.local/search?service={workload}".to_owned(),
-            },
-        ]
-    };
-    let mut links_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
-    for tpl in links {
-        let expanded = expand_external_link_template_full(
-            &tpl,
-            key,
-            Some(&derived_workload),
-            primary_container.as_deref(),
-            from_opt.as_deref(),
-            to_opt.as_deref(),
-        );
-        links_row = links_row.child(
-            Button::new(format!("↗ {}", tpl.name))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::OpenExternalUrl(expanded.clone()));
+    flat_collapsible_section(
+        ctx,
+        "labels_annotations",
+        tr(lang, "inspector.labels_annotations"),
+        false,
+        Some(count_badge),
+        body,
+    )
+}
+
+/// Relationships section: OwnerReferences + Used By + 1-click Open Object Map button.
+fn render_relationships_section<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+    raw_json: Option<&serde_json::Value>,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let owners: Vec<(String, String, Option<String>)> = raw_json
+        .and_then(|v| v.pointer("/metadata/ownerReferences"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|o| {
+                    let okind = o.get("kind")?.as_str()?.to_owned();
+                    let oname = o.get("name")?.as_str()?.to_owned();
+                    let ouid = o.get("uid").and_then(|u| u.as_str()).map(str::to_owned);
+                    Some((okind, oname, ouid))
                 })
-                .build(k),
-        );
-    }
-    content = content.child(collapsible_inspector_card(
-        ctx,
-        "external_links",
-        tr(lang, "settings.external_links"),
-        links_row,
-    ));
+                .collect()
+        })
+        .unwrap_or_default();
 
-    // Reverse Used-By Links (with Back navigation + `T4-50` Orphan pill)
     let is_orphan_candidate = matches!(
         key.kind.kind.as_str(),
         "ConfigMap"
@@ -1234,7 +3053,49 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     ) && !(key.kind.kind == "ServiceAccount" && key.name == "default")
         && !(key.kind.kind == "ConfigMap" && key.name == "kube-root-ca.crt");
 
-    let used_body = if gui.inspector.used_by.is_empty() {
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
+
+    if !owners.is_empty() {
+        let mut owner_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text("Controlled By:")
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            );
+        for (okind, oname, ouid) in &owners {
+            let mut target_key = resolve_yaml_cross_ref_key(gui, key, okind, oname);
+            if let Some(u) = ouid
+                && target_key.uid.0.starts_with("ref:")
+            {
+                target_key.uid = ResourceUid::new(u.clone());
+            }
+            owner_row = owner_row.child(
+                Button::new(format!("{okind}/{oname} ↗"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenInspector {
+                                key: target_key.clone(),
+                                tab: InspectorTab::Overview,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+        }
+        body = body.child(owner_row);
+    }
+
+    if gui.inspector.used_by.is_empty() {
         let mut empty_row = row()
             .w_full()
             .min_w(0.0)
@@ -1245,19 +3106,20 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         if is_orphan_candidate {
             empty_row = empty_row.child(status_pill("Orphan", theme.k8s.pending, theme));
         }
-        empty_row.child(
+        empty_row = empty_row.child(
             text(tr(lang, "inspector.no_used_by"))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
                 .wrap()
-                .w_full()
+                .grow(1.0)
                 .min_w(0.0),
-        )
+        );
+        body = body.child(empty_row);
     } else {
-        let mut list = col().w_full().min_w(0.0).gap(4.0);
+        let mut used_row = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
         for target in &gui.inspector.used_by {
             let nav_key = target.clone();
-            list = list.child(
+            used_row = used_row.child(
                 Button::new(format!(
                     "{}: {}",
                     target.kind.kind,
@@ -1278,60 +3140,325 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
                 .build(k),
             );
         }
-        list
-    };
-    content = content.child(collapsible_inspector_card(
-        ctx,
-        "used_by",
-        tr(lang, "inspector.used_by"),
-        used_body,
-    ));
+        body = body.child(used_row);
+    }
 
-    col()
-        .w_full()
-        .grow(1.0)
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .child(content)
-        .scroll_bar(k)
+    body = body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .child(
+                Button::new(format!("🗺 {}", tr(lang, "inspector.open_object_map")))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::EgoMap));
+                    })
+                    .build(k)
+                    .key("inspector-open-object-map-btn"),
+            ),
+    );
+
+    let default_open =
+        !owners.is_empty() || !gui.inspector.used_by.is_empty() || is_orphan_candidate;
+    let trailing = if !gui.inspector.used_by.is_empty() {
+        Some(chip_pill(
+            &format!("Used by {}", gui.inspector.used_by.len()),
+            theme,
+        ))
+    } else if is_orphan_candidate {
+        Some(status_pill("Orphan", theme.k8s.pending, theme))
+    } else {
+        None
+    };
+
+    flat_collapsible_section(
+        ctx,
+        "relationships",
+        tr(lang, "inspector.relationships"),
+        default_open,
+        trailing,
+        body,
+    )
 }
 
-/// Remembered `Collapsible` section card inside the Right Inspector Drawer (`F-06.1`, `T4-51`: keyed by `(gvk, card_id)`).
-fn collapsible_inspector_card<S: GuiHost>(
+/// External Deep Links section (collapsed by default; suppresses fake `grafana.local`/`jaeger.local`).
+fn render_external_links_section<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
-    card_id: &str,
-    title: &str,
-    body: El,
+    key: &ObjectKey,
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
 ) -> El {
+    let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
+    let lang = ctx.lang;
     let dispatch = ctx.dispatch;
-    let gvk_prefix = ctx
-        .gui
-        .inspector
-        .key
-        .as_ref()
-        .map(|k_obj| format!("{}/{}", k_obj.kind.api_version(), k_obj.kind.kind))
-        .unwrap_or_else(|| "global".to_owned());
-    let scoped_id = format!("{gvk_prefix}:{card_id}");
-    let open = !ctx.gui.collapsed_inspector_cards.contains(&scoped_id);
-    card_shell(theme)
-        .key(format!("inspector-card-{card_id}"))
-        .child(
-            Collapsible::new(title, open)
+
+    let body = if gui.config.external_links.is_empty() {
+        row().w_full().min_w(0.0).center_y().child(
+            Button::new(tr(lang, "inspector.configure_links"))
+                .variant(ButtonVariant::Ghost)
                 .control_size(ControlSize::Small)
-                .arrow_always()
-                .arrow_end()
-                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::ToggleInspectorCard(scoped_id.clone()));
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
                 })
-                .child(col().w_full().min_w(0.0).pt(6.0).child(body))
-                .build(k),
+                .build(k)
+                .key("inspector-configure-links-btn"),
         )
+    } else {
+        let primary_container = extract_pod_containers(record, raw_json).into_iter().next();
+        let derived_workload = derive_workload_name_from_raw_json(key, raw_json);
+        let (from_opt, to_opt) = if let Some(cursor_ms) = gui.synced_time_cursor_ms {
+            let from_ms = cursor_ms.saturating_sub(900_000);
+            let to_ms = cursor_ms.saturating_add(900_000);
+            (Some(from_ms.to_string()), Some(to_ms.to_string()))
+        } else if let Some(since_s) = gui.logs.since_seconds {
+            (Some(format!("now-{since_s}s")), Some("now".to_owned()))
+        } else {
+            (None, None)
+        };
+        let mut links_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
+        for tpl in &gui.config.external_links {
+            let expanded = expand_external_link_template_full(
+                tpl,
+                key,
+                Some(&derived_workload),
+                primary_container.as_deref(),
+                from_opt.as_deref(),
+                to_opt.as_deref(),
+            );
+            links_row = links_row.child(
+                Button::new(format!("↗ {}", tpl.name))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenExternalUrl(expanded.clone()));
+                    })
+                    .build(k),
+            );
+        }
+        links_row
+    };
+
+    let trailing = if gui.config.external_links.is_empty() {
+        None
+    } else {
+        Some(chip_pill(
+            &format!("{}", gui.config.external_links.len()),
+            theme,
+        ))
+    };
+
+    flat_collapsible_section(
+        ctx,
+        "external_links",
+        tr(lang, "settings.external_links"),
+        false,
+        trailing,
+        body,
+    )
+}
+
+/// Inline Recent Events preview rendered in the right column of Wide Modal Overview.
+fn render_wide_recent_events_preview<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+) -> El {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let events: Vec<_> = gui
+        .clusters
+        .get(&key.cluster_id)
+        .and_then(|cs| cs.resources_by_kind.get("/v1/Event"))
+        .into_iter()
+        .flatten()
+        .filter(|e| event_matches_object(e, key))
+        .take(5)
+        .collect();
+
+    let mut body = col().w_full().min_w(0.0).gap(5.0);
+    if events.is_empty() {
+        body = body.child(
+            text(tr(lang, "inspector.no_events"))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    } else {
+        for ev in events {
+            let colors = theme.status_colors(&ev.status_phase, ev.health);
+            let msg = ev
+                .extra_columns
+                .get("Message")
+                .or_else(|| ev.extra_columns.get("message"))
+                .cloned()
+                .unwrap_or_else(|| ev.key.name.clone());
+            body = body.child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .gap(3.0)
+                    .radius(5.0)
+                    .fill(k.c.layer_01)
+                    .border(1.0, k.c.border_weak)
+                    .child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .center_y()
+                            .child(status_pill(&ev.status_phase, colors, theme))
+                            .child(spacer())
+                            .child(
+                                text(format_record_age(lang, ev.created_at_epoch_ms, ctx.now_ms))
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted),
+                            ),
+                    )
+                    .child(
+                        text(msg)
+                            .font(k.ty.small)
+                            .color(k.c.text_base)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    }
+    body = body.child(
+        Button::new(format!("{} →", tr(lang, "inspector.events")))
+            .variant(ButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Events));
+            })
+            .build(k),
+    );
+
+    flat_collapsible_section(
+        ctx,
+        "wide_recent_events",
+        tr(lang, "inspector.events"),
+        true,
+        None,
+        body,
+    )
+}
+
+/// Sub-mode switcher mounted inside YAML / Form / Diff views (`Manifest | Form | Diff | Blame`).
+/// Keeps `Form`, `Diff`, and `Blame` cleanly accessible under the `YAML` tab with zero dead-end tabs.
+fn render_yaml_sub_mode_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &ObjectKey) -> El {
+    let gui = ctx.gui;
+    let k = &ctx.theme.kit;
+    let lang = ctx.lang;
+    let dispatch = ctx.dispatch;
+
+    let active_mode = match gui.inspector.tab {
+        InspectorTab::Form => InspectorYamlSubMode::Form,
+        InspectorTab::Diff => InspectorYamlSubMode::Diff,
+        _ if gui.inspector.blame_enabled => InspectorYamlSubMode::Blame,
+        _ => InspectorYamlSubMode::Manifest,
+    };
+
+    let mut bar = row()
+        .key("inspector-yaml-submode-bar")
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(5.0)
+        .gap(4.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .fill(k.c.bg_deep)
+        .child(
+            Button::new(tr(lang, "inspector.yaml_mode_manifest"))
+                .variant(if active_mode == InspectorYamlSubMode::Manifest {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Manifest),
+                    );
+                })
+                .build(k)
+                .key("inspector-yaml-submode-manifest"),
+        );
+
+    if supports_structured_form(&key.kind.kind) {
+        bar = bar.child(
+            Button::new(tr(lang, "inspector.form"))
+                .variant(if active_mode == InspectorYamlSubMode::Form {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Form),
+                    );
+                })
+                .build(k)
+                .key("inspector-yaml-submode-form"),
+        );
+    }
+
+    bar = bar
+        .child(
+            Button::new(tr(lang, "inspector.diff"))
+                .variant(if active_mode == InspectorYamlSubMode::Diff {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Diff),
+                    );
+                })
+                .build(k)
+                .key("inspector-yaml-submode-diff"),
+        )
+        .child(
+            Button::new(tr(lang, "inspector.yaml_mode_blame"))
+                .variant(if active_mode == InspectorYamlSubMode::Blame {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Blame),
+                    );
+                })
+                .build(k)
+                .key("inspector-yaml-submode-blame"),
+        );
+    bar
 }
 
 /// Bidirectional Form <-> YAML Editor tab (`F-06.9`) for Deployment, Service, Ingress, and ConfigMap.
@@ -1605,6 +3732,16 @@ fn render_form<S: GuiHost>(
                 .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_port_edit)
                 .build(k)
                 .w(84.0);
+            let live_class = {
+                let edited = gui.widgets.form_service_type_edit.text.trim();
+                if !edited.is_empty() {
+                    edited.to_owned()
+                } else if !ingress_class.is_empty() {
+                    ingress_class.clone()
+                } else {
+                    "default".to_owned()
+                }
+            };
             content = content.child(
                 card_shell(theme)
                     .key("form-ingress-card")
@@ -1621,6 +3758,7 @@ fn render_form<S: GuiHost>(
                                     .font(theme.ty_section)
                                     .color(k.c.text_base),
                             )
+                            .child(chip_pill(&format!("class: {live_class}"), theme))
                             .child(chip_pill(&format!("svc: {service_name}"), theme)),
                     )
                     .child(
@@ -1690,26 +3828,29 @@ fn render_form<S: GuiHost>(
         }
     }
 
-    col()
+    let mut root = col()
         .key("inspector-form-tab")
         .w_full()
         .h_full()
         .min_w(0.0)
-        .min_h(0.0)
-        .child(bar)
-        .child(h_divider(k.c.border_weak))
-        .child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_w(0.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(content)
-                .scroll_bar(k),
-        )
+        .min_h(0.0);
+    if gui.inspector.key.is_some() {
+        root = root
+            .child(render_yaml_sub_mode_bar(ctx, key))
+            .child(h_divider(k.c.border_weak));
+    }
+    root.child(bar).child(h_divider(k.c.border_weak)).child(
+        col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(content)
+            .scroll_bar(k),
+    )
 }
 
 fn render_form_kv_card<S: GuiHost>(
@@ -2004,13 +4145,13 @@ fn render_yaml<S: GuiHost>(
         );
     }
 
-    let mut body = col()
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(controls)
-        .child(h_divider(k.c.border_weak));
+    let mut body = col().w_full().h_full().min_w(0.0).min_h(0.0);
+    if gui.inspector.key.is_some() {
+        body = body
+            .child(render_yaml_sub_mode_bar(ctx, key))
+            .child(h_divider(k.c.border_weak));
+    }
+    body = body.child(controls).child(h_divider(k.c.border_weak));
 
     // YAML FindBar (`F-06.3`)
     if gui.inspector.yaml_find_open {
@@ -2254,9 +4395,10 @@ fn render_yaml<S: GuiHost>(
         .scroll_bar(k);
 
     // Responsive OpenAPI v3 Field Docs (`F-06.7`, `GUI-14`):
-    // stack vertically when the Inspector drawer is narrower than 520px so the YAML editor stays usable.
+    // Side-by-side in Wide Modal or wide drawer (>=520px); stacked cleanly in narrow drawer.
     if gui.inspector.openapi_open {
-        let stack_vertically = ctx.inspector_width < 520.0;
+        let is_wide = gui.inspector.presentation == InspectorPresentationMode::WideModal;
+        let stack_vertically = !is_wide && ctx.inspector_width < 520.0;
         if stack_vertically {
             body.child(
                 col()
@@ -2359,8 +4501,13 @@ fn render_openapi_docs_panel<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, stacked: bo
             .child(content)
             .scroll_bar(k)
     } else {
+        let docs_w = if gui.inspector.presentation == InspectorPresentationMode::WideModal {
+            320.0
+        } else {
+            230.0
+        };
         col()
-            .w(230.0)
+            .w(docs_w)
             .h_full()
             .min_w(160.0)
             .min_h(0.0)
@@ -2599,9 +4746,13 @@ fn render_diff<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::Obj
                 .key("diff-mode-local-drift-btn"),
         );
 
-    let mut top_section = col()
-        .w_full()
-        .min_w(0.0)
+    let mut top_section = col().w_full().min_w(0.0);
+    if gui.inspector.key.is_some() {
+        top_section = top_section
+            .child(render_yaml_sub_mode_bar(ctx, key))
+            .child(h_divider(k.c.border_weak));
+    }
+    top_section = top_section
         .child(mode_bar)
         .child(h_divider(k.c.border_weak));
 
@@ -3368,41 +5519,7 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
         .get("/v1/Event")
         .into_iter()
         .flatten()
-        .filter(|e| {
-            if e.key.namespace != key.namespace {
-                return false;
-            }
-            let uid_match = !key.uid.0.is_empty()
-                && e.extra_columns
-                    .get("InvolvedUID")
-                    .or_else(|| e.extra_columns.get("involvedUid"))
-                    .or_else(|| e.extra_columns.get("regardingUid"))
-                    .is_some_and(|u| u == &key.uid.0);
-            if uid_match {
-                return true;
-            }
-            let obj_col = e
-                .extra_columns
-                .get("Object")
-                .or_else(|| e.extra_columns.get("InvolvedObject"))
-                .or_else(|| e.extra_columns.get("object"))
-                .map(String::as_str);
-            if let Some(obj) = obj_col {
-                let exact_kind_name = format!("{}/{}", key.kind.kind, key.name);
-                let exact_lower = format!("{}/{}", key.kind.kind.to_ascii_lowercase(), key.name);
-                return obj == exact_kind_name
-                    || obj == exact_lower
-                    || obj == key.name
-                    || obj.split_once('/').is_some_and(|(k_part, n_part)| {
-                        k_part.eq_ignore_ascii_case(&key.kind.kind) && n_part == key.name
-                    });
-            }
-            // Fallback for synthetic event names formatted `<name>.<16hex>`
-            e.key
-                .name
-                .strip_prefix(&format!("{}.", key.name))
-                .is_some_and(|suffix| !suffix.is_empty() && !suffix.contains('-'))
-        })
+        .filter(|e| event_matches_object(e, key))
         .collect();
 
     if events.is_empty() {
@@ -3601,163 +5718,278 @@ fn render_secrets<S: GuiHost>(
                 ),
         );
 
+        let modified_count = gui
+            .inspector
+            .secret_rows
+            .iter()
+            .filter(|r| r.is_modified())
+            .count();
+
         for (idx, row_item) in gui.inspector.secret_rows.iter().enumerate() {
             let edit_k = row_item.key.clone();
-            let edit_v = row_item.value.clone();
+            let edit_v = if row_item.is_binary && row_item.value.is_empty() {
+                row_item.raw_base64.clone()
+            } else {
+                row_item.value.clone()
+            };
+            let is_mod = row_item.is_modified();
+            let row_border = if row_item.deleted {
+                theme.k8s.failed.border
+            } else if is_mod {
+                k.c.border_focus
+            } else {
+                k.c.border_weak
+            };
+
+            let mut badges = row().gap(4.0).flex_wrap().shrink().min_w(0.0).center_y();
+            if row_item.is_binary {
+                badges = badges.child(status_pill("Binary (Base64)", theme.k8s.pending, theme));
+            } else {
+                badges = badges.child(chip_pill(
+                    if row_item.base64_mode {
+                        "Base64"
+                    } else {
+                        "UTF-8"
+                    },
+                    theme,
+                ));
+            }
+            if row_item.deleted {
+                badges = badges.child(status_pill("Deleted", theme.k8s.failed, theme));
+            } else if is_mod {
+                badges = badges.child(status_pill("Modified", k.c.info, theme));
+            }
+
             edit_card = edit_card.child(
-                row()
+                col()
                     .w_full()
                     .min_w(0.0)
-                    .gap(6.0)
-                    .center_y()
-                    .opacity(if row_item.deleted { 0.45 } else { 1.0 })
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(4.0)
+                    .radius(6.0)
+                    .fill(if is_mod && !row_item.deleted {
+                        k.c.layer_02
+                    } else {
+                        k.c.bg_base
+                    })
+                    .border(1.0, row_border)
+                    .opacity(if row_item.deleted { 0.55 } else { 1.0 })
                     .child(
-                        text(row_item.key.clone())
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_accent)
-                            .w(110.0)
-                            .truncate(),
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(
+                                text(row_item.key.clone())
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_accent)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                            )
+                            .child(badges)
+                            .child(spacer())
+                            .child(
+                                Button::new("Edit")
+                                    .variant(ButtonVariant::Outline)
+                                    .control_size(ControlSize::Small)
+                                    .disabled(row_item.deleted)
+                                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                        s.gui_mut().widgets.secret_new_key_edit =
+                                            rune::TextEdit::new(edit_k.clone());
+                                        s.gui_mut().widgets.secret_new_val_edit =
+                                            rune::TextEdit::new(edit_v.clone());
+                                    })
+                                    .build(k),
+                            )
+                            .child(
+                                Button::new(if row_item.deleted {
+                                    tr(lang, "secret.undo_delete")
+                                } else {
+                                    "🗑"
+                                })
+                                .variant(if row_item.deleted {
+                                    ButtonVariant::Outline
+                                } else {
+                                    ButtonVariant::Danger
+                                })
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::ToggleSecretRowDeleted(idx));
+                                })
+                                .build(k)
+                                .label(if row_item.deleted {
+                                    tr(lang, "secret.undo_delete")
+                                } else {
+                                    tr(lang, "action.delete")
+                                }),
+                            ),
                     )
                     .child(
                         text(if row_item.deleted {
                             "[marked for deletion]".to_owned()
+                        } else if row_item.is_binary && row_item.value.is_empty() {
+                            row_item.raw_base64.clone()
                         } else {
                             row_item.value.clone()
                         })
                         .font(theme.ty_mono_code)
                         .color(k.c.text_base)
                         .truncate()
-                        .grow(1.0)
+                        .w_full()
                         .min_w(0.0),
-                    )
-                    .child(
-                        Button::new("Edit")
-                            .variant(ButtonVariant::Outline)
-                            .control_size(ControlSize::Small)
-                            .disabled(row_item.deleted)
-                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                s.gui_mut().widgets.secret_new_key_edit =
-                                    rune::TextEdit::new(edit_k.clone());
-                                s.gui_mut().widgets.secret_new_val_edit =
-                                    rune::TextEdit::new(edit_v.clone());
-                            })
-                            .build(k),
-                    )
-                    .child(
-                        Button::new(if row_item.deleted {
-                            tr(lang, "secret.undo_delete")
-                        } else {
-                            "🗑"
-                        })
-                        .variant(if row_item.deleted {
-                            ButtonVariant::Outline
-                        } else {
-                            ButtonVariant::Danger
-                        })
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleSecretRowDeleted(idx));
-                        })
-                        .build(k)
-                        .label(if row_item.deleted {
-                            tr(lang, "secret.undo_delete")
-                        } else {
-                            tr(lang, "action.delete")
-                        }),
                     ),
             );
         }
 
         edit_card = edit_card.child(
-            row().w_full().child(spacer()).child(
-                Button::new("Save Secret (PatchSecretData)")
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(if modified_count == 0 {
+                        "Untouched keys (including binary keys) are preserved verbatim."
+                            .to_owned()
+                    } else {
+                        format!(
+                            "{modified_count} modified key(s) will be patched; untouched keys stay intact."
+                        )
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(120.0),
+                )
+                .child(
+                    Button::new(if modified_count > 0 {
+                        format!("Save Secret ({modified_count} modified)")
+                    } else {
+                        "Save Secret (PatchSecretData)".to_owned()
+                    })
                     .variant(ButtonVariant::Submit)
                     .control_size(ControlSize::Small)
+                    .disabled(modified_count == 0)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::SaveSecretEdits);
                     })
                     .build(k)
                     .key("inspector-secret-save-btn"),
-            ),
+                ),
         );
         content = content.child(edit_card);
     } else if gui.inspector.secrets_revealed {
-        if gui.inspector.decoded_secrets.is_empty() {
+        let mut all_secret_keys: std::collections::BTreeSet<String> =
+            gui.inspector.decoded_secrets.keys().cloned().collect();
+        all_secret_keys.extend(gui.inspector.raw_secret_base64.keys().cloned());
+
+        if all_secret_keys.is_empty() {
             content = content.child(
                 text("No decoded keys returned (check RBAC permissions).")
                     .font(k.ty.small)
                     .color(k.c.text_muted),
             );
         } else {
-            // T4-18: Per-key eye reveal icon (mask/unmask individual keys cleanly via secret_edit_scratch filter)
-            for (sk, sv) in &gui.inspector.decoded_secrets {
+            // T4-18 & BUG-P1-01: Per-key eye reveal icon + Binary (Base64) safe rendering
+            for sk in all_secret_keys {
+                let is_binary = gui.inspector.binary_secret_keys.contains(&sk);
+                let display_val = if is_binary || gui.inspector.secret_base64_mode {
+                    gui.inspector
+                        .raw_secret_base64
+                        .get(&sk)
+                        .cloned()
+                        .or_else(|| gui.inspector.decoded_secrets.get(&sk).cloned())
+                        .unwrap_or_default()
+                } else {
+                    gui.inspector
+                        .decoded_secrets
+                        .get(&sk)
+                        .cloned()
+                        .or_else(|| gui.inspector.raw_secret_base64.get(&sk).cloned())
+                        .unwrap_or_default()
+                };
                 let mask_token = format!("|hide:{sk}|");
                 let is_masked = gui.widgets.secret_edit_scratch.contains(&mask_token);
                 let toggle_token = mask_token.clone();
                 let copy_sk = sk.clone();
-                let copy_sv = sv.clone();
-                content = content.child(
-                    card_shell(theme).child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                text(sk.clone())
-                                    .font(theme.ty_mono_num)
-                                    .color(k.c.text_accent)
-                                    .w(120.0)
-                                    .truncate(),
-                            )
-                            .child(
-                                text(if is_masked {
-                                    "••••••••••••".to_owned()
+                let copy_sv = display_val.clone();
+                let mut key_hdr = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(sk.clone())
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_accent)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    );
+                if is_binary {
+                    key_hdr =
+                        key_hdr.child(status_pill("Binary (Base64)", theme.k8s.pending, theme));
+                }
+                key_hdr = key_hdr
+                    .child(spacer())
+                    .child(
+                        Button::new(if is_masked { "👁" } else { "🙈" })
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                                let buf = &mut s.gui_mut().widgets.secret_edit_scratch;
+                                if buf.contains(&toggle_token) {
+                                    *buf = buf.replace(&toggle_token, "");
                                 } else {
-                                    sv.clone()
-                                })
-                                .font(theme.ty_mono_code)
-                                .color(k.c.text_base)
-                                .wrap()
-                                .grow(1.0)
-                                .min_w(0.0),
-                            )
-                            .child(
-                                Button::new(if is_masked { "👁" } else { "🙈" })
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                        let buf = &mut s.gui_mut().widgets.secret_edit_scratch;
-                                        if buf.contains(&toggle_token) {
-                                            *buf = buf.replace(&toggle_token, "");
-                                        } else {
-                                            buf.push_str(&toggle_token);
-                                        }
-                                    })
-                                    .build(k)
-                                    .label(if is_masked {
-                                        tr(lang, "action.reveal_secret")
-                                    } else {
-                                        tr(lang, "action.hide_secret")
-                                    }),
-                            )
-                            .child(
-                                Button::new(tr(lang, "action.copy"))
-                                    .variant(ButtonVariant::Ghost)
-                                    .control_size(ControlSize::Small)
-                                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                        dispatch(
-                                            s,
-                                            tx,
-                                            GuiAction::CopyText {
-                                                label: copy_sk.clone(),
-                                                text: copy_sv.clone(),
-                                                sensitive: true,
-                                            },
-                                        );
-                                    })
-                                    .build(k),
-                            ),
+                                    buf.push_str(&toggle_token);
+                                }
+                            })
+                            .build(k)
+                            .label(if is_masked {
+                                tr(lang, "action.reveal_secret")
+                            } else {
+                                tr(lang, "action.hide_secret")
+                            }),
+                    )
+                    .child(
+                        Button::new(tr(lang, "action.copy"))
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: copy_sk.clone(),
+                                        text: copy_sv.clone(),
+                                        sensitive: true,
+                                    },
+                                );
+                            })
+                            .build(k),
+                    );
+                content = content.child(
+                    card_shell(theme).gap(5.0).child(key_hdr).child(
+                        text(if is_masked {
+                            "••••••••••••".to_owned()
+                        } else {
+                            display_val
+                        })
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
                     ),
                 );
             }
@@ -4569,25 +6801,61 @@ fn render_actions<S: GuiHost>(
         content = content.child(sa_card);
     }
 
-    // IngressClass Set Default (`F-05.1`)
+    // IngressClass Set Default (`F-05.1`, `BUG-P2-09`: reflect live class name & default annotation)
     if key.kind.kind == "IngressClass" {
+        let is_default = gui
+            .inspector
+            .raw_json
+            .as_ref()
+            .and_then(|v| {
+                v.pointer("/metadata/annotations/ingressclass.kubernetes.io~1is-default-class")
+            })
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
         content = content.child(
-            card_shell(theme).child(
-                Button::new(tr(lang, "action.set_default_ingress_class"))
-                    .variant(ButtonVariant::Submit)
-                    .control_size(ControlSize::Small)
-                    .disabled(write_disabled)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::RequestMutation(ConfirmActionKind::SetDefaultIngressClass {
-                                key: k_ing_def.clone(),
-                            }),
-                        );
-                    })
-                    .build(k),
-            ),
+            card_shell(theme)
+                .key("inspector-ingress-class-card")
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(chip_pill(&format!("class: {}", key.name), theme))
+                        .child(status_pill(
+                            if is_default {
+                                "Default IngressClass"
+                            } else {
+                                "Not Default"
+                            },
+                            if is_default {
+                                theme.k8s.running
+                            } else {
+                                theme.k8s.neutral
+                            },
+                            theme,
+                        )),
+                )
+                .child(
+                    Button::new(tr(lang, "action.set_default_ingress_class"))
+                        .variant(ButtonVariant::Submit)
+                        .control_size(ControlSize::Small)
+                        .disabled(write_disabled || is_default)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RequestMutation(
+                                    ConfirmActionKind::SetDefaultIngressClass {
+                                        key: k_ing_def.clone(),
+                                    },
+                                ),
+                            );
+                        })
+                        .build(k),
+                ),
         );
     }
 
@@ -5266,4 +7534,170 @@ fn extract_pvc_mount_paths(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{ClusterId, PolicyReportFinding, PolicyReportSummary, SecuritySeverity};
+
+    fn make_key(kind: &str, ns: Option<&str>, name: &str, uid: &str) -> ObjectKey {
+        ObjectKey {
+            cluster_id: ClusterId::new("c1"),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: kind.to_owned(),
+                plural: format!("{}s", kind.to_ascii_lowercase()),
+                namespaced: ns.is_some(),
+                short_names: Vec::new(),
+                category: ResourceCategory::Workloads,
+            },
+            namespace: ns.map(str::to_owned),
+            name: name.to_owned(),
+            uid: ResourceUid::new(uid.to_owned()),
+        }
+    }
+
+    #[test]
+    fn smart_contextual_tabs_have_zero_dead_end_tabs() {
+        let pod_tabs = visible_inspector_tabs("Pod");
+        assert_eq!(pod_tabs.len(), 5);
+        assert!(pod_tabs.contains(&InspectorTab::Files));
+        assert!(!pod_tabs.contains(&InspectorTab::Secrets));
+        assert!(!pod_tabs.contains(&InspectorTab::Form));
+
+        let sec_tabs = visible_inspector_tabs("Secret");
+        assert_eq!(sec_tabs.len(), 5);
+        assert!(sec_tabs.contains(&InspectorTab::Secrets));
+        assert!(!sec_tabs.contains(&InspectorTab::Files));
+
+        let deploy_tabs = visible_inspector_tabs("Deployment");
+        assert_eq!(deploy_tabs.len(), 4);
+        assert!(!deploy_tabs.contains(&InspectorTab::Secrets));
+        assert!(!deploy_tabs.contains(&InspectorTab::Files));
+        assert!(supports_structured_form("Deployment"));
+        assert!(!supports_structured_form("Pod"));
+    }
+
+    #[test]
+    fn tls_cert_matching_respects_kind_and_ingress_refs_bug_12() {
+        let secret_key = make_key("Secret", Some("prod"), "api-tls", "u-sec");
+        let svc_same_name = make_key("Service", Some("prod"), "api-tls", "u-svc");
+        let ingress_key = make_key("Ingress", Some("prod"), "api-ingress", "u-ing");
+        let certs = vec![
+            TlsCertInfo {
+                key: secret_key.clone(),
+                secret_key: "tls.crt".to_owned(),
+                subject: "CN=api.example.com".to_owned(),
+                issuer: "CN=LetsEncrypt".to_owned(),
+                status: TlsCertStatus::Valid,
+                days_remaining: Some(45),
+                ..Default::default()
+            },
+            TlsCertInfo {
+                key: secret_key.clone(),
+                secret_key: "ca.crt".to_owned(),
+                subject: "CN=InternalCA".to_owned(),
+                issuer: "CN=InternalCA".to_owned(),
+                status: TlsCertStatus::ExpiringSoon,
+                days_remaining: Some(7),
+                ..Default::default()
+            },
+        ];
+
+        // Multi-cert Secret returns ALL matching entries
+        assert_eq!(matching_tls_certs(&certs, &secret_key, None).len(), 2);
+        // Service sharing the same name/namespace must NOT match Secret certs
+        assert!(matching_tls_certs(&certs, &svc_same_name, None).is_empty());
+        // Ingress referencing `spec.tls[].secretName == "api-tls"` matches cleanly
+        let ing_json = serde_json::json!({
+            "spec": { "tls": [{ "secretName": "api-tls" }] }
+        });
+        assert_eq!(
+            matching_tls_certs(&certs, &ingress_key, Some(&ing_json)).len(),
+            2
+        );
+    }
+
+    #[test]
+    fn policy_report_findings_match_target_for_inspector_bug_16() {
+        let deploy_key = make_key("Deployment", Some("payments"), "checkout-api", "uid-1");
+        let other_key = make_key("Deployment", Some("payments"), "billing-api", "uid-2");
+        let summary = PolicyReportSummary {
+            cluster_id: ClusterId::new("c1"),
+            fail_count: 1,
+            warn_count: 1,
+            findings: vec![
+                PolicyReportFinding {
+                    policy: "require-run-as-nonroot".to_owned(),
+                    rule: "check-containers".to_owned(),
+                    source: "kyverno".to_owned(),
+                    severity: SecuritySeverity::High,
+                    result: PolicyReportResult::Fail,
+                    message: "runAsNonRoot must be true".to_owned(),
+                    target: Some(deploy_key.clone()),
+                    ..Default::default()
+                },
+                PolicyReportFinding {
+                    policy: "require-limits".to_owned(),
+                    rule: "memory-limit".to_owned(),
+                    source: "kyverno".to_owned(),
+                    severity: SecuritySeverity::Medium,
+                    result: PolicyReportResult::Warn,
+                    message: "memory limit unset".to_owned(),
+                    target: Some(other_key),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let found = matching_policy_findings(&summary, &deploy_key);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].policy, "require-run-as-nonroot");
+    }
+
+    #[test]
+    fn pod_container_details_extract_main_sidecar_and_init() {
+        let raw = serde_json::json!({
+            "spec": {
+                "initContainers": [
+                    { "name": "db-migrate", "image": "acme/migrate:1" },
+                    { "name": "envoy", "image": "envoyproxy/envoy:v1.31", "restartPolicy": "Always" }
+                ],
+                "containers": [
+                    {
+                        "name": "api",
+                        "image": "ghcr.io/acme/api:v2",
+                        "ports": [{ "containerPort": 8080, "name": "http" }],
+                        "livenessProbe": { "httpGet": { "path": "/healthz", "port": 8080 } },
+                        "resources": {
+                            "requests": { "cpu": "100m", "memory": "128Mi" },
+                            "limits": { "cpu": "500m", "memory": "512Mi" }
+                        }
+                    }
+                ]
+            },
+            "status": {
+                "containerStatuses": [
+                    { "name": "api", "ready": true, "restartCount": 2, "state": { "running": {} } }
+                ],
+                "initContainerStatuses": [
+                    { "name": "db-migrate", "ready": true, "restartCount": 0, "state": { "terminated": { "reason": "Completed", "exitCode": 0 } } },
+                    { "name": "envoy", "ready": true, "restartCount": 0, "state": { "running": {} } }
+                ]
+            }
+        });
+        let details = extract_pod_container_details(Some(&raw));
+        assert_eq!(details.len(), 3);
+        assert_eq!(details[0].name, "api");
+        assert_eq!(details[0].role, "main");
+        assert!(details[0].ready);
+        assert_eq!(details[0].restarts, 2);
+        assert_eq!(details[0].ports, vec!["8080/TCP (http)"]);
+        assert_eq!(details[1].name, "db-migrate");
+        assert_eq!(details[1].role, "init");
+        assert_eq!(details[2].name, "envoy");
+        assert_eq!(details[2].role, "sidecar");
+    }
 }

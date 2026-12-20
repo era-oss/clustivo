@@ -34,12 +34,23 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         }
     }
 
+    let connected_count = gui
+        .cluster_order
+        .iter()
+        .filter(|cid| {
+            gui.clusters.get(*cid).is_some_and(|cs| {
+                matches!(cs.entry.connection_state, ClusterConnectionState::Connected)
+            })
+        })
+        .count();
+
     let trailing = row()
         .gap(6.0)
         .flex_wrap()
         .shrink()
         .min_w(0.0)
         .center_y()
+        .child(status_pill(tr(lang, "shell.all_clusters"), k.c.info, theme))
         .child(
             Button::new(tr(lang, "nav.fleet"))
                 .variant(ButtonVariant::Outline)
@@ -63,7 +74,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let header = view_header(
         tr(lang, "nav.catalog"),
         &format!(
-            "{} clusters • {} local • {} projects",
+            "{}  •  {connected_count}/{} connected  •  {} local  •  {} projects",
+            tr(lang, "shell.all_clusters"),
             gui.cluster_order.len(),
             gui.local_dev_clusters.len(),
             gui.app_projects.len()
@@ -286,9 +298,11 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ButtonVariant::Outline
                 })
                 .control_size(ControlSize::Small)
+                .help(tr(lang, "nav.cluster_overview"))
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    // Global -> Cluster Scope transition: enters Cluster Overview (`ActiveView::Pulse`)
+                    // or that cluster's remembered view via `SelectCluster`.
                     dispatch(s, tx, GuiAction::SelectCluster(cid_open.clone()));
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
                 })
                 .build(k),
             );

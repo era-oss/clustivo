@@ -82,6 +82,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let prod_cluster_name = active_cluster
         .map(|cid| gui.cluster_display_name(cid))
         .unwrap_or_default();
+    let prod_cluster_id = active_cluster
+        .map(|cid| cid.as_str().to_owned())
+        .unwrap_or_default();
 
     let protected_count = report
         .entries
@@ -220,12 +223,17 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     }
 
-    // 4. Mandatory backup-before-delete confirmation bar when rows are selected
+    // 4. Mandatory backup-before-delete confirmation bar when rows are selected (`BUG-12`)
     if selected_count > 0 {
         let typed = gui.widgets.confirm_input_edit.text.trim().to_owned();
-        let prod_confirmed = !is_prod || (!typed.is_empty() && typed == prod_cluster_name);
+        // Match SafetyGuard's accepted cluster identifiers (display name or canonical cluster_id)
+        // so Production orphan deletion never deadlocks when catalog display_name differs from cluster_id.
+        let prod_confirmed = !is_prod
+            || (!typed.is_empty()
+                && (typed == prod_cluster_name
+                    || (!prod_cluster_id.is_empty() && typed == prod_cluster_id)));
         let can_delete = !is_ro && prod_confirmed;
-        let confirm_arg = if is_prod { Some(typed) } else { None };
+        let confirm_arg = if is_prod { Some(typed.clone()) } else { None };
 
         let mut confirm_col = col().w_full().min_w(0.0).gap(8.0).child(
             row()
@@ -251,6 +259,9 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .control_size(ControlSize::Small)
                         .disabled(!can_delete)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if is_prod {
+                                s.gui_mut().widgets.confirm_input_edit = rune::TextEdit::new("");
+                            }
                             dispatch(
                                 s,
                                 tx,
@@ -265,6 +276,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
 
         if is_prod {
+            let prompt_target =
+                if !prod_cluster_id.is_empty() && prod_cluster_id != prod_cluster_name {
+                    format!("`{prod_cluster_name}` (or `{prod_cluster_id}`)")
+                } else {
+                    format!("`{prod_cluster_name}`")
+                };
             confirm_col = confirm_col.child(
                 row()
                     .w_full()
@@ -273,9 +290,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     .flex_wrap()
                     .shrink()
                     .center_y()
+                    .child(status_pill(
+                        tr(lang, "shell.prod_badge"),
+                        theme.k8s.prod_lock,
+                        theme,
+                    ))
                     .child(
                         text(format!(
-                            "{}: `{prod_cluster_name}`",
+                            "{}: {prompt_target}",
                             tr(lang, "orphans.confirm_prod_title")
                         ))
                         .font(k.ty.small_medium)

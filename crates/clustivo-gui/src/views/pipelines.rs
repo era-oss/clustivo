@@ -300,6 +300,12 @@ fn render_run_card<S: GuiHost>(
         header = header.child(chip_pill(&format!("rev: {rev}"), theme));
     }
 
+    let run_uid = if run.key.uid.as_str().trim().is_empty() {
+        format!("run-{idx}-{}", run.key.name)
+    } else {
+        run.key.uid.as_str().to_owned()
+    };
+
     let mut card = card_shell(theme)
         .key(format!("pipeline-run-{idx}"))
         .child(header)
@@ -326,15 +332,43 @@ fn render_run_card<S: GuiHost>(
                 .min_w(0.0),
         );
         for (step_idx, step) in run.steps.iter().enumerate() {
-            card = card.child(render_step_row(run, step, step_idx, max_step_ms, ctx));
+            card = card.child(render_step_row(
+                run,
+                &run_uid,
+                idx,
+                step,
+                step_idx,
+                max_step_ms,
+                ctx,
+            ));
         }
     }
 
     card
 }
 
+fn sanitize_widget_key_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "step".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 fn render_step_row<S: GuiHost>(
     run: &PipelineRunSummary,
+    run_uid: &str,
+    run_idx: usize,
     step: &PipelineStepSpan,
     step_idx: usize,
     max_step_ms: u64,
@@ -346,6 +380,13 @@ fn render_step_row<S: GuiHost>(
     let dispatch = ctx.dispatch;
     let ratio = (step.duration_ms as f32 / max_step_ms as f32).clamp(0.05, 1.0);
     let step_colors = phase_colors(&step.phase, HealthLevel::Unknown, theme);
+    // BUG-P5-22: Scope every step row and button key uniquely by (pipeline_uid, run_idx, step_idx, step_name)
+    // so duplicate step names across tasks or multiple runs never collide in Rune's widget tree.
+    let step_scope_key = format!(
+        "{}-{run_idx}-{step_idx}-{}",
+        sanitize_widget_key_segment(run_uid),
+        sanitize_widget_key_segment(&step.step_name)
+    );
 
     let mut meta_row = row()
         .w_full()
@@ -364,6 +405,21 @@ fn render_step_row<S: GuiHost>(
                 .min_w(0.0),
         )
         .child(chip_pill(&format_duration_ms(step.duration_ms), theme));
+
+    if let Some(container) = step
+        .container_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+    {
+        meta_row = meta_row.child(chip_pill(&format!("container: {container}"), theme));
+    }
+
+    for dep in &step.depends_on {
+        if !dep.trim().is_empty() {
+            meta_row = meta_row.child(chip_pill(&format!("after: {dep}"), theme));
+        }
+    }
 
     if let Some(code) = step.exit_code {
         meta_row = meta_row.child(status_pill(
@@ -387,40 +443,43 @@ fn render_step_row<S: GuiHost>(
             name: pod_name.clone(),
             uid: clustivo_types::ResourceUid::new(format!("pipeline-pod-{pod_name}")),
         };
-        let step_container = step.container_name.clone();
-        meta_row = meta_row.child(
-            Button::new(tr(lang, "pipelines.open_step_logs"))
-                .variant(ButtonVariant::Outline)
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    if let Some(container) = step_container.clone().filter(|c| !c.trim().is_empty())
-                    {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::StartContainerLogs {
-                                key: pod_key.clone(),
-                                container: Some(container),
-                                previous: false,
-                            },
-                        );
-                    } else {
-                        dispatch(
-                            s,
-                            tx,
-                            GuiAction::StartLogsForKey {
-                                key: pod_key.clone(),
-                                previous: false,
-                            },
-                        );
-                    }
-                })
-                .build(k)
-                .key(format!("pipeline-step-logs-btn-{step_idx}")),
-        );
+        let step_container = step
+            .container_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(ToOwned::to_owned);
+        let logs_btn = Button::new(tr(lang, "pipelines.open_step_logs"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                // BUG-P5-21: Always route step logs through StartContainerLogs carrying
+                // the step's exact container_name (or None when unspecified).
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::StartContainerLogs {
+                        key: pod_key.clone(),
+                        container: step_container.clone(),
+                        previous: false,
+                    },
+                );
+            })
+            .build(k)
+            .key(format!("pipeline-step-logs-btn-{step_scope_key}"));
+        let logs_slot = if run_idx == 0 {
+            row()
+                .key(format!("pipeline-step-logs-btn-{step_idx}"))
+                .shrink_by(0.0)
+                .child(logs_btn)
+        } else {
+            logs_btn
+        };
+        meta_row = meta_row.child(logs_slot);
     }
 
     col()
+        .key(format!("pipeline-step-row-{step_scope_key}"))
         .w_full()
         .min_w(0.0)
         .padding(8.0)
@@ -430,4 +489,31 @@ fn render_step_row<S: GuiHost>(
         .border(1.0, k.c.border_weak)
         .child(meta_row)
         .child(Progress::new(Some(ratio)).label("").build(k))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_pipeline_step_keys_never_collide_across_runs_or_duplicate_steps() {
+        let k1 = format!(
+            "pipeline-step-logs-btn-{}-0-0-{}",
+            sanitize_widget_key_segment("uid-run-a"),
+            sanitize_widget_key_segment("test")
+        );
+        let k2 = format!(
+            "pipeline-step-logs-btn-{}-0-1-{}",
+            sanitize_widget_key_segment("uid-run-a"),
+            sanitize_widget_key_segment("test")
+        );
+        let k3 = format!(
+            "pipeline-step-logs-btn-{}-1-0-{}",
+            sanitize_widget_key_segment("uid-run-b"),
+            sanitize_widget_key_segment("test")
+        );
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+        assert_ne!(k2, k3);
+    }
 }

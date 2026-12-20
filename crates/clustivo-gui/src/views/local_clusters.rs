@@ -6,7 +6,7 @@
 
 use clustivo_i18n::tr;
 use clustivo_types::{
-    CapiClusterSummary, HealthLevel, LocalClusterActionKind, LocalClusterActionSpec,
+    CapiClusterSummary, HealthLevel, Language, LocalClusterActionKind, LocalClusterActionSpec,
     LocalClusterProvider, LocalClusterProviderStatus,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
@@ -260,15 +260,30 @@ fn render_provider_card<S: GuiHost>(
     let name_base = target_name.to_owned();
     let confirm_opt = delete_confirmed.then(|| typed_confirm.to_owned());
     let is_vcluster = provider == LocalClusterProvider::VCluster;
-    // DR-02: Bind VCluster actions to the active host cluster and block mutations when no
-    // active cluster is selected or the active host cluster is Read-Only.
+    // DR-02 & BUG-P5-16: Bind VCluster actions to the active host cluster, block mutations when
+    // no active cluster is selected or the active host cluster is Read-Only, and honor SafetyGuard
+    // Production typed-confirmation parity on Create / Start / Stop / Reset / Delete!
     let vcluster_host_cluster_id = is_vcluster
         .then(|| ctx.gui.active_cluster.clone())
         .flatten();
-    let vcluster_blocked = is_vcluster
-        && (vcluster_host_cluster_id.is_none()
-            || ctx.gui.is_read_only(ctx.gui.active_cluster.as_ref()));
+    let vcluster_host_is_ro = is_vcluster && ctx.gui.is_read_only(ctx.gui.active_cluster.as_ref());
+    let vcluster_host_is_prod = is_vcluster
+        && vcluster_host_cluster_id.is_some()
+        && ctx.gui.is_production(ctx.gui.active_cluster.as_ref());
+    let vcluster_host_label = vcluster_host_cluster_id
+        .as_ref()
+        .map(|cid| ctx.gui.cluster_display_name(cid))
+        .unwrap_or_default();
+    let vcluster_blocked =
+        is_vcluster && (vcluster_host_cluster_id.is_none() || vcluster_host_is_ro);
+    let vcluster_prod_needs_confirm = vcluster_host_is_prod && !delete_confirmed;
     let mutate_disabled = !p.available || vcluster_blocked;
+    let vcluster_lifecycle_disabled = mutate_disabled || vcluster_prod_needs_confirm;
+    let lifecycle_confirm = if vcluster_host_is_prod {
+        confirm_opt.clone()
+    } else {
+        None
+    };
 
     let mk_action = |kind: LocalClusterActionKind, conf: Option<String>| LocalClusterActionSpec {
         provider,
@@ -308,6 +323,23 @@ fn render_provider_card<S: GuiHost>(
                 .min_w(0.0),
         );
 
+    if is_vcluster && !vcluster_host_label.is_empty() {
+        header = header.child(chip_pill(&format!("Host: {vcluster_host_label}"), theme));
+    }
+    if vcluster_host_is_prod {
+        header = header.child(status_pill(
+            tr(lang, "shell.prod_badge"),
+            theme.k8s.prod_lock,
+            theme,
+        ));
+    }
+    if vcluster_host_is_ro {
+        header = header.child(status_pill(
+            tr(lang, "shell.read_only_badge"),
+            theme.k8s.failed,
+            theme,
+        ));
+    }
     if let Some(ver) = &p.version {
         header = header.child(chip_pill(ver, theme));
     }
@@ -318,9 +350,9 @@ fn render_provider_card<S: GuiHost>(
         ));
     }
 
-    let create_spec = mk_action(LocalClusterActionKind::Create, None);
-    let start_spec = mk_action(LocalClusterActionKind::Start, None);
-    let stop_spec = mk_action(LocalClusterActionKind::Stop, None);
+    let create_spec = mk_action(LocalClusterActionKind::Create, lifecycle_confirm.clone());
+    let start_spec = mk_action(LocalClusterActionKind::Start, lifecycle_confirm.clone());
+    let stop_spec = mk_action(LocalClusterActionKind::Stop, lifecycle_confirm);
     let reset_spec = mk_action(LocalClusterActionKind::Reset, confirm_opt.clone());
     let delete_spec = mk_action(LocalClusterActionKind::Delete, confirm_opt);
     let import_spec = mk_action(LocalClusterActionKind::ImportKubeconfig, None);
@@ -336,31 +368,34 @@ fn render_provider_card<S: GuiHost>(
             Button::new(tr(lang, "local_clusters.create"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
-                .disabled(mutate_disabled)
+                .disabled(vcluster_lifecycle_disabled)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(create_spec.clone()));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("local-provider-{idx}-create-btn")),
         )
         .child(
             Button::new(tr(lang, "local_clusters.start"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(mutate_disabled)
+                .disabled(vcluster_lifecycle_disabled)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(start_spec.clone()));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("local-provider-{idx}-start-btn")),
         )
         .child(
             Button::new(tr(lang, "local_clusters.stop"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
-                .disabled(mutate_disabled)
+                .disabled(vcluster_lifecycle_disabled)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(stop_spec.clone()));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("local-provider-{idx}-stop-btn")),
         )
         .child(
             Button::new(tr(lang, "local_clusters.import_kubeconfig"))
@@ -370,7 +405,8 @@ fn render_provider_card<S: GuiHost>(
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(import_spec.clone()));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("local-provider-{idx}-import-btn")),
         )
         .child(spacer())
         .child(
@@ -381,7 +417,8 @@ fn render_provider_card<S: GuiHost>(
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(reset_spec.clone()));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("local-provider-{idx}-reset-btn")),
         )
         .child(
             Button::new(tr(lang, "local_clusters.delete"))
@@ -391,7 +428,8 @@ fn render_provider_card<S: GuiHost>(
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::RunLocalClusterAction(delete_spec.clone()));
                 })
-                .build(k),
+                .build(k)
+                .key(format!("local-provider-{idx}-delete-btn")),
         );
 
     let mut card = col()
@@ -402,17 +440,88 @@ fn render_provider_card<S: GuiHost>(
         .gap(6.0)
         .radius(6.0)
         .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak)
+        .border(
+            if vcluster_host_is_prod { 1.5 } else { 1.0 },
+            if vcluster_host_is_prod {
+                theme.k8s.prod_lock.border
+            } else {
+                k.c.border_weak
+            },
+        )
         .child(header)
         .child(actions_row);
     if vcluster_blocked {
         card = card.child(
-            text(tr(lang, "local_clusters.vcluster_host_hint"))
-                .font(k.ty.small)
-                .color(theme.k8s.failed.fg)
-                .wrap()
+            text(if vcluster_host_is_ro {
+                format!(
+                    "{} — {}",
+                    tr(lang, "safety.read_only_blocked"),
+                    tr(lang, "local_clusters.vcluster_host_hint")
+                )
+            } else {
+                tr(lang, "local_clusters.vcluster_host_hint").to_owned()
+            })
+            .font(k.ty.small)
+            .color(theme.k8s.failed.fg)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    } else if vcluster_host_is_prod {
+        let prod_msg = if delete_confirmed {
+            if lang == Language::Vi {
+                format!(
+                    "Đã xác nhận SafetyGuard cho cụm Sản xuất `{vcluster_host_label}` (tên vcluster: `{target_name}`)."
+                )
+            } else {
+                format!(
+                    "SafetyGuard confirmed for Production host `{vcluster_host_label}` (vcluster: `{target_name}`)."
+                )
+            }
+        } else if lang == Language::Vi {
+            format!(
+                "Cảnh báo Sản xuất: cụm chủ `{vcluster_host_label}` là Production. Nhập chính xác `{target_name}` vào ô xác nhận phía trên để mở khóa Tạo/Chạy/Dừng/Đặt Lại/Xóa vcluster."
+            )
+        } else {
+            format!(
+                "Production Host Guardrail: `{vcluster_host_label}` is a Production cluster. Type `{target_name}` in the confirmation input above to unlock vcluster Create/Start/Stop/Reset/Delete."
+            )
+        };
+        card = card.child(
+            row()
                 .w_full()
-                .min_w(0.0),
+                .min_w(0.0)
+                .padding(8.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .radius(6.0)
+                .fill(if delete_confirmed {
+                    theme.k8s.running.bg
+                } else {
+                    theme.k8s.prod_lock.bg
+                })
+                .border(
+                    1.0,
+                    if delete_confirmed {
+                        theme.k8s.running.border
+                    } else {
+                        theme.k8s.prod_lock.border
+                    },
+                )
+                .child(
+                    text(prod_msg)
+                        .font(k.ty.small)
+                        .color(if delete_confirmed {
+                            theme.k8s.running.fg
+                        } else {
+                            theme.k8s.prod_lock.fg
+                        })
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                ),
         );
     }
     card

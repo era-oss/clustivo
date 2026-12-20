@@ -422,43 +422,57 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
 
     // Legend & metrics strip
-    content = content.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(chip_pill(&format!("{} nodes", graph.nodes.len()), theme))
-            .child(chip_pill(&format!("{} edges", graph.edges.len()), theme))
-            .child(chip_pill(&format!("{} groups", graph.groups.len()), theme))
-            .child(edge_legend_chip(
-                "Owner",
-                edge_color(TopologyRelationKind::Owner, theme),
+    let mut legend_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(&format!("{} nodes", graph.nodes.len()), theme))
+        .child(chip_pill(&format!("{} edges", graph.edges.len()), theme))
+        .child(chip_pill(&format!("{} groups", graph.groups.len()), theme))
+        .child(edge_legend_chip(
+            "Owner",
+            edge_color(TopologyRelationKind::Owner, theme),
+            theme,
+        ))
+        .child(edge_legend_chip(
+            "Route",
+            edge_color(TopologyRelationKind::Route, theme),
+            theme,
+        ))
+        .child(edge_legend_chip(
+            "Selector",
+            edge_color(TopologyRelationKind::Selector, theme),
+            theme,
+        ))
+        .child(edge_legend_chip(
+            "Mount",
+            edge_color(TopologyRelationKind::Mount, theme),
+            theme,
+        ))
+        .child(edge_legend_chip(
+            "Bridged",
+            edge_color(TopologyRelationKind::Bridged, theme),
+            theme,
+        ));
+    if gui.topology_blast_radius {
+        let anchor_id = gui
+            .topology_selected_node_id
+            .as_deref()
+            .or_else(|| graph.nodes.first().map(|n| n.id.as_str()));
+        if let Some(anchor) = anchor_id {
+            let impacted = compute_blast_radius_nodes(graph, anchor);
+            let downstream_count = impacted.len().saturating_sub(1);
+            legend_row = legend_row.child(status_pill(
+                &format!("Blast Radius: {downstream_count} downstream"),
+                theme.k8s.failed,
                 theme,
-            ))
-            .child(edge_legend_chip(
-                "Route",
-                edge_color(TopologyRelationKind::Route, theme),
-                theme,
-            ))
-            .child(edge_legend_chip(
-                "Selector",
-                edge_color(TopologyRelationKind::Selector, theme),
-                theme,
-            ))
-            .child(edge_legend_chip(
-                "Mount",
-                edge_color(TopologyRelationKind::Mount, theme),
-                theme,
-            ))
-            .child(edge_legend_chip(
-                "Bridged",
-                edge_color(TopologyRelationKind::Bridged, theme),
-                theme,
-            )),
-    );
+            ));
+        }
+    }
+    content = content.child(legend_row);
 
     // Build GPU ZoomPan Canvas with group frames, directional edges + arrows, and interactive node cards
     let canvas_el = build_topology_canvas(graph, ctx);
@@ -537,21 +551,26 @@ fn build_topology_canvas<S: GuiHost>(graph: &TopologyGraph, ctx: &ViewRenderCtx<
         .and_then(|c| c.runtime_security.as_ref())
         .map_or(&[][..], |r| r.alerts.as_slice());
 
-    // T4-33: Compute upstream + downstream blast radius set from selected node (or pre-flagged nodes)
+    // BUG-02: Compute directed downstream blast radius strictly from selected anchor
+    // (avoiding stale pre-flagged nodes from a previous selection when an anchor is active).
     let blast_set: Option<BTreeSet<String>> = if gui.topology_blast_radius {
-        let mut impacted: BTreeSet<String> = graph
-            .nodes
-            .iter()
-            .filter(|n| n.in_blast_radius)
-            .map(|n| n.id.clone())
-            .collect();
-        if let Some(anchor) = gui.topology_selected_node_id.as_deref() {
-            impacted.extend(compute_blast_radius_nodes(graph, anchor));
-        } else if impacted.is_empty()
-            && let Some(first) = graph.nodes.first()
-        {
-            impacted.extend(compute_blast_radius_nodes(graph, &first.id));
-        }
+        let impacted = if let Some(anchor) = gui.topology_selected_node_id.as_deref() {
+            compute_blast_radius_nodes(graph, anchor)
+        } else {
+            let preflagged: BTreeSet<String> = graph
+                .nodes
+                .iter()
+                .filter(|n| n.in_blast_radius)
+                .map(|n| n.id.clone())
+                .collect();
+            if !preflagged.is_empty() {
+                preflagged
+            } else if let Some(first) = graph.nodes.first() {
+                compute_blast_radius_nodes(graph, &first.id)
+            } else {
+                BTreeSet::new()
+            }
+        };
         Some(impacted)
     } else {
         None
@@ -1315,7 +1334,27 @@ fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             theme,
         ));
     } else {
-        for (idx, fl) in batch.flows.iter().take(200).enumerate() {
+        let recent_flows = recent_hubble_flows(&batch.flows, 200);
+        flows_col = flows_col.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(
+                    &format!(
+                        "Showing newest {} of {} flows",
+                        recent_flows.len(),
+                        batch.flows.len()
+                    ),
+                    theme,
+                )),
+        );
+        // BUG-P5-09: Render Hubble live flow table newest-first (`.iter().rev().take(200)`)
+        // so live flows never freeze on the oldest 200 ring-buffer entries.
+        for (idx, fl) in recent_flows.into_iter().enumerate() {
             let (v_label, v_colors) = match fl.verdict {
                 HubbleVerdict::Forwarded => {
                     (tr(lang, "hubble.verdict_forwarded"), theme.k8s.running)
@@ -1325,39 +1364,38 @@ fn render_hubble_l7_inspector<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 HubbleVerdict::Error => ("Error", theme.k8s.failed),
                 HubbleVerdict::Unknown => ("Unknown", theme.k8s.neutral),
             };
+            let mut hdr_row = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(chip_pill(&format_utc_hms(fl.timestamp_epoch_ms), theme))
+                .child(status_pill(v_label, v_colors, theme))
+                .child(chip_pill(&format!("{:?}", fl.protocol), theme))
+                .child(
+                    text(format!(
+                        "{}/{} → {}/{}:{}",
+                        fl.source_namespace,
+                        fl.source_pod,
+                        fl.dest_namespace,
+                        fl.dest_pod,
+                        fl.dest_port
+                    ))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(spacer());
+            if let Some(lat) = fl.latency_ms {
+                hdr_row = hdr_row.child(chip_pill(&format!("{lat:.1}ms"), theme));
+            }
             let mut row_card = card_shell(theme)
                 .key(format!("hubble-flow-row-{idx}"))
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .child(chip_pill(&format_utc_hms(fl.timestamp_epoch_ms), theme))
-                        .child(status_pill(v_label, v_colors, theme))
-                        .child(chip_pill(&format!("{:?}", fl.protocol), theme))
-                        .child(
-                            text(format!(
-                                "{}/{} → {}/{}:{}",
-                                fl.source_namespace,
-                                fl.source_pod,
-                                fl.dest_namespace,
-                                fl.dest_pod,
-                                fl.dest_port
-                            ))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_base)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                        )
-                        .child(spacer()),
-                );
-            if let Some(lat) = fl.latency_ms {
-                row_card = row_card.child(chip_pill(&format!("{lat:.1}ms"), theme));
-            }
+                .child(hdr_row);
             if let Some(summary) = &fl.l7_summary {
                 row_card = row_card.child(
                     text(summary.clone())
@@ -2077,4 +2115,109 @@ fn render_node_topology_card<S: GuiHost>(
                 )
                 .child(pod_squares),
         )
+}
+
+/// Returns up to `limit` newest Hubble flow records in reverse chronological order (`BUG-P5-09`).
+#[must_use]
+fn recent_hubble_flows(
+    flows: &[clustivo_types::HubbleFlowRecord],
+    limit: usize,
+) -> Vec<&clustivo_types::HubbleFlowRecord> {
+    flows.iter().rev().take(limit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{
+        ClusterId, HubbleFlowRecord, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid,
+        TopologyEdge, TopologyNode,
+    };
+
+    fn dummy_node(id: &str) -> TopologyNode {
+        TopologyNode {
+            id: id.to_owned(),
+            key: ObjectKey {
+                cluster_id: ClusterId::new("c1"),
+                kind: ResourceKindRef {
+                    group: String::new(),
+                    version: "v1".to_owned(),
+                    kind: "Pod".to_owned(),
+                    plural: "pods".to_owned(),
+                    namespaced: true,
+                    short_names: Vec::new(),
+                    category: ResourceCategory::Workloads,
+                },
+                namespace: Some("default".to_owned()),
+                name: id.to_owned(),
+                uid: ResourceUid::new(format!("uid-{id}")),
+            },
+            health: HealthLevel::Healthy,
+            x: 0.0,
+            y: 0.0,
+            w: 180.0,
+            h: 64.0,
+            badges: Vec::new(),
+            in_blast_radius: false,
+            group_id: None,
+        }
+    }
+
+    #[test]
+    fn hubble_flows_render_newest_200_first_bug_p5_09() {
+        let flows: Vec<HubbleFlowRecord> = (0..260_i64)
+            .map(|i| HubbleFlowRecord {
+                timestamp_epoch_ms: 1_700_000_000_000 + i * 1_000,
+                source_pod: format!("pod-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let visible = recent_hubble_flows(&flows, 200);
+        assert_eq!(visible.len(), 200);
+        assert_eq!(visible[0].source_pod, "pod-259");
+        assert_eq!(visible[199].source_pod, "pod-60");
+    }
+
+    #[test]
+    fn blast_radius_follows_directed_downstream_only_bug_02() {
+        let graph = TopologyGraph {
+            cluster_id: ClusterId::new("c1"),
+            nodes: vec![
+                dummy_node("deploy"),
+                dummy_node("rs"),
+                dummy_node("pod"),
+                dummy_node("unrelated-upstream"),
+            ],
+            edges: vec![
+                TopologyEdge {
+                    from: "deploy".to_owned(),
+                    to: "rs".to_owned(),
+                    relation: TopologyRelationKind::Owner,
+                    label: None,
+                },
+                TopologyEdge {
+                    from: "rs".to_owned(),
+                    to: "pod".to_owned(),
+                    relation: TopologyRelationKind::Owner,
+                    label: None,
+                },
+                TopologyEdge {
+                    from: "unrelated-upstream".to_owned(),
+                    to: "deploy".to_owned(),
+                    relation: TopologyRelationKind::Owner,
+                    label: None,
+                },
+            ],
+            groups: Vec::new(),
+            ..Default::default()
+        };
+        let impacted = compute_blast_radius_nodes(&graph, "rs");
+        assert!(impacted.contains("rs"));
+        assert!(impacted.contains("pod"));
+        assert!(
+            !impacted.contains("deploy"),
+            "Owner upstream parent must not be included in downstream blast radius"
+        );
+        assert!(!impacted.contains("unrelated-upstream"));
+    }
 }

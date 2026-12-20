@@ -1,11 +1,14 @@
 //! Tabbed Settings Workbench (`F-01.9`, `F-01.10`, `F-02.4`, `F-07.4`, `F-10.4`, `F-14.2`,
 //! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
+use std::sync::{Mutex, OnceLock};
+
 use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
     AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat, Language,
     NetworkProfile, NetworkTransport, RedactedSecret, SidebarPersona, SshConfigHostSource,
-    ThemeKind, UpdateChannel, UpdateState, WasmExtensionInstallSpec, WasmHostDispatchRequest,
+    ThemeKind, UpdateChannel, UpdateStage, UpdateState, WasmExtensionInstallSpec,
+    WasmHostDispatchRequest,
 };
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, Switch, TextInput};
@@ -15,6 +18,59 @@ use crate::state::{ActiveView, GuiAction, SettingsSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row, status_pill, view_header,
 };
+
+fn alias_scope_cluster_store() -> &'static Mutex<bool> {
+    static STORE: OnceLock<Mutex<bool>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(false))
+}
+
+fn is_alias_scope_cluster() -> bool {
+    alias_scope_cluster_store()
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(false)
+}
+
+fn set_alias_scope_cluster(per_cluster: bool) {
+    if let Ok(mut guard) = alias_scope_cluster_store().lock() {
+        *guard = per_cluster;
+    }
+}
+
+/// Allocates the next unused local SOCKS5 port (`>= 1080`) across existing SSH bastion
+/// [`NetworkProfile`] entries so simultaneous SSH bastions never collide on port `1080` (`BUG-P1-03`).
+fn allocate_unique_ssh_socks_port(profiles: &[NetworkProfile]) -> u16 {
+    let mut port: u16 = 1080;
+    loop {
+        let used = profiles.iter().any(|p| {
+            matches!(
+                p.transport,
+                NetworkTransport::SshBastion {
+                    dynamic_socks_port,
+                    ..
+                } if dynamic_socks_port == port
+            )
+        });
+        if !used || port == u16::MAX {
+            return port;
+        }
+        port = port.saturating_add(1);
+    }
+}
+
+/// Resolves whether an SSH bastion profile should pass `-F <path>` (`BUG-P1-03`).
+///
+/// Hosts discovered from `~/.ssh/config` or `Include`d files under it MUST omit `-F` so OpenSSH
+/// reads `~/.ssh/config` with all global `Host *` and `ProxyJump` target aliases intact.
+fn resolve_ssh_config_override(source: SshConfigHostSource, source_path: &str) -> Option<String> {
+    match source {
+        SshConfigHostSource::UserSshConfig | SshConfigHostSource::IncludedConfig => None,
+        SshConfigHostSource::VsCodeRemoteSsh | SshConfigHostSource::Coder => {
+            let trimmed = source_path.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+    }
+}
 
 fn cloud_provider_label(provider: CloudProviderKind, lang: Language) -> &'static str {
     match provider {
@@ -666,6 +722,13 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     if let Some(url) = &ws.listen_url {
         web_card = web_card.child(kv_row("URL", url, theme));
     }
+    if ws.running {
+        web_card = web_card.child(kv_row(
+            "Bearer Auth",
+            "•••••••••••• (ephemeral OS-CSPRNG token, copy on demand)",
+            theme,
+        ));
+    }
     if let Some(err) = &ws.last_error {
         web_card = web_card.child(
             text(err.clone())
@@ -737,47 +800,70 @@ fn render_general<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
         );
     }
-    web_card = web_card.child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(
-                Button::new(if ws.running {
-                    tr(lang, "web_server.stop_btn")
+    let mut web_actions = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            Button::new(if ws.running {
+                tr(lang, "web_server.stop_btn")
+            } else {
+                tr(lang, "web_server.start_btn")
+            })
+            .variant(if ws.running {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                if s.gui().web_server_state.running {
+                    dispatch(s, tx, GuiAction::StopWebServer);
                 } else {
-                    tr(lang, "web_server.start_btn")
-                })
-                .variant(if ws.running {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Submit
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    if s.gui().web_server_state.running {
-                        dispatch(s, tx, GuiAction::StopWebServer);
-                    } else {
-                        let cfg = s.gui().config.web_server.clone();
-                        dispatch(s, tx, GuiAction::StartWebServer(cfg));
-                    }
-                })
-                .build(k)
-                .key("settings-web-server-toggle-btn"),
-            )
-            .child(
-                Button::new(tr(lang, "shell.refresh"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::GetWebServerStatus);
-                    })
-                    .build(k),
-            ),
+                    let cfg = s.gui().config.web_server.clone();
+                    dispatch(s, tx, GuiAction::StartWebServer(cfg));
+                }
+            })
+            .build(k)
+            .key("settings-web-server-toggle-btn"),
+        );
+    if ws.running {
+        // BUG-P5-05: Copy live ephemeral Bearer token directly into auto-clearing clipboard.
+        web_actions = web_actions.child(
+            Button::new(if lang == Language::Vi {
+                "Sao Chép Bearer Token"
+            } else {
+                "Copy Bearer Token"
+            })
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::CopyEphemeralAuthToken {
+                        service: "web".to_owned(),
+                        as_mcp_json: false,
+                    },
+                );
+            })
+            .build(k)
+            .key("settings-web-copy-token-btn"),
+        );
+    }
+    web_actions = web_actions.child(
+        Button::new(tr(lang, "shell.refresh"))
+            .variant(ButtonVariant::Outline)
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::GetWebServerStatus);
+            })
+            .build(k),
     );
+    web_card = web_card.child(web_actions);
 
     // F-20.8 Saved Workspaces Manager Card
     let mut workspaces_card = card_shell(theme)
@@ -1190,6 +1276,8 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let mut proxy_list = col().w_full().min_w(0.0).gap(6.0);
     for (idx, p) in gui.config.network_profiles.iter().enumerate() {
+        let mut ssh_config_chip: Option<String> = None;
+        let is_ssh_bastion = matches!(p.transport, NetworkTransport::SshBastion { .. });
         let transport_label = match &p.transport {
             NetworkTransport::Direct => tr(lang, "network.direct").to_owned(),
             NetworkTransport::HttpProxy { url, username } => format!(
@@ -1210,12 +1298,22 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             ),
             NetworkTransport::SshBastion {
                 host_alias,
+                ssh_config_path,
                 dynamic_socks_port,
-                ..
-            } => format!(
-                "{} {host_alias} (:{dynamic_socks_port})",
-                tr(lang, "network.ssh_bastion")
-            ),
+            } => {
+                // BUG-P1-03: Surface configured SOCKS port (`:port`) and custom `-F` config path clearly.
+                if let Some(cfg_path) = ssh_config_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    ssh_config_chip = Some(format!("-F {cfg_path}"));
+                }
+                format!(
+                    "{} {host_alias} (:{dynamic_socks_port})",
+                    tr(lang, "network.ssh_bastion")
+                )
+            }
         };
         let no_proxy_txt = if p.no_proxy.is_empty() {
             "none".to_owned()
@@ -1223,41 +1321,83 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             p.no_proxy.join(",")
         };
         let pid_del = p.id.clone();
-        proxy_list = proxy_list.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(chip_pill(&format!("{} [{}]", p.name, p.id), theme))
-                .child(chip_pill(&transport_label, theme))
-                .child(chip_pill(&format!("NO_PROXY: {no_proxy_txt}"), theme))
-                .child(if p.keychain_secret_ref.is_some() {
-                    status_pill("Keychain", theme.k8s.running, theme)
-                } else {
-                    chip_pill("No secret", theme)
-                })
-                .child(spacer())
+        let mut prof_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(chip_pill(&format!("{} [{}]", p.name, p.id), theme))
+            .child(chip_pill(&transport_label, theme));
+        if let Some(cfg_chip) = &ssh_config_chip {
+            prof_row = prof_row.child(chip_pill(cfg_chip, theme));
+        }
+        prof_row = prof_row
+            .child(chip_pill(&format!("NO_PROXY: {no_proxy_txt}"), theme))
+            .child(if p.keychain_secret_ref.is_some() {
+                status_pill("Keychain", theme.k8s.running, theme)
+            } else {
+                chip_pill("No secret", theme)
+            })
+            .child(spacer());
+        if is_ssh_bastion {
+            prof_row = prof_row
                 .child(
-                    Button::new("Delete")
-                        .variant(ButtonVariant::Danger)
+                    Button::new(":port -1")
+                        .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            if idx < s.gui().config.network_profiles.len() {
-                                s.gui_mut().config.network_profiles.remove(idx);
-                                for ov in s.gui_mut().config.cluster_overrides.values_mut() {
-                                    if ov.network_profile_id.as_deref() == Some(pid_del.as_str()) {
-                                        ov.network_profile_id = None;
-                                    }
-                                }
+                            if let Some(prof) = s.gui_mut().config.network_profiles.get_mut(idx)
+                                && let NetworkTransport::SshBastion {
+                                    dynamic_socks_port, ..
+                                } = &mut prof.transport
+                                && *dynamic_socks_port > 1024
+                            {
+                                *dynamic_socks_port -= 1;
                                 dispatch(s, tx, GuiAction::SaveSettings);
                             }
                         })
-                        .build(k),
-                ),
+                        .build(k)
+                        .key(format!("settings-ssh-port-dec-{idx}")),
+                )
+                .child(
+                    Button::new(":port +1")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            if let Some(prof) = s.gui_mut().config.network_profiles.get_mut(idx)
+                                && let NetworkTransport::SshBastion {
+                                    dynamic_socks_port, ..
+                                } = &mut prof.transport
+                                && *dynamic_socks_port < u16::MAX
+                            {
+                                *dynamic_socks_port += 1;
+                                dispatch(s, tx, GuiAction::SaveSettings);
+                            }
+                        })
+                        .build(k)
+                        .key(format!("settings-ssh-port-inc-{idx}")),
+                );
+        }
+        prof_row = prof_row.child(
+            Button::new("Delete")
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    if idx < s.gui().config.network_profiles.len() {
+                        s.gui_mut().config.network_profiles.remove(idx);
+                        for ov in s.gui_mut().config.cluster_overrides.values_mut() {
+                            if ov.network_profile_id.as_deref() == Some(pid_del.as_str()) {
+                                ov.network_profile_id = None;
+                            }
+                        }
+                        dispatch(s, tx, GuiAction::SaveSettings);
+                    }
+                })
+                .build(k),
         );
+        proxy_list = proxy_list.child(prof_row);
     }
 
     let proxy_card = card_shell(theme)
@@ -1451,34 +1591,42 @@ fn render_network<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .min_w(0.0),
         );
     } else {
-        // T4-07: Clickable SSH host pills -> 1-click Create SSH Bastion Profile
+        // T4-07 & BUG-P1-03: Clickable SSH host pills -> 1-click Create SSH Bastion Profile
+        // with unique non-colliding SOCKS port allocation and safe `-F` preservation.
         let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
         for h in gui.ssh_config_hosts.iter().take(16) {
             let alias = h.alias.clone();
             let src_path = h.source_path.clone();
+            let source = h.source;
             let user_tag = h
                 .user
                 .as_deref()
                 .map(|u| format!("{u}@"))
                 .unwrap_or_default();
+            let port_tag = h.port.map(|p| format!(":{p}")).unwrap_or_default();
+            let cfg_tag = resolve_ssh_config_override(source, &src_path)
+                .map(|p| format!(" -F {p}"))
+                .unwrap_or_default();
             pills = pills.child(
                 Button::new(format!(
-                    "+ {user_tag}{} ({})",
+                    "+ {user_tag}{}{port_tag} ({}{cfg_tag})",
                     h.alias,
-                    ssh_source_label(h.source, lang)
+                    ssh_source_label(source, lang)
                 ))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     let id = s.gui_mut().alloc_proxy_profile_id();
+                    let dynamic_socks_port =
+                        allocate_unique_ssh_socks_port(&s.gui().config.network_profiles);
+                    let ssh_config_path = resolve_ssh_config_override(source, &src_path);
                     s.gui_mut().config.network_profiles.push(NetworkProfile {
                         id,
-                        name: format!("SSH: {alias}"),
+                        name: format!("SSH: {alias} (:{dynamic_socks_port})"),
                         transport: NetworkTransport::SshBastion {
                             host_alias: alias.clone(),
-                            ssh_config_path: (!src_path.trim().is_empty())
-                                .then(|| src_path.clone()),
-                            dynamic_socks_port: 1080,
+                            ssh_config_path,
+                            dynamic_socks_port,
                         },
                         no_proxy: vec!["localhost".to_owned(), "127.0.0.1".to_owned()],
                         keychain_secret_ref: None,
@@ -2169,10 +2317,290 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ),
         );
 
+    // BUG-P1-06: K9s Command Aliases (`aliases.toml`) editor wired to `GuiAction::SaveAliases`.
+    let active_cluster_key = gui.active_cluster.as_ref().map(|c| c.as_str().to_owned());
+    let active_cluster_disp = gui
+        .active_cluster
+        .as_ref()
+        .map(|c| gui.cluster_display_name(c));
+    let per_cluster_scope = is_alias_scope_cluster() && active_cluster_key.is_some();
+    let active_cid_for_add = active_cluster_key.clone();
+    let mut aliases_card = card_shell(theme)
+        .key("settings-aliases-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(if lang == Language::Vi {
+                        "Bí Danh Lệnh k9s (aliases.toml)"
+                    } else {
+                        "K9s Command Aliases (aliases.toml)"
+                    })
+                    .font(theme.ty_section)
+                    .color(k.c.text_base)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+                )
+                .child(chip_pill(
+                    &format!("global: {}", gui.global_aliases.len()),
+                    theme,
+                ))
+                .child(chip_pill(
+                    &format!(
+                        "cluster: {}",
+                        gui.cluster_aliases
+                            .values()
+                            .map(std::collections::BTreeMap::len)
+                            .sum::<usize>()
+                    ),
+                    theme,
+                ))
+                .child(
+                    Button::new(tr(lang, "settings.reload_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::LoadAliases);
+                        })
+                        .build(k)
+                        .key("settings-aliases-reload-btn"),
+                )
+                .child(
+                    Button::new(if lang == Language::Vi {
+                        "Lưu aliases.toml"
+                    } else {
+                        "Save aliases.toml"
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let global = s.gui().global_aliases.clone();
+                        let clusters = s.gui().cluster_aliases.clone();
+                        dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                    })
+                    .build(k)
+                    .key("settings-aliases-save-btn"),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    Button::new(if lang == Language::Vi {
+                        "Toàn Cục ([global])"
+                    } else {
+                        "Global ([global])"
+                    })
+                    .variant(if !per_cluster_scope {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        set_alias_scope_cluster(false);
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key("settings-aliases-scope-global-btn"),
+                )
+                .child(
+                    Button::new(match &active_cluster_disp {
+                        Some(name) => format!("Cluster ({name})"),
+                        None => "Cluster (none)".to_owned(),
+                    })
+                    .variant(if per_cluster_scope {
+                        ButtonVariant::Submit
+                    } else {
+                        ButtonVariant::Outline
+                    })
+                    .control_size(ControlSize::Small)
+                    .disabled(active_cluster_key.is_none())
+                    .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
+                        set_alias_scope_cluster(true);
+                        s.gui_mut().bump_revision();
+                    })
+                    .build(k)
+                    .key("settings-aliases-scope-cluster-btn"),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.form_kv_key_edit)
+                        .placeholder("pp")
+                        .label(if lang == Language::Vi {
+                            "Bí danh"
+                        } else {
+                            "Alias"
+                        })
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_kv_key_edit)
+                        .build(k)
+                        .key("settings-alias-key-input")
+                        .w(110.0),
+                )
+                .child(
+                    TextInput::new(&gui.widgets.form_kv_val_edit)
+                        .placeholder("pods")
+                        .label(if lang == Language::Vi {
+                            "Lệnh đích"
+                        } else {
+                            "Target Kind / Command"
+                        })
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_kv_val_edit)
+                        .build(k)
+                        .key("settings-alias-target-input")
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    Button::new(if lang == Language::Vi {
+                        "+ Thêm Bí Danh"
+                    } else {
+                        "+ Add Alias"
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let alias = s.gui().widgets.form_kv_key_edit.text.trim().to_owned();
+                        let target = s.gui().widgets.form_kv_val_edit.text.trim().to_owned();
+                        if alias.is_empty() || target.is_empty() {
+                            return;
+                        }
+                        let mut global = s.gui().global_aliases.clone();
+                        let mut clusters = s.gui().cluster_aliases.clone();
+                        if per_cluster_scope && let Some(cid) = active_cid_for_add.as_ref() {
+                            clusters
+                                .entry(cid.clone())
+                                .or_default()
+                                .insert(alias, target);
+                        } else {
+                            global.insert(alias, target);
+                        }
+                        s.gui_mut().widgets.form_kv_key_edit = rune::TextEdit::new("");
+                        s.gui_mut().widgets.form_kv_val_edit = rune::TextEdit::new("");
+                        dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                    })
+                    .build(k)
+                    .key("settings-alias-add-btn"),
+                ),
+        );
+
+    if gui.global_aliases.is_empty() && gui.cluster_aliases.is_empty() {
+        aliases_card = aliases_card.child(
+            text(if lang == Language::Vi {
+                "Chưa có bí danh tùy chỉnh trong aliases.toml (ví dụ: :pp → pods, :gw → gateways)."
+            } else {
+                "No custom aliases loaded from aliases.toml yet (e.g. :pp → pods, :gw → gateways)."
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    } else {
+        for (alias, target) in &gui.global_aliases {
+            let rm_key = alias.clone();
+            aliases_card = aliases_card.child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(chip_pill("global", theme))
+                    .child(chip_pill(&format!(":{alias}"), theme))
+                    .child(
+                        text(format!("→ {target}"))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new("×")
+                            .variant(ButtonVariant::Ghost)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                let mut global = s.gui().global_aliases.clone();
+                                global.remove(&rm_key);
+                                let clusters = s.gui().cluster_aliases.clone();
+                                dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                            })
+                            .build(k)
+                            .key(format!("settings-alias-rm-global-{alias}"))
+                            .label(tr(lang, "action.delete")),
+                    ),
+            );
+        }
+        for (cid, map) in &gui.cluster_aliases {
+            for (alias, target) in map {
+                let rm_cid = cid.clone();
+                let rm_key = alias.clone();
+                aliases_card = aliases_card.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(
+                            &format!("cluster:{cid}"),
+                            theme.kit.c.info,
+                            theme,
+                        ))
+                        .child(chip_pill(&format!(":{alias}"), theme))
+                        .child(
+                            text(format!("→ {target}"))
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_base)
+                                .truncate()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        )
+                        .child(
+                            Button::new("×")
+                                .variant(ButtonVariant::Ghost)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    let global = s.gui().global_aliases.clone();
+                                    let mut clusters = s.gui().cluster_aliases.clone();
+                                    if let Some(m) = clusters.get_mut(&rm_cid) {
+                                        m.remove(&rm_key);
+                                        if m.is_empty() {
+                                            clusters.remove(&rm_cid);
+                                        }
+                                    }
+                                    dispatch(s, tx, GuiAction::SaveAliases { global, clusters });
+                                })
+                                .build(k)
+                                .key(format!("settings-alias-rm-cluster-{cid}-{alias}"))
+                                .label(tr(lang, "action.delete")),
+                        ),
+                );
+            }
+        }
+    }
+
     col()
         .w_full()
         .gap(10.0)
         .child(keymaps_card)
+        .child(aliases_card)
         .child(links_card)
         .child(bin_card)
 }
@@ -2487,12 +2915,13 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .w(150.0),
                 )
                 .child(
-                    TextInput::new(&gui.widgets.settings_proxy_password_edit)
+                    TextInput::new(&gui.widgets.ai_api_key_edit)
                         .placeholder("BYOK API Key (OS Keychain)")
                         .label(tr(lang, "settings.ai_api_key_label"))
                         .secure()
-                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.settings_proxy_password_edit)
+                        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.ai_api_key_edit)
                         .build(k)
+                        .key("settings-ai-api-key-input")
                         .w(170.0),
                 )
                 .child(
@@ -2513,13 +2942,11 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             } else {
                                 m_raw
                             };
-                            let key_raw = std::mem::take(
-                                &mut s.gui_mut().widgets.settings_proxy_password_edit.text,
-                            );
+                            let key_raw =
+                                std::mem::take(&mut s.gui_mut().widgets.ai_api_key_edit.text);
                             let api_key =
                                 (!key_raw.trim().is_empty()).then(|| RedactedSecret::new(key_raw));
-                            s.gui_mut().widgets.settings_proxy_password_edit =
-                                rune::TextEdit::new("");
+                            s.gui_mut().widgets.ai_api_key_edit = rune::TextEdit::new("");
                             dispatch(
                                 s,
                                 tx,
@@ -2559,9 +2986,6 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     } else {
         tr(lang, "mcp.stopped").to_owned()
     };
-    let mcp_json_snippet = format!(
-        "{{\n  \"mcpServers\": {{\n    \"clustivo\": {{\n      \"url\": \"{mcp_endpoint_url}\",\n      \"headers\": {{\n        \"Authorization\": \"Bearer <CLUSTIVO_MCP_TOKEN>\"\n      }}\n    }}\n  }}\n}}"
-    );
     let mcp_url_copy = mcp_endpoint_url.clone();
 
     let mcp_card = card_shell(theme)
@@ -2653,22 +3077,51 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .build(k),
                 )
                 .child(
-                    Button::new("Copy MCP JSON Config")
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::CopyText {
-                                    label: "MCP JSON Config".to_owned(),
-                                    text: mcp_json_snippet.clone(),
-                                    sensitive: false,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key("settings-mcp-copy-json-btn"),
+                    Button::new(if lang == Language::Vi {
+                        "Sao Chép Bearer Token"
+                    } else {
+                        "Copy Bearer Token"
+                    })
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(!mcp_running)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        // BUG-21: Copy live ephemeral MCP Bearer token into auto-clearing clipboard.
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CopyEphemeralAuthToken {
+                                service: "mcp".to_owned(),
+                                as_mcp_json: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("settings-mcp-copy-token-btn"),
+                )
+                .child(
+                    Button::new(if lang == Language::Vi {
+                        "Sao Chép MCP Client JSON"
+                    } else {
+                        "Copy MCP Client JSON"
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .disabled(!mcp_running)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        // BUG-21: Copy ready-to-paste Claude/Cursor MCP JSON with the live
+                        // ephemeral Bearer token (never hardcoded placeholder, never persisted).
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::CopyEphemeralAuthToken {
+                                service: "mcp".to_owned(),
+                                as_mcp_json: true,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("settings-mcp-copy-json-btn"),
                 ),
         )
         .child(h_divider(k.c.border_muted))
@@ -2978,8 +3431,29 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         gui.update_state,
         UpdateState::Downloading(..) | UpdateState::Verifying { .. }
     );
+    // BUG-06: Disable Cancel during non-cancellable Verifying / Installing / Finalizing / Completed phases.
+    let cancel_disabled = matches!(gui.update_state, UpdateState::Verifying { .. })
+        || matches!(
+            &gui.update_state,
+            UpdateState::Downloading(p)
+                if matches!(
+                    p.stage,
+                    UpdateStage::Verifying
+                        | UpdateStage::Installing
+                        | UpdateStage::Finalizing
+                        | UpdateStage::Completed
+                )
+        );
     let transfer_stage_label = match &gui.update_state {
         UpdateState::Verifying { .. } => tr(lang, "update.stage.verifying"),
+        UpdateState::Downloading(p) => match p.stage {
+            UpdateStage::Checking => tr(lang, "update.stage.checking"),
+            UpdateStage::Downloading => tr(lang, "update.stage.downloading"),
+            UpdateStage::Verifying => tr(lang, "update.stage.verifying"),
+            UpdateStage::Installing => tr(lang, "update.stage.installing"),
+            UpdateStage::Finalizing => tr(lang, "update.stage.finalizing"),
+            UpdateStage::Completed => tr(lang, "update.stage.completed"),
+        },
         _ => tr(lang, "update.stage.downloading"),
     };
 
@@ -3103,6 +3577,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     Button::new(tr(lang, "update.cancel_download_btn"))
                         .variant(ButtonVariant::Danger)
                         .control_size(ControlSize::Small)
+                        .disabled(cancel_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                             dispatch(s, tx, GuiAction::CancelUpdate);
                         })
@@ -3110,6 +3585,58 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .key("settings-cancel-update-btn"),
                 ),
         );
+    }
+
+    if let UpdateState::StagedReady { target_version, .. } = &gui.update_state {
+        let mut staged_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(
+                tr(lang, "update.smoke_probe_passed"),
+                theme.k8s.running,
+                theme,
+            ))
+            .child(chip_pill(&format!("v{target_version}"), theme))
+            .child(spacer());
+        if gui.update_restart_confirm_armed {
+            staged_row = staged_row
+                .child(
+                    Button::new(tr(lang, "update.confirm_restart_anyway"))
+                        .variant(ButtonVariant::Danger)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ApplyStagedUpdate);
+                        })
+                        .build(k)
+                        .key("settings-confirm-restart-anyway-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "update.cancel_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CancelUpdateRestartConfirm);
+                        })
+                        .build(k)
+                        .key("settings-cancel-restart-confirm-btn"),
+                );
+        } else {
+            staged_row = staged_row.child(
+                Button::new(tr(lang, "update.restart_now_btn"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ApplyStagedUpdate);
+                    })
+                    .build(k)
+                    .key("settings-staged-restart-now-btn"),
+            );
+        }
+        card = card.child(staged_row);
     }
 
     card.child(
@@ -3200,4 +3727,59 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .build(k),
             ),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_unique_ssh_socks_port_skips_in_use_ports() {
+        let profiles = vec![
+            NetworkProfile {
+                id: "p1".to_owned(),
+                name: "bastion-a".to_owned(),
+                transport: NetworkTransport::SshBastion {
+                    host_alias: "bastion-a".to_owned(),
+                    ssh_config_path: None,
+                    dynamic_socks_port: 1080,
+                },
+                no_proxy: Vec::new(),
+                keychain_secret_ref: None,
+            },
+            NetworkProfile {
+                id: "p2".to_owned(),
+                name: "bastion-b".to_owned(),
+                transport: NetworkTransport::SshBastion {
+                    host_alias: "bastion-b".to_owned(),
+                    ssh_config_path: None,
+                    dynamic_socks_port: 1081,
+                },
+                no_proxy: Vec::new(),
+                keychain_secret_ref: None,
+            },
+        ];
+        assert_eq!(allocate_unique_ssh_socks_port(&profiles), 1082);
+        assert_eq!(allocate_unique_ssh_socks_port(&[]), 1080);
+    }
+
+    #[test]
+    fn resolve_ssh_config_override_omits_flag_for_user_and_included_configs() {
+        assert_eq!(
+            resolve_ssh_config_override(SshConfigHostSource::UserSshConfig, "~/.ssh/config"),
+            None
+        );
+        assert_eq!(
+            resolve_ssh_config_override(
+                SshConfigHostSource::IncludedConfig,
+                "~/.ssh/config.d/10-prod.conf"
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_ssh_config_override(SshConfigHostSource::Coder, "/etc/coder/ssh_config")
+                .as_deref(),
+            Some("/etc/coder/ssh_config")
+        );
+    }
 }

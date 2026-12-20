@@ -4,7 +4,7 @@
 //! threshold warning pills, inode usage, RBAC fallback notice, and 1-click Safe Resize trigger.
 
 use clustivo_i18n::tr;
-use clustivo_types::{MetricsSourceKind, PvcDiskUsageRow};
+use clustivo_types::{Language, MetricsSourceKind, PvcDiskUsageRow};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar};
 
@@ -152,12 +152,43 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         ));
     }
 
-    root = root.child(card_shell(theme).child(summary_row));
-
     let is_ro = gui.is_read_only(gui.active_cluster.as_ref());
+    // BUG-11: Check if any VolumeAttributesClass exists on the cluster before enabling VAC edits.
+    let has_vac_classes = gui.active_cluster_state().is_some_and(|cs| {
+        cs.resources_by_kind
+            .iter()
+            .any(|(kind, recs)| kind.ends_with("/VolumeAttributesClass") && !recs.is_empty())
+    }) || rows.iter().any(|r| r.volume_attributes_class.is_some());
+
+    let mut summary_card = card_shell(theme).gap(6.0).child(summary_row);
+    if is_ro {
+        summary_card = summary_card.child(
+            text(tr(lang, "safety.read_only_blocked"))
+                .font(k.ty.small)
+                .color(theme.k8s.failed.fg)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    } else if !has_vac_classes {
+        summary_card = summary_card.child(
+            text(if lang == Language::Vi {
+                "Không tìm thấy VolumeAttributesClass nào trên cụm này (chỉnh sửa VAC bị vô hiệu hóa). Tạo VolumeAttributesClass trước khi gán cho PVC."
+            } else {
+                "No VolumeAttributesClass objects detected on this cluster (VAC modification disabled). Create a VolumeAttributesClass before assigning one to a PVC."
+            })
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        );
+    }
+    root = root.child(summary_card);
+
     let mut list_col = col().key("pvc-disk-list").w_full().min_w(0.0).gap(8.0);
     for (idx, row_item) in rows.iter().enumerate() {
-        list_col = list_col.child(render_pvc_row(row_item, idx, is_ro, ctx));
+        list_col = list_col.child(render_pvc_row(row_item, idx, is_ro, has_vac_classes, ctx));
     }
 
     root.child(
@@ -178,6 +209,7 @@ fn render_pvc_row<S: GuiHost>(
     item: &PvcDiskUsageRow,
     idx: usize,
     is_ro: bool,
+    has_vac_classes: bool,
     ctx: &ViewRenderCtx<'_, S>,
 ) -> El {
     let theme = ctx.theme;
@@ -302,37 +334,43 @@ fn render_pvc_row<S: GuiHost>(
                         })
                         .build(k),
                 )
-                .child(
+                .child({
+                    let vac_disabled = is_ro || !has_vac_classes;
+                    let vac_a11y_hint = if is_ro {
+                        tr(lang, "safety.read_only_blocked")
+                    } else if !has_vac_classes {
+                        if lang == Language::Vi {
+                            "Không có VolumeAttributesClass trên cụm"
+                        } else {
+                            "No VolumeAttributesClass available on cluster"
+                        }
+                    } else {
+                        tr(lang, "pvc.vac_title")
+                    };
+                    let current_vac_seed = item.volume_attributes_class.clone().unwrap_or_default();
                     Button::new(tr(lang, "pvc.vac_title"))
                         .variant(ButtonVariant::Ghost)
                         .control_size(ControlSize::Small)
-                        .disabled(is_ro)
+                        .disabled(vac_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            let class_name = s.gui().widgets.pvc_vac_edit.text.trim().to_owned();
-                            if !class_name.is_empty() {
-                                dispatch(
-                                    s,
-                                    tx,
-                                    GuiAction::UpdatePvcVolumeAttributesClass {
-                                        key: pvc_key_vac.clone(),
-                                        class_name,
-                                        confirmation_name: None,
-                                    },
-                                );
-                            } else {
-                                dispatch(
-                                    s,
-                                    tx,
-                                    GuiAction::OpenInspector {
-                                        key: pvc_key_vac.clone(),
-                                        tab: InspectorTab::Actions,
-                                    },
-                                );
-                            }
+                            // BUG-11: Never read stale hidden `pvc_vac_edit` directly from `:dfpv`
+                            // to silently dispatch a live mutation! Always seed with this PVC's
+                            // current VAC (or blank) and open Inspector > Actions for explicit review.
+                            s.gui_mut().widgets.pvc_vac_edit =
+                                rune::TextEdit::new(current_vac_seed.clone());
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: pvc_key_vac.clone(),
+                                    tab: InspectorTab::Actions,
+                                },
+                            );
                         })
                         .build(k)
-                        .key(format!("pvc-disk-vac-btn-{idx}")),
-                )
+                        .label(vac_a11y_hint)
+                        .key(format!("pvc-disk-vac-btn-{idx}"))
+                })
                 .child(
                     Button::new(format!("{} → {suggested}", tr(lang, "dfpv.resize_btn")))
                         .variant(ButtonVariant::Outline)

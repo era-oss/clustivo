@@ -4,6 +4,7 @@
 //! - Explicit Pending Action Diff Preview with `Approve` / `Deny` SafetyGuard gate!
 
 use clustivo_i18n::tr;
+use clustivo_types::{AiActionProposal, Language};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, CodeView, ControlSize, ScrollBar, TextInput};
 
@@ -12,6 +13,63 @@ use crate::state::{ActiveView, GuiAction, SettingsSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
+
+/// Extracts the target Kubernetes resource name from an [`AiActionProposal`] so Production
+/// typed-confirmation matches what `SafetyGuard` validates (`BUG-19`).
+fn extract_proposal_target_name(prop: &AiActionProposal) -> Option<String> {
+    // 1. Prefer explicit `metadata.name:` from the redacted YAML preview.
+    for line in prop
+        .redacted_diff_before
+        .lines()
+        .chain(prop.redacted_diff_after.lines())
+    {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("name:") {
+            let val = rest.trim().trim_matches(['"', '\'']);
+            if !val.is_empty() && !val.starts_with('<') {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    // 2. Fallback to the resource token in `command_preview` (e.g. `kubectl delete pod prod/api-0`).
+    for token in prop.command_preview.split_whitespace().rev() {
+        if token.starts_with('-') {
+            continue;
+        }
+        let candidate = token.rsplit('/').next().unwrap_or(token).trim();
+        if !candidate.is_empty()
+            && !matches!(
+                candidate.to_ascii_lowercase().as_str(),
+                "kubectl" | "delete" | "drain" | "cordon" | "scale" | "restart" | "rollout"
+            )
+        {
+            return Some(candidate.to_owned());
+        }
+    }
+    // 3. Final fallback to the last whitespace-delimited token of `title`.
+    prop.title
+        .split_whitespace()
+        .last()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn proposal_is_destructive(prop: &AiActionProposal) -> bool {
+    let tier = prop.risk_tier.to_ascii_lowercase();
+    let cmd = prop.command_preview.to_ascii_lowercase();
+    let title = prop.title.to_ascii_lowercase();
+    tier.contains("high")
+        || tier.contains("critical")
+        || tier.contains("destructive")
+        || cmd.contains("delete")
+        || cmd.contains("drain")
+        || cmd.contains("cordon")
+        || cmd.contains("finalize")
+        || title.contains("delete")
+        || title.contains("drain")
+        || title.contains("cordon")
+}
 
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> El {
     let gui = ctx.gui;
@@ -153,13 +211,32 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     for prop in &gui.ai_pending_proposals {
         let approve_id = prop.proposal_id.clone();
         let deny_id = prop.proposal_id.clone();
-        let prod_confirm_matched = !is_prod
-            || gui.widgets.confirm_input_edit.text.trim() == active_cluster_label
-            || gui.widgets.confirm_input_edit.text.trim() == prop.proposal_id;
+        let proposal_cluster_is_prod = gui.is_production(Some(&prop.cluster_id)) || is_prod;
+        let is_destructive = proposal_is_destructive(prop);
+        let target_resource_name =
+            extract_proposal_target_name(prop).unwrap_or_else(|| active_cluster_label.clone());
+        let typed_confirm = gui.widgets.confirm_input_edit.text.trim().to_owned();
+        let prod_confirm_matched = !proposal_cluster_is_prod
+            || (!typed_confirm.is_empty()
+                && (typed_confirm == target_resource_name
+                    || typed_confirm == active_cluster_label
+                    || typed_confirm == prop.cluster_id.as_str()));
         let approve_disabled = is_ro || !prod_confirm_matched;
+        let confirm_payload = if proposal_cluster_is_prod {
+            Some(typed_confirm.clone())
+        } else {
+            None
+        };
         let mut proposal_card = card_shell(theme)
             .key(format!("ai-proposal-{}", prop.proposal_id))
-            .border(1.5, theme.k8s.pending.border)
+            .border(
+                1.5,
+                if proposal_cluster_is_prod && is_destructive {
+                    theme.k8s.failed.border
+                } else {
+                    theme.k8s.pending.border
+                },
+            )
             .gap(8.0)
             .child(
                 row()
@@ -238,7 +315,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                     ),
             );
 
-        if is_prod {
+        if proposal_cluster_is_prod {
+            let prompt_msg = if lang == Language::Vi {
+                format!(
+                    "Xác nhận Sản xuất{} — nhập tên tài nguyên `{target_resource_name}` để mở khóa Chấp Thuận:",
+                    if is_destructive {
+                        " (Thao tác phá hủy)"
+                    } else {
+                        ""
+                    }
+                )
+            } else {
+                format!(
+                    "Production confirmation{} — type resource name `{target_resource_name}` to enable Approve:",
+                    if is_destructive {
+                        " (Destructive action)"
+                    } else {
+                        ""
+                    }
+                )
+            };
             proposal_card = proposal_card.child(
                 row()
                     .w_full()
@@ -253,22 +349,30 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         theme,
                     ))
                     .child(
-                        text(format!(
-                            "Type `{active_cluster_label}` to confirm Prod approval:"
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
+                        text(prompt_msg)
+                            .font(k.ty.small_medium)
+                            .color(if is_destructive {
+                                theme.k8s.failed.fg
+                            } else {
+                                k.c.text_muted
+                            })
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
                     )
                     .child(
                         TextInput::new(&gui.widgets.confirm_input_edit)
-                            .placeholder(active_cluster_label.clone())
-                            .label("Production confirmation")
+                            .placeholder(target_resource_name.clone())
+                            .label(if lang == Language::Vi {
+                                "Xác nhận tên tài nguyên Sản xuất"
+                            } else {
+                                "Production resource confirmation"
+                            })
                             .on_edit(|s: &mut S| &mut s.gui_mut().widgets.confirm_input_edit)
                             .build(k)
-                            .w(200.0),
+                            .key(format!("ai-prod-confirm-input-{}", prop.proposal_id))
+                            .grow(1.0)
+                            .min_w(180.0),
                     ),
             );
         }
@@ -299,7 +403,21 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                         .control_size(ControlSize::Small)
                         .disabled(approve_disabled)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ApproveAiAction(approve_id.clone()));
+                            // BUG-19: Pass typed resource confirmation name on Production clusters
+                            // so SafetyGuard validates and executes instead of rejecting/dropping!
+                            if proposal_cluster_is_prod {
+                                s.gui_mut().widgets.confirm_input_edit = rune::TextEdit::new("");
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::ApproveAiActionWithConfirm {
+                                        proposal_id: approve_id.clone(),
+                                        confirmation_name: confirm_payload.clone(),
+                                    },
+                                );
+                            } else {
+                                dispatch(s, tx, GuiAction::ApproveAiAction(approve_id.clone()));
+                            }
                         })
                         .build(k)
                         .key(format!("ai-approve-btn-{}", prop.proposal_id)),
@@ -457,4 +575,47 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .scroll(ScrollSpec { stick_bottom: true })
         .child(body)
         .scroll_bar(k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{AiSessionId, ClusterId};
+
+    #[test]
+    fn extract_proposal_target_name_reads_yaml_and_command_preview() {
+        let prop = AiActionProposal {
+            proposal_id: "p1".to_owned(),
+            session_id: AiSessionId::new("s1"),
+            cluster_id: ClusterId::new("prod"),
+            title: "Delete Pod api-0".to_owned(),
+            description: "High-risk deletion".to_owned(),
+            command_preview: "kubectl delete pod prod/api-0".to_owned(),
+            redacted_diff_before: "kind: Pod\nmetadata:\n  name: api-0\n".to_owned(),
+            redacted_diff_after: "# Resource will be deleted\n".to_owned(),
+            risk_tier: "high".to_owned(),
+        };
+        assert_eq!(
+            extract_proposal_target_name(&prop).as_deref(),
+            Some("api-0")
+        );
+        assert!(proposal_is_destructive(&prop));
+
+        let drain = AiActionProposal {
+            proposal_id: "p2".to_owned(),
+            session_id: AiSessionId::new("s1"),
+            cluster_id: ClusterId::new("prod"),
+            title: "Drain node worker-3".to_owned(),
+            description: "Drain".to_owned(),
+            command_preview: "kubectl drain worker-3 --ignore-daemonsets".to_owned(),
+            redacted_diff_before: String::new(),
+            redacted_diff_after: String::new(),
+            risk_tier: "high".to_owned(),
+        };
+        assert_eq!(
+            extract_proposal_target_name(&drain).as_deref(),
+            Some("worker-3")
+        );
+        assert!(proposal_is_destructive(&drain));
+    }
 }

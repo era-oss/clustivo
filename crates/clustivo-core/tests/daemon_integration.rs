@@ -897,6 +897,7 @@ async fn daemon_port_forward_and_warm_cluster_survive_client_disconnect_and_reco
         .expect("ConnectCluster");
 
     let pf_id = PortForwardId::new("pf:daemon-survives-close");
+    let pf_start_at = std::time::Instant::now();
     let (pf_tx, mut pf_rx) = mpsc::channel(16);
     client1
         .execute(
@@ -919,6 +920,50 @@ async fn daemon_port_forward_and_warm_cluster_survive_client_disconnect_and_reco
         )
         .await
         .expect("StartPortForward");
+    assert!(
+        pf_start_at.elapsed() < Duration::from_millis(1_500),
+        "daemon StartPortForward must not stall on 2s forwarder drain timeout (elapsed={:?})",
+        pf_start_at.elapsed()
+    );
+
+    // Also poll metrics and watch Pods briefly so the daemon warms its in-memory snapshot.
+    let (m_tx, _m_rx) = mpsc::channel(16);
+    client1
+        .execute(
+            CoreCommand::PollMetrics {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            m_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("PollMetrics");
+    let watch_cancel = CancellationToken::new();
+    let (w_tx, mut w_rx) = mpsc::channel(32);
+    let w_cancel = watch_cancel.clone();
+    let watch_fut = client1.execute(
+        CoreCommand::WatchResourceKind {
+            cluster_ids: vec![cid.clone()],
+            kind: clustivo_types::ResourceKindRef::pod(),
+            namespace: None,
+        },
+        w_tx,
+        w_cancel,
+    );
+    let recv_fut = async {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(ev) = w_rx.recv().await {
+                if matches!(ev, CoreEvent::ResourceBatch { .. }) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("initial Pod watch batch");
+        watch_cancel.cancel();
+    };
+    let (_, ()) = tokio::join!(watch_fut, recv_fut);
 
     let bound_port = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(ev) = pf_rx.recv().await {
@@ -988,6 +1033,53 @@ async fn daemon_port_forward_and_warm_cluster_survive_client_disconnect_and_reco
     assert_eq!(replayed.len(), 1);
     assert_eq!(replayed[0].spec.id, pf_id);
     assert_eq!(replayed[0].bound_local_port, bound_port);
+
+    // Client 2 calls ConnectCluster on the ALREADY warm cluster: daemon must reuse the existing
+    // session (zero disconnect/reconnect) and immediately replay cached snapshots & metrics!
+    let (warm_tx, mut warm_rx) = mpsc::channel(64);
+    client2
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            warm_tx,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("warm ConnectCluster");
+    let mut saw_connected = false;
+    let mut saw_cached_batch = false;
+    let mut saw_warm_pf = false;
+    while let Ok(ev) = warm_rx.try_recv() {
+        match ev {
+            CoreEvent::ClusterStateChanged {
+                state: clustivo_types::ClusterConnectionState::Connected,
+                ..
+            } => saw_connected = true,
+            CoreEvent::ResourceBatch { upserts, .. } if !upserts.is_empty() => {
+                saw_cached_batch = true;
+            }
+            CoreEvent::PortForwardUpdated(pf) if pf.spec.id == pf_id => saw_warm_pf = true,
+            _ => {}
+        }
+    }
+    assert!(saw_connected, "warm ConnectCluster must emit Connected");
+    assert!(
+        saw_cached_batch,
+        "warm ConnectCluster must immediately replay cached ResourceBatch snapshots"
+    );
+    assert!(
+        saw_warm_pf,
+        "warm ConnectCluster must replay active PortForwardUpdated"
+    );
+
+    // Verify TCP port-forward listener remained undisturbed through client2 warm ConnectCluster!
+    let tcp_probe2 = tokio::net::TcpStream::connect(("127.0.0.1", bound_port)).await;
+    assert!(
+        tcp_probe2.is_ok(),
+        "warm ConnectCluster must NOT tear down existing session or port-forward tunnel"
+    );
+    drop(tcp_probe2);
 
     // Client 2 stops the port-forward cleanly.
     let (stop_tx, _stop_rx) = mpsc::channel(8);
