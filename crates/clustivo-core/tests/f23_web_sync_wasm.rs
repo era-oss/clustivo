@@ -300,8 +300,18 @@ fn t3_03_t3_04_standalone_archive_extracted_sha256_trampoline_e2e_and_windows_co
         },
         staged_binary: extracted,
         target_binary: target_exe.clone(),
-        relaunch_target: None,
-        relaunch_args: Vec::new(),
+        relaunch_target: if cfg!(windows) {
+            Some(std::path::PathBuf::from(
+                std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_owned()),
+            ))
+        } else {
+            None
+        },
+        relaunch_args: if cfg!(windows) {
+            vec!["/C".to_owned(), "exit".to_owned(), "0".to_owned()]
+        } else {
+            Vec::new()
+        },
         pending_msi: None,
         pending_dmg: None,
         macos_app_bundle: None,
