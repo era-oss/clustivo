@@ -4,7 +4,11 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AppConfig, ExternalPrometheusConfig, KeymapBinding};
+use crate::config::{
+    AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
+    ExternalPrometheusConfig, KeymapBinding,
+};
+use crate::daemon::DaemonStatusInfo;
 use crate::ecosystem::{
     AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster, McpServerState,
     PluginExecutionResult, SshConfigHost, WasmExtensionSummary,
@@ -21,26 +25,32 @@ use crate::helm::{
 };
 use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
 use crate::intelligence::{
-    CloudIamReport, OpenApiSchemaDoc, OperatorMicroViewSummary, PolicyEvaluationReport,
-    SecurityReportSummary, TlsCertInfo, UpgradeReadinessReport, WebhookAuditReport,
-    YamlTemplateEntry,
+    AttackPathReport, CloudIamReport, OpenApiSchemaDoc, OperatorMicroViewSummary,
+    PolicyEvaluationReport, PolicyReportSummary, SecurityReportSummary, TlsCertInfo,
+    UpgradeReadinessReport, WebhookAuditReport, YamlTemplateEntry,
 };
 use crate::logs::{LogChunk, LogStreamId, LogStreamSpec};
 use crate::metrics::{
     CapacityRow, ControlPlaneHealth, KubeletNodeStats, MetricsSeries, OpenCostAllocation,
-    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, RightsizingRecommendation,
+    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow,
+    RightsizingRecommendation,
 };
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
-    ContainerFileEntry, DrainOptions, DrainReport, EphemeralContainerSpec, HttpBenchmarkResult,
-    HttpBenchmarkSpec, JsonPathQueryResult, LocalDevClusterInfo, LocalDriftEntry,
-    NodeTaintLabelPatch, SecretPatchEntry, SweepAllFilter, SweepAllResult,
+    ContainerFileEntry, DrainOptions, DrainReport, EphemeralContainerSpec, GlobalSearchHit,
+    GlobalSearchQuery, HttpBenchmarkResult, HttpBenchmarkSpec, JsonPathQueryResult,
+    LocalDevClusterInfo, LocalDriftEntry, NodeTaintLabelPatch, PodContainerResizeSpec,
+    PodResizePreview, PodResizeStatus, SecretPatchEntry, SweepAllFilter, SweepAllResult,
+    YamlBlameReport,
 };
 use crate::portforward::{PortForwardId, PortForwardSpec, PortForwardStatus};
 use crate::resource::{
     ClusterCatalogEntry, ClusterConnectionState, RbacEffectiveSummary, ResourceRecord,
 };
-use crate::sanitizer::{PodTriageCard, SanitizerReport};
+use crate::sanitizer::{
+    CorrelatedIncident, OrphanDeleteResult, OrphanSweepReport, PodStartupWaterfall, PodTriageCard,
+    SanitizerReport,
+};
 use crate::terminal::{TerminalSessionId, TerminalSize, TerminalTarget, VtGridSnapshot};
 use crate::topology::{
     ChangeTimelineEntry, NodeTopology, RbacSubjectTree, ReachabilityMatrix, TopologyGraph,
@@ -598,6 +608,79 @@ pub enum CoreCommand {
     },
     OpenAppLogFile,
 
+    // User-Space Daemon Control (F-19; non-cluster-mutating)
+    GetDaemonStatus,
+    StopDaemon,
+    RestartDaemon,
+
+    // F-20 Global P0 Features (F-20.1 through F-20.8)
+    ComputeYamlBlame {
+        key: ObjectKey,
+    },
+    ScanOrphanedResources {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        #[serde(default)]
+        include_kinds: Vec<String>,
+    },
+    DeleteOrphanedResources {
+        cluster_id: ClusterId,
+        keys: Vec<ObjectKey>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
+    },
+    InspectPolicyReports {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    AnalyzeAttackPaths {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    PreviewResizePodInPlace {
+        key: ObjectKey,
+        container_resizes: Vec<PodContainerResizeSpec>,
+    },
+    ResizePodInPlace {
+        key: ObjectKey,
+        container_resizes: Vec<PodContainerResizeSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
+    },
+    UpdatePvcVolumeAttributesClass {
+        key: ObjectKey,
+        class_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
+    },
+    ComputePodStartupWaterfall {
+        key: ObjectKey,
+    },
+    BuildIncidents {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    ComputePvcDiskUsage {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    SaveClusterWorkspace(ClusterWorkspaceDef),
+    DeleteClusterWorkspace {
+        workspace_id: String,
+    },
+    GlobalSearchAcrossClusters(GlobalSearchQuery),
+    UnlockClusterTemporarily {
+        cluster_id: ClusterId,
+        confirmation_name: String,
+        #[serde(default)]
+        duration: BreakGlassDuration,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    RelockCluster {
+        cluster_id: ClusterId,
+    },
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -635,7 +718,10 @@ impl CoreCommand {
             | Self::HelmRollback { .. }
             | Self::HelmUninstall { .. }
             | Self::GitOpsReconcile { .. }
-            | Self::GitOpsSuspend { .. } => true,
+            | Self::GitOpsSuspend { .. }
+            | Self::DeleteOrphanedResources { .. }
+            | Self::ResizePodInPlace { .. }
+            | Self::UpdatePvcVolumeAttributesClass { .. } => true,
             Self::OpenTerminal {
                 target:
                     TerminalTarget::NodeDebugShell { .. }
@@ -703,7 +789,15 @@ impl CoreCommand {
             | Self::InspectWebhooks { cluster_id }
             | Self::InspectOperators { cluster_id }
             | Self::SaveUiWorkspaceState { cluster_id, .. }
-            | Self::LoadUiWorkspaceState { cluster_id } => Some(cluster_id),
+            | Self::LoadUiWorkspaceState { cluster_id }
+            | Self::ScanOrphanedResources { cluster_id, .. }
+            | Self::DeleteOrphanedResources { cluster_id, .. }
+            | Self::InspectPolicyReports { cluster_id, .. }
+            | Self::AnalyzeAttackPaths { cluster_id, .. }
+            | Self::BuildIncidents { cluster_id, .. }
+            | Self::ComputePvcDiskUsage { cluster_id, .. }
+            | Self::UnlockClusterTemporarily { cluster_id, .. }
+            | Self::RelockCluster { cluster_id } => Some(cluster_id),
             Self::LoadAuditHistory { cluster_id, .. }
             | Self::ListYamlTemplates { cluster_id }
             | Self::SendAiPrompt { cluster_id, .. } => cluster_id.as_ref(),
@@ -732,7 +826,12 @@ impl CoreCommand {
             | Self::ReadContainerFile { key, .. }
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
-            | Self::GitOpsSuspend { key, .. } => Some(&key.cluster_id),
+            | Self::GitOpsSuspend { key, .. }
+            | Self::ComputeYamlBlame { key }
+            | Self::PreviewResizePodInPlace { key, .. }
+            | Self::ResizePodInPlace { key, .. }
+            | Self::UpdatePvcVolumeAttributesClass { key, .. }
+            | Self::ComputePodStartupWaterfall { key } => Some(&key.cluster_id),
             Self::DiffResources { left, .. } => Some(&left.cluster_id),
             Self::StartLogStream(spec) => Some(&spec.cluster_id),
             Self::StartPortForward(spec) | Self::SavePortForwardPreset(spec) => {
@@ -797,6 +896,12 @@ impl CoreCommand {
             | Self::ClearAppErrorLogs { .. }
             | Self::ExportDiagnosticReport { .. }
             | Self::OpenAppLogFile
+            | Self::GetDaemonStatus
+            | Self::StopDaemon
+            | Self::RestartDaemon
+            | Self::SaveClusterWorkspace(_)
+            | Self::DeleteClusterWorkspace { .. }
+            | Self::GlobalSearchAcrossClusters(_)
             | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => None,
         }
@@ -1054,6 +1159,24 @@ pub enum CoreEvent {
         cleared_at_epoch_ms: i64,
     },
     DiagnosticReportExported(DiagnosticBundleSummary),
+
+    // User-Space Daemon Status (F-19)
+    DaemonStatusUpdated(DaemonStatusInfo),
+
+    // F-20 Global P0 Feature Events (F-20.1 through F-20.8)
+    YamlBlameReady(YamlBlameReport),
+    OrphanedResourcesReady(OrphanSweepReport),
+    OrphanedResourcesDeleted(OrphanDeleteResult),
+    PolicyReportsReady(PolicyReportSummary),
+    AttackPathsReady(AttackPathReport),
+    PodResizePreviewReady(PodResizePreview),
+    PodResizeApplied(PodResizeStatus),
+    PodStartupWaterfallReady(PodStartupWaterfall),
+    IncidentsReady(Vec<CorrelatedIncident>),
+    PvcDiskUsageReady(Vec<PvcDiskUsageRow>),
+    ClusterWorkspacesUpdated(Vec<ClusterWorkspaceDef>),
+    GlobalSearchResults(Vec<GlobalSearchHit>),
+    BreakGlassStateUpdated(Vec<BreakGlassUnlockState>),
 
     WarningToast(String),
     Error(AppError),
@@ -1470,6 +1593,32 @@ impl std::fmt::Debug for CoreEvent {
                 .finish(),
             Self::DiagnosticReportExported(v) => {
                 f.debug_tuple("DiagnosticReportExported").field(v).finish()
+            }
+            Self::DaemonStatusUpdated(v) => f.debug_tuple("DaemonStatusUpdated").field(v).finish(),
+            Self::YamlBlameReady(v) => f.debug_tuple("YamlBlameReady").field(v).finish(),
+            Self::OrphanedResourcesReady(v) => {
+                f.debug_tuple("OrphanedResourcesReady").field(v).finish()
+            }
+            Self::OrphanedResourcesDeleted(v) => {
+                f.debug_tuple("OrphanedResourcesDeleted").field(v).finish()
+            }
+            Self::PolicyReportsReady(v) => f.debug_tuple("PolicyReportsReady").field(v).finish(),
+            Self::AttackPathsReady(v) => f.debug_tuple("AttackPathsReady").field(v).finish(),
+            Self::PodResizePreviewReady(v) => {
+                f.debug_tuple("PodResizePreviewReady").field(v).finish()
+            }
+            Self::PodResizeApplied(v) => f.debug_tuple("PodResizeApplied").field(v).finish(),
+            Self::PodStartupWaterfallReady(v) => {
+                f.debug_tuple("PodStartupWaterfallReady").field(v).finish()
+            }
+            Self::IncidentsReady(v) => f.debug_tuple("IncidentsReady").field(v).finish(),
+            Self::PvcDiskUsageReady(v) => f.debug_tuple("PvcDiskUsageReady").field(v).finish(),
+            Self::ClusterWorkspacesUpdated(v) => {
+                f.debug_tuple("ClusterWorkspacesUpdated").field(v).finish()
+            }
+            Self::GlobalSearchResults(v) => f.debug_tuple("GlobalSearchResults").field(v).finish(),
+            Self::BreakGlassStateUpdated(v) => {
+                f.debug_tuple("BreakGlassStateUpdated").field(v).finish()
             }
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),

@@ -26,10 +26,11 @@ pub mod update;
 
 pub use command::{CoreCommand, CoreEvent, RedactedSecret};
 pub use config::{
-    AiConfig, AiProviderKind, AliasRule, AppConfig, ClusterEnvironment, ClusterUserSettings,
-    ExternalLinkKind, ExternalLinkTemplate, ExternalPrometheusConfig, KeymapBinding, KeymapEntry,
-    KubeBinaryOverride, Language, LocalPricingConfig, McpConfig, NetworkProfile, NetworkTransport,
-    OsKind, PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
+    AiConfig, AiProviderKind, AliasRule, AppConfig, BreakGlassDuration, BreakGlassUnlockState,
+    ClusterEnvironment, ClusterUserSettings, ClusterWorkspaceDef, ExternalLinkKind,
+    ExternalLinkTemplate, ExternalPrometheusConfig, KeymapBinding, KeymapEntry, KubeBinaryOverride,
+    Language, LocalPricingConfig, McpConfig, NetworkProfile, NetworkTransport, OsKind,
+    PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
 };
 pub use daemon::{DaemonClientKind, DaemonStatusInfo};
 pub use ecosystem::{
@@ -54,11 +55,12 @@ pub use identity::{
     ClusterId, NamespaceScope, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid,
 };
 pub use intelligence::{
-    CloudIamBinding, CloudIamProvider, CloudIamReport, OpenApiFieldDoc, OpenApiSchemaDoc,
-    OperatorKind, OperatorMicroViewSummary, OperatorResourceRow, PolicyEvaluationReport,
-    PolicyPack, PolicyRule, PolicyRuleKind, PolicyViolation, SecurityReportKind,
-    SecurityReportSummary, SecuritySeverity, TlsCertInfo, TlsCertStatus, UpgradeFinding,
-    UpgradeReadinessReport, UpgradeSeverity, VulnerabilityItem, WebhookAuditEntry,
+    AttackPathChain, AttackPathReport, AttackPathRiskTag, CloudIamBinding, CloudIamProvider,
+    CloudIamReport, OpenApiFieldDoc, OpenApiSchemaDoc, OperatorKind, OperatorMicroViewSummary,
+    OperatorResourceRow, PolicyEvaluationReport, PolicyPack, PolicyReportFinding,
+    PolicyReportResult, PolicyReportSummary, PolicyRule, PolicyRuleKind, PolicyViolation,
+    SecurityReportKind, SecurityReportSummary, SecuritySeverity, TlsCertInfo, TlsCertStatus,
+    UpgradeFinding, UpgradeReadinessReport, UpgradeSeverity, VulnerabilityItem, WebhookAuditEntry,
     WebhookAuditReport, WebhookKind, WebhookRiskLevel, WebhookRuleSummary, YamlTemplateCategory,
     YamlTemplateEntry,
 };
@@ -69,16 +71,19 @@ pub use metrics::{
     CapacityRow, CapacityRowLevel, ControlPlaneComponent, ControlPlaneComponentStatus,
     ControlPlaneHealth, KubeletNodeStats, KubeletVolumeStat, MetricPoint, MetricUnit,
     MetricsSeries, MetricsSourceKind, OpenCostAllocation, PromQlQueryKind, PromQlQueryResult,
-    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, RightsizingKind,
+    PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PvcDiskUsageRow, RightsizingKind,
     RightsizingRecommendation, SavedPromQlSnippet,
 };
 pub use ops::{
     AppProject, AppProjectSelector, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotDiffEntry,
-    ConfigSnapshotMeta, ContainerFileContent, ContainerFileEntry, DrainOptions, DrainPdbRisk,
-    DrainReport, EphemeralContainerSpec, ExportFormat, HttpBenchmarkResult, HttpBenchmarkSpec,
-    JsonPathQueryResult, JsonPathQueryRow, LocalDevClusterInfo, LocalDevClusterKind,
-    LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind, NodeTaintLabelPatch, NodeTaintSpec,
-    SecretPatchEntry, SnapshotChangeKind, SweepAllFilter, SweepAllResult,
+    ConfigSnapshotMeta, ContainerFileContent, ContainerFileEntry, ContainerResizePolicy,
+    ContainerRoleKind, DrainOptions, DrainPdbRisk, DrainReport, EphemeralContainerSpec,
+    ExportFormat, FieldManagerSummary, GlobalSearchHit, GlobalSearchQuery, HttpBenchmarkResult,
+    HttpBenchmarkSpec, JsonPathQueryResult, JsonPathQueryRow, LocalDevClusterInfo,
+    LocalDevClusterKind, LocalDriftEntry, LocalDriftStatus, LocalManifestSourceKind,
+    NodeTaintLabelPatch, NodeTaintSpec, PodContainerResizeSpec, PodResizePreview, PodResizeStatus,
+    SecretPatchEntry, SnapshotChangeKind, SweepAllFilter, SweepAllResult, YamlBlameLine,
+    YamlBlameReport,
 };
 pub use portforward::{
     PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus, PortForwardTarget,
@@ -90,7 +95,9 @@ pub use resource::{
     WorkloadDerivedStatus,
 };
 pub use sanitizer::{
-    PodTriageCard, PodTriageCause, SanitizerFinding, SanitizerReport, SanitizerSeverity,
+    CorrelatedIncident, OrphanDeleteResult, OrphanSweepReport, OrphanedResourceEntry,
+    PodStartupPhase, PodStartupWaterfall, PodTriageCard, PodTriageCause, SanitizerFinding,
+    SanitizerReport, SanitizerSeverity,
 };
 pub use terminal::{
     TerminalSessionId, TerminalSize, TerminalTarget, VtCell, VtCellFlags, VtColor, VtCursor,
@@ -101,7 +108,8 @@ pub use topology::{
     RbacBindingEntry, RbacRuleEntry, RbacSubjectKind, RbacSubjectNode, RbacSubjectTree,
     ReachabilityCell, ReachabilityMatrix, ReachabilityVerdict, RegionTopologyGroup, ResourceRatio,
     TopologyEdge, TopologyGraph, TopologyGroupBox, TopologyLayoutKind, TopologyNode,
-    TopologyRelationKind, TrafficEdgeMetric, TrafficOverlaySource, XRayTreeNode, ZoneTopologyGroup,
+    TopologyOverlayMode, TopologyRelationKind, TrafficEdgeMetric, TrafficOverlaySource,
+    XRayTreeNode, ZoneTopologyGroup,
 };
 pub use update::{
     CLUSTIVO_BUNDLE_ID, CLUSTIVO_NO_UPDATE_CHECK_ENV, DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
@@ -286,6 +294,7 @@ mod tests {
         assert!(parsed.custom_label_columns.is_empty());
         assert!(parsed.external_links.is_empty());
         assert!(parsed.app_projects.is_empty());
+        assert!(parsed.cluster_workspaces.is_empty());
         assert!((parsed.pricing.hours_per_month - 730.0).abs() < f64::EPSILON);
     }
 
@@ -837,6 +846,445 @@ mod tests {
         for evt in &events {
             let json = serde_json::to_string(evt).expect("serialize error log evt");
             let back: CoreEvent = serde_json::from_str(&json).expect("deserialize error log evt");
+            assert_eq!(evt, &back);
+            assert!(!format!("{evt:?}").is_empty());
+        }
+    }
+
+    #[test]
+    fn f19_and_f20_commands_events_and_dtos_round_trip_and_classify() {
+        let cid = ClusterId::from("prod-us-east");
+        let pod_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout-0".to_owned(),
+            uid: ResourceUid::from("uid-pod-0"),
+        };
+        let pvc_key = ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "PersistentVolumeClaim".to_owned(),
+                plural: "persistentvolumeclaims".to_owned(),
+                namespaced: true,
+                short_names: vec!["pvc".to_owned()],
+                category: ResourceCategory::Storage,
+            },
+            namespace: Some("payments".to_owned()),
+            name: "pg-data-0".to_owned(),
+            uid: ResourceUid::from("uid-pvc-0"),
+        };
+
+        let resize_spec = PodContainerResizeSpec {
+            container_name: "app".to_owned(),
+            cpu_request: Some("500m".to_owned()),
+            cpu_limit: Some("2".to_owned()),
+            memory_request: Some("512Mi".to_owned()),
+            memory_limit: Some("1Gi".to_owned()),
+            cpu_restart_policy: ContainerResizePolicy::NotRequired,
+            memory_restart_policy: ContainerResizePolicy::RestartContainer,
+        };
+        let workspace = ClusterWorkspaceDef {
+            id: "ws-prod".to_owned(),
+            name: "Production EU/US".to_owned(),
+            cluster_ids: vec![cid.clone()],
+            default_namespaces: vec!["payments".to_owned()],
+            color_hex: Some("#f59e0b".to_owned()),
+        };
+
+        // BreakGlassDuration helpers & serde
+        assert_eq!(BreakGlassDuration::ALL.len(), 3);
+        assert_eq!(BreakGlassDuration::Minutes5.as_secs(), 300);
+        assert_eq!(BreakGlassDuration::Minutes5.label(), "5m");
+        assert_eq!(BreakGlassDuration::Minutes15.as_secs(), 900);
+        assert_eq!(BreakGlassDuration::Minutes15.label(), "15m");
+        assert_eq!(BreakGlassDuration::Minutes30.as_secs(), 1_800);
+        assert_eq!(BreakGlassDuration::Minutes30.label(), "30m");
+        assert_eq!(BreakGlassDuration::default(), BreakGlassDuration::Minutes15);
+
+        // Standalone enums serde round-trip
+        for role in [
+            ContainerRoleKind::Main,
+            ContainerRoleKind::Init,
+            ContainerRoleKind::Sidecar,
+            ContainerRoleKind::Ephemeral,
+        ] {
+            let s = serde_json::to_string(&role).expect("serialize ContainerRoleKind");
+            let d: ContainerRoleKind =
+                serde_json::from_str(&s).expect("deserialize ContainerRoleKind");
+            assert_eq!(role, d);
+        }
+        for mode in [
+            TopologyOverlayMode::Standard,
+            TopologyOverlayMode::DevSecAttackSurface,
+        ] {
+            let s = serde_json::to_string(&mode).expect("serialize TopologyOverlayMode");
+            let d: TopologyOverlayMode =
+                serde_json::from_str(&s).expect("deserialize TopologyOverlayMode");
+            assert_eq!(mode, d);
+        }
+        for kind in [
+            WebhookKind::MutatingAdmissionPolicy,
+            WebhookKind::MutatingAdmissionPolicyBinding,
+        ] {
+            let s = serde_json::to_string(&kind).expect("serialize WebhookKind");
+            let d: WebhookKind = serde_json::from_str(&s).expect("deserialize WebhookKind");
+            assert_eq!(kind, d);
+        }
+
+        // Exact (command, is_cluster_mutation, target_cluster_id) matrix for all 3 F-19 + 16 F-20 commands
+        let command_cases: Vec<(CoreCommand, bool, Option<&ClusterId>)> = vec![
+            (CoreCommand::GetDaemonStatus, false, None),
+            (CoreCommand::StopDaemon, false, None),
+            (CoreCommand::RestartDaemon, false, None),
+            (
+                CoreCommand::ComputeYamlBlame {
+                    key: pod_key.clone(),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::ScanOrphanedResources {
+                    cluster_id: cid.clone(),
+                    namespace: Some("payments".to_owned()),
+                    include_kinds: vec!["ConfigMap".to_owned(), "Secret".to_owned()],
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::DeleteOrphanedResources {
+                    cluster_id: cid.clone(),
+                    keys: vec![pod_key.clone()],
+                    confirmation_name: Some("prod-us-east".to_owned()),
+                },
+                true,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::InspectPolicyReports {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::AnalyzeAttackPaths {
+                    cluster_id: cid.clone(),
+                    namespace: Some("payments".to_owned()),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::PreviewResizePodInPlace {
+                    key: pod_key.clone(),
+                    container_resizes: vec![resize_spec.clone()],
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::ResizePodInPlace {
+                    key: pod_key.clone(),
+                    container_resizes: vec![resize_spec],
+                    confirmation_name: Some("checkout-0".to_owned()),
+                },
+                true,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::UpdatePvcVolumeAttributesClass {
+                    key: pvc_key.clone(),
+                    class_name: "fast-io".to_owned(),
+                    confirmation_name: Some("pg-data-0".to_owned()),
+                },
+                true,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::ComputePodStartupWaterfall {
+                    key: pod_key.clone(),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::BuildIncidents {
+                    cluster_id: cid.clone(),
+                    namespace: None,
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::ComputePvcDiskUsage {
+                    cluster_id: cid.clone(),
+                    namespace: Some("payments".to_owned()),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::SaveClusterWorkspace(workspace.clone()),
+                false,
+                None,
+            ),
+            (
+                CoreCommand::DeleteClusterWorkspace {
+                    workspace_id: "ws-prod".to_owned(),
+                },
+                false,
+                None,
+            ),
+            (
+                CoreCommand::GlobalSearchAcrossClusters(GlobalSearchQuery {
+                    expr: "status = CrashLoopBackOff".to_owned(),
+                    cluster_ids: vec![cid.clone()],
+                    limit: 50,
+                }),
+                false,
+                None,
+            ),
+            (
+                CoreCommand::UnlockClusterTemporarily {
+                    cluster_id: cid.clone(),
+                    confirmation_name: "prod-us-east".to_owned(),
+                    duration: BreakGlassDuration::Minutes15,
+                    reason: Some("INC-4242 rollback".to_owned()),
+                },
+                false,
+                Some(&cid),
+            ),
+            (
+                CoreCommand::RelockCluster {
+                    cluster_id: cid.clone(),
+                },
+                false,
+                Some(&cid),
+            ),
+        ];
+
+        assert_eq!(command_cases.len(), 19);
+        for (cmd, expected_mutation, expected_target) in &command_cases {
+            assert_eq!(
+                cmd.is_cluster_mutation(),
+                *expected_mutation,
+                "mutation classification mismatch for {cmd:?}"
+            );
+            assert_eq!(
+                cmd.target_cluster_id(),
+                *expected_target,
+                "target cluster mismatch for {cmd:?}"
+            );
+            let json = serde_json::to_string(cmd).expect("serialize f19/f20 command");
+            let back: CoreCommand =
+                serde_json::from_str(&json).expect("deserialize f19/f20 command");
+            assert_eq!(cmd, &back);
+        }
+
+        // All 1 F-19 + 13 F-20 events serde round-trip and Debug formatting
+        let mut counts_by_kind = std::collections::BTreeMap::new();
+        counts_by_kind.insert("ConfigMap".to_owned(), 1);
+        let mut tags_by_object = std::collections::BTreeMap::new();
+        tags_by_object.insert(
+            "payments/checkout-0".to_owned(),
+            vec![
+                AttackPathRiskTag::PublicEntrypoint,
+                AttackPathRiskTag::SecretReadAccess,
+                AttackPathRiskTag::CriticalCve,
+            ],
+        );
+        let mut allocated = std::collections::BTreeMap::new();
+        let mut app_res = std::collections::BTreeMap::new();
+        app_res.insert("cpu".to_owned(), "500m".to_owned());
+        app_res.insert("memory".to_owned(), "512Mi".to_owned());
+        allocated.insert("app".to_owned(), app_res);
+
+        let events = [
+            CoreEvent::DaemonStatusUpdated(DaemonStatusInfo {
+                running: true,
+                pid: Some(9001),
+                protocol_version: 1,
+                app_version: "0.1.0".to_owned(),
+                build_id: "core:0.1.0-p1-1234".to_owned(),
+                endpoint: "/run/user/1000/clustivo/daemon.sock".to_owned(),
+                uptime_secs: 420,
+                connected_clients: 2,
+                connected_clusters: 3,
+                active_port_forwards: 1,
+                active_ssh_tunnels: 1,
+                mcp_running: false,
+                keep_alive_on_gui_close: true,
+                active_commands: 0,
+                active_terminals: 1,
+            }),
+            CoreEvent::YamlBlameReady(YamlBlameReport {
+                key: pod_key.clone(),
+                canonical_yaml: "apiVersion: v1\nkind: Pod\n".to_owned(),
+                lines: vec![YamlBlameLine {
+                    line_no: 1,
+                    manager: "argocd-controller".to_owned(),
+                    operation: "Apply".to_owned(),
+                    subresource: None,
+                    timestamp_epoch_ms: Some(1_750_000_000_000),
+                    field_path: "spec.containers[name=app].image".to_owned(),
+                    conflict: true,
+                }],
+                managers: vec![FieldManagerSummary {
+                    manager: "argocd-controller".to_owned(),
+                    operation: "Apply".to_owned(),
+                    line_count: 12,
+                    last_updated_epoch_ms: Some(1_750_000_000_000),
+                }],
+                conflict_paths: vec!["spec.containers[name=app].image".to_owned()],
+            }),
+            CoreEvent::OrphanedResourcesReady(OrphanSweepReport {
+                cluster_id: cid.clone(),
+                entries: vec![OrphanedResourceEntry {
+                    key: pvc_key.clone(),
+                    category: "Storage".to_owned(),
+                    reason: "PVC not mounted by any active Pod".to_owned(),
+                    reclaimable_storage_bytes: Some(10 * 1024 * 1024 * 1024),
+                    age_ms: Some(86_400_000),
+                    suppressed_by_annotation: false,
+                }],
+                counts_by_kind,
+                total_reclaimable_bytes: 10 * 1024 * 1024 * 1024,
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::OrphanedResourcesDeleted(OrphanDeleteResult {
+                backup_bundle_path: "/tmp/backups/orphans-prod-us-east-1750000000000.yaml"
+                    .to_owned(),
+                deleted_keys: vec![pvc_key.clone()],
+                failed: Vec::new(),
+            }),
+            CoreEvent::PolicyReportsReady(PolicyReportSummary {
+                cluster_id: cid.clone(),
+                pass_count: 14,
+                fail_count: 1,
+                warn_count: 2,
+                error_count: 0,
+                skip_count: 1,
+                findings: vec![PolicyReportFinding {
+                    report_name: "polr-ns-payments".to_owned(),
+                    policy: "disallow-privileged-containers".to_owned(),
+                    rule: "privileged-containers".to_owned(),
+                    source: "kyverno".to_owned(),
+                    category: "Pod Security Standards (Baseline)".to_owned(),
+                    severity: SecuritySeverity::High,
+                    result: PolicyReportResult::Fail,
+                    message: "Privileged mode is disallowed".to_owned(),
+                    target: Some(pod_key.clone()),
+                    timestamp_epoch_ms: Some(1_750_000_000_000),
+                }],
+                detected_sources: vec!["kyverno".to_owned()],
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::AttackPathsReady(AttackPathReport {
+                cluster_id: cid.clone(),
+                chains: vec![AttackPathChain {
+                    id: "ap-1".to_owned(),
+                    severity: SecuritySeverity::Critical,
+                    score: 92,
+                    hops: vec![pod_key.clone()],
+                    risk_tags: vec![
+                        AttackPathRiskTag::PublicEntrypoint,
+                        AttackPathRiskTag::HostEscape,
+                        AttackPathRiskTag::PrivilegedSa,
+                        AttackPathRiskTag::ClusterEscalation,
+                        AttackPathRiskTag::SecretReadAccess,
+                        AttackPathRiskTag::CloudIamRole,
+                        AttackPathRiskTag::NoEgressNetPol,
+                        AttackPathRiskTag::CriticalCve,
+                    ],
+                    summary: "Ingress -> checkout-0 -> cluster-admin SA".to_owned(),
+                    remediation: "Drop hostPath and restrict ServiceAccount RBAC".to_owned(),
+                }],
+                tags_by_object,
+                scanned_at_epoch_ms: 1_750_000_000_000,
+            }),
+            CoreEvent::PodResizePreviewReady(PodResizePreview {
+                key: pod_key.clone(),
+                supported: true,
+                unsupported_reason: None,
+                before_yaml: "cpu: 250m".to_owned(),
+                after_yaml: "cpu: 500m".to_owned(),
+                will_restart_containers: vec!["sidecar".to_owned()],
+                no_restart_containers: vec!["app".to_owned()],
+                server_status_resize: Some("Proposed".to_owned()),
+            }),
+            CoreEvent::PodResizeApplied(PodResizeStatus {
+                key: pod_key.clone(),
+                status_resize: Some("InProgress".to_owned()),
+                allocated_resources: allocated,
+                conditions: vec!["PodResizeInProgress=True".to_owned()],
+            }),
+            CoreEvent::PodStartupWaterfallReady(PodStartupWaterfall {
+                key: pod_key.clone(),
+                total_duration_ms: 14_500,
+                is_ready: true,
+                phases: vec![PodStartupPhase {
+                    phase_name: "ImagePull".to_owned(),
+                    start_epoch_ms: 1_750_000_001_000,
+                    duration_ms: 11_200,
+                    detail: "Pulled ghcr.io/acme/checkout:v2".to_owned(),
+                    bottleneck: true,
+                }],
+            }),
+            CoreEvent::IncidentsReady(vec![CorrelatedIncident {
+                id: "inc-1".to_owned(),
+                severity: HealthLevel::Error,
+                root_candidate: Some(pod_key.clone()),
+                title: "checkout-0 CrashLoopBackOff storm".to_owned(),
+                first_seen_epoch_ms: 1_750_000_000_000,
+                last_seen_epoch_ms: 1_750_000_300_000,
+                affected_resources: vec![pod_key.clone()],
+                alert_names: vec!["KubePodCrashLooping".to_owned()],
+                warning_event_count: 7,
+                summary: "7 warning events correlated with 1 firing alert".to_owned(),
+            }]),
+            CoreEvent::PvcDiskUsageReady(vec![PvcDiskUsageRow {
+                pvc_key,
+                pod_name: Some("checkout-0".to_owned()),
+                node_name: Some("node-1".to_owned()),
+                storage_class: Some("gp3".to_owned()),
+                volume_attributes_class: Some("fast-io".to_owned()),
+                allow_expansion: true,
+                capacity_bytes: 20 * 1024 * 1024 * 1024,
+                used_bytes: Some(15 * 1024 * 1024 * 1024),
+                available_bytes: Some(5 * 1024 * 1024 * 1024),
+                used_percent: Some(75.0),
+                inodes_used_percent: Some(12.5),
+                source: MetricsSourceKind::MetricsServer,
+                note: None,
+            }]),
+            CoreEvent::ClusterWorkspacesUpdated(vec![workspace]),
+            CoreEvent::GlobalSearchResults(vec![GlobalSearchHit {
+                cluster_id: cid.clone(),
+                key: pod_key,
+                status: "CrashLoopBackOff".to_owned(),
+                health: HealthLevel::Error,
+                matched_fields: vec!["name".to_owned(), "status".to_owned()],
+            }]),
+            CoreEvent::BreakGlassStateUpdated(vec![BreakGlassUnlockState {
+                cluster_id: cid,
+                cluster_name: "prod-us-east".to_owned(),
+                unlocked_at_epoch_ms: 1_750_000_000_000,
+                expires_at_epoch_ms: 1_750_000_900_000,
+                duration: BreakGlassDuration::Minutes15,
+                reason: Some("Emergency fix".to_owned()),
+            }]),
+        ];
+
+        assert_eq!(events.len(), 14);
+        for evt in &events {
+            let json = serde_json::to_string(evt).expect("serialize f19/f20 evt");
+            let back: CoreEvent = serde_json::from_str(&json).expect("deserialize f19/f20 evt");
             assert_eq!(evt, &back);
             assert!(!format!("{evt:?}").is_empty());
         }

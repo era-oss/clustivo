@@ -1,6 +1,8 @@
 //! Analysis, security, upgrade readiness, TLS certificate inspection, cloud IAM insights,
 //! custom guardrail policy packs, OpenAPI v3 documentation, and YAML template catalog DTOs.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey};
@@ -315,7 +317,7 @@ pub struct YamlTemplateEntry {
     pub supported_in_cluster: bool,
 }
 
-/// Kind of Kubernetes admission control object inspected by [`WebhookAuditReport`] (`F-05.8`).
+/// Kind of Kubernetes admission control object inspected by [`WebhookAuditReport`] (`F-05.8`, `F-20.3`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebhookKind {
@@ -323,6 +325,8 @@ pub enum WebhookKind {
     #[default]
     ValidatingWebhookConfiguration,
     ValidatingAdmissionPolicy,
+    MutatingAdmissionPolicy,
+    MutatingAdmissionPolicyBinding,
 }
 
 /// Operational risk classification for an admission webhook or policy (`F-05.8`).
@@ -478,4 +482,91 @@ pub struct OperatorMicroViewSummary {
     pub summary: String,
     #[serde(default)]
     pub rows: Vec<OperatorResourceRow>,
+}
+
+/// Evaluation outcome of a single `wgpolicyk8s.io` PolicyReport or Gatekeeper finding (`F-20.3`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyReportResult {
+    Pass,
+    Fail,
+    #[default]
+    Warn,
+    Error,
+    Skip,
+}
+
+/// Single policy finding parsed from `PolicyReport`, `ClusterPolicyReport`, or Gatekeeper (`F-20.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyReportFinding {
+    pub report_name: String,
+    pub policy: String,
+    pub rule: String,
+    /// e.g. `"kyverno"`, `"trivy"`, `"kubescape"`, `"falco"`, `"gatekeeper"`.
+    pub source: String,
+    pub category: String,
+    pub severity: SecuritySeverity,
+    pub result: PolicyReportResult,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<ObjectKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_epoch_ms: Option<i64>,
+}
+
+/// Aggregated cluster policy report summary across detected policy engines (`F-20.3`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyReportSummary {
+    pub cluster_id: ClusterId,
+    pub pass_count: usize,
+    pub fail_count: usize,
+    pub warn_count: usize,
+    pub error_count: usize,
+    pub skip_count: usize,
+    #[serde(default)]
+    pub findings: Vec<PolicyReportFinding>,
+    #[serde(default)]
+    pub detected_sources: Vec<String>,
+    pub scanned_at_epoch_ms: i64,
+}
+
+/// Risk factor tag attached to objects and chains in the DevSec Attack-Path Graph (`F-20.4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttackPathRiskTag {
+    #[default]
+    PublicEntrypoint,
+    HostEscape,
+    PrivilegedSa,
+    ClusterEscalation,
+    SecretReadAccess,
+    CloudIamRole,
+    NoEgressNetPol,
+    CriticalCve,
+}
+
+/// Ranked toxic-combination attack chain composed from topology, reachability, RBAC, IAM & CVEs (`F-20.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttackPathChain {
+    pub id: String,
+    pub severity: SecuritySeverity,
+    /// Weighted risk score (`0..=100`).
+    pub score: u8,
+    #[serde(default)]
+    pub hops: Vec<ObjectKey>,
+    #[serde(default)]
+    pub risk_tags: Vec<AttackPathRiskTag>,
+    pub summary: String,
+    pub remediation: String,
+}
+
+/// Complete DevSec attack-path analysis report for a cluster (`F-20.4`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttackPathReport {
+    pub cluster_id: ClusterId,
+    #[serde(default)]
+    pub chains: Vec<AttackPathChain>,
+    #[serde(default)]
+    pub tags_by_object: BTreeMap<String, Vec<AttackPathRiskTag>>,
+    pub scanned_at_epoch_ms: i64,
 }

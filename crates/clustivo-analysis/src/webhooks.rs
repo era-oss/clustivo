@@ -120,6 +120,8 @@ pub fn analyze_webhook_objects(
             "MutatingWebhookConfiguration" => WebhookKind::MutatingWebhookConfiguration,
             "ValidatingWebhookConfiguration" => WebhookKind::ValidatingWebhookConfiguration,
             "ValidatingAdmissionPolicy" => WebhookKind::ValidatingAdmissionPolicy,
+            "MutatingAdmissionPolicy" => WebhookKind::MutatingAdmissionPolicy,
+            "MutatingAdmissionPolicyBinding" => WebhookKind::MutatingAdmissionPolicyBinding,
             _ => continue,
         };
 
@@ -130,6 +132,9 @@ pub fn analyze_webhook_objects(
             }
             WebhookKind::ValidatingAdmissionPolicy => {
                 audit_validating_admission_policy(obj, &mut entries);
+            }
+            WebhookKind::MutatingAdmissionPolicy | WebhookKind::MutatingAdmissionPolicyBinding => {
+                // Full MutatingAdmissionPolicy audit implemented in Wave 2 (F-20.3).
             }
         }
     }

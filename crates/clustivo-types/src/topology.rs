@@ -16,6 +16,15 @@ pub enum TopologyLayoutKind {
     Force,
 }
 
+/// Visual overlay mode applied onto Clustivo's Topology Map (`F-20.4`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopologyOverlayMode {
+    #[default]
+    Standard,
+    DevSecAttackSurface,
+}
+
 /// Semantic edge classification connecting two Kubernetes objects in the topology graph.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

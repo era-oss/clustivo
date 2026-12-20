@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey};
 use crate::portforward::PortForwardId;
-use crate::resource::ResourceRecord;
+use crate::resource::{HealthLevel, ResourceRecord};
 
 /// Options controlling safe PDB-aware Node draining (`F-04.6`, `F-14.3`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -410,4 +410,132 @@ pub struct LocalDriftEntry {
     pub live_yaml: Option<String>,
     #[serde(default)]
     pub summary: String,
+}
+
+/// Single line of canonical YAML annotated with Server-Side Apply `managedFields` ownership (`F-20.1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YamlBlameLine {
+    pub line_no: u32,
+    pub manager: String,
+    pub operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subresource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp_epoch_ms: Option<i64>,
+    pub field_path: String,
+    #[serde(default)]
+    pub conflict: bool,
+}
+
+/// Aggregated ownership summary per Server-Side Apply field manager (`F-20.1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldManagerSummary {
+    pub manager: String,
+    pub operation: String,
+    pub line_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_updated_epoch_ms: Option<i64>,
+}
+
+/// Complete `managedFields` YAML blame report for a Kubernetes object (`F-20.1`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YamlBlameReport {
+    pub key: ObjectKey,
+    pub canonical_yaml: String,
+    #[serde(default)]
+    pub lines: Vec<YamlBlameLine>,
+    #[serde(default)]
+    pub managers: Vec<FieldManagerSummary>,
+    #[serde(default)]
+    pub conflict_paths: Vec<String>,
+}
+
+/// Classification of a container's lifecycle role within a Pod (`F-20.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerRoleKind {
+    #[default]
+    Main,
+    Init,
+    /// Kubernetes 1.33 GA native sidecar (`initContainers` with `restartPolicy: Always`).
+    Sidecar,
+    Ephemeral,
+}
+
+/// Container restart behavior declared in `spec.containers[*].resizePolicy` (`F-20.5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContainerResizePolicy {
+    #[default]
+    NotRequired,
+    RestartContainer,
+}
+
+/// Desired in-place CPU/memory resize payload for a single Pod container (`F-20.5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodContainerResizeSpec {
+    pub container_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_request: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit: Option<String>,
+    #[serde(default)]
+    pub cpu_restart_policy: ContainerResizePolicy,
+    #[serde(default)]
+    pub memory_restart_policy: ContainerResizePolicy,
+}
+
+/// Server-side dry-run preview and restart impact for in-place Pod vertical resize (`F-20.5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodResizePreview {
+    pub key: ObjectKey,
+    pub supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsupported_reason: Option<String>,
+    pub before_yaml: String,
+    pub after_yaml: String,
+    #[serde(default)]
+    pub will_restart_containers: Vec<String>,
+    #[serde(default)]
+    pub no_restart_containers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_status_resize: Option<String>,
+}
+
+/// Observed status after applying an in-place Pod vertical resize (`F-20.5`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PodResizeStatus {
+    pub key: ObjectKey,
+    /// e.g. `Proposed`, `InProgress`, `Deferred`, or `Infeasible`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_resize: Option<String>,
+    #[serde(default)]
+    pub allocated_resources: BTreeMap<String, BTreeMap<String, String>>,
+    #[serde(default)]
+    pub conditions: Vec<String>,
+}
+
+/// Cross-cluster global search query (`F-20.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSearchQuery {
+    pub expr: String,
+    #[serde(default)]
+    pub cluster_ids: Vec<ClusterId>,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+/// Single resource hit returned by a cross-cluster global search (`F-20.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobalSearchHit {
+    pub cluster_id: ClusterId,
+    pub key: ObjectKey,
+    pub status: String,
+    pub health: HealthLevel,
+    #[serde(default)]
+    pub matched_fields: Vec<String>,
 }

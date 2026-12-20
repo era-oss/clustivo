@@ -5346,6 +5346,22 @@ impl GuiState {
                     msg,
                 );
             }
+            CoreEvent::DaemonStatusUpdated(_)
+            | CoreEvent::YamlBlameReady(_)
+            | CoreEvent::OrphanedResourcesReady(_)
+            | CoreEvent::OrphanedResourcesDeleted(_)
+            | CoreEvent::PolicyReportsReady(_)
+            | CoreEvent::AttackPathsReady(_)
+            | CoreEvent::PodResizePreviewReady(_)
+            | CoreEvent::PodResizeApplied(_)
+            | CoreEvent::PodStartupWaterfallReady(_)
+            | CoreEvent::IncidentsReady(_)
+            | CoreEvent::PvcDiskUsageReady(_)
+            | CoreEvent::ClusterWorkspacesUpdated(_)
+            | CoreEvent::GlobalSearchResults(_)
+            | CoreEvent::BreakGlassStateUpdated(_) => {
+                // Handled in Wave 4 GUI wiring for F-19 and F-20.
+            }
             CoreEvent::WarningToast(msg) => {
                 self.push_toast(GuiToastLevel::Warn, "Clustivo", msg);
             }

@@ -3570,6 +3570,29 @@ impl RealCoreBackend {
                 .await
             }
             CoreCommand::OpenAppLogFile => self.handle_open_app_log_file().await,
+
+            // --- F-19 User-Space Daemon & F-20 Global P0 Stubs (implemented in Wave 2/3) ---
+            CoreCommand::GetDaemonStatus
+            | CoreCommand::StopDaemon
+            | CoreCommand::RestartDaemon
+            | CoreCommand::ComputeYamlBlame { .. }
+            | CoreCommand::ScanOrphanedResources { .. }
+            | CoreCommand::DeleteOrphanedResources { .. }
+            | CoreCommand::InspectPolicyReports { .. }
+            | CoreCommand::AnalyzeAttackPaths { .. }
+            | CoreCommand::PreviewResizePodInPlace { .. }
+            | CoreCommand::ResizePodInPlace { .. }
+            | CoreCommand::UpdatePvcVolumeAttributesClass { .. }
+            | CoreCommand::ComputePodStartupWaterfall { .. }
+            | CoreCommand::BuildIncidents { .. }
+            | CoreCommand::ComputePvcDiskUsage { .. }
+            | CoreCommand::SaveClusterWorkspace(_)
+            | CoreCommand::DeleteClusterWorkspace { .. }
+            | CoreCommand::GlobalSearchAcrossClusters(_)
+            | CoreCommand::UnlockClusterTemporarily { .. }
+            | CoreCommand::RelockCluster { .. } => Err(AppError::unsupported(
+                "command handler is scheduled for Wave 2/3 implementation",
+            )),
         }
     }
 }

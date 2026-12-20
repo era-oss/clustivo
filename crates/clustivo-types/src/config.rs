@@ -403,6 +403,66 @@ pub struct KubeBinaryOverride {
     pub helm_path: Option<String>,
 }
 
+/// Named multi-cluster workspace grouping clusters and default namespaces (`F-20.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClusterWorkspaceDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub cluster_ids: Vec<ClusterId>,
+    #[serde(default)]
+    pub default_namespaces: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_hex: Option<String>,
+}
+
+/// Allowed time-boxed Break-Glass Prod unlock durations (`F-20.8`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BreakGlassDuration {
+    Minutes5,
+    #[default]
+    Minutes15,
+    Minutes30,
+}
+
+impl BreakGlassDuration {
+    /// Exhaustive list of all supported Break-Glass unlock durations.
+    pub const ALL: [Self; 3] = [Self::Minutes5, Self::Minutes15, Self::Minutes30];
+
+    /// Returns the unlock duration in seconds.
+    #[must_use]
+    pub const fn as_secs(self) -> u64 {
+        match self {
+            Self::Minutes5 => 300,
+            Self::Minutes15 => 900,
+            Self::Minutes30 => 1_800,
+        }
+    }
+
+    /// Returns the compact human-readable duration label.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Minutes5 => "5m",
+            Self::Minutes15 => "15m",
+            Self::Minutes30 => "30m",
+        }
+    }
+}
+
+/// Active temporary Break-Glass unlock record for a single cluster (`F-20.8`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakGlassUnlockState {
+    pub cluster_id: ClusterId,
+    pub cluster_name: String,
+    pub unlocked_at_epoch_ms: i64,
+    pub expires_at_epoch_ms: i64,
+    pub duration: BreakGlassDuration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Top-level user configuration persisted atomically to `config.toml`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -448,6 +508,9 @@ pub struct AppConfig {
     pub kube_binary_overrides: BTreeMap<ClusterId, KubeBinaryOverride>,
     #[serde(default)]
     pub app_projects: Vec<AppProject>,
+    /// Named multi-cluster workspaces (`F-20.8`).
+    #[serde(default)]
+    pub cluster_workspaces: Vec<ClusterWorkspaceDef>,
     #[serde(default)]
     pub update_settings: UpdateSettings,
     /// Enables auto-connecting/spawning the local User-Space Daemon (`F-19`).
@@ -501,6 +564,7 @@ impl Default for AppConfig {
             tray_enabled: false,
             kube_binary_overrides: BTreeMap::new(),
             app_projects: Vec::new(),
+            cluster_workspaces: Vec::new(),
             update_settings: UpdateSettings::default(),
             daemon_enabled: true,
             daemon_keep_alive_on_close: true,

@@ -3315,6 +3315,28 @@ impl CoreBackend for MockCoreBackend {
                 // Safe no-op in MockCoreBackend so headless tests never launch host apps.
                 Ok(())
             }
+            // --- F-19 User-Space Daemon & F-20 Global P0 Stubs (implemented in Wave 2/3) ---
+            CoreCommand::GetDaemonStatus
+            | CoreCommand::StopDaemon
+            | CoreCommand::RestartDaemon
+            | CoreCommand::ComputeYamlBlame { .. }
+            | CoreCommand::ScanOrphanedResources { .. }
+            | CoreCommand::DeleteOrphanedResources { .. }
+            | CoreCommand::InspectPolicyReports { .. }
+            | CoreCommand::AnalyzeAttackPaths { .. }
+            | CoreCommand::PreviewResizePodInPlace { .. }
+            | CoreCommand::ResizePodInPlace { .. }
+            | CoreCommand::UpdatePvcVolumeAttributesClass { .. }
+            | CoreCommand::ComputePodStartupWaterfall { .. }
+            | CoreCommand::BuildIncidents { .. }
+            | CoreCommand::ComputePvcDiskUsage { .. }
+            | CoreCommand::SaveClusterWorkspace(_)
+            | CoreCommand::DeleteClusterWorkspace { .. }
+            | CoreCommand::GlobalSearchAcrossClusters(_)
+            | CoreCommand::UnlockClusterTemporarily { .. }
+            | CoreCommand::RelockCluster { .. } => Err(AppError::unsupported(
+                "mock command handler is scheduled for Wave 2/3 implementation",
+            )),
         }
     }
 
@@ -3646,4 +3668,25 @@ fn simple_line_diff(from: &str, to: &str) -> (Vec<HelmDiffLine>, usize, usize) {
         }
     }
     (out, added, removed)
+}
+
+#[cfg(test)]
+mod contract_tests {
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Serialize, Deserialize)]
+    struct WireCommandEnvelope {
+        cmd: clustivo_types::CoreCommand,
+    }
+
+    #[test]
+    fn core_wire_contracts_implement_serde() {
+        let env = WireCommandEnvelope {
+            cmd: clustivo_types::CoreCommand::GetDaemonStatus,
+        };
+        let encoded = serde_json::to_string(&env).expect("serialize wire envelope");
+        let decoded: WireCommandEnvelope =
+            serde_json::from_str(&encoded).expect("deserialize wire envelope");
+        assert_eq!(decoded.cmd, clustivo_types::CoreCommand::GetDaemonStatus);
+    }
 }

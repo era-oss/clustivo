@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::ClusterId;
+use crate::identity::{ClusterId, ObjectKey};
 
 /// Display unit for a [`MetricsSeries`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -292,4 +292,31 @@ pub struct OpenCostAllocation {
     pub window: String,
     #[serde(default)]
     pub estimated: bool,
+}
+
+/// Mounted PersistentVolumeClaim disk & inode utilization row (`df-pv`, `F-20.7`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct PvcDiskUsageRow {
+    pub pvc_key: ObjectKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_attributes_class: Option<String>,
+    pub allow_expansion: bool,
+    pub capacity_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inodes_used_percent: Option<f64>,
+    pub source: MetricsSourceKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }

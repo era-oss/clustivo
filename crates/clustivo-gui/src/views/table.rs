@@ -1432,6 +1432,8 @@ fn render_webhooks_audit_strip<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Option
                 WebhookKind::MutatingWebhookConfiguration => "Mutating",
                 WebhookKind::ValidatingWebhookConfiguration => "Validating",
                 WebhookKind::ValidatingAdmissionPolicy => "AdmissionPolicy",
+                WebhookKind::MutatingAdmissionPolicy => "MutatingPolicy",
+                WebhookKind::MutatingAdmissionPolicyBinding => "MutatingBinding",
             };
             let risk_colors = match entry.risk {
                 WebhookRiskLevel::Critical => theme.k8s.failed,

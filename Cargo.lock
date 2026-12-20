@@ -832,6 +832,7 @@ dependencies = [
  "clustivo-terminal",
  "clustivo-types",
  "k8s-openapi",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

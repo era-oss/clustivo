@@ -1224,6 +1224,247 @@ define_i18n_catalog! {
         "Background daemon restarted (PID {pid})",
         "Đã khởi động lại dịch vụ nền (PID {pid})"
     ),
+
+    // F-20.1: managedFields YAML Blame & SSA Conflict Inspector
+    BlameToggle => ("blame.toggle", "Blame", "Nguồn gốc"),
+    BlameManagerFilter => ("blame.manager_filter", "Filter by manager…", "Lọc theo trình quản lý…"),
+    BlameConflictsTitle => ("blame.conflicts_title", "SSA Conflicts", "Xung đột SSA"),
+    BlameNoManagedFields => (
+        "blame.no_managed_fields",
+        "No managedFields recorded on this object",
+        "Đối tượng này không có dữ liệu managedFields"
+    ),
+    BlameOpApply => ("blame.op_apply", "Apply", "Áp dụng (SSA)"),
+    BlameOpUpdate => ("blame.op_update", "Update", "Cập nhật"),
+
+    // F-20.2: Orphan Sweeper (kor-style)
+    NavOrphans => ("nav.orphans", "Orphan Sweeper", "Dọn Tài Nguyên Thừa"),
+    OrphansNav => ("orphans.nav", "Orphan Sweeper", "Dọn Tài Nguyên Thừa"),
+    OrphansTitle => ("orphans.title", "Orphaned & Unused Resources", "Tài Nguyên Thừa & Không Dùng"),
+    OrphansSweepBtn => ("orphans.sweep_btn", "Sweep Orphans", "Quét Tài Nguyên Thừa"),
+    OrphansReclaimable => ("orphans.reclaimable", "Reclaimable Storage", "Dung Lượng Thu Hồi"),
+    OrphansBackupNotice => (
+        "orphans.backup_notice",
+        "Backup saved before delete",
+        "Đã lưu bản sao lưu trước khi xóa"
+    ),
+    OrphansDeleteSelected => ("orphans.delete_selected", "Delete Selected", "Xóa Mục Đã Chọn"),
+    OrphansConfirmProdTitle => (
+        "orphans.confirm_prod_title",
+        "Confirm Production Orphan Delete",
+        "Xác Nhận Xóa Tài Nguyên Thừa Trên Production"
+    ),
+    OrphansKeptAnnotation => (
+        "orphans.kept_annotation",
+        "Protected by keep annotation",
+        "Được bảo vệ bởi annotation giữ lại"
+    ),
+
+    // F-20.3: Unified PolicyReport Viewer & MutatingAdmissionPolicy
+    NavPolicyReports => ("nav.policy_reports", "Policy Reports", "Báo Cáo Chính Sách"),
+    PolicyReportsNav => ("policy_reports.nav", "Policy Reports", "Báo Cáo Chính Sách"),
+    PolicyReportsTitle => (
+        "policy_reports.title",
+        "Cluster Policy Reports",
+        "Báo Cáo Chính Sách Cụm"
+    ),
+    PolicyReportsPass => ("policy_reports.pass", "Pass", "Đạt"),
+    PolicyReportsFail => ("policy_reports.fail", "Fail", "Không đạt"),
+    PolicyReportsWarn => ("policy_reports.warn", "Warn", "Cảnh báo"),
+    PolicyReportsSourceFilter => (
+        "policy_reports.source_filter",
+        "Filter by policy engine…",
+        "Lọc theo công cụ chính sách…"
+    ),
+    PolicyReportsMutatingAdmission => (
+        "policy_reports.mutating_admission",
+        "Mutating Admission Policies",
+        "Chính Sách Mutating Admission"
+    ),
+
+    // F-20.4: DevSec Attack-Path Graph & Topology Overlay
+    NavAttackPaths => ("nav.attack_paths", "Attack Paths", "Đường Tấn Công"),
+    AttackPathsNav => ("attack_paths.nav", "Attack Paths", "Đường Tấn Công"),
+    AttackPathsTitle => (
+        "attack_paths.title",
+        "DevSec Attack-Path Analysis",
+        "Phân Tích Đường Tấn Công DevSec"
+    ),
+    AttackPathsDevsecOverlay => (
+        "attack_paths.devsec_overlay",
+        "DevSec Overlay",
+        "Lớp Phủ DevSec"
+    ),
+    AttackPathsPublicEntrypoint => (
+        "attack_paths.public_entrypoint",
+        "Public Entrypoint",
+        "Điểm Vào Công Khai"
+    ),
+    AttackPathsScore => ("attack_paths.score", "Risk Score", "Điểm Rủi Ro"),
+    AttackPathsRemediation => ("attack_paths.remediation", "Remediation", "Khắc Phục"),
+    AttackPathsEmpty => (
+        "attack_paths.empty",
+        "No high-risk attack paths detected",
+        "Không phát hiện đường tấn công rủi ro cao"
+    ),
+
+    // F-20.5: K8s 1.33-1.35 Native First-Class Support
+    ResizeBtn => ("resize.btn", "Resize In-Place", "Đổi Tài Nguyên Trực Tiếp"),
+    ResizeDialogTitle => (
+        "resize.dialog_title",
+        "In-Place Pod Vertical Resize",
+        "Điều Chỉnh CPU/RAM Pod Trực Tiếp"
+    ),
+    ResizeDryRunPreview => (
+        "resize.dry_run_preview",
+        "Server Dry-Run Preview",
+        "Xem Trước Dry-Run Trên Máy Chủ"
+    ),
+    ResizePolicyNoRestart => (
+        "resize.policy_no_restart",
+        "NotRequired (No Restart)",
+        "Không cần khởi động lại"
+    ),
+    ResizePolicyRestart => (
+        "resize.policy_restart",
+        "RestartContainer",
+        "Khởi động lại Container"
+    ),
+    ResizeUnsupported => (
+        "resize.unsupported",
+        "In-place Pod resize is not supported on this cluster",
+        "Cụm này không hỗ trợ điều chỉnh tài nguyên Pod trực tiếp"
+    ),
+    ResizeConfirmProd => (
+        "resize.confirm_prod",
+        "Type Pod name to confirm production resize",
+        "Nhập tên Pod để xác nhận đổi tài nguyên trên Production"
+    ),
+    PodRoleSidecar => ("pod.role_sidecar", "Sidecar", "Sidecar"),
+    NavVolumeAttributesClasses => (
+        "nav.volume_attributes_classes",
+        "VolumeAttributesClasses",
+        "VolumeAttributesClasses"
+    ),
+    NavServiceCidrs => ("nav.service_cidrs", "ServiceCIDRs", "ServiceCIDRs"),
+
+    // F-20.6: Pod Startup Latency Waterfall & Correlated Incidents
+    WaterfallTitle => (
+        "waterfall.title",
+        "Startup Waterfall",
+        "Tiến Trình Khởi Động"
+    ),
+    WaterfallTotal => ("waterfall.total", "Total Startup", "Tổng Thời Gian Khởi Động"),
+    WaterfallBottleneck => ("waterfall.bottleneck", "Bottleneck", "Điểm Nghẽn"),
+    WaterfallPhaseScheduling => ("waterfall.phase_scheduling", "Scheduling", "Lập Lịch"),
+    WaterfallPhaseVolumeAttach => (
+        "waterfall.phase_volume_attach",
+        "Volume Attach",
+        "Gắn Ổ Đĩa"
+    ),
+    WaterfallPhaseImagePull => ("waterfall.phase_image_pull", "Image Pull", "Tải Image"),
+    WaterfallPhaseInitContainers => (
+        "waterfall.phase_init_containers",
+        "Init Containers",
+        "Container Khởi Tạo"
+    ),
+    WaterfallPhaseContainerStart => (
+        "waterfall.phase_container_start",
+        "Container Start",
+        "Khởi Chạy Container"
+    ),
+    WaterfallPhaseReadinessProbe => (
+        "waterfall.phase_readiness_probe",
+        "Readiness Probe",
+        "Kiểm Tra Sẵn Sàng"
+    ),
+    WaterfallPhaseReady => ("waterfall.phase_ready", "Ready", "Sẵn Sàng"),
+    IncidentsTitle => ("incidents.title", "Incidents", "Sự Cố Liên Kết"),
+    IncidentsRootCandidate => (
+        "incidents.root_candidate",
+        "Root Candidate",
+        "Nguyên Nhân Gốc Dự Kiến"
+    ),
+    IncidentsAlertsCount => (
+        "incidents.alerts_count",
+        "{count} alerts",
+        "{count} cảnh báo"
+    ),
+    IncidentsEventsCount => (
+        "incidents.events_count",
+        "{count} warning events",
+        "{count} sự kiện cảnh báo"
+    ),
+
+    // F-20.7: Mounted PVC Disk Usage Dashboard (df-pv)
+    NavVolumeUsage => (
+        "nav.volume_usage",
+        "Volume Usage (df-pv)",
+        "Dung Lượng Ổ Đĩa (df-pv)"
+    ),
+    DfpvNav => ("dfpv.nav", "Volume Usage (df-pv)", "Dung Lượng Ổ Đĩa (df-pv)"),
+    DfpvTitle => (
+        "dfpv.title",
+        "Mounted PVC Disk Usage (df-pv)",
+        "Dung Lượng Đĩa PVC Đang Gắn (df-pv)"
+    ),
+    DfpvUsed => ("dfpv.used", "Used", "Đã dùng"),
+    DfpvAvailable => ("dfpv.available", "Available", "Còn trống"),
+    DfpvInodes => ("dfpv.inodes", "Inodes", "Inodes"),
+    DfpvResizeBtn => ("dfpv.resize_btn", "Expand PVC", "Mở Rộng PVC"),
+    DfpvRbacFallback => (
+        "dfpv.rbac_fallback",
+        "Kubelet proxy restricted (RBAC); using fallback metrics",
+        "Kubelet proxy bị hạn chế quyền (RBAC); đang dùng chỉ số dự phòng"
+    ),
+
+    // F-20.8: Multi-Cluster Workspaces, Cross-Cluster Global Search & Break-Glass Prod Unlock
+    WorkspaceTitle => ("workspace.title", "Workspaces", "Không Gian Làm Việc"),
+    WorkspaceNew => ("workspace.new", "New Workspace", "Tạo Không Gian Mới"),
+    WorkspaceSwitch => ("workspace.switch", "Switch Workspace", "Chuyển Không Gian"),
+    GlobalSearchTitle => (
+        "global_search.title",
+        "Global Cross-Cluster Search",
+        "Tìm Kiếm Toàn Cụm"
+    ),
+    GlobalSearchPlaceholder => (
+        "global_search.placeholder",
+        "Search pods, services, images across all connected clusters…",
+        "Tìm pod, service, image trên tất cả cụm đã kết nối…"
+    ),
+    GlobalSearchShortcut => (
+        "global_search.shortcut",
+        "Cmd/Ctrl+Shift+F",
+        "Cmd/Ctrl+Shift+F"
+    ),
+    BreakGlassUnlockBtn => (
+        "break_glass.unlock_btn",
+        "Break-Glass Unlock",
+        "Mở Khóa Khẩn Cấp"
+    ),
+    BreakGlassDialogTitle => (
+        "break_glass.dialog_title",
+        "Temporary Break-Glass Production Unlock",
+        "Mở Khóa Khẩn Cấp Tạm Thời Cho Production"
+    ),
+    BreakGlassTypeClusterHint => (
+        "break_glass.type_cluster_hint",
+        "Type cluster name to confirm temporary unlock",
+        "Nhập tên cụm để xác nhận mở khóa tạm thời"
+    ),
+    BreakGlassDuration => ("break_glass.duration", "Duration", "Thời Lượng"),
+    BreakGlassReason => ("break_glass.reason", "Audit Reason", "Lý Do Kiểm Toán"),
+    BreakGlassCountdownPill => (
+        "break_glass.countdown_pill",
+        "Unlocked {time} · Re-lock",
+        "Mở khóa {time} · Khóa lại"
+    ),
+    BreakGlassRelockNow => ("break_glass.relock_now", "Re-lock Now", "Khóa Lại Ngay"),
+    BreakGlassGlobalRoBlocked => (
+        "break_glass.global_ro_blocked",
+        "Global Read-Only mode cannot be bypassed by Break-Glass unlock",
+        "Chế độ Chỉ Đọc Toàn Cục không thể bị vượt qua bởi Mở Khóa Khẩn Cấp"
+    ),
 }
 
 /// Looks up a static localized string by key.
