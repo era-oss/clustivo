@@ -50,6 +50,8 @@ env:
   CARGO_DIST_PS1_SHA256: "71ba4767a6fc2c0a553bb098cfab3c233e23558d2a21b598e2feb56427b113d3"
   CARGO_SBOM_VERSION: "cargo-sbom-v0.10.0"
   CARGO_SBOM_X64_LINUX_SHA256: "860a50d3e009c72fefc12506869cc11ea34d240c65da65cda2c491ed2aaa34f3"
+  WIX_VERSION: "wix3141rtm"
+  WIX_BINARIES_SHA256: "6ac824e1642d6f7277d0ed7ea09411a508f6116ba6fae0aa5f2c7daa2ff43d31"
 
 jobs:
   plan:
@@ -356,14 +358,14 @@ jobs:
           WINDOWS_SIGN_PFX_BASE64: ${{ secrets.WINDOWS_SIGN_PFX_BASE64 }}
           WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
         run: |
-          cargo build --locked --profile dist --target $env:TARGET -p clustivo-gui
           if ([string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PFX_BASE64) -or [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
             if ($env:CLUSTIVO_SIGNING_POLICY -eq 'required') {
               throw "CLUSTIVO_SIGNING_POLICY=required but WINDOWS_SIGN_PFX_BASE64 / WINDOWS_SIGN_PASSWORD are unset."
             }
-            Write-Host "warning: Windows Authenticode secrets unset; leaving pre-built clustivo.exe unsigned (CLUSTIVO_SIGNING_POLICY=$($env:CLUSTIVO_SIGNING_POLICY))."
+            Write-Host "warning: Windows Authenticode secrets unset; skipping Phase 1 pre-build & leaving clustivo.exe unsigned (CLUSTIVO_SIGNING_POLICY=$($env:CLUSTIVO_SIGNING_POLICY))."
             exit 0
           }
+          cargo build --locked --profile dist --target $env:TARGET -p clustivo-gui
           $pfxPath = Join-Path ([System.IO.Path]::GetTempPath()) ("clustivo-sign-bin-" + [System.Guid]::NewGuid().ToString("N") + ".pfx")
           try {
             [System.IO.File]::WriteAllBytes($pfxPath, [System.Convert]::FromBase64String(($env:WINDOWS_SIGN_PFX_BASE64 -replace '\s', '')))
@@ -386,6 +388,56 @@ jobs:
           } finally {
             if (Test-Path -LiteralPath $pfxPath) { Remove-Item -LiteralPath $pfxPath -Force }
           }
+
+      - name: Ensure WiX Toolset v3 (candle.exe) is available (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Get-Command candle.exe -ErrorAction SilentlyContinue) {
+            Write-Host "WiX v3 candle.exe already on PATH: $((Get-Command candle.exe).Source)"
+            exit 0
+          }
+          if ($env:WIX) {
+            $existingWixBin = Join-Path $env:WIX 'bin'
+            if (Test-Path -LiteralPath (Join-Path $existingWixBin 'candle.exe')) {
+              $existingWixBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Using pre-installed WiX v3 at $existingWixBin"
+              exit 0
+            }
+            if (Test-Path -LiteralPath (Join-Path $env:WIX 'candle.exe')) {
+              $env:WIX | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              Write-Host "Using pre-installed WiX v3 at $env:WIX"
+              exit 0
+            }
+          }
+          $wixZip = Join-Path $env:RUNNER_TEMP 'wix314-binaries.zip'
+          $wixRoot = Join-Path $env:RUNNER_TEMP 'wix'
+          $wixBin = Join-Path $wixRoot 'bin'
+          $wixUrl = "https://github.com/wixtoolset/wix3/releases/download/${env:WIX_VERSION}/wix314-binaries.zip"
+          try {
+            Write-Host "Downloading WiX v3 binaries from $wixUrl"
+            Invoke-WebRequest -Uri $wixUrl -OutFile $wixZip -UseBasicParsing
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $wixZip).Hash.ToLowerInvariant()
+            if ($actual -ne $env:WIX_BINARIES_SHA256) {
+              throw "SHA-256 mismatch for wix314-binaries.zip: expected $($env:WIX_BINARIES_SHA256), got $actual"
+            }
+            if (Test-Path -LiteralPath $wixRoot) { Remove-Item -LiteralPath $wixRoot -Recurse -Force }
+            New-Item -ItemType Directory -Force -Path $wixBin | Out-Null
+            Expand-Archive -LiteralPath $wixZip -DestinationPath $wixBin -Force
+          } finally {
+            if (Test-Path -LiteralPath $wixZip) { Remove-Item -LiteralPath $wixZip -Force }
+          }
+          $candleExe = Join-Path $wixBin 'candle.exe'
+          if (-not (Test-Path -LiteralPath $candleExe)) {
+            throw "Expected candle.exe at $candleExe after extracting wix314-binaries.zip"
+          }
+          & $candleExe -? | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "candle.exe -? failed with exit code $LASTEXITCODE"
+          }
+          $wixBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "WIX=${wixRoot}\" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Installed SHA-256 verified WiX v3 (${env:WIX_VERSION}) to $wixBin"
 
       - name: Build artifacts with cargo-dist
         shell: bash

@@ -402,6 +402,17 @@ fn release_workflow_contract_invariants() {
         release.contains("target: aarch64-pc-windows-msvc\n            runner: windows-11-arm"),
         "release.yml must build aarch64-pc-windows-msvc on windows-11-arm"
     );
+    assert!(
+        release.contains("WIX_VERSION: \"wix3141rtm\"")
+            && release.contains("WIX_BINARIES_SHA256:")
+            && release.contains("candle.exe")
+            && release.contains("Ensure WiX Toolset v3 (candle.exe) is available (Windows)"),
+        "release.yml must install SHA-256 verified WiX v3 (candle.exe) when missing on Windows runners"
+    );
+    assert!(
+        release.contains("skipping Phase 1 pre-build"),
+        "release.yml must skip redundant Phase 1 cargo build when Windows signing secrets are unset"
+    );
 
     for expected_artifact in [
         "clustivo-gui-${TAG}-aarch64-apple-darwin.dmg",
