@@ -5,6 +5,40 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1](https://github.com/era-oss/clustivo/releases/tag/v0.1.1) - 2026-12-22
+
+Major UX polish, macOS live-usage fixes, Minisign release-signing parity, and comprehensive Critical/High bug fixes across all 144 features from the post-`v0.1.0` 5-part re-audit.
+
+### Added
+
+- **Sidebar Redesign (Phase 1 + Phase 2) & Global vs Per-Cluster Navigation (`clustivo-gui`, `clustivo-i18n`)**:
+  - Dedicated `All Clusters` Global Hub button at the top of the Hotbar; clicking any cluster tile from Global views (`Cluster Catalog`, `Fleet`, `Federation`, `Local Clusters`, `Team Sync`, `Settings`, `Error Logs`) immediately switches into Cluster Scope at **Cluster Overview** (`Pulse`) or the cluster's last view.
+  - Native `rune_kit::shell::Sidebar` with 31 custom `16x16` monochrome SVG icons, `3px` accent indicator, unified quick filter (Views + Core Kinds + CRDs), Star-to-Pin Favorites persisted in SQLite workspace state v3, Core K8s accordion with `More (N)` progressive disclosure, collapsed-by-default CRDs with live search auto-expansion, 5 collapsible Intelligence Domains with semantic health dots, single-line `Ops`/`Dev` Persona footer, and `52px` SVG Domain Icon Rail.
+- **Lens-Style Cluster Overview (`clustivo-gui`)**:
+  - 3 responsive allocation cards for **CPU** and **Memory** (5-metric `Usage / Requests / Limits / Allocatable / Capacity` breakdown with clean metrics-less fallback) and **Pods vs Allocatable Capacity**, plus an interactive click-to-inspect **Cluster Events** feed (`Warnings & Errors` / `All Events`).
+- **Smart Inspector Drawer Declutter & Wide Modal (`clustivo-gui`)**:
+  - Sticky 2-row header with `<=4` kind-contextual primary actions and 1-click **Expand to Wide Modal (`⤢`)** 2-column layout; dead-end tabs removed (`Data` only on `Secret`, `Files` only on `Pod`/`PVC`, `Manifest | Form | Diff | Blame` sub-modes); flat `DescriptionList` metadata, single-row `Conditions` pills, expandable Pod `Containers` rows, inline `PolicyReport` violation badges, and calm collapsed-by-default secondary sections.
+- **Resizable Bottom Dock & Pop-Out Pod Logs Modal (`clustivo-gui`)**:
+  - Native `SplitPane::vertical` drag-to-resize handle (`160px..=82%` height, double-click reset, `S / M / L / Max` presets, persisted height/maximized state) and a clean 2-row Logs toolbar (Container selector, `Init Containers`, collapsible `Exclude`, `Clear`) with zero-reconnect **Pop-Out Logs Modal** (`logs-modal`, `Esc` docks back).
+- **Minisign Ed25519 Release-Signing Parity (`clustivo-platform`, `.github/workflows/release.yml`)**:
+  - Dynamic checksum manifest filenames, release-tag binding (`verify_checksum_manifest_minisig_with_tag`), dual-key rotation (`EXTRA_RELEASE_MINISIGN_PUBKEYS`), `^RW...` format validation, source-fallback pubkey extraction, and `docs/release-signing.md`.
+
+### Fixed
+
+- **Pod & Node CPU/Memory Hydration & Periodic Polling (`clustivo-k8s`, `clustivo-core`, `clustivo-gui`)**:
+  - Hydrated `CoreEvent::MetricsUpdated` directly onto cached `Pod`/`Node` `ResourceRecord`s and preserved values across live `ResourceBatch` watch updates; added 20s periodic `PollMetrics` (`namespace: None`).
+  - Parsed `metrics.k8s.io/v1beta1` via full `clustivo_types::Quantity`, fell back gracefully on `403`/`404`/`503`, and upgraded Prometheus fallback to Freelens-compatible queries (`container!="",container!="POD"`, `sum by (namespace, pod)` / `sum by (node)`, `/api/v1/query` + `normalize_prometheus_usage_series`).
+- **Warm Daemon Snapshot Replay on macOS Reopen (`clustivo-core`, `clustivo-gui`)**:
+  - `ConnectCluster` reuses warm `Connected` daemon sessions without tearing down TLS/SSH/discovery caches and replays namespaces, kinds, control plane, cached resources, hydrated metrics, and active port-forwards immediately; `WatchResourceKind` emits warm cache first; skipped redundant `/bin/zsh -lc` probe when `CLUSTIVO_DAEMON_CHILD=1`; separated daemon logging to `clustivo-daemon.log`; eliminated 2s `StartPortForward` RPC drain stall; raised `connect_timeout` to `6s`; added `Daemon (PID N)` / `Standalone` status bar indicator.
+- **Port-Forward End-to-End Reliability (`clustivo-k8s`, `clustivo-core`, `clustivo-gui`)**:
+  - Auto-detected real TCP ports from `Service`/`Pod` specs (port `0` cluster fallback) and resolved `Deployment`/`StatefulSet`/`DaemonSet`/`ReplicaSet` to matching Service or Ready Pod; surfaced kubelet dial errors via `pf.take_error(remote_port)`; made `http://127.0.0.1:<port>` primary for `Open in Browser`; added `Remove` (`×`) & `Clear Stopped` controls, SQLite preset deletion, disabled invalid actions on Stopped/Error rows, and idempotent `StopPortForward`.
+- **macOS UI, Icons & Diagnostics (`clustivo-gui`, `clustivo-platform`, `clustivo-core`)**:
+  - Fixed empty `Keyboard Shortcuts` (and 4 other centered scrollable modals collapsed to 0px by Taffy); disambiguated Hotbar cluster badges (`CI`/`NPR`/`PRD`/`DEV`) with distinct color bars and hover tooltips.
+  - Shipped full-bleed edge-to-edge `0..1024` `assets/clustivo.svg` and pre-built `clustivo.icns`/`clustivo.ico`/PNGs (removing `qlmanage` inset padding).
+  - Resolved all 6 live macOS diagnostic report bugs (Prometheus discovery scoring, pruned Helm `rev - 1` fallback, unconnected-cluster command gating, double-`>` redaction idempotency, macOS `pbcopy` UTF-8 locale + ASCII ` > ` / ` - ` formatting, and `kube_client` 503/404/`eof in poll`/`TLS close_notify` WARN suppression).
+- **Post-`v0.1.0` 144-Feature Re-Audit Critical & High Fixes (all crates)**:
+  - Binary-safe Secret reveal/edit (`raw_base64`, `binary_keys`, diff-only patch), Break-Glass confirm + Prod alias handling, `aliases.toml` & `promql.toml` persistence, ephemeral Bearer token copy for MCP/Web/Falco, Falco chunked webhook + standalone push observer, GitOps PR `git push --set-upstream` + Forge/BaseBranch preview, Capacity 2x savings fix + OpenCost GPU/Net/Eff chips, Hubble newest-first flows + directed Topology Blast Radius, AI/Orphans/`vcluster` Prod confirmation guardrails, offline Template Preview + unified live drift diff, SBOM-only Trivy scan, proxy support in updater/HTTP, and WASM `DataCount` section rank fix.
+
 ## [0.1.0](https://github.com/era-oss/clustivo/releases/tag/v0.1.0) - 2026-12-20
 
 Initial public release of **Clustivo**, a local-first, zero-telemetry native Kubernetes Desktop IDE built in Rust with Rune GPU rendering for Linux, macOS, and Windows (licensed under `GPL-3.0-only`).

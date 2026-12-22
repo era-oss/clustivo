@@ -51,6 +51,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.1" date="2026-12-22">
+      <description>
+        <p>
+          Clustivo 0.1.1 delivers the Phase 1+2 sidebar redesign with Global vs
+          Per-Cluster separation, Lens-style Cluster Overview with live CPU/Memory/Pod
+          allocation and Events feed, decluttered contextual Inspector Drawer with Wide
+          Modal, drag-resizable Bottom Dock and Pop-Out Pod Logs modal, full-bleed app
+          icons, warm daemon snapshot replay, reliable Port-Forwarding with auto-port
+          detection and Remove controls, Minisign signing parity, and Critical/High
+          fixes across all 144 features.
+        </p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-20">
       <description>
         <p>

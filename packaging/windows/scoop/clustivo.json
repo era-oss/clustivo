@@ -1,15 +1,15 @@
 {
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Local-first native GPU Kubernetes Desktop IDE built in Rust and Rune",
   "homepage": "https://github.com/era-oss/clustivo",
   "license": "GPL-3.0-only",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/era-oss/clustivo/releases/download/v0.1.0/clustivo-gui-x86_64-pc-windows-msvc.zip",
+      "url": "https://github.com/era-oss/clustivo/releases/download/v0.1.1/clustivo-gui-x86_64-pc-windows-msvc.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     },
     "arm64": {
-      "url": "https://github.com/era-oss/clustivo/releases/download/v0.1.0/clustivo-gui-aarch64-pc-windows-msvc.zip",
+      "url": "https://github.com/era-oss/clustivo/releases/download/v0.1.1/clustivo-gui-aarch64-pc-windows-msvc.zip",
       "hash": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   },
