@@ -3515,6 +3515,16 @@ fn updater_refuses_staging_when_minisign_pubkey_missing_in_strict_mode() {
         ..UpdateReleaseInfo::default()
     });
 
+    // Confirm the official release Minisign public key IS pinned and valid, then explicitly
+    // simulate a build with zero compiled keys to verify the fail-closed refusal path.
+    assert!(
+        !clustivo_platform::updater::crypto::compiled_release_minisign_public_keys()
+            .unwrap()
+            .is_empty(),
+        "official release Minisign public key should be compiled in"
+    );
+    engine.set_test_no_minisign_pubkeys(true);
+
     let err = engine
         .download_and_stage(&paths, &profile, &CancellationToken::new(), &mut |_| {})
         .unwrap_err();

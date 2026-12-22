@@ -1148,6 +1148,7 @@ struct UpdaterRuntimeState {
     next_download_token_id: u64,
     active_download_cancel: Option<(u64, CancellationToken)>,
     override_minisign_pubkey: Option<MinisignPublicKey>,
+    disable_compiled_minisign_pubkeys: bool,
 }
 
 /// Thread-safe auto-updater engine composed inside [`crate::RealCoreBackend`].
@@ -1165,13 +1166,24 @@ impl UpdateEngine {
         }
     }
 
+    /// Simulates a build compiled without any release Minisign public key in integration tests.
+    #[doc(hidden)]
+    pub fn set_test_no_minisign_pubkeys(&self, disabled: bool) {
+        if let Ok(mut guard) = self.inner.write() {
+            guard.disable_compiled_minisign_pubkeys = disabled;
+        }
+    }
+
     fn effective_minisign_pubkeys(
         &self,
     ) -> Result<(Option<MinisignPublicKey>, Vec<MinisignPublicKey>), AppError> {
-        if let Ok(guard) = self.inner.read()
-            && let Some(pk) = guard.override_minisign_pubkey.clone()
-        {
-            return Ok((Some(pk), Vec::new()));
+        if let Ok(guard) = self.inner.read() {
+            if let Some(pk) = guard.override_minisign_pubkey.clone() {
+                return Ok((Some(pk), Vec::new()));
+            }
+            if guard.disable_compiled_minisign_pubkeys {
+                return Ok((None, Vec::new()));
+            }
         }
         let compiled = compiled_release_minisign_public_keys()?;
         Ok((None, compiled))
