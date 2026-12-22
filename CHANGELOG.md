@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3](https://github.com/era-oss/clustivo/releases/tag/v0.1.3) - 2026-12-23
+
+Lens 2026 Sprints 2–3 release adding five dedicated cluster-scoped views and dashboards — 100% free, native, zero-agent, and local-first — with automatic per-cluster CRD/GPU detection, strict `SafetyGuard` gating, and zero new external crates.
+
+### Added
+
+- **Free Local-First Auto Scaling Dashboard (`ActiveView::AutoScaling`)**: Operator status bar (`KEDA`, `Karpenter`, `VPA`, `Cluster Autoscaler`), 5 KPI cards (`Scaled Objects`, `HPAs`, `Pending Pods`, `Node Pools`, `Node Claims`), Karpenter `AtLimit`/`Drifted`/spot/expiring diagnostics with virtual Node Pool fallback, prioritized `Needs Attention` queue with `SafetyGuard`-gated KEDA Pause/Resume, and scaling event activity feed.
+- **Auto-Detected Device Resources Module (`ActiveView::DeviceResources`)**: 5 sub-tabs (`Overview`, `Resource Claims`, `Claim Templates`, `Device Classes`, `Resource Slices`), DRA `ResourceSlice`↔`ResourceClaim` allocation join, `reservedFor` Pod links, pending/orphaned claim tracking, and unified multi-vendor GPU extended-resource Node matrix (`nvidia.com/gpu`, `amd.com/gpu`, `intel.com/gpu`, `habana.ai/gaudi`, `aws.amazon.com/neuron`, `google.com/tpu`, `nvidia.com/mig-*`).
+- **Auto-Detected Dedicated Argo CD Module (+ Rollouts & Settings) (`ActiveView::ArgoCd`)**: 6 sub-tabs (`Dashboard`, `Applications`, `Application Sets`, `Projects`, `Rollouts`, `Settings`), Canary step pipeline visualizer & Blue-Green card with `Promote Step`/`Promote Full`/`Abort`/`Retry`/`Restart` (`ClusterPool::merge_patch_status`), `AnalysisRun`/`Experiment` tracking, multi-source `Application` support, and strictly redacted read-only K8s Secrets/ConfigMaps Settings snapshot. Strictly excludes Argo Workflows from triggering `Argo CD`.
+- **Auto-Detected Dedicated Flux CD Module (`ActiveView::FluxCd`)**: Multi-version discovery (`v1`/`v1beta2`/`v2`/`v2beta2`/`v2beta1`/`v1beta3`), 5 sub-tabs (`Dashboard`, `Helm Releases`, `Kustomizations`, `Notifications`, `Sources`), interactive `Source → Reconciler` lineage graph, cross-namespace `Force-Sync`, and 1-click jump to decoded Helm v3 releases.
+- **Auto-Detected Dedicated External Secrets Module (`ActiveView::ExternalSecrets`)**: Multi-version support (`v1`/`v1beta1`/`v1alpha1`) plus dynamic `generators.external-secrets.io/*` discovery, 6 sub-tabs (`Dashboard`, `External Secrets`, `Secret Stores`, `Cluster External Secrets`, `Push Secrets`, `Generators`), store-to-consumer cross-references, RFC 7396 `force-sync` merge patch (replacing SSA `ApplyYaml`), and redacted target Secret / `Fake` generator / `Webhook` header protection.
+
+### Changed
+
+- **SafetyGuard High-Risk Gates (`clustivo-core`)**: Added `MutationAction::ArgoRolloutHighRisk` (typed Production confirmation for `PromoteFull`, `Abort`, and `TerminateOperation`) and `MutationAction::ExternalSecretForceSync` (audited, Read-Only locked).
+- **Conditional Ecosystem Sidebar (`clustivo-gui`)**: `ActiveView::ALL` expanded from `31` to `36`; `Device Resources`, `Argo CD`, `Flux CD`, and `External Secrets` sections appear strictly when matching CRDs/accelerators exist on the active cluster. Replaced hardcoded `"DRA & Accelerators"` label with localized `nav.device_resources` (EN/VI 100% parity).
+
 ## [0.1.2](https://github.com/era-oss/clustivo/releases/tag/v0.1.2) - 2026-12-22
 
 First published release carrying the complete `v0.1.1` wave (GitHub Release `v0.1.1` was superseded after an `aarch64-apple-darwin` runner cancellation and a Windows loopback HTTP `413` fix).
