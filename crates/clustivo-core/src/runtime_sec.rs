@@ -797,7 +797,33 @@ async fn write_http_json_response(
         body.len()
     );
     stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+    stream.flush().await?;
+    // Half-close write side with TCP FIN so clients reliably read error responses before close.
+    drop(stream.shutdown().await);
+    Ok(())
+}
+
+/// Briefly drains remaining unread request bytes (bounded in time and size) after sending an
+/// early 4xx response so closing the socket on Windows Winsock does not emit a TCP RST that
+/// discards the unread response from the client's loopback receive buffer.
+async fn drain_unread_request_bounded(stream: &mut TcpStream, cancel: &CancellationToken) {
+    const MAX_DRAIN_BYTES: usize = 512 * 1024;
+    const DRAIN_TIMEOUT: Duration = Duration::from_millis(150);
+
+    let mut discard = [0_u8; 8192];
+    let mut drained = 0_usize;
+    drop(tokio::select! {
+        biased;
+        () = cancel.cancelled() => Ok(()),
+        res = tokio::time::timeout(DRAIN_TIMEOUT, async {
+            while drained < MAX_DRAIN_BYTES {
+                match stream.read(&mut discard).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained = drained.saturating_add(n),
+                }
+            }
+        }) => res,
+    });
 }
 
 async fn write_http_json_cancellable(
@@ -890,6 +916,7 @@ async fn handle_webhook_connection(
             &cancel,
         )
         .await;
+        drain_unread_request_bounded(&mut stream, &cancel).await;
         return Ok(());
     }
 
@@ -902,6 +929,7 @@ async fn handle_webhook_connection(
             &cancel,
         )
         .await;
+        drain_unread_request_bounded(&mut stream, &cancel).await;
         return Ok(());
     }
 

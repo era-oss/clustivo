@@ -715,10 +715,22 @@ async fn bug_p5_23_p5_25_falco_webhook_chunked_and_standalone_observer() {
         "POST / HTTP/1.1\r\nHost: 127.0.0.1:{bound_port}\r\nAuthorization: Bearer {bearer}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{big_chunk}\r\n0\r\n\r\n",
         big_chunk.len()
     );
-    let mut big_stream = TcpStream::connect(("127.0.0.1", bound_port)).await.unwrap();
-    drop(big_stream.write_all(big_req.as_bytes()).await);
+    let big_stream = TcpStream::connect(("127.0.0.1", bound_port)).await.unwrap();
+    let (mut big_reader, mut big_writer) = big_stream.into_split();
+    let req_bytes = big_req.into_bytes();
+    let writer_task = tokio::spawn(async move {
+        drop(big_writer.write_all(&req_bytes).await);
+        drop(big_writer.shutdown().await);
+    });
     let mut big_resp = Vec::new();
-    drop(big_stream.read_to_end(&mut big_resp).await);
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        big_reader.read_to_end(&mut big_resp),
+    )
+    .await
+    .expect("413 response should arrive promptly")
+    .unwrap();
+    drop(writer_task.await);
     let big_str = String::from_utf8_lossy(&big_resp);
     assert!(
         big_str.starts_with("HTTP/1.1 413 Payload Too Large"),
