@@ -40,7 +40,10 @@ const TRUSTED_COMMENT_PREFIX: &str = "trusted comment: ";
 /// provisioned for `v0.1.0`, pin the base64 `RW...` public key string here (splitting with
 /// `concat!` if needed so spell-checkers ignore base64 substrings) so distro/source builds
 /// automatically verify official release signatures without needing the build-time env var.
-pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: Option<&str> = None;
+pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: Option<&str> = Some(concat!(
+    "RWRjo9zI29+BHKaaZLPnp/noEpXF",
+    "SX9pe29G97UNpApji8My9SxHRW7n",
+));
 
 /// Additional compiled-in Minisign public keys accepted alongside
 /// [`DEFAULT_RELEASE_MINISIGN_PUBKEY`] and `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` during

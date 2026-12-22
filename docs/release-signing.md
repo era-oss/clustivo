@@ -107,6 +107,32 @@ Navigate to `https://github.com/era-oss/clustivo/settings/secrets/actions`:
 - **Secrets → New repository secret:** add `MINISIGN_SECRET_KEY` and (if encrypted) `MINISIGN_PASSWORD`.
 - **Variables → New repository variable:** add `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` (line 2 `RW...` only) and `CLUSTIVO_SIGNING_POLICY` (`optional` or `required`).
 
+#### Verifying Key Algorithm (`Ed` vs `SL` on Minisign 2.x)
+
+Minisign **2.x** defaults to post-quantum **SLH-DSA** (`minisign2 public key`, header `SL`, base64 prefix `U0...`) unless `-E` is passed. Clustivo's pure-Rust updater (`ed25519-dalek`), `release.yml`, and Ubuntu's `minisign` package require classic **Ed25519** (`Ed`, base64 prefix `RW...`). Always verify your public key before uploading:
+
+```bash
+PUB="$(grep -v '^untrusted comment:' ~/.clustivo-signing/clustivo-release.pub | tr -d '[:space:]')"
+python3 -c "import sys,base64; s=sys.argv[1]; b=base64.b64decode(s); print('len=',len(s),'alg=',b[:2],'ok=',s.startswith('RW') and len(b)==42 and b[:2]==b'Ed')" "$PUB"
+# Expected: len= 56 alg= b'Ed' ok= True
+```
+
+If `alg= b'SL'` (`U0...`), regenerate with `-E -f` (note: updating `MINISIGN_SECRET_KEY` also requires updating `MINISIGN_PASSWORD` if the passphrase changed):
+
+```bash
+minisign -G -E -f -p ~/.clustivo-signing/clustivo-release.pub \
+                  -s ~/.clustivo-signing/clustivo-release.key
+gh secret set MINISIGN_SECRET_KEY -R era-oss/clustivo < ~/.clustivo-signing/clustivo-release.key
+gh secret set MINISIGN_PASSWORD -R era-oss/clustivo   # update if passphrase changed
+```
+
+Current active official release public key (ID `1C81DFDBC8DCA363`):
+
+```text
+untrusted comment: minisign public key 1C81DFDBC8DCA363
+RWRjo9zI29+BHKaaZLPnp/noEpXFSX9pe29G97UNpApji8My9SxHRW7n
+```
+
 ---
 
 ## 3. Zero-Downtime Dual-Key Rotation Procedure
@@ -138,7 +164,7 @@ When `CLUSTIVO_SIGNING_POLICY=optional`, each platform or supply-chain signing s
 
 ### 4.1 Apple Developer ID & Notarization (macOS)
 
-`build-local-artifacts` (`macos-26`) signs `Clustivo.app` (`--options runtime --timestamp -i dev.clustivo.app`), verifies with `codesign --verify --deep --strict`, builds `clustivo-gui-<tag>-<target>.dmg`, signs the DMG, and optionally submits + staples notarization via `xcrun notarytool` + `xcrun stapler`.
+`build-local-artifacts` (`macos-26-intel`) signs `Clustivo.app` (`--options runtime --timestamp -i dev.clustivo.app`), verifies with `codesign --verify --deep --strict`, builds `clustivo-gui-<tag>-<target>.dmg`, signs the DMG, and optionally submits + staples notarization via `xcrun notarytool` + `xcrun stapler`.
 
 | Name | Type | Required When | Purpose |
 | :--- | :--- | :--- | :--- |

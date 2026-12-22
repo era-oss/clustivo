@@ -86,11 +86,32 @@ Vào `https://github.com/era-oss/clustivo/settings/secrets/actions`:
 
 ---
 
-## 4. Kiểm tra lại & hành vi của Release Workflow
+## 4. Kiểm tra lại & xử lý lỗi thường gặp (Minisign 2.x `SL` vs `Ed`)
 
 ```bash
 gh secret list -R era-oss/clustivo
 gh variable list -R era-oss/clustivo
+
+# Kiểm tra đúng thuật toán Ed25519 (`b'Ed'` / tiền tố `RW...`, độ dài giải mã 42 bytes)
+PUB="$(grep -v '^untrusted comment:' ~/.clustivo-signing/clustivo-release.pub | tr -d '[:space:]')"
+python3 -c "import sys,base64; s=sys.argv[1]; b=base64.b64decode(s); print('len=',len(s),'alg=',b[:2],'ok=',s.startswith('RW') and len(b)==42 and b[:2]==b'Ed')" "$PUB"
+# Kết quả đúng: len= 56 alg= b'Ed' ok= True
+```
+
+Nếu thấy `alg= b'SL'` (`minisign2 public key`, tiền tố `U0...`) do chạy `minisign -G` trên Minisign 2.x thiếu cờ `-E`, hãy sinh lại bằng `-E -f` và cập nhật lại Secrets/Variable (nhớ cập nhật luôn `MINISIGN_PASSWORD` nếu đổi mật khẩu):
+
+```bash
+minisign -G -E -f -p ~/.clustivo-signing/clustivo-release.pub \
+                  -s ~/.clustivo-signing/clustivo-release.key
+gh secret set MINISIGN_SECRET_KEY -R era-oss/clustivo < ~/.clustivo-signing/clustivo-release.key
+gh secret set MINISIGN_PASSWORD -R era-oss/clustivo
+```
+
+Public key release hiện tại đang kích hoạt (ID `1C81DFDBC8DCA363`):
+
+```text
+untrusted comment: minisign public key 1C81DFDBC8DCA363
+RWRjo9zI29+BHKaaZLPnp/noEpXFSX9pe29G97UNpApji8My9SxHRW7n
 ```
 
 Khi phát hành tag mới (`vX.Y.Z`), [`.github/workflows/release.yml`](../.github/workflows/release.yml) tự động:
