@@ -100,10 +100,9 @@ pub fn parse_argocd_application(
         .unwrap_or("")
         .to_owned();
     let source_url = str_at(obj, "/spec/source/repoURL")
-        .or_else(|| {
-            obj.pointer("/spec/sources/0/repoURL")
-                .and_then(Value::as_str)
-        })
+        .or_else(|| str_at(obj, "/spec/source/chart"))
+        .or_else(|| str_at(obj, "/spec/sources/0/repoURL"))
+        .or_else(|| str_at(obj, "/spec/sources/0/chart"))
         .unwrap_or("")
         .to_owned();
     let destination_namespace = str_at(obj, "/spec/destination/namespace")
@@ -114,13 +113,41 @@ pub fn parse_argocd_application(
         .unwrap_or("")
         .to_owned();
 
-    let message = str_at(obj, "/status/operationState/message")
+    let base_message = str_at(obj, "/status/operationState/message")
         .or_else(|| str_at(obj, "/status/health/message"))
         .or_else(|| {
             obj.pointer("/status/conditions/0/message")
                 .and_then(Value::as_str)
         })
         .map(str::to_owned);
+
+    let multi_source_note = if obj.pointer("/spec/source").is_none() {
+        obj.pointer("/spec/sources")
+            .and_then(Value::as_array)
+            .and_then(|sources| {
+                if sources.is_empty() {
+                    return None;
+                }
+                let chart = str_at(&sources[0], "/chart").filter(|s| !s.is_empty());
+                if sources.len() > 1 {
+                    Some(match chart {
+                        Some(c) => format!("{} sources (chart: {c})", sources.len()),
+                        None => format!("{} sources", sources.len()),
+                    })
+                } else {
+                    chart.map(|c| format!("chart: {c}"))
+                }
+            })
+    } else {
+        None
+    };
+
+    let message = match (base_message, multi_source_note) {
+        (Some(msg), Some(note)) if !msg.is_empty() => Some(format!("{msg} ({note})")),
+        (Some(msg), _) => Some(msg),
+        (None, Some(note)) => Some(note),
+        (None, None) => None,
+    };
 
     let automated_disabled = obj
         .pointer("/spec/syncPolicy/automated/enabled")

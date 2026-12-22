@@ -1443,11 +1443,23 @@ impl CoreBackend for MockCoreBackend {
                         })
                         .await,
                 );
+                let modules = self
+                    .mock_cluster_snapshot(&cluster_id)
+                    .map(|snap| clustivo_analysis::detect_cluster_ecosystem_modules(&snap))
+                    .unwrap_or_default();
                 drop(
                     events
                         .send(CoreEvent::DiscoveredKindsUpdated {
                             cluster_id: cluster_id.clone(),
                             kinds: snapshot.2,
+                        })
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::EcosystemModulesDetected {
+                            cluster_id: cluster_id.clone(),
+                            modules,
                         })
                         .await,
                 );
@@ -3809,6 +3821,20 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::DispatchWasmExtensionReadOnly(req) => {
                 self.mock_dispatch_wasm_extension_readonly(req, &events)
                     .await
+            }
+            // --- Lens 2026 Sprints 2-3 (boxed to keep `execute` stack frame compact on debug threads) ---
+            other @ (CoreCommand::InspectAutoScaling { .. }
+            | CoreCommand::PauseKedaScaledObject { .. }
+            | CoreCommand::InspectDeviceResources { .. }
+            | CoreCommand::InspectArgoCd { .. }
+            | CoreCommand::ArgoRolloutMutate { .. }
+            | CoreCommand::ArgoCdHardRefresh { .. }
+            | CoreCommand::ArgoCdTerminateOperation { .. }
+            | CoreCommand::InspectFluxCd { .. }
+            | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::InspectExternalSecrets { .. }
+            | CoreCommand::ExternalSecretForceRefresh { .. }) => {
+                self.execute_lens_2026_command(other, events).await
             }
         }
     }

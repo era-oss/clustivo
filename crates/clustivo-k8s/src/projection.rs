@@ -537,9 +537,9 @@ fn value_to_column_string(val: &Value) -> Option<String> {
     }
 }
 
-const REDACTED_ANNOTATION_VALUE: &str = "[REDACTED]";
+pub(crate) const REDACTED_ANNOTATION_VALUE: &str = "[REDACTED]";
 
-fn is_sensitive_secret_annotation_key(key: &str) -> bool {
+pub(crate) fn is_sensitive_secret_annotation_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
     lower == "kubectl.kubernetes.io/last-applied-configuration"
         || lower.ends_with("/last-applied-configuration")
@@ -697,7 +697,94 @@ fn build_thin_summary_json(kind: &ResourceKindRef, obj: &DynamicObject) -> Value
             }
         }
     }
+    redact_eso_object_in_place(&kind.group, &kind.kind, &mut data);
     data
+}
+
+fn is_sensitive_eso_header_or_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.contains("authorization")
+        || lower.contains("token")
+        || lower.contains("apikey")
+        || lower.contains("api-key")
+        || lower.contains("api_key")
+        || lower.contains("password")
+        || lower.contains("secret")
+}
+
+fn redact_eso_headers_map(map: &mut serde_json::Map<String, Value>) {
+    for (k, v) in map.iter_mut() {
+        if is_sensitive_eso_header_or_key(k) {
+            *v = Value::String(REDACTED_ANNOTATION_VALUE.to_owned());
+        }
+    }
+}
+
+fn redact_eso_value_recursive(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k.eq_ignore_ascii_case("headers")
+                    && let Value::Object(hdrs) = v
+                {
+                    redact_eso_headers_map(hdrs);
+                    continue;
+                }
+                match v {
+                    Value::Object(_) | Value::Array(_) => redact_eso_value_recursive(v),
+                    Value::Null => {}
+                    _ if is_sensitive_eso_header_or_key(k) => {
+                        *v = Value::String(REDACTED_ANNOTATION_VALUE.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items.iter_mut() {
+                redact_eso_value_recursive(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Redacts sensitive inline payloads on External Secrets Operator resources in place:
+/// - `generators.external-secrets.io/*/Fake`: replaces all values under `spec.data` with `"[REDACTED]"`.
+/// - `external-secrets.io/*/{SecretStore,ClusterSecretStore}` and
+///   `generators.external-secrets.io/*/Webhook`: redacts any header/map entries whose key
+///   (case-insensitive) contains `authorization`, `token`, `apikey`, `api-key`, `api_key`,
+///   `password`, or `secret` with `"[REDACTED]"`.
+pub(crate) fn redact_eso_object_in_place(group: &str, kind: &str, data: &mut Value) {
+    if group == "generators.external-secrets.io" && kind == "Fake" {
+        if let Some(spec_data) = data.pointer_mut("/spec/data") {
+            match spec_data {
+                Value::Object(map) => {
+                    for v in map.values_mut() {
+                        *v = Value::String(REDACTED_ANNOTATION_VALUE.to_owned());
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items.iter_mut() {
+                        if let Some(obj) = item.as_object_mut()
+                            && let Some(val) = obj.get_mut("value")
+                        {
+                            *val = Value::String(REDACTED_ANNOTATION_VALUE.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        return;
+    }
+
+    let should_redact_maps = (group == "external-secrets.io"
+        && matches!(kind, "SecretStore" | "ClusterSecretStore"))
+        || (group == "generators.external-secrets.io" && kind == "Webhook");
+    if should_redact_maps && let Some(spec) = data.get_mut("spec") {
+        redact_eso_value_recursive(spec);
+    }
 }
 
 fn populate_kind_specific_fields(
@@ -720,6 +807,10 @@ fn populate_kind_specific_fields(
         ("gateway.networking.k8s.io", "HTTPRoute") => project_http_route(data, record),
         ("resource.k8s.io", "ResourceSlice") => project_resource_slice(data, record),
         ("resource.k8s.io", "ResourceClaim") => project_resource_claim(data, record),
+        ("resource.k8s.io", "ResourceClaimTemplate") => {
+            project_resource_claim_template(data, record);
+        }
+        ("resource.k8s.io", "DeviceClass") => project_device_class(data, record),
         ("", "PersistentVolumeClaim") | ("", "PersistentVolume") => project_pv_pvc(data, record),
         ("storage.k8s.io", "StorageClass") => project_storage_class(data, record),
         ("", "Namespace") => project_namespace(data, record),
@@ -1085,6 +1176,75 @@ fn project_node(data: &Value, record: &mut ResourceRecord) {
             .extra_columns
             .insert("Version".to_owned(), ver.to_owned());
     }
+    if let Some(accel_summary) = format_node_accelerators(data) {
+        record
+            .extra_columns
+            .insert("Accelerators".to_owned(), accel_summary);
+    }
+}
+
+fn is_extended_accelerator_resource(name: &str) -> bool {
+    matches!(
+        name,
+        "nvidia.com/gpu"
+            | "amd.com/gpu"
+            | "intel.com/gpu"
+            | "habana.ai/gaudi"
+            | "aws.amazon.com/neuron"
+            | "google.com/tpu"
+    ) || name.starts_with("nvidia.com/mig-")
+}
+
+fn parse_accelerator_count(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(n);
+    }
+    let s = val.as_str()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(n) = s.parse::<u64>() {
+        return Some(n);
+    }
+    CpuMillicores::parse_k8s(s)
+        .ok()
+        .map(|m| m.as_millicores() / 1_000)
+}
+
+fn format_node_accelerators(data: &Value) -> Option<String> {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    if let Some(alloc) = data
+        .pointer("/status/allocatable")
+        .and_then(Value::as_object)
+    {
+        for (key, val) in alloc {
+            if is_extended_accelerator_resource(key)
+                && let Some(n) = parse_accelerator_count(val)
+                && n > 0
+            {
+                counts.insert(key.clone(), n);
+            }
+        }
+    }
+    if let Some(cap) = data.pointer("/status/capacity").and_then(Value::as_object) {
+        for (key, val) in cap {
+            if is_extended_accelerator_resource(key)
+                && !counts.contains_key(key)
+                && let Some(n) = parse_accelerator_count(val)
+                && n > 0
+            {
+                counts.insert(key.clone(), n);
+            }
+        }
+    }
+    if counts.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = counts
+        .into_iter()
+        .map(|(name, count)| format!("{count}× {name}"))
+        .collect();
+    Some(parts.join(", "))
 }
 
 fn project_deployment_like(data: &Value, record: &mut ResourceRecord) {
@@ -1648,6 +1808,115 @@ fn project_resource_claim(data: &Value, record: &mut ResourceRecord) {
     } else {
         HealthLevel::Pending
     };
+}
+
+fn extract_cel_device_drivers(expr: &str) -> Vec<String> {
+    let mut drivers = Vec::new();
+    let mut cursor = expr;
+    while let Some(idx) = cursor.find("device.driver") {
+        let after_ident = &cursor[idx + "device.driver".len()..];
+        let trimmed = after_ident.trim_start();
+        if let Some(after_eq) = trimmed.strip_prefix("==") {
+            let after_ws = after_eq.trim_start();
+            let mut chars = after_ws.chars();
+            if let Some(quote @ ('"' | '\'')) = chars.next() {
+                let inner = &after_ws[quote.len_utf8()..];
+                if let Some(end) = inner.find(quote) {
+                    let driver = inner[..end].trim();
+                    if !driver.is_empty() {
+                        drivers.push(driver.to_owned());
+                    }
+                    cursor = &inner[end + quote.len_utf8()..];
+                    continue;
+                }
+            }
+        }
+        cursor = after_ident;
+    }
+    drivers
+}
+
+fn push_unique(vec: &mut Vec<String>, item: &str) {
+    let trimmed = item.trim();
+    if !trimmed.is_empty() && !vec.iter().any(|existing| existing == trimmed) {
+        vec.push(trimmed.to_owned());
+    }
+}
+
+fn project_device_class(data: &Value, record: &mut ResourceRecord) {
+    let selectors = data
+        .pointer("/spec/selectors")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut drivers: Vec<String> = Vec::new();
+    for sel in selectors {
+        if let Some(expr) = sel.pointer("/cel/expression").and_then(Value::as_str) {
+            for driver in extract_cel_device_drivers(expr) {
+                push_unique(&mut drivers, &driver);
+            }
+        }
+    }
+    if !drivers.is_empty() {
+        record
+            .extra_columns
+            .insert("Driver(s)".to_owned(), drivers.join(", "));
+    }
+    record
+        .extra_columns
+        .insert("Selectors".to_owned(), selectors.len().to_string());
+    record.status_phase = "Active".to_owned();
+    record.health = HealthLevel::Healthy;
+}
+
+fn project_resource_claim_template(data: &Value, record: &mut ResourceRecord) {
+    let requests = data
+        .pointer("/spec/spec/devices/requests")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut device_classes: Vec<String> = Vec::new();
+    let mut alloc_modes: Vec<String> = Vec::new();
+
+    for req in requests {
+        if let Some(dc) = req
+            .get("deviceClassName")
+            .or_else(|| req.pointer("/exactly/deviceClassName"))
+            .and_then(Value::as_str)
+        {
+            push_unique(&mut device_classes, dc);
+        }
+        if let Some(alts) = req.get("firstAvailable").and_then(Value::as_array) {
+            for alt in alts {
+                if let Some(dc) = alt.get("deviceClassName").and_then(Value::as_str) {
+                    push_unique(&mut device_classes, dc);
+                }
+            }
+        }
+        if let Some(mode) = req
+            .get("allocationMode")
+            .or_else(|| req.pointer("/exactly/allocationMode"))
+            .and_then(Value::as_str)
+        {
+            push_unique(&mut alloc_modes, mode);
+        }
+    }
+
+    if !device_classes.is_empty() {
+        record
+            .extra_columns
+            .insert("DeviceClasses".to_owned(), device_classes.join(", "));
+    }
+    record
+        .extra_columns
+        .insert("Requests".to_owned(), requests.len().to_string());
+    if !alloc_modes.is_empty() {
+        record
+            .extra_columns
+            .insert("AllocationMode".to_owned(), alloc_modes.join(", "));
+    }
+    record.status_phase = "Active".to_owned();
+    record.health = HealthLevel::Healthy;
 }
 
 fn project_namespace(data: &Value, record: &mut ResourceRecord) {
@@ -2586,6 +2855,339 @@ mod tests {
                 .get("AllowVolumeExpansion")
                 .map(String::as_str),
             Some("false")
+        );
+    }
+
+    #[test]
+    fn project_device_class_and_resource_claim_template_extract_dra_columns() {
+        let cid = ClusterId::from("c1");
+        let dc_kind = ResourceKindRef {
+            group: "resource.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "DeviceClass".to_owned(),
+            plural: "deviceclasses".to_owned(),
+            namespaced: false,
+            ..ResourceKindRef::default()
+        };
+        let dc_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("gpu.nvidia.com".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "selectors": [
+                        { "cel": { "expression": r#"device.driver == "gpu.nvidia.com""# } },
+                        { "cel": { "expression": "device.driver == 'amd.com/gpu' || device.driver == \"gpu.nvidia.com\"" } }
+                    ]
+                }
+            }),
+        };
+        let dc_rec = project_dynamic_object(&cid, &dc_kind, &dc_obj, &[]);
+        assert_eq!(dc_rec.status_phase, "Active");
+        assert_eq!(dc_rec.health, HealthLevel::Healthy);
+        assert_eq!(
+            dc_rec.extra_columns.get("Driver(s)").map(String::as_str),
+            Some("gpu.nvidia.com, amd.com/gpu")
+        );
+        assert_eq!(
+            dc_rec.extra_columns.get("Selectors").map(String::as_str),
+            Some("2")
+        );
+
+        let rct_kind = ResourceKindRef {
+            group: "resource.k8s.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ResourceClaimTemplate".to_owned(),
+            plural: "resourceclaimtemplates".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let rct_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("train-gpu-tmpl".to_owned()),
+                namespace: Some("ml".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "spec": {
+                        "devices": {
+                            "requests": [
+                                {
+                                    "name": "gpu",
+                                    "deviceClassName": "gpu.nvidia.com",
+                                    "allocationMode": "ExactCount",
+                                    "count": 2
+                                },
+                                {
+                                    "name": "nic",
+                                    "exactly": {
+                                        "deviceClassName": "rdma.mellanox.com",
+                                        "allocationMode": "All"
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }),
+        };
+        let rct_rec = project_dynamic_object(&cid, &rct_kind, &rct_obj, &[]);
+        assert_eq!(rct_rec.status_phase, "Active");
+        assert_eq!(rct_rec.health, HealthLevel::Healthy);
+        assert_eq!(
+            rct_rec
+                .extra_columns
+                .get("DeviceClasses")
+                .map(String::as_str),
+            Some("gpu.nvidia.com, rdma.mellanox.com")
+        );
+        assert_eq!(
+            rct_rec.extra_columns.get("Requests").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            rct_rec
+                .extra_columns
+                .get("AllocationMode")
+                .map(String::as_str),
+            Some("ExactCount, All")
+        );
+    }
+
+    #[test]
+    fn project_node_extracts_multi_vendor_accelerators() {
+        let node_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Node".to_owned(),
+            plural: "nodes".to_owned(),
+            namespaced: false,
+            ..ResourceKindRef::default()
+        };
+        let node_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("accel-node-1".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "status": {
+                    "conditions": [{ "type": "Ready", "status": "True" }],
+                    "allocatable": {
+                        "cpu": "64",
+                        "memory": "256Gi",
+                        "nvidia.com/gpu": "4",
+                        "nvidia.com/mig-1g.5gb": "7",
+                        "amd.com/gpu": "0"
+                    },
+                    "capacity": {
+                        "cpu": "64",
+                        "memory": "256Gi",
+                        "nvidia.com/gpu": "4",
+                        "habana.ai/gaudi": "2"
+                    }
+                }
+            }),
+        };
+        let rec = project_dynamic_object(&ClusterId::from("c1"), &node_kind, &node_obj, &[]);
+        assert_eq!(
+            rec.extra_columns.get("Accelerators").map(String::as_str),
+            Some("2× habana.ai/gaudi, 4× nvidia.com/gpu, 7× nvidia.com/mig-1g.5gb")
+        );
+    }
+
+    #[test]
+    fn build_thin_summary_json_redacts_eso_fake_and_webhook_and_store_secrets() {
+        let cid = ClusterId::from("c1");
+        let fake_kind = ResourceKindRef {
+            group: "generators.external-secrets.io".to_owned(),
+            version: "v1alpha1".to_owned(),
+            kind: "Fake".to_owned(),
+            plural: "fakes".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let fake_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("fake-gen".to_owned()),
+                namespace: Some("app".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "data": {
+                        "username": "admin",
+                        "password": "ultra-secret-password"
+                    }
+                }
+            }),
+        };
+        let fake_rec = project_dynamic_object(&cid, &fake_kind, &fake_obj, &[]);
+        let fake_summary = fake_rec.summary_json.as_ref().unwrap();
+        assert_eq!(
+            fake_summary
+                .pointer("/spec/data/username")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            fake_summary
+                .pointer("/spec/data/password")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert!(!fake_summary.to_string().contains("ultra-secret-password"));
+
+        let webhook_kind = ResourceKindRef {
+            group: "generators.external-secrets.io".to_owned(),
+            version: "v1alpha1".to_owned(),
+            kind: "Webhook".to_owned(),
+            plural: "webhooks".to_owned(),
+            namespaced: true,
+            ..ResourceKindRef::default()
+        };
+        let webhook_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("wh-gen".to_owned()),
+                namespace: Some("app".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "url": "https://secrets.internal/v1",
+                    "headers": {
+                        "Authorization": "Bearer super-secret-bearer",
+                        "X-Api-Key": "sk-live-secret",
+                        "X-API_KEY": "sk-alt-secret",
+                        "X-Custom-Token": "tok-123",
+                        "Content-Type": "application/json"
+                    },
+                    "body": {
+                        "password": "inline-password",
+                        "clientSecret": "inline-client-secret",
+                        "scope": "read"
+                    }
+                }
+            }),
+        };
+        let wh_rec = project_dynamic_object(&cid, &webhook_kind, &webhook_obj, &[]);
+        let wh_summary = wh_rec.summary_json.as_ref().unwrap();
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/headers/Authorization")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/headers/X-Api-Key")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/headers/X-API_KEY")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/headers/X-Custom-Token")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/headers/Content-Type")
+                .and_then(Value::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/body/password")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/body/clientSecret")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            wh_summary
+                .pointer("/spec/body/scope")
+                .and_then(Value::as_str),
+            Some("read")
+        );
+        let wh_str = wh_summary.to_string();
+        assert!(!wh_str.contains("super-secret-bearer"));
+        assert!(!wh_str.contains("sk-live-secret"));
+        assert!(!wh_str.contains("inline-password"));
+
+        let store_kind = ResourceKindRef {
+            group: "external-secrets.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "ClusterSecretStore".to_owned(),
+            plural: "clustersecretstores".to_owned(),
+            namespaced: false,
+            ..ResourceKindRef::default()
+        };
+        let store_obj = DynamicObject {
+            types: None,
+            metadata: ObjectMeta {
+                name: Some("aws-store".to_owned()),
+                ..ObjectMeta::default()
+            },
+            data: serde_json::json!({
+                "spec": {
+                    "provider": {
+                        "aws": {
+                            "service": "SecretsManager",
+                            "auth": {
+                                "secretRef": {
+                                    "accessKeyIDSecretRef": {
+                                        "name": "aws-creds",
+                                        "key": "access-key-id"
+                                    }
+                                }
+                            }
+                        },
+                        "webhook": {
+                            "headers": {
+                                "Authorization": "Token store-secret-tok",
+                                "X-ApiKey": "ak-store-secret"
+                            }
+                        }
+                    }
+                }
+            }),
+        };
+        let store_rec = project_dynamic_object(&cid, &store_kind, &store_obj, &[]);
+        let store_summary = store_rec.summary_json.as_ref().unwrap();
+        assert_eq!(
+            store_summary
+                .pointer("/spec/provider/aws/auth/secretRef/accessKeyIDSecretRef/name")
+                .and_then(Value::as_str),
+            Some("aws-creds")
+        );
+        assert_eq!(
+            store_summary
+                .pointer("/spec/provider/webhook/headers/Authorization")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            store_summary
+                .pointer("/spec/provider/webhook/headers/X-ApiKey")
+                .and_then(Value::as_str),
+            Some("[REDACTED]")
         );
     }
 }

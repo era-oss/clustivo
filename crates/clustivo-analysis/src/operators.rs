@@ -15,15 +15,150 @@
 use std::collections::BTreeSet;
 
 use clustivo_types::{
-    ClusterSnapshot, HealthLevel, OperatorKind, OperatorMicroViewSummary, OperatorResourceRow,
-    ResourceRecord,
+    ClusterSnapshot, DetectedEcosystemModules, HealthLevel, OperatorKind, OperatorMicroViewSummary,
+    OperatorResourceRow, ResourceRecord,
 };
 use serde_json::Value;
 
+use crate::autoscaling::is_cluster_autoscaler_pod;
+use crate::device_resources::{
+    KNOWN_ACCELERATOR_RESOURCES, is_accelerator_resource_name, parse_quantity_u64,
+};
 use crate::helpers::{json_at, json_bool, json_i64, json_str, json_u64, parse_rfc3339_epoch_ms};
 
 const MS_PER_DAY: i64 = 86_400_000;
 const CERT_WARN_DAYS: i64 = 14;
+
+/// Auto-detects per-cluster ecosystem module visibility flags controlling conditional
+/// sidebar sections (Argo CD vs. Rollouts, Flux CD, External Secrets, DRA/GPU, KEDA,
+/// Karpenter, VPA, Cluster Autoscaler).
+///
+/// **Invariant:** `argo_cd` is strictly `true` only for `argoproj.io` `Application`,
+/// `ApplicationSet`, and `AppProject` — never for Argo Workflows (`Workflow`, `CronWorkflow`,
+/// `WorkflowTemplate`, `ClusterWorkflowTemplate`).
+#[must_use]
+pub fn detect_cluster_ecosystem_modules(snapshot: &ClusterSnapshot) -> DetectedEcosystemModules {
+    let mut flags = DetectedEcosystemModules::default();
+
+    for kind_ref in &snapshot.discovered_kinds {
+        apply_ecosystem_group_kind(&mut flags, &kind_ref.group, &kind_ref.kind);
+    }
+
+    for records in snapshot.resources_by_kind.values() {
+        for rec in records {
+            apply_ecosystem_group_kind(&mut flags, &rec.key.kind.group, &rec.key.kind.kind);
+
+            let kind = rec.key.kind.kind.as_str();
+            if kind.eq_ignore_ascii_case("Node") && !flags.dra_or_gpu {
+                if node_has_accelerator_signal(rec) {
+                    flags.dra_or_gpu = true;
+                }
+            } else if !flags.cluster_autoscaler
+                && ((kind.eq_ignore_ascii_case("ConfigMap")
+                    && rec.key.namespace.as_deref() == Some("kube-system")
+                    && rec.key.name == "cluster-autoscaler-status")
+                    || (kind.eq_ignore_ascii_case("Pod") && record_is_cluster_autoscaler_pod(rec)))
+            {
+                flags.cluster_autoscaler = true;
+            }
+        }
+    }
+
+    flags
+}
+
+fn apply_ecosystem_group_kind(flags: &mut DetectedEcosystemModules, group: &str, kind: &str) {
+    let g = group.trim().to_ascii_lowercase();
+    let k = kind.trim();
+    if g == "argoproj.io" {
+        if matches!(k, "Application" | "ApplicationSet" | "AppProject") {
+            flags.argo_cd = true;
+        } else if matches!(
+            k,
+            "Rollout"
+                | "AnalysisTemplate"
+                | "ClusterAnalysisTemplate"
+                | "AnalysisRun"
+                | "Experiment"
+        ) {
+            flags.argo_rollouts = true;
+        }
+    } else if g == "toolkit.fluxcd.io" || g.ends_with(".toolkit.fluxcd.io") {
+        flags.flux_cd = true;
+    } else if g == "external-secrets.io" || g == "generators.external-secrets.io" {
+        flags.external_secrets = true;
+    } else if g == "resource.k8s.io"
+        && matches!(
+            k,
+            "ResourceClaim" | "ResourceClaimTemplate" | "DeviceClass" | "ResourceSlice"
+        )
+    {
+        flags.dra_or_gpu = true;
+    } else if g == "keda.sh" && matches!(k, "ScaledObject" | "ScaledJob") {
+        flags.keda = true;
+    } else if g == "karpenter.sh" && matches!(k, "NodePool" | "NodeClaim") {
+        flags.karpenter = true;
+    } else if g == "autoscaling.k8s.io" && k == "VerticalPodAutoscaler" {
+        flags.vpa = true;
+    }
+}
+
+fn node_has_accelerator_signal(node: &ResourceRecord) -> bool {
+    if let Some(accel_col) = node.extra_columns.get("Accelerators") {
+        let lower = accel_col.trim().to_ascii_lowercase();
+        if !lower.is_empty()
+            && !lower.starts_with("0×")
+            && !lower.starts_with("0x")
+            && (KNOWN_ACCELERATOR_RESOURCES
+                .iter()
+                .any(|r| lower.contains(r))
+                || lower.contains("nvidia.com/mig-"))
+        {
+            return true;
+        }
+    }
+    if let Some(json) = node.summary_json.as_ref() {
+        for section in ["allocatable", "capacity"] {
+            if let Some(obj) = json_at(json, &["status", section]).and_then(Value::as_object) {
+                for (k, v) in obj {
+                    if is_accelerator_resource_name(k)
+                        && parse_quantity_u64(v).is_some_and(|n| n > 0)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn record_is_cluster_autoscaler_pod(rec: &ResourceRecord) -> bool {
+    if rec
+        .key
+        .name
+        .to_ascii_lowercase()
+        .contains("cluster-autoscaler")
+    {
+        return true;
+    }
+    for key in [
+        "app",
+        "app.kubernetes.io/name",
+        "app.kubernetes.io/component",
+    ] {
+        if rec
+            .labels
+            .get(key)
+            .is_some_and(|v| v.to_ascii_lowercase().contains("cluster-autoscaler"))
+        {
+            return true;
+        }
+    }
+    rec.summary_json
+        .as_ref()
+        .is_some_and(is_cluster_autoscaler_pod)
+}
 
 /// Auto-detects all installed ecosystem operators in `snapshot` and produces tailored
 /// [`OperatorMicroViewSummary`] cards (`F-05.6`).

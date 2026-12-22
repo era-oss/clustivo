@@ -25,6 +25,12 @@
 //! - [`snapshot_diff`]: Point-in-time Cluster Config Snapshot structural diff with volatile stripping
 //! - [`webhooks`]: Admission webhook, `ValidatingAdmissionPolicy`, and `MutatingAdmissionPolicy` risk analyzer (`F-05.8`, `F-20.3`)
 //! - [`operators`]: Auto-activated ecosystem operator micro-views for 8 major operators (`F-05.6`)
+//!   plus conditional module visibility detector ([`detect_cluster_ecosystem_modules`])
+//! - [`autoscaling`]: Free local-first Auto Scaling Dashboard engine (KEDA, HPA, Karpenter, VPA,
+//!   Cluster Autoscaler, Virtual Node Pools, Pending Pods, and Scaling Activity Events)
+//! - [`device_resources`]: Multi-vendor GPU extended-resource Node matrix & DRA
+//!   `ResourceSlice`↔`ResourceClaim` allocation join engine
+//! - [`eso`]: External Secrets Operator (ESO) 6-family analyzer with strict secret redaction
 //! - [`blame`]: Server-Side Apply `managedFields` line-by-line YAML blame & conflict detector (`F-20.1`)
 //! - [`orphans`]: 25-kind orphaned & unused resource sweeper with annotation suppression (`F-20.2`)
 //! - [`policy_reports`]: `wgpolicyk8s.io/v1alpha2` PolicyReport & Gatekeeper Constraint parser (`F-20.3`)
@@ -40,10 +46,13 @@
 //! - [`template_lint`]: Offline Helm/Kustomize static template & rendered manifest linter (`F-23.10`)
 
 pub mod attack_paths;
+pub mod autoscaling;
 pub mod blame;
 pub mod capacity;
 pub mod capi;
 pub mod cloud_iam;
+pub mod device_resources;
+pub mod eso;
 pub mod federation;
 pub mod heatmap;
 mod helpers;
@@ -79,6 +88,7 @@ pub use attack_paths::{
     MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, analyze_attack_paths_with_runtime,
     analyze_attack_paths_with_scope, canonical_attack_object_key,
 };
+pub use autoscaling::{analyze_autoscaling, analyze_autoscaling_raw};
 pub use blame::compute_yaml_blame;
 pub use capacity::{
     LocalPricingConfig, RightsizingKind, RightsizingRecommendation, compute_capacity_matrix,
@@ -86,6 +96,8 @@ pub use capacity::{
 };
 pub use capi::inspect_cluster_api;
 pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
+pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
+pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
 pub use heatmap::{
     HeatmapColorBy, HeatmapGroup, HeatmapGroupBy, HeatmapSeverity, HeatmapTile, PodHeatmap,
@@ -105,7 +117,7 @@ pub use node_topology::{
     NodePodSummary, NodeTopology, NodeTopologyCard, RegionTopologyGroup, ResourceRatio,
     ZoneTopologyGroup, build_node_topology,
 };
-pub use operators::{detect_operators, extract_operator_summary};
+pub use operators::{detect_cluster_ecosystem_modules, detect_operators, extract_operator_summary};
 pub use optimizer::{build_optimization_plan, render_minimal_unified_diff};
 pub use orphans::{scan_orphaned_resources, scan_orphaned_resources_with_verified_crds};
 pub use pipelines::{extract_workload_idp_cards, inspect_pipelines};

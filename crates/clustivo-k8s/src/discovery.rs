@@ -8,7 +8,7 @@ use clustivo_types::{
     AppError, ClusterId, ErrorKind, ResourceCategory, ResourceKindRef, SweepAllFilter,
     SweepAllResult,
 };
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{ConfigMap, Pod, Secret};
 use kube::Client;
 use kube::api::{Api, DynamicObject, GroupVersionKind, ListParams};
 use kube::discovery::{ApiCapabilities, ApiResource, Discovery, Scope, verbs};
@@ -16,7 +16,10 @@ use tokio::sync::Semaphore;
 
 use crate::codec::now_epoch_ms;
 use crate::error::map_kube_error;
-use crate::projection::project_dynamic_object;
+use crate::projection::{
+    REDACTED_ANNOTATION_VALUE, is_sensitive_secret_annotation_key, project_dynamic_object,
+    redact_eso_object_in_place,
+};
 
 /// Default hard cap on total records returned by an exhaustive `:all` (`ketall`) sweep.
 pub const DEFAULT_SWEEP_ALL_MAX_RECORDS: usize = 10_000;
@@ -599,6 +602,21 @@ async fn list_optional_resource_with_version_fallback(
     plural: &str,
     namespace: Option<&str>,
 ) -> Result<Vec<serde_json::Value>, AppError> {
+    let (_, items) = list_optional_resource_with_version_fallback_tracked(
+        client, group, versions, kind, plural, namespace,
+    )
+    .await?;
+    Ok(items)
+}
+
+async fn list_optional_resource_with_version_fallback_tracked(
+    client: &Client,
+    group: &str,
+    versions: &[&str],
+    kind: &str,
+    plural: &str,
+    namespace: Option<&str>,
+) -> Result<(Option<String>, Vec<serde_json::Value>), AppError> {
     let ns_scope = namespace.map(str::trim).filter(|s| !s.is_empty());
     for version in versions {
         let gvk = GroupVersionKind::gvk(group, version, kind);
@@ -621,10 +639,10 @@ async fn list_optional_resource_with_version_fallback(
                     }
                     out.push(val);
                 }
-                return Ok(out);
+                return Ok((Some((*version).to_owned()), out));
             }
             Err(kube::Error::Api(status)) if status.code == 404 => continue,
-            Err(kube::Error::Api(status)) if status.code == 403 => return Ok(Vec::new()),
+            Err(kube::Error::Api(status)) if status.code == 403 => return Ok((None, Vec::new())),
             Err(err) => {
                 return Err(map_kube_error(
                     &format!("list {kind} ({group}/{version})"),
@@ -633,7 +651,945 @@ async fn list_optional_resource_with_version_fallback(
             }
         }
     }
-    Ok(Vec::new())
+    Ok((None, Vec::new()))
+}
+
+fn pick_preferred_version<'a>(
+    priority: &[&str],
+    observed: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<String> {
+    let seen: Vec<&'a str> = observed.into_iter().flatten().collect();
+    for ver in priority {
+        if seen.contains(ver) {
+            return Some((*ver).to_owned());
+        }
+    }
+    seen.into_iter().next().map(str::to_owned)
+}
+
+async fn get_optional_configmap(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+) -> Result<Option<serde_json::Value>, AppError> {
+    let api: Api<ConfigMap> = Api::namespaced(client.clone(), namespace);
+    match api.get(name).await {
+        Ok(cm) => Ok(Some(serde_json::to_value(&cm)?)),
+        Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => Ok(None),
+        Err(err) => Err(map_kube_error(
+            &format!("get ConfigMap {namespace}/{name}"),
+            &err,
+        )),
+    }
+}
+
+fn is_sensitive_argocd_secret_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "password"
+            | "sshprivatekey"
+            | "tlsclientcertkey"
+            | "githubappprivatekey"
+            | "config"
+            | "bearertoken"
+            | "accesstoken"
+            | "clientsecret"
+            | "privatekey"
+            | "apikey"
+            | "api-key"
+            | "api_key"
+            | "token"
+    ) || lower.contains("password")
+        || lower.contains("privatekey")
+        || lower.contains("private-key")
+        || lower.contains("private_key")
+        || lower.contains("secret")
+        || lower.contains("token")
+}
+
+/// Strips sensitive keys (`password`, `sshPrivateKey`, `tlsClientCertKey`, `githubAppPrivateKey`,
+/// `config`, tokens, etc.) and redacts sensitive annotations from an Argo CD settings `Secret`
+/// BEFORE serializing to JSON so credential material never enters the snapshot.
+fn redact_argocd_settings_secret(mut secret: Secret) -> Result<serde_json::Value, AppError> {
+    if let Some(ref mut data) = secret.data {
+        data.retain(|k, _| !is_sensitive_argocd_secret_key(k));
+    }
+    if let Some(ref mut string_data) = secret.string_data {
+        string_data.retain(|k, _| !is_sensitive_argocd_secret_key(k));
+    }
+    if let Some(ref mut anns) = secret.metadata.annotations {
+        for (k, v) in anns.iter_mut() {
+            if is_sensitive_secret_annotation_key(k) {
+                *v = REDACTED_ANNOTATION_VALUE.to_owned();
+            }
+        }
+    }
+    Ok(serde_json::to_value(&secret)?)
+}
+
+async fn list_redacted_argocd_settings_secrets(
+    client: &Client,
+    install_namespace: &str,
+) -> Result<Vec<serde_json::Value>, AppError> {
+    let api: Api<Secret> = Api::namespaced(client.clone(), install_namespace);
+    let lp = ListParams::default()
+        .labels("argocd.argoproj.io/secret-type in (repository,repo-creds,cluster)");
+    match api.list(&lp).await {
+        Ok(list) => {
+            let mut out = Vec::with_capacity(list.items.len());
+            for sec in list.items {
+                out.push(redact_argocd_settings_secret(sec)?);
+            }
+            Ok(out)
+        }
+        Err(kube::Error::Api(status)) if status.code == 403 || status.code == 404 => Ok(Vec::new()),
+        Err(err) => Err(map_kube_error(
+            &format!("list Argo CD settings secrets in {install_namespace}"),
+            &err,
+        )),
+    }
+}
+
+/// Raw autoscaling resources fetched gracefully for the free local-first Auto Scaling Dashboard
+/// (HPA, KEDA, Karpenter, VPA, and optional `kube-system/cluster-autoscaler-status` ConfigMap).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AutoScalingRawSnapshot {
+    pub detected_keda: bool,
+    pub detected_karpenter: bool,
+    pub detected_vpa: bool,
+    pub detected_cluster_autoscaler: bool,
+    pub hpas: Vec<serde_json::Value>,
+    pub scaled_objects: Vec<serde_json::Value>,
+    pub scaled_jobs: Vec<serde_json::Value>,
+    pub node_pools: Vec<serde_json::Value>,
+    pub node_claims: Vec<serde_json::Value>,
+    pub ec2_node_classes: Vec<serde_json::Value>,
+    pub vpas: Vec<serde_json::Value>,
+    pub cluster_autoscaler_status_cm: Option<serde_json::Value>,
+}
+
+impl AutoScalingRawSnapshot {
+    /// Returns all fetched autoscaling raw JSON objects concatenated in deterministic order.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.hpas.len()
+                + self.scaled_objects.len()
+                + self.scaled_jobs.len()
+                + self.node_pools.len()
+                + self.node_claims.len()
+                + self.ec2_node_classes.len()
+                + self.vpas.len()
+                + usize::from(self.cluster_autoscaler_status_cm.is_some()),
+        );
+        out.extend(self.hpas.iter().cloned());
+        out.extend(self.scaled_objects.iter().cloned());
+        out.extend(self.scaled_jobs.iter().cloned());
+        out.extend(self.node_pools.iter().cloned());
+        out.extend(self.node_claims.iter().cloned());
+        out.extend(self.ec2_node_classes.iter().cloned());
+        out.extend(self.vpas.iter().cloned());
+        if let Some(cm) = &self.cluster_autoscaler_status_cm {
+            out.push(cm.clone());
+        }
+        out
+    }
+}
+
+/// Gracefully probes and fetches autoscaling resources across `autoscaling/{v2,v1}`,
+/// `keda.sh/v1alpha1`, `karpenter.sh/{v1,v1beta1}`, `karpenter.k8s.aws/{v1,v1beta1}`,
+/// `autoscaling.k8s.io/v1`, and optional `kube-system/cluster-autoscaler-status` ConfigMap.
+/// Returns empty lists / `None` on `403`/`404`; `401`/transport errors propagate.
+pub async fn fetch_autoscaling_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<AutoScalingRawSnapshot, AppError> {
+    let (
+        hpas,
+        scaled_objects,
+        scaled_jobs,
+        node_pools,
+        node_claims,
+        ec2_node_classes,
+        vpas,
+        cluster_autoscaler_status_cm,
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "autoscaling",
+            &["v2", "v1"],
+            "HorizontalPodAutoscaler",
+            "horizontalpodautoscalers",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "keda.sh",
+            &["v1alpha1"],
+            "ScaledObject",
+            "scaledobjects",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "keda.sh",
+            &["v1alpha1"],
+            "ScaledJob",
+            "scaledjobs",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "karpenter.sh",
+            &["v1", "v1beta1"],
+            "NodePool",
+            "nodepools",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "karpenter.sh",
+            &["v1", "v1beta1"],
+            "NodeClaim",
+            "nodeclaims",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "karpenter.k8s.aws",
+            &["v1", "v1beta1"],
+            "EC2NodeClass",
+            "ec2nodeclasses",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "autoscaling.k8s.io",
+            &["v1"],
+            "VerticalPodAutoscaler",
+            "verticalpodautoscalers",
+            namespace,
+        ),
+        get_optional_configmap(client, "kube-system", "cluster-autoscaler-status"),
+    )?;
+
+    let detected_keda = !scaled_objects.is_empty() || !scaled_jobs.is_empty();
+    let detected_karpenter =
+        !node_pools.is_empty() || !node_claims.is_empty() || !ec2_node_classes.is_empty();
+    let detected_vpa = !vpas.is_empty();
+    let detected_cluster_autoscaler = cluster_autoscaler_status_cm.is_some();
+
+    Ok(AutoScalingRawSnapshot {
+        detected_keda,
+        detected_karpenter,
+        detected_vpa,
+        detected_cluster_autoscaler,
+        hpas,
+        scaled_objects,
+        scaled_jobs,
+        node_pools,
+        node_claims,
+        ec2_node_classes,
+        vpas,
+        cluster_autoscaler_status_cm,
+    })
+}
+
+/// Raw Kubernetes Dynamic Resource Allocation (`resource.k8s.io/*`) objects fetched gracefully
+/// across `v1`, `v1beta2`, `v1beta1`, and `v1alpha3`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct DraRawSnapshot {
+    pub detected: bool,
+    pub dra_api_version: Option<String>,
+    pub resource_claims: Vec<serde_json::Value>,
+    pub resource_claim_templates: Vec<serde_json::Value>,
+    pub device_classes: Vec<serde_json::Value>,
+    pub resource_slices: Vec<serde_json::Value>,
+}
+
+impl DraRawSnapshot {
+    /// Returns all fetched DRA raw JSON objects concatenated in deterministic order.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.resource_claims.len()
+                + self.resource_claim_templates.len()
+                + self.device_classes.len()
+                + self.resource_slices.len(),
+        );
+        out.extend(self.resource_claims.iter().cloned());
+        out.extend(self.resource_claim_templates.iter().cloned());
+        out.extend(self.device_classes.iter().cloned());
+        out.extend(self.resource_slices.iter().cloned());
+        out
+    }
+}
+
+/// Gracefully probes and fetches DRA resources (`ResourceClaim`, `ResourceClaimTemplate`,
+/// `DeviceClass`, `ResourceSlice`) across `resource.k8s.io/{v1,v1beta2,v1beta1,v1alpha3}`.
+pub async fn fetch_dra_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<DraRawSnapshot, AppError> {
+    const DRA_VERSIONS: &[&str] = &["v1", "v1beta2", "v1beta1", "v1alpha3"];
+    let (
+        (claims_ver, resource_claims),
+        (templates_ver, resource_claim_templates),
+        (classes_ver, device_classes),
+        (slices_ver, resource_slices),
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "resource.k8s.io",
+            DRA_VERSIONS,
+            "ResourceClaim",
+            "resourceclaims",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "resource.k8s.io",
+            DRA_VERSIONS,
+            "ResourceClaimTemplate",
+            "resourceclaimtemplates",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "resource.k8s.io",
+            DRA_VERSIONS,
+            "DeviceClass",
+            "deviceclasses",
+            None,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "resource.k8s.io",
+            DRA_VERSIONS,
+            "ResourceSlice",
+            "resourceslices",
+            None,
+        ),
+    )?;
+
+    let dra_api_version = pick_preferred_version(
+        DRA_VERSIONS,
+        [
+            claims_ver.as_deref(),
+            templates_ver.as_deref(),
+            classes_ver.as_deref(),
+            slices_ver.as_deref(),
+        ],
+    );
+    let detected = !resource_claims.is_empty()
+        || !resource_claim_templates.is_empty()
+        || !device_classes.is_empty()
+        || !resource_slices.is_empty();
+
+    Ok(DraRawSnapshot {
+        detected,
+        dra_api_version,
+        resource_claims,
+        resource_claim_templates,
+        device_classes,
+        resource_slices,
+    })
+}
+
+/// Raw Argo CD and Argo Rollouts resources plus redacted read-only settings metadata.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ArgoCdRawSnapshot {
+    pub detected_argo_cd: bool,
+    pub detected_rollouts: bool,
+    pub install_namespace: String,
+    pub applications: Vec<serde_json::Value>,
+    pub application_sets: Vec<serde_json::Value>,
+    pub app_projects: Vec<serde_json::Value>,
+    pub rollouts: Vec<serde_json::Value>,
+    pub analysis_templates: Vec<serde_json::Value>,
+    pub cluster_analysis_templates: Vec<serde_json::Value>,
+    pub analysis_runs: Vec<serde_json::Value>,
+    pub experiments: Vec<serde_json::Value>,
+    /// Argo CD repository / repo-creds / cluster Secrets with all sensitive keys stripped.
+    pub settings_secrets: Vec<serde_json::Value>,
+    pub argocd_cm: Option<serde_json::Value>,
+    pub argocd_rbac_cm: Option<serde_json::Value>,
+    pub argocd_gpg_keys_cm: Option<serde_json::Value>,
+}
+
+impl ArgoCdRawSnapshot {
+    /// Returns all fetched Argo CD & Rollouts CRD objects concatenated in deterministic order
+    /// (excluding settings Secrets/ConfigMaps).
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.applications.len()
+                + self.application_sets.len()
+                + self.app_projects.len()
+                + self.rollouts.len()
+                + self.analysis_templates.len()
+                + self.cluster_analysis_templates.len()
+                + self.analysis_runs.len()
+                + self.experiments.len(),
+        );
+        out.extend(self.applications.iter().cloned());
+        out.extend(self.application_sets.iter().cloned());
+        out.extend(self.app_projects.iter().cloned());
+        out.extend(self.rollouts.iter().cloned());
+        out.extend(self.analysis_templates.iter().cloned());
+        out.extend(self.cluster_analysis_templates.iter().cloned());
+        out.extend(self.analysis_runs.iter().cloned());
+        out.extend(self.experiments.iter().cloned());
+        out
+    }
+}
+
+fn infer_argocd_install_namespace(
+    discovered_install_ns: Option<&str>,
+    applications: &[serde_json::Value],
+    app_projects: &[serde_json::Value],
+) -> String {
+    if let Some(ns) = discovered_install_ns
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return ns.to_owned();
+    }
+    for list in [applications, app_projects] {
+        for obj in list {
+            if let Some(ns) = obj
+                .pointer("/metadata/namespace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return ns.to_owned();
+            }
+        }
+    }
+    "argocd".to_owned()
+}
+
+/// Gracefully probes and fetches Argo CD (`Application`, `ApplicationSet`, `AppProject`),
+/// Argo Rollouts (`Rollout`, `AnalysisTemplate`, `ClusterAnalysisTemplate`, `AnalysisRun`,
+/// `Experiment`), and read-only redacted Argo CD settings Secrets/ConfigMaps in the inferred
+/// install namespace (falling back to `"argocd"`).
+pub async fn fetch_argocd_resources(
+    client: &Client,
+    namespace: Option<&str>,
+    discovered_install_ns: Option<&str>,
+) -> Result<ArgoCdRawSnapshot, AppError> {
+    const ARGO_VER: &[&str] = &["v1alpha1"];
+    let (
+        applications,
+        application_sets,
+        app_projects,
+        rollouts,
+        analysis_templates,
+        cluster_analysis_templates,
+        analysis_runs,
+        experiments,
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "Application",
+            "applications",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "ApplicationSet",
+            "applicationsets",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "AppProject",
+            "appprojects",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "Rollout",
+            "rollouts",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "AnalysisTemplate",
+            "analysistemplates",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "ClusterAnalysisTemplate",
+            "clusteranalysistemplates",
+            None,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "AnalysisRun",
+            "analysisruns",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "argoproj.io",
+            ARGO_VER,
+            "Experiment",
+            "experiments",
+            namespace,
+        ),
+    )?;
+
+    let install_namespace =
+        infer_argocd_install_namespace(discovered_install_ns, &applications, &app_projects);
+
+    let (settings_secrets, argocd_cm, argocd_rbac_cm, argocd_gpg_keys_cm) = tokio::try_join!(
+        list_redacted_argocd_settings_secrets(client, &install_namespace),
+        get_optional_configmap(client, &install_namespace, "argocd-cm"),
+        get_optional_configmap(client, &install_namespace, "argocd-rbac-cm"),
+        get_optional_configmap(client, &install_namespace, "argocd-gpg-keys-cm"),
+    )?;
+
+    let detected_argo_cd =
+        !applications.is_empty() || !application_sets.is_empty() || !app_projects.is_empty();
+    let detected_rollouts = !rollouts.is_empty()
+        || !analysis_templates.is_empty()
+        || !cluster_analysis_templates.is_empty()
+        || !analysis_runs.is_empty()
+        || !experiments.is_empty();
+
+    Ok(ArgoCdRawSnapshot {
+        detected_argo_cd,
+        detected_rollouts,
+        install_namespace,
+        applications,
+        application_sets,
+        app_projects,
+        rollouts,
+        analysis_templates,
+        cluster_analysis_templates,
+        analysis_runs,
+        experiments,
+        settings_secrets,
+        argocd_cm,
+        argocd_rbac_cm,
+        argocd_gpg_keys_cm,
+    })
+}
+
+/// Raw Flux CD resources across all 10 toolkit kinds with multi-version API fallback.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FluxRawSnapshot {
+    pub detected: bool,
+    pub kustomizations: Vec<serde_json::Value>,
+    pub helm_releases: Vec<serde_json::Value>,
+    pub git_repositories: Vec<serde_json::Value>,
+    pub helm_repositories: Vec<serde_json::Value>,
+    pub helm_charts: Vec<serde_json::Value>,
+    pub oci_repositories: Vec<serde_json::Value>,
+    pub buckets: Vec<serde_json::Value>,
+    pub alerts: Vec<serde_json::Value>,
+    pub providers: Vec<serde_json::Value>,
+    pub receivers: Vec<serde_json::Value>,
+}
+
+impl FluxRawSnapshot {
+    /// Returns all fetched Flux CD raw JSON objects concatenated in deterministic order.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.kustomizations.len()
+                + self.helm_releases.len()
+                + self.git_repositories.len()
+                + self.helm_repositories.len()
+                + self.helm_charts.len()
+                + self.oci_repositories.len()
+                + self.buckets.len()
+                + self.alerts.len()
+                + self.providers.len()
+                + self.receivers.len(),
+        );
+        out.extend(self.kustomizations.iter().cloned());
+        out.extend(self.helm_releases.iter().cloned());
+        out.extend(self.git_repositories.iter().cloned());
+        out.extend(self.helm_repositories.iter().cloned());
+        out.extend(self.helm_charts.iter().cloned());
+        out.extend(self.oci_repositories.iter().cloned());
+        out.extend(self.buckets.iter().cloned());
+        out.extend(self.alerts.iter().cloned());
+        out.extend(self.providers.iter().cloned());
+        out.extend(self.receivers.iter().cloned());
+        out
+    }
+}
+
+/// Gracefully probes and fetches all 10 Flux CD toolkit kinds across preferred and fallback API
+/// versions (`v1`/`v1beta2`, `v2`/`v2beta2`/`v2beta1`, `v1beta3`/`v1beta2`).
+pub async fn fetch_flux_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<FluxRawSnapshot, AppError> {
+    const KUSTOMIZE_VERS: &[&str] = &["v1", "v1beta2"];
+    const HELM_VERS: &[&str] = &["v2", "v2beta2", "v2beta1"];
+    const SOURCE_VERS: &[&str] = &["v1", "v1beta2"];
+    const NOTIF_VERS: &[&str] = &["v1beta3", "v1beta2"];
+
+    let (
+        kustomizations,
+        helm_releases,
+        git_repositories,
+        helm_repositories,
+        helm_charts,
+        oci_repositories,
+        buckets,
+        alerts,
+        providers,
+        receivers,
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "kustomize.toolkit.fluxcd.io",
+            KUSTOMIZE_VERS,
+            "Kustomization",
+            "kustomizations",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "helm.toolkit.fluxcd.io",
+            HELM_VERS,
+            "HelmRelease",
+            "helmreleases",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "source.toolkit.fluxcd.io",
+            SOURCE_VERS,
+            "GitRepository",
+            "gitrepositories",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "source.toolkit.fluxcd.io",
+            SOURCE_VERS,
+            "HelmRepository",
+            "helmrepositories",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "source.toolkit.fluxcd.io",
+            SOURCE_VERS,
+            "HelmChart",
+            "helmcharts",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "source.toolkit.fluxcd.io",
+            SOURCE_VERS,
+            "OCIRepository",
+            "ocirepositories",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "source.toolkit.fluxcd.io",
+            SOURCE_VERS,
+            "Bucket",
+            "buckets",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "notification.toolkit.fluxcd.io",
+            NOTIF_VERS,
+            "Alert",
+            "alerts",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "notification.toolkit.fluxcd.io",
+            NOTIF_VERS,
+            "Provider",
+            "providers",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "notification.toolkit.fluxcd.io",
+            NOTIF_VERS,
+            "Receiver",
+            "receivers",
+            namespace,
+        ),
+    )?;
+
+    let detected = !kustomizations.is_empty()
+        || !helm_releases.is_empty()
+        || !git_repositories.is_empty()
+        || !helm_repositories.is_empty()
+        || !helm_charts.is_empty()
+        || !oci_repositories.is_empty()
+        || !buckets.is_empty()
+        || !alerts.is_empty()
+        || !providers.is_empty()
+        || !receivers.is_empty();
+
+    Ok(FluxRawSnapshot {
+        detected,
+        kustomizations,
+        helm_releases,
+        git_repositories,
+        helm_repositories,
+        helm_charts,
+        oci_repositories,
+        buckets,
+        alerts,
+        providers,
+        receivers,
+    })
+}
+
+/// Raw External Secrets Operator (`external-secrets.io/*` & `generators.external-secrets.io/*`)
+/// resources with sensitive inline fields redacted.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EsoRawSnapshot {
+    pub detected: bool,
+    pub eso_api_version: Option<String>,
+    pub external_secrets: Vec<serde_json::Value>,
+    pub secret_stores: Vec<serde_json::Value>,
+    pub cluster_secret_stores: Vec<serde_json::Value>,
+    pub cluster_external_secrets: Vec<serde_json::Value>,
+    pub push_secrets: Vec<serde_json::Value>,
+    pub generators: Vec<serde_json::Value>,
+}
+
+impl EsoRawSnapshot {
+    /// Returns all fetched ESO raw JSON objects concatenated in deterministic order.
+    #[must_use]
+    pub fn all_objects(&self) -> Vec<serde_json::Value> {
+        let mut out = Vec::with_capacity(
+            self.external_secrets.len()
+                + self.secret_stores.len()
+                + self.cluster_secret_stores.len()
+                + self.cluster_external_secrets.len()
+                + self.push_secrets.len()
+                + self.generators.len(),
+        );
+        out.extend(self.external_secrets.iter().cloned());
+        out.extend(self.secret_stores.iter().cloned());
+        out.extend(self.cluster_secret_stores.iter().cloned());
+        out.extend(self.cluster_external_secrets.iter().cloned());
+        out.extend(self.push_secrets.iter().cloned());
+        out.extend(self.generators.iter().cloned());
+        out
+    }
+}
+
+const ESO_GENERATOR_GROUP: &str = "generators.external-secrets.io";
+const ESO_FALLBACK_GENERATORS: &[(&str, &str)] = &[
+    ("Password", "passwords"),
+    ("ECRAuthorizationToken", "ecrauthorizationtokens"),
+    ("VaultDynamicSecret", "vaultdynamicsecrets"),
+    ("Fake", "fakes"),
+    ("GCRAccessToken", "gcraccesstokens"),
+    ("ACRAccessToken", "acraccesstokens"),
+    ("STSSessionToken", "stssessiontokens"),
+    ("UUID", "uuids"),
+    ("Webhook", "webhooks"),
+    ("GithubAccessToken", "githubaccesstokens"),
+    ("Grafana", "grafanas"),
+    ("QuayAccessToken", "quayaccesstokens"),
+    ("CloudsmithAccessToken", "cloudsmithaccesstokens"),
+];
+
+/// Gracefully probes and fetches External Secrets Operator resources across
+/// `external-secrets.io/{v1,v1beta1,v1alpha1}` plus all served `generators.external-secrets.io`
+/// kinds (discovered dynamically from `discovery` when provided, otherwise probing the common
+/// built-in generator list). Redacts sensitive inline fields on `SecretStore`,
+/// `ClusterSecretStore`, `Fake`, and `Webhook` objects before returning.
+pub async fn fetch_eso_resources(
+    client: &Client,
+    namespace: Option<&str>,
+    discovery: Option<&DiscoveryCache>,
+) -> Result<EsoRawSnapshot, AppError> {
+    const ESO_CORE_VERS: &[&str] = &["v1", "v1beta1"];
+    const ESO_ALPHA_VERS: &[&str] = &["v1alpha1", "v1"];
+
+    let (
+        (es_ver, external_secrets),
+        (ss_ver, mut secret_stores),
+        (css_ver, mut cluster_secret_stores),
+        (ces_ver, cluster_external_secrets),
+        (ps_ver, push_secrets),
+    ) = tokio::try_join!(
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "external-secrets.io",
+            ESO_CORE_VERS,
+            "ExternalSecret",
+            "externalsecrets",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "external-secrets.io",
+            ESO_CORE_VERS,
+            "SecretStore",
+            "secretstores",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "external-secrets.io",
+            ESO_CORE_VERS,
+            "ClusterSecretStore",
+            "clustersecretstores",
+            None,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "external-secrets.io",
+            ESO_ALPHA_VERS,
+            "ClusterExternalSecret",
+            "clusterexternalsecrets",
+            None,
+        ),
+        list_optional_resource_with_version_fallback_tracked(
+            client,
+            "external-secrets.io",
+            ESO_ALPHA_VERS,
+            "PushSecret",
+            "pushsecrets",
+            namespace,
+        ),
+    )?;
+
+    for obj in &mut secret_stores {
+        redact_eso_object_in_place("external-secrets.io", "SecretStore", obj);
+    }
+    for obj in &mut cluster_secret_stores {
+        redact_eso_object_in_place("external-secrets.io", "ClusterSecretStore", obj);
+    }
+
+    let generator_targets: Vec<(String, String, Vec<String>, bool)> = match discovery {
+        Some(cache) if !cache.used_fallback() && !cache.list_kinds().is_empty() => {
+            let mut by_kind: BTreeMap<String, (String, Vec<String>, bool)> = BTreeMap::new();
+            for res in cache.list_discovered_resources() {
+                if res.kind_ref.group == ESO_GENERATOR_GROUP {
+                    by_kind
+                        .entry(res.kind_ref.kind.clone())
+                        .and_modify(|(_, vers, _)| {
+                            if !vers.contains(&res.kind_ref.version) {
+                                vers.push(res.kind_ref.version.clone());
+                            }
+                        })
+                        .or_insert_with(|| {
+                            (
+                                res.kind_ref.plural.clone(),
+                                vec![res.kind_ref.version.clone()],
+                                res.kind_ref.namespaced,
+                            )
+                        });
+                }
+            }
+            by_kind
+                .into_iter()
+                .map(|(kind, (plural, vers, namespaced))| (kind, plural, vers, namespaced))
+                .collect()
+        }
+        _ => ESO_FALLBACK_GENERATORS
+            .iter()
+            .map(|(kind, plural)| {
+                (
+                    (*kind).to_owned(),
+                    (*plural).to_owned(),
+                    vec!["v1alpha1".to_owned(), "v1".to_owned()],
+                    true,
+                )
+            })
+            .collect(),
+    };
+
+    let mut gen_futs = Vec::with_capacity(generator_targets.len());
+    for (kind, plural, vers, namespaced) in &generator_targets {
+        let client_clone = client.clone();
+        let kind_owned = kind.clone();
+        let plural_owned = plural.clone();
+        let vers_owned = vers.clone();
+        let ns_owned = if *namespaced {
+            namespace.map(str::to_owned)
+        } else {
+            None
+        };
+        gen_futs.push(async move {
+            let ver_refs: Vec<&str> = vers_owned.iter().map(String::as_str).collect();
+            let mut items = list_optional_resource_with_version_fallback(
+                &client_clone,
+                ESO_GENERATOR_GROUP,
+                &ver_refs,
+                &kind_owned,
+                &plural_owned,
+                ns_owned.as_deref(),
+            )
+            .await?;
+            for item in &mut items {
+                redact_eso_object_in_place(ESO_GENERATOR_GROUP, &kind_owned, item);
+            }
+            Ok::<Vec<serde_json::Value>, AppError>(items)
+        });
+    }
+
+    let gen_batches = futures_util::future::try_join_all(gen_futs).await?;
+    let mut generators = Vec::new();
+    for batch in gen_batches {
+        generators.extend(batch);
+    }
+
+    let eso_api_version = pick_preferred_version(
+        ESO_CORE_VERS,
+        [es_ver.as_deref(), ss_ver.as_deref(), css_ver.as_deref()],
+    )
+    .or_else(|| pick_preferred_version(ESO_ALPHA_VERS, [ces_ver.as_deref(), ps_ver.as_deref()]));
+
+    let detected = !external_secrets.is_empty()
+        || !secret_stores.is_empty()
+        || !cluster_secret_stores.is_empty()
+        || !cluster_external_secrets.is_empty()
+        || !push_secrets.is_empty()
+        || !generators.is_empty();
+
+    Ok(EsoRawSnapshot {
+        detected,
+        eso_api_version,
+        external_secrets,
+        secret_stores,
+        cluster_secret_stores,
+        cluster_external_secrets,
+        push_secrets,
+        generators,
+    })
 }
 
 /// Raw Cluster API (`cluster.x-k8s.io/*` & `controlplane.cluster.x-k8s.io/*`) objects fetched
@@ -1643,6 +2599,91 @@ mod tests {
             .resolve_api_version_kind("example.io/v1", "Widget")
             .expect("v1 must resolve");
         assert_eq!(v1.api_resource.version, "v1");
+    }
+
+    #[test]
+    fn redact_argocd_settings_secret_strips_credentials_and_preserves_metadata() {
+        use k8s_openapi::ByteString;
+        use kube::api::ObjectMeta;
+
+        let mut data = BTreeMap::new();
+        data.insert(
+            "url".to_owned(),
+            ByteString(b"https://github.com/org/repo".to_vec()),
+        );
+        data.insert("name".to_owned(), ByteString(b"prod-cluster".to_vec()));
+        data.insert(
+            "server".to_owned(),
+            ByteString(b"https://k8s.example.com".to_vec()),
+        );
+        data.insert("type".to_owned(), ByteString(b"git".to_vec()));
+        data.insert(
+            "password".to_owned(),
+            ByteString(b"super-secret-pw".to_vec()),
+        );
+        data.insert(
+            "sshPrivateKey".to_owned(),
+            ByteString(b"BEGIN RSA PRIVATE KEY".to_vec()),
+        );
+        data.insert(
+            "tlsClientCertKey".to_owned(),
+            ByteString(b"tls-key-bytes".to_vec()),
+        );
+        data.insert(
+            "githubAppPrivateKey".to_owned(),
+            ByteString(b"gh-app-key".to_vec()),
+        );
+        data.insert(
+            "config".to_owned(),
+            ByteString(br#"{"bearerToken":"tok"}"#.to_vec()),
+        );
+
+        let mut annotations = BTreeMap::new();
+        annotations.insert(
+            "kubectl.kubernetes.io/last-applied-configuration".to_owned(),
+            r#"{"data":{"password":"secret"}}"#.to_owned(),
+        );
+        annotations.insert("argocd.argoproj.io/note".to_owned(), "keep-me".to_owned());
+
+        let sec = Secret {
+            metadata: ObjectMeta {
+                name: Some("repo-1".to_owned()),
+                namespace: Some("argocd".to_owned()),
+                annotations: Some(annotations),
+                ..ObjectMeta::default()
+            },
+            data: Some(data),
+            ..Secret::default()
+        };
+
+        let val = redact_argocd_settings_secret(sec).unwrap();
+        let data_obj = val
+            .get("data")
+            .and_then(serde_json::Value::as_object)
+            .unwrap();
+        assert!(data_obj.contains_key("url"));
+        assert!(data_obj.contains_key("name"));
+        assert!(data_obj.contains_key("server"));
+        assert!(data_obj.contains_key("type"));
+        for forbidden in [
+            "password",
+            "sshPrivateKey",
+            "tlsClientCertKey",
+            "githubAppPrivateKey",
+            "config",
+        ] {
+            assert!(!data_obj.contains_key(forbidden), "must strip {forbidden}");
+        }
+        assert_eq!(
+            val.pointer("/metadata/annotations/kubectl.kubernetes.io~1last-applied-configuration")
+                .and_then(serde_json::Value::as_str),
+            Some("[REDACTED]")
+        );
+        assert_eq!(
+            val.pointer("/metadata/annotations/argocd.argoproj.io~1note")
+                .and_then(serde_json::Value::as_str),
+            Some("keep-me")
+        );
     }
 
     #[tokio::test]

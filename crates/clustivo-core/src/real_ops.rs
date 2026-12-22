@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, SanitizerOptions, TopologyOptions,
-    analyze_attack_paths_with_scope, analyze_cloud_iam, analyze_webhook_objects,
+    analyze_attack_paths_with_scope, analyze_autoscaling_raw, analyze_cloud_iam,
+    analyze_device_resources_raw, analyze_external_secrets_raw, analyze_webhook_objects,
     assess_drain_pdb_risks, build_change_timeline, build_correlated_incidents, build_node_topology,
     build_rbac_subject_tree, build_topology, compute_pod_startup_waterfall, compute_pvc_disk_usage,
     compute_reachability, compute_rightsizing_recommendations, compute_yaml_blame,
@@ -21,8 +22,10 @@ use clustivo_analysis::{
     run_sanitizer_with_options, scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness,
 };
 use clustivo_helm::{
-    HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel, argocd_refresh_patch,
-    argocd_sync_patch, build_gitops_fleet_matrix, compute_local_drift, flux_reconcile_patch,
+    HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel, argo_rollout_action_patch,
+    argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch,
+    build_argo_cd_dashboard_report, build_flux_dashboard_report, build_gitops_fleet_matrix,
+    compute_local_drift, extract_flux_source_ref, flux_force_at_patch, flux_reconcile_patch,
     flux_suspend_patch, parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
     render_template_preview,
 };
@@ -31,10 +34,12 @@ use clustivo_k8s::metrics::{
     ExternalPrometheusClientCert, promql_cpu_cfs_throttling, promql_oom_kills,
 };
 use clustivo_k8s::{
-    RuntimeSecurityPodKind, apply_pod_resize, fetch_capi_resources, fetch_federation_resources,
-    fetch_pipeline_resources, fetch_policy_reports, fetch_prometheus_volume_stats,
-    fetch_runtime_security_resources, find_runtime_security_pods, preview_pod_resize,
-    query_hubble_l7_metrics, update_pvc_volume_attributes_class,
+    ArgoCdRawSnapshot, AutoScalingRawSnapshot, DraRawSnapshot, EsoRawSnapshot, FluxRawSnapshot,
+    RuntimeSecurityPodKind, apply_pod_resize, fetch_argocd_resources, fetch_autoscaling_resources,
+    fetch_capi_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
+    fetch_flux_resources, fetch_pipeline_resources, fetch_policy_reports,
+    fetch_prometheus_volume_stats, fetch_runtime_security_resources, find_runtime_security_pods,
+    preview_pod_resize, query_hubble_l7_metrics, update_pvc_volume_attributes_class,
 };
 use clustivo_platform::process::resolve_login_shell_path;
 use clustivo_platform::{
@@ -49,18 +54,18 @@ use clustivo_platform::{
 use clustivo_terminal::{LocalPtyConfig, strip_and_parse_ansi};
 use clustivo_types::{
     AiEvent, AiSessionId, AppError, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin,
-    AppErrorSeverity, AppErrorSource, AppProject, ArgoSyncOptions, AuditHistoryItem,
-    BreakGlassDuration, CloudProviderKind, ClusterId, ClusterSnapshot, ClusterWorkspaceDef,
-    ConfigSnapshotMeta, CoreCommand, CoreEvent, DiagnosticBreadcrumb, DiagnosticBundleSummary,
-    DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions, DrainReport,
-    EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig, GitOpsPrRequest, GitOpsTool,
-    GlobalSearchQuery, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry, HelmUpgradeSpec,
-    HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, LocalClusterActionKind,
-    LocalClusterActionSpec, LocalClusterProvider, LocalManifestSourceKind, LogChunk, LogStreamId,
-    LogStreamSpec, LogTarget, MetricUnit, NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult,
-    PodContainerResizeSpec, PortForwardId, PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind,
-    RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid,
-    RuntimeSecurityAlert, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
+    AppErrorSeverity, AppErrorSource, AppProject, ArgoRolloutAction, ArgoSyncOptions,
+    AuditHistoryItem, BreakGlassDuration, CloudProviderKind, ClusterId, ClusterSnapshot,
+    ClusterWorkspaceDef, ConfigSnapshotMeta, CoreCommand, CoreEvent, DiagnosticBreadcrumb,
+    DiagnosticBundleSummary, DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions,
+    DrainReport, EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig, GitOpsPrRequest,
+    GitOpsTool, GlobalSearchQuery, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry,
+    HelmUpgradeSpec, HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding,
+    LocalClusterActionKind, LocalClusterActionSpec, LocalClusterProvider, LocalManifestSourceKind,
+    LogChunk, LogStreamId, LogStreamSpec, LogTarget, MetricUnit, NodeTaintLabelPatch, ObjectKey,
+    OrphanDeleteResult, PodContainerResizeSpec, PortForwardId, PortForwardSpec, PromQlQuerySpec,
+    PrometheusAuthKind, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
     SweepAllFilter, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
     TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
     TerminalSize, TrafficInterceptSpec, WasmExtensionInstallSpec, WasmHostDispatchRequest,
@@ -3025,6 +3030,12 @@ impl RealCoreBackend {
             | CoreCommand::GitOpsReconcile { .. }
             | CoreCommand::GitOpsSuspend { .. }
             | CoreCommand::BuildGitOpsFleetMatrix { .. }
+            | CoreCommand::InspectArgoCd { .. }
+            | CoreCommand::ArgoRolloutMutate { .. }
+            | CoreCommand::ArgoCdHardRefresh { .. }
+            | CoreCommand::ArgoCdTerminateOperation { .. }
+            | CoreCommand::InspectFluxCd { .. }
+            | CoreCommand::FluxForceSync { .. }
             | CoreCommand::DiffLocalManifests { .. } => (AppErrorSource::Helm, "clustivo_helm"),
             CoreCommand::OpenTerminal { .. }
             | CoreCommand::AttachPod { .. }
@@ -5796,4 +5807,478 @@ pub(crate) fn resolve_kind_ref_for_manifest(
         short_names: Vec::new(),
         category,
     })
+}
+
+// --- Lens 2026 Sprints 2-3: Auto Scaling, Device Resources, Argo CD, Flux CD & External Secrets ---
+
+fn flux_source_kind_ref(
+    kind_name: &str,
+    discovery: &clustivo_k8s::DiscoveryCache,
+) -> ResourceKindRef {
+    let fallback_group = match kind_name {
+        "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket" => {
+            "source.toolkit.fluxcd.io"
+        }
+        "Kustomization" => "kustomize.toolkit.fluxcd.io",
+        "HelmRelease" => "helm.toolkit.fluxcd.io",
+        _ => "source.toolkit.fluxcd.io",
+    };
+    let (plural, fallback_version) = match kind_name {
+        "GitRepository" => ("gitrepositories", "v1"),
+        "HelmRepository" => ("helmrepositories", "v1"),
+        "HelmChart" => ("helmcharts", "v1"),
+        "OCIRepository" => ("ocirepositories", "v1"),
+        "Bucket" => ("buckets", "v1"),
+        "Kustomization" => ("kustomizations", "v1"),
+        "HelmRelease" => ("helmreleases", "v2"),
+        _ => ("gitrepositories", "v1"),
+    };
+    let candidate = ResourceKindRef {
+        group: fallback_group.to_owned(),
+        version: fallback_version.to_owned(),
+        kind: kind_name.to_owned(),
+        plural: plural.to_owned(),
+        namespaced: true,
+        short_names: Vec::new(),
+        category: ResourceCategory::Custom,
+    };
+    discovery
+        .resolve_kind(&candidate)
+        .map(|d| d.kind_ref)
+        .unwrap_or(candidate)
+}
+
+impl RealCoreBackend {
+    pub(crate) async fn handle_inspect_autoscaling(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let nodes = extract_snapshot_objects_of_kind(&snap, "Node");
+        let pods = extract_snapshot_objects_of_kind(&snap, "Pod");
+        let evs = extract_snapshot_objects_of_kind(&snap, "Event");
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_autoscaling_resources(&session.client, namespace.as_deref()).await?
+        } else {
+            AutoScalingRawSnapshot::default()
+        };
+        let now_ms = current_epoch_ms();
+        let report = tokio::task::spawn_blocking(move || {
+            let mut r = analyze_autoscaling_raw(
+                &cluster_id,
+                namespace.as_deref(),
+                now_ms,
+                &raw.hpas,
+                &raw.scaled_objects,
+                &raw.scaled_jobs,
+                &raw.node_pools,
+                &raw.node_claims,
+                &raw.vpas,
+                raw.cluster_autoscaler_status_cm.as_ref(),
+                &nodes,
+                &pods,
+                &evs,
+            );
+            r.keda_installed = r.keda_installed || raw.detected_keda;
+            r.karpenter_installed = r.karpenter_installed || raw.detected_karpenter;
+            if raw.detected_cluster_autoscaler && r.cluster_autoscaler_summary.is_none() {
+                r.cluster_autoscaler_summary = Some("Cluster Autoscaler detected".to_owned());
+            }
+            r
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("autoscaling analysis task failed: {e}")))?;
+        drop(events.send(CoreEvent::AutoScalingReportReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_pause_keda_scaled_object(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        paused: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let patch = json!({
+            "metadata": {
+                "annotations": {
+                    "autoscaling.keda.sh/paused": if paused {
+                        Value::String("true".to_owned())
+                    } else {
+                        Value::Null
+                    }
+                }
+            }
+        });
+        let _ = self.pool.merge_patch_object(key, patch, false).await?;
+        let summary = format!(
+            "{} KEDA ScaledObject {}",
+            if paused { "Paused" } else { "Resumed" },
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "keda_pause".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_device_resources(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let nodes = extract_snapshot_objects_of_kind(&snap, "Node");
+        let pods = extract_snapshot_objects_of_kind(&snap, "Pod");
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_dra_resources(&session.client, namespace.as_deref()).await?
+        } else {
+            DraRawSnapshot::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            analyze_device_resources_raw(
+                &cluster_id,
+                namespace.as_deref(),
+                raw.dra_api_version,
+                &nodes,
+                &pods,
+                &raw.resource_claims,
+                &raw.resource_claim_templates,
+                &raw.device_classes,
+                &raw.resource_slices,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("device resources analysis task failed: {e}")))?;
+        drop(
+            events
+                .send(CoreEvent::DeviceResourcesReportReady(report))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_argocd(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_argocd_resources(&session.client, namespace.as_deref(), None).await?
+        } else {
+            ArgoCdRawSnapshot::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            let mut analyses_raw = Vec::with_capacity(
+                raw.analysis_runs.len()
+                    + raw.analysis_templates.len()
+                    + raw.cluster_analysis_templates.len(),
+            );
+            analyses_raw.extend(raw.analysis_runs.iter().cloned());
+            analyses_raw.extend(raw.analysis_templates.iter().cloned());
+            analyses_raw.extend(raw.cluster_analysis_templates.iter().cloned());
+            let mut settings_cms = Vec::new();
+            if let Some(cm) = raw.argocd_cm {
+                settings_cms.push(cm);
+            }
+            if let Some(cm) = raw.argocd_rbac_cm {
+                settings_cms.push(cm);
+            }
+            if let Some(cm) = raw.argocd_gpg_keys_cm {
+                settings_cms.push(cm);
+            }
+            build_argo_cd_dashboard_report(
+                &cluster_id,
+                namespace.as_deref(),
+                &raw.applications,
+                &raw.application_sets,
+                &raw.app_projects,
+                &raw.rollouts,
+                &analyses_raw,
+                &raw.experiments,
+                &raw.settings_secrets,
+                &settings_cms,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Argo CD dashboard task failed: {e}")))?;
+        drop(events.send(CoreEvent::ArgoCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_argo_rollout_mutate(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        action: ArgoRolloutAction,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let (main_patch, status_patch_opt) = argo_rollout_action_patch(action, &now_rfc3339);
+        if main_patch.as_object().is_some_and(|m| !m.is_empty()) {
+            let _ = self.pool.merge_patch_object(key, main_patch, false).await?;
+        }
+        if let Some(status_patch) = status_patch_opt {
+            self.pool.merge_patch_status(key, status_patch).await?;
+        }
+        let summary = format!(
+            "Argo Rollout `{}` on {}",
+            action.as_str(),
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: format!("argo_rollout_{}", action.as_str()),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_argocd_hard_refresh(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let patch = argocd_refresh_patch(true);
+        let _ = self.pool.merge_patch_object(key, patch, false).await?;
+        let summary = format!(
+            "Triggered Argo CD hard refresh on {}",
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "argocd_hard_refresh".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_argocd_terminate_operation(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let patch = argocd_terminate_patch();
+        let _ = self.pool.merge_patch_object(key, patch, false).await?;
+        let summary = format!(
+            "Terminated Argo CD operation on {}",
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "argocd_terminate_operation".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_fluxcd(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let snap = self.snapshot_or_empty(&cluster_id);
+        let events_raw = extract_snapshot_objects_of_kind(&snap, "Event");
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_flux_resources(&session.client, namespace.as_deref()).await?
+        } else {
+            FluxRawSnapshot::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            let mut sources_raw = Vec::with_capacity(
+                raw.git_repositories.len()
+                    + raw.helm_repositories.len()
+                    + raw.helm_charts.len()
+                    + raw.oci_repositories.len()
+                    + raw.buckets.len(),
+            );
+            sources_raw.extend(raw.git_repositories);
+            sources_raw.extend(raw.helm_repositories);
+            sources_raw.extend(raw.helm_charts);
+            sources_raw.extend(raw.oci_repositories);
+            sources_raw.extend(raw.buckets);
+
+            let mut notifications_raw =
+                Vec::with_capacity(raw.alerts.len() + raw.providers.len() + raw.receivers.len());
+            notifications_raw.extend(raw.alerts);
+            notifications_raw.extend(raw.providers);
+            notifications_raw.extend(raw.receivers);
+
+            build_flux_dashboard_report(
+                &cluster_id,
+                namespace.as_deref(),
+                &sources_raw,
+                &raw.kustomizations,
+                &raw.helm_releases,
+                &notifications_raw,
+                &events_raw,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Flux CD dashboard task failed: {e}")))?;
+        drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_flux_force_sync(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let reconciler_json: Option<Value> = match self.pool.fetch_resource_yaml(key, false).await {
+            Ok((_yaml, json_val)) => Some(json_val),
+            Err(_) => self
+                .snapshot_or_empty(&key.cluster_id)
+                .resources_by_kind
+                .get(&key.kind.canonical_key())
+                .and_then(|list| {
+                    list.iter()
+                        .find(|r| r.key.namespace == key.namespace && r.key.name == key.name)
+                })
+                .and_then(|r| r.summary_json.clone()),
+        };
+
+        let mut source_patched_label: Option<String> = None;
+        if let Some(ref obj) = reconciler_json
+            && let Some((src_kind, src_ns_opt, src_name)) = extract_flux_source_ref(obj)
+            && let Ok(session) = self.pool.session(&key.cluster_id)
+        {
+            let src_ns = src_ns_opt.or_else(|| key.namespace.clone());
+            let source_key = ObjectKey {
+                cluster_id: key.cluster_id.clone(),
+                kind: flux_source_kind_ref(&src_kind, &session.discovery),
+                namespace: src_ns,
+                name: src_name,
+                uid: ResourceUid::default(),
+            };
+            let src_patch = flux_reconcile_patch(&now_rfc3339);
+            let _ = self
+                .pool
+                .merge_patch_object(&source_key, src_patch, false)
+                .await?;
+            source_patched_label = Some(source_key.display_qualified());
+        }
+
+        let force_patch = flux_force_at_patch(&now_rfc3339);
+        let _ = self
+            .pool
+            .merge_patch_object(key, force_patch, false)
+            .await?;
+
+        let summary = match source_patched_label {
+            Some(src) => format!(
+                "Force-synced Flux {} (after reconciling source {src})",
+                key.display_qualified()
+            ),
+            None => format!("Force-synced Flux {}", key.display_qualified()),
+        };
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "flux_force_sync".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_inspect_external_secrets(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let raw = if let Ok(session) = self.pool.session(&cluster_id) {
+            fetch_eso_resources(
+                &session.client,
+                namespace.as_deref(),
+                Some(&session.discovery),
+            )
+            .await?
+        } else {
+            EsoRawSnapshot::default()
+        };
+        let report = tokio::task::spawn_blocking(move || {
+            analyze_external_secrets_raw(
+                &cluster_id,
+                namespace.as_deref(),
+                raw.eso_api_version,
+                &raw.external_secrets,
+                &raw.secret_stores,
+                &raw.cluster_secret_stores,
+                &raw.cluster_external_secrets,
+                &raw.push_secrets,
+                &raw.generators,
+            )
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("External Secrets analysis task failed: {e}")))?;
+        drop(
+            events
+                .send(CoreEvent::ExternalSecretsDashboardReady(report))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_external_secret_force_refresh(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let unix_secs = (current_epoch_ms() / 1_000).max(0).to_string();
+        // RFC 7396 merge patch (NEVER SSA ApplyYaml) so force-sync never conflicts with GitOps field managers.
+        let patch = json!({
+            "metadata": {
+                "annotations": {
+                    "force-sync": unix_secs
+                }
+            }
+        });
+        let _ = self.pool.merge_patch_object(key, patch, false).await?;
+        let summary = format!(
+            "Forced ExternalSecret refresh on {}",
+            key.display_qualified()
+        );
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "external_secret_force_sync".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
 }

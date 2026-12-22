@@ -10,8 +10,9 @@ use std::sync::Arc;
 use clustivo_analysis::template_lint::lint_rendered_manifests;
 use clustivo_analysis::{
     DEFAULT_TLS_EXPIRY_WARN_DAYS, aggregate_hubble_l7_summaries, analyze_attack_paths_with_scope,
-    analyze_cloud_iam, analyze_webhook_objects, assess_drain_pdb_risks, build_change_timeline,
-    build_correlated_incidents, build_node_topology, compute_pvc_disk_usage,
+    analyze_autoscaling_raw, analyze_cloud_iam, analyze_device_resources_raw,
+    analyze_external_secrets_raw, analyze_webhook_objects, assess_drain_pdb_risks,
+    build_change_timeline, build_correlated_incidents, build_node_topology, compute_pvc_disk_usage,
     compute_rightsizing_recommendations, compute_yaml_blame, default_pod_security_policy_pack,
     detect_local_dev_clusters, detect_operators, diff_cluster_snapshots, evaluate_policy_pack,
     export_sarif_2_1_0_string, global_search_snapshots, hubble_flows_to_traffic_edges,
@@ -19,17 +20,20 @@ use clustivo_analysis::{
     scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness, sweep_all_resources,
 };
 use clustivo_helm::{
-    LocalDriftOptions, build_gitops_fleet_matrix, diff_local_directory_against_cluster,
+    LocalDriftOptions, argo_rollout_action_patch, argocd_refresh_patch, argocd_terminate_patch,
+    build_argo_cd_dashboard_report, build_flux_dashboard_report, build_gitops_fleet_matrix,
+    diff_local_directory_against_cluster, extract_flux_source_ref, flux_force_at_patch,
+    flux_reconcile_patch,
 };
 use clustivo_k8s::codec::strip_neat_gitops_yaml;
 use clustivo_platform::updater::crypto::sha256_hex;
 use clustivo_platform::{validate_sync_space_id, write_orphan_backup_bundle};
 use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AiSessionId, AppError, AppProject,
-    AuditHistoryItem, BreakGlassDuration, CloudProviderKind, ClusterId, ClusterSnapshot,
-    ClusterWorkspaceDef, ConfigSnapshotMeta, ContainerFileContent, ContainerFileEntry,
-    ContainerResizePolicy, CoreCommand, CoreEvent, CorrelatedIncident, CpuMillicores,
-    DiscoveredCloudCluster, DrainOptions, DrainReport, EphemeralContainerSpec,
+    ArgoRolloutAction, AuditHistoryItem, BreakGlassDuration, CloudProviderKind, ClusterId,
+    ClusterSnapshot, ClusterWorkspaceDef, ConfigSnapshotMeta, ContainerFileContent,
+    ContainerFileEntry, ContainerResizePolicy, CoreCommand, CoreEvent, CorrelatedIncident,
+    CpuMillicores, DiscoveredCloudCluster, DrainOptions, DrainReport, EphemeralContainerSpec,
     ExternalPrometheusConfig, GitForgeCliKind, GitOpsPrRequest, GitOpsPrResult, GlobalSearchQuery,
     HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmInstallSpec, HelmReleaseDetail,
     HelmReleaseSummary, HelmRepoEntry, HelmStorageDriver, HelmTemplateDryRunResult,
@@ -71,7 +75,7 @@ use crate::plugins::load_plugins;
 use crate::presets::{export_workspace_preset, import_workspace_preset};
 use crate::real_helpers::{
     collect_gitops_apps_from_snapshot, convert_node_topology, extract_all_snapshot_manifests,
-    normalize_keymap_bindings, redact_snapshot_for_storage,
+    format_rfc3339_utc, normalize_keymap_bindings, redact_snapshot_for_storage,
     secret_entries_to_base64_updates_and_removals,
 };
 use crate::runtime_sec::{FALCO_WEBHOOK_BIND_ADDR, build_runtime_security_report};
@@ -5687,4 +5691,820 @@ fn cluster_state_to_snapshot(cluster: &MockClusterState, now_ms: i64) -> Cluster
             }]
         });
     snap
+}
+
+// --- Lens 2026 Sprints 2-3 Mock Handlers ---
+
+fn mock_merge_json_patch(target: &mut Value, patch: &Value) {
+    match (target, patch) {
+        (Value::Object(target_map), Value::Object(patch_map)) => {
+            for (k, v) in patch_map {
+                if v.is_null() {
+                    target_map.remove(k);
+                } else if let Some(existing) = target_map.get_mut(k) {
+                    mock_merge_json_patch(existing, v);
+                } else {
+                    target_map.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        (slot, other) => *slot = other.clone(),
+    }
+}
+
+fn mock_extract_kind_json(
+    cluster: &MockClusterState,
+    kind_name: &str,
+    namespace: Option<&str>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for records in cluster.resources.values() {
+        for rec in records {
+            if rec.key.kind.kind != kind_name {
+                continue;
+            }
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref().is_some_and(|rns| rns != ns)
+            {
+                continue;
+            }
+            if let Some(raw) = &rec.summary_json {
+                out.push(raw.clone());
+            }
+        }
+    }
+    out
+}
+
+fn mock_extract_group_json(
+    cluster: &MockClusterState,
+    group_name: &str,
+    namespace: Option<&str>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    for records in cluster.resources.values() {
+        for rec in records {
+            if rec.key.kind.group != group_name {
+                continue;
+            }
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref().is_some_and(|rns| rns != ns)
+            {
+                continue;
+            }
+            if let Some(raw) = &rec.summary_json {
+                out.push(raw.clone());
+            }
+        }
+    }
+    out
+}
+
+fn mock_patch_record(
+    cluster: &mut MockClusterState,
+    kind_name: &str,
+    namespace: Option<&str>,
+    name: &str,
+    patch: &Value,
+) -> Option<Value> {
+    for records in cluster.resources.values_mut() {
+        for rec in records.iter_mut() {
+            if rec.key.kind.kind != kind_name {
+                continue;
+            }
+            if rec.key.name != name {
+                continue;
+            }
+            if let Some(ns) = namespace
+                && rec.key.namespace.as_deref() != Some(ns)
+            {
+                continue;
+            }
+            let raw = rec.summary_json.get_or_insert_with(|| {
+                json!({
+                    "apiVersion": rec.key.kind.api_version(),
+                    "kind": rec.key.kind.kind,
+                    "metadata": {
+                        "name": rec.key.name,
+                        "namespace": rec.key.namespace,
+                    }
+                })
+            });
+            mock_merge_json_patch(raw, patch);
+            if let Some(ann_map) = raw
+                .pointer("/metadata/annotations")
+                .and_then(Value::as_object)
+            {
+                rec.annotations = ann_map
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                    .collect();
+            } else {
+                rec.annotations.clear();
+            }
+            return Some(raw.clone());
+        }
+    }
+    None
+}
+
+impl MockCoreBackend {
+    #[inline(never)]
+    pub(crate) fn execute_lens_2026_command<'a>(
+        &'a self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AppError>> + Send + 'a>>
+    {
+        match cmd {
+            CoreCommand::InspectAutoScaling {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.mock_inspect_autoscaling(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::PauseKedaScaledObject { ref key, paused } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_pause_keda_scaled_object(&cmd_owned, &key_owned, paused, &events)
+                        .await
+                })
+            }
+            CoreCommand::InspectDeviceResources {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.mock_inspect_device_resources(cluster_id, namespace, &events)
+                    .await
+            }),
+            CoreCommand::InspectArgoCd {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.mock_inspect_argocd(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::ArgoRolloutMutate { ref key, action } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_argo_rollout_mutate(&cmd_owned, &key_owned, action, &events)
+                        .await
+                })
+            }
+            ref cmd_ref @ CoreCommand::ArgoCdHardRefresh { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_argocd_hard_refresh(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            ref cmd_ref @ CoreCommand::ArgoCdTerminateOperation { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_argocd_terminate_operation(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::InspectFluxCd {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.mock_inspect_fluxcd(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::FluxForceSync { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_flux_force_sync(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::InspectExternalSecrets {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.mock_inspect_external_secrets(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::ExternalSecretForceRefresh { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.mock_external_secret_force_refresh(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            _ => Box::pin(async {
+                Err(AppError::internal(
+                    "command unexpectedly routed to execute_lens_2026_command",
+                ))
+            }),
+        }
+    }
+
+    pub(crate) async fn mock_inspect_autoscaling(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_ms = current_epoch_ms();
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let hpas = mock_extract_kind_json(cluster, "HorizontalPodAutoscaler", ns);
+            let scaled_objects = mock_extract_kind_json(cluster, "ScaledObject", ns);
+            let scaled_jobs = mock_extract_kind_json(cluster, "ScaledJob", ns);
+            let node_pools = mock_extract_kind_json(cluster, "NodePool", None);
+            let node_claims = mock_extract_kind_json(cluster, "NodeClaim", None);
+            let vpas = mock_extract_kind_json(cluster, "VerticalPodAutoscaler", ns);
+            let nodes = mock_extract_kind_json(cluster, "Node", None);
+            let pods = mock_extract_kind_json(cluster, "Pod", ns);
+            let evs = mock_extract_kind_json(cluster, "Event", ns);
+            analyze_autoscaling_raw(
+                &cluster_id,
+                ns,
+                now_ms,
+                &hpas,
+                &scaled_objects,
+                &scaled_jobs,
+                &node_pools,
+                &node_claims,
+                &vpas,
+                None,
+                &nodes,
+                &pods,
+                &evs,
+            )
+        };
+        drop(events.send(CoreEvent::AutoScalingReportReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_pause_keda_scaled_object(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        paused: bool,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let patch = json!({
+            "metadata": {
+                "annotations": {
+                    "autoscaling.keda.sh/paused": if paused {
+                        Value::String("true".to_owned())
+                    } else {
+                        Value::Null
+                    }
+                }
+            }
+        });
+        {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let patched = mock_patch_record(
+                cluster,
+                "ScaledObject",
+                key.namespace.as_deref(),
+                &key.name,
+                &patch,
+            )
+            .ok_or_else(|| {
+                AppError::not_found(format!(
+                    "unknown ScaledObject `{}`",
+                    key.display_qualified()
+                ))
+            })?;
+            if let Some(records) = cluster.resources.values_mut().find(|rs| {
+                rs.iter().any(|r| {
+                    r.key.kind.kind == "ScaledObject"
+                        && r.key.name == key.name
+                        && r.key.namespace == key.namespace
+                })
+            }) {
+                for rec in records.iter_mut() {
+                    if rec.key.name == key.name && rec.key.namespace == key.namespace {
+                        rec.status_phase = if paused { "Paused" } else { "Ready" }.to_owned();
+                        rec.health = if paused {
+                            HealthLevel::Warning
+                        } else {
+                            HealthLevel::Healthy
+                        };
+                        let mut next = patched.clone();
+                        let cond = if paused {
+                            json!([{ "type": "Paused", "status": "True", "reason": "ScaledObjectPaused", "message": "Autoscaling paused via annotation" }])
+                        } else {
+                            json!([{ "type": "Ready", "status": "True", "reason": "ScaledObjectReady" }, { "type": "Active", "status": "True", "reason": "ScalerActive" }])
+                        };
+                        if let Some(obj) = next.as_object_mut() {
+                            obj.insert("status".to_owned(), json!({ "conditions": cond }));
+                        }
+                        rec.summary_json = Some(next);
+                        break;
+                    }
+                }
+            }
+        }
+        let summary = format!(
+            "{} KEDA ScaledObject {}",
+            if paused { "Paused" } else { "Resumed" },
+            key.display_qualified()
+        );
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "keda_pause".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_autoscaling(key.cluster_id.clone(), None, events)
+            .await
+    }
+
+    pub(crate) async fn mock_inspect_device_resources(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let nodes = mock_extract_kind_json(cluster, "Node", None);
+            let pods = mock_extract_kind_json(cluster, "Pod", ns);
+            let claims = mock_extract_kind_json(cluster, "ResourceClaim", ns);
+            let templates = mock_extract_kind_json(cluster, "ResourceClaimTemplate", ns);
+            let classes = mock_extract_kind_json(cluster, "DeviceClass", None);
+            let slices = mock_extract_kind_json(cluster, "ResourceSlice", None);
+            let dra_ver = cluster
+                .discovered_kinds
+                .iter()
+                .find(|k| k.group == "resource.k8s.io")
+                .map(|k| k.version.clone());
+            analyze_device_resources_raw(
+                &cluster_id,
+                ns,
+                dra_ver,
+                &nodes,
+                &pods,
+                &claims,
+                &templates,
+                &classes,
+                &slices,
+            )
+        };
+        drop(
+            events
+                .send(CoreEvent::DeviceResourcesReportReady(report))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_inspect_argocd(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let apps = mock_extract_kind_json(cluster, "Application", ns);
+            let app_sets = mock_extract_kind_json(cluster, "ApplicationSet", ns);
+            let projects = mock_extract_kind_json(cluster, "AppProject", ns);
+            let rollouts = mock_extract_kind_json(cluster, "Rollout", ns);
+            let mut analyses = mock_extract_kind_json(cluster, "AnalysisRun", ns);
+            analyses.extend(mock_extract_kind_json(cluster, "AnalysisTemplate", ns));
+            analyses.extend(mock_extract_kind_json(
+                cluster,
+                "ClusterAnalysisTemplate",
+                None,
+            ));
+            let experiments = mock_extract_kind_json(cluster, "Experiment", ns);
+            let settings_secrets: Vec<Value> = mock_extract_kind_json(cluster, "Secret", None)
+                .into_iter()
+                .filter(|v| {
+                    v.pointer("/metadata/labels/argocd.argoproj.io~1secret-type")
+                        .and_then(Value::as_str)
+                        .is_some()
+                })
+                .collect();
+            let settings_cms: Vec<Value> = mock_extract_kind_json(cluster, "ConfigMap", None)
+                .into_iter()
+                .filter(|v| {
+                    matches!(
+                        v.pointer("/metadata/name").and_then(Value::as_str),
+                        Some("argocd-cm" | "argocd-rbac-cm" | "argocd-gpg-keys-cm")
+                    )
+                })
+                .collect();
+            build_argo_cd_dashboard_report(
+                &cluster_id,
+                ns,
+                &apps,
+                &app_sets,
+                &projects,
+                &rollouts,
+                &analyses,
+                &experiments,
+                &settings_secrets,
+                &settings_cms,
+            )
+        };
+        drop(events.send(CoreEvent::ArgoCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_argo_rollout_mutate(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        action: ArgoRolloutAction,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let (mut main_patch, status_patch_opt) = argo_rollout_action_patch(action, &now_rfc3339);
+        if let Some(sp) = status_patch_opt {
+            mock_merge_json_patch(&mut main_patch, &sp);
+        }
+        let phase_overlay = match action {
+            ArgoRolloutAction::PromoteStep | ArgoRolloutAction::Retry => {
+                json!({ "status": { "phase": "Progressing" } })
+            }
+            ArgoRolloutAction::PromoteFull => json!({ "status": { "phase": "Healthy" } }),
+            ArgoRolloutAction::Abort => json!({ "status": { "phase": "Degraded" } }),
+            ArgoRolloutAction::Restart => json!({ "status": { "phase": "Progressing" } }),
+        };
+        mock_merge_json_patch(&mut main_patch, &phase_overlay);
+        {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let _ = mock_patch_record(
+                cluster,
+                "Rollout",
+                key.namespace.as_deref(),
+                &key.name,
+                &main_patch,
+            )
+            .ok_or_else(|| {
+                AppError::not_found(format!("unknown Rollout `{}`", key.display_qualified()))
+            })?;
+        }
+        let summary = format!(
+            "Argo Rollout `{}` on {}",
+            action.as_str(),
+            key.display_qualified()
+        );
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: format!("argo_rollout_{}", action.as_str()),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_argocd(key.cluster_id.clone(), None, events)
+            .await
+    }
+
+    pub(crate) async fn mock_argocd_hard_refresh(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let patch = argocd_refresh_patch(true);
+        {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let _ = mock_patch_record(
+                cluster,
+                "Application",
+                key.namespace.as_deref(),
+                &key.name,
+                &patch,
+            )
+            .ok_or_else(|| {
+                AppError::not_found(format!("unknown Application `{}`", key.display_qualified()))
+            })?;
+        }
+        let summary = format!(
+            "Triggered Argo CD hard refresh on {}",
+            key.display_qualified()
+        );
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "argocd_hard_refresh".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_argocd(key.cluster_id.clone(), None, events)
+            .await
+    }
+
+    pub(crate) async fn mock_argocd_terminate_operation(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let patch = argocd_terminate_patch();
+        {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let _ = mock_patch_record(
+                cluster,
+                "Application",
+                key.namespace.as_deref(),
+                &key.name,
+                &patch,
+            )
+            .ok_or_else(|| {
+                AppError::not_found(format!("unknown Application `{}`", key.display_qualified()))
+            })?;
+        }
+        let summary = format!(
+            "Terminated Argo CD operation on {}",
+            key.display_qualified()
+        );
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "argocd_terminate_operation".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_argocd(key.cluster_id.clone(), None, events)
+            .await
+    }
+
+    pub(crate) async fn mock_inspect_fluxcd(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let sources = mock_extract_group_json(cluster, "source.toolkit.fluxcd.io", ns);
+            let kustomizations =
+                mock_extract_group_json(cluster, "kustomize.toolkit.fluxcd.io", ns);
+            let helm_releases = mock_extract_group_json(cluster, "helm.toolkit.fluxcd.io", ns);
+            let notifications =
+                mock_extract_group_json(cluster, "notification.toolkit.fluxcd.io", ns);
+            let evs = mock_extract_kind_json(cluster, "Event", ns);
+            build_flux_dashboard_report(
+                &cluster_id,
+                ns,
+                &sources,
+                &kustomizations,
+                &helm_releases,
+                &notifications,
+                &evs,
+            )
+        };
+        drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn mock_flux_force_sync(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let source_patched: Option<String> = {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let current_obj = cluster
+                .resources
+                .values()
+                .flat_map(|rs| rs.iter())
+                .find(|r| {
+                    r.key.kind.kind == key.kind.kind
+                        && r.key.namespace == key.namespace
+                        && r.key.name == key.name
+                })
+                .and_then(|r| r.summary_json.clone());
+            let mut src_label = None;
+            if let Some(ref obj) = current_obj
+                && let Some((src_kind, src_ns_opt, src_name)) = extract_flux_source_ref(obj)
+            {
+                let src_ns = src_ns_opt.or_else(|| key.namespace.clone());
+                let src_patch = flux_reconcile_patch(&now_rfc3339);
+                if mock_patch_record(cluster, &src_kind, src_ns.as_deref(), &src_name, &src_patch)
+                    .is_some()
+                {
+                    src_label = Some(format!(
+                        "{src_kind}/{}/{src_name}",
+                        src_ns.as_deref().unwrap_or("")
+                    ));
+                }
+            }
+            let force_patch = flux_force_at_patch(&now_rfc3339);
+            let _ = mock_patch_record(
+                cluster,
+                &key.kind.kind,
+                key.namespace.as_deref(),
+                &key.name,
+                &force_patch,
+            )
+            .ok_or_else(|| {
+                AppError::not_found(format!(
+                    "unknown Flux resource `{}`",
+                    key.display_qualified()
+                ))
+            })?;
+            src_label
+        };
+        let summary = match source_patched {
+            Some(src) => format!(
+                "Force-synced Flux {} (after reconciling source {src})",
+                key.display_qualified()
+            ),
+            None => format!("Force-synced Flux {}", key.display_qualified()),
+        };
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "flux_force_sync".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_fluxcd(key.cluster_id.clone(), None, events)
+            .await
+    }
+
+    pub(crate) async fn mock_inspect_external_secrets(
+        &self,
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let report = {
+            let world = self
+                .world
+                .read()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world
+                .clusters
+                .get(&cluster_id)
+                .ok_or_else(|| AppError::not_found(format!("unknown cluster `{cluster_id}`")))?;
+            let ns = namespace.as_deref();
+            let external_secrets = mock_extract_kind_json(cluster, "ExternalSecret", ns);
+            let secret_stores = mock_extract_kind_json(cluster, "SecretStore", ns);
+            let cluster_secret_stores = mock_extract_kind_json(cluster, "ClusterSecretStore", None);
+            let cluster_external_secrets =
+                mock_extract_kind_json(cluster, "ClusterExternalSecret", None);
+            let push_secrets = mock_extract_kind_json(cluster, "PushSecret", ns);
+            let generators = mock_extract_group_json(cluster, "generators.external-secrets.io", ns);
+            let eso_ver = cluster
+                .discovered_kinds
+                .iter()
+                .find(|k| k.group == "external-secrets.io" && k.kind == "ExternalSecret")
+                .map(|k| k.version.clone());
+            analyze_external_secrets_raw(
+                &cluster_id,
+                ns,
+                eso_ver,
+                &external_secrets,
+                &secret_stores,
+                &cluster_secret_stores,
+                &cluster_external_secrets,
+                &push_secrets,
+                &generators,
+            )
+        };
+        drop(
+            events
+                .send(CoreEvent::ExternalSecretsDashboardReady(report))
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn mock_external_secret_force_refresh(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let unix_secs = (current_epoch_ms() / 1_000).max(0).to_string();
+        let patch = json!({
+            "metadata": {
+                "annotations": {
+                    "force-sync": unix_secs
+                }
+            }
+        });
+        {
+            let mut world = self
+                .world
+                .write()
+                .map_err(|_| AppError::internal("mock world lock poisoned"))?;
+            let cluster = world.clusters.get_mut(&key.cluster_id).ok_or_else(|| {
+                AppError::not_found(format!("unknown cluster `{}`", key.cluster_id))
+            })?;
+            let _ = mock_patch_record(
+                cluster,
+                "ExternalSecret",
+                key.namespace.as_deref(),
+                &key.name,
+                &patch,
+            )
+            .ok_or_else(|| {
+                AppError::not_found(format!(
+                    "unknown ExternalSecret `{}`",
+                    key.display_qualified()
+                ))
+            })?;
+        }
+        let summary = format!(
+            "Forced ExternalSecret refresh on {}",
+            key.display_qualified()
+        );
+        self.audit(cmd, &summary);
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "external_secret_force_sync".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        self.mock_inspect_external_secrets(key.cluster_id.clone(), None, events)
+            .await
+    }
 }

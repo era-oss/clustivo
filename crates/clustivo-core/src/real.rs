@@ -13,7 +13,7 @@ use clustivo_analysis::{
     NodeTopology, SanitizerOptions, TopologyOptions, build_change_timeline, build_node_topology,
     build_rbac_subject_tree, build_topology, build_xray_tree, compute_capacity_matrix,
     compute_reachability, derive_cronjob_status, derive_workload_status,
-    run_sanitizer_with_options, triage_pod_with_events,
+    detect_cluster_ecosystem_modules, run_sanitizer_with_options, triage_pod_with_events,
 };
 use clustivo_helm::{
     HelmChartOptions, HelmCli, HelmCliScope, HelmCommandOutput, argocd_refresh_patch,
@@ -1795,11 +1795,26 @@ impl RealCoreBackend {
                 })
                 .await,
         );
+        let modules = {
+            let mut snap = self.snapshot_or_empty(cluster_id);
+            if snap.discovered_kinds.is_empty() {
+                snap.discovered_kinds.clone_from(&kinds);
+            }
+            detect_cluster_ecosystem_modules(&snap)
+        };
         drop(
             events
                 .send(CoreEvent::DiscoveredKindsUpdated {
                     cluster_id: cluster_id.clone(),
                     kinds,
+                })
+                .await,
+        );
+        drop(
+            events
+                .send(CoreEvent::EcosystemModulesDetected {
+                    cluster_id: cluster_id.clone(),
+                    modules,
                 })
                 .await,
         );
@@ -1928,11 +1943,26 @@ impl RealCoreBackend {
                 })
                 .await,
         );
+        let modules = {
+            let mut snap = self.snapshot_or_empty(cluster_id);
+            if snap.discovered_kinds.is_empty() {
+                snap.discovered_kinds.clone_from(&kinds);
+            }
+            detect_cluster_ecosystem_modules(&snap)
+        };
         drop(
             events
                 .send(CoreEvent::DiscoveredKindsUpdated {
                     cluster_id: cluster_id.clone(),
                     kinds,
+                })
+                .await,
+        );
+        drop(
+            events
+                .send(CoreEvent::EcosystemModulesDetected {
+                    cluster_id: cluster_id.clone(),
+                    modules,
                 })
                 .await,
         );
@@ -5260,6 +5290,90 @@ impl RealCoreBackend {
                 self.handle_dispatch_wasm_extension_readonly(req, &events)
                     .await
             }),
+            // --- Lens 2026 Sprints 2-3 ---
+            CoreCommand::InspectAutoScaling {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_autoscaling(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::PauseKedaScaledObject { ref key, paused } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_pause_keda_scaled_object(&cmd_owned, &key_owned, paused, &events)
+                        .await
+                })
+            }
+            CoreCommand::InspectDeviceResources {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_device_resources(cluster_id, namespace, &events)
+                    .await
+            }),
+            CoreCommand::InspectArgoCd {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_argocd(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::ArgoRolloutMutate { ref key, action } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_argo_rollout_mutate(&cmd_owned, &key_owned, action, &events)
+                        .await
+                })
+            }
+            ref cmd_ref @ CoreCommand::ArgoCdHardRefresh { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_argocd_hard_refresh(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            ref cmd_ref @ CoreCommand::ArgoCdTerminateOperation { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_argocd_terminate_operation(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::InspectFluxCd {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_fluxcd(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::FluxForceSync { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_flux_force_sync(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::InspectExternalSecrets {
+                cluster_id,
+                namespace,
+            } => Box::pin(async move {
+                self.handle_inspect_external_secrets(cluster_id, namespace, &events)
+                    .await
+            }),
+            ref cmd_ref @ CoreCommand::ExternalSecretForceRefresh { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_external_secret_force_refresh(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
             _ => Box::pin(async {
                 Err(AppError::internal(
                     "command unexpectedly routed to execute_f20_f23_command",

@@ -2297,6 +2297,158 @@ define_i18n_catalog! {
     ),
     PortForwardRemove => ("pf.remove", "Remove", "Xóa"),
     PortForwardClearStopped => ("pf.clear_stopped", "Clear Stopped", "Xóa Mục Đã Dừng"),
+
+    // Lens 2026 Sprints 2-3: Auto Scaling, Device Resources, Argo CD, Flux CD, External Secrets
+    NavAutoScaling => ("nav.autoscaling", "Auto Scaling", "Tự Động Mở Rộng"),
+    NavDeviceResources => ("nav.device_resources", "Device Resources", "Tài Nguyên Thiết Bị"),
+    NavArgoCd => ("nav.argocd", "Argo CD", "Argo CD"),
+    NavFluxCd => ("nav.fluxcd", "Flux CD", "Flux CD"),
+    NavExternalSecrets => ("nav.external_secrets", "External Secrets", "External Secrets"),
+
+    // Auto Scaling Dashboard
+    AutoScalingTitle => (
+        "autoscaling.title",
+        "Auto Scaling Dashboard",
+        "Bảng Điều Khiển Tự Động Mở Rộng"
+    ),
+    AutoScalingStatusHealthy => ("autoscaling.status_healthy", "Healthy", "Ổn định"),
+    AutoScalingStatusDegraded => ("autoscaling.status_degraded", "Degraded", "Suy giảm"),
+    AutoScalingStatusBlocked => ("autoscaling.status_blocked", "Blocked", "Bị chặn"),
+    AutoScalingKpiScaledObjects => ("autoscaling.kpi_scaled_objects", "Scaled Objects", "Scaled Objects"),
+    AutoScalingKpiHpas => ("autoscaling.kpi_hpas", "HPAs", "HPAs"),
+    AutoScalingKpiPendingPods => ("autoscaling.kpi_pending_pods", "Pending Pods", "Pods Đang Chờ"),
+    AutoScalingKpiNodePools => ("autoscaling.kpi_node_pools", "Node Pools", "Node Pools"),
+    AutoScalingKpiNodeClaims => ("autoscaling.kpi_node_claims", "Node Claims", "Node Claims"),
+    AutoScalingNodePoolsTitle => ("autoscaling.node_pools", "Node Pools", "Node Pools"),
+    AutoScalingNeedsAttention => ("autoscaling.needs_attention", "Needs Attention", "Cần Chú Ý"),
+    AutoScalingRecentActivity => (
+        "autoscaling.recent_activity",
+        "Recent Scaling Activity",
+        "Hoạt Động Mở Rộng Gần Đây"
+    ),
+    AutoScalingPauseKeda => ("autoscaling.pause_keda", "Pause", "Tạm dừng"),
+    AutoScalingResumeKeda => ("autoscaling.resume_keda", "Resume", "Tiếp tục"),
+    AutoScalingTriage => ("autoscaling.triage", "Triage", "Chẩn đoán"),
+    AutoScalingEmptyAttention => (
+        "autoscaling.empty_attention",
+        "No scaling blockers detected.",
+        "Không phát hiện điểm nghẽn mở rộng nào."
+    ),
+    AutoScalingOpRunning => ("autoscaling.op_running", "running", "đang chạy"),
+    AutoScalingOpDegraded => ("autoscaling.op_degraded", "degraded", "suy giảm"),
+    AutoScalingOpCrdsOnly => ("autoscaling.op_crds_only", "CRDs only", "chỉ có CRD"),
+    AutoScalingOpNotInstalled => ("autoscaling.op_not_installed", "not installed", "chưa cài"),
+    AutoScalingVirtualPool => ("autoscaling.virtual_pool", "Virtual Pool", "Nhóm Node Ảo"),
+
+    // Device Resources (DRA & GPUs)
+    DraTitle => (
+        "dra.title",
+        "Device Resources (DRA & Accelerators)",
+        "Tài Nguyên Thiết Bị (DRA & Bộ Tăng Tốc)"
+    ),
+    DraTabOverview => ("dra.tab_overview", "Overview", "Tổng quan"),
+    DraTabClaims => ("dra.tab_claims", "Resource Claims", "Resource Claims"),
+    DraTabTemplates => ("dra.tab_templates", "Claim Templates", "Mẫu Claim"),
+    DraTabClasses => ("dra.tab_classes", "Device Classes", "Device Classes"),
+    DraTabSlices => ("dra.tab_slices", "Resource Slices", "Resource Slices"),
+    DraKpiGpus => ("dra.kpi_gpus", "Extended GPUs", "GPU Mở Rộng"),
+    DraKpiDevices => ("dra.kpi_devices", "DRA Devices", "Thiết Bị DRA"),
+    DraKpiPendingClaims => ("dra.kpi_pending_claims", "Pending Claims", "Claims Đang Chờ"),
+    DraKpiOrphanedClaims => ("dra.kpi_orphaned_claims", "Orphaned Claims", "Claims Mồ Côi"),
+    DraNotInstalledTitle => (
+        "dra.not_installed_title",
+        "No DRA APIs or GPU nodes detected",
+        "Không phát hiện API DRA hoặc Node GPU"
+    ),
+    DraNotInstalledDetail => (
+        "dra.not_installed_detail",
+        "This cluster does not expose resource.k8s.io APIs or extended accelerator resources.",
+        "Cụm này chưa cung cấp API resource.k8s.io hoặc tài nguyên bộ tăng tốc mở rộng."
+    ),
+
+    // Argo CD (+ Rollouts & Settings)
+    ArgoTabDashboard => ("argo.tab_dashboard", "Dashboard", "Tổng quan"),
+    ArgoTabApplications => ("argo.tab_applications", "Applications", "Applications"),
+    ArgoTabAppSets => ("argo.tab_app_sets", "Application Sets", "Application Sets"),
+    ArgoTabProjects => ("argo.tab_projects", "Projects", "Projects"),
+    ArgoTabRollouts => ("argo.tab_rollouts", "Rollouts", "Rollouts"),
+    ArgoTabSettings => ("argo.tab_settings", "Settings", "Cài đặt"),
+    ArgoActionSync => ("argo.action_sync", "Sync", "Đồng bộ"),
+    ArgoActionRefresh => ("argo.action_refresh", "Refresh", "Làm mới"),
+    ArgoActionHardRefresh => ("argo.action_hard_refresh", "Hard Refresh", "Làm mới sâu"),
+    ArgoActionTerminate => ("argo.action_terminate", "Terminate", "Hủy thao tác"),
+    ArgoRolloutPromoteStep => ("argo.rollout_promote_step", "Promote Step", "Đẩy bước tiếp"),
+    ArgoRolloutPromoteFull => ("argo.rollout_promote_full", "Promote Full", "Đẩy toàn bộ"),
+    ArgoRolloutAbort => ("argo.rollout_abort", "Abort", "Hủy rollout"),
+    ArgoRolloutRetry => ("argo.rollout_retry", "Retry", "Thử lại"),
+    ArgoRolloutRestart => ("argo.rollout_restart", "Restart", "Khởi động lại"),
+    ArgoSettingsReadOnlyNote => (
+        "argo.settings_readonly_note",
+        "Read-only snapshot from Kubernetes Secrets & ConfigMaps. Secret tokens and private keys remain redacted.",
+        "Ảnh chụp chỉ đọc từ Kubernetes Secrets & ConfigMaps. Token và khóa riêng tư luôn được che."
+    ),
+    ArgoNotInstalledTitle => (
+        "argo.not_installed_title",
+        "Argo CD is not installed on this cluster",
+        "Argo CD chưa được cài trên cụm này"
+    ),
+
+    // Flux CD
+    FluxTabDashboard => ("flux.tab_dashboard", "Dashboard", "Tổng quan"),
+    FluxTabHelmReleases => ("flux.tab_helm_releases", "Helm Releases", "Helm Releases"),
+    FluxTabKustomizations => ("flux.tab_kustomizations", "Kustomizations", "Kustomizations"),
+    FluxTabNotifications => ("flux.tab_notifications", "Notifications", "Thông báo"),
+    FluxTabSources => ("flux.tab_sources", "Sources", "Nguồn (Sources)"),
+    FluxLineageTitle => (
+        "flux.lineage_title",
+        "Source → Reconciler Lineage",
+        "Luồng Nguồn → Bộ Đồng Bộ"
+    ),
+    FluxActionReconcile => ("flux.action_reconcile", "Reconcile", "Đồng bộ lại"),
+    FluxActionForceSync => ("flux.action_force_sync", "Force-Sync", "Ép đồng bộ kèm nguồn"),
+    FluxActionSuspend => ("flux.action_suspend", "Suspend", "Tạm dừng"),
+    FluxActionResume => ("flux.action_resume", "Resume", "Tiếp tục"),
+    FluxOpenDecodedHelm => ("flux.open_decoded_helm", "Open Helm Release", "Mở Helm Release"),
+    FluxNotInstalledTitle => (
+        "flux.not_installed_title",
+        "Flux CD is not installed on this cluster",
+        "Flux CD chưa được cài trên cụm này"
+    ),
+
+    // External Secrets (ESO)
+    EsoTabDashboard => ("eso.tab_dashboard", "Dashboard", "Tổng quan"),
+    EsoTabExternalSecrets => ("eso.tab_external_secrets", "External Secrets", "External Secrets"),
+    EsoTabSecretStores => ("eso.tab_secret_stores", "Secret Stores", "Secret Stores"),
+    EsoTabClusterExternalSecrets => (
+        "eso.tab_cluster_external_secrets",
+        "Cluster External Secrets",
+        "Cluster External Secrets"
+    ),
+    EsoTabPushSecrets => ("eso.tab_push_secrets", "Push Secrets", "Push Secrets"),
+    EsoTabGenerators => ("eso.tab_generators", "Generators", "Generators"),
+    EsoActionForceRefresh => ("eso.action_force_refresh", "Force Refresh", "Ép làm mới"),
+    EsoActionOpenTargetSecret => (
+        "eso.action_open_target_secret",
+        "Target Secret",
+        "Secret đích"
+    ),
+    EsoRedactionNote => (
+        "eso.redaction_note",
+        "Target Secrets and generator credentials stay redacted until explicitly revealed.",
+        "Secret đích và thông tin nhạy cảm của generator luôn được che cho tới khi bạn chủ động mở."
+    ),
+    EsoNotInstalledTitle => (
+        "eso.not_installed_title",
+        "External Secrets Operator is not installed on this cluster",
+        "External Secrets Operator chưa được cài trên cụm này"
+    ),
+
+    // Shared conditional module helper
+    ModuleOpenOverview => (
+        "module.open_overview",
+        "Open Cluster Overview",
+        "Mở Tổng Quan Cụm"
+    ),
 }
 
 /// Looks up a static localized string by key.

@@ -252,7 +252,13 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::StartRuntimeSecurityStream { .. }
         | CoreCommand::InspectFederation { .. }
         | CoreCommand::RenderTemplatePreview(_)
-        | CoreCommand::DispatchWasmExtensionReadOnly(_) => true,
+        | CoreCommand::DispatchWasmExtensionReadOnly(_)
+        // Lens 2026 Sprints 2-3 read-only queries
+        | CoreCommand::InspectAutoScaling { .. }
+        | CoreCommand::InspectDeviceResources { .. }
+        | CoreCommand::InspectArgoCd { .. }
+        | CoreCommand::InspectFluxCd { .. }
+        | CoreCommand::InspectExternalSecrets { .. } => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
         CoreCommand::DisconnectCluster { .. }
@@ -301,6 +307,12 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::GitOpsSync { .. }
         | CoreCommand::GitOpsReconcile { .. }
         | CoreCommand::GitOpsSuspend { .. }
+        | CoreCommand::PauseKedaScaledObject { .. }
+        | CoreCommand::ArgoRolloutMutate { .. }
+        | CoreCommand::ArgoCdHardRefresh { .. }
+        | CoreCommand::ArgoCdTerminateOperation { .. }
+        | CoreCommand::FluxForceSync { .. }
+        | CoreCommand::ExternalSecretForceRefresh { .. }
         | CoreCommand::ConfigureExternalPrometheus { .. }
         | CoreCommand::ExportServiceAccountKubeconfig { .. }
         | CoreCommand::ImportCloudCluster { .. }

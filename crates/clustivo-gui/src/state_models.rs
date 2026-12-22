@@ -82,6 +82,10 @@ pub enum SidebarSectionId {
     K8sRbac,
     K8sDra,
     K8sCrds,
+    EcoDeviceResources,
+    EcoArgoCd,
+    EcoFluxCd,
+    EcoExternalSecrets,
     DomainObserve,
     DomainDelivery,
     DomainSecurity,
@@ -118,6 +122,10 @@ impl SidebarSectionId {
             Self::K8sRbac => "sidebar-section-rbac",
             Self::K8sDra => "sidebar-section-dra",
             Self::K8sCrds => "sidebar-crds-header",
+            Self::EcoDeviceResources => "sidebar-section-device-resources",
+            Self::EcoArgoCd => "sidebar-section-argocd",
+            Self::EcoFluxCd => "sidebar-section-fluxcd",
+            Self::EcoExternalSecrets => "sidebar-section-external-secrets",
             Self::DomainObserve => "sidebar-section-observe",
             Self::DomainDelivery => "sidebar-section-delivery",
             Self::DomainSecurity => "sidebar-section-security",
@@ -139,6 +147,10 @@ impl SidebarSectionId {
             Self::K8sRbac => "k8s_rbac",
             Self::K8sDra => "k8s_dra",
             Self::K8sCrds => "k8s_crds",
+            Self::EcoDeviceResources => "eco_device_resources",
+            Self::EcoArgoCd => "eco_argocd",
+            Self::EcoFluxCd => "eco_fluxcd",
+            Self::EcoExternalSecrets => "eco_external_secrets",
             Self::DomainObserve => "domain_observe",
             Self::DomainDelivery => "domain_delivery",
             Self::DomainSecurity => "domain_security",
@@ -160,6 +172,10 @@ impl SidebarSectionId {
             "k8s_rbac" => Self::K8sRbac,
             "k8s_dra" => Self::K8sDra,
             "k8s_crds" => Self::K8sCrds,
+            "eco_device_resources" => Self::EcoDeviceResources,
+            "eco_argocd" => Self::EcoArgoCd,
+            "eco_fluxcd" => Self::EcoFluxCd,
+            "eco_external_secrets" => Self::EcoExternalSecrets,
             "domain_observe" => Self::DomainObserve,
             "domain_delivery" => Self::DomainDelivery,
             "domain_security" => Self::DomainSecurity,
@@ -3470,6 +3486,11 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::AiPanel => "ai_panel",
         ActiveView::ErrorLogs => "error_logs",
         ActiveView::Settings => "settings",
+        ActiveView::AutoScaling => "autoscaling",
+        ActiveView::DeviceResources => "device_resources",
+        ActiveView::ArgoCd => "argocd",
+        ActiveView::FluxCd => "fluxcd",
+        ActiveView::ExternalSecrets => "external_secrets",
     }
 }
 
@@ -3507,8 +3528,70 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "ai_panel" => ActiveView::AiPanel,
         "error_logs" => ActiveView::ErrorLogs,
         "settings" => ActiveView::Settings,
+        "autoscaling" | "hpa" | "keda" | "karpenter" => ActiveView::AutoScaling,
+        "device_resources" | "dra" | "gpu" | "accelerators" => ActiveView::DeviceResources,
+        "argocd" | "argo" | "rollouts" => ActiveView::ArgoCd,
+        "fluxcd" | "flux" => ActiveView::FluxCd,
+        "external_secrets" | "eso" => ActiveView::ExternalSecrets,
         _ => return None,
     })
+}
+
+/// Filter pill for the Auto Scaling `Needs Attention` queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AutoScalingAttentionFilter {
+    #[default]
+    All,
+    Errors,
+    AtLimit,
+    Pending,
+    Drifted,
+}
+
+/// Active sub-tab inside `ActiveView::DeviceResources`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DeviceResourcesSubTab {
+    #[default]
+    Overview,
+    Claims,
+    Templates,
+    Classes,
+    Slices,
+}
+
+/// Active sub-tab inside `ActiveView::ArgoCd`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArgoCdSubTab {
+    #[default]
+    Dashboard,
+    Applications,
+    AppSets,
+    Projects,
+    Rollouts,
+    Settings,
+}
+
+/// Active sub-tab inside `ActiveView::FluxCd`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FluxCdSubTab {
+    #[default]
+    Dashboard,
+    HelmReleases,
+    Kustomizations,
+    Notifications,
+    Sources,
+}
+
+/// Active sub-tab inside `ActiveView::ExternalSecrets`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ExternalSecretsSubTab {
+    #[default]
+    Dashboard,
+    ExternalSecrets,
+    SecretStores,
+    ClusterExternalSecrets,
+    PushSecrets,
+    Generators,
 }
 
 /// Crisp embedded 5×7 ASCII bitmap font rasterizer for headless PNG exports (`T4-35`).

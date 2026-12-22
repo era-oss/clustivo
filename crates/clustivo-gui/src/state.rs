@@ -15,42 +15,44 @@ use clustivo_platform::{
 use clustivo_types::{
     AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AppConfig, AppError, AppErrorLogEntry,
     AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter, AppErrorSeverity, AppErrorSource,
-    AppProject, ArgoSyncOptions, AttackPathReport, BreakGlassDuration, BreakGlassUnlockState,
-    CapacityRow, CapacityRowLevel, CapiInventoryReport, ChangeTimelineEntry, ChangeTimelineKind,
-    CloudIamReport, CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState,
-    ClusterEnvironment, ClusterId, ClusterWorkspaceDef, ColumnFilterExpr, ConfigSnapshotDiff,
-    ConfigSnapshotMeta, ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident,
-    DaemonStatusInfo, DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions,
-    EphemeralContainerSpec, ErrorKind, FalcoWebhookReceiverState, FederationReport,
-    GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult, GitOpsTool, GlobalSearchQuery, HealthLevel,
-    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
-    HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult, HubbleFlowBatch,
-    HubbleStreamFilter, KeymapBinding, KubeletNodeStats, Language, LocalClusterActionResult,
-    LocalClusterActionSpec, LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry,
-    LogChunk, LogLine, LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope,
-    NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation,
-    OperatorKind, OperatorMicroViewSummary, OptimizationPlan, OrphanDeleteResult,
-    OrphanSweepReport, PipelineHubReport, PlatformProfile, PluginActionDef, PluginExecutionResult,
-    PodStartupWaterfall, PodTriageCard, PolicyEvaluationReport, PolicyReportSummary, PortForwardId,
-    PortForwardSpec, PortForwardState, PortForwardStatus, PromQlQueryResult, PrometheusAlert,
-    PvcDiskUsageRow, RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix, RedactedSecret,
-    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, RightsizingRecommendation,
-    RuntimeSecurityReport, SanitizerReport, SanitizerSeverity, SavedPromQlSnippet,
-    SecretPatchEntry, SecurityReportSummary, SidebarPersona, SshConfigHost, SyncConflictResolution,
-    TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport,
-    TemplatePreviewRequest, TerminalSessionId, TerminalSize, TerminalTarget, ThemeKind,
-    TlsCertInfo, TopologyGraph, TopologyLayoutKind, TopologyOverlayMode, TrafficEdgeMetric,
-    TrafficInterceptMode, TrafficInterceptTool, TrafficInterceptToolStatus, UpdateChannel,
-    UpdateStatusSnapshot, UpgradeReadinessReport, VtGridSnapshot, WasmExtensionInstallSpec,
-    WasmExtensionSummary, WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig,
-    WebServerState, WebhookAuditReport, XRayTreeNode, YamlBlameReport, YamlTemplateCategory,
-    YamlTemplateEntry,
+    AppProject, ArgoCdDashboardReport, ArgoRolloutAction, ArgoSyncOptions, AttackPathReport,
+    AutoScalingReport, BreakGlassDuration, BreakGlassUnlockState, CapacityRow, CapacityRowLevel,
+    CapiInventoryReport, ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport,
+    CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
+    ClusterWorkspaceDef, ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta,
+    ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident, DaemonStatusInfo,
+    DetectedEcosystemModules, DeviceResourcesReport, DiagnosticExportFormat,
+    DiscoveredCloudCluster, DrainOptions, EphemeralContainerSpec, ErrorKind, EsoDashboardReport,
+    FalcoWebhookReceiverState, FederationReport, FluxDashboardReport, GitOpsFleetMatrix,
+    GitOpsPrRequest, GitOpsPrResult, GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme,
+    HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail,
+    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
+    HttpBenchmarkResult, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, KubeletNodeStats,
+    Language, LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProviderStatus,
+    LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
+    McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
+    OpenApiSchemaDoc, OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, OptimizationPlan,
+    OrphanDeleteResult, OrphanSweepReport, PipelineHubReport, PlatformProfile, PluginActionDef,
+    PluginExecutionResult, PodStartupWaterfall, PodTriageCard, PolicyEvaluationReport,
+    PolicyReportSummary, PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus,
+    PromQlQueryResult, PrometheusAlert, PvcDiskUsageRow, RbacEffectiveSummary, RbacSubjectTree,
+    ReachabilityMatrix, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, RightsizingRecommendation, RuntimeSecurityReport, SanitizerReport,
+    SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry, SecurityReportSummary, SidebarPersona,
+    SshConfigHost, SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary,
+    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
+    TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
+    TopologyOverlayMode, TrafficEdgeMetric, TrafficInterceptMode, TrafficInterceptTool,
+    TrafficInterceptToolStatus, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport,
+    VtGridSnapshot, WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
+    WasmHostDispatchResult, WebServerConfig, WebServerState, WebhookAuditReport, XRayTreeNode,
+    YamlBlameReport, YamlTemplateCategory, YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
-    BottomDockPreset, BreakGlassModalState, CapacitySubTab, ConflictMergeState,
-    ContainerFileBrowserState, DiffSubMode, DirtyYamlGuardAction, DrainDialogState,
+    ArgoCdSubTab, AutoScalingAttentionFilter, BottomDockPreset, BreakGlassModalState,
+    CapacitySubTab, ConflictMergeState, ContainerFileBrowserState, DeviceResourcesSubTab,
+    DiffSubMode, DirtyYamlGuardAction, DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab,
     GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
     InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
     LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
@@ -264,10 +266,15 @@ pub enum ActiveView {
     AiPanel,
     ErrorLogs,
     Settings,
+    AutoScaling,
+    DeviceResources,
+    ArgoCd,
+    FluxCd,
+    ExternalSecrets,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 36] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -299,6 +306,11 @@ impl ActiveView {
         Self::AiPanel,
         Self::ErrorLogs,
         Self::Settings,
+        Self::AutoScaling,
+        Self::DeviceResources,
+        Self::ArgoCd,
+        Self::FluxCd,
+        Self::ExternalSecrets,
     ];
 
     #[must_use]
@@ -334,7 +346,12 @@ impl ActiveView {
             | Self::PvcDisk
             | Self::Pipelines
             | Self::RuntimeSecurity
-            | Self::GitOpsPr => ViewScope::Cluster,
+            | Self::GitOpsPr
+            | Self::AutoScaling
+            | Self::DeviceResources
+            | Self::ArgoCd
+            | Self::FluxCd
+            | Self::ExternalSecrets => ViewScope::Cluster,
         }
     }
 
@@ -372,6 +389,11 @@ impl ActiveView {
             Self::AiPanel => "nav.ai_agent",
             Self::ErrorLogs => "nav.error_logs",
             Self::Settings => "nav.settings",
+            Self::AutoScaling => "nav.autoscaling",
+            Self::DeviceResources => "nav.device_resources",
+            Self::ArgoCd => "nav.argocd",
+            Self::FluxCd => "nav.fluxcd",
+            Self::ExternalSecrets => "nav.external_secrets",
         }
     }
 
@@ -424,6 +446,11 @@ impl ActiveView {
             Self::AiPanel => "AI Agent",
             Self::ErrorLogs => "Error Logs",
             Self::Settings => "Settings",
+            Self::AutoScaling => "Auto Scaling",
+            Self::DeviceResources => "Device Resources",
+            Self::ArgoCd => "Argo CD",
+            Self::FluxCd => "Flux CD",
+            Self::ExternalSecrets => "External Secrets",
         }
     }
 }
@@ -636,6 +663,26 @@ pub enum ConfirmActionKind {
         container: Option<String>,
         requires_confirm: bool,
     },
+    PauseKedaScaledObject {
+        key: ObjectKey,
+        paused: bool,
+    },
+    ArgoRolloutMutate {
+        key: ObjectKey,
+        action: ArgoRolloutAction,
+    },
+    ArgoCdHardRefresh {
+        key: ObjectKey,
+    },
+    ArgoCdTerminateOperation {
+        key: ObjectKey,
+    },
+    FluxForceSync {
+        key: ObjectKey,
+    },
+    ExternalSecretForceRefresh {
+        key: ObjectKey,
+    },
 }
 
 impl ConfirmActionKind {
@@ -797,6 +844,22 @@ impl ConfirmActionKind {
                 container: container.clone(),
                 confirmation_name,
             },
+            Self::PauseKedaScaledObject { key, paused } => CoreCommand::PauseKedaScaledObject {
+                key: key.clone(),
+                paused: *paused,
+            },
+            Self::ArgoRolloutMutate { key, action } => CoreCommand::ArgoRolloutMutate {
+                key: key.clone(),
+                action: *action,
+            },
+            Self::ArgoCdHardRefresh { key } => CoreCommand::ArgoCdHardRefresh { key: key.clone() },
+            Self::ArgoCdTerminateOperation { key } => {
+                CoreCommand::ArgoCdTerminateOperation { key: key.clone() }
+            }
+            Self::FluxForceSync { key } => CoreCommand::FluxForceSync { key: key.clone() },
+            Self::ExternalSecretForceRefresh { key } => {
+                CoreCommand::ExternalSecretForceRefresh { key: key.clone() }
+            }
         }
     }
 
@@ -819,6 +882,12 @@ impl ConfirmActionKind {
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
             | Self::GitOpsSuspend { key, .. }
+            | Self::PauseKedaScaledObject { key, .. }
+            | Self::ArgoRolloutMutate { key, .. }
+            | Self::ArgoCdHardRefresh { key }
+            | Self::ArgoCdTerminateOperation { key }
+            | Self::FluxForceSync { key }
+            | Self::ExternalSecretForceRefresh { key }
             | Self::AttachEphemeralContainer { key, .. } => key.name.clone(),
             Self::ApplyYaml { cluster_id, .. } => cluster_id.0.clone(),
             Self::CordonNode { node_name, .. }
@@ -858,6 +927,12 @@ impl ConfirmActionKind {
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
             | Self::GitOpsSuspend { key, .. }
+            | Self::PauseKedaScaledObject { key, .. }
+            | Self::ArgoRolloutMutate { key, .. }
+            | Self::ArgoCdHardRefresh { key }
+            | Self::ArgoCdTerminateOperation { key }
+            | Self::FluxForceSync { key }
+            | Self::ExternalSecretForceRefresh { key }
             | Self::AttachEphemeralContainer { key, .. } => &key.cluster_id,
             Self::HelmInstall(spec) => &spec.cluster_id,
             Self::HelmUpgrade(spec) => &spec.cluster_id,
@@ -1004,6 +1079,11 @@ pub enum TaskSlot {
     FederationInspect,
     TemplatesPreview,
     WasmDispatch,
+    AutoScalingInspect,
+    DeviceResourcesInspect,
+    ArgoCdInspect,
+    FluxCdInspect,
+    ExternalSecretsInspect,
     Mutation,
 }
 
@@ -1079,6 +1159,13 @@ pub struct ClusterRuntimeState {
     pub runtime_security: Option<RuntimeSecurityReport>,
     pub federation: Option<FederationReport>,
     pub template_preview: Option<TemplatePreviewReport>,
+    // Lens 2026 Sprints 2-3 Caches
+    pub ecosystem_modules: Option<DetectedEcosystemModules>,
+    pub autoscaling: Option<AutoScalingReport>,
+    pub device_resources: Option<DeviceResourcesReport>,
+    pub argocd: Option<ArgoCdDashboardReport>,
+    pub fluxcd: Option<FluxDashboardReport>,
+    pub external_secrets: Option<EsoDashboardReport>,
 }
 
 impl ClusterRuntimeState {
@@ -1134,6 +1221,12 @@ impl ClusterRuntimeState {
         self.runtime_security = None;
         self.federation = None;
         self.template_preview = None;
+        self.ecosystem_modules = None;
+        self.autoscaling = None;
+        self.device_resources = None;
+        self.argocd = None;
+        self.fluxcd = None;
+        self.external_secrets = None;
     }
 
     /// Rebuilds `timeline_uid_index` from `timeline_entries` after replacement or eviction (`GUI-09`).
@@ -2122,6 +2215,29 @@ pub enum GuiAction {
     StopFalcoWebhookReceiver,
     InspectFederation,
     RenderTemplatePreview(TemplatePreviewRequest),
+
+    // Lens 2026 Sprints 2-3 View Actions
+    InspectAutoScaling,
+    SetAutoScalingAttentionFilter(AutoScalingAttentionFilter),
+    ToggleAutoScalingWarningsOnly,
+    InspectDeviceResources,
+    SetDeviceResourcesSubTab(DeviceResourcesSubTab),
+    InspectArgoCd,
+    SetArgoCdSubTab(ArgoCdSubTab),
+    InspectFluxCd,
+    SetFluxCdSubTab(FluxCdSubTab),
+    InspectExternalSecrets,
+    SetExternalSecretsSubTab(ExternalSecretsSubTab),
+    OpenTargetSecret {
+        cluster_id: ClusterId,
+        namespace: String,
+        name: String,
+    },
+    OpenDecodedHelmRelease {
+        cluster_id: ClusterId,
+        namespace: String,
+        name: String,
+    },
     InstallWasmExtension(WasmExtensionInstallSpec),
     SetWasmExtensionEnabled {
         extension_id: String,
@@ -2493,6 +2609,14 @@ pub struct GuiState {
     /// Clusters reported `Connected` by a warm daemon whose local `resources_by_kind` is empty.
     pub warm_daemon_hydrate_queue: Vec<ClusterId>,
 
+    // Lens 2026 Sprints 2-3 UI State
+    pub autoscaling_attention_filter: AutoScalingAttentionFilter,
+    pub autoscaling_warnings_only: bool,
+    pub device_resources_sub_tab: DeviceResourcesSubTab,
+    pub argocd_sub_tab: ArgoCdSubTab,
+    pub fluxcd_sub_tab: FluxCdSubTab,
+    pub external_secrets_sub_tab: ExternalSecretsSubTab,
+
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
@@ -2768,9 +2892,70 @@ impl GuiState {
             pending_ephemeral_token_copy: None,
             last_template_preview: None,
             warm_daemon_hydrate_queue: Vec::new(),
+            autoscaling_attention_filter: AutoScalingAttentionFilter::All,
+            autoscaling_warnings_only: true,
+            device_resources_sub_tab: DeviceResourcesSubTab::Overview,
+            argocd_sub_tab: ArgoCdSubTab::Dashboard,
+            fluxcd_sub_tab: FluxCdSubTab::Dashboard,
+            external_secrets_sub_tab: ExternalSecretsSubTab::Dashboard,
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
+    }
+
+    /// Returns auto-detected ecosystem module visibility flags for the active cluster.
+    /// Falls back to inspecting `discovered_kinds` and node `Accelerators` if the backend
+    /// has not emitted `EcosystemModulesDetected` yet.
+    #[must_use]
+    pub fn detected_modules(&self) -> DetectedEcosystemModules {
+        let Some(cs) = self.active_cluster_state() else {
+            return DetectedEcosystemModules::default();
+        };
+        if let Some(m) = cs.ecosystem_modules {
+            return m;
+        }
+        let mut m = DetectedEcosystemModules::default();
+        for rk in &cs.discovered_kinds {
+            let g = rk.group.to_ascii_lowercase();
+            let k = rk.kind.as_str();
+            if g == "argoproj.io" {
+                if matches!(k, "Application" | "ApplicationSet" | "AppProject") {
+                    m.argo_cd = true;
+                } else if matches!(
+                    k,
+                    "Rollout"
+                        | "AnalysisTemplate"
+                        | "ClusterAnalysisTemplate"
+                        | "AnalysisRun"
+                        | "Experiment"
+                ) {
+                    m.argo_rollouts = true;
+                }
+            } else if g.ends_with(".toolkit.fluxcd.io") {
+                m.flux_cd = true;
+            } else if g == "external-secrets.io" || g == "generators.external-secrets.io" {
+                m.external_secrets = true;
+            } else if g == "resource.k8s.io" {
+                m.dra_or_gpu = true;
+            } else if g == "keda.sh" {
+                m.keda = true;
+            } else if g == "karpenter.sh" {
+                m.karpenter = true;
+            } else if g == "autoscaling.k8s.io" && k == "VerticalPodAutoscaler" {
+                m.vpa = true;
+            }
+        }
+        if !m.dra_or_gpu
+            && let Some(nodes) = cs.resources_by_kind.get("core/v1/Node")
+            && nodes.iter().any(|n| {
+                n.extra_columns
+                    .get("Accelerators")
+                    .is_some_and(|v| !v.trim().is_empty())
+            })
+        {
+            m.dra_or_gpu = true;
+        }
+        m
     }
 
     /// Returns `true` when RBAC permits `perm` for `cluster_id` (defaults to `true` before
@@ -4806,6 +4991,51 @@ impl GuiState {
                 cmds.push(CoreCommand::ProbeLocalClusterProviders);
                 if let Some(cid) = active_cid {
                     cmds.push(CoreCommand::InspectClusterApi {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "autoscaling" | "hpa" | "keda" | "karpenter" => {
+                self.active_view = ActiveView::AutoScaling;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectAutoScaling {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "dra" | "gpu" | "devices" | "device-resources" => {
+                self.active_view = ActiveView::DeviceResources;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectDeviceResources {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "argocd" | "rollouts" => {
+                self.active_view = ActiveView::ArgoCd;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectArgoCd {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "flux" | "fluxcd" => {
+                self.active_view = ActiveView::FluxCd;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectFluxCd {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "eso" | "external-secrets" | "externalsecrets" => {
+                self.active_view = ActiveView::ExternalSecrets;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectExternalSecrets {
                         cluster_id: cid,
                         namespace: self.selected_single_namespace(),
                     });
@@ -6913,6 +7143,38 @@ impl GuiState {
                 let cid = report.hub_cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.federation = Some(report);
+            }
+            CoreEvent::EcosystemModulesDetected {
+                cluster_id,
+                modules,
+            } => {
+                let cs = self.clusters.entry(cluster_id).or_default();
+                cs.ecosystem_modules = Some(modules);
+            }
+            CoreEvent::AutoScalingReportReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.autoscaling = Some(report);
+            }
+            CoreEvent::DeviceResourcesReportReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.device_resources = Some(report);
+            }
+            CoreEvent::ArgoCdDashboardReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.argocd = Some(report);
+            }
+            CoreEvent::FluxCdDashboardReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.fluxcd = Some(report);
+            }
+            CoreEvent::ExternalSecretsDashboardReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.external_secrets = Some(report);
             }
             CoreEvent::TemplatePreviewReady(report) => {
                 // BUG-P5-27: Preserve offline TemplatePreviewReport even when no cluster is active.

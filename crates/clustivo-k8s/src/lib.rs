@@ -35,13 +35,15 @@ pub use codec::{
 };
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
 pub use discovery::{
-    CapiRawSnapshot, DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache,
-    FederationRawSnapshot, PipelinesRawSnapshot, PrinterColumnSpec, RuntimeSecurityPodKind,
+    ArgoCdRawSnapshot, AutoScalingRawSnapshot, CapiRawSnapshot, DEFAULT_SWEEP_ALL_MAX_RECORDS,
+    DiscoveredResource, DiscoveryCache, DraRawSnapshot, EsoRawSnapshot, FederationRawSnapshot,
+    FluxRawSnapshot, PipelinesRawSnapshot, PrinterColumnSpec, RuntimeSecurityPodKind,
     RuntimeSecurityPodTarget, RuntimeSecurityRawSnapshot, classify_resource_category,
-    detect_pipeline_crds, fetch_capi_resources, fetch_federation_resources,
-    fetch_pipeline_resources, fetch_runtime_security_resources, find_runtime_security_pods,
-    has_capi_crds, has_federation_crds, has_tetragon_crds, list_ip_addresses, list_service_cidrs,
-    list_volume_attributes_classes, sweep_all_resources,
+    detect_pipeline_crds, fetch_argocd_resources, fetch_autoscaling_resources,
+    fetch_capi_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
+    fetch_flux_resources, fetch_pipeline_resources, fetch_runtime_security_resources,
+    find_runtime_security_pods, has_capi_crds, has_federation_crds, has_tetragon_crds,
+    list_ip_addresses, list_service_cidrs, list_volume_attributes_classes, sweep_all_resources,
 };
 pub use error::{
     DeviceCodeHint, SignInRequired, detect_encrypted_client_key, encrypted_client_key_error,
