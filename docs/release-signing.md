@@ -23,17 +23,34 @@ Clustivo's pure-Rust updater (`crates/clustivo-platform/src/updater/crypto.rs`) 
 
 ### 2.1 Offline Keypair Generation
 
-Generate the release signing keypair on an offline maintainer workstation:
+Install `minisign` and generate the release signing keypair on an offline maintainer workstation outside the Git repository:
 
 ```bash
-minisign -G -p clustivo-release.pub -s clustivo-release.key
+# Install minisign
+brew install minisign                      # macOS
+sudo pacman -S minisign                    # Arch / Omarchy
+sudo apt-get install -y minisign           # Ubuntu / Debian
+# Windows: winget install jedisct1.minisign  OR  scoop install minisign
+
+# Generate the keypair in a private directory outside the repo
+mkdir -p ~/.clustivo-signing && chmod 700 ~/.clustivo-signing
+minisign -G -p ~/.clustivo-signing/clustivo-release.pub \
+            -s ~/.clustivo-signing/clustivo-release.key
 ```
 
-Store `clustivo-release.key` and its passphrase in a hardware-backed password manager / offline vault. Inspect `clustivo-release.pub`:
+Store `clustivo-release.key` and its passphrase in a hardware-backed password manager / offline vault (never commit the `.key` file to Git). Inspect both files:
 
-```text
-untrusted comment: minisign public key <KEY_ID>
-RW<40+ base64 characters>
+```bash
+# Public key — copy ONLY line 2 (starts with `RW...`, no whitespace)
+cat ~/.clustivo-signing/clustivo-release.pub
+# Example:
+#   untrusted comment: minisign public key <KEY_ID>
+#   RW<40+ base64 characters>
+
+# Secret key — raw 2-line file OR single-line base64 are both supported by release.yml
+cat ~/.clustivo-signing/clustivo-release.key
+base64 -w 0 ~/.clustivo-signing/clustivo-release.key              # Linux
+base64 -i ~/.clustivo-signing/clustivo-release.key | tr -d '\n'   # macOS
 ```
 
 ### 2.2 Pinning `DEFAULT_RELEASE_MINISIGN_PUBKEY` in Source
@@ -49,7 +66,7 @@ pub const DEFAULT_RELEASE_MINISIGN_PUBKEY: Option<&str> = Some(concat!(
 
 Splitting the base64 string with `concat!` prevents spell-checkers (`typos`) from matching accidental dictionary substrings inside base64 data. Both `plan` preflight and `build-global-artifacts` in `.github/workflows/release.yml` automatically fall back to extracting `DEFAULT_RELEASE_MINISIGN_PUBKEY` from `crates/clustivo-platform/src/updater/crypto.rs` whenever `vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY` is unset, and validate the resolved key against `^RW[A-Za-z0-9+/=]{40,}$`.
 
-> **Pre-Release Requirement:** Always pin `DEFAULT_RELEASE_MINISIGN_PUBKEY` (or configure `vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY`) **before** tagging `v0.1.0`. Binaries built with no compiled-in key fail closed and require manual downloads for future upgrades.
+> **Pre-Release Requirement:** Always pin `DEFAULT_RELEASE_MINISIGN_PUBKEY` (or configure `vars.CLUSTIVO_RELEASE_MINISIGN_PUBKEY`) **before** tagging a signed release. Binaries built with no compiled-in key fail closed and require manual downloads for future upgrades.
 
 ### 2.3 GitHub Actions Secrets & Variables (Minisign)
 
@@ -59,6 +76,33 @@ Splitting the base64 string with `concat!` prevents spell-checkers (`typos`) fro
 | `MINISIGN_PASSWORD` | Secret | When `MINISIGN_SECRET_KEY` is encrypted | Passphrase decrypting `MINISIGN_SECRET_KEY` (leave unset if the CI key is unencrypted). |
 | `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` | Variable | Optional override / rotation | Single-line `RW...` public key injected at compile time via `option_env!("CLUSTIVO_RELEASE_MINISIGN_PUBKEY")`. Overrides `DEFAULT_RELEASE_MINISIGN_PUBKEY` when set. |
 | `CLUSTIVO_SIGNING_POLICY` | Variable | Optional (default `optional`) | `optional` (Minisign runs whenever `MINISIGN_SECRET_KEY` is set) or `required` (fail-closed across all signing mechanisms). |
+
+#### Quick Setup via `gh` CLI
+
+```bash
+# 1. Secret: MINISIGN_SECRET_KEY
+gh secret set MINISIGN_SECRET_KEY -R era-oss/clustivo < ~/.clustivo-signing/clustivo-release.key
+
+# 2. Secret: MINISIGN_PASSWORD (skip if the key has no passphrase)
+gh secret set MINISIGN_PASSWORD -R era-oss/clustivo
+
+# 3. Variable: CLUSTIVO_RELEASE_MINISIGN_PUBKEY (line 2 only, `RW...`)
+PUBKEY="$(grep -v '^untrusted comment:' ~/.clustivo-signing/clustivo-release.pub | tr -d '[:space:]')"
+gh variable set CLUSTIVO_RELEASE_MINISIGN_PUBKEY -R era-oss/clustivo --body "$PUBKEY"
+
+# 4. Variable: CLUSTIVO_SIGNING_POLICY (`optional` = Minisign-only, `required` = all signing certs)
+gh variable set CLUSTIVO_SIGNING_POLICY -R era-oss/clustivo --body "optional"
+
+# Verify configured names
+gh secret list -R era-oss/clustivo
+gh variable list -R era-oss/clustivo
+```
+
+#### Quick Setup via GitHub Web UI
+
+Navigate to `https://github.com/era-oss/clustivo/settings/secrets/actions`:
+- **Secrets → New repository secret:** add `MINISIGN_SECRET_KEY` and (if encrypted) `MINISIGN_PASSWORD`.
+- **Variables → New repository variable:** add `CLUSTIVO_RELEASE_MINISIGN_PUBKEY` (line 2 `RW...` only) and `CLUSTIVO_SIGNING_POLICY` (`optional` or `required`).
 
 ---
 
