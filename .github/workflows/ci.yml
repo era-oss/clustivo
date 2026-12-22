@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, macos-26-intel, windows-latest]
     steps:
       - name: Preserve LF line endings on Windows
         if: runner.os == 'Windows'
@@ -316,6 +316,6 @@ jobs:
           jq -e 'to_entries | all(.value.result == "success")' <<< "$RESULTS"
           gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" |
             jq -se '[.[].jobs[]] | group_by(.name) | map(max_by(.id)) as $jobs
-              | all(["ubuntu-latest", "macos-15", "windows-latest"][];
+              | all(["ubuntu-latest", "macos-26-intel", "windows-latest"][];
                 . as $os | any($jobs[];
                   .name == "Format, Lint, Audit & Test (\($os))" and .conclusion == "success"))'

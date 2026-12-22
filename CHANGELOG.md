@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2](https://github.com/era-oss/clustivo/releases/tag/v0.1.2) - 2026-12-22
+
+First published release carrying the complete `v0.1.1` wave (GitHub Release `v0.1.1` was superseded after an `aarch64-apple-darwin` runner cancellation and a Windows loopback HTTP `413` fix).
+
+### Added
+
+- **Minisign Setup Docs (`docs/release-signing.md`, `docs/release-signing.vi.md`)**: Complete English and Vietnamese step-by-step guides for generating Minisign Ed25519 keys, configuring GitHub Secrets/Variables via `gh` CLI or Web UI, and verifying releases.
+
+### Fixed
+
+- **Windows Falco Webhook `413 Payload Too Large` Reliability (`clustivo-core`)**: Half-close HTTP responses with TCP FIN (`stream.shutdown()`) and perform a bounded read-half drain (`512 KiB`, `150ms`) on early `413`/`400` exits so Windows Winsock delivers the HTTP status instead of emitting TCP RST while unread chunked payload bytes remain buffered; split client read/write concurrently in `bug_p5_23_p5_25_falco_webhook_chunked_and_standalone_observer`.
+
 ## [0.1.1](https://github.com/era-oss/clustivo/releases/tag/v0.1.1) - 2026-12-22
 
 Major UX polish, macOS live-usage fixes, Minisign release-signing parity, and comprehensive Critical/High bug fixes across all 144 features from the post-`v0.1.0` 5-part re-audit.

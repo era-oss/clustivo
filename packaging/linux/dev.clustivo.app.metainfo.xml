@@ -51,6 +51,16 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.1.2" date="2026-12-22">
+      <description>
+        <p>
+          Clustivo 0.1.2 fixes the Windows Winsock TCP RST race on oversized Falco
+          webhook 413 responses, adds bilingual Minisign release-signing setup docs,
+          and includes all v0.1.1 UI/UX, warm daemon, Pod CPU/Memory, and Port-Forward
+          fixes across all 6 release targets.
+        </p>
+      </description>
+    </release>
     <release version="0.1.1" date="2026-12-22">
       <description>
         <p>
