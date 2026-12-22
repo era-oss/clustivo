@@ -16,9 +16,12 @@ sudo apt-get install -y minisign           # Ubuntu / Debian
 # Tạo thư mục an toàn NGOÀI git repository
 mkdir -p ~/.clustivo-signing && chmod 700 ~/.clustivo-signing
 
-# Sinh cặp khóa (sẽ hỏi mật khẩu 2 lần — nhớ lưu mật khẩu vào password manager)
-minisign -G -p ~/.clustivo-signing/clustivo-release.pub \
-            -s ~/.clustivo-signing/clustivo-release.key
+# Sinh cặp khóa Ed25519 (sẽ hỏi mật khẩu 2 lần — nhớ lưu vào password manager).
+# LƯU Ý: Trên Minisign 2.x, BẮT BUỘC truyền `-E` để tạo khóa Ed25519 (`Ed` / `RW...`),
+# vì mặc định Minisign 2.x sinh khóa SLH-DSA (`SL` / `U0...`) không tương thích updater & release.yml!
+minisign -G -E -p ~/.clustivo-signing/clustivo-release.pub \
+               -s ~/.clustivo-signing/clustivo-release.key
+# (Nếu dùng Minisign 0.11 / 1.x không có cờ `-E` thì bỏ `-E`.)
 ```
 
 ---

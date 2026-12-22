@@ -32,10 +32,13 @@ sudo pacman -S minisign                    # Arch / Omarchy
 sudo apt-get install -y minisign           # Ubuntu / Debian
 # Windows: winget install jedisct1.minisign  OR  scoop install minisign
 
-# Generate the keypair in a private directory outside the repo
+# Generate an Ed25519 keypair in a private directory outside the repo.
+# NOTE: On Minisign 2.x, pass `-E` so it creates a classic Ed25519 (`Ed` / `RW...`) key
+# instead of the default SLH-DSA (`SL` / `U0...`) post-quantum key!
 mkdir -p ~/.clustivo-signing && chmod 700 ~/.clustivo-signing
-minisign -G -p ~/.clustivo-signing/clustivo-release.pub \
-            -s ~/.clustivo-signing/clustivo-release.key
+minisign -G -E -p ~/.clustivo-signing/clustivo-release.pub \
+               -s ~/.clustivo-signing/clustivo-release.key
+# (If using Minisign 0.11 / 1.x without `-E`, omit `-E`.)
 ```
 
 Store `clustivo-release.key` and its passphrase in a hardware-backed password manager / offline vault (never commit the `.key` file to Git). Inspect both files:
@@ -135,7 +138,7 @@ When `CLUSTIVO_SIGNING_POLICY=optional`, each platform or supply-chain signing s
 
 ### 4.1 Apple Developer ID & Notarization (macOS)
 
-`build-local-artifacts` (`macos-15`) signs `Clustivo.app` (`--options runtime --timestamp -i dev.clustivo.app`), verifies with `codesign --verify --deep --strict`, builds `clustivo-gui-<tag>-<target>.dmg`, signs the DMG, and optionally submits + staples notarization via `xcrun notarytool` + `xcrun stapler`.
+`build-local-artifacts` (`macos-26`) signs `Clustivo.app` (`--options runtime --timestamp -i dev.clustivo.app`), verifies with `codesign --verify --deep --strict`, builds `clustivo-gui-<tag>-<target>.dmg`, signs the DMG, and optionally submits + staples notarization via `xcrun notarytool` + `xcrun stapler`.
 
 | Name | Type | Required When | Purpose |
 | :--- | :--- | :--- | :--- |
