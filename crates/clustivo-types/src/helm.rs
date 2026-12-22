@@ -2,7 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::identity::ClusterId;
+use crate::identity::{ClusterId, ObjectKey};
+use crate::resource::HealthLevel;
 
 /// Storage driver used by Helm v3 for a release revision.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -225,4 +226,452 @@ pub struct GitOpsFleetMatrix {
     pub apps: Vec<String>,
     #[serde(default)]
     pub cells: Vec<GitOpsFleetCell>,
+}
+
+// ============================================================================
+// Lens 2026: Dedicated Argo CD (+ Rollouts & Settings) & Flux CD DTOs
+// ============================================================================
+
+/// Progressive delivery strategy for an `argoproj.io/v1alpha1` `Rollout`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgoRolloutStrategy {
+    Canary,
+    BlueGreen,
+    #[default]
+    Unknown,
+}
+
+/// Supported mutation actions on an Argo `Rollout`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArgoRolloutAction {
+    PromoteStep,
+    PromoteFull,
+    Abort,
+    Retry,
+    Restart,
+}
+
+impl ArgoRolloutAction {
+    /// Returns `true` for high-risk actions requiring typed confirmation on Production clusters.
+    #[must_use]
+    pub const fn is_high_risk(self) -> bool {
+        matches!(self, Self::PromoteFull | Self::Abort)
+    }
+
+    /// Stable lowercase action label for audit logging.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PromoteStep => "promote_step",
+            Self::PromoteFull => "promote_full",
+            Self::Abort => "abort",
+            Self::Retry => "retry",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+/// Single step in an Argo Rollout canary pipeline.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoRolloutStep {
+    pub index: usize,
+    pub kind: String,
+    pub detail: String,
+    #[serde(default)]
+    pub completed: bool,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub paused: bool,
+}
+
+/// Summary row and step pipeline for an `argoproj.io/v1alpha1` `Rollout`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoRolloutSummary {
+    pub key: ObjectKey,
+    pub namespace: String,
+    pub name: String,
+    pub strategy: ArgoRolloutStrategy,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub replicas_desired: u32,
+    #[serde(default)]
+    pub replicas_ready: u32,
+    #[serde(default)]
+    pub replicas_updated: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_step_index: Option<usize>,
+    #[serde(default)]
+    pub total_steps: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_weight: Option<u32>,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stable_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary_image: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_promotion_enabled: Option<bool>,
+    #[serde(default)]
+    pub steps: Vec<ArgoRolloutStep>,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Summary row for `AnalysisTemplate`, `ClusterAnalysisTemplate`, or `AnalysisRun`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoAnalysisSummary {
+    pub key: ObjectKey,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub name: String,
+    pub phase: String,
+    #[serde(default)]
+    pub providers: Vec<String>,
+    #[serde(default)]
+    pub metric_count: usize,
+    #[serde(default)]
+    pub pass_count: usize,
+    #[serde(default)]
+    pub fail_count: usize,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Summary row for an `argoproj.io/v1alpha1` `Experiment`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoExperimentSummary {
+    pub key: ObjectKey,
+    pub namespace: String,
+    pub name: String,
+    pub phase: String,
+    #[serde(default)]
+    pub template_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Summary row for an `argoproj.io/v1alpha1` `ApplicationSet`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoAppSetRow {
+    pub key: ObjectKey,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub generators: Vec<String>,
+    #[serde(default)]
+    pub generated_app_count: usize,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Summary row for an `argoproj.io/v1alpha1` `AppProject`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoProjectRow {
+    pub key: ObjectKey,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub source_repos: Vec<String>,
+    #[serde(default)]
+    pub destination_count: usize,
+    #[serde(default)]
+    pub app_count: usize,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Redacted non-sensitive repository entry read from `argocd.argoproj.io/secret-type=repository|repo-creds`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoRepoSettingRow {
+    pub secret_name: String,
+    pub namespace: String,
+    pub url: String,
+    pub repo_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub enable_oci: bool,
+    #[serde(default)]
+    pub insecure: bool,
+    #[serde(default)]
+    pub is_creds_template: bool,
+}
+
+/// Redacted non-sensitive cluster entry read from `argocd.argoproj.io/secret-type=cluster`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoClusterSettingRow {
+    pub secret_name: String,
+    pub namespace: String,
+    pub name: String,
+    pub server: String,
+    #[serde(default)]
+    pub namespaces: Vec<String>,
+}
+
+/// Safe non-sensitive key/value summary entry from `argocd-cm` or `argocd-rbac-cm`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoConfigEntry {
+    pub key: String,
+    pub value_summary: String,
+}
+
+/// Read-only Argo CD configuration snapshot sourced strictly from K8s Secrets/ConfigMaps (zero login).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoSettingsSnapshot {
+    pub install_namespace: String,
+    #[serde(default)]
+    pub repositories: Vec<ArgoRepoSettingRow>,
+    #[serde(default)]
+    pub clusters: Vec<ArgoClusterSettingRow>,
+    #[serde(default)]
+    pub config_entries: Vec<ArgoConfigEntry>,
+    #[serde(default)]
+    pub rbac_entries: Vec<ArgoConfigEntry>,
+    #[serde(default)]
+    pub gpg_key_ids: Vec<String>,
+}
+
+/// Top-level KPI counters for the dedicated Argo CD module.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoCdKpis {
+    pub apps_total: usize,
+    pub apps_synced: usize,
+    pub apps_out_of_sync: usize,
+    pub apps_unknown_sync: usize,
+    pub apps_healthy: usize,
+    pub apps_progressing: usize,
+    pub apps_degraded: usize,
+    pub apps_suspended: usize,
+    pub apps_missing: usize,
+    pub app_sets_total: usize,
+    pub projects_total: usize,
+    pub rollouts_total: usize,
+    pub rollouts_healthy: usize,
+    pub rollouts_paused: usize,
+    pub rollouts_progressing: usize,
+    pub rollouts_degraded: usize,
+}
+
+/// Complete report emitted for the dedicated `Argo CD` (+ Rollouts & Settings) module.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArgoCdDashboardReport {
+    pub cluster_id: ClusterId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    pub install_namespace: String,
+    #[serde(default)]
+    pub rollouts_installed: bool,
+    #[serde(default)]
+    pub kpis: ArgoCdKpis,
+    #[serde(default)]
+    pub apps: Vec<GitOpsAppSummary>,
+    #[serde(default)]
+    pub app_sets: Vec<ArgoAppSetRow>,
+    #[serde(default)]
+    pub projects: Vec<ArgoProjectRow>,
+    #[serde(default)]
+    pub rollouts: Vec<ArgoRolloutSummary>,
+    #[serde(default)]
+    pub analyses: Vec<ArgoAnalysisSummary>,
+    #[serde(default)]
+    pub experiments: Vec<ArgoExperimentSummary>,
+    #[serde(default)]
+    pub settings: ArgoSettingsSnapshot,
+}
+
+/// Flux CD Source resource family (`source.toolkit.fluxcd.io`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FluxSourceKind {
+    #[default]
+    GitRepository,
+    HelmRepository,
+    HelmChart,
+    OciRepository,
+    Bucket,
+}
+
+impl FluxSourceKind {
+    #[must_use]
+    pub const fn as_kind_str(self) -> &'static str {
+        match self {
+            Self::GitRepository => "GitRepository",
+            Self::HelmRepository => "HelmRepository",
+            Self::HelmChart => "HelmChart",
+            Self::OciRepository => "OCIRepository",
+            Self::Bucket => "Bucket",
+        }
+    }
+}
+
+/// Summary row for a Flux CD Source object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxSourceSummary {
+    pub key: ObjectKey,
+    pub kind: FluxSourceKind,
+    pub api_version: String,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub reference: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Flux CD Notification resource family (`notification.toolkit.fluxcd.io`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FluxNotificationKind {
+    #[default]
+    Alert,
+    Provider,
+    Receiver,
+}
+
+impl FluxNotificationKind {
+    #[must_use]
+    pub const fn as_kind_str(self) -> &'static str {
+        match self {
+            Self::Alert => "Alert",
+            Self::Provider => "Provider",
+            Self::Receiver => "Receiver",
+        }
+    }
+}
+
+/// Summary row for a Flux CD Notification object.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxNotificationSummary {
+    pub key: ObjectKey,
+    pub kind: FluxNotificationKind,
+    pub api_version: String,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub detail: String,
+    #[serde(default)]
+    pub ready: bool,
+    #[serde(default)]
+    pub suspended: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub health: HealthLevel,
+}
+
+/// Node in the Flux CD Source -> Reconciler -> Dependent lineage graph.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxLineageNode {
+    pub id: String,
+    pub key: ObjectKey,
+    pub kind: String,
+    pub namespace: String,
+    pub name: String,
+    #[serde(default)]
+    pub detail: String,
+    pub status: String,
+    #[serde(default)]
+    pub health: HealthLevel,
+    #[serde(default)]
+    pub suspended: bool,
+}
+
+/// Directed edge inside the Flux CD lineage graph.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxLineageEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub relation: String,
+}
+
+/// Source -> Reconciler lineage graph rendered on the Flux CD Dashboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxLineageGraph {
+    #[serde(default)]
+    pub nodes: Vec<FluxLineageNode>,
+    #[serde(default)]
+    pub edges: Vec<FluxLineageEdge>,
+}
+
+/// Recent Flux controller event row displayed on the Flux CD Dashboard.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxEventRow {
+    pub timestamp_epoch_ms: i64,
+    pub event_type: String,
+    pub reason: String,
+    pub involved_kind: String,
+    pub involved_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub involved_namespace: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub count: u32,
+}
+
+/// Top-level KPI counters for the dedicated Flux CD module.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxKpis {
+    pub sources_total: usize,
+    pub sources_ready: usize,
+    pub sources_failed: usize,
+    pub sources_suspended: usize,
+    pub kustomizations_total: usize,
+    pub kustomizations_ready: usize,
+    pub kustomizations_reconciling: usize,
+    pub kustomizations_failed: usize,
+    pub kustomizations_suspended: usize,
+    pub helm_releases_total: usize,
+    pub helm_releases_ready: usize,
+    pub helm_releases_failed: usize,
+    pub helm_releases_suspended: usize,
+    pub notifications_total: usize,
+}
+
+/// Complete report emitted for the dedicated `Flux CD` module.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FluxDashboardReport {
+    pub cluster_id: ClusterId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
+    #[serde(default)]
+    pub kpis: FluxKpis,
+    #[serde(default)]
+    pub helm_releases: Vec<GitOpsAppSummary>,
+    #[serde(default)]
+    pub kustomizations: Vec<GitOpsAppSummary>,
+    #[serde(default)]
+    pub sources: Vec<FluxSourceSummary>,
+    #[serde(default)]
+    pub notifications: Vec<FluxNotificationSummary>,
+    #[serde(default)]
+    pub lineage: FluxLineageGraph,
+    #[serde(default)]
+    pub recent_events: Vec<FluxEventRow>,
 }

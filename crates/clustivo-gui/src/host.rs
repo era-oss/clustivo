@@ -1026,6 +1026,23 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         CoreCommand::InspectFederation { .. } => {
             (TaskSlot::FederationInspect, SpawnPolicy::ReplacePrevious)
         }
+        CoreCommand::InspectAutoScaling { .. } => {
+            (TaskSlot::AutoScalingInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::InspectDeviceResources { .. } => (
+            TaskSlot::DeviceResourcesInspect,
+            SpawnPolicy::ReplacePrevious,
+        ),
+        CoreCommand::InspectArgoCd { .. } => {
+            (TaskSlot::ArgoCdInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::InspectFluxCd { .. } => {
+            (TaskSlot::FluxCdInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::InspectExternalSecrets { .. } => (
+            TaskSlot::ExternalSecretsInspect,
+            SpawnPolicy::ReplacePrevious,
+        ),
         CoreCommand::RenderTemplatePreview(_) => {
             (TaskSlot::TemplatesPreview, SpawnPolicy::ReplacePrevious)
         }
@@ -5958,6 +5975,8 @@ fn apply_action_local_inner(
                             key: key.clone(),
                             tool: clustivo_types::GitOpsTool::ArgoCd,
                         })
+                    } else if group_lower.contains("external-secrets.io") {
+                        Some(ConfirmActionKind::ExternalSecretForceRefresh { key: key.clone() })
                     } else {
                         let yaml = format!(
                             "apiVersion: {}\nkind: {}\nmetadata:\n  name: {}\n  namespace: {}\n  annotations:\n    force-sync: \"{ts}\"\n",
@@ -7200,6 +7219,158 @@ fn apply_action_local_inner(
                     },
                 ));
             }
+        }
+        GuiAction::InspectAutoScaling => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::AutoScalingInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectAutoScaling {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetAutoScalingAttentionFilter(filter) => {
+            gui.autoscaling_attention_filter = filter;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleAutoScalingWarningsOnly => {
+            gui.autoscaling_warnings_only = !gui.autoscaling_warnings_only;
+            gui.bump_revision();
+        }
+        GuiAction::InspectDeviceResources => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::DeviceResourcesInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectDeviceResources {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetDeviceResourcesSubTab(tab) => {
+            gui.device_resources_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::InspectArgoCd => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::ArgoCdInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectArgoCd {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetArgoCdSubTab(tab) => {
+            gui.argocd_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::InspectFluxCd => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::FluxCdInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectFluxCd {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetFluxCdSubTab(tab) => {
+            gui.fluxcd_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::InspectExternalSecrets => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::ExternalSecretsInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectExternalSecrets {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetExternalSecretsSubTab(tab) => {
+            gui.external_secrets_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::OpenTargetSecret {
+            cluster_id,
+            namespace,
+            name,
+        } => {
+            let secret_kind = clustivo_types::ResourceKindRef {
+                group: String::new(),
+                version: "v1".to_owned(),
+                kind: "Secret".to_owned(),
+                plural: "secrets".to_owned(),
+                namespaced: true,
+                short_names: Vec::new(),
+                category: clustivo_types::ResourceCategory::Config,
+            };
+            let key = clustivo_types::ObjectKey {
+                cluster_id: cluster_id.clone(),
+                kind: secret_kind,
+                namespace: Some(namespace),
+                name,
+                uid: clustivo_types::ResourceUid::from(""),
+            };
+            let strip = gui.inspector.strip_managed_fields;
+            gui.open_inspector_local(key.clone(), InspectorTab::Secrets);
+            cmds.push((
+                TaskSlot::ResourceInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::FetchResourceFull {
+                    key,
+                    strip_managed_fields: strip,
+                },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::OpenDecodedHelmRelease {
+            cluster_id,
+            namespace,
+            name,
+        } => {
+            gui.active_view = ActiveView::Helm;
+            gui.helm_sub_tab = crate::state::HelmSubTab::Releases;
+            let known_rev = gui.clusters.get(&cluster_id).and_then(|cs| {
+                cs.helm_releases
+                    .iter()
+                    .find(|r| r.namespace == namespace && r.name == name)
+                    .map(|r| r.revision)
+            });
+            cmds.push((
+                TaskSlot::HelmInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListHelmReleases {
+                    cluster_id: cluster_id.clone(),
+                    namespace: Some(namespace.clone()),
+                },
+            ));
+            if let Some(revision) = known_rev {
+                cmds.push((
+                    TaskSlot::HelmInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectHelmRelease {
+                        cluster_id,
+                        namespace,
+                        name,
+                        revision,
+                    },
+                ));
+            }
+            gui.bump_revision();
         }
         GuiAction::RenderTemplatePreview(req) => {
             cmds.push((
@@ -8775,6 +8946,56 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 TaskSlot::FederationInspect,
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::InspectFederation {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::AutoScaling => {
+            cmds.push((
+                TaskSlot::AutoScalingInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectAutoScaling {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::DeviceResources => {
+            cmds.push((
+                TaskSlot::DeviceResourcesInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectDeviceResources {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::ArgoCd => {
+            cmds.push((
+                TaskSlot::ArgoCdInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectArgoCd {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::FluxCd => {
+            cmds.push((
+                TaskSlot::FluxCdInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectFluxCd {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::ExternalSecrets => {
+            cmds.push((
+                TaskSlot::ExternalSecretsInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectExternalSecrets {
                     cluster_id: cid,
                     namespace: ns,
                 },

@@ -74,6 +74,8 @@ struct FakeKubeState {
     recorded_apply_order: Vec<String>,
     /// Recorded TTY resize JSON payloads received over `/exec` WebSocket channel 4.
     recorded_exec_resizes: Vec<Value>,
+    /// Recorded `(path, content_type)` pairs received for `PATCH .../status` subresource requests.
+    recorded_status_patches: Vec<(String, Option<String>)>,
     /// Optional HTTP error code override for `ValidatingAdmissionPolicy` endpoints (e.g. 404/403).
     vap_status_override: Option<u16>,
     /// Optional HTTP error code override for `MutatingAdmissionPolicy` / `MutatingAdmissionPolicyBinding`.
@@ -788,6 +790,14 @@ impl FakeKubeServer {
         self.state
             .read()
             .map(|g| g.recorded_exec_resizes.clone())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn recorded_status_patches(&self) -> Vec<(String, Option<String>)> {
+        self.state
+            .read()
+            .map(|g| g.recorded_status_patches.clone())
             .unwrap_or_default()
     }
 
@@ -2157,6 +2167,15 @@ fn handle_resource_crud(
         }
         if sub == "resize" && route.collection_key == "/api/v1/pods" && req.method == "PATCH" {
             return handle_pod_resize_subresource(req, ctx, &route, &ns_key, name, dry_run);
+        }
+        if sub == "status" && req.method == "PATCH" {
+            if let Ok(mut guard) = ctx.state.write() {
+                guard.recorded_status_patches.push((
+                    req.path.clone(),
+                    req.header("content-type").map(str::to_owned),
+                ));
+            }
+            return handle_patch_object(req, ctx, &route, &ns_key, name, dry_run);
         }
     }
 

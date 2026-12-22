@@ -5,12 +5,17 @@
 //! independently against [`ViewRenderCtx`] without modifying `shell.rs` or `state.rs`.
 
 pub mod ai_panel;
+pub mod argocd;
 pub mod attack_paths;
+pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
+pub mod device_resources;
 pub mod error_logs;
+pub mod external_secrets;
 pub mod federation;
 pub mod fleet;
+pub mod fluxcd;
 pub mod gitops_pr;
 pub mod heatmap;
 pub mod helm;
@@ -125,6 +130,11 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::AiPanel => ai_panel::render(ctx, layer),
         ActiveView::ErrorLogs => error_logs::render(ctx, layer),
         ActiveView::Settings => settings::render(ctx, layer),
+        ActiveView::AutoScaling => autoscaling::render(ctx, layer),
+        ActiveView::DeviceResources => device_resources::render(ctx, layer),
+        ActiveView::ArgoCd => argocd::render(ctx, layer),
+        ActiveView::FluxCd => fluxcd::render(ctx, layer),
+        ActiveView::ExternalSecrets => external_secrets::render(ctx, layer),
     }
 }
 

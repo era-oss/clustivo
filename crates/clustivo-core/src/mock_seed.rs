@@ -740,7 +740,7 @@ fn make_pod(
 
 fn build_prod_cluster(now: i64) -> MockClusterState {
     let cid = ClusterId::from(PROD_CLUSTER_ID);
-    let namespaces = vec![
+    let mut namespaces = vec![
         "default".to_owned(),
         "payments".to_owned(),
         "kube-system".to_owned(),
@@ -3322,6 +3322,15 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
     ];
 
     let metrics = build_metrics_series(now, 22_400.0, 80.0 * GIB as f64);
+    let mut discovered_kinds = standard_kinds();
+    seed_lens_2026_ecosystem(
+        &cid,
+        &mut r,
+        &mut discovered_kinds,
+        &mut namespaces,
+        now,
+        true,
+    );
 
     MockClusterState {
         catalog: ClusterCatalogEntry {
@@ -3340,7 +3349,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
             is_current_context: true,
         },
         namespaces,
-        discovered_kinds: standard_kinds(),
+        discovered_kinds,
         resources: r,
         secret_raw_data,
         control_plane,
@@ -3356,7 +3365,7 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
 
 fn build_staging_cluster(now: i64) -> MockClusterState {
     let cid = ClusterId::from(STAGING_CLUSTER_ID);
-    let namespaces = vec![
+    let mut namespaces = vec![
         "default".to_owned(),
         "payments".to_owned(),
         "kube-system".to_owned(),
@@ -3821,6 +3830,16 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
         );
     }
 
+    let mut discovered_kinds = standard_kinds();
+    seed_lens_2026_ecosystem(
+        &cid,
+        &mut r,
+        &mut discovered_kinds,
+        &mut namespaces,
+        now,
+        false,
+    );
+
     MockClusterState {
         catalog: ClusterCatalogEntry {
             cluster_id: cid.clone(),
@@ -3838,7 +3857,7 @@ fn build_staging_cluster(now: i64) -> MockClusterState {
             is_current_context: false,
         },
         namespaces,
-        discovered_kinds: standard_kinds(),
+        discovered_kinds,
         resources: r,
         secret_raw_data,
         control_plane: ControlPlaneHealth {
@@ -4349,7 +4368,11 @@ fn build_dev_cluster(now: i64) -> MockClusterState {
             is_current_context: false,
         },
         namespaces,
-        discovered_kinds: standard_kinds(),
+        // Minimal dev cluster intentionally excludes ecosystem CRDs so conditional sidebar hiding works.
+        discovered_kinds: standard_kinds()
+            .into_iter()
+            .filter(|k| k.group != "argoproj.io")
+            .collect(),
         resources: r,
         secret_raw_data,
         control_plane: ControlPlaneHealth {
@@ -5541,4 +5564,1573 @@ pub(crate) fn seed_mock_optimization_proposals(
         after_yaml,
         unified_diff,
     }]
+}
+
+fn push_json_rec(
+    map: &mut BTreeMap<String, Vec<ResourceRecord>>,
+    cid: &ClusterId,
+    kref: ResourceKindRef,
+    uid: &str,
+    created_at_epoch_ms: i64,
+    status_phase: &str,
+    health: HealthLevel,
+    raw: serde_json::Value,
+) {
+    let name = raw
+        .pointer("/metadata/name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("unnamed")
+        .to_owned();
+    let namespace = raw
+        .pointer("/metadata/namespace")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let labels = raw
+        .pointer("/metadata/labels")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    let annotations = raw
+        .pointer("/metadata/annotations")
+        .and_then(serde_json::Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default();
+    push_rec(
+        map,
+        ResourceRecord {
+            key: key_for(cid, kref, namespace.as_deref(), &name, uid),
+            resource_version: "9001".to_owned(),
+            created_at_epoch_ms,
+            labels,
+            annotations,
+            status_phase: status_phase.to_owned(),
+            health,
+            summary_json: Some(raw),
+            ..ResourceRecord::default()
+        },
+    );
+}
+
+fn ensure_discovered_kind(list: &mut Vec<ResourceKindRef>, kref: ResourceKindRef) {
+    let canon = kref.canonical_key();
+    if !list.iter().any(|k| k.canonical_key() == canon) {
+        list.push(kref);
+    }
+}
+
+fn ensure_ns(namespaces: &mut Vec<String>, ns: &str) {
+    if !namespaces.iter().any(|n| n == ns) {
+        namespaces.push(ns.to_owned());
+    }
+}
+
+/// Seeds realistic Lens 2026 Sprints 2-3 ecosystem objects directly into `r` and registers
+/// their `ResourceKindRef` entries so `detect_cluster_ecosystem_modules` and all 5 L1 analyzers
+/// produce rich, authentic dashboards out of the box.
+fn seed_lens_2026_ecosystem(
+    cid: &ClusterId,
+    r: &mut BTreeMap<String, Vec<ResourceRecord>>,
+    discovered_kinds: &mut Vec<ResourceKindRef>,
+    namespaces: &mut Vec<String>,
+    now: i64,
+    full: bool,
+) {
+    let prefix = if full { "prod" } else { "stg" };
+    let app_ns = if full { "payments" } else { "default" };
+    let argo_ns = "argocd";
+    let flux_ns = "flux-system";
+    let eso_ns = "external-secrets";
+    ensure_ns(namespaces, argo_ns);
+    ensure_ns(namespaces, flux_ns);
+    ensure_ns(namespaces, eso_ns);
+    ensure_ns(namespaces, app_ns);
+    if full {
+        ensure_ns(namespaces, "ml-inference");
+        ensure_ns(namespaces, "platform");
+    }
+
+    // --- Kind Refs ---
+    let k_hpa = kind(
+        "autoscaling",
+        "v2",
+        "HorizontalPodAutoscaler",
+        "horizontalpodautoscalers",
+        true,
+        &["hpa"],
+        ResourceCategory::Workloads,
+    );
+    let k_keda_so = kind(
+        "keda.sh",
+        "v1alpha1",
+        "ScaledObject",
+        "scaledobjects",
+        true,
+        &["so"],
+        ResourceCategory::Custom,
+    );
+    let k_karp_np = kind(
+        "karpenter.sh",
+        "v1",
+        "NodePool",
+        "nodepools",
+        false,
+        &["np"],
+        ResourceCategory::Custom,
+    );
+    let k_karp_nc = kind(
+        "karpenter.sh",
+        "v1",
+        "NodeClaim",
+        "nodeclaims",
+        false,
+        &["nc"],
+        ResourceCategory::Custom,
+    );
+    let k_vpa = kind(
+        "autoscaling.k8s.io",
+        "v1",
+        "VerticalPodAutoscaler",
+        "verticalpodautoscalers",
+        true,
+        &["vpa"],
+        ResourceCategory::Custom,
+    );
+    let k_node = kind(
+        "",
+        "v1",
+        "Node",
+        "nodes",
+        false,
+        &["no"],
+        ResourceCategory::Cluster,
+    );
+    let k_pod = ResourceKindRef::pod();
+    let k_event = kind(
+        "",
+        "v1",
+        "Event",
+        "events",
+        true,
+        &["ev"],
+        ResourceCategory::Cluster,
+    );
+    let k_secret = kind(
+        "",
+        "v1",
+        "Secret",
+        "secrets",
+        true,
+        &["sec"],
+        ResourceCategory::Config,
+    );
+    let k_cm = kind(
+        "",
+        "v1",
+        "ConfigMap",
+        "configmaps",
+        true,
+        &["cm"],
+        ResourceCategory::Config,
+    );
+
+    let k_dra_dc = kind(
+        "resource.k8s.io",
+        "v1",
+        "DeviceClass",
+        "deviceclasses",
+        false,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_dra_slice = kind(
+        "resource.k8s.io",
+        "v1",
+        "ResourceSlice",
+        "resourceslices",
+        false,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_dra_claim = kind(
+        "resource.k8s.io",
+        "v1",
+        "ResourceClaim",
+        "resourceclaims",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_dra_tpl = kind(
+        "resource.k8s.io",
+        "v1",
+        "ResourceClaimTemplate",
+        "resourceclaimtemplates",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+
+    let k_argo_app = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "Application",
+        "applications",
+        true,
+        &["app"],
+        ResourceCategory::Custom,
+    );
+    let k_argo_appset = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "ApplicationSet",
+        "applicationsets",
+        true,
+        &["appset"],
+        ResourceCategory::Custom,
+    );
+    let k_argo_proj = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "AppProject",
+        "appprojects",
+        true,
+        &["appproj"],
+        ResourceCategory::Custom,
+    );
+    let k_rollout = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "Rollout",
+        "rollouts",
+        true,
+        &["ro"],
+        ResourceCategory::Custom,
+    );
+    let k_analysis_run = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "AnalysisRun",
+        "analysisruns",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_analysis_tpl = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "AnalysisTemplate",
+        "analysistemplates",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_experiment = kind(
+        "argoproj.io",
+        "v1alpha1",
+        "Experiment",
+        "experiments",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+
+    let k_flux_git = kind(
+        "source.toolkit.fluxcd.io",
+        "v1",
+        "GitRepository",
+        "gitrepositories",
+        true,
+        &["gitrepo"],
+        ResourceCategory::Custom,
+    );
+    let k_flux_helm_repo = kind(
+        "source.toolkit.fluxcd.io",
+        "v1",
+        "HelmRepository",
+        "helmrepositories",
+        true,
+        &["helmrepo"],
+        ResourceCategory::Custom,
+    );
+    let k_flux_kustom = kind(
+        "kustomize.toolkit.fluxcd.io",
+        "v1",
+        "Kustomization",
+        "kustomizations",
+        true,
+        &["ks"],
+        ResourceCategory::Custom,
+    );
+    let k_flux_hr = kind(
+        "helm.toolkit.fluxcd.io",
+        "v2",
+        "HelmRelease",
+        "helmreleases",
+        true,
+        &["hr"],
+        ResourceCategory::Custom,
+    );
+    let k_flux_alert = kind(
+        "notification.toolkit.fluxcd.io",
+        "v1beta3",
+        "Alert",
+        "alerts",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_flux_provider = kind(
+        "notification.toolkit.fluxcd.io",
+        "v1beta3",
+        "Provider",
+        "providers",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_flux_receiver = kind(
+        "notification.toolkit.fluxcd.io",
+        "v1beta3",
+        "Receiver",
+        "receivers",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+
+    let k_eso_es = kind(
+        "external-secrets.io",
+        "v1",
+        "ExternalSecret",
+        "externalsecrets",
+        true,
+        &["es"],
+        ResourceCategory::Custom,
+    );
+    let k_eso_ss = kind(
+        "external-secrets.io",
+        "v1",
+        "SecretStore",
+        "secretstores",
+        true,
+        &["ss"],
+        ResourceCategory::Custom,
+    );
+    let k_eso_css = kind(
+        "external-secrets.io",
+        "v1",
+        "ClusterSecretStore",
+        "clustersecretstores",
+        false,
+        &["css"],
+        ResourceCategory::Custom,
+    );
+    let k_eso_ces = kind(
+        "external-secrets.io",
+        "v1alpha1",
+        "ClusterExternalSecret",
+        "clusterexternalsecrets",
+        false,
+        &["ces"],
+        ResourceCategory::Custom,
+    );
+    let k_eso_ps = kind(
+        "external-secrets.io",
+        "v1alpha1",
+        "PushSecret",
+        "pushsecrets",
+        true,
+        &["ps"],
+        ResourceCategory::Custom,
+    );
+    let k_eso_gen_pw = kind(
+        "generators.external-secrets.io",
+        "v1alpha1",
+        "Password",
+        "passwords",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_eso_gen_fake = kind(
+        "generators.external-secrets.io",
+        "v1alpha1",
+        "Fake",
+        "fakes",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_eso_gen_wh = kind(
+        "generators.external-secrets.io",
+        "v1alpha1",
+        "Webhook",
+        "webhooks",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+
+    for k in [
+        &k_keda_so,
+        &k_argo_app,
+        &k_argo_appset,
+        &k_argo_proj,
+        &k_rollout,
+        &k_analysis_run,
+        &k_analysis_tpl,
+        &k_experiment,
+        &k_flux_git,
+        &k_flux_helm_repo,
+        &k_flux_kustom,
+        &k_flux_hr,
+        &k_flux_alert,
+        &k_flux_provider,
+        &k_flux_receiver,
+        &k_eso_es,
+        &k_eso_ss,
+        &k_eso_css,
+        &k_eso_ces,
+        &k_eso_ps,
+        &k_eso_gen_pw,
+        &k_eso_gen_fake,
+        &k_eso_gen_wh,
+    ] {
+        ensure_discovered_kind(discovered_kinds, k.clone());
+    }
+    if full {
+        for k in [
+            &k_karp_np,
+            &k_karp_nc,
+            &k_vpa,
+            &k_dra_dc,
+            &k_dra_slice,
+            &k_dra_claim,
+            &k_dra_tpl,
+        ] {
+            ensure_discovered_kind(discovered_kinds, k.clone());
+        }
+    }
+
+    // --- 1. Auto Scaling: KEDA + HPA (+ Karpenter, VPA, Pending Pod & events on prod) ---
+    push_json_rec(
+        r,
+        cid,
+        k_keda_so.clone(),
+        &format!("{prefix}-keda-active"),
+        now - 10 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": { "name": "payments-worker-scaler", "namespace": app_ns, "uid": format!("{prefix}-keda-active") },
+            "spec": {
+                "scaleTargetRef": { "name": "payments-worker", "kind": "Deployment" },
+                "minReplicaCount": 2,
+                "maxReplicaCount": 20,
+                "triggers": [{ "type": "aws-sqs-queue", "metadata": { "queueLength": "10" } }]
+            },
+            "status": {
+                "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "ScaledObjectReady", "message": "ScaledObject is defined correctly and is ready for scaling" },
+                    { "type": "Active", "status": "True", "reason": "ScalerActive", "message": "Scaling is performed because triggers are active" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_keda_so.clone(),
+        &format!("{prefix}-keda-fail"),
+        now - 6 * DAY,
+        "Error",
+        HealthLevel::Error,
+        json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": { "name": "billing-retry-scaler", "namespace": app_ns, "uid": format!("{prefix}-keda-fail") },
+            "spec": {
+                "scaleTargetRef": { "name": "billing-retry", "kind": "Deployment" },
+                "minReplicaCount": 1,
+                "maxReplicaCount": 12,
+                "triggers": [{ "type": "kafka", "metadata": { "topic": "billing-retries", "lagThreshold": "50" } }]
+            },
+            "status": {
+                "conditions": [
+                    { "type": "Ready", "status": "False", "reason": "ScalerIsBuiltFailed", "message": "error parsing kafka metadata: broker timeout" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_keda_so.clone(),
+        &format!("{prefix}-keda-paused"),
+        now - 4 * DAY,
+        "Paused",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "keda.sh/v1alpha1",
+            "kind": "ScaledObject",
+            "metadata": {
+                "name": "batch-report-scaler",
+                "namespace": app_ns,
+                "uid": format!("{prefix}-keda-paused"),
+                "annotations": { "autoscaling.keda.sh/paused": "true" }
+            },
+            "spec": {
+                "scaleTargetRef": { "name": "batch-reporter", "kind": "Deployment" },
+                "minReplicaCount": 0,
+                "maxReplicaCount": 8,
+                "triggers": [{ "type": "cron", "metadata": { "timezone": "UTC", "start": "0 6 * * *", "end": "0 20 * * *", "desiredReplicas": "4" } }]
+            },
+            "status": {
+                "conditions": [
+                    { "type": "Paused", "status": "True", "reason": "ScaledObjectPaused", "message": "Autoscaling paused via annotation" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_hpa.clone(),
+        &format!("{prefix}-hpa-max"),
+        now - 14 * DAY,
+        "AtMax",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": { "name": "checkout-api-hpa", "namespace": app_ns, "uid": format!("{prefix}-hpa-max") },
+            "spec": {
+                "scaleTargetRef": { "apiVersion": "apps/v1", "kind": "Deployment", "name": "checkout-api" },
+                "minReplicas": 2,
+                "maxReplicas": 10,
+                "metrics": [{ "type": "Resource", "resource": { "name": "cpu", "target": { "type": "Utilization", "averageUtilization": 70 } } }]
+            },
+            "status": {
+                "currentReplicas": 10,
+                "desiredReplicas": 10,
+                "conditions": [
+                    { "type": "AbleToScale", "status": "True", "reason": "ReadyForNewScale" },
+                    { "type": "ScalingLimited", "status": "True", "reason": "TooManyReplicas", "message": "the desired replica count is more than the maximum replica count" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_hpa.clone(),
+        &format!("{prefix}-hpa-ok"),
+        now - 14 * DAY,
+        "Healthy",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "autoscaling/v2",
+            "kind": "HorizontalPodAutoscaler",
+            "metadata": { "name": "auth-svc-hpa", "namespace": app_ns, "uid": format!("{prefix}-hpa-ok") },
+            "spec": {
+                "scaleTargetRef": { "apiVersion": "apps/v1", "kind": "Deployment", "name": "auth-svc" },
+                "minReplicas": 2,
+                "maxReplicas": 8
+            },
+            "status": { "currentReplicas": 3, "desiredReplicas": 3 }
+        }),
+    );
+
+    if full {
+        // Karpenter NodePools & NodeClaims
+        push_json_rec(
+            r,
+            cid,
+            k_karp_np.clone(),
+            "prod-np-general",
+            now - 30 * DAY,
+            "AtLimit",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "karpenter.sh/v1",
+                "kind": "NodePool",
+                "metadata": { "name": "general", "uid": "prod-np-general" },
+                "spec": {
+                    "limits": { "cpu": "64", "memory": "256Gi" },
+                    "disruption": { "consolidationPolicy": "WhenEmptyOrUnderutilized" }
+                },
+                "status": { "resources": { "cpu": "64", "memory": "240Gi", "nodes": "8" } }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_karp_np.clone(),
+            "prod-np-gpu",
+            now - 30 * DAY,
+            "Healthy",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "karpenter.sh/v1",
+                "kind": "NodePool",
+                "metadata": { "name": "gpu-inference", "uid": "prod-np-gpu" },
+                "spec": { "limits": { "cpu": "128", "nvidia.com/gpu": "16" } },
+                "status": { "resources": { "cpu": "32", "nvidia.com/gpu": "8", "nodes": "2" } }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_karp_nc.clone(),
+            "prod-nc-spot-1",
+            now - 2 * DAY,
+            "Expiring",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "karpenter.sh/v1",
+                "kind": "NodeClaim",
+                "metadata": {
+                    "name": "nc-spot-1",
+                    "uid": "prod-nc-spot-1",
+                    "labels": { "karpenter.sh/nodepool": "gpu-inference", "karpenter.sh/capacity-type": "spot" }
+                },
+                "status": {
+                    "nodeName": "ip-10-0-44-88.ec2.internal",
+                    "conditions": [
+                        { "type": "Ready", "status": "True" },
+                        { "type": "Drifted", "status": "False" }
+                    ],
+                    "allocatable": { "cpu": "16", "memory": "128Gi", "nvidia.com/gpu": "8" }
+                },
+                "spec": { "expireAfter": "720h" }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_karp_nc.clone(),
+            "prod-nc-drifted-1",
+            now - 5 * DAY,
+            "Drifted",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "karpenter.sh/v1",
+                "kind": "NodeClaim",
+                "metadata": {
+                    "name": "nc-drifted-1",
+                    "uid": "prod-nc-drifted-1",
+                    "labels": { "karpenter.sh/nodepool": "general", "karpenter.sh/capacity-type": "on-demand" }
+                },
+                "status": {
+                    "nodeName": "ip-10-0-1-10",
+                    "conditions": [
+                        { "type": "Ready", "status": "True" },
+                        { "type": "Drifted", "status": "True", "reason": "AMIDrifted", "message": "New EKS AMI available" }
+                    ]
+                }
+            }),
+        );
+        // VPA
+        push_json_rec(
+            r,
+            cid,
+            k_vpa.clone(),
+            "prod-vpa-checkout",
+            now - 18 * DAY,
+            "Active",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "autoscaling.k8s.io/v1",
+                "kind": "VerticalPodAutoscaler",
+                "metadata": { "name": "checkout-api-vpa", "namespace": app_ns, "uid": "prod-vpa-checkout" },
+                "spec": {
+                    "targetRef": { "apiVersion": "apps/v1", "kind": "Deployment", "name": "checkout-api" },
+                    "updatePolicy": { "updateMode": "Off" }
+                },
+                "status": {
+                    "recommendation": {
+                        "containerRecommendations": [{
+                            "containerName": "api",
+                            "target": { "cpu": "650m", "memory": "1Gi" },
+                            "lowerBound": { "cpu": "300m", "memory": "512Mi" },
+                            "upperBound": { "cpu": "1200m", "memory": "2Gi" }
+                        }]
+                    }
+                }
+            }),
+        );
+        // Pending Pod & scaling events
+        push_json_rec(
+            r,
+            cid,
+            k_pod.clone(),
+            "prod-pod-ml-pending",
+            now - 15 * 60_000,
+            "Pending",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": { "name": "ml-batch-worker-0", "namespace": "ml-inference", "uid": "prod-pod-ml-pending" },
+                "spec": {
+                    "containers": [{
+                        "name": "trainer",
+                        "image": "ghcr.io/clustivo/ml-trainer:v1.9",
+                        "resources": { "requests": { "cpu": "8", "memory": "32Gi", "nvidia.com/gpu": "2" } }
+                    }]
+                },
+                "status": {
+                    "phase": "Pending",
+                    "conditions": [{
+                        "type": "PodScheduled",
+                        "status": "False",
+                        "reason": "Unschedulable",
+                        "message": "0/8 nodes are available: insufficient nvidia.com/gpu"
+                    }]
+                }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_event.clone(),
+            "prod-ev-scale-1",
+            now - 5 * 60_000,
+            "Normal",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": { "name": "checkout-api-hpa.1810", "namespace": app_ns, "uid": "prod-ev-scale-1" },
+                "type": "Normal",
+                "reason": "SuccessfulRescale",
+                "message": "New size: 10; reason: cpu resource utilization above target",
+                "count": 3,
+                "involvedObject": { "kind": "HorizontalPodAutoscaler", "name": "checkout-api-hpa", "namespace": app_ns },
+                "source": { "component": "horizontal-pod-autoscaler" }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_event.clone(),
+            "prod-ev-sched-1",
+            now - 4 * 60_000,
+            "Warning",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "v1",
+                "kind": "Event",
+                "metadata": { "name": "ml-batch-worker-0.1811", "namespace": "ml-inference", "uid": "prod-ev-sched-1" },
+                "type": "Warning",
+                "reason": "FailedScheduling",
+                "message": "0/8 nodes are available: insufficient nvidia.com/gpu",
+                "count": 12,
+                "involvedObject": { "kind": "Pod", "name": "ml-batch-worker-0", "namespace": "ml-inference" },
+                "source": { "component": "default-scheduler" }
+            }),
+        );
+
+        // --- 2. Device Resources: Enrich existing nodes w/ multi-vendor GPUs + DRA ---
+        let node_canon = k_node.canonical_key();
+        if let Some(node_recs) = r.get_mut(&node_canon) {
+            if let Some(n4) = node_recs
+                .iter_mut()
+                .find(|n| n.key.name == "ip-10-0-44-88.ec2.internal")
+            {
+                n4.labels.insert(
+                    "nvidia.com/gpu.product".to_owned(),
+                    "NVIDIA-H100-80GB-HBM3".to_owned(),
+                );
+                n4.labels
+                    .insert("nvidia.com/gpu.memory".to_owned(), "81920".to_owned());
+                n4.summary_json = Some(json!({
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {
+                        "name": "ip-10-0-44-88.ec2.internal",
+                        "uid": n4.key.uid.0,
+                        "labels": {
+                            "nvidia.com/gpu.product": "NVIDIA-H100-80GB-HBM3",
+                            "nvidia.com/gpu.memory": "81920",
+                            "topology.kubernetes.io/zone": "us-east-1b"
+                        }
+                    },
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "capacity": { "cpu": "64", "memory": "512Gi", "nvidia.com/gpu": "8" },
+                        "allocatable": { "cpu": "62", "memory": "496Gi", "nvidia.com/gpu": "8" }
+                    }
+                }));
+            }
+            if let Some(n3) = node_recs
+                .iter_mut()
+                .find(|n| n.key.name == "ip-10-0-25-17.ec2.internal")
+            {
+                n3.labels.insert(
+                    "amd.com/gpu.product-name".to_owned(),
+                    "AMD-Instinct-MI300X".to_owned(),
+                );
+                n3.summary_json = Some(json!({
+                    "apiVersion": "v1",
+                    "kind": "Node",
+                    "metadata": {
+                        "name": "ip-10-0-25-17.ec2.internal",
+                        "uid": n3.key.uid.0,
+                        "labels": {
+                            "amd.com/gpu.product-name": "AMD-Instinct-MI300X",
+                            "topology.kubernetes.io/zone": "us-east-1a"
+                        }
+                    },
+                    "status": {
+                        "conditions": [{ "type": "Ready", "status": "True" }],
+                        "capacity": { "cpu": "48", "memory": "384Gi", "amd.com/gpu": "4" },
+                        "allocatable": { "cpu": "46", "memory": "368Gi", "amd.com/gpu": "4" }
+                    }
+                }));
+            }
+        }
+        push_json_rec(
+            r,
+            cid,
+            k_dra_dc,
+            "prod-dra-dc-gpu",
+            now - 20 * DAY,
+            "Active",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "DeviceClass",
+                "metadata": { "name": "gpu.nvidia.com", "uid": "prod-dra-dc-gpu" },
+                "spec": { "selectors": [{ "cel": { "expression": "device.driver == 'gpu.nvidia.com'" } }] }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_dra_slice,
+            "prod-dra-slice-0",
+            now - 20 * DAY,
+            "Active",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceSlice",
+                "metadata": { "name": "slice-gpu-node-0", "uid": "prod-dra-slice-0" },
+                "spec": {
+                    "driver": "gpu.nvidia.com",
+                    "nodeName": "ip-10-0-44-88.ec2.internal",
+                    "pool": { "name": "h100-pool", "generation": 1, "resourceSliceCount": 1 },
+                    "devices": [
+                        { "name": "gpu-0", "basic": { "attributes": { "model": { "string": "H100" } } } },
+                        { "name": "gpu-1", "basic": { "attributes": { "model": { "string": "H100" } } } }
+                    ]
+                }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_dra_claim.clone(),
+            "prod-dra-claim-alloc",
+            now - 5 * DAY,
+            "Allocated",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceClaim",
+                "metadata": { "name": "llm-serving-gpu-claim", "namespace": "ml-inference", "uid": "prod-dra-claim-alloc" },
+                "spec": { "devices": { "requests": [{ "name": "gpu", "deviceClassName": "gpu.nvidia.com" }] } },
+                "status": {
+                    "allocation": { "devices": { "results": [{ "request": "gpu", "driver": "gpu.nvidia.com", "pool": "h100-pool", "device": "gpu-0" }] } },
+                    "reservedFor": [{ "resource": "pods", "name": "llm-serving-0", "uid": "pod-llm-0" }]
+                }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_dra_claim.clone(),
+            "prod-dra-claim-pending",
+            now - DAY,
+            "Pending",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceClaim",
+                "metadata": { "name": "vision-train-gpu-claim", "namespace": "ml-inference", "uid": "prod-dra-claim-pending" },
+                "spec": { "devices": { "requests": [{ "name": "gpu", "deviceClassName": "gpu.nvidia.com" }] } },
+                "status": {}
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_dra_claim,
+            "prod-dra-claim-orphan",
+            now - 3 * DAY,
+            "Orphaned",
+            HealthLevel::Warning,
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceClaim",
+                "metadata": { "name": "old-notebook-gpu-claim", "namespace": "ml-inference", "uid": "prod-dra-claim-orphan" },
+                "spec": { "devices": { "requests": [{ "name": "gpu", "deviceClassName": "gpu.nvidia.com" }] } },
+                "status": {
+                    "allocation": { "devices": { "results": [{ "request": "gpu", "driver": "gpu.nvidia.com", "pool": "h100-pool", "device": "gpu-1" }] } },
+                    "reservedFor": []
+                }
+            }),
+        );
+        push_json_rec(
+            r,
+            cid,
+            k_dra_tpl,
+            "prod-dra-tpl-0",
+            now - 15 * DAY,
+            "Active",
+            HealthLevel::Healthy,
+            json!({
+                "apiVersion": "resource.k8s.io/v1",
+                "kind": "ResourceClaimTemplate",
+                "metadata": { "name": "inference-gpu-tpl", "namespace": "ml-inference", "uid": "prod-dra-tpl-0" },
+                "spec": { "spec": { "devices": { "requests": [{ "name": "gpu", "deviceClassName": "gpu.nvidia.com" }] } } }
+            }),
+        );
+    }
+
+    // --- 3. Argo CD + Argo Rollouts + Redacted Settings ---
+    push_json_rec(
+        r,
+        cid,
+        k_argo_app.clone(),
+        &format!("{prefix}-argo-app-multi"),
+        now - 20 * DAY,
+        "Synced",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": {
+                "name": "payments-platform",
+                "namespace": argo_ns,
+                "uid": format!("{prefix}-argo-app-multi"),
+                "ownerReferences": [{ "apiVersion": "argoproj.io/v1alpha1", "kind": "ApplicationSet", "name": "regional-services" }]
+            },
+            "spec": {
+                "project": "payments",
+                "sources": [
+                    { "repoURL": "https://github.com/clustivo/platform-manifests.git", "path": "apps/payments", "targetRevision": "main" },
+                    { "repoURL": "https://charts.clustivo.io", "chart": "payments-lib", "targetRevision": "2.4.1" }
+                ],
+                "destination": { "server": "https://kubernetes.default.svc", "namespace": app_ns }
+            },
+            "status": {
+                "sync": { "status": "Synced", "revision": "a1b2c3d4" },
+                "health": { "status": "Healthy" }
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_argo_app.clone(),
+        &format!("{prefix}-argo-app-oos"),
+        now - 12 * DAY,
+        "OutOfSync",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "checkout-web", "namespace": argo_ns, "uid": format!("{prefix}-argo-app-oos") },
+            "spec": {
+                "project": "payments",
+                "source": { "repoURL": "https://github.com/clustivo/checkout-web.git", "path": "deploy", "targetRevision": "main" },
+                "destination": { "server": "https://kubernetes.default.svc", "namespace": app_ns }
+            },
+            "status": {
+                "sync": { "status": "OutOfSync", "revision": "d4e5f6a7" },
+                "health": { "status": "Progressing" }
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_argo_app,
+        &format!("{prefix}-argo-app-deg"),
+        now - 9 * DAY,
+        "Degraded",
+        HealthLevel::Error,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Application",
+            "metadata": { "name": "legacy-billing", "namespace": argo_ns, "uid": format!("{prefix}-argo-app-deg") },
+            "spec": {
+                "project": "payments",
+                "source": { "repoURL": "https://github.com/clustivo/legacy-billing.git", "path": "k8s", "targetRevision": "release-1.4" },
+                "destination": { "server": "https://kubernetes.default.svc", "namespace": app_ns }
+            },
+            "operation": { "sync": { "revision": "release-1.4", "prune": false } },
+            "status": {
+                "sync": { "status": "OutOfSync", "revision": "9988aabb" },
+                "health": { "status": "Degraded", "message": "Deployment legacy-billing unavailable" }
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_argo_appset,
+        &format!("{prefix}-argo-appset"),
+        now - 25 * DAY,
+        "Healthy",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "ApplicationSet",
+            "metadata": { "name": "regional-services", "namespace": argo_ns, "uid": format!("{prefix}-argo-appset") },
+            "spec": {
+                "generators": [{ "list": { "elements": [{ "cluster": "us-east-1" }, { "cluster": "eu-west-1" }] } }],
+                "template": { "metadata": { "name": "{{cluster}}-payments" } }
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_argo_proj,
+        &format!("{prefix}-argo-proj"),
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "AppProject",
+            "metadata": { "name": "payments", "namespace": argo_ns, "uid": format!("{prefix}-argo-proj") },
+            "spec": {
+                "description": "Payments platform GitOps boundary",
+                "sourceRepos": ["https://github.com/clustivo/*", "https://charts.clustivo.io"],
+                "destinations": [{ "namespace": app_ns, "server": "https://kubernetes.default.svc" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_rollout,
+        &format!("{prefix}-rollout-canary"),
+        now - 7 * DAY,
+        "Paused",
+        HealthLevel::Warning,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Rollout",
+            "metadata": { "name": "checkout-api", "namespace": app_ns, "uid": format!("{prefix}-rollout-canary") },
+            "spec": {
+                "replicas": 6,
+                "paused": true,
+                "strategy": {
+                    "canary": {
+                        "steps": [
+                            { "setWeight": 10 },
+                            { "pause": { "duration": "5m" } },
+                            { "analysis": { "templates": [{ "templateName": "success-rate" }] } },
+                            { "pause": {} },
+                            { "setWeight": 100 }
+                        ]
+                    }
+                }
+            },
+            "status": {
+                "phase": "Paused",
+                "currentStepIndex": 3,
+                "stableRS": "checkout-api-6f4b8c9d",
+                "canaryRS": "checkout-api-7a2e1f04",
+                "pauseConditions": [{ "reason": "CanaryPauseStep" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_analysis_tpl,
+        &format!("{prefix}-analysis-tpl"),
+        now - 10 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "AnalysisTemplate",
+            "metadata": { "name": "success-rate", "namespace": app_ns, "uid": format!("{prefix}-analysis-tpl") },
+            "spec": { "metrics": [{ "name": "http-success-rate", "provider": { "prometheus": { "address": "http://prometheus:9090" } } }] }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_analysis_run,
+        &format!("{prefix}-analysis-run"),
+        now - 2 * 60_000,
+        "Successful",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "AnalysisRun",
+            "metadata": { "name": "checkout-api-canary-run", "namespace": app_ns, "uid": format!("{prefix}-analysis-run") },
+            "spec": { "metrics": [{ "name": "http-success-rate", "provider": { "prometheus": { "address": "http://prometheus:9090" } } }] },
+            "status": { "phase": "Successful", "metricResults": [{ "name": "http-success-rate", "phase": "Successful", "count": 5, "successful": 5, "failed": 0 }] }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_experiment,
+        &format!("{prefix}-exp-shadow"),
+        now - 3 * DAY,
+        "Running",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "argoproj.io/v1alpha1",
+            "kind": "Experiment",
+            "metadata": { "name": "checkout-shadow-exp", "namespace": app_ns, "uid": format!("{prefix}-exp-shadow") },
+            "spec": { "duration": "15m", "templates": [{ "name": "baseline" }, { "name": "canary" }] },
+            "status": { "phase": "Running" }
+        }),
+    );
+    // Argo CD Settings Secrets (dummy sentinel values verify strict allowlist redaction!) & ConfigMaps
+    push_json_rec(
+        r,
+        cid,
+        k_secret.clone(),
+        &format!("{prefix}-argo-repo-secret"),
+        now - 30 * DAY,
+        "Opaque",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": "repo-platform-manifests",
+                "namespace": argo_ns,
+                "uid": format!("{prefix}-argo-repo-secret"),
+                "labels": { "argocd.argoproj.io/secret-type": "repository" }
+            },
+            "data": {
+                "url": b64_encode(b"https://github.com/clustivo/platform-manifests.git"),
+                "type": b64_encode(b"git"),
+                "project": b64_encode(b"payments"),
+                "password": b64_encode(b"SUPER-SECRET-ARGO-REPO-TOKEN-DO-NOT-LEAK"),
+                "sshPrivateKey": b64_encode(b"PRIVATE-SSH-KEY-SENTINEL-DO-NOT-LEAK")
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_secret,
+        &format!("{prefix}-argo-cluster-secret"),
+        now - 30 * DAY,
+        "Opaque",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": "cluster-in-cluster",
+                "namespace": argo_ns,
+                "uid": format!("{prefix}-argo-cluster-secret"),
+                "labels": { "argocd.argoproj.io/secret-type": "cluster" }
+            },
+            "data": {
+                "name": b64_encode(b"in-cluster"),
+                "server": b64_encode(b"https://kubernetes.default.svc"),
+                "config": b64_encode(b"{\"bearerToken\":\"ARGO-CLUSTER-BEARER-SENTINEL-DO-NOT-LEAK\"}")
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_cm.clone(),
+        &format!("{prefix}-argocd-cm"),
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "argocd-cm", "namespace": argo_ns, "uid": format!("{prefix}-argocd-cm") },
+            "data": { "url": "https://argocd.clustivo.example", "timeout.reconciliation": "180s" }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_cm.clone(),
+        &format!("{prefix}-argocd-rbac-cm"),
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "argocd-rbac-cm", "namespace": argo_ns, "uid": format!("{prefix}-argocd-rbac-cm") },
+            "data": { "policy.default": "role:readonly" }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_cm,
+        &format!("{prefix}-argocd-gpg-cm"),
+        now - 30 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": { "name": "argocd-gpg-keys-cm", "namespace": argo_ns, "uid": format!("{prefix}-argocd-gpg-cm") },
+            "data": { "4AEE18F83AFDEB23": "-----BEGIN PGP PUBLIC KEY BLOCK-----\n...\n-----END PGP PUBLIC KEY BLOCK-----" }
+        }),
+    );
+
+    // --- 4. Flux CD v1/v2 lineage + notifications ---
+    push_json_rec(
+        r,
+        cid,
+        k_flux_git,
+        &format!("{prefix}-flux-git"),
+        now - 25 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "kind": "GitRepository",
+            "metadata": { "name": "flux-system", "namespace": flux_ns, "uid": format!("{prefix}-flux-git") },
+            "spec": { "url": "https://github.com/clustivo/fleet-gitops.git", "ref": { "branch": "main" }, "interval": "1m" },
+            "status": {
+                "artifact": { "revision": "main@sha1:a1b2c3d4e5" },
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded", "message": "stored artifact for revision main@sha1:a1b2c3d4e5" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_helm_repo,
+        &format!("{prefix}-flux-helmrepo"),
+        now - 25 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "source.toolkit.fluxcd.io/v1",
+            "kind": "HelmRepository",
+            "metadata": { "name": "bitnami", "namespace": flux_ns, "uid": format!("{prefix}-flux-helmrepo") },
+            "spec": { "url": "https://charts.bitnami.com/bitnami", "interval": "10m" },
+            "status": {
+                "artifact": { "revision": "sha256:99887766" },
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_kustom.clone(),
+        &format!("{prefix}-flux-ks-infra"),
+        now - 20 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+            "kind": "Kustomization",
+            "metadata": { "name": "infrastructure", "namespace": flux_ns, "uid": format!("{prefix}-flux-ks-infra") },
+            "spec": {
+                "interval": "10m",
+                "path": "./infra",
+                "sourceRef": { "kind": "GitRepository", "name": "flux-system" }
+            },
+            "status": {
+                "lastAppliedRevision": "main@sha1:a1b2c3d4e5",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Applied revision main@sha1:a1b2c3d4e5" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_kustom,
+        &format!("{prefix}-flux-ks-apps"),
+        now - 10 * DAY,
+        "Failed",
+        HealthLevel::Error,
+        json!({
+            "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+            "kind": "Kustomization",
+            "metadata": { "name": "apps", "namespace": app_ns, "uid": format!("{prefix}-flux-ks-apps") },
+            "spec": {
+                "interval": "5m",
+                "path": "./apps",
+                "dependsOn": [{ "name": "infrastructure", "namespace": flux_ns }],
+                "sourceRef": { "kind": "GitRepository", "name": "flux-system", "namespace": flux_ns }
+            },
+            "status": {
+                "lastAttemptedRevision": "main@sha1:a1b2c3d4e5",
+                "conditions": [{ "type": "Ready", "status": "False", "reason": "ReconciliationFailed", "message": "Health check failed for Deployment/billing-worker" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_hr,
+        &format!("{prefix}-flux-hr-redis"),
+        now - 18 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "helm.toolkit.fluxcd.io/v2",
+            "kind": "HelmRelease",
+            "metadata": { "name": "redis", "namespace": app_ns, "uid": format!("{prefix}-flux-hr-redis") },
+            "spec": {
+                "interval": "5m",
+                "chart": {
+                    "spec": {
+                        "chart": "redis",
+                        "version": "19.5.0",
+                        "sourceRef": { "kind": "HelmRepository", "name": "bitnami", "namespace": flux_ns }
+                    }
+                }
+            },
+            "status": {
+                "lastAppliedRevision": "19.5.0",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "InstallSucceeded" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_alert,
+        &format!("{prefix}-flux-alert"),
+        now - 15 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "notification.toolkit.fluxcd.io/v1beta3",
+            "kind": "Alert",
+            "metadata": { "name": "platform-slack-alert", "namespace": flux_ns, "uid": format!("{prefix}-flux-alert") },
+            "spec": {
+                "providerRef": { "name": "slack-ops" },
+                "eventSeverity": "error",
+                "eventSources": [{ "kind": "Kustomization", "name": "*" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_provider,
+        &format!("{prefix}-flux-provider"),
+        now - 15 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "notification.toolkit.fluxcd.io/v1beta3",
+            "kind": "Provider",
+            "metadata": { "name": "slack-ops", "namespace": flux_ns, "uid": format!("{prefix}-flux-provider") },
+            "spec": { "type": "slack", "channel": "gitops-alerts" }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_receiver,
+        &format!("{prefix}-flux-receiver"),
+        now - 15 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "notification.toolkit.fluxcd.io/v1beta3",
+            "kind": "Receiver",
+            "metadata": { "name": "github-webhook", "namespace": flux_ns, "uid": format!("{prefix}-flux-receiver") },
+            "spec": { "type": "github", "resources": [{ "kind": "GitRepository", "name": "flux-system" }] },
+            "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+        }),
+    );
+
+    // --- 5. External Secrets Operator (zero plaintext secrets leaked!) ---
+    push_json_rec(
+        r,
+        cid,
+        k_eso_es.clone(),
+        &format!("{prefix}-eso-es-ok"),
+        now - 14 * DAY,
+        "SecretSynced",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "external-secrets.io/v1",
+            "kind": "ExternalSecret",
+            "metadata": { "name": "payments-db-creds", "namespace": app_ns, "uid": format!("{prefix}-eso-es-ok") },
+            "spec": {
+                "refreshInterval": "1h",
+                "secretStoreRef": { "name": "aws-secrets-manager", "kind": "ClusterSecretStore" },
+                "target": { "name": "payments-db-creds", "creationPolicy": "Owner" },
+                "data": [{ "secretKey": "password", "remoteRef": { "key": "prod/payments/db", "property": "password" } }]
+            },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "SecretSynced", "message": "Secret was synced" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_es,
+        &format!("{prefix}-eso-es-err"),
+        now - 8 * DAY,
+        "SecretSyncedError",
+        HealthLevel::Error,
+        json!({
+            "apiVersion": "external-secrets.io/v1",
+            "kind": "ExternalSecret",
+            "metadata": { "name": "stripe-webhook-key", "namespace": app_ns, "uid": format!("{prefix}-eso-es-err") },
+            "spec": {
+                "refreshInterval": "15m",
+                "secretStoreRef": { "name": "vault-payments", "kind": "SecretStore" },
+                "target": { "name": "stripe-webhook-key", "creationPolicy": "Owner" }
+            },
+            "status": {
+                "conditions": [{ "type": "Ready", "status": "False", "reason": "SecretSyncedError", "message": "vault permission denied at secret/data/stripe" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_ss,
+        &format!("{prefix}-eso-ss"),
+        now - 20 * DAY,
+        "Valid",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "external-secrets.io/v1",
+            "kind": "SecretStore",
+            "metadata": { "name": "vault-payments", "namespace": app_ns, "uid": format!("{prefix}-eso-ss") },
+            "spec": { "provider": { "vault": { "server": "https://vault.internal:8200", "path": "secret", "version": "v2" } } },
+            "status": { "conditions": [{ "type": "Ready", "status": "True", "reason": "Valid" }] }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_css,
+        &format!("{prefix}-eso-css"),
+        now - 25 * DAY,
+        "Valid",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "external-secrets.io/v1",
+            "kind": "ClusterSecretStore",
+            "metadata": { "name": "aws-secrets-manager", "uid": format!("{prefix}-eso-css") },
+            "spec": { "provider": { "aws": { "service": "SecretsManager", "region": "us-east-1" } } },
+            "status": { "conditions": [{ "type": "Ready", "status": "True", "reason": "Valid" }] }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_ces,
+        &format!("{prefix}-eso-ces"),
+        now - 12 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "external-secrets.io/v1alpha1",
+            "kind": "ClusterExternalSecret",
+            "metadata": { "name": "global-ca-bundle", "uid": format!("{prefix}-eso-ces") },
+            "spec": { "refreshTime": "1h", "externalSecretName": "corp-ca-bundle" },
+            "status": { "provisionedNamespaces": [app_ns, eso_ns], "failedNamespaces": [] }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_ps,
+        &format!("{prefix}-eso-ps"),
+        now - 9 * DAY,
+        "Synced",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "external-secrets.io/v1alpha1",
+            "kind": "PushSecret",
+            "metadata": { "name": "audit-signing-key", "namespace": app_ns, "uid": format!("{prefix}-eso-ps") },
+            "spec": {
+                "refreshInterval": "2h",
+                "secretStoreRefs": [{ "name": "aws-secrets-manager", "kind": "ClusterSecretStore" }],
+                "selector": { "secret": { "name": "audit-signing-local" } }
+            },
+            "status": { "conditions": [{ "type": "Ready", "status": "True", "reason": "Synced" }] }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_gen_pw,
+        &format!("{prefix}-eso-gen-pw"),
+        now - 10 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "generators.external-secrets.io/v1alpha1",
+            "kind": "Password",
+            "metadata": { "name": "app-db-password-gen", "namespace": eso_ns, "uid": format!("{prefix}-eso-gen-pw") },
+            "spec": { "length": 32, "digits": 6, "symbols": 4 }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_gen_fake,
+        &format!("{prefix}-eso-gen-fake"),
+        now - 10 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "generators.external-secrets.io/v1alpha1",
+            "kind": "Fake",
+            "metadata": { "name": "dev-fake-secret-gen", "namespace": eso_ns, "uid": format!("{prefix}-eso-gen-fake") },
+            "spec": { "data": { "token": "[REDACTED]" } }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_eso_gen_wh,
+        &format!("{prefix}-eso-gen-wh"),
+        now - 10 * DAY,
+        "Active",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "generators.external-secrets.io/v1alpha1",
+            "kind": "Webhook",
+            "metadata": { "name": "ephemeral-token-webhook", "namespace": eso_ns, "uid": format!("{prefix}-eso-gen-wh") },
+            "spec": {
+                "url": "https://tokens.internal.clustivo.example/issue",
+                "method": "POST",
+                "headers": { "Authorization": "[REDACTED]" }
+            }
+        }),
+    );
 }

@@ -51,6 +51,8 @@ pub enum MutationAction {
     HelmRollback,
     HelmUninstall,
     GitOpsReconcile,
+    ArgoRolloutHighRisk,
+    ExternalSecretForceSync,
     RunPlugin,
     DeleteOrphanedResources,
     ResizePodInPlace,
@@ -83,6 +85,8 @@ impl MutationAction {
             Self::HelmRollback => "helm_rollback",
             Self::HelmUninstall => "helm_uninstall",
             Self::GitOpsReconcile => "gitops_reconcile",
+            Self::ArgoRolloutHighRisk => "argo_rollout_high_risk",
+            Self::ExternalSecretForceSync => "external_secret_force_sync",
             Self::RunPlugin => "run_plugin",
             Self::DeleteOrphanedResources => "delete_orphaned_resources",
             Self::ResizePodInPlace => "resize_pod_in_place",
@@ -146,9 +150,17 @@ impl MutationAction {
             CoreCommand::GitOpsSync { options, .. } if !options.dry_run => {
                 Some(Self::GitOpsReconcile)
             }
-            CoreCommand::GitOpsReconcile { .. } | CoreCommand::GitOpsSuspend { .. } => {
-                Some(Self::GitOpsReconcile)
+            CoreCommand::GitOpsReconcile { .. }
+            | CoreCommand::GitOpsSuspend { .. }
+            | CoreCommand::PauseKedaScaledObject { .. }
+            | CoreCommand::ArgoCdHardRefresh { .. }
+            | CoreCommand::FluxForceSync { .. } => Some(Self::GitOpsReconcile),
+            CoreCommand::ArgoRolloutMutate { action, .. } if action.is_high_risk() => {
+                Some(Self::ArgoRolloutHighRisk)
             }
+            CoreCommand::ArgoRolloutMutate { .. } => Some(Self::GitOpsReconcile),
+            CoreCommand::ArgoCdTerminateOperation { .. } => Some(Self::ArgoRolloutHighRisk),
+            CoreCommand::ExternalSecretForceRefresh { .. } => Some(Self::ExternalSecretForceSync),
             CoreCommand::RunPluginAction { .. } => Some(Self::RunPlugin),
             CoreCommand::DeleteOrphanedResources { .. } => Some(Self::DeleteOrphanedResources),
             CoreCommand::ResizePodInPlace { .. } => Some(Self::ResizePodInPlace),
@@ -187,7 +199,8 @@ impl MutationAction {
             | Self::DeleteOrphanedResources
             | Self::ResizePodInPlace
             | Self::UpdatePvcVolumeAttributesClass
-            | Self::LocalVClusterAction => is_production,
+            | Self::LocalVClusterAction
+            | Self::ArgoRolloutHighRisk => is_production,
             Self::ApplyYaml {
                 force_conflicts: false,
             }
@@ -203,6 +216,7 @@ impl MutationAction {
             | Self::HelmUpgrade
             | Self::HelmRollback
             | Self::GitOpsReconcile
+            | Self::ExternalSecretForceSync
             | Self::RunPlugin => false,
         }
     }
@@ -688,9 +702,10 @@ impl SafetyGuard {
                 target.as_ref().map(|k| k.name.as_str()),
                 confirmation_name.as_deref(),
             ),
-            CoreCommand::ScaleWorkload { key, .. } | CoreCommand::RolloutRestart { key } => {
-                (Some(key.name.as_str()), None)
-            }
+            CoreCommand::ScaleWorkload { key, .. }
+            | CoreCommand::RolloutRestart { key }
+            | CoreCommand::ArgoRolloutMutate { key, .. }
+            | CoreCommand::ArgoCdTerminateOperation { key } => (Some(key.name.as_str()), None),
             _ => (None, None),
         };
 
@@ -1121,7 +1136,13 @@ impl SafetyGuard {
             ),
             CoreCommand::GitOpsSync { key, .. }
             | CoreCommand::GitOpsReconcile { key, .. }
-            | CoreCommand::GitOpsSuspend { key, .. } => (
+            | CoreCommand::GitOpsSuspend { key, .. }
+            | CoreCommand::PauseKedaScaledObject { key, .. }
+            | CoreCommand::ArgoRolloutMutate { key, .. }
+            | CoreCommand::ArgoCdHardRefresh { key }
+            | CoreCommand::ArgoCdTerminateOperation { key }
+            | CoreCommand::FluxForceSync { key }
+            | CoreCommand::ExternalSecretForceRefresh { key } => (
                 format!("{}/{}", key.kind.kind, key.display_qualified()),
                 Self::redact_yaml_secrets(summary),
             ),

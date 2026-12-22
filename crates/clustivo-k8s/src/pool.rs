@@ -1436,6 +1436,38 @@ impl ClusterPool {
         Ok(serde_json::to_value(&patched)?)
     }
 
+    /// Patches a Kubernetes object's `/status` subresource via RFC 7396 JSON Merge Patch
+    /// (`kube::Api::patch_status` with `Patch::Merge`).
+    pub async fn merge_patch_status(
+        &self,
+        key: &ObjectKey,
+        patch: serde_json::Value,
+    ) -> Result<(), AppError> {
+        let session = self.session(&key.cluster_id)?;
+        session.rate_limiter.acquire().await;
+        let (ar, _) = session.discovery.api_resource_for(&key.kind);
+        let api: Api<DynamicObject> = if key.kind.namespaced {
+            let ns = key
+                .namespace
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| session.client.default_namespace());
+            Api::namespaced_with(session.client.clone(), ns, &ar)
+        } else {
+            Api::all_with(session.client.clone(), &ar)
+        };
+        let pp = PatchParams::default();
+        api.patch_status(&key.name, &pp, &Patch::Merge(&patch))
+            .await
+            .map_err(|err| {
+                map_kube_error(
+                    &format!("merge patch status {}", key.display_qualified()),
+                    &err,
+                )
+            })?;
+        Ok(())
+    }
+
     /// Scales a workload via its `/scale` subresource.
     pub async fn scale_workload(&self, key: &ObjectKey, replicas: i32) -> Result<i32, AppError> {
         let session = self.session(&key.cluster_id)?;

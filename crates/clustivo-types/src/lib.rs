@@ -3,12 +3,15 @@
 //!
 //! This crate has zero async runtime, zero I/O, and zero UI dependencies.
 
+pub mod autoscaling;
 pub mod command;
 pub mod config;
 pub mod daemon;
+pub mod dra;
 pub mod ecosystem;
 pub mod error;
 pub mod error_logs;
+pub mod eso;
 pub mod expansion;
 pub mod filter;
 pub mod helm;
@@ -25,6 +28,11 @@ pub mod terminal;
 pub mod topology;
 pub mod update;
 
+pub use autoscaling::{
+    AutoScalingKpis, AutoScalingOperatorState, AutoScalingOperatorStatus, AutoScalingOverallStatus,
+    AutoScalingReport, DetectedEcosystemModules, NodePoolScalingRow, NodePoolStatus,
+    ScalingActivityEvent, ScalingAttentionCategory, ScalingAttentionItem,
+};
 pub use command::{CoreCommand, CoreEvent, RedactedSecret};
 pub use config::{
     AiConfig, AiProviderKind, AliasRule, AppConfig, BreakGlassDuration, BreakGlassUnlockState,
@@ -34,6 +42,10 @@ pub use config::{
     PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
 };
 pub use daemon::{DaemonClientKind, DaemonStatusInfo};
+pub use dra::{
+    AcceleratorKindCount, DeviceResourcesReport, DraClaimConsumer, DraClaimState, DraClaimSummary,
+    DraClaimTemplateSummary, DraClassSummary, DraDeviceEntry, DraSliceSummary, NodeAcceleratorRow,
+};
 pub use ecosystem::{
     AiActionProposal, AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster,
     McpServerState, PluginActionDef, PluginExecutionResult, PluginScope, SshConfigHost,
@@ -44,6 +56,10 @@ pub use error_logs::{
     AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter,
     AppErrorSeverity, AppErrorSource, DEFAULT_ERROR_LOG_LIMIT, DiagnosticBreadcrumb,
     DiagnosticBreadcrumbKind, DiagnosticBundleSummary, DiagnosticExportFormat,
+};
+pub use eso::{
+    EsoClusterExternalSecretRow, EsoDashboardReport, EsoExternalSecretRow, EsoGeneratorSummary,
+    EsoKpis, EsoPushSecretRow, EsoStoreSummary,
 };
 pub use expansion::{
     CapiClusterSummary, CapiInventoryReport, CapiMachineRow, EncryptedSyncEnvelope,
@@ -64,10 +80,15 @@ pub use expansion::{
 };
 pub use filter::{ColumnFilterExpr, FilterOp, FilterParseError, FilterToken, parse_duration_secs};
 pub use helm::{
-    ArgoSyncOptions, GitOpsAppSummary, GitOpsFleetCell, GitOpsFleetMatrix, GitOpsTool,
-    HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmHookSummary,
-    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
-    HelmStorageDriver, HelmTemplateDryRunResult, HelmUpgradeSpec,
+    ArgoAnalysisSummary, ArgoAppSetRow, ArgoCdDashboardReport, ArgoCdKpis, ArgoClusterSettingRow,
+    ArgoConfigEntry, ArgoExperimentSummary, ArgoProjectRow, ArgoRepoSettingRow, ArgoRolloutAction,
+    ArgoRolloutStep, ArgoRolloutStrategy, ArgoRolloutSummary, ArgoSettingsSnapshot,
+    ArgoSyncOptions, FluxDashboardReport, FluxEventRow, FluxKpis, FluxLineageEdge,
+    FluxLineageGraph, FluxLineageNode, FluxNotificationKind, FluxNotificationSummary,
+    FluxSourceKind, FluxSourceSummary, GitOpsAppSummary, GitOpsFleetCell, GitOpsFleetMatrix,
+    GitOpsTool, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
+    HelmHookSummary, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
+    HelmRevisionDiff, HelmStorageDriver, HelmTemplateDryRunResult, HelmUpgradeSpec,
 };
 pub use identity::{
     ClusterId, NamespaceScope, ObjectKey, ResourceCategory, ResourceKindRef, ResourceUid,

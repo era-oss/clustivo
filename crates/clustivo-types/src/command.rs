@@ -4,11 +4,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::autoscaling::{AutoScalingReport, DetectedEcosystemModules};
 use crate::config::{
     AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
     ExternalPrometheusConfig, KeymapBinding,
 };
 use crate::daemon::DaemonStatusInfo;
+use crate::dra::DeviceResourcesReport;
 use crate::ecosystem::{
     AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster, McpServerState,
     PluginExecutionResult, SshConfigHost, WasmExtensionSummary,
@@ -18,6 +20,7 @@ use crate::error_logs::{
     AppErrorLogEntry, AppErrorLogFilter, DiagnosticBreadcrumb, DiagnosticBundleSummary,
     DiagnosticExportFormat,
 };
+use crate::eso::EsoDashboardReport;
 use crate::expansion::{
     CapiInventoryReport, FalcoWebhookReceiverState, FederationReport, GitOpsPrRequest,
     GitOpsPrResult, HubbleFlowBatch, HubbleStreamFilter, LocalClusterActionKind,
@@ -30,8 +33,9 @@ use crate::expansion::{
     WebServerState,
 };
 use crate::helm::{
-    ArgoSyncOptions, GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
-    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    ArgoCdDashboardReport, ArgoRolloutAction, ArgoSyncOptions, FluxDashboardReport,
+    GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit, HelmInstallSpec,
+    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
     HelmTemplateDryRunResult, HelmUpgradeSpec,
 };
 use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
@@ -804,6 +808,48 @@ pub enum CoreCommand {
     },
     DispatchWasmExtensionReadOnly(WasmHostDispatchRequest),
 
+    // Lens 2026 Sprints 2-3: Auto Scaling, Device Resources, Argo CD, Flux CD & External Secrets
+    InspectAutoScaling {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    PauseKedaScaledObject {
+        key: ObjectKey,
+        paused: bool,
+    },
+    InspectDeviceResources {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    InspectArgoCd {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    ArgoRolloutMutate {
+        key: ObjectKey,
+        action: ArgoRolloutAction,
+    },
+    ArgoCdHardRefresh {
+        key: ObjectKey,
+    },
+    ArgoCdTerminateOperation {
+        key: ObjectKey,
+    },
+    InspectFluxCd {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    FluxForceSync {
+        key: ObjectKey,
+    },
+    InspectExternalSecrets {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    ExternalSecretForceRefresh {
+        key: ObjectKey,
+    },
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -842,6 +888,12 @@ impl CoreCommand {
             | Self::HelmUninstall { .. }
             | Self::GitOpsReconcile { .. }
             | Self::GitOpsSuspend { .. }
+            | Self::PauseKedaScaledObject { .. }
+            | Self::ArgoRolloutMutate { .. }
+            | Self::ArgoCdHardRefresh { .. }
+            | Self::ArgoCdTerminateOperation { .. }
+            | Self::FluxForceSync { .. }
+            | Self::ExternalSecretForceRefresh { .. }
             | Self::DeleteOrphanedResources { .. }
             | Self::ResizePodInPlace { .. }
             | Self::UpdatePvcVolumeAttributesClass { .. }
@@ -1007,6 +1059,11 @@ impl CoreCommand {
             | Self::StartFalcoWebhookReceiver { .. }
             | Self::StopFalcoWebhookReceiver
             | Self::InspectFederation { .. }
+            | Self::InspectAutoScaling { .. }
+            | Self::InspectDeviceResources { .. }
+            | Self::InspectArgoCd { .. }
+            | Self::InspectFluxCd { .. }
+            | Self::InspectExternalSecrets { .. }
             | Self::RenderTemplatePreview(_)
             | Self::InstallWasmExtension(_)
             | Self::SetWasmExtensionEnabled { .. }
@@ -1085,7 +1142,12 @@ impl CoreCommand {
             | Self::InspectRuntimeSecurity { cluster_id, .. }
             | Self::StartRuntimeSecurityStream { cluster_id, .. }
             | Self::StopRuntimeSecurityStream { cluster_id }
-            | Self::InspectFederation { cluster_id, .. } => Some(cluster_id),
+            | Self::InspectFederation { cluster_id, .. }
+            | Self::InspectAutoScaling { cluster_id, .. }
+            | Self::InspectDeviceResources { cluster_id, .. }
+            | Self::InspectArgoCd { cluster_id, .. }
+            | Self::InspectFluxCd { cluster_id, .. }
+            | Self::InspectExternalSecrets { cluster_id, .. } => Some(cluster_id),
             Self::LoadAuditHistory { cluster_id, .. }
             | Self::ListYamlTemplates { cluster_id }
             | Self::SendAiPrompt { cluster_id, .. } => cluster_id.as_ref(),
@@ -1115,6 +1177,12 @@ impl CoreCommand {
             | Self::GitOpsSync { key, .. }
             | Self::GitOpsReconcile { key, .. }
             | Self::GitOpsSuspend { key, .. }
+            | Self::PauseKedaScaledObject { key, .. }
+            | Self::ArgoRolloutMutate { key, .. }
+            | Self::ArgoCdHardRefresh { key }
+            | Self::ArgoCdTerminateOperation { key }
+            | Self::FluxForceSync { key }
+            | Self::ExternalSecretForceRefresh { key }
             | Self::ComputeYamlBlame { key }
             | Self::PreviewResizePodInPlace { key, .. }
             | Self::ResizePodInPlace { key, .. }
@@ -1545,6 +1613,17 @@ pub enum CoreEvent {
     FederationReady(FederationReport),
     TemplatePreviewReady(TemplatePreviewReport),
     WasmHostDispatchReady(WasmHostDispatchResult),
+
+    // Lens 2026 Sprints 2-3 Events
+    EcosystemModulesDetected {
+        cluster_id: ClusterId,
+        modules: DetectedEcosystemModules,
+    },
+    AutoScalingReportReady(AutoScalingReport),
+    DeviceResourcesReportReady(DeviceResourcesReport),
+    ArgoCdDashboardReady(ArgoCdDashboardReport),
+    FluxCdDashboardReady(FluxDashboardReport),
+    ExternalSecretsDashboardReady(EsoDashboardReport),
 
     WarningToast(String),
     Error(AppError),
@@ -2070,6 +2149,31 @@ impl std::fmt::Debug for CoreEvent {
             Self::WasmHostDispatchReady(v) => {
                 f.debug_tuple("WasmHostDispatchReady").field(v).finish()
             }
+            Self::EcosystemModulesDetected {
+                cluster_id,
+                modules,
+            } => f
+                .debug_struct("EcosystemModulesDetected")
+                .field("cluster_id", cluster_id)
+                .field("modules", modules)
+                .finish(),
+            Self::AutoScalingReportReady(v) => {
+                f.debug_tuple("AutoScalingReportReady").field(v).finish()
+            }
+            Self::DeviceResourcesReportReady(v) => f
+                .debug_tuple("DeviceResourcesReportReady")
+                .field(v)
+                .finish(),
+            Self::ArgoCdDashboardReady(v) => {
+                f.debug_tuple("ArgoCdDashboardReady").field(v).finish()
+            }
+            Self::FluxCdDashboardReady(v) => {
+                f.debug_tuple("FluxCdDashboardReady").field(v).finish()
+            }
+            Self::ExternalSecretsDashboardReady(v) => f
+                .debug_tuple("ExternalSecretsDashboardReady")
+                .field(v)
+                .finish(),
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),
         }

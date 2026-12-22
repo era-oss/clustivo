@@ -2,14 +2,20 @@
 //! `values.schema.json` dynamic form schema extractor, local manifest drift engine,
 //! and Argo CD / Flux GitOps adapters.
 
+pub mod argo_rollouts;
 pub mod cli;
 pub mod decoder;
 pub mod diff;
+pub mod flux;
 pub mod gitops;
 pub mod local_drift;
 pub mod schema;
 pub mod template_preview;
 
+pub use argo_rollouts::{
+    argo_rollout_action_patch, build_argo_cd_dashboard_report, parse_argo_analysis,
+    parse_argo_experiment, parse_argo_rollout, parse_argo_settings_snapshot,
+};
 pub use cli::{
     CliVersionSkewReport, HelmChartOptions, HelmCli, HelmCliError, HelmCliScope, HelmCommandOutput,
     HelmRepoEntry, HelmSearchEntry, HelmTemplateDryRunDiff, LocalManifestSource, SemVer,
@@ -28,6 +34,10 @@ pub use decoder::{
     extract_helm_release_schema, parse_helm_storage_name, parse_rfc3339_epoch_ms,
 };
 pub use diff::{HelmDiffHunk, diff_helm_revisions, diff_hunks, diff_text, format_unified_diff};
+pub use flux::{
+    build_flux_dashboard_report, build_flux_lineage_graph, extract_flux_source_ref,
+    flux_force_at_patch, parse_flux_notification, parse_flux_source,
+};
 pub use gitops::{
     ArgoAppProjectSummary, ArgoApplicationSetSummary, ArgoGeneratorSummary, ArgoGroupKind,
     ArgoProjectDestination, ArgoStatusCondition, ArgoSyncResourceTarget, FluxGitRepositorySummary,
