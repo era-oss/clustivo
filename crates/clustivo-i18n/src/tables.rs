@@ -173,8 +173,10 @@ define_i18n_catalog! {
     ColNamespace => ("col.namespace", "Namespace", "Namespace"),
     ColCluster => ("col.cluster", "Cluster", "Cụm"),
     ColStatus => ("col.status", "Status", "Trạng thái"),
+    ColContainers => ("col.containers", "Containers", "Container"),
     ColReady => ("col.ready", "Ready", "Sẵn sàng"),
     ColRestarts => ("col.restarts", "Restarts", "Khởi động lại"),
+    ColControlledBy => ("col.controlled_by", "Controlled By", "Quản lý bởi"),
     ColNode => ("col.node", "Node", "Node"),
     ColIp => ("col.ip", "IP", "IP"),
     ColCpu => ("col.cpu", "CPU", "CPU"),
@@ -2266,6 +2268,22 @@ define_i18n_catalog! {
         "Cảnh Báo & Lỗi"
     ),
     OverviewEventsAll => ("overview.events_all", "All Events", "Tất Cả Sự Kiện"),
+    OverviewCoresUnit => ("overview.cores_unit", "cores", "lõi"),
+    OverviewUsageNaReqAlloc => (
+        "overview.usage_na_req_alloc",
+        "Usage N/A (Req/Alloc)",
+        "Chưa Có Mức Dùng (YC/Cấp Phát)"
+    ),
+    OverviewPodsActiveRatio => (
+        "overview.pods_active_ratio",
+        "{active} / {cap} active",
+        "{active} / {cap} đang hoạt động"
+    ),
+    OverviewPodsFreeSlots => (
+        "overview.pods_free_slots",
+        "{count} free slots",
+        "{count} chỗ trống"
+    ),
 
     // Wave 1B: Dock / Logs Modal / Updater
     DockPopoutLogs => ("dock.popout_logs", "Pop Out Modal", "Mở Cửa Sổ Lớn"),

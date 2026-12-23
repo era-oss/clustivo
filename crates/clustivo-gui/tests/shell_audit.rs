@@ -611,3 +611,383 @@ fn wave1b_sidebar_above_fold_logs_modal_inspector_wide_modal_and_global_scope_au
         );
     });
 }
+
+#[test]
+fn toolbar_pills_never_overlap_across_viewports_locales_and_inspector() {
+    run_on_large_stack(|| {
+        let dump_dir = std::env::var_os("CLUSTIVO_BRAND_DUMP_DIR").map(std::path::PathBuf::from);
+        let leading_keys = [
+            "header-version-pill",
+            "header-prod-pill",
+            "toolbar-break-glass-countdown-pill",
+        ];
+        let trailing_keys = [
+            "header-new-manifest-btn",
+            "header-namespace-btn",
+            "header-error-zoom-btn",
+            "header-ro-lock-btn",
+            "header-palette-btn",
+            "header-theme-btn",
+            "header-lang-btn",
+        ];
+
+        struct Case {
+            tag: &'static str,
+            scene: &'static str,
+            viewport: (f32, f32),
+            lang: clustivo_types::Language,
+            theme: clustivo_types::ThemeKind,
+            dark: bool,
+            font_scale: f32,
+            inspector_open: bool,
+            break_glass: bool,
+        }
+
+        let cases = [
+            Case {
+                tag: "brand_pulse_1280_dark",
+                scene: "pulse",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_1280_light",
+                scene: "pulse",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::StudioLight,
+                dark: false,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_workloads_1280_inspector",
+                scene: "workloads-inspector",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: true,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_dark",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_scaled",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.15,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_1280_vi",
+                scene: "pulse",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::Vi,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_vi",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::Vi,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_vi_scaled",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::Vi,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.15,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_break_glass",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: true,
+            },
+        ];
+
+        for c in cases {
+            let mut state = build_mock_preview_state(c.scene);
+            state.config.language = c.lang;
+            state.config.theme = c.theme;
+            state.config.ui_font_scale = c.font_scale;
+            state.inspector.open = c.inspector_open;
+            if c.break_glass {
+                let cid = state.active_cluster.clone().expect("active cluster");
+                let cluster_name = state.cluster_display_name(&cid);
+                state
+                    .break_glass_states
+                    .push(clustivo_types::BreakGlassUnlockState {
+                        cluster_id: cid,
+                        cluster_name,
+                        unlocked_at_epoch_ms: state.reference_now_ms.unwrap_or(0) - 60_000,
+                        expires_at_epoch_ms: state.reference_now_ms.unwrap_or(0) + 540_000,
+                        duration: clustivo_types::BreakGlassDuration::Minutes15,
+                        reason: Some("Incident verification".to_owned()),
+                    });
+            }
+
+            let mut rt = Runtime::new(state, view_gui, c.viewport, Env::new(c.dark, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let elements = rt.elements();
+            let toolbar = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("toolbar"))
+                .unwrap_or_else(|| panic!("[{}] missing toolbar", c.tag));
+            let tb_right = toolbar.rect[0] + toolbar.rect[2];
+
+            let present_leading: Vec<(&str, [f32; 4])> = leading_keys
+                .iter()
+                .filter_map(|k| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(*k))
+                        .map(|e| (*k, e.rect))
+                })
+                .collect();
+            let present_trailing: Vec<(&str, [f32; 4])> = trailing_keys
+                .iter()
+                .filter_map(|k| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(*k))
+                        .map(|e| (*k, e.rect))
+                })
+                .collect();
+
+            for (lk, lr) in &present_leading {
+                for (tk, tr_rect) in &present_trailing {
+                    assert!(
+                        lr[0] + lr[2] <= tr_rect[0] + 1.0,
+                        "[{}] leading pill `{lk}` ({lr:?}) overlaps trailing `{tk}` ({tr_rect:?})",
+                        c.tag
+                    );
+                }
+            }
+            for (tk, tr_rect) in &present_trailing {
+                assert!(
+                    tr_rect[0] + tr_rect[2] <= tb_right + 1.5,
+                    "[{}] trailing `{tk}` ({tr_rect:?}) overflows toolbar right edge {tb_right:.1}",
+                    c.tag
+                );
+            }
+
+            if let Some(dir) = &dump_dir {
+                let path = dir.join(format!("{}.png", c.tag));
+                let (w, h) = render_runtime_png_cpu(&mut rt, &path).expect("render png");
+                assert_eq!((w, h), (c.viewport.0 as u32, c.viewport.1 as u32));
+            }
+        }
+    });
+}
+
+#[test]
+fn vietnamese_sidebar_filter_matches_diacritic_and_ascii_queries() {
+    run_on_large_stack(|| {
+        for query in ["tổng quan", "TONG QUAN", "tong"] {
+            let mut state = build_mock_preview_state("pulse");
+            state.config.language = clustivo_types::Language::Vi;
+            state.sidebar_filter_query = query.to_owned();
+            state.widgets.sidebar_filter_edit.text = query.to_owned();
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let els = rt.elements();
+            assert!(
+                els.iter()
+                    .any(|e| e.key.as_deref() == Some("nav-view-Pulse")),
+                "Vietnamese query `{query}` must match Tổng Quan Cụm (`nav-view-Pulse`)"
+            );
+        }
+    });
+}
+
+#[test]
+fn pods_table_captures_and_renders_cleanly_across_themes_and_narrow_pane() {
+    run_on_large_stack(|| {
+        let dump_dir = std::env::var_os("CLUSTIVO_PODS_DUMP_DIR").map(std::path::PathBuf::from);
+        let prefix =
+            std::env::var("CLUSTIVO_PODS_DUMP_PREFIX").unwrap_or_else(|_| "pods".to_owned());
+
+        let base_cases = [
+            (
+                "1280_dark",
+                (1280.0, 800.0),
+                clustivo_types::ThemeKind::Adaptive,
+                true,
+                clustivo_types::ResourceKindRef::pod(),
+                0usize,
+                false,
+            ),
+            (
+                "1280_light",
+                (1280.0, 800.0),
+                clustivo_types::ThemeKind::StudioLight,
+                false,
+                clustivo_types::ResourceKindRef::pod(),
+                0usize,
+                false,
+            ),
+            (
+                "960_dark",
+                (960.0, 620.0),
+                clustivo_types::ThemeKind::Adaptive,
+                true,
+                clustivo_types::ResourceKindRef::pod(),
+                0usize,
+                false,
+            ),
+            (
+                "multiselect_1280_dark",
+                (1280.0, 800.0),
+                clustivo_types::ThemeKind::Adaptive,
+                true,
+                clustivo_types::ResourceKindRef::pod(),
+                3usize,
+                false,
+            ),
+            (
+                "bulk_confirm_modal",
+                (1280.0, 800.0),
+                clustivo_types::ThemeKind::Adaptive,
+                true,
+                clustivo_types::ResourceKindRef::pod(),
+                3usize,
+                true,
+            ),
+            (
+                "deployments_multiselect_1280_dark",
+                (1280.0, 800.0),
+                clustivo_types::ThemeKind::Adaptive,
+                true,
+                clustivo_types::ResourceKindRef::deployment(),
+                2usize,
+                false,
+            ),
+        ];
+
+        for (tag, viewport, theme, dark, kind, select_count, open_modal) in base_cases {
+            let mut state = build_mock_preview_state("workloads");
+            state.active_view = clustivo_gui::state::ActiveView::Workloads;
+            state.active_kind = kind.clone();
+            state.inspector.open = false;
+            state.widgets.inspector_pane.set_open(false);
+            state.config.theme = theme;
+            state.config.global_read_only = false;
+            // Unlock per-cluster read-only in test fixture for modal preview when requested
+            if open_modal
+                && let Some(cid) = state.active_cluster.clone()
+                && let Some(ov) = state.config.cluster_overrides.get_mut(&cid)
+            {
+                ov.read_only = false;
+            }
+            if select_count > 0 {
+                let keys: Vec<_> = state
+                    .filtered_resources(state.reference_now_ms.unwrap_or(0))
+                    .into_iter()
+                    .take(select_count)
+                    .map(|r| r.record.key)
+                    .collect();
+                assert_eq!(keys.len(), select_count, "[{tag}] enough fixture rows");
+                state.table_selected_keys = keys;
+            }
+            if open_modal {
+                state
+                    .request_bulk_table_action(clustivo_gui::state::BulkTableActionKind::Delete)
+                    .expect("open bulk delete confirm modal");
+            }
+
+            let mut rt = Runtime::new(state, view_gui, viewport, Env::new(dark, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let els = rt.elements();
+            assert!(
+                els.iter()
+                    .any(|e| e.key.as_deref() == Some("clustivo-root")),
+                "[{tag}] missing clustivo-root"
+            );
+            assert!(
+                els.iter()
+                    .any(|e| e.key.as_deref() == Some("table-select-all-checkbox")),
+                "[{tag}] missing table-select-all-checkbox"
+            );
+            assert!(
+                els.iter()
+                    .any(|e| e.key.as_deref() == Some("table-stick-top-btn")),
+                "[{tag}] missing table-stick-top-btn"
+            );
+            if select_count > 0 {
+                assert!(
+                    els.iter()
+                        .any(|e| e.key.as_deref() == Some("table-bulk-action-bar")),
+                    "[{tag}] missing table-bulk-action-bar"
+                );
+            }
+            if kind.kind == "Deployment" && select_count > 0 {
+                assert!(
+                    els.iter()
+                        .any(|e| e.key.as_deref() == Some("table-bulk-restart-btn")),
+                    "[{tag}] missing table-bulk-restart-btn for Deployments"
+                );
+            }
+            if open_modal {
+                assert!(
+                    els.iter()
+                        .any(|e| e.key.as_deref() == Some("bulk-table-confirm-modal")),
+                    "[{tag}] missing bulk-table-confirm-modal"
+                );
+            }
+
+            if let Some(dir) = &dump_dir {
+                let path = dir.join(format!("{prefix}_{tag}.png"));
+                let (w, h) = render_runtime_png_cpu(&mut rt, &path).expect("render pods png");
+                assert_eq!((w, h), (viewport.0 as u32, viewport.1 as u32));
+            }
+        }
+    });
+}
