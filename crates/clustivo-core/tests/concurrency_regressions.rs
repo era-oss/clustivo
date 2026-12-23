@@ -30,10 +30,10 @@ use clustivo_platform::process::command_no_window;
 use clustivo_platform::{KeychainBackend, MockKeychainBackend, StandardPaths, save_config_atomic};
 use clustivo_types::{
     AiActionProposal, AiSessionId, AppConfig, AppError, ClusterConnectionState, ClusterEnvironment,
-    ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent,
-    InstallOrigin, LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PortForwardId,
-    PortForwardSpec, PortForwardState, PortForwardTarget, RedactedSecret, ResourceKindRef,
-    ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, UpdateProgress,
+    ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent, InstallOrigin,
+    LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PortForwardId, PortForwardSpec,
+    PortForwardState, PortForwardTarget, RedactedSecret, ResourceKindRef, ResourceRecord,
+    ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, UpdateProgress,
     UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
 };
 #[cfg(unix)]

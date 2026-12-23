@@ -1187,6 +1187,7 @@ fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
     });
 }
 
+#[allow(clippy::expect_used)]
 fn run_on_large_stack<F: FnOnce() + Send + 'static>(f: F) {
     let handle = std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
@@ -1197,6 +1198,7 @@ fn run_on_large_stack<F: FnOnce() + Send + 'static>(f: F) {
     }
 }
 
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
     let backend = MockCoreBackend::with_now(FIXED_NOW_MS);
     let dev = ClusterId::from(DEV_CLUSTER_ID);
