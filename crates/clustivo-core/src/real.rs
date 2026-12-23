@@ -137,7 +137,7 @@ pub struct RealCoreBackend {
     updater: Arc<UpdateEngine>,
 }
 
-/// Debug-pod sessions plus the DELETEs currently in flight.
+/// Debug-pod sessions plus the deletions currently in flight.
 ///
 /// Keeping both in one lock is what makes teardown race-free: an entry is removed and its
 /// cluster's in-flight count bumped in the same critical section, so `DisconnectCluster`
@@ -162,7 +162,7 @@ impl DebugPodRegistry {
         Some(dp)
     }
 
-    /// Takes every entry for `cluster_id`, marking all of their DELETEs as in flight.
+    /// Takes every entry for `cluster_id`, marking all of their deletions as in flight.
     fn take_cluster_pods(&mut self, cluster_id: &ClusterId) -> Vec<DebugPodCleanup> {
         let keys: Vec<TerminalSessionId> = self
             .pods
