@@ -1865,7 +1865,7 @@ impl DaemonCoreBackend {
                 let cfg = self.config();
                 let settings = cfg.update_settings.clone();
                 let cancel_bg = cancel.clone();
-                let state = tokio::task::spawn_blocking(move || {
+                let checked = tokio::task::spawn_blocking(move || {
                     let keychain = OsKeychainBackend;
                     let proxy_url =
                         resolve_updater_proxy_url(&cfg, "https://api.github.com", Some(&keychain));
@@ -1878,10 +1878,16 @@ impl DaemonCoreBackend {
                         &cancel_bg,
                     )
                 })
-                .await
-                .map_err(|err| {
-                    AppError::internal(format!("update check task join error: {err}"))
-                })??;
+                .await;
+                let state = match checked {
+                    Ok(Ok(state)) => state,
+                    Ok(Err(err)) => UpdateState::Error {
+                        message: err.message,
+                    },
+                    Err(err) => UpdateState::Error {
+                        message: format!("update check task join error: {err}"),
+                    },
+                };
                 let snapshot = self.local_updater.status_snapshot(state.clone());
                 drop(
                     events
@@ -1932,7 +1938,9 @@ impl DaemonCoreBackend {
                         self.local_updater
                             .cancel_active_update(&self.config().update_settings)
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => UpdateState::Error {
+                        message: err.message,
+                    },
                 };
                 let snapshot = self.local_updater.status_snapshot(state.clone());
                 drop(
@@ -2064,6 +2072,7 @@ impl DaemonCoreBackend {
                 if let Ok(mut guard) = self.session.cached_config.write() {
                     *guard = next_cfg.clone();
                 }
+                let settings_for_state = next_cfg.update_settings.clone();
                 if let Some(conn) = self.session.current_connected() {
                     let (noop_tx, _noop_rx) = mpsc::channel(4);
                     drop(
@@ -2076,7 +2085,8 @@ impl DaemonCoreBackend {
                         .await,
                     );
                 }
-                let snapshot = self.local_updater.status_snapshot(UpdateState::Idle);
+                let state = self.local_updater.cancel_active_update(&settings_for_state);
+                let snapshot = self.local_updater.status_snapshot(state);
                 drop(
                     events
                         .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))

@@ -14,7 +14,7 @@ use rune_kit::{
 
 use crate::host::GuiHost;
 use crate::state::{GuiAction, GuiToastLevel, PaletteMode};
-use crate::views::{ViewRenderCtx, chip_pill, h_divider, status_pill};
+use crate::views::{ViewRenderCtx, chip_pill, h_divider, kv_row, status_pill};
 
 /// Linux in-window popup/field menu callback bundle.
 pub struct OverlayMenuHooks<'a, S: 'static> {
@@ -862,9 +862,115 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         );
 
     let mut body_col = col().w_full().min_w(0.0).gap(12.0);
+    let snap = &gui.update_status;
+
+    // Version comparison tiles (current vs latest) — always shown so the user sees which
+    // version is installed even before a check completes.
+    let current_ver = env!("CARGO_PKG_VERSION");
+    let (latest_title, latest_value, latest_detail): (&str, String, String) =
+        match &gui.update_state {
+            UpdateState::Available(info) => (
+                tr(lang, "update.available"),
+                format!("v{}", info.latest_version),
+                info.asset_name
+                    .clone()
+                    .unwrap_or_else(|| tr(lang, "update.not_published").to_owned()),
+            ),
+            UpdateState::StagedReady { target_version, .. } => (
+                tr(lang, "update.stage.completed"),
+                format!("v{target_version}"),
+                tr_fmt(lang, "update.staged_title", &[("ver", target_version)]),
+            ),
+            UpdateState::UpToDate {
+                current_version, ..
+            } => (
+                tr(lang, "update.up_to_date"),
+                format!("v{current_version}"),
+                tr(lang, "update.up_to_date").to_owned(),
+            ),
+            UpdateState::ExternallyManaged { origin, .. } => (
+                tr(lang, "update.latest_version"),
+                origin.manager_name().unwrap_or("—").to_owned(),
+                tr(lang, "update.external_hint").to_owned(),
+            ),
+            UpdateState::Error { .. } | UpdateState::Unavailable { .. } => (
+                tr(lang, "update.latest_version"),
+                "—".to_owned(),
+                tr(lang, "update.not_checked").to_owned(),
+            ),
+            UpdateState::Checking => (
+                tr(lang, "update.latest_version"),
+                "…".to_owned(),
+                tr(lang, "update.checking").to_owned(),
+            ),
+            _ => (
+                tr(lang, "update.latest_version"),
+                "—".to_owned(),
+                tr(lang, "update.not_checked").to_owned(),
+            ),
+        };
+    let tile = |label: &str, value: &str, detail: &str, accent: Option<rune::Color>| {
+        col()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .padding(10.0)
+            .gap(2.0)
+            .radius(7.0)
+            .fill(k.c.layer_02)
+            .border(1.0, k.c.border_weak)
+            .child(
+                text(label)
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                text(value)
+                    .font(theme.ty_section)
+                    .color(accent.unwrap_or(k.c.text_base))
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(
+                text(detail)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+    };
+
+    let version_row = row()
+        .key("update-version-tiles")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink()
+        .child(tile(
+            tr(lang, "update.current_version"),
+            &format!("v{current_ver}"),
+            snap.install_origin.method_label(),
+            None,
+        ))
+        .child(tile(
+            latest_title,
+            &latest_value,
+            &latest_detail,
+            Some(if matches!(gui.update_state, UpdateState::Available(_)) {
+                k.c.info.fg
+            } else {
+                k.c.text_base
+            }),
+        ));
+    body_col = body_col.child(version_row);
 
     // Install Origin + Check Schedule Snapshot Metadata (F-17.1, F-17.2)
-    let snap = &gui.update_status;
     let mut meta_strip = row()
         .key("update-status-snapshot-strip")
         .w_full()
@@ -899,7 +1005,6 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         ));
     }
     body_col = body_col.child(meta_strip);
-
     // macOS Code-Signing Anti-Downgrade Notice (F-17.5)
     if let Some(sign_warn) = &snap.signing_warning {
         body_col = body_col.child(
@@ -1044,8 +1149,24 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             theme,
                         ))
                         .child(chip_pill(&size_str, theme))
-                        .child(chip_pill("Ed25519 Minisign + SHA-256", theme)),
+                        .child(chip_pill(tr(lang, "update.verified_badge"), theme)),
                 )
+                .child(kv_row(
+                    tr(lang, "update.asset_label"),
+                    &format!(
+                        "{} ({})",
+                        info.asset_name.as_deref().unwrap_or("—"),
+                        size_str
+                    ),
+                    theme,
+                ))
+                .child(kv_row(
+                    tr(lang, "update.checksum_label"),
+                    info.sha256_url
+                        .as_deref()
+                        .unwrap_or(tr(lang, "update.not_published")),
+                    theme,
+                ))
                 .child(
                     text(tr(lang, "update.release_notes"))
                         .font(theme.ty_overline)
@@ -1366,11 +1487,31 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         }
         UpdateState::Unavailable { reason } => {
             body_col = body_col
-                .child(status_pill(
-                    tr(lang, "update.unavailable"),
-                    theme.k8s.pending,
-                    theme,
-                ))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(
+                            tr(lang, "update.unavailable"),
+                            theme.k8s.pending,
+                            theme,
+                        ))
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "update.retry_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+                                })
+                                .build(k)
+                                .key("update-modal-retry-btn"),
+                        ),
+                )
                 .child(
                     text(reason.clone())
                         .font(k.ty.small)
@@ -1382,7 +1523,31 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
         }
         UpdateState::Error { message } => {
             body_col = body_col
-                .child(status_pill("Update Error", theme.k8s.failed, theme))
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
+                        .center_y()
+                        .child(status_pill(
+                            tr(lang, "update.error_title"),
+                            theme.k8s.failed,
+                            theme,
+                        ))
+                        .child(spacer())
+                        .child(
+                            Button::new(tr(lang, "update.retry_btn"))
+                                .variant(ButtonVariant::Outline)
+                                .control_size(ControlSize::Small)
+                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                    dispatch(s, tx, GuiAction::CheckForUpdates { force: true });
+                                })
+                                .build(k)
+                                .key("update-modal-retry-btn"),
+                        ),
+                )
                 .child(
                     text(message.clone())
                         .font(k.ty.small)

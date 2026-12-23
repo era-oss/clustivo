@@ -4707,7 +4707,7 @@ impl RealCoreBackend {
                 let settings = cfg.update_settings.clone();
                 let keychain = Arc::clone(&self.keychain);
                 let cancel_bg = cancel.clone();
-                let state = tokio::task::spawn_blocking(move || {
+                let checked = tokio::task::spawn_blocking(move || {
                     let proxy_url = resolve_updater_proxy_url(
                         &cfg,
                         "https://api.github.com",
@@ -4722,8 +4722,16 @@ impl RealCoreBackend {
                         &cancel_bg,
                     )
                 })
-                .await
-                .map_err(|e| AppError::internal(format!("update check task join error: {e}")))??;
+                .await;
+                let state = match checked {
+                    Ok(Ok(state)) => state,
+                    Ok(Err(err)) => clustivo_types::UpdateState::Error {
+                        message: err.message,
+                    },
+                    Err(err) => clustivo_types::UpdateState::Error {
+                        message: format!("update check task join error: {err}"),
+                    },
+                };
                 let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
@@ -4779,7 +4787,9 @@ impl RealCoreBackend {
                         self.updater
                             .cancel_active_update(&self.config().update_settings)
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => clustivo_types::UpdateState::Error {
+                        message: err.message,
+                    },
                 };
                 let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
@@ -4880,9 +4890,8 @@ impl RealCoreBackend {
                 tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
                     .await
                     .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
-                let snapshot = self
-                    .updater
-                    .status_snapshot(clustivo_types::UpdateState::Idle);
+                let state = self.updater.cancel_active_update(&next_cfg.update_settings);
+                let snapshot = self.updater.status_snapshot(state);
                 self.replace_in_memory_config(next_cfg);
                 drop(
                     events

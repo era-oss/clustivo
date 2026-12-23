@@ -5231,6 +5231,7 @@ fn apply_action_local_inner(
         GuiAction::CheckForUpdates { force } => {
             gui.update_state = clustivo_types::UpdateState::Checking;
             gui.update_status.state = clustivo_types::UpdateState::Checking;
+            gui.update_progress = None;
             gui.last_periodic_update_check_ms = now_epoch_ms();
             gui.last_periodic_update_check_instant = Some(Instant::now());
             gui.bump_revision();

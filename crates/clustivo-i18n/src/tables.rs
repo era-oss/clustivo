@@ -655,6 +655,91 @@ define_i18n_catalog! {
         "Open Update Details",
         "Mở Chi Tiết Cập Nhật"
     ),
+    UpdateCurrentVersionLabel => (
+        "update.current_version",
+        "Current version",
+        "Phiên bản hiện tại"
+    ),
+    UpdateLatestVersionLabel => (
+        "update.latest_version",
+        "Latest release",
+        "Bản phát hành mới nhất"
+    ),
+    UpdateNotChecked => (
+        "update.not_checked",
+        "Not checked yet",
+        "Chưa kiểm tra"
+    ),
+    UpdateErrorTitle => (
+        "update.error_title",
+        "Update check failed",
+        "Kiểm tra cập nhật thất bại"
+    ),
+    UpdateRetryBtn => (
+        "update.retry_btn",
+        "Retry",
+        "Thử Lại"
+    ),
+    UpdateAssetLabel => (
+        "update.asset_label",
+        "Download asset",
+        "Gói tải xuống"
+    ),
+    UpdateChecksumLabel => (
+        "update.checksum_label",
+        "SHA-256 / Minisign",
+        "SHA-256 / Minisign"
+    ),
+    UpdateNotPublished => (
+        "update.not_published",
+        "Not published",
+        "Chưa có"
+    ),
+    UpdateVerifiedNote => (
+        "update.verified_note",
+        "Every download is verified with Ed25519 Minisign + SHA-256 before install.",
+        "Mọi gói tải xuống đều được xác minh bằng Ed25519 Minisign + SHA-256 trước khi cài."
+    ),
+    UpdateCheckIntervalLabel => (
+        "update.check_interval_label",
+        "Check every {hours}h",
+        "Kiểm tra mỗi {hours} giờ"
+    ),
+    UpdateUpToDateCheckedAt => (
+        "update.up_to_date_checked_at",
+        "Latest version v{ver} checked {age} ago",
+        "Phiên bản mới nhất v{ver} đã kiểm tra {age} trước"
+    ),
+    UpdateInstallProgressTitle => (
+        "update.install_progress_title",
+        "Update progress",
+        "Tiến trình cập nhật"
+    ),
+    UpdateCancelledToast => (
+        "update.cancelled_toast",
+        "Update cancelled",
+        "Đã hủy cập nhật"
+    ),
+    UpdateDownloadingTitle => (
+        "update.downloading_title",
+        "Downloading Clustivo v{ver}",
+        "Đang tải Clustivo v{ver}"
+    ),
+    UpdateStagedTitle => (
+        "update.staged_title",
+        "Clustivo v{ver} is staged and verified",
+        "Clustivo v{ver} đã được xác minh và chuẩn bị"
+    ),
+    UpdateVerifiedBadge => (
+        "update.verified_badge",
+        "Signed & verified",
+        "Đã ký và xác minh"
+    ),
+    UpdateReleaseNotesEmptyHint => (
+        "update.release_notes_empty_hint",
+        "See the GitHub release page for details.",
+        "Xem trang phát hành GitHub để biết chi tiết."
+    ),
 
     // Admission Webhooks & ValidatingAdmissionPolicy Inspector (F-05.8)
     NavWebhooks => ("nav.webhooks", "Admission Webhooks", "Webhook Tiếp Nhận"),

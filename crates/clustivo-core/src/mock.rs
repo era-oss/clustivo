@@ -3346,7 +3346,8 @@ impl CoreBackend for MockCoreBackend {
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.update_settings = settings;
                 }
-                let snapshot = self.mock_update_status_snapshot(clustivo_types::UpdateState::Idle);
+                let snapshot = self
+                    .mock_update_status_snapshot(self.mock_restored_update_state_after_cancel());
                 drop(
                     events
                         .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))

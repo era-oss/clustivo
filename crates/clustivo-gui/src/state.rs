@@ -6985,6 +6985,11 @@ impl GuiState {
                     self.quitting_for_update = false;
                     self.update_restart_confirm_armed = false;
                 }
+                if !matches!(next, clustivo_types::UpdateState::Downloading(_))
+                    && !matches!(next, clustivo_types::UpdateState::Verifying { .. })
+                {
+                    self.update_progress = None;
+                }
                 self.update_state = next.clone();
                 self.update_status.state = next;
             }
@@ -6999,10 +7004,41 @@ impl GuiState {
                     self.quitting_for_update = false;
                     self.update_restart_confirm_armed = false;
                 }
+                if !matches!(snap.state, clustivo_types::UpdateState::Downloading(_))
+                    && !matches!(snap.state, clustivo_types::UpdateState::Verifying { .. })
+                {
+                    self.update_progress = None;
+                }
                 self.update_state = snap.state.clone();
                 self.update_status = snap;
             }
             CoreEvent::UpdateDownloadProgress(progress) => {
+                // The backend streams progress frames without a separate `UpdateStateChanged`
+                // event for each stage; derive the visible transfer state so the banner, modal,
+                // and Settings tab show the live progress bar instead of staying on "Available".
+                let next = match progress.stage {
+                    clustivo_types::UpdateStage::Checking
+                    | clustivo_types::UpdateStage::Downloading => {
+                        clustivo_types::UpdateState::Downloading(progress.clone())
+                    }
+                    clustivo_types::UpdateStage::Verifying
+                    | clustivo_types::UpdateStage::Installing
+                    | clustivo_types::UpdateStage::Finalizing => {
+                        clustivo_types::UpdateState::Verifying {
+                            detail: progress.detail.clone(),
+                        }
+                    }
+                    // Hold the transferring state until the terminal `UpdateStateChanged`
+                    // (`StagedReady`) arrives so the bar can render 100% first.
+                    clustivo_types::UpdateStage::Completed => match &self.update_state {
+                        clustivo_types::UpdateState::StagedReady { .. } => {
+                            self.update_state.clone()
+                        }
+                        _ => clustivo_types::UpdateState::Downloading(progress.clone()),
+                    },
+                };
+                self.update_state = next.clone();
+                self.update_status.state = next;
                 self.update_progress = Some(progress);
             }
             CoreEvent::UpdateReadyToRelaunch {
@@ -7484,6 +7520,22 @@ impl GuiState {
                 if self.quitting_for_update {
                     self.quitting_for_update = false;
                     self.update_restart_confirm_armed = false;
+                }
+                // F-17: A failed update check/download surfaces as `CoreEvent::Error` from the
+                // command slot. Without resetting the transient state, the UI stays stuck on
+                // "Checking…" / "Downloading…" forever with no version shown.
+                if matches!(
+                    self.update_state,
+                    clustivo_types::UpdateState::Checking
+                        | clustivo_types::UpdateState::Downloading(_)
+                        | clustivo_types::UpdateState::Verifying { .. }
+                ) {
+                    let failed = clustivo_types::UpdateState::Error {
+                        message: err.message.clone(),
+                    };
+                    self.update_state = failed.clone();
+                    self.update_status.state = failed;
+                    self.update_progress = None;
                 }
                 // F-06.4 / GUI-07: Scope 409 conflict-merge trigger strictly to a pending `ApplyYaml`
                 // on the currently open Inspector matching the same key, and schedule `FetchResourceFull`
@@ -8841,6 +8893,103 @@ mod tests {
         assert_eq!(state.active_view, ActiveView::Security);
         let _ = state.execute_k9s_command(":ai").expect(":ai");
         assert_eq!(state.active_view, ActiveView::AiPanel);
+    }
+
+    #[test]
+    fn download_progress_frames_drive_visible_transfer_state() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        state.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Available(Box::new(clustivo_types::UpdateReleaseInfo {
+                current_version: "0.1.0".to_owned(),
+                latest_version: "0.2.0".to_owned(),
+                update_available: true,
+                ..Default::default()
+            })),
+        )));
+        state.apply_core_event(CoreEvent::UpdateDownloadProgress(
+            clustivo_types::UpdateProgress {
+                stage: clustivo_types::UpdateStage::Downloading,
+                downloaded_bytes: 5_000_000,
+                total_bytes: Some(20_000_000),
+                detail: "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz".to_owned(),
+            },
+        ));
+        let clustivo_types::UpdateState::Downloading(prog) = &state.update_state else {
+            panic!(
+                "progress frame must switch UI to Downloading, got {:?}",
+                state.update_state
+            );
+        };
+        assert_eq!(prog.downloaded_bytes, 5_000_000);
+        assert!(state.should_show_update_banner());
+        assert!(
+            prog.download_fraction()
+                .is_some_and(|f| (f - 0.25).abs() < 0.01)
+        );
+
+        state.apply_core_event(CoreEvent::UpdateDownloadProgress(
+            clustivo_types::UpdateProgress::stage(
+                clustivo_types::UpdateStage::Verifying,
+                "SHA-256 abc",
+            ),
+        ));
+        assert!(matches!(
+            state.update_state,
+            clustivo_types::UpdateState::Verifying { .. }
+        ));
+
+        // Terminal StagedReady clears the transient progress readout.
+        state.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::StagedReady {
+                target_version: "0.2.0".to_owned(),
+                handoff_path: "/tmp/handoff.json".to_owned(),
+                sha256_verified: "a".repeat(64),
+                restart_required: true,
+            },
+        )));
+        assert!(state.update_progress.is_none());
+    }
+
+    #[test]
+    fn failed_update_command_error_clears_stuck_checking_and_downloading_state() {
+        let mut state = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        // Simulate a check that started but whose command slot errored (offline / HTTP failure).
+        state.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Checking,
+        )));
+        state.apply_core_event(CoreEvent::Error(AppError::internal(
+            "GitHub release check returned HTTP 500",
+        )));
+        match &state.update_state {
+            clustivo_types::UpdateState::Error { message } => {
+                assert!(message.contains("HTTP 500"), "surfaced message: {message}");
+            }
+            other => panic!("expected Error state after failed check, got {other:?}"),
+        }
+
+        // Same for a download that fails mid-flight: progress is cleared and the state becomes
+        // an actionable Error instead of hanging forever on "Downloading…".
+        state.apply_core_event(CoreEvent::UpdateStateChanged(Box::new(
+            clustivo_types::UpdateState::Downloading(clustivo_types::UpdateProgress::stage(
+                clustivo_types::UpdateStage::Downloading,
+                "asset.tar.xz",
+            )),
+        )));
+        state.update_progress = Some(clustivo_types::UpdateProgress::stage(
+            clustivo_types::UpdateStage::Downloading,
+            "asset.tar.xz",
+        ));
+        state.apply_core_event(CoreEvent::Error(AppError::internal(
+            "size mismatch for `asset.tar.xz`: expected 1 bytes, got 2",
+        )));
+        assert!(matches!(
+            state.update_state,
+            clustivo_types::UpdateState::Error { .. }
+        ));
+        assert!(
+            state.update_progress.is_none(),
+            "stale progress must be cleared"
+        );
     }
 
     #[test]

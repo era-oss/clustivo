@@ -81,6 +81,7 @@ fn reject_if_symlink(path: &Path) -> Result<(), AppError> {
     }
 }
 
+#[cfg(unix)]
 fn is_likely_secret_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     lower.contains("secret")
