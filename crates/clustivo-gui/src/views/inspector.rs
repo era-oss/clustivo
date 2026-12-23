@@ -784,6 +784,14 @@ fn meta_kv_mono(label: &str, value: &str, theme: &crate::theme::ClustivoTheme) -
     )
 }
 
+/// UTF-8-safe character-boundary truncation adding `…` when `s` exceeds `max_chars` Unicode scalar values.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => format!("{}…", &s[..byte_idx]),
+        None => s.to_owned(),
+    }
+}
+
 /// Formats an ISO-8601 timestamp (`2026-12-23T08:21:08Z`) into a compact readable UTC stamp.
 fn compact_iso_timestamp(ts: &str) -> String {
     let trimmed = ts.trim();
@@ -1635,10 +1643,15 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
             );
         if triage.cause == PodTriageCause::OomKilled && key.kind.kind == "Pod" {
             let resize_key = key.clone();
+            let write_disabled = gui.is_read_only(Some(&key.cluster_id))
+                || gui
+                    .action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+                    .is_some();
             action_row = action_row.child(
                 Button::new(tr(lang, "resize.btn"))
                     .variant(ButtonVariant::Outline)
                     .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
                     .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                         dispatch(s, tx, GuiAction::OpenPodResizeModal(resize_key.clone()));
                     })
@@ -2730,11 +2743,7 @@ fn render_overview_summary_list<S: GuiHost>(
 
     if !key.uid.0.is_empty() {
         let uid_copy = key.uid.0.clone();
-        let uid_short = if key.uid.0.len() > 14 {
-            format!("UID {}… ⧉", &key.uid.0[..14])
-        } else {
-            format!("UID {} ⧉", key.uid.0)
-        };
+        let uid_short = format!("UID {} ⧉", truncate_chars(&key.uid.0, 14));
         hdr = hdr.child(inline_link_chip(
             &uid_short,
             &format!("Copy UID: {}", key.uid.0),
@@ -3176,11 +3185,7 @@ fn render_overview_summary_list<S: GuiHost>(
                     let val_str = dv.as_str().unwrap_or("");
                     let size_lbl = format_bytes(lang, val_str.len() as u64);
                     let snippet = val_str.lines().next().unwrap_or("");
-                    let compact_snip = if snippet.len() > 42 {
-                        format!("{}…", &snippet[..42])
-                    } else {
-                        snippet.to_owned()
-                    };
+                    let compact_snip = truncate_chars(snippet, 42);
                     keys_col = keys_col.child(
                         row()
                             .w_full()
@@ -3315,13 +3320,7 @@ fn render_overview_summary_list<S: GuiHost>(
 
 fn format_compact_scalar(v: &serde_json::Value) -> Option<String> {
     match v {
-        serde_json::Value::String(s) if !s.is_empty() => {
-            if s.len() > 64 {
-                Some(format!("{}…", &s[..64]))
-            } else {
-                Some(s.clone())
-            }
-        }
+        serde_json::Value::String(s) if !s.is_empty() => Some(truncate_chars(s, 64)),
         serde_json::Value::Number(n) => Some(n.to_string()),
         serde_json::Value::Bool(b) => Some(b.to_string()),
         _ => None,
@@ -4026,11 +4025,7 @@ fn parse_container_spec_entry(
                 .filter_map(|e| {
                     let ename = e.get("name")?.as_str()?.to_owned();
                     if let Some(val) = e.get("value").and_then(serde_json::Value::as_str) {
-                        let clipped = if val.len() > 48 {
-                            format!("{}…", &val[..48])
-                        } else {
-                            val.to_owned()
-                        };
+                        let clipped = truncate_chars(val, 48);
                         Some(ContainerEnvVar {
                             name: ename,
                             value_display: clipped,
@@ -5399,11 +5394,7 @@ fn render_labels_and_annotations_section<S: GuiHost>(
                     .color(k.c.text_faint),
             );
             for (ak, av) in annotations.iter().take(12) {
-                let compact_val = if av.len() > 80 {
-                    format!("{}…", &av[..80])
-                } else {
-                    av.clone()
-                };
+                let compact_val = truncate_chars(av, 80);
                 ann_col = ann_col.child(kv_row(ak, &compact_val, theme));
             }
             body = body.child(ann_col);
@@ -10598,5 +10589,41 @@ mod tests {
         assert_eq!(format_duration_ms_compact(420), "420 ms");
         assert_eq!(format_duration_ms_compact(8_940), "8.94 s");
         assert_eq!(format_duration_ms_compact(14_280), "14.3 s");
+    }
+
+    #[test]
+    fn utf8_multibyte_truncation_never_panics_across_inspector_display_paths() {
+        // Vietnamese diacritics + CJK + 4-byte emoji crossing byte boundaries 14, 42, 48, 64, 80.
+        let vi_uid = "định-danh-tài-nguyên-tiếng-việt-🚀";
+        assert_eq!(truncate_chars(vi_uid, 14).chars().count(), 15);
+        assert!(truncate_chars(vi_uid, 14).ends_with('…'));
+
+        let vi_long = "Cấu hình ứng dụng thanh toán sản phẩm — Tiếng Việt 日本語 🚀🔥 — độ dài vượt quá mọi giới hạn hiển thị 42, 48, 64 và 80 ký tự.";
+        for limit in [14, 42, 48, 64, 80] {
+            let clipped = truncate_chars(vi_long, limit);
+            assert!(clipped.ends_with('…'));
+            assert_eq!(clipped.chars().count(), limit + 1);
+        }
+        assert_eq!(truncate_chars("ngắn gọn 🚀", 42), "ngắn gọn 🚀");
+
+        // Verify `format_compact_scalar` and container `env` extraction on multi-byte UTF-8 values.
+        let scalar = format_compact_scalar(&serde_json::Value::String(vi_long.to_owned()))
+            .expect("scalar truncated cleanly");
+        assert_eq!(scalar.chars().count(), 65);
+        assert!(scalar.ends_with('…'));
+
+        let pod_raw = serde_json::json!({
+            "spec": {
+                "containers": [{
+                    "name": "vn-app",
+                    "image": "ghcr.io/acme/vn:1",
+                    "env": [{ "name": "GREETING", "value": vi_long }]
+                }]
+            }
+        });
+        let details = extract_pod_container_details(Some(&pod_raw));
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].env_vars[0].value_display.chars().count(), 49);
+        assert!(details[0].env_vars[0].value_display.ends_with('…'));
     }
 }
