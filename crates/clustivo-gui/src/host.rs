@@ -1543,8 +1543,11 @@ fn apply_action_local_inner(
                 let strip = gui.inspector.strip_managed_fields;
                 let is_secret = key.kind.kind == "Secret" || tab == InspectorTab::Secrets;
                 let is_pod = key.kind.kind == "Pod";
+                let is_node = key.kind.kind == "Node";
                 let tls_cid = key.cluster_id.clone();
                 let tls_ns = key.namespace.clone();
+                let node_stats_cid = key.cluster_id.clone();
+                let node_stats_name = key.name.clone();
                 gui.open_inspector_local(key.clone(), tab);
                 cmds.push((
                     TaskSlot::ResourceInspect,
@@ -1566,6 +1569,16 @@ fn apply_action_local_inner(
                         TaskSlot::PodStartupWaterfall,
                         SpawnPolicy::ReplacePrevious,
                         CoreCommand::ComputePodStartupWaterfall { key },
+                    ));
+                }
+                if is_node {
+                    cmds.push((
+                        TaskSlot::KubeletStats,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::FetchKubeletNodeStats {
+                            cluster_id: node_stats_cid,
+                            node_name: node_stats_name,
+                        },
                     ));
                 }
                 if is_secret {

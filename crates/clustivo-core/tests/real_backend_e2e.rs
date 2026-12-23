@@ -2591,3 +2591,100 @@ async fn real_backend_e2e_promql_instant_range_queries_and_promql_toml_snippet_p
 
     server.shutdown();
 }
+
+#[tokio::test]
+async fn fetch_kubelet_node_stats_403_falls_back_gracefully_to_ephemeral_storage() {
+    let (_tmp, server, backend, cid) =
+        setup_backend_with_fakekube("rbac-node-disk-ctx", false, ClusterEnvironment::Development)
+            .await;
+
+    let (tx, mut rx) = mpsc::channel(64);
+    backend
+        .execute(
+            CoreCommand::ConnectCluster {
+                cluster_id: cid.clone(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut connected = false;
+    while let Ok(ev) = rx.try_recv() {
+        if matches!(
+            ev,
+            CoreEvent::ClusterStateChanged {
+                state: ClusterConnectionState::Connected,
+                ..
+            }
+        ) {
+            connected = true;
+        }
+    }
+    assert!(connected, "cluster must connect cleanly");
+
+    // Deny kubelet nodes/proxy/stats/summary with RBAC 403 Forbidden.
+    server.set_path_status_override("/api/v1/nodes/worker-1/proxy/stats/summary", Some(403));
+
+    let (tx, mut rx) = mpsc::channel(16);
+    let res = backend
+        .execute(
+            CoreCommand::FetchKubeletNodeStats {
+                cluster_id: cid.clone(),
+                node_name: "worker-1".to_owned(),
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(
+        res.is_ok(),
+        "403 on kubelet stats/summary must gracefully succeed without error spam: {res:?}"
+    );
+    let Some(CoreEvent::KubeletNodeStatsReady(stats)) = rx.recv().await else {
+        panic!("expected graceful fallback KubeletNodeStatsReady on 403");
+    };
+    assert_eq!(stats.node_name, "worker-1");
+    assert_eq!(stats.fs_used_bytes, 0);
+    assert_eq!(stats.fs_capacity_bytes, 0);
+    assert!(
+        stats
+            .stats_unavailable_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("RBAC")),
+        "expected RBAC reason, got {:?}",
+        stats.stats_unavailable_reason
+    );
+
+    let node_json = json!({
+        "status": {
+            "capacity": { "ephemeral-storage": "100Gi" },
+            "allocatable": { "ephemeral-storage": "92Gi" }
+        }
+    });
+    let disk = clustivo_types::resolve_node_disk_summary(Some(&node_json), Some(&stats))
+        .expect("ephemeral-storage baseline must resolve on 403 fallback");
+    assert!(!disk.from_kubelet_stats);
+    assert_eq!(disk.used_bytes, None);
+    assert_eq!(disk.total_bytes, Some(92 * 1024 * 1024 * 1024));
+
+    // PollMetrics must also succeed with MetricsUpdated first even when stats/summary returns 403.
+    let (tx, mut rx) = mpsc::channel(16);
+    backend
+        .execute(
+            CoreCommand::PollMetrics {
+                cluster_id: cid,
+                namespace: None,
+            },
+            tx,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        rx.recv().await,
+        Some(CoreEvent::MetricsUpdated { .. })
+    ));
+
+    server.shutdown();
+}

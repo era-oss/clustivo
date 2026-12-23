@@ -371,7 +371,7 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             },
             CoreCommand::FetchKubeletNodeStats {
                 cluster_id: prod.clone(),
-                node_name: "prod-node-1".to_owned(),
+                node_name: "ip-10-0-12-41.ec2.internal".to_owned(),
             },
             CoreCommand::RunUpgradeReadinessScan {
                 cluster_id: prod.clone(),

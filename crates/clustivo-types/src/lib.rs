@@ -110,9 +110,10 @@ pub use logs::{
 pub use metrics::{
     CapacityRow, CapacityRowLevel, ControlPlaneComponent, ControlPlaneComponentStatus,
     ControlPlaneHealth, ControlPlaneProbeState, KubeletNodeStats, KubeletVolumeStat, MetricPoint,
-    MetricUnit, MetricsSeries, MetricsSourceKind, OpenCostAllocation, PromQlQueryKind,
-    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PvcDiskUsageRow,
-    RightsizingKind, RightsizingRecommendation, SavedPromQlSnippet,
+    MetricUnit, MetricsSeries, MetricsSourceKind, NodeDiskSummary, OpenCostAllocation,
+    PromQlQueryKind, PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState,
+    PvcDiskUsageRow, RightsizingKind, RightsizingRecommendation, SavedPromQlSnippet,
+    parse_node_ephemeral_storage, resolve_node_disk_summary,
 };
 pub use ops::{
     AppProject, AppProjectSelector, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotDiffEntry,

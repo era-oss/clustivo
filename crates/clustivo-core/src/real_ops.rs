@@ -61,15 +61,15 @@ use clustivo_types::{
     DrainReport, EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig, GitOpsPrRequest,
     GitOpsTool, GlobalSearchQuery, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry,
     HelmUpgradeSpec, HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding,
-    LocalClusterActionKind, LocalClusterActionSpec, LocalClusterProvider, LocalManifestSourceKind,
-    LogChunk, LogStreamId, LogStreamSpec, LogTarget, MetricUnit, NodeTaintLabelPatch, ObjectKey,
-    OrphanDeleteResult, PodContainerResizeSpec, PortForwardId, PortForwardSpec, PromQlQuerySpec,
-    PrometheusAuthKind, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
-    SweepAllFilter, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
-    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
-    TerminalSize, TrafficInterceptSpec, WasmExtensionInstallSpec, WasmHostDispatchRequest,
-    WebServerConfig,
+    KubeletNodeStats, LocalClusterActionKind, LocalClusterActionSpec, LocalClusterProvider,
+    LocalManifestSourceKind, LogChunk, LogStreamId, LogStreamSpec, LogTarget, MetricUnit,
+    NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult, PodContainerResizeSpec, PortForwardId,
+    PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind, RedactedSecret, ResourceCategory,
+    ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource,
+    SavedPromQlSnippet, SecretPatchEntry, SweepAllFilter, SyncConflictResolution,
+    TeamSyncBackendKind, TeamSyncConfig, TeamSyncStatusReport, TemplatePreviewReport,
+    TemplatePreviewRequest, TerminalSessionId, TerminalSize, TrafficInterceptSpec,
+    WasmExtensionInstallSpec, WasmHostDispatchRequest, WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -1443,10 +1443,52 @@ impl RealCoreBackend {
         node_name: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let mut stats = self
+        // Ensure cluster session exists (surfaces genuine unknown/disconnected cluster errors).
+        let _ = self.pool.session(&cluster_id)?;
+
+        let mut stats = match self
             .pool
             .fetch_kubelet_node_stats(&cluster_id, &node_name)
-            .await?;
+            .await
+        {
+            Ok(stats) => stats,
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::Forbidden
+                        | ErrorKind::NotFound
+                        | ErrorKind::Network
+                        | ErrorKind::Unsupported
+                        | ErrorKind::Auth
+                ) =>
+            {
+                let reason = match err.kind {
+                    ErrorKind::Forbidden => "RBAC denied (nodes/proxy GET)".to_owned(),
+                    ErrorKind::NotFound => "Kubelet stats endpoint unavailable".to_owned(),
+                    _ => "Kubelet stats proxy unavailable".to_owned(),
+                };
+                tracing::debug!(
+                    cluster = %cluster_id,
+                    node = %node_name,
+                    kind = ?err.kind,
+                    "kubelet stats/summary unavailable; falling back to Node ephemeral-storage"
+                );
+                let fallback = KubeletNodeStats {
+                    cluster_id,
+                    node_name,
+                    stats_unavailable_reason: Some(reason),
+                    collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                    ..KubeletNodeStats::default()
+                };
+                drop(
+                    events
+                        .send(CoreEvent::KubeletNodeStatsReady(fallback))
+                        .await,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
 
         let snap = self.snapshot_or_empty(&cluster_id);
         let mut extra_series = Vec::new();

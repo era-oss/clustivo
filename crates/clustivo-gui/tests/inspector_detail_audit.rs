@@ -681,3 +681,182 @@ fn node_overview_renders_healthy_conditions_above_not_met_conditions() {
         );
     });
 }
+
+#[test]
+fn node_overview_disk_kpi_and_storage_card_live_and_fallback_layout() {
+    run_on_large_stack(|| {
+        // 1. Live kubelet stats/summary in SideDrawer (1280x800 + narrow 960x620) & WideModal
+        for (presentation, viewport, shot_name) in [
+            (
+                InspectorPresentationMode::SideDrawer,
+                (1280.0_f32, 800.0_f32),
+                Some("node_disk_sidedrawer_dark.png"),
+            ),
+            (
+                InspectorPresentationMode::SideDrawer,
+                (960.0_f32, 620.0_f32),
+                None,
+            ),
+            (
+                InspectorPresentationMode::WideModal,
+                (1280.0_f32, 800.0_f32),
+                Some("node_disk_widemodal_dark.png"),
+            ),
+        ] {
+            let mut state = build_mock_preview_state("workloads");
+            state.config.theme = ThemeKind::Adaptive;
+            state.active_view = ActiveView::Workloads;
+            state.active_kind = ResourceKindRef::node();
+
+            let cid = state.active_cluster.clone().expect("active cluster");
+            let node_canonical = ResourceKindRef::node().canonical_key();
+            let node_rec = state
+                .clusters
+                .get(&cid)
+                .and_then(|cs| cs.resources_by_kind.get(&node_canonical))
+                .and_then(|v| v.first())
+                .cloned()
+                .expect("seeded node");
+
+            state.open_inspector_local(node_rec.key.clone(), InspectorTab::Overview);
+            state.inspector.presentation = presentation;
+            state
+                .widgets
+                .inspector_pane
+                .set_open(presentation == InspectorPresentationMode::SideDrawer);
+            state.inspector.raw_json = node_rec.summary_json.clone();
+            state.reference_now_ms = Some(PREVIEW_NOW_MS);
+
+            let mut rt = Runtime::new(state, view_gui, viewport, Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            assert_keys_within_viewport(
+                &rt,
+                viewport,
+                &[
+                    "clustivo-root",
+                    "inspector-kpi-strip",
+                    "inspector-node-disk-kpi",
+                ],
+                &format!("node-disk-live-{presentation:?}-{viewport:?}"),
+            );
+            // Storage card lives inside the vertical scroll body: verify mounted & zero horizontal overflow.
+            let elems = rt.elements();
+            for skey in [
+                "inspector-node-storage-card",
+                "inspector-node-disk-refresh-btn",
+            ] {
+                let el = elems
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some(skey))
+                    .unwrap_or_else(|| panic!("expected `{skey}` mounted"));
+                let [x, _y, w, h] = el.rect;
+                assert!(
+                    w > 0.0 && h > 0.0,
+                    "`{skey}` has degenerate rect {:?}",
+                    el.rect
+                );
+                assert!(
+                    x >= -2.0 && (x + w) <= viewport.0 + 2.0,
+                    "`{skey}` overflows horizontal viewport {viewport:?}: rect={:?}",
+                    el.rect
+                );
+            }
+
+            if let Some(file) = shot_name {
+                maybe_save_shot(&mut rt, "CLUSTIVO_INSPECTOR_SHOT_PREFIX", file);
+            }
+        }
+
+        // 1b. Node list table with Disk column (SideDrawer closed so CPU/Mem/Disk bars are visible)
+        let mut table_state = build_mock_preview_state("workloads");
+        table_state.config.theme = ThemeKind::Adaptive;
+        table_state.active_view = ActiveView::Workloads;
+        table_state.active_kind = ResourceKindRef::node();
+        table_state.inspector.open = false;
+        table_state.widgets.inspector_pane.set_open(false);
+        table_state.reference_now_ms = Some(PREVIEW_NOW_MS);
+        let mut rt_tbl = Runtime::new(table_state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt_tbl.frame(0.0);
+        rt_tbl.settle_all();
+        rt_tbl.frame(0.0);
+        assert_keys_within_viewport(
+            &rt_tbl,
+            (1280.0, 800.0),
+            &["clustivo-root"],
+            "node-table-disk",
+        );
+        maybe_save_shot(
+            &mut rt_tbl,
+            "CLUSTIVO_INSPECTOR_SHOT_PREFIX",
+            "node_table_disk_dark.png",
+        );
+
+        // 2. RBAC 403 / unavailable kubelet stats fallback to ephemeral-storage baseline
+        let mut fallback_state = build_mock_preview_state("workloads");
+        fallback_state.config.theme = ThemeKind::Adaptive;
+        fallback_state.active_view = ActiveView::Workloads;
+        fallback_state.active_kind = ResourceKindRef::node();
+
+        let cid = fallback_state
+            .active_cluster
+            .clone()
+            .expect("active cluster");
+        let node_canonical = ResourceKindRef::node().canonical_key();
+        let node_rec = fallback_state
+            .clusters
+            .get(&cid)
+            .and_then(|cs| cs.resources_by_kind.get(&node_canonical))
+            .and_then(|v| v.first())
+            .cloned()
+            .expect("seeded node");
+
+        if let Some(cs) = fallback_state.clusters.get_mut(&cid) {
+            cs.kubelet_stats
+                .retain(|s| s.node_name != node_rec.key.name);
+            cs.kubelet_stats.push(clustivo_types::KubeletNodeStats {
+                cluster_id: cid.clone(),
+                node_name: node_rec.key.name.clone(),
+                stats_unavailable_reason: Some("RBAC denied (nodes/proxy GET)".to_owned()),
+                collected_at_epoch_ms: PREVIEW_NOW_MS,
+                ..clustivo_types::KubeletNodeStats::default()
+            });
+        }
+
+        fallback_state.open_inspector_local(node_rec.key.clone(), InspectorTab::Overview);
+        fallback_state.inspector.presentation = InspectorPresentationMode::SideDrawer;
+        fallback_state.widgets.inspector_pane.set_open(true);
+        fallback_state.inspector.raw_json = node_rec.summary_json.clone();
+        fallback_state.reference_now_ms = Some(PREVIEW_NOW_MS);
+
+        let mut rt_fb = Runtime::new(
+            fallback_state,
+            view_gui,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt_fb.frame(0.0);
+        rt_fb.settle_all();
+        rt_fb.frame(0.0);
+
+        assert_keys_within_viewport(
+            &rt_fb,
+            (1280.0, 800.0),
+            &[
+                "clustivo-root",
+                "inspector-kpi-strip",
+                "inspector-node-disk-kpi",
+                "inspector-node-storage-card",
+                "inspector-node-disk-refresh-btn",
+            ],
+            "node-disk-fallback-403",
+        );
+        maybe_save_shot(
+            &mut rt_fb,
+            "CLUSTIVO_INSPECTOR_SHOT_PREFIX",
+            "node_disk_fallback_dark.png",
+        );
+    });
+}

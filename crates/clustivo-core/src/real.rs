@@ -3086,15 +3086,82 @@ impl RealCoreBackend {
 
         let series = self.merge_and_store_metrics(&cluster_id, series);
         // Hydrate PodMetrics & NodeMetrics onto cached `snapshot.resources_by_kind` (`T3-17`).
+        let mut cached_nodes: Vec<String> = Vec::new();
         let shard = self.snapshot_shard(&cluster_id);
         if let Ok(mut entry) = shard.write() {
             hydrate_metrics_onto_snapshot(&mut entry.snapshot, &series);
+            cached_nodes = entry
+                .snapshot
+                .resources_by_kind
+                .iter()
+                .filter(|(k, _)| k.ends_with("/Node"))
+                .flat_map(|(_, rows)| rows.iter())
+                .map(|r| r.key.name.clone())
+                .take(32)
+                .collect();
         }
         drop(
             events
-                .send(CoreEvent::MetricsUpdated { cluster_id, series })
+                .send(CoreEvent::MetricsUpdated {
+                    cluster_id: cluster_id.clone(),
+                    series,
+                })
                 .await,
         );
+
+        // Best-effort read-only scrape of kubelet `/stats/summary` for cached Nodes so the Node
+        // table & Inspector show live disk usage. Short-circuits on RBAC 403 with zero ERROR spam.
+        if !cached_nodes.is_empty() && self.pool.session(&cluster_id).is_ok() {
+            let mut rbac_denied = false;
+            for node_name in cached_nodes {
+                if rbac_denied {
+                    let fallback = clustivo_types::KubeletNodeStats {
+                        cluster_id: cluster_id.clone(),
+                        node_name,
+                        stats_unavailable_reason: Some("RBAC denied (nodes/proxy GET)".to_owned()),
+                        collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                        ..clustivo_types::KubeletNodeStats::default()
+                    };
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(fallback)));
+                    continue;
+                }
+                match self
+                    .pool
+                    .fetch_kubelet_node_stats(&cluster_id, &node_name)
+                    .await
+                {
+                    Ok(stats) => {
+                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(stats)));
+                    }
+                    Err(err) if err.kind == clustivo_types::ErrorKind::Forbidden => {
+                        rbac_denied = true;
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            node = %node_name,
+                            "kubelet stats/summary denied (403); falling back to ephemeral-storage"
+                        );
+                        let fallback = clustivo_types::KubeletNodeStats {
+                            cluster_id: cluster_id.clone(),
+                            node_name,
+                            stats_unavailable_reason: Some(
+                                "RBAC denied (nodes/proxy GET)".to_owned(),
+                            ),
+                            collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                            ..clustivo_types::KubeletNodeStats::default()
+                        };
+                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(fallback)));
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            node = %node_name,
+                            kind = ?err.kind,
+                            "kubelet stats/summary unavailable during metrics poll"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
