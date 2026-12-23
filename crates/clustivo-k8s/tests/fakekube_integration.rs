@@ -446,6 +446,8 @@ async fn streaming_logs_single_and_workload_multi_pod_with_timestamps_and_previo
         max_concurrent_streams: 20,
         include_init_containers: false,
         watch_rollout: true,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
     pool.stream_logs(spec, tx, CancellationToken::new())
         .await
@@ -479,6 +481,8 @@ async fn streaming_logs_single_and_workload_multi_pod_with_timestamps_and_previo
         max_concurrent_streams: 20,
         include_init_containers: false,
         watch_rollout: true,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
     pool.stream_logs(prev_spec, prev_tx, CancellationToken::new())
         .await
@@ -967,6 +971,7 @@ async fn exec_plugin_device_code_sso_parser_captures_live_stderr_on_timeout() {
             "echo 'To sign in, use a web browser to open the page https://microsoft.com/devicelogin and enter the code ZXCV12345 to authenticate.' >&2; sleep 30".to_owned(),
         ],
         exec_env: BTreeMap::new(),
+        tls_server_name: None,
     };
 
     let err = probe_exec_plugin(&ctx, Duration::from_millis(350))
@@ -1024,6 +1029,8 @@ async fn rollout_watching_multi_pod_logs_auto_attaches_and_detaches_pods() {
         max_concurrent_streams: 20,
         include_init_containers: false,
         watch_rollout: true,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
 
     let stream_task = tokio::spawn({

@@ -174,6 +174,91 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .build(k)
         .key("table-operators-btn");
 
+    let wide_btn = Button::new(if gui.table_wide_mode {
+        format!("{} ●", tr(lang, "views.wide_mode"))
+    } else {
+        tr(lang, "views.wide_mode").to_owned()
+    })
+    .variant(if gui.table_wide_mode {
+        ButtonVariant::Submit
+    } else {
+        ButtonVariant::Ghost
+    })
+    .control_size(ControlSize::Small)
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::ToggleTableWideMode);
+    })
+    .build(k)
+    .key("table-wide-mode-btn");
+
+    let export_ns = gui.selected_single_namespace();
+    let export_gitops_btn = Button::new(tr(lang, "slice.export_action"))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::ExportSlicedGitOpsDirectory {
+                    namespace: export_ns.clone(),
+                    output_dir: "clustivo-gitops-export".to_owned(),
+                },
+            );
+        })
+        .build(k)
+        .key("table-export-gitops-btn");
+
+    let active_gvk_api_key = format!("{}/{}", gui.active_kind.api_version(), gui.active_kind.kind);
+    let has_custom_view_cols = gui.custom_views.iter().any(|v| {
+        !v.columns.is_empty()
+            && (v.gvk_key == gui.active_kind.kind || v.gvk_key == active_gvk_api_key)
+    });
+
+    let is_live_workload = matches!(gui.active_kind.kind.as_str(), "Pod" | "Deployment");
+    let newest_active =
+        gui.sort_column == "age" && gui.sort_dir == crate::state::TableSortDir::Descending;
+    let live_newest_btn = is_live_workload.then(|| {
+        Button::new(if newest_active {
+            "Live: Newest (ON)"
+        } else {
+            "Live: Newest"
+        })
+        .variant(if newest_active {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Outline
+        })
+        .control_size(ControlSize::Small)
+        .help(
+            "Keep newest Pods/Deployments at the top without stealing scroll when you scroll down",
+        )
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            let currently_newest = s.gui().sort_column == "age"
+                && s.gui().sort_dir == crate::state::TableSortDir::Descending;
+            if currently_newest {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetSort {
+                        column: "name".to_owned(),
+                        dir: crate::state::TableSortDir::Ascending,
+                    },
+                );
+            } else {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::SetSort {
+                        column: "age".to_owned(),
+                        dir: crate::state::TableSortDir::Descending,
+                    },
+                );
+            }
+        })
+        .build(k)
+        .key("table-live-newest-btn")
+    });
+
     let mut filter_bar = row()
         .key("resource-filter-bar")
         .w_full()
@@ -192,8 +277,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .child(jsonpath_btn)
         .child(webhooks_btn)
         .child(operators_btn)
+        .child(wide_btn)
+        .child(export_gitops_btn)
         .child(autofit_btn)
         .child(error_zoom_btn);
+
+    if let Some(btn) = live_newest_btn {
+        filter_bar = filter_bar.child(btn);
+    }
+
+    if has_custom_view_cols {
+        filter_bar = filter_bar.child(chip_pill("Custom Views", theme));
+    }
 
     if !gui.persisted_column_widths.is_empty() {
         filter_bar = filter_bar.child(
@@ -244,6 +339,38 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .min_h(0.0)
         .gap(0.0)
         .child(filter_bar);
+
+    if let Some(slice_res) = gui
+        .active_cluster_state()
+        .and_then(|c| c.last_slice_export.as_ref())
+    {
+        container = container.child(
+            row()
+                .key("table-last-slice-export-bar")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(5.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .fill(k.c.info.bg)
+                .border(1.0, k.c.info.border)
+                .child(status_pill("GitOps Export", k.c.info, theme))
+                .child(
+                    text(format!(
+                        "{} files written ({} skipped) -> {}",
+                        slice_res.files_written, slice_res.documents_skipped, slice_res.output_dir
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+                ),
+        );
+    }
 
     // Admission Webhooks & ValidatingAdmissionPolicy Audit Banner & Rows (`F-05.8`)
     if let Some(webhooks_el) = render_webhooks_audit_strip(ctx) {

@@ -3836,6 +3836,26 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::ExternalSecretForceRefresh { .. }) => {
                 self.execute_lens_2026_command(other, events).await
             }
+            other @ (CoreCommand::BuildImageInventory { .. }
+            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+            | CoreCommand::RunComplianceScorecard { .. }
+            | CoreCommand::AnalyzeStrandedCapacity { .. }
+            | CoreCommand::VeleroTriggerBackup { .. }
+            | CoreCommand::FlaggerCanaryAction { .. }
+            | CoreCommand::LoadCustomViews
+            | CoreCommand::SaveCustomViews { .. }
+            | CoreCommand::TailContainerFile { .. }
+            | CoreCommand::DownloadContainerTarArchive { .. }
+            | CoreCommand::UploadContainerFile { .. }
+            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
+            | CoreCommand::ListCustomThemes
+            | CoreCommand::SaveCustomTheme(_)
+            | CoreCommand::InspectAiWorkloads { .. }
+            | CoreCommand::GenerateAutoFixPatch { .. }
+            | CoreCommand::InspectVClusterLineage { .. }
+            | CoreCommand::TestDesktopNotification { .. }) => {
+                self.execute_v020_command(other, events).await
+            }
         }
     }
 

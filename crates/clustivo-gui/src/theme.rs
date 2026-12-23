@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use clustivo_types::{HealthLevel, ThemeKind};
+use clustivo_types::{CustomThemeSpec, HealthLevel, ThemeKind};
 use rune::{Color, ColorScheme, Family, Shadow, TextStyle};
 use rune_kit::{Kit, PaletteFocus, PaletteSeed, StateColors};
 
@@ -15,8 +15,10 @@ use crate::state::{FONT_SCALE_DEFAULT, clamp_font_scale};
 pub struct K8sStatusPalette {
     /// `Running` / `Ready` / `Active` / `Bound` / `Succeeded` (green).
     pub running: StateColors,
-    /// `Pending` / `ContainerCreating` / `Progressing` / `Rebinding` (amber).
+    /// `Pending` / `Progressing` / `Rebinding` (amber).
     pub pending: StateColors,
+    /// `ContainerCreating` / `PodInitializing` / `Init:` (distinct sky-cyan).
+    pub creating: StateColors,
     /// `CrashLoopBackOff` / `OOMKilled` / `ImagePullBackOff` / `Failed` / `Error` (red).
     pub failed: StateColors,
     /// `Terminating` / `Evicted` / `Completed` (purple).
@@ -59,6 +61,38 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
         b: rune::theme::srgb_decode(b as f32 / 255.0),
         a: 1.0,
     }
+}
+
+/// Parses a `#RRGGBB` or `RRGGBB` hex string safely into a linear-space Rune [`Color`].
+#[must_use]
+pub fn parse_hex_rgb(hex: &str) -> Option<Color> {
+    let raw = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if raw.len() != 6 || !raw.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&raw[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&raw[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&raw[4..6], 16).ok()?;
+    Some(rgb(r, g, b))
+}
+
+fn ensure_contrast(fg: Color, bg: Color, min_ratio: f32) -> Color {
+    if contrast_ratio(fg, bg) >= min_ratio {
+        return fg;
+    }
+    let target = if relative_luminance(bg) < 0.35 {
+        rgb(255, 255, 255)
+    } else {
+        rgb(15, 20, 30)
+    };
+    for step in 1..=10 {
+        let t = (step as f32) * 0.1;
+        let candidate = fg.mix(target, t);
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            return candidate;
+        }
+    }
+    target
 }
 
 fn state_role(bg: Color, fg: Color, high_contrast: bool, dark: bool) -> StateColors {
@@ -137,6 +171,107 @@ impl ClustivoTheme {
 
     #[must_use]
     pub fn resolve_with_font_scale(kind: ThemeKind, system_dark: bool, font_scale: f32) -> Self {
+        Self::resolve_with_overrides(kind, system_dark, font_scale, None, None)
+    }
+
+    /// Resolves a theme with optional `F-21.8` custom accent hex and community theme pack.
+    /// Contrast guardrails preserve WCAG AA (`>= 4.5:1`) or AAA (`>= 7.0:1` for `HighContrast`).
+    #[must_use]
+    pub fn resolve_with_overrides(
+        kind: ThemeKind,
+        system_dark: bool,
+        font_scale: f32,
+        custom_accent_hex: Option<&str>,
+        custom_theme: Option<&CustomThemeSpec>,
+    ) -> Self {
+        let mut theme = Self::resolve_base(kind, system_dark, font_scale);
+        if kind == ThemeKind::HighContrast {
+            return theme;
+        }
+        let min_ratio = 4.5;
+        if let Some(pack) = custom_theme {
+            if let Some(bg) = parse_hex_rgb(&pack.bg_canvas) {
+                theme.kit.c.page = bg;
+                theme.kit.c.bg_base = bg;
+                theme.kit.c.bg_deep = bg.mix(Color::BLACK, if pack.is_dark { 0.3 } else { 0.05 });
+            }
+            if let Some(surf) = parse_hex_rgb(&pack.bg_surface) {
+                theme.kit.c.layer_01 = surf;
+                theme.kit.c.surface_weak = surf;
+                theme.kit.c.surface_raised = surf;
+                theme.kit.c.surface_raised_base = surf;
+                theme.surface_glass = surf.alpha(if pack.is_dark { 0.92 } else { 0.95 });
+            }
+            if let Some(elev) = parse_hex_rgb(&pack.bg_elevated) {
+                theme.kit.c.layer_02 = elev;
+                theme.kit.c.surface_base = elev;
+                theme.kit.c.bg_button_neutral = elev;
+                theme.kit.c.layer_03 = elev.mix(
+                    if pack.is_dark {
+                        Color::WHITE
+                    } else {
+                        Color::BLACK
+                    },
+                    0.06,
+                );
+                theme.kit.c.layer_04 = elev.mix(
+                    if pack.is_dark {
+                        Color::WHITE
+                    } else {
+                        Color::BLACK
+                    },
+                    0.12,
+                );
+            }
+            if let Some(border) = parse_hex_rgb(&pack.border_base) {
+                theme.kit.c.border_base = border;
+                theme.kit.c.std_border = border;
+                theme.kit.c.border_weak = border.mix(theme.kit.c.bg_base, 0.35);
+            }
+            if let Some(fg) = parse_hex_rgb(&pack.text_primary) {
+                let safe_fg = ensure_contrast(fg, theme.kit.c.bg_base, min_ratio);
+                theme.kit.c.text_base = safe_fg;
+                theme.kit.c.text_strong = safe_fg;
+            }
+            if let Some(muted) = parse_hex_rgb(&pack.text_muted) {
+                let safe_muted = ensure_contrast(muted, theme.kit.c.bg_base, min_ratio);
+                theme.kit.c.text_muted = safe_muted;
+                theme.kit.c.text_weak = safe_muted;
+            }
+            if let Some(ok) = pack.ok_hex.as_deref().and_then(parse_hex_rgb) {
+                let safe = ensure_contrast(ok, theme.kit.c.bg_base, min_ratio);
+                theme.k8s.running = state_role(theme.kit.c.bg_base, safe, false, pack.is_dark);
+                theme.kit.c.success = theme.k8s.running;
+            }
+            if let Some(warn) = pack.warn_hex.as_deref().and_then(parse_hex_rgb) {
+                let safe = ensure_contrast(warn, theme.kit.c.bg_base, min_ratio);
+                theme.k8s.pending = state_role(theme.kit.c.bg_base, safe, false, pack.is_dark);
+                theme.k8s.read_only = theme.k8s.pending;
+                theme.kit.c.warning = theme.k8s.pending;
+            }
+            if let Some(err) = pack.err_hex.as_deref().and_then(parse_hex_rgb) {
+                let safe = ensure_contrast(err, theme.kit.c.bg_base, min_ratio);
+                theme.k8s.failed = state_role(theme.kit.c.bg_base, safe, false, pack.is_dark);
+                theme.kit.c.danger = theme.k8s.failed;
+            }
+            if let Some(acc) = parse_hex_rgb(&pack.accent_hex) {
+                let safe_acc = ensure_contrast(acc, theme.kit.c.bg_base, min_ratio);
+                theme.kit.c.text_accent = safe_acc;
+                theme.kit.c.border_focus = safe_acc;
+                theme.kit.c.info = state_role(theme.kit.c.bg_base, safe_acc, false, pack.is_dark);
+            }
+            theme.dark = pack.is_dark;
+        }
+        if let Some(accent) = custom_accent_hex.and_then(parse_hex_rgb) {
+            let safe_acc = ensure_contrast(accent, theme.kit.c.bg_base, min_ratio);
+            theme.kit.c.text_accent = safe_acc;
+            theme.kit.c.border_focus = safe_acc;
+            theme.kit.c.info = state_role(theme.kit.c.bg_base, safe_acc, false, theme.dark);
+        }
+        theme
+    }
+
+    fn resolve_base(kind: ThemeKind, system_dark: bool, font_scale: f32) -> Self {
         let font_scale = clamp_font_scale(font_scale);
         let is_light =
             kind == ThemeKind::StudioLight || (kind == ThemeKind::Adaptive && !system_dark);
@@ -318,9 +453,17 @@ impl ClustivoTheme {
         } else {
             stops.bg_base
         };
+        let creating_fg = if high_contrast {
+            rgb(102, 224, 255)
+        } else if is_light {
+            rgb(3, 105, 161)
+        } else {
+            rgb(56, 189, 248)
+        };
         let k8s = K8sStatusPalette {
             running: state_role(role_base_bg, running_fg, high_contrast, dark),
             pending: state_role(role_base_bg, pending_fg, high_contrast, dark),
+            creating: state_role(role_base_bg, creating_fg, high_contrast, dark),
             failed: state_role(role_base_bg, failed_fg, high_contrast, dark),
             terminating: state_role(role_base_bg, terminating_fg, high_contrast, dark),
             prod_lock: state_role(role_base_bg, prod_fg, high_contrast, dark),
@@ -533,8 +676,13 @@ impl ClustivoTheme {
         {
             return self.k8s.failed;
         }
+        if lower.contains("creating")
+            || lower.contains("podinitializing")
+            || lower.contains("init:")
+        {
+            return self.k8s.creating;
+        }
         if lower.contains("pending")
-            || lower.contains("creating")
             || lower.contains("warning")
             || lower.contains("degraded")
             || lower.contains("progressing")
@@ -558,7 +706,10 @@ impl ClustivoTheme {
     }
 }
 
-type ThemeCacheEntry = ((ThemeKind, bool, u16), Arc<ClustivoTheme>);
+type ThemeCacheEntry = (
+    (ThemeKind, bool, u16, Option<String>, Option<String>),
+    Arc<ClustivoTheme>,
+);
 
 /// Thread-local cached theme resolver keyed by `(ThemeKind, system_dark, font_scale_pct)`.
 #[must_use]
@@ -567,29 +718,43 @@ pub fn resolve_cached_theme(
     system_dark: bool,
     font_scale: f32,
 ) -> Arc<ClustivoTheme> {
+    resolve_cached_theme_with_overrides(kind, system_dark, font_scale, None, None)
+}
+
+/// Thread-local cached theme resolver supporting `F-21.8` custom accent hex & community theme pack.
+#[must_use]
+pub fn resolve_cached_theme_with_overrides(
+    kind: ThemeKind,
+    system_dark: bool,
+    font_scale: f32,
+    custom_accent_hex: Option<&str>,
+    custom_theme: Option<&CustomThemeSpec>,
+) -> Arc<ClustivoTheme> {
     let clamped = clamp_font_scale(font_scale);
     let scale_key = (clamped * 100.0).round() as u16;
+    let accent_key = custom_accent_hex.map(str::to_owned);
+    let theme_id_key = custom_theme.map(|t| t.id.clone());
+    let cache_key = (kind, system_dark, scale_key, accent_key, theme_id_key);
     thread_local! {
         static CACHE: std::cell::RefCell<Vec<ThemeCacheEntry>> =
             const { std::cell::RefCell::new(Vec::new()) };
     }
     CACHE.with(|cache| {
         let mut cache = cache.borrow_mut();
-        if let Some((_, theme)) = cache
-            .iter()
-            .find(|(key, _)| *key == (kind, system_dark, scale_key))
-        {
+        if let Some((_, theme)) = cache.iter().find(|(key, _)| *key == cache_key) {
             return Arc::clone(theme);
         }
-        let theme = Arc::new(ClustivoTheme::resolve_with_font_scale(
+        let theme = Arc::new(ClustivoTheme::resolve_with_overrides(
             kind,
             system_dark,
             clamped,
+            custom_accent_hex,
+            custom_theme,
         ));
         if cache.len() >= 16 {
             cache.clear();
         }
-        cache.push(((kind, system_dark, scale_key), Arc::clone(&theme)));
+        cache.push((cache_key, Arc::clone(&theme)));
         theme
     })
 }

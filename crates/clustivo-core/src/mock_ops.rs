@@ -5639,6 +5639,120 @@ fn seed_mock_ecosystem_operators(snap: &mut ClusterSnapshot, cluster_id: &Cluste
             }
         }),
     );
+
+    // 9. Velero (DR)
+    add_op_record(
+        "velero.io",
+        "v1",
+        "Backup",
+        "backups",
+        true,
+        Some("velero"),
+        "nightly-prod-20261223",
+        "mock-op-velero-1",
+        json!({
+            "apiVersion": "velero.io/v1",
+            "kind": "Backup",
+            "metadata": { "name": "nightly-prod-20261223", "namespace": "velero" },
+            "spec": { "includedNamespaces": ["payments", "default"], "ttl": "168h" },
+            "status": { "phase": "Completed", "expiration": "2026-12-30T00:00:00Z" }
+        }),
+    );
+
+    // 10. Flagger (Progressive Delivery)
+    add_op_record(
+        "flagger.app",
+        "v1beta1",
+        "Canary",
+        "canaries",
+        true,
+        Some("payments"),
+        "checkout-canary",
+        "mock-op-flagger-1",
+        json!({
+            "apiVersion": "flagger.app/v1beta1",
+            "kind": "Canary",
+            "metadata": { "name": "checkout-canary", "namespace": "payments" },
+            "spec": { "targetRef": { "kind": "Deployment", "name": "checkout-api" } },
+            "status": { "phase": "Progressing", "canaryWeight": 20, "failedChecks": 0 }
+        }),
+    );
+
+    // 11. Bitnami SealedSecrets
+    add_op_record(
+        "bitnami.com",
+        "v1alpha1",
+        "SealedSecret",
+        "sealedsecrets",
+        true,
+        Some("payments"),
+        "stripe-sealed",
+        "mock-op-sealed-1",
+        json!({
+            "apiVersion": "bitnami.com/v1alpha1",
+            "kind": "SealedSecret",
+            "metadata": { "name": "stripe-sealed", "namespace": "payments" },
+            "spec": { "template": { "metadata": { "name": "stripe-secret" } } },
+            "status": { "conditions": [{ "type": "Synced", "status": "True" }] }
+        }),
+    );
+
+    // 12. Gateway API Inference Extension
+    add_op_record(
+        "inference.networking.x-k8s.io",
+        "v1alpha2",
+        "InferencePool",
+        "inferencepools",
+        true,
+        Some("ai"),
+        "llama3-pool",
+        "mock-op-inf-1",
+        json!({
+            "apiVersion": "inference.networking.x-k8s.io/v1alpha2",
+            "kind": "InferencePool",
+            "metadata": { "name": "llama3-pool", "namespace": "ai" },
+            "spec": { "targetPortNumber": 8000, "selector": { "matchLabels": { "app": "vllm-llama3" } } },
+            "status": { "parents": [{ "conditions": [{ "type": "Accepted", "status": "True" }] }] }
+        }),
+    );
+
+    // 13. LeaderWorkerSet (LWS)
+    add_op_record(
+        "leaderworkerset.x-k8s.io",
+        "v1",
+        "LeaderWorkerSet",
+        "leaderworkersets",
+        true,
+        Some("ai"),
+        "deepseek-lws",
+        "mock-op-lws-1",
+        json!({
+            "apiVersion": "leaderworkerset.x-k8s.io/v1",
+            "kind": "LeaderWorkerSet",
+            "metadata": { "name": "deepseek-lws", "namespace": "ai" },
+            "spec": { "replicas": 2, "leaderWorkerTemplate": { "size": 4 } },
+            "status": { "readyReplicas": 2, "replicas": 2 }
+        }),
+    );
+
+    // 14. KubeRay
+    add_op_record(
+        "ray.io",
+        "v1",
+        "RayCluster",
+        "rayclusters",
+        true,
+        Some("ai"),
+        "train-ray-cluster",
+        "mock-op-ray-1",
+        json!({
+            "apiVersion": "ray.io/v1",
+            "kind": "RayCluster",
+            "metadata": { "name": "train-ray-cluster", "namespace": "ai" },
+            "spec": { "rayVersion": "2.40.0", "workerGroupSpecs": [{ "replicas": 4, "groupName": "gpu-workers" }] },
+            "status": { "state": "ready", "availableWorkerReplicas": 4, "desiredWorkerReplicas": 4 }
+        }),
+    );
 }
 
 fn cluster_state_to_snapshot(cluster: &MockClusterState, now_ms: i64) -> ClusterSnapshot {

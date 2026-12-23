@@ -13,21 +13,23 @@ use clustivo_platform::{
     merge_burst_detail,
 };
 use clustivo_types::{
-    AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AppConfig, AppError, AppErrorLogEntry,
-    AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter, AppErrorSeverity, AppErrorSource,
-    AppProject, ArgoCdDashboardReport, ArgoRolloutAction, ArgoSyncOptions, AttackPathReport,
-    AutoScalingReport, BreakGlassDuration, BreakGlassUnlockState, CapacityRow, CapacityRowLevel,
-    CapiInventoryReport, ChangeTimelineEntry, ChangeTimelineKind, CloudIamReport,
-    CloudProviderKind, ClusterCatalogEntry, ClusterConnectionState, ClusterEnvironment, ClusterId,
-    ClusterWorkspaceDef, ColumnFilterExpr, ConfigSnapshotDiff, ConfigSnapshotMeta,
-    ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident, DaemonStatusInfo,
-    DetectedEcosystemModules, DeviceResourcesReport, DiagnosticExportFormat,
-    DiscoveredCloudCluster, DrainOptions, EphemeralContainerSpec, ErrorKind, EsoDashboardReport,
-    FalcoWebhookReceiverState, FederationReport, FluxDashboardReport, GitOpsFleetMatrix,
-    GitOpsPrRequest, GitOpsPrResult, GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme,
-    HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail,
-    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
-    HttpBenchmarkResult, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding, KubeletNodeStats,
+    AiActionProposal, AiAgentInfo, AiEvent, AiProviderKind, AiWorkloadsReport, AppConfig, AppError,
+    AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter,
+    AppErrorSeverity, AppErrorSource, AppProject, ArgoCdDashboardReport, ArgoRolloutAction,
+    ArgoSyncOptions, AttackPathReport, AutoFixPatchProposal, AutoScalingReport, BreakGlassDuration,
+    BreakGlassUnlockState, CapacityRow, CapacityRowLevel, CapiInventoryReport, ChangeTimelineEntry,
+    ChangeTimelineKind, CloudIamReport, CloudProviderKind, ClusterCatalogEntry,
+    ClusterConnectionState, ClusterEnvironment, ClusterId, ClusterWorkspaceDef, ColumnFilterExpr,
+    ComplianceFramework, ComplianceScorecard, ConfigSnapshotDiff, ConfigSnapshotMeta,
+    ContainerTailChunk, ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident,
+    CustomGvkViewConfig, CustomThemeSpec, DaemonStatusInfo, DetectedEcosystemModules,
+    DeviceResourcesReport, DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions,
+    EphemeralContainerSpec, ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState,
+    FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult,
+    GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
+    HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
+    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult,
+    HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeletNodeStats,
     Language, LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProviderStatus,
     LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
     McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
@@ -35,24 +37,26 @@ use clustivo_types::{
     OrphanDeleteResult, OrphanSweepReport, PipelineHubReport, PlatformProfile, PluginActionDef,
     PluginExecutionResult, PodStartupWaterfall, PodTriageCard, PolicyEvaluationReport,
     PolicyReportSummary, PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus,
-    PromQlQueryResult, PrometheusAlert, PvcDiskUsageRow, RbacEffectiveSummary, RbacSubjectTree,
-    ReachabilityMatrix, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, RightsizingRecommendation, RuntimeSecurityReport, SanitizerReport,
-    SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry, SecurityReportSummary, SidebarPersona,
-    SshConfigHost, SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary,
+    ProgressiveDeliveryAction, PromQlQueryResult, PrometheusAlert, PvcDiskUsageRow,
+    RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix, RedactedSecret, ResourceCategory,
+    ResourceKindRef, ResourceRecord, ResourceUid, RightsizingRecommendation, RuntimeSecurityReport,
+    SanitizerReport, SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry,
+    SecurityReportSummary, SidebarPersona, SlicedExportResult, SshConfigHost,
+    StrandedCapacityReport, SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary,
     TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
     TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
     TopologyOverlayMode, TrafficEdgeMetric, TrafficInterceptMode, TrafficInterceptTool,
     TrafficInterceptToolStatus, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport,
-    VtGridSnapshot, WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
-    WasmHostDispatchResult, WebServerConfig, WebServerState, WebhookAuditReport, XRayTreeNode,
-    YamlBlameReport, YamlTemplateCategory, YamlTemplateEntry,
+    VClusterLineageReport, VtGridSnapshot, WasmExtensionInstallSpec, WasmExtensionSummary,
+    WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig, WebServerState,
+    WebhookAuditReport, XRayTreeNode, YamlBlameReport, YamlTemplateCategory, YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
     ArgoCdSubTab, AutoScalingAttentionFilter, BottomDockPreset, BreakGlassModalState,
-    CapacitySubTab, ConflictMergeState, ContainerFileBrowserState, DeviceResourcesSubTab,
-    DiffSubMode, DirtyYamlGuardAction, DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab,
+    CapacitySubTab, CatalogSortBy, CatalogStatusFilter, CatalogSubTab, CatalogViewMode,
+    ConflictMergeState, ContainerFileBrowserState, DeviceResourcesSubTab, DiffSubMode,
+    DirtyYamlGuardAction, DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab,
     GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
     InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
     LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
@@ -248,6 +252,8 @@ pub enum ActiveView {
     Sanitizer,
     Upgrade,
     Security,
+    Images,
+    Compliance,
     Capacity,
     Rbac,
     Reachability,
@@ -274,7 +280,7 @@ pub enum ActiveView {
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 36] = [
+    pub const ALL: [Self; 38] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -288,6 +294,8 @@ impl ActiveView {
         Self::Sanitizer,
         Self::Upgrade,
         Self::Security,
+        Self::Images,
+        Self::Compliance,
         Self::Capacity,
         Self::Rbac,
         Self::Reachability,
@@ -336,6 +344,8 @@ impl ActiveView {
             | Self::Sanitizer
             | Self::Upgrade
             | Self::Security
+            | Self::Images
+            | Self::Compliance
             | Self::Capacity
             | Self::Rbac
             | Self::Reachability
@@ -371,6 +381,8 @@ impl ActiveView {
             Self::Sanitizer => "nav.sanitizer",
             Self::Upgrade => "nav.upgrade",
             Self::Security => "nav.security",
+            Self::Images => "nav.images",
+            Self::Compliance => "nav.compliance",
             Self::Capacity => "nav.capacity",
             Self::Rbac => "nav.rbac",
             Self::Reachability => "nav.reachability",
@@ -428,6 +440,8 @@ impl ActiveView {
             Self::Sanitizer => "Cluster Sanitizer",
             Self::Upgrade => "Upgrade Readiness",
             Self::Security => "Security Center",
+            Self::Images => "Images & Charts",
+            Self::Compliance => "Compliance Scorecard",
             Self::Capacity => "Capacity Matrix",
             Self::Rbac => "RBAC Explorer",
             Self::Reachability => "Reachability Matrix",
@@ -1084,6 +1098,17 @@ pub enum TaskSlot {
     ArgoCdInspect,
     FluxCdInspect,
     ExternalSecretsInspect,
+    // v0.2.0 Expansion Slots
+    ImageInventory,
+    ComplianceScorecard,
+    StrandedCapacity,
+    CustomViews,
+    ContainerTail,
+    SlicedExport,
+    CustomThemes,
+    AiWorkloads,
+    AutoFixPatch,
+    VClusterLineage,
     Mutation,
 }
 
@@ -1166,6 +1191,16 @@ pub struct ClusterRuntimeState {
     pub argocd: Option<ArgoCdDashboardReport>,
     pub fluxcd: Option<FluxDashboardReport>,
     pub external_secrets: Option<EsoDashboardReport>,
+    // v0.2.0 Cluster-Scoped Caches
+    pub image_inventory: Option<ImageInventoryReport>,
+    pub compliance_scorecard: Option<ComplianceScorecard>,
+    pub compliance_framework: ComplianceFramework,
+    pub stranded_capacity: Option<StrandedCapacityReport>,
+    pub ai_workloads: Option<AiWorkloadsReport>,
+    pub vcluster_lineage: Option<VClusterLineageReport>,
+    pub autofix_proposal: Option<AutoFixPatchProposal>,
+    pub tail_chunks: Vec<ContainerTailChunk>,
+    pub last_slice_export: Option<SlicedExportResult>,
 }
 
 impl ClusterRuntimeState {
@@ -1227,6 +1262,14 @@ impl ClusterRuntimeState {
         self.argocd = None;
         self.fluxcd = None;
         self.external_secrets = None;
+        self.image_inventory = None;
+        self.compliance_scorecard = None;
+        self.stranded_capacity = None;
+        self.ai_workloads = None;
+        self.vcluster_lineage = None;
+        self.autofix_proposal = None;
+        self.tail_chunks.clear();
+        self.last_slice_export = None;
     }
 
     /// Rebuilds `timeline_uid_index` from `timeline_entries` after replacement or eviction (`GUI-09`).
@@ -1586,6 +1629,8 @@ pub struct LogDockState {
     pub available_containers: Vec<LogContainerOption>,
     pub include_init_containers: bool,
     pub exclude_bar_open: bool,
+    pub container_filter: Option<String>,
+    pub additional_namespaces: Vec<String>,
 }
 
 impl Default for LogDockState {
@@ -1619,6 +1664,8 @@ impl Default for LogDockState {
             available_containers: Vec::new(),
             include_init_containers: false,
             exclude_bar_open: false,
+            container_filter: None,
+            additional_namespaces: Vec::new(),
         }
     }
 }
@@ -2336,6 +2383,103 @@ pub enum GuiAction {
         confirmation_name: Option<String>,
     },
     SelectPodResizeContainer(usize),
+
+    // Wave 4a: Cluster Catalog Redesign Actions
+    SetCatalogSubTab(CatalogSubTab),
+    SetCatalogViewMode(CatalogViewMode),
+    SetCatalogStatusFilter(CatalogStatusFilter),
+    SetCatalogSortBy(CatalogSortBy),
+    ToggleCatalogFolderCollapsed(String),
+    OpenCatalogQuickEdit(ClusterId),
+    CloseCatalogQuickEdit,
+    SaveCatalogQuickEdit {
+        cluster_id: ClusterId,
+        display_name: String,
+        folder: Option<String>,
+        environment: ClusterEnvironment,
+    },
+    ConnectCatalogFolder(String),
+    OpenClusterView {
+        cluster_id: ClusterId,
+        view: ActiveView,
+    },
+
+    // Wave 4a: v0.2.0 Expansion Actions (F-21.1–F-21.8, F-22.1–F-22.4)
+    BuildImageInventory,
+    CheckOutdatedImagesAndCharts,
+    RunComplianceScorecard(ComplianceFramework),
+    AnalyzeStrandedCapacity,
+    VeleroTriggerBackup {
+        namespace: String,
+        backup_name: String,
+        included_namespaces: Vec<String>,
+    },
+    FlaggerCanaryAction {
+        key: ObjectKey,
+        action: ProgressiveDeliveryAction,
+    },
+    LoadCustomViews,
+    SaveCustomViews(Vec<CustomGvkViewConfig>),
+    ToggleTableWideMode,
+    TailContainerFile {
+        key: ObjectKey,
+        container: String,
+        path: String,
+    },
+    DownloadContainerTarArchive {
+        key: ObjectKey,
+        container: String,
+        paths: Vec<String>,
+        output_path: String,
+    },
+    UploadContainerFile {
+        key: ObjectKey,
+        container: String,
+        remote_path: String,
+        content_base64: String,
+    },
+    ExportSlicedGitOpsDirectory {
+        namespace: Option<String>,
+        output_dir: String,
+    },
+    ListCustomThemes,
+    SaveCustomTheme(CustomThemeSpec),
+    InspectAiWorkloads,
+    GenerateAutoFixPatch {
+        target: ObjectKey,
+        rule_id: String,
+    },
+    InspectVClusterLineage,
+    TestDesktopNotification {
+        title: String,
+        body: String,
+    },
+
+    // Wave 4a: Logs Phase 2 & Secondary Window Tear-Out (F-02.6)
+    SetLogContainerFilter(Option<String>),
+    ToggleLogAdditionalNamespace(String),
+    TearOutCurrentTabToWindow,
+
+    // Wave 4a: Settings Helpers (F-21.5, F-21.8, F-22.4)
+    SetCustomAccentHex(Option<String>),
+    SetActiveCustomThemeId(Option<String>),
+    ToggleSidebarVibrancy,
+    ToggleDesktopNotificationsEnabled,
+    ToggleDesktopNotifyCrashLoop,
+    ToggleDesktopNotifyNodeNotReady,
+    ToggleDesktopNotifyFiringAlerts,
+    SetClusterTlsSniOverride {
+        cluster_id: ClusterId,
+        sni: Option<String>,
+    },
+    AddClusterPinnedGvk {
+        cluster_id: ClusterId,
+        gvk: ResourceKindRef,
+    },
+    RemoveClusterPinnedGvk {
+        cluster_id: ClusterId,
+        gvk_key: String,
+    },
 }
 
 /// Complete Clustivo UI state machine.
@@ -2616,6 +2760,20 @@ pub struct GuiState {
     pub argocd_sub_tab: ArgoCdSubTab,
     pub fluxcd_sub_tab: FluxCdSubTab,
     pub external_secrets_sub_tab: ExternalSecretsSubTab,
+
+    // Wave 4a: Catalog Redesign & v0.2.0 Global State
+    pub catalog_sub_tab: CatalogSubTab,
+    pub catalog_view_mode: CatalogViewMode,
+    pub catalog_status_filter: CatalogStatusFilter,
+    pub catalog_sort_by: CatalogSortBy,
+    pub catalog_collapsed_folders: BTreeSet<String>,
+    pub catalog_editing_cluster: Option<ClusterId>,
+    pub custom_views: Vec<CustomGvkViewConfig>,
+    pub table_wide_mode: bool,
+    pub custom_themes: Vec<CustomThemeSpec>,
+    pub log_container_filter: Option<String>,
+    pub log_additional_namespaces: Vec<String>,
+    pub tear_out_window_seq: u64,
 
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
@@ -2898,6 +3056,18 @@ impl GuiState {
             argocd_sub_tab: ArgoCdSubTab::Dashboard,
             fluxcd_sub_tab: FluxCdSubTab::Dashboard,
             external_secrets_sub_tab: ExternalSecretsSubTab::Dashboard,
+            catalog_sub_tab: CatalogSubTab::Clusters,
+            catalog_view_mode: CatalogViewMode::Grid,
+            catalog_status_filter: CatalogStatusFilter::All,
+            catalog_sort_by: CatalogSortBy::Name,
+            catalog_collapsed_folders: BTreeSet::new(),
+            catalog_editing_cluster: None,
+            custom_views: Vec::new(),
+            table_wide_mode: false,
+            custom_themes: Vec::new(),
+            log_container_filter: None,
+            log_additional_namespaces: Vec::new(),
+            tear_out_window_seq: 0,
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
@@ -5041,6 +5211,30 @@ impl GuiState {
                     });
                 }
             }
+            "images" | "img" => {
+                self.active_view = ActiveView::Images;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::BuildImageInventory {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "compliance" | "scorecard" | "cis" => {
+                self.active_view = ActiveView::Compliance;
+                if let Some(cid) = active_cid {
+                    let framework = self
+                        .clusters
+                        .get(&cid)
+                        .map(|c| c.compliance_framework)
+                        .unwrap_or_default();
+                    cmds.push(CoreCommand::RunComplianceScorecard {
+                        cluster_id: cid,
+                        framework,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
             "hubble" | "flows" => {
                 self.active_view = ActiveView::Topology;
                 self.topology_hubble_tab = true;
@@ -7175,6 +7369,82 @@ impl GuiState {
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.external_secrets = Some(report);
+            }
+            CoreEvent::ImageInventoryReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.image_inventory = Some(report);
+            }
+            CoreEvent::ComplianceScorecardReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.compliance_framework = report.framework;
+                cs.compliance_scorecard = Some(report);
+            }
+            CoreEvent::StrandedCapacityReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.stranded_capacity = Some(report);
+            }
+            CoreEvent::CustomViewsLoaded { views } => {
+                self.custom_views = views;
+            }
+            CoreEvent::ContainerTailChunkReceived(chunk) => {
+                let cid = chunk.key.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.tail_chunks.push(chunk);
+                if cs.tail_chunks.len() > 200 {
+                    let drop_n = cs.tail_chunks.len() - 200;
+                    cs.tail_chunks.drain(..drop_n);
+                }
+            }
+            CoreEvent::ContainerTarExported {
+                output_path,
+                bytes_written,
+                ..
+            } => {
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "Container Export",
+                    format!("Saved archive to {output_path} ({bytes_written} bytes)"),
+                );
+            }
+            CoreEvent::SlicedGitOpsExported(result) => {
+                let msg = format!(
+                    "Sliced {} file(s) to {} ({} skipped)",
+                    result.files_written, result.output_dir, result.documents_skipped
+                );
+                if let Some(cid) = self.active_cluster.clone() {
+                    let cs = self.clusters.entry(cid).or_default();
+                    cs.last_slice_export = Some(result);
+                }
+                self.push_toast(GuiToastLevel::Success, "GitOps Slice Export", msg);
+            }
+            CoreEvent::CustomThemesLoaded { themes } => {
+                self.custom_themes = themes;
+            }
+            CoreEvent::AiWorkloadsReportReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.ai_workloads = Some(report);
+            }
+            CoreEvent::AutoFixPatchReady(proposal) => {
+                let cid = proposal.target.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.autofix_proposal = Some(proposal);
+            }
+            CoreEvent::VClusterLineageReady(report) => {
+                let cid = report.host_cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.vcluster_lineage = Some(report);
+            }
+            CoreEvent::DesktopAlertTriggered(alert) => {
+                let level = match alert.severity {
+                    HealthLevel::Error => GuiToastLevel::Error,
+                    HealthLevel::Warning | HealthLevel::Pending => GuiToastLevel::Warn,
+                    _ => GuiToastLevel::Info,
+                };
+                self.push_toast(level, alert.title, alert.body);
             }
             CoreEvent::TemplatePreviewReady(report) => {
                 // BUG-P5-27: Preserve offline TemplatePreviewReport even when no cluster is active.

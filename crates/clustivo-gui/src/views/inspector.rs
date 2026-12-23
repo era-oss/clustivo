@@ -18,7 +18,7 @@ use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, DescriptionList,
-    ScrollBar, TextInput,
+    ScrollBar, SegmentedControl, TextInput,
 };
 
 use crate::host::GuiHost;
@@ -359,6 +359,18 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         } else {
                             tr(lang, "inspector.pin_drawer")
                         }),
+                )
+                .child(
+                    Button::new("⧉")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .help(tr(lang, "inspector.tear_out"))
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::TearOutCurrentTabToWindow);
+                        })
+                        .build(k)
+                        .key("inspector-tear-out-btn")
+                        .label(tr(lang, "inspector.tear_out")),
                 )
                 .child(
                     Button::new("×")
@@ -3370,95 +3382,52 @@ fn render_yaml_sub_mode_bar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &Object
         _ => InspectorYamlSubMode::Manifest,
     };
 
-    let mut bar = row()
+    let has_form = supports_structured_form(&key.kind.kind);
+    let mut modes: Vec<(InspectorYamlSubMode, String)> = vec![(
+        InspectorYamlSubMode::Manifest,
+        tr(lang, "inspector.yaml_mode_manifest").to_owned(),
+    )];
+    if has_form {
+        modes.push((
+            InspectorYamlSubMode::Form,
+            tr(lang, "inspector.form").to_owned(),
+        ));
+    }
+    modes.push((
+        InspectorYamlSubMode::Diff,
+        tr(lang, "inspector.diff").to_owned(),
+    ));
+    modes.push((
+        InspectorYamlSubMode::Blame,
+        tr(lang, "inspector.yaml_mode_blame").to_owned(),
+    ));
+
+    let labels: Vec<String> = modes.iter().map(|(_, l)| l.clone()).collect();
+    let mode_ids: Vec<InspectorYamlSubMode> = modes.iter().map(|(m, _)| *m).collect();
+    let selected = mode_ids.iter().position(|m| *m == active_mode).unwrap_or(0);
+
+    let seg = SegmentedControl::new(&labels, Some(selected))
+        .label(tr(lang, "inspector.yaml"))
+        .on_pick(move |s: &mut S, idx: usize, tx: &mut Tx| {
+            if let Some(&m) = mode_ids.get(idx) {
+                dispatch(s, tx, GuiAction::SetInspectorYamlSubMode(m));
+            }
+        })
+        .build(k)
+        .key("inspector-yaml-submode-segmented");
+
+    row()
         .key("inspector-yaml-submode-bar")
         .w_full()
         .min_w(0.0)
         .px(10.0)
         .py(5.0)
-        .gap(4.0)
+        .gap(6.0)
         .flex_wrap()
         .shrink()
         .center_y()
         .fill(k.c.bg_deep)
-        .child(
-            Button::new(tr(lang, "inspector.yaml_mode_manifest"))
-                .variant(if active_mode == InspectorYamlSubMode::Manifest {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Manifest),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-manifest"),
-        );
-
-    if supports_structured_form(&key.kind.kind) {
-        bar = bar.child(
-            Button::new(tr(lang, "inspector.form"))
-                .variant(if active_mode == InspectorYamlSubMode::Form {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Form),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-form"),
-        );
-    }
-
-    bar = bar
-        .child(
-            Button::new(tr(lang, "inspector.diff"))
-                .variant(if active_mode == InspectorYamlSubMode::Diff {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Diff),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-diff"),
-        )
-        .child(
-            Button::new(tr(lang, "inspector.yaml_mode_blame"))
-                .variant(if active_mode == InspectorYamlSubMode::Blame {
-                    ButtonVariant::Submit
-                } else {
-                    ButtonVariant::Ghost
-                })
-                .control_size(ControlSize::Small)
-                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                    dispatch(
-                        s,
-                        tx,
-                        GuiAction::SetInspectorYamlSubMode(InspectorYamlSubMode::Blame),
-                    );
-                })
-                .build(k)
-                .key("inspector-yaml-submode-blame"),
-        );
-    bar
+        .child(seg)
 }
 
 /// Bidirectional Form <-> YAML Editor tab (`F-06.9`) for Deployment, Service, Ingress, and ConfigMap.
@@ -5255,6 +5224,17 @@ fn render_file_browser<S: GuiHost>(
         }
     };
 
+    let write_disabled = gui.is_read_only(Some(&key.cluster_id))
+        || gui
+            .action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+            .is_some();
+    let k_tail = key.clone();
+    let k_tar = key.clone();
+    let k_up = key.clone();
+    let tail_container = fb.container.clone();
+    let tar_container = fb.container.clone();
+    let up_container = fb.container.clone();
+
     let bar = row()
         .w_full()
         .min_w(0.0)
@@ -5292,6 +5272,68 @@ fn render_file_browser<S: GuiHost>(
                     dispatch(s, tx, GuiAction::ListContainerFiles { path: p });
                 })
                 .build(k),
+        )
+        .child(
+            Button::new("Follow (tail -F)")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::TailContainerFile {
+                            key: k_tail.clone(),
+                            container: tail_container.clone(),
+                            path: p,
+                        },
+                    );
+                })
+                .build(k)
+                .key("inspector-files-tail-btn"),
+        )
+        .child(
+            Button::new("Download .tar")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::DownloadContainerTarArchive {
+                            key: k_tar.clone(),
+                            container: tar_container.clone(),
+                            paths: vec![p],
+                            output_path: "archive.tar".to_owned(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("inspector-files-tar-btn"),
+        )
+        .child(
+            Button::new("Upload")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(exec_gate.is_some() || write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    let p = s.gui().widgets.file_browser_path_edit.text.clone();
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::UploadContainerFile {
+                            key: k_up.clone(),
+                            container: up_container.clone(),
+                            remote_path: p,
+                            content_base64: String::new(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("inspector-files-upload-btn"),
         );
 
     let mut content = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
@@ -5480,6 +5522,30 @@ fn render_file_browser<S: GuiHost>(
                         ),
                 )
                 .child(CodeView::new(preview_text).line_numbers(true).build(k)),
+        );
+    }
+
+    if let Some(cs) = gui.clusters.get(&key.cluster_id)
+        && !cs.tail_chunks.is_empty()
+    {
+        let tail_text = cs
+            .tail_chunks
+            .iter()
+            .rev()
+            .take(8)
+            .rev()
+            .flat_map(|c| c.lines.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        content = content.child(
+            card_shell(theme)
+                .key("inspector-files-tail-card")
+                .child(
+                    text(format!("tail -F ({} chunks)", cs.tail_chunks.len()))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base),
+                )
+                .child(CodeView::new(&tail_text).line_numbers(false).build(k)),
         );
     }
 
@@ -6080,7 +6146,7 @@ fn render_actions<S: GuiHost>(
         );
     }
 
-    // Read-only operational & debugging shortcuts scoped by resource kind & RBAC (`GUI-10`, `GUI-22`)
+    // 5 crisp intent-grouped Action List sections (`actions.group_*`)
     let kind_str = key.kind.kind.as_str();
     let supports_logs = matches!(
         kind_str,
@@ -6089,141 +6155,297 @@ fn render_actions<S: GuiHost>(
     let supports_exec = kind_str == "Pod";
     let supports_pf = matches!(kind_str, "Pod" | "Service" | "Deployment" | "StatefulSet");
 
-    if supports_logs || supports_exec || supports_pf {
-        let mut ops_row = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
-        if supports_logs {
-            ops_row = ops_row
-                .child(
-                    Button::new(tr(lang, "action.logs"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::StartLogsForKey {
-                                    key: k_logs.clone(),
-                                    previous: false,
-                                },
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "logs.previous"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::StartLogsForKey {
-                                    key: k_prev_logs.clone(),
-                                    previous: true,
-                                },
-                            );
-                        })
-                        .build(k),
-                );
+    let action_list_row = |title: &str,
+                           subtitle: &str,
+                           shortcut: Option<&str>,
+                           blocked_reason: Option<&str>,
+                           btn: El| {
+        let mut title_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        title_row = title_row.child(
+            text(title)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+        if let Some(sc) = shortcut {
+            title_row = title_row.child(chip_pill(sc, theme));
         }
-        if supports_exec {
-            let k_resize = key.clone();
-            ops_row = ops_row
-                .child(
-                    Button::new(tr(lang, "action.exec"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(exec_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::OpenTerminalForPod {
-                                    key: k_exec.clone(),
-                                },
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "resize.btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::OpenPodResizeModal(k_resize.clone()));
-                        })
-                        .build(k)
-                        .key("inspector-actions-pod-resize-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "action.attach_pod"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(exec_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::AttachPodTerminal {
-                                    key: k_attach.clone(),
-                                },
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.debug_ephemeral"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(exec_gate.is_some() || write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::AttachDebugContainer {
-                                    key: k_debug.clone(),
-                                },
-                            );
-                        })
-                        .build(k),
-                );
+        if let Some(reason) = blocked_reason {
+            title_row = title_row.child(status_pill(reason, theme.k8s.read_only, theme));
         }
-        if supports_pf {
-            let k_intercept = key.clone();
-            ops_row = ops_row
-                .child(
-                    Button::new(tr(lang, "action.port_forward"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .disabled(pf_gate.is_some())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "intercept.btn"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::OpenTrafficInterceptModal(k_intercept.clone()),
-                            );
-                        })
-                        .build(k)
-                        .key("inspector-actions-intercept-btn"),
-                );
-        }
-        let ops_card = card_shell(theme)
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(7.0)
+            .gap(10.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .radius(6.0)
+            .fill(k.c.bg_deep)
+            .border(1.0, k.c.border_weak)
             .child(
-                text("Inspection & Debugging")
+                col()
+                    .grow(1.0)
+                    .min_w(160.0)
+                    .gap(2.0)
+                    .child(title_row)
+                    .child(
+                        text(subtitle)
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
+                    ),
+            )
+            .child(btn)
+    };
+
+    // Group 1: Observability & Logs
+    if supports_logs {
+        let logs_card = card_shell(theme)
+            .key("actions-group-logs")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_logs"))
                     .font(theme.ty_section)
                     .color(k.c.text_base),
             )
-            .child(ops_row);
-        content = content.child(ops_card);
+            .child(action_list_row(
+                tr(lang, "action.logs"),
+                tr(lang, "actions.logs_desc"),
+                Some("l"),
+                None,
+                Button::new(tr(lang, "action.logs"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: k_logs.clone(),
+                                previous: false,
+                            },
+                        );
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "logs.previous"),
+                tr(lang, "actions.prev_logs_desc"),
+                Some("p"),
+                None,
+                Button::new(tr(lang, "logs.previous"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: k_prev_logs.clone(),
+                                previous: true,
+                            },
+                        );
+                    })
+                    .build(k),
+            ));
+        content = content.child(logs_card);
+    }
+
+    // Group 2: Interactive Debugging
+    if supports_exec {
+        let debug_blocked = if exec_gate.is_some() {
+            exec_gate
+        } else if write_disabled {
+            mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+        } else {
+            None
+        };
+        let debug_card = card_shell(theme)
+            .key("actions-group-debug")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_debug"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(action_list_row(
+                tr(lang, "action.exec"),
+                tr(lang, "actions.exec_desc"),
+                Some("s"),
+                exec_gate,
+                Button::new(tr(lang, "action.exec"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenTerminalForPod {
+                                key: k_exec.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "action.attach_pod"),
+                tr(lang, "actions.attach_desc"),
+                None,
+                exec_gate,
+                Button::new(tr(lang, "action.attach_pod"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AttachPodTerminal {
+                                key: k_attach.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "action.debug_ephemeral"),
+                tr(lang, "actions.debug_desc"),
+                None,
+                debug_blocked,
+                Button::new(tr(lang, "action.debug_ephemeral"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(exec_gate.is_some() || write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::AttachDebugContainer {
+                                key: k_debug.clone(),
+                            },
+                        );
+                    })
+                    .build(k),
+            ));
+        content = content.child(debug_card);
+    }
+
+    // Group 3: Networking
+    if supports_pf {
+        let k_intercept = key.clone();
+        let net_card = card_shell(theme)
+            .key("actions-group-network")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_network"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(action_list_row(
+                tr(lang, "action.port_forward"),
+                tr(lang, "actions.pf_desc"),
+                Some("f"),
+                pf_gate,
+                Button::new(tr(lang, "action.port_forward"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(pf_gate.is_some())
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::StartPortForwardForKey(k_pf.clone()));
+                    })
+                    .build(k),
+            ))
+            .child(action_list_row(
+                tr(lang, "intercept.btn"),
+                tr(lang, "actions.intercept_desc"),
+                None,
+                None,
+                Button::new(tr(lang, "intercept.btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenTrafficInterceptModal(k_intercept.clone()),
+                        );
+                    })
+                    .build(k)
+                    .key("inspector-actions-intercept-btn"),
+            ));
+        content = content.child(net_card);
+    }
+
+    // Group 4: Resource & Lifecycle (Pod quick rows; kind cards follow below)
+    if supports_exec {
+        let k_resize = key.clone();
+        let k_evict_pod = k_evict.clone();
+        let pod_life_card = card_shell(theme)
+            .key("actions-group-lifecycle")
+            .gap(6.0)
+            .child(
+                text(tr(lang, "actions.group_lifecycle"))
+                    .font(theme.ty_section)
+                    .color(k.c.text_base),
+            )
+            .child(action_list_row(
+                tr(lang, "resize.btn"),
+                tr(lang, "actions.resize_desc"),
+                None,
+                if write_disabled {
+                    mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+                } else {
+                    None
+                },
+                Button::new(tr(lang, "resize.btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenPodResizeModal(k_resize.clone()));
+                    })
+                    .build(k)
+                    .key("inspector-actions-pod-resize-btn"),
+            ))
+            .child(action_list_row(
+                tr(lang, "action.evict_pod"),
+                tr(lang, "actions.evict_desc"),
+                None,
+                if write_disabled {
+                    mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+                } else {
+                    None
+                },
+                Button::new(tr(lang, "action.evict_pod"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::RequestMutation(ConfirmActionKind::EvictPod {
+                                key: k_evict_pod.clone(),
+                            }),
+                        );
+                    })
+                    .build(k),
+            ));
+        content = content.child(pod_life_card);
     }
 
     // Kind-specific Action Dialogs: Node Cordon/Uncordon/Drain (`F-04.6`, `F-14.3`)
@@ -6868,7 +7090,7 @@ fn render_actions<S: GuiHost>(
     let supports_pause = kind_str == "Deployment";
     let supports_cronjob = kind_str == "CronJob";
     let supports_suspend = matches!(kind_str, "CronJob" | "Job");
-    let supports_evict = kind_str == "Pod";
+    let supports_evict = false;
 
     if supports_scale || supports_rollout || supports_cronjob || supports_suspend || supports_evict
     {
@@ -7095,71 +7317,91 @@ fn render_actions<S: GuiHost>(
         content = content.child(workload_card);
     }
 
-    // Destructive actions (require ConfirmModal / typed resource name in Prod)
+    // Group 5: Danger Zone (SafetyGuard) with crimson-tinted border & 3 distinct intent rows
+    let danger_blocked = if write_disabled {
+        mutate_gate.or(Some(tr(lang, "shell.read_only_badge")))
+    } else {
+        None
+    };
     let danger_card = card_shell(theme)
+        .key("actions-group-danger")
+        .gap(6.0)
+        .border(1.0, theme.k8s.failed.border)
         .child(
-            text("Destructive Operations (SafetyGuard)")
+            text(tr(lang, "actions.group_danger"))
                 .font(theme.ty_section)
                 .color(theme.k8s.failed.fg),
         )
         .child(
-            row()
+            text(tr(lang, "actions.danger_note"))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
                 .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .child(
-                    Button::new(tr(lang, "action.delete"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
-                                    key: k_delete.clone(),
-                                    force: false,
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new("Force Delete")
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
-                                    key: k_force_delete.clone(),
-                                    force: true,
-                                }),
-                            );
-                        })
-                        .build(k),
-                )
-                .child(
-                    Button::new(tr(lang, "action.force_finalize"))
-                        .variant(ButtonVariant::Danger)
-                        .control_size(ControlSize::Small)
-                        .disabled(write_disabled)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::RequestMutation(ConfirmActionKind::ForceFinalize {
-                                    key: k_finalize.clone(),
-                                }),
-                            );
-                        })
-                        .build(k),
-                ),
-        );
+                .min_w(0.0),
+        )
+        .child(action_list_row(
+            tr(lang, "action.delete"),
+            tr(lang, "actions.delete_desc"),
+            Some("Ctrl+D"),
+            danger_blocked,
+            Button::new(tr(lang, "action.delete"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
+                            key: k_delete.clone(),
+                            force: false,
+                        }),
+                    );
+                })
+                .build(k),
+        ))
+        .child(action_list_row(
+            tr(lang, "actions.force_delete"),
+            tr(lang, "actions.force_delete_desc"),
+            Some("Ctrl+Shift+D"),
+            danger_blocked,
+            Button::new(tr(lang, "actions.force_delete"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestMutation(ConfirmActionKind::DeleteResource {
+                            key: k_force_delete.clone(),
+                            force: true,
+                        }),
+                    );
+                })
+                .build(k),
+        ))
+        .child(action_list_row(
+            tr(lang, "action.force_finalize"),
+            tr(lang, "actions.force_finalize_desc"),
+            None,
+            danger_blocked,
+            Button::new(tr(lang, "action.force_finalize"))
+                .variant(ButtonVariant::Danger)
+                .control_size(ControlSize::Small)
+                .disabled(write_disabled)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestMutation(ConfirmActionKind::ForceFinalize {
+                            key: k_finalize.clone(),
+                        }),
+                    );
+                })
+                .build(k),
+        ));
 
     content = content.child(danger_card);
 

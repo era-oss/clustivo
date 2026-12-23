@@ -258,6 +258,17 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::InspectDeviceResources { .. }
         | CoreCommand::InspectArgoCd { .. }
         | CoreCommand::InspectFluxCd { .. }
+        // v0.2.0 read-only queries (F-21.1–F-21.8, F-22.1–F-22.4)
+        | CoreCommand::BuildImageInventory { .. }
+        | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+        | CoreCommand::RunComplianceScorecard { .. }
+        | CoreCommand::AnalyzeStrandedCapacity { .. }
+        | CoreCommand::LoadCustomViews
+        | CoreCommand::ListCustomThemes
+        | CoreCommand::InspectAiWorkloads { .. }
+        | CoreCommand::GenerateAutoFixPatch { .. }
+        | CoreCommand::InspectVClusterLineage { .. }
+        | CoreCommand::TailContainerFile { .. }
         | CoreCommand::InspectExternalSecrets { .. } => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
@@ -364,7 +375,16 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::SetWasmExtensionEnabled { .. }
         | CoreCommand::RemoveWasmExtension { .. }
         | CoreCommand::StoreNetworkProfileSecret { .. }
-        | CoreCommand::SaveConfig(_) => false,
+        | CoreCommand::SaveConfig(_)
+        // v0.2.0 mutations & local side-effect commands
+        | CoreCommand::VeleroTriggerBackup { .. }
+        | CoreCommand::FlaggerCanaryAction { .. }
+        | CoreCommand::SaveCustomViews { .. }
+        | CoreCommand::DownloadContainerTarArchive { .. }
+        | CoreCommand::UploadContainerFile { .. }
+        | CoreCommand::ExportSlicedGitOpsDirectory { .. }
+        | CoreCommand::SaveCustomTheme(_)
+        | CoreCommand::TestDesktopNotification { .. } => false,
     }
 }
 

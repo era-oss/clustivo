@@ -197,6 +197,12 @@ pub fn extract_operator_summary(
             OperatorKind::KubeVirt => extract_kubevirt_row(rec),
             OperatorKind::Olm => extract_olm_row(rec),
             OperatorKind::PrometheusOperator => extract_prometheus_operator_row(rec),
+            OperatorKind::Velero => extract_velero_row(rec),
+            OperatorKind::Flagger => extract_flagger_row(rec),
+            OperatorKind::SealedSecrets => extract_sealed_secrets_row(rec),
+            OperatorKind::InferenceExtension => extract_inference_extension_row(rec),
+            OperatorKind::LeaderWorkerSet => extract_lws_row(rec),
+            OperatorKind::KubeRay => extract_kuberay_row(rec),
         };
         rows.push(row);
     }
@@ -287,6 +293,25 @@ fn operator_matches_group_and_kind(operator: OperatorKind, group: &str, kind: &s
                         | "Alertmanager"
                 )
         }
+        OperatorKind::Velero => {
+            g.contains("velero.io")
+                && matches!(
+                    kind,
+                    "Backup" | "Restore" | "Schedule" | "BackupStorageLocation"
+                )
+        }
+        OperatorKind::Flagger => {
+            g.contains("flagger.app")
+                && matches!(kind, "Canary" | "MetricTemplate" | "AlertProvider")
+        }
+        OperatorKind::SealedSecrets => g.contains("bitnami.com") && kind == "SealedSecret",
+        OperatorKind::InferenceExtension => {
+            g.contains("inference.networking") && matches!(kind, "InferencePool" | "InferenceModel")
+        }
+        OperatorKind::LeaderWorkerSet => g.contains("leaderworkerset") && kind == "LeaderWorkerSet",
+        OperatorKind::KubeRay => {
+            g.contains("ray.io") && matches!(kind, "RayCluster" | "RayJob" | "RayService")
+        }
     }
 }
 
@@ -305,6 +330,12 @@ fn operator_matches_discovered_group(operator: OperatorKind, group: &str) -> boo
         OperatorKind::KubeVirt => g.contains("kubevirt.io"),
         OperatorKind::Olm => g.contains("operators.coreos.com"),
         OperatorKind::PrometheusOperator => g.contains("monitoring.coreos.com"),
+        OperatorKind::Velero => g.contains("velero.io"),
+        OperatorKind::Flagger => g.contains("flagger.app"),
+        OperatorKind::SealedSecrets => g.contains("bitnami.com"),
+        OperatorKind::InferenceExtension => g.contains("inference.networking"),
+        OperatorKind::LeaderWorkerSet => g.contains("leaderworkerset"),
+        OperatorKind::KubeRay => g.contains("ray.io"),
     }
 }
 
@@ -495,6 +526,24 @@ fn build_operator_summary_text(
         }
         OperatorKind::PrometheusOperator => {
             format!("{healthy_count}/{total_resources} Prometheus Operator resources Healthy")
+        }
+        OperatorKind::Velero => {
+            format!("{healthy_count}/{total_resources} Velero backups/schedules Healthy")
+        }
+        OperatorKind::Flagger => {
+            format!("{healthy_count}/{total_resources} Flagger Canaries Healthy")
+        }
+        OperatorKind::SealedSecrets => {
+            format!("{healthy_count}/{total_resources} SealedSecrets Synced")
+        }
+        OperatorKind::InferenceExtension => {
+            format!("{healthy_count}/{total_resources} Inference pools/models Healthy")
+        }
+        OperatorKind::LeaderWorkerSet => {
+            format!("{healthy_count}/{total_resources} LeaderWorkerSets Ready")
+        }
+        OperatorKind::KubeRay => {
+            format!("{healthy_count}/{total_resources} KubeRay resources Healthy")
         }
     }
 }
@@ -708,6 +757,23 @@ fn extract_karpenter_row(rec: &ResourceRecord) -> OperatorResourceRow {
                 if let Some(nodes) = json_u64(j, &["status", "resources", "nodes"]) {
                     details.push(("Nodes".to_owned(), nodes.to_string()));
                 }
+                if let Some(budget) = json_at(j, &["spec", "disruption", "budgets"])
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|b| b.get("nodes"))
+                    .and_then(Value::as_str)
+                {
+                    details.push(("Disruption Budget".to_owned(), budget.to_owned()));
+                }
+                if let Some(expire) = json_str(j, &["spec", "template", "spec", "expireAfter"]) {
+                    details.push(("Expire After".to_owned(), expire.to_owned()));
+                }
+                let node_pool_lifecycle = find_condition(j, "ValidationSucceeded")
+                    .and_then(|(s, _, _)| s)
+                    .map(|s| if s == "True" { "Valid" } else { "Invalid" });
+                if let Some(lc) = node_pool_lifecycle {
+                    details.push(("Validation".to_owned(), lc.to_owned()));
+                }
             }
             "NodeClaim" => {
                 if let Some(node_name) = json_str(j, &["status", "nodeName"]) {
@@ -719,6 +785,27 @@ fn extract_karpenter_row(rec: &ResourceRecord) -> OperatorResourceRow {
                 }
                 if let Some(pool) = rec.labels.get("karpenter.sh/nodepool") {
                     details.push(("NodePool".to_owned(), pool.clone()));
+                }
+                let mut stages = Vec::new();
+                for cond_name in [
+                    "Launched",
+                    "Registered",
+                    "Initialized",
+                    "Drifted",
+                    "Terminating",
+                ] {
+                    if let Some((Some("True"), _, _)) = find_condition(j, cond_name) {
+                        stages.push(cond_name);
+                    }
+                }
+                if !stages.is_empty() {
+                    details.push(("Lifecycle".to_owned(), stages.join(" -> ")));
+                }
+                if let Some(cap_type) = rec.labels.get("karpenter.sh/capacity-type") {
+                    details.push(("Capacity Type".to_owned(), cap_type.clone()));
+                }
+                if let Some(instance_type) = rec.labels.get("node.kubernetes.io/instance-type") {
+                    details.push(("Instance Type".to_owned(), instance_type.clone()));
                 }
             }
             "EC2NodeClass" => {
@@ -1260,5 +1347,222 @@ fn fallback_health(status: &str, existing: HealthLevel) -> HealthLevel {
         HealthLevel::Warning
     } else {
         HealthLevel::Pending
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Velero (F-21.4)
+// ---------------------------------------------------------------------------
+fn extract_velero_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let phase = json
+        .and_then(|j| json_str(j, &["status", "phase"]))
+        .or((!rec.status_phase.is_empty()).then_some(rec.status_phase.as_str()))
+        .unwrap_or("Unknown")
+        .to_owned();
+    if let Some(sched) = json.and_then(|j| json_str(j, &["spec", "schedule"])) {
+        details.push(("Schedule".to_owned(), sched.to_owned()));
+    }
+    if let Some(loc) = json.and_then(|j| json_str(j, &["spec", "storageLocation"])) {
+        details.push(("Storage".to_owned(), loc.to_owned()));
+    }
+    if let Some(items) = json.and_then(|j| json_u64(j, &["status", "progress", "itemsBackedUp"])) {
+        details.push(("Items".to_owned(), items.to_string()));
+    }
+    let health = match phase.to_ascii_lowercase().as_str() {
+        "completed" | "available" | "enabled" => HealthLevel::Healthy,
+        "failed" | "partiallyfailed" | "unavailable" => HealthLevel::Error,
+        "inprogress" | "new" => HealthLevel::Pending,
+        _ => fallback_health(&phase, rec.health),
+    };
+    let mut quick_actions = vec!["inspect".to_owned(), "yaml".to_owned()];
+    if kind == "Schedule" || kind == "Backup" {
+        quick_actions.push("trigger-backup".to_owned());
+    }
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status: phase,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Flagger (F-21.4)
+// ---------------------------------------------------------------------------
+fn extract_flagger_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let phase = json
+        .and_then(|j| json_str(j, &["status", "phase"]))
+        .or((!rec.status_phase.is_empty()).then_some(rec.status_phase.as_str()))
+        .unwrap_or("Unknown")
+        .to_owned();
+    if let Some(weight) = json.and_then(|j| json_u64(j, &["status", "canaryWeight"])) {
+        details.push(("Weight".to_owned(), format!("{weight}%")));
+    }
+    if let Some(failed) = json.and_then(|j| json_u64(j, &["status", "failedChecks"])) {
+        details.push(("Failed Checks".to_owned(), failed.to_string()));
+    }
+    if let Some(target) = json.and_then(|j| json_str(j, &["spec", "targetRef", "name"])) {
+        details.push(("Target".to_owned(), target.to_owned()));
+    }
+    let health = match phase.to_ascii_lowercase().as_str() {
+        "initialized" | "succeeded" | "promoting" => HealthLevel::Healthy,
+        "progressing" | "waiting" => HealthLevel::Pending,
+        "failed" => HealthLevel::Error,
+        _ => fallback_health(&phase, rec.health),
+    };
+    let mut quick_actions = vec!["inspect".to_owned()];
+    if kind == "Canary" {
+        quick_actions.extend(["promote".to_owned(), "abort".to_owned(), "retry".to_owned()]);
+    }
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status: phase,
+        health,
+        details,
+        quick_actions,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. Sealed Secrets (F-21.4)
+// ---------------------------------------------------------------------------
+fn extract_sealed_secrets_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    let synced = json.and_then(|j| find_condition(j, "Synced"));
+    let (status, health) = match synced {
+        Some((Some("True"), _, _)) => ("Synced".to_owned(), HealthLevel::Healthy),
+        Some((Some("False"), Some(r), _)) if !r.is_empty() => {
+            (format!("Failed ({r})"), HealthLevel::Error)
+        }
+        Some((Some("False"), _, _)) => ("Failed".to_owned(), HealthLevel::Error),
+        _ => (
+            if rec.status_phase.is_empty() {
+                "Unknown".to_owned()
+            } else {
+                rec.status_phase.clone()
+            },
+            fallback_health(&rec.status_phase, rec.health),
+        ),
+    };
+    if let Some(secret_name) =
+        json.and_then(|j| json_str(j, &["spec", "template", "metadata", "name"]))
+    {
+        details.push(("Target Secret".to_owned(), secret_name.to_owned()));
+    }
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions: vec!["inspect".to_owned(), "status".to_owned()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 12. Gateway API Inference Extension (F-22.1)
+// ---------------------------------------------------------------------------
+fn extract_inference_extension_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let mut details = vec![("Kind".to_owned(), kind.to_owned())];
+    if let Some(port) = json.and_then(|j| json_u64(j, &["spec", "targetPortNumber"])) {
+        details.push(("Target Port".to_owned(), port.to_string()));
+    }
+    if let Some(model) = json.and_then(|j| json_str(j, &["spec", "modelName"])) {
+        details.push(("Model".to_owned(), model.to_owned()));
+    }
+    let status = if rec.status_phase.is_empty() {
+        "Active".to_owned()
+    } else {
+        rec.status_phase.clone()
+    };
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health: fallback_health(&rec.status_phase, rec.health),
+        details,
+        quick_actions: vec!["inspect".to_owned(), "yaml".to_owned()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 13. LeaderWorkerSet (F-22.1)
+// ---------------------------------------------------------------------------
+fn extract_lws_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let desired = json
+        .and_then(|j| json_u64(j, &["spec", "replicas"]))
+        .unwrap_or(1);
+    let ready = json
+        .and_then(|j| json_u64(j, &["status", "readyReplicas"]))
+        .unwrap_or(0);
+    let size = json
+        .and_then(|j| json_u64(j, &["spec", "leaderWorkerTemplate", "size"]))
+        .unwrap_or(1);
+    let details = vec![
+        ("Kind".to_owned(), kind.to_owned()),
+        ("Replicas".to_owned(), format!("{ready}/{desired}")),
+        ("Group Size".to_owned(), size.to_string()),
+    ];
+    let (status, health) = if ready >= desired && desired > 0 {
+        ("Ready".to_owned(), HealthLevel::Healthy)
+    } else if ready > 0 {
+        ("Progressing".to_owned(), HealthLevel::Warning)
+    } else {
+        ("Pending".to_owned(), HealthLevel::Pending)
+    };
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status,
+        health,
+        details,
+        quick_actions: vec!["inspect".to_owned(), "yaml".to_owned()],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. KubeRay (F-22.1)
+// ---------------------------------------------------------------------------
+fn extract_kuberay_row(rec: &ResourceRecord) -> OperatorResourceRow {
+    let kind = rec.key.kind.kind.as_str();
+    let json = rec.summary_json.as_ref();
+    let state = json
+        .and_then(|j| json_str(j, &["status", "state"]))
+        .or_else(|| json.and_then(|j| json_str(j, &["status", "jobStatus"])))
+        .or((!rec.status_phase.is_empty()).then_some(rec.status_phase.as_str()))
+        .unwrap_or("Unknown")
+        .to_owned();
+    let avail = json
+        .and_then(|j| json_u64(j, &["status", "availableWorkerReplicas"]))
+        .unwrap_or(0);
+    let desired = json
+        .and_then(|j| json_u64(j, &["status", "desiredWorkerReplicas"]))
+        .unwrap_or(avail);
+    let details = vec![
+        ("Kind".to_owned(), kind.to_owned()),
+        ("Workers".to_owned(), format!("{avail}/{desired}")),
+    ];
+    let health = match state.to_ascii_lowercase().as_str() {
+        "ready" | "running" | "succeeded" => HealthLevel::Healthy,
+        "failed" | "error" => HealthLevel::Error,
+        "suspended" | "pending" => HealthLevel::Pending,
+        _ => fallback_health(&state, rec.health),
+    };
+    OperatorResourceRow {
+        key: rec.key.clone(),
+        status: state,
+        health,
+        details,
+        quick_actions: vec!["inspect".to_owned(), "yaml".to_owned()],
     }
 }

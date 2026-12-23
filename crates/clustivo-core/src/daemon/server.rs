@@ -1314,11 +1314,25 @@ where
     match write_frame_typed(write_half, frame).await {
         Ok(()) => Ok(()),
         Err(FrameWriteError::Transport(io_err)) => {
-            tracing::warn!(
-                req_id = ?req_id_opt,
-                %io_err,
-                "daemon IPC transport write error; closing client session"
-            );
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::UnexpectedEof
+            ) {
+                tracing::debug!(
+                    req_id = ?req_id_opt,
+                    %io_err,
+                    "daemon IPC client disconnected; closing session"
+                );
+            } else {
+                tracing::warn!(
+                    req_id = ?req_id_opt,
+                    %io_err,
+                    "daemon IPC transport write error; closing client session"
+                );
+            }
             Err(())
         }
         Err(FrameWriteError::RejectedBeforeWrite(reason)) => {
@@ -1357,11 +1371,25 @@ where
             match write_frame_typed(write_half, &fallback).await {
                 Ok(()) => Ok(()),
                 Err(FrameWriteError::Transport(io_err)) => {
-                    tracing::warn!(
-                        req_id,
-                        %io_err,
-                        "daemon IPC transport write error sending frame rejection; closing session"
-                    );
+                    if matches!(
+                        io_err.kind(),
+                        std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionAborted
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) {
+                        tracing::debug!(
+                            req_id,
+                            %io_err,
+                            "daemon IPC client disconnected; closing session"
+                        );
+                    } else {
+                        tracing::warn!(
+                            req_id,
+                            %io_err,
+                            "daemon IPC transport write error sending frame rejection; closing session"
+                        );
+                    }
                     Err(())
                 }
                 Err(FrameWriteError::RejectedBeforeWrite(inner_reason)) => {
@@ -1467,5 +1495,46 @@ mod tests {
                 .expect("read EOF")
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn write_server_frame_isolated_closes_cleanly_on_broken_pipe() {
+        struct BrokenPipeWriter;
+        impl tokio::io::AsyncWrite for BrokenPipeWriter {
+            fn poll_write(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+                _buf: &[u8],
+            ) -> std::task::Poll<std::io::Result<usize>> {
+                std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                )))
+            }
+            fn poll_flush(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: std::pin::Pin<&mut Self>,
+                _cx: &mut std::task::Context<'_>,
+            ) -> std::task::Poll<std::io::Result<()>> {
+                std::task::Poll::Ready(Ok(()))
+            }
+        }
+
+        let mut writer = BrokenPipeWriter;
+        let mut failed_reqs = HashSet::new();
+        let in_flight: Mutex<HashMap<u64, CancellationToken>> = Mutex::new(HashMap::new());
+        let frame = ServerFrame::CommandDone {
+            req_id: 42,
+            ok: true,
+            error: None,
+        };
+        let res =
+            write_server_frame_isolated(&mut writer, &frame, &mut failed_reqs, &in_flight).await;
+        assert!(res.is_err());
     }
 }

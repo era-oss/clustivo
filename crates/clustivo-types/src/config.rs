@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::RedactedSecret;
 use crate::expansion::{TeamSyncConfig, WebServerConfig};
-use crate::identity::ClusterId;
+use crate::identity::{ClusterId, ResourceKindRef};
 use crate::ops::AppProject;
 use crate::update::UpdateSettings;
+use crate::v020::DesktopNotificationSettings;
 
 /// Supported UI languages (Layer 2.5 `clustivo-i18n` guarantees 100% key parity).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -142,6 +143,12 @@ pub struct ClusterUserSettings {
     /// Optional per-cluster Kubernetes API burst rate limit override (`F-01.12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_burst: Option<u32>,
+    /// Manually registered GVKs when cluster-scoped CRD discovery is forbidden (`F-21.5`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned_gvks: Vec<ResourceKindRef>,
+    /// Optional TLS SNI `tls-server-name` override preserved across tunnels (`F-21.8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_server_name_override: Option<String>,
 }
 
 /// k9s-style `:alias` mapping to a canonical GVK or built-in view.
@@ -542,6 +549,18 @@ pub struct AppConfig {
     /// Enabled sandboxed WASM extension IDs (`F-23.10`).
     #[serde(default)]
     pub enabled_wasm_extensions: Vec<String>,
+    /// Optional custom accent swatch hex (`#RRGGBB`) overriding theme accent (`F-21.8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_accent_hex: Option<String>,
+    /// Optional active community theme ID loaded from `<config_dir>/themes/*.toml` (`F-21.8`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_custom_theme_id: Option<String>,
+    /// Opt-in native sidebar vibrancy (`SystemMaterial::Sidebar`) where supported.
+    #[serde(default)]
+    pub sidebar_vibrancy: bool,
+    /// Opt-in background OS desktop notification settings (`F-22.4`).
+    #[serde(default)]
+    pub desktop_notifications: DesktopNotificationSettings,
 }
 
 impl Default for AppConfig {
@@ -593,6 +612,10 @@ impl Default for AppConfig {
             team_sync: TeamSyncConfig::default(),
             web_server: WebServerConfig::default(),
             enabled_wasm_extensions: Vec::new(),
+            custom_accent_hex: None,
+            active_custom_theme_id: None,
+            sidebar_vibrancy: false,
+            desktop_notifications: DesktopNotificationSettings::default(),
         }
     }
 }

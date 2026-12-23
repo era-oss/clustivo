@@ -336,6 +336,91 @@ impl DiscoveryCache {
         }
     }
 
+    /// Merges manually pinned GVKs into the discovery cache (`F-21.5`) so restricted-RBAC
+    /// clusters can watch/list user-registered CRDs even when CRD discovery returns `403`.
+    /// Existing discovered entries with the same canonical key are preserved.
+    pub fn merge_pinned_gvks(&self, gvks: &[ResourceKindRef]) {
+        for raw in gvks {
+            let kind = raw.kind.trim();
+            let version = raw.version.trim();
+            if kind.is_empty() || version.is_empty() {
+                continue;
+            }
+            let group = raw.group.trim().to_owned();
+            let plural = if raw.plural.trim().is_empty() {
+                format!("{}s", kind.to_ascii_lowercase())
+            } else {
+                raw.plural.trim().to_owned()
+            };
+            let api_version = if group.is_empty() {
+                version.to_owned()
+            } else {
+                format!("{group}/{version}")
+            };
+            let kind_ref = ResourceKindRef {
+                group: group.clone(),
+                version: version.to_owned(),
+                kind: kind.to_owned(),
+                plural: plural.clone(),
+                short_names: raw.short_names.clone(),
+                namespaced: raw.namespaced,
+                category: classify_resource_category(&group, kind),
+            };
+            let key = kind_ref.canonical_key();
+            let already_present = self
+                .all_versions
+                .read()
+                .map(|g| g.contains_key(&key))
+                .unwrap_or(false);
+            if already_present {
+                continue;
+            }
+            let api_resource = ApiResource {
+                group,
+                version: version.to_owned(),
+                api_version,
+                kind: kind.to_owned(),
+                plural,
+            };
+            let capabilities = ApiCapabilities {
+                scope: if kind_ref.namespaced {
+                    Scope::Namespaced
+                } else {
+                    Scope::Cluster
+                },
+                subresources: Vec::new(),
+                operations: vec![
+                    verbs::GET.to_owned(),
+                    verbs::LIST.to_owned(),
+                    verbs::WATCH.to_owned(),
+                ],
+            };
+            let discovered = DiscoveredResource {
+                kind_ref,
+                api_resource,
+                capabilities,
+                printer_columns: Vec::new(),
+            };
+            self.register_resource(discovered, true);
+        }
+    }
+
+    /// Returns a cloned snapshot of the discovery cache (e.g. for fanning out multi-namespace tasks).
+    #[must_use]
+    pub fn clone_snapshot(&self) -> Self {
+        Self {
+            resources: RwLock::new(self.resources.read().map(|g| g.clone()).unwrap_or_default()),
+            all_versions: RwLock::new(
+                self.all_versions
+                    .read()
+                    .map(|g| g.clone())
+                    .unwrap_or_default(),
+            ),
+            used_aggregated: RwLock::new(self.used_aggregated()),
+            used_fallback: RwLock::new(self.used_fallback()),
+        }
+    }
+
     /// Returns `true` if the most recent refresh succeeded via Aggregated Discovery v2.
     #[must_use]
     pub fn used_aggregated(&self) -> bool {
@@ -1637,6 +1722,164 @@ pub fn has_capi_crds(discovery: &DiscoveryCache) -> bool {
         .any(|k| k.group == "cluster.x-k8s.io" || k.group == "controlplane.cluster.x-k8s.io")
 }
 
+/// Raw snapshot of Velero (`velero.io/v1`) backup & restore resources (`F-21.4`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VeleroRawSnapshot {
+    pub detected: bool,
+    pub backups: Vec<serde_json::Value>,
+    pub restores: Vec<serde_json::Value>,
+    pub schedules: Vec<serde_json::Value>,
+}
+
+/// Gracefully probes and fetches Velero (`velero.io/v1`) resources (`F-21.4`).
+/// Returns empty lists on `403`/`404`.
+pub async fn fetch_velero_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<VeleroRawSnapshot, AppError> {
+    const VERSIONS: &[&str] = &["v1"];
+    let (backups, restores, schedules) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "velero.io",
+            VERSIONS,
+            "Backup",
+            "backups",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "velero.io",
+            VERSIONS,
+            "Restore",
+            "restores",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "velero.io",
+            VERSIONS,
+            "Schedule",
+            "schedules",
+            namespace,
+        ),
+    )?;
+    let detected = !backups.is_empty() || !restores.is_empty() || !schedules.is_empty();
+    Ok(VeleroRawSnapshot {
+        detected,
+        backups,
+        restores,
+        schedules,
+    })
+}
+
+/// Raw snapshot of Flagger (`flagger.app/v1beta1`) progressive delivery resources (`F-21.4`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FlaggerRawSnapshot {
+    pub detected: bool,
+    pub canaries: Vec<serde_json::Value>,
+    pub metric_templates: Vec<serde_json::Value>,
+}
+
+/// Gracefully probes and fetches Flagger (`flagger.app/v1beta1`) resources (`F-21.4`).
+/// Returns empty lists on `403`/`404`.
+pub async fn fetch_flagger_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<FlaggerRawSnapshot, AppError> {
+    const VERSIONS: &[&str] = &["v1beta1", "v1alpha3"];
+    let (canaries, metric_templates) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "flagger.app",
+            VERSIONS,
+            "Canary",
+            "canaries",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "flagger.app",
+            VERSIONS,
+            "MetricTemplate",
+            "metrictemplates",
+            namespace,
+        ),
+    )?;
+    let detected = !canaries.is_empty() || !metric_templates.is_empty();
+    Ok(FlaggerRawSnapshot {
+        detected,
+        canaries,
+        metric_templates,
+    })
+}
+
+/// Raw snapshot of AI/LLM workload CRDs (`InferencePool`, `LeaderWorkerSet`, `RayCluster`/`RayService`) (`F-22.1`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AiWorkloadRawSnapshot {
+    pub detected: bool,
+    pub inference_pools: Vec<serde_json::Value>,
+    pub leader_worker_sets: Vec<serde_json::Value>,
+    pub ray_clusters: Vec<serde_json::Value>,
+    pub ray_services: Vec<serde_json::Value>,
+}
+
+/// Gracefully probes and fetches AI/LLM workload CRDs (`F-22.1`).
+/// Returns empty lists on `403`/`404`.
+pub async fn fetch_ai_workload_resources(
+    client: &Client,
+    namespace: Option<&str>,
+) -> Result<AiWorkloadRawSnapshot, AppError> {
+    const INF_VERSIONS: &[&str] = &["v1alpha2", "v1"];
+    const LWS_VERSIONS: &[&str] = &["v1", "v1beta1"];
+    const RAY_VERSIONS: &[&str] = &["v1", "v1alpha1"];
+    let (inference_pools, leader_worker_sets, ray_clusters, ray_services) = tokio::try_join!(
+        list_optional_resource_with_version_fallback(
+            client,
+            "inference.networking.x-k8s.io",
+            INF_VERSIONS,
+            "InferencePool",
+            "inferencepools",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "leaderworkerset.x-k8s.io",
+            LWS_VERSIONS,
+            "LeaderWorkerSet",
+            "leaderworkersets",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "ray.io",
+            RAY_VERSIONS,
+            "RayCluster",
+            "rayclusters",
+            namespace,
+        ),
+        list_optional_resource_with_version_fallback(
+            client,
+            "ray.io",
+            RAY_VERSIONS,
+            "RayService",
+            "rayservices",
+            namespace,
+        ),
+    )?;
+    let detected = !inference_pools.is_empty()
+        || !leader_worker_sets.is_empty()
+        || !ray_clusters.is_empty()
+        || !ray_services.is_empty();
+    Ok(AiWorkloadRawSnapshot {
+        detected,
+        inference_pools,
+        leader_worker_sets,
+        ray_clusters,
+        ray_services,
+    })
+}
+
 /// Gracefully probes and fetches Cluster API (`cluster.x-k8s.io/*`,
 /// `controlplane.cluster.x-k8s.io/*`) resources (`F-23.5`). Returns empty lists on `403`/`404`.
 pub async fn fetch_capi_resources(
@@ -2713,5 +2956,37 @@ mod tests {
                 .any(|k| k.kind == "NetworkPolicy" && k.group == "networking.k8s.io")
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn merge_pinned_gvks_registers_custom_crds_without_overwriting_existing() {
+        let cache = DiscoveryCache::new();
+        cache.seed_builtin_fallback();
+        let before_count = cache.list_kinds().len();
+
+        let custom = ResourceKindRef {
+            group: "example.io".to_owned(),
+            version: "v1".to_owned(),
+            kind: "Widget".to_owned(),
+            plural: "widgets".to_owned(),
+            short_names: Vec::new(),
+            namespaced: true,
+            category: ResourceCategory::Custom,
+        };
+        let duplicate_pod = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "Pod".to_owned(),
+            plural: "pods".to_owned(),
+            short_names: Vec::new(),
+            namespaced: true,
+            category: ResourceCategory::Workloads,
+        };
+        cache.merge_pinned_gvks(&[custom.clone(), duplicate_pod]);
+
+        assert_eq!(cache.list_kinds().len(), before_count + 1);
+        let resolved = cache.resolve_kind(&custom).expect("widget should resolve");
+        assert_eq!(resolved.api_resource.plural, "widgets");
+        assert_eq!(resolved.api_resource.api_version, "example.io/v1");
     }
 }

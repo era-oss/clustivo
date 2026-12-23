@@ -1613,6 +1613,15 @@ impl RealCoreBackend {
             .filter(|s| !s.is_empty())
             .map(std::path::PathBuf::from);
         self.pool.set_cluster_ca_bundle_path(cluster_id, ca_path);
+        let tls_sni = cfg
+            .cluster_overrides
+            .get(cluster_id)
+            .and_then(|ov| ov.tls_server_name_override.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        self.pool
+            .set_cluster_tls_server_name_override(cluster_id, tls_sni);
         if let Some(ov) = cfg.cluster_overrides.get(cluster_id) {
             self.pool.apply_cluster_user_settings(cluster_id, ov);
         }
@@ -1877,6 +1886,11 @@ impl RealCoreBackend {
         let mut used_fallback_discovery = false;
         if let Ok(session) = self.pool.session(cluster_id) {
             session.set_fallback_namespaces(fallback_ns.clone());
+            if let Some(ov) = self.config().cluster_overrides.get(cluster_id)
+                && !ov.pinned_gvks.is_empty()
+            {
+                session.discovery.merge_pinned_gvks(&ov.pinned_gvks);
+            }
             used_fallback_discovery = session.discovery.used_fallback();
         }
 
@@ -3077,6 +3091,12 @@ impl RealCoreBackend {
         affected.extend(next_cfg.cluster_overrides.keys().cloned());
         for cid in &affected {
             self.apply_cluster_ca_bundle_override(cid, &next_cfg);
+            if let Ok(session) = self.pool.session(cid)
+                && let Some(ov) = next_cfg.cluster_overrides.get(cid)
+                && !ov.pinned_gvks.is_empty()
+            {
+                session.discovery.merge_pinned_gvks(&ov.pinned_gvks);
+            }
         }
         self.replace_in_memory_config(next_cfg);
         if kubeconfig_paths_changed {
@@ -3698,20 +3718,37 @@ impl RealCoreBackend {
                         spec.target,
                         LogTarget::Workload { .. } | LogTarget::LabelSelector(_)
                     );
-                let result = if use_rollout_watch {
-                    // Use bidirectional `link_cancellation` + RAII guard so bridge tasks never leak
-                    // (`CONC-11`).
-                    let (linked, _link_guard) = link_cancellation(&session.cancel, &child_cancel);
-                    stream_logs_watching_rollout(
-                        session.client.clone(),
-                        &session.discovery,
-                        spec,
-                        log_tx,
-                        linked,
-                    )
-                    .await
+                let primary_tx = log_tx.clone();
+                let primary_fut = async {
+                    if use_rollout_watch {
+                        // Use bidirectional `link_cancellation` + RAII guard so bridge tasks never
+                        // leak (`CONC-11`).
+                        let (linked, _link_guard) =
+                            link_cancellation(&session.cancel, &child_cancel);
+                        stream_logs_watching_rollout(
+                            session.client.clone(),
+                            &session.discovery,
+                            spec.clone(),
+                            primary_tx,
+                            linked,
+                        )
+                        .await
+                    } else {
+                        self.pool
+                            .stream_logs(spec.clone(), primary_tx, child_cancel.clone())
+                            .await
+                    }
+                };
+                let result = if !spec.additional_cluster_ids.is_empty() {
+                    let (res, ()) = tokio::join!(
+                        primary_fut,
+                        self.stream_additional_cluster_logs(&spec, log_tx, child_cancel.clone())
+                    );
+                    res
                 } else {
-                    self.pool.stream_logs(spec, log_tx, child_cancel).await
+                    let res = primary_fut.await;
+                    drop(log_tx);
+                    res
                 };
                 if tokio::time::timeout(Duration::from_secs(2), &mut fwd)
                     .await
@@ -4982,6 +5019,26 @@ impl RealCoreBackend {
             }
 
             // --- F-20 & F-23 boxed dispatcher (keeps `execute_inner` stack frame compact on 2 MiB debug threads) ---
+            other @ (CoreCommand::BuildImageInventory { .. }
+            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+            | CoreCommand::RunComplianceScorecard { .. }
+            | CoreCommand::AnalyzeStrandedCapacity { .. }
+            | CoreCommand::VeleroTriggerBackup { .. }
+            | CoreCommand::FlaggerCanaryAction { .. }
+            | CoreCommand::LoadCustomViews
+            | CoreCommand::SaveCustomViews { .. }
+            | CoreCommand::TailContainerFile { .. }
+            | CoreCommand::DownloadContainerTarArchive { .. }
+            | CoreCommand::UploadContainerFile { .. }
+            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
+            | CoreCommand::ListCustomThemes
+            | CoreCommand::SaveCustomTheme(_)
+            | CoreCommand::InspectAiWorkloads { .. }
+            | CoreCommand::GenerateAutoFixPatch { .. }
+            | CoreCommand::InspectVClusterLineage { .. }
+            | CoreCommand::TestDesktopNotification { .. }) => {
+                self.execute_v020_command(other, events, cancel).await
+            }
             other => self.execute_f20_f23_command(other, events, cancel).await,
         }
     }
@@ -6168,6 +6225,7 @@ mod r3_polish_tests {
                 "echo 'To sign in, open https://device.sso.local and enter code ABCD-1234' >&2; exit 0".to_owned(),
             ],
             exec_env: BTreeMap::new(),
+            tls_server_name: None,
         };
         backend.pool.register_contexts(vec![ctx]);
 

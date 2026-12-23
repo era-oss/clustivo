@@ -6,9 +6,11 @@ pub mod backup;
 pub mod daemon_transport;
 pub mod diagnostics;
 pub mod keychain;
+pub mod notifications;
 pub mod os_utils;
 pub mod paths;
 pub mod process;
+pub mod slice_export;
 pub mod ssh_config;
 pub mod store;
 pub mod sync_crypto;
@@ -38,6 +40,7 @@ pub use diagnostics::{
 pub use keychain::{
     CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, MockKeychainBackend, OsKeychainBackend,
 };
+pub use notifications::{is_within_quiet_hours, send_desktop_notification};
 pub use os_utils::{
     ClipboardBackend, InMemoryClipboard, OsClipboardBackend, bump_clipboard_generation,
     copy_to_clipboard, copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using,
@@ -52,18 +55,21 @@ pub use process::{
     command_no_window, detect_platform_profile, resolve_login_shell_path, split_kubeconfig_env,
     split_kubeconfig_env_for_mode, std_command_no_window,
 };
+pub use slice_export::{validate_relative_slice_path, write_sliced_gitops_directory};
 pub use ssh_config::{
     discover_vscode_ssh_config_paths, parse_ssh_config_hosts, parse_ssh_config_str,
 };
 pub use store::{
     APP_ERROR_BURST_WINDOW_MS, AliasesFile, AuditLogEntry, KeymapsFile, LATEST_SCHEMA_VERSION,
-    LocalStore, MAX_STORED_APP_ERROR_LOGS, PluginsFile, PoliciesFile, PromQlFile,
-    SanitizerSuppression, app_error_entry_matches_filter, compute_app_error_fingerprint,
-    load_aliases_or_default, load_config_or_default, load_keymaps_or_default,
-    load_plugins_or_default, load_policies_or_default, load_promql_snippets_or_default,
+    LocalStore, MAX_CUSTOM_THEME_FILE_BYTES, MAX_CUSTOM_THEMES, MAX_STORED_APP_ERROR_LOGS,
+    PluginsFile, PoliciesFile, PromQlFile, SanitizerSuppression, ViewsFile,
+    app_error_entry_matches_filter, compute_app_error_fingerprint, load_aliases_or_default,
+    load_config_or_default, load_custom_themes, load_keymaps_or_default, load_plugins_or_default,
+    load_policies_or_default, load_promql_snippets_or_default, load_views_or_default,
     merge_burst_detail, read_toml_or_default, save_aliases_atomic, save_config_atomic,
-    save_keymaps_atomic, save_plugins_atomic, save_policies_atomic, save_promql_snippets_atomic,
-    ui_workspace_state_kv_key, upsert_keymap_binding, write_toml_atomic,
+    save_custom_theme_atomic, save_keymaps_atomic, save_plugins_atomic, save_policies_atomic,
+    save_promql_snippets_atomic, save_views_atomic, ui_workspace_state_kv_key,
+    upsert_keymap_binding, validate_custom_theme, write_toml_atomic,
 };
 pub use sync_crypto::{
     DEFAULT_SYNC_KDF_ITERATIONS, MAX_SYNC_KDF_ITERATIONS, MIN_SYNC_KDF_ITERATIONS,

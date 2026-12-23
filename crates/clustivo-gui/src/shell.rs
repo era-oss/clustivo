@@ -30,7 +30,7 @@ use crate::state::{
     InspectorTab, LogsPresentationMode, PaletteMode, SidebarSectionId, ViewScope,
     crd_domain_for_group, format_utc_hms, parse_sign_in_hint, strip_distro_version,
 };
-use crate::theme::{ClustivoTheme, resolve_cached_theme};
+use crate::theme::{ClustivoTheme, resolve_cached_theme_with_overrides};
 use crate::views::logs::LogsRenderMode;
 use crate::views::palette::{OverlayMenuHooks, mount_overlays};
 use crate::views::{ViewRenderCtx, chip_pill, h_divider, status_pill};
@@ -51,10 +51,17 @@ pub fn render_shell<S: GuiHost>(
         cx.reduced_motion(true);
     }
 
-    let theme_arc = resolve_cached_theme(
+    let active_custom_theme = gui
+        .config
+        .active_custom_theme_id
+        .as_deref()
+        .and_then(|id| gui.custom_themes.iter().find(|t| t.id == id));
+    let theme_arc = resolve_cached_theme_with_overrides(
         gui.config.theme,
         cx.system_dark(),
         gui.config.clamped_font_scale(),
+        gui.config.custom_accent_hex.as_deref(),
+        active_custom_theme,
     );
     let theme = &*theme_arc;
     let k = &theme.kit;
@@ -2508,7 +2515,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             let expanded = gui.sidebar_section_expanded(pinned_sec);
             let slug = pinned_sec.slug().to_owned();
             sb = sb.section(
-                SidebarSection::new(tr(lang, "sidebar.pinned").to_uppercase())
+                SidebarSection::new(tr(lang, "sidebar.pinned_section"))
                     .key(pinned_sec.key())
                     .collapsed(!expanded)
                     .count(pinned_rows.len())
@@ -2945,6 +2952,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             &[
                 ActiveView::Sanitizer,
                 ActiveView::Security,
+                ActiveView::Compliance,
                 ActiveView::PolicyReports,
                 ActiveView::AttackPaths,
                 ActiveView::RuntimeSecurity,
@@ -2958,6 +2966,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             tr(lang, "sidebar.group.capacity"),
             &[
                 ActiveView::Capacity,
+                ActiveView::Images,
                 ActiveView::Orphans,
                 ActiveView::PvcDisk,
             ],
@@ -3122,7 +3131,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
 
     let footer_bar = render_sidebar_error_footer(ctx, row_h);
 
-    col()
+    let mut sidebar_root = col()
         .key("clustivo-sidebar")
         .w_full()
         .h_full()
@@ -3134,7 +3143,11 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 .footer(persona_bar)
                 .footer(footer_bar)
                 .build(k),
-        )
+        );
+    if gui.config.sidebar_vibrancy && gui.config.theme != ThemeKind::HighContrast {
+        sidebar_root = sidebar_root.system_material(rune::SystemMaterial::Sidebar);
+    }
+    sidebar_root
 }
 
 /// Global Mode Sidebar rendered when `gui.active_view.scope() == ViewScope::Global` (`lens-2026` §1.3).
@@ -3264,7 +3277,7 @@ fn render_global_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> 
 
     let footer_bar = render_sidebar_error_footer(ctx, row_h);
 
-    col()
+    let mut sidebar_root = col()
         .key("clustivo-sidebar")
         .w_full()
         .h_full()
@@ -3275,7 +3288,11 @@ fn render_global_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, row_h: f32) -> 
             sb.footer(h_divider(k.c.border_weak))
                 .footer(footer_bar)
                 .build(k),
-        )
+        );
+    if gui.config.sidebar_vibrancy && gui.config.theme != ThemeKind::HighContrast {
+        sidebar_root = sidebar_root.system_material(rune::SystemMaterial::Sidebar);
+    }
+    sidebar_root
 }
 
 /// Shared pinned Error Logs + AI + Settings compact sidebar footer (`DR-39`, `error_logs_view_audit.rs`).
@@ -3644,13 +3661,14 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         ActiveView::TemplatesPreview => &sidebar_icons::ICON_CONFIG,
         ActiveView::Sanitizer
         | ActiveView::Security
+        | ActiveView::Compliance
         | ActiveView::PolicyReports
         | ActiveView::AttackPaths
         | ActiveView::RuntimeSecurity
         | ActiveView::Reachability
         | ActiveView::Upgrade => &sidebar_icons::ICON_SECURITY,
         ActiveView::Rbac => &sidebar_icons::ICON_RBAC,
-        ActiveView::Capacity | ActiveView::Orphans | ActiveView::PvcDisk => {
+        ActiveView::Capacity | ActiveView::Images | ActiveView::Orphans | ActiveView::PvcDisk => {
             &sidebar_icons::ICON_CAPACITY
         }
         ActiveView::Catalog | ActiveView::Fleet => &sidebar_icons::ICON_FLEET,
@@ -3902,6 +3920,7 @@ fn sidebar_domain_health(
         SidebarSectionId::DomainSecurity => &[
             ActiveView::Sanitizer,
             ActiveView::Security,
+            ActiveView::Compliance,
             ActiveView::PolicyReports,
             ActiveView::AttackPaths,
             ActiveView::RuntimeSecurity,
@@ -3911,6 +3930,7 @@ fn sidebar_domain_health(
         ],
         SidebarSectionId::DomainCapacity => &[
             ActiveView::Capacity,
+            ActiveView::Images,
             ActiveView::Orphans,
             ActiveView::PvcDisk,
         ],

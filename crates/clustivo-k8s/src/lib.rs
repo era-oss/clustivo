@@ -12,6 +12,7 @@ pub mod exec;
 pub mod fakekube;
 #[cfg(test)]
 mod fakekube_tests;
+pub mod image_freshness;
 pub mod kubeconfig;
 pub mod logs;
 pub mod metrics;
@@ -35,13 +36,15 @@ pub use codec::{
 };
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
 pub use discovery::{
-    ArgoCdRawSnapshot, AutoScalingRawSnapshot, CapiRawSnapshot, DEFAULT_SWEEP_ALL_MAX_RECORDS,
-    DiscoveredResource, DiscoveryCache, DraRawSnapshot, EsoRawSnapshot, FederationRawSnapshot,
-    FluxRawSnapshot, PipelinesRawSnapshot, PrinterColumnSpec, RuntimeSecurityPodKind,
-    RuntimeSecurityPodTarget, RuntimeSecurityRawSnapshot, classify_resource_category,
-    detect_pipeline_crds, fetch_argocd_resources, fetch_autoscaling_resources,
-    fetch_capi_resources, fetch_dra_resources, fetch_eso_resources, fetch_federation_resources,
-    fetch_flux_resources, fetch_pipeline_resources, fetch_runtime_security_resources,
+    AiWorkloadRawSnapshot, ArgoCdRawSnapshot, AutoScalingRawSnapshot, CapiRawSnapshot,
+    DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache, DraRawSnapshot,
+    EsoRawSnapshot, FederationRawSnapshot, FlaggerRawSnapshot, FluxRawSnapshot,
+    PipelinesRawSnapshot, PrinterColumnSpec, RuntimeSecurityPodKind, RuntimeSecurityPodTarget,
+    RuntimeSecurityRawSnapshot, VeleroRawSnapshot, classify_resource_category,
+    detect_pipeline_crds, fetch_ai_workload_resources, fetch_argocd_resources,
+    fetch_autoscaling_resources, fetch_capi_resources, fetch_dra_resources, fetch_eso_resources,
+    fetch_federation_resources, fetch_flagger_resources, fetch_flux_resources,
+    fetch_pipeline_resources, fetch_runtime_security_resources, fetch_velero_resources,
     find_runtime_security_pods, has_capi_crds, has_federation_crds, has_tetragon_crds,
     list_ip_addresses, list_service_cidrs, list_volume_attributes_classes, sweep_all_resources,
 };
@@ -55,6 +58,10 @@ pub use exec::{
     attach_ephemeral_container, attach_pod, create_node_debug_pod, delete_node_debug_pod, exec_pod,
     wait_for_pod_running,
 };
+pub use image_freshness::{
+    DockerRegistryAuth, ParsedImageRef, load_docker_registry_auth_readonly, parse_image_ref,
+    parse_oci_tags_json, pick_latest_semver_tag,
+};
 pub use kubeconfig::{
     DetectedAuthProvider, InteractiveExecOutcome, InteractiveExecProgress, KubeconfigCatalog,
     KubeconfigWatcher, MAX_INTERACTIVE_EXEC_WAIT, ResolvedKubeContext,
@@ -63,8 +70,9 @@ pub use kubeconfig::{
     stable_cluster_id, wait_for_interactive_exec_plugin,
 };
 pub use logs::{
-    DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, deterministic_pod_color_index, fetch_pod_logs_once,
-    parse_log_line, stream_logs, stream_logs_watching_rollout, strip_ansi_escapes,
+    DEFAULT_MAX_LOG_STREAMS, ResolvedLogTarget, deduplicated_log_namespaces,
+    deterministic_pod_color_index, fetch_pod_logs_once, parse_log_line, stream_logs,
+    stream_logs_watching_rollout, strip_ansi_escapes,
 };
 pub use metrics::{
     CfsAndOomMetrics, DcgmGpuMetrics, DcgmGpuQueries, DiscoveredPrometheusService,
@@ -80,15 +88,18 @@ pub use metrics::{
     promql_node_psi, promql_oom_kills, promql_tetragon_policy_events, query_hubble_l7_metrics,
 };
 pub use mutations::{
-    ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES, SSA_FIELD_MANAGER,
-    apply_pod_resize, apply_yaml, cordon_node, delete_resource, drain_node, evict_pod,
-    export_service_account_kubeconfig, fetch_resource_yaml, force_finalize, list_container_files,
-    manifest_dependency_tier, parse_ls_la_output, patch_node_taints_labels, patch_secret_data,
+    ApplyOutcome, DrainOptions, DrainReport, MAX_CONTAINER_FILE_READ_BYTES,
+    MAX_CONTAINER_FILE_UPLOAD_BYTES, MAX_CONTAINER_TAR_DOWNLOAD_BYTES, SSA_FIELD_MANAGER,
+    apply_pod_resize, apply_yaml, cordon_node, create_velero_backup, delete_resource,
+    download_container_tar_archive, drain_node, evict_pod, export_service_account_kubeconfig,
+    fetch_resource_yaml, force_finalize, list_container_files, manifest_dependency_tier,
+    parse_ls_la_output, patch_flagger_canary, patch_node_taints_labels, patch_secret_data,
     patch_secret_data_raw, preview_pod_resize, read_container_file, resize_pvc, reveal_secret,
     reveal_secret_entries, rollout_pause, rollout_restart, rollout_resume, rollout_rollback,
     sanitize_container_path, scale_workload, set_default_ingress_class,
-    sort_manifests_by_dependency, suspend_job_or_cronjob, trigger_cronjob, uncordon_node,
-    update_pvc_volume_attributes_class, validate_pod_resize_against_live_pod,
+    sort_manifests_by_dependency, suspend_job_or_cronjob, tail_container_file_lines,
+    trigger_cronjob, uncordon_node, update_pvc_volume_attributes_class, upload_container_file,
+    validate_pod_resize_against_live_pod,
 };
 pub use network::{
     ApiRateLimiter, DEFAULT_SSH_TUNNEL_READY_TIMEOUT, DefaultSshTunnelHook,

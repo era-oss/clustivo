@@ -296,6 +296,8 @@ fn safety_guard_exhaustive_mutation_invariant_and_apply_yaml_prompt() {
             max_concurrent_streams: 4,
             include_init_containers: false,
             watch_rollout: true,
+            additional_namespaces: Vec::new(),
+            additional_cluster_ids: Vec::new(),
         }),
         CoreCommand::StopLogStream {
             stream_id: LogStreamId::new("l1"),

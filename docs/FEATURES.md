@@ -73,7 +73,7 @@ These constraints are enforced at architecture review and CI levels across every
 
 ## 3. Deduplicated Master Feature Catalog
 
-**Catalog Summary:** **144 features across 21 pillars (`F-01.1`–`F-20.8`, `F-23.1`–`F-23.10`)** — locked into **`v0.1.0` scope**: `113` implemented & verified through Code Review Rounds 1–5 + Stage C live 2-node `k3d` E2E (`F-01`–`F-17`), `1` partially deferred (`F-02.6` secondary OS window tear-out; M1 per-cluster workspace state persistence is implemented & tested), `6` in progress (`F-18.1`–`F-18.6` Application Error Logging & Diagnostics), `6` planned/in-progress (`F-19.1`–`F-19.6` Cross-Platform User-Space Daemon, Always Keep-Alive default), `8` specified P0 (`F-20.1`–`F-20.8` Global P0 Expansion; see [spec-f20-p0.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/spec-f20-p0.md)), and `10` promoted opt-in zero-bloat expansion features (`F-23.1`–`F-23.10`, promoted from `R-01, R-02, R-03, R-05, R-06, R-07, R-08, R-09, R-10, R-12`; see [spec-f23-expansion.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/spec-f23-expansion.md)). P1/P2 gaps (`F-21.1`–`F-22.4`) are tracked in the `v0.2.0` roadmap, and only `R-04` and `R-11` remain in §5 Future Research Backlog. See [feature-map-verification.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/audits/feature-map-verification.md) for complete source-to-feature traceability.
+**Catalog Summary:** **155 features across 21+ pillars (`F-01.1`–`F-20.8`, `F-21.1`–`F-21.6`, `F-21.8`, `F-22.1`–`F-22.4`, `F-23.1`–`F-23.10`)** — all core `v0.1.x` features (`F-01`–`F-20`, `F-23.1`–`F-23.10`), **Lens 2026 Sprints 1–3** (`Cluster Overview`, `Auto Scaling`, `Device Resources`, `Argo CD` + Rollouts, `Flux CD`, `External Secrets`), **UX Phase 2** (Sidebar vibrancy/`PINNED`, `Cluster Catalog` redesign + double-click open, Pod `Actions` 5-group redesign, GPU charts on `Cluster Overview`, `Logs` container/multi-ns controls, `Inspector` `SegmentedControl` + tear-out window `F-02.6`), and **`v0.2.0` desktop features** (`F-21.1`–`F-21.6`, `F-21.8`, `F-22.1`–`F-22.3`, `F-22.4` OS desktop notifications + zero-bloat ABI v1 WASM registry) are implemented. *(Note: `F-21.7` is consolidated into `F-23.6` `:intercept`; `wasmtime` is intentionally omitted to uphold the zero-bloat posture unless explicitly opted in.)* Only **`R-04`** (ClickHouse / cloud billing APIs) and **`R-11`** (mobile companion) remain in §5 Future Research Backlog. See [feature-map-verification.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/audits/feature-map-verification.md) for traceability.
 
 **Legend:**
 - **Milestone:** `M1` (Core Daily Driver) · `M2` (Full Ops, Tunnels, Metrics & GitOps) · `M3` (Cloud Wizards, Schema Docs, Security, FinOps, AI/MCP & Packaging)
@@ -420,25 +420,25 @@ Promoted from §5 (`R-01, R-02, R-03, R-05, R-06, R-07, R-08, R-09, R-10, R-12`)
 - **Opt-In Power Expansion (`F-23.1`–`F-23.10`, Pillar 3.21):** Encrypted Team/Org Sync (`:sync`), Self-Hosted Multi-Tenant Web Mode (`clustivo --web-server`), Hubble L7 Flow Inspector (`:hubble`), Diff-Gated GitOps PR Optimizer (`:gitops-pr`), Local K8s Lifecycle & CAPI Wizards (`:local-clusters`), `SafetyGuard`-Gated Traffic Intercept Launcher (`:intercept`), Tekton/Argo Workflows Pipelines & IDP Cards (`:pipelines`), Live Falco/Tetragon Runtime Security Streams (`:runtime-sec`), Karmada/OCM/Rancher Fleet Federation (`:federation`), and Helm/Kustomize Template Preview + Local WASM Extension Registry (`:templates-preview` / `:wasm`). See [spec-f23-expansion.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/spec-f23-expansion.md).
 - **Cross-Platform Packaging & Supply Chain:** `cargo-dist` 6-target release pipeline (`.dmg` notarized + Homebrew, `.msi` + Winget/Scoop, `.AppImage`/`.deb`/`.rpm`/Flatpak/AUR/Nix) + automated CycloneDX SBOM generation.
 
-### 4.4 Post-v0.1.0 Roadmap (`v0.2.0` — `F-21` P1 & `F-22` P2)
+### 4.4 `v0.2.0` Expansion (`F-21` P1 & `F-22` P2) — Implemented Status
 
-Deferred cleanly beyond `v0.1.0` (144 features / 21 pillars) so the initial release stays sharply focused and thoroughly verified (full gap context in [research-global-gap-round2.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/research-global-gap-round2.md) §3.2–§3.3):
+All local-first, zero-bloat items from [research-global-gap-round2.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/research-global-gap-round2.md) §3.2–§3.3 are now implemented across `clustivo-types` → `clustivo-analysis`/`clustivo-platform`/`clustivo-k8s` → `clustivo-core` → `clustivo-i18n` → `clustivo-gui`:
 
-- **P1 Power-User Additions (`F-21.1`–`F-21.8`):**
-  - `F-21.1` Cluster Container Image & Helm Chart Inventory + Opt-In Freshness / Tag-Skew Audit (`:images`)
-  - `F-21.2` NSA-CISA, CIS Benchmark & MITRE ATT&CK Hardening Compliance Scorecard (`:compliance`)
-  - `F-21.3` Stranded Capacity & Scheduling-Blocker Diagnostics
-  - `F-21.4` Expanded Auto-Activated Operator Micro-Views (Velero DR, Argo Rollouts / Flagger, Bitnami `SealedSecrets`, Deep Karpenter Lifecycle)
-  - `F-21.5` Declarative Custom JSONPath Table Columns (`views.toml`) & Manual GVK Registration for Restricted-RBAC CRDs
-  - `F-21.6` Enhanced Container File Browser (`tail -F`, Multi-File `.tar` Download/Upload) & `kubectl-slice` GitOps Directory Export
-  - `F-21.7` Companion Local-Dev Traffic-Intercept & Packet-Capture Launchers (`MirrorD` / `telepresence` / `kubectl-sniff`)
-  - `F-21.8` Importable Community Theme Packs (`themes.toml`), Custom Accent Swatches & Kubeconfig `tls-server-name` SNI Preservation
-- **P2 Strategic Expansions (`F-22.1`–`F-22.4`) & Deferred Multi-Window:**
-  - `F-22.1` Cloud-Native AI / LLM Workload Micro-Views (`InferencePool`, `LeaderWorkerSet`, `KubeRay`) & Idle-GPU Waste Attribution
-  - `F-22.2` Diff-Gated Safe Auto-Fix Quick-Actions for Sanitizer & Compliance Findings
-  - `F-22.3` `vCluster` Host↔Virtual Lineage & Opt-In Local CLI Lifecycle Companion
-  - `F-22.4` Full Sandboxed WASM Extension Runtime (`wasmtime`) & Daemon-Backed Persistent Background OS Notifications
-  - `F-02.6` Secondary OS Window Tab Tear-Out (M1 per-cluster workspace state persistence already shipped in `v0.1.0`)
+- **P1 Power-User Additions (`F-21.1`–`F-21.6`, `F-21.8`):**
+  - `F-21.1` **Implemented:** Cluster Container Image & Helm Chart Inventory + Opt-In Freshness / Tag-Skew Audit (`:images`)
+  - `F-21.2` **Implemented:** NSA-CISA, CIS Benchmark & MITRE ATT&CK Hardening Compliance Scorecard (`:compliance`, SARIF 2.1.0)
+  - `F-21.3` **Implemented:** Stranded Capacity & Scheduling-Blocker Diagnostics (inside Capacity view)
+  - `F-21.4` **Implemented:** Expanded Auto-Activated Operator Micro-Views (`Velero` DR, `Argo Rollouts`, `Flagger`, Bitnami `SealedSecrets`, Deep Karpenter Lifecycle)
+  - `F-21.5` **Implemented:** Declarative Custom JSONPath Table Columns (`views.toml`), `Wide` toggle & Manual GVK Registration (`pinned_gvks`)
+  - `F-21.6` **Implemented:** Enhanced Container File Browser (`tail -F`, `.tar` Download, Upload) & `kubectl-slice` GitOps Directory Export
+  - *(Duplicate removed: `F-21.7` Traffic-Intercept launchers are delivered under Pillar 3.21 `F-23.6` `:intercept`.)*
+  - `F-21.8` **Implemented:** Importable Community Theme Packs (`themes/*.toml`), Custom Accent Swatches, Sidebar Vibrancy & Kubeconfig `tls-server-name` SNI Preservation
+- **P2 Strategic Expansions (`F-22.1`–`F-22.4`) & Multi-Window:**
+  - `F-22.1` **Implemented:** Cloud-Native AI / LLM Workload Micro-Views (`InferencePool`, `LeaderWorkerSet`, `KubeRay`) & Idle-GPU Waste Attribution
+  - `F-22.2` **Implemented:** Diff-Gated Safe Auto-Fix Quick-Actions (`"Preview Fix Diff"`) for Sanitizer & Compliance Findings
+  - `F-22.3` **Implemented:** `vCluster` Host↔Virtual Lineage (inside Local Clusters view)
+  - `F-22.4` **Partial (zero-bloat posture):** Opt-in Background OS Desktop Notifications implemented (`clustivo-platform::notifications`, quiet hours, Settings card); WASM stays on the zero-bloat ABI v1 bounded read-only registry (no `wasmtime` crate added without explicit bloat opt-in).
+  - `F-02.6` **Implemented:** Secondary OS Window Tab Tear-Out (`rune::open_window` via `TearOutCurrentTabToWindow`) alongside M1 per-cluster workspace persistence.
 
 ---
 

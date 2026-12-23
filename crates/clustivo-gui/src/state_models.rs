@@ -3468,6 +3468,8 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::Sanitizer => "sanitizer",
         ActiveView::Upgrade => "upgrade",
         ActiveView::Security => "security",
+        ActiveView::Images => "images",
+        ActiveView::Compliance => "compliance",
         ActiveView::Capacity => "capacity",
         ActiveView::Rbac => "rbac",
         ActiveView::Reachability => "reachability",
@@ -3510,6 +3512,8 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "sanitizer" => ActiveView::Sanitizer,
         "upgrade" => ActiveView::Upgrade,
         "security" => ActiveView::Security,
+        "images" | "img" => ActiveView::Images,
+        "compliance" | "scorecard" | "cis" => ActiveView::Compliance,
         "capacity" => ActiveView::Capacity,
         "rbac" => ActiveView::Rbac,
         "reachability" => ActiveView::Reachability,
@@ -3592,6 +3596,45 @@ pub enum ExternalSecretsSubTab {
     ClusterExternalSecrets,
     PushSecrets,
     Generators,
+}
+
+/// Active sub-tab inside the redesigned `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogSubTab {
+    #[default]
+    Clusters,
+    Projects,
+    Workspaces,
+}
+
+/// Layout view mode inside `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogViewMode {
+    #[default]
+    Grid,
+    Table,
+}
+
+/// Status filter pill inside `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogStatusFilter {
+    #[default]
+    All,
+    Connected,
+    Attention,
+    Production,
+    Local,
+    Pinned,
+}
+
+/// Sort key inside `ActiveView::Catalog`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CatalogSortBy {
+    #[default]
+    Name,
+    Environment,
+    Status,
+    Version,
 }
 
 /// Crisp embedded 5×7 ASCII bitmap font rasterizer for headless PNG exports (`T4-35`).

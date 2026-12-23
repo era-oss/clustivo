@@ -72,6 +72,12 @@ use crate::topology::{
     TopologyLayoutKind, TrafficEdgeMetric, XRayTreeNode,
 };
 use crate::update::{UpdateProgress, UpdateSettings, UpdateState, UpdateStatusSnapshot};
+use crate::v020::{
+    AiWorkloadsReport, AutoFixPatchProposal, ComplianceFramework, ComplianceScorecard,
+    ContainerTailChunk, CustomGvkViewConfig, CustomThemeSpec, DesktopAlertPayload,
+    ImageInventoryReport, ProgressiveDeliveryAction, SlicedExportResult, StrandedCapacityReport,
+    VClusterLineageReport,
+};
 
 /// Secret string wrapper that always redacts its value in `Debug` output and scrubs its buffer
 /// on drop without adding runtime dependencies to `clustivo-types`.
@@ -850,6 +856,78 @@ pub enum CoreCommand {
         key: ObjectKey,
     },
 
+    // v0.2.0 Expansion (F-21.1–F-21.8, F-22.1–F-22.4)
+    BuildImageInventory {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    CheckOutdatedImagesAndCharts {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    RunComplianceScorecard {
+        cluster_id: ClusterId,
+        framework: ComplianceFramework,
+        namespace: Option<String>,
+    },
+    AnalyzeStrandedCapacity {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    VeleroTriggerBackup {
+        cluster_id: ClusterId,
+        namespace: String,
+        backup_name: String,
+        included_namespaces: Vec<String>,
+    },
+    FlaggerCanaryAction {
+        key: ObjectKey,
+        action: ProgressiveDeliveryAction,
+    },
+    LoadCustomViews,
+    SaveCustomViews {
+        views: Vec<CustomGvkViewConfig>,
+    },
+    TailContainerFile {
+        key: ObjectKey,
+        container: String,
+        path: String,
+    },
+    DownloadContainerTarArchive {
+        key: ObjectKey,
+        container: String,
+        paths: Vec<String>,
+        output_path: String,
+    },
+    UploadContainerFile {
+        key: ObjectKey,
+        container: String,
+        remote_path: String,
+        content_base64: String,
+    },
+    ExportSlicedGitOpsDirectory {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+        output_dir: String,
+    },
+    ListCustomThemes,
+    SaveCustomTheme(CustomThemeSpec),
+    InspectAiWorkloads {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    GenerateAutoFixPatch {
+        target: ObjectKey,
+        rule_id: String,
+    },
+    InspectVClusterLineage {
+        host_cluster_id: ClusterId,
+    },
+    TestDesktopNotification {
+        title: String,
+        body: String,
+    },
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -894,6 +972,9 @@ impl CoreCommand {
             | Self::ArgoCdTerminateOperation { .. }
             | Self::FluxForceSync { .. }
             | Self::ExternalSecretForceRefresh { .. }
+            | Self::VeleroTriggerBackup { .. }
+            | Self::FlaggerCanaryAction { .. }
+            | Self::UploadContainerFile { .. }
             | Self::DeleteOrphanedResources { .. }
             | Self::ResizePodInPlace { .. }
             | Self::UpdatePvcVolumeAttributesClass { .. }
@@ -1064,6 +1145,21 @@ impl CoreCommand {
             | Self::InspectArgoCd { .. }
             | Self::InspectFluxCd { .. }
             | Self::InspectExternalSecrets { .. }
+            | Self::BuildImageInventory { .. }
+            | Self::CheckOutdatedImagesAndCharts { .. }
+            | Self::RunComplianceScorecard { .. }
+            | Self::AnalyzeStrandedCapacity { .. }
+            | Self::LoadCustomViews
+            | Self::SaveCustomViews { .. }
+            | Self::TailContainerFile { .. }
+            | Self::DownloadContainerTarArchive { .. }
+            | Self::ExportSlicedGitOpsDirectory { .. }
+            | Self::ListCustomThemes
+            | Self::SaveCustomTheme(_)
+            | Self::InspectAiWorkloads { .. }
+            | Self::GenerateAutoFixPatch { .. }
+            | Self::InspectVClusterLineage { .. }
+            | Self::TestDesktopNotification { .. }
             | Self::RenderTemplatePreview(_)
             | Self::InstallWasmExtension(_)
             | Self::SetWasmExtensionEnabled { .. }
@@ -1147,7 +1243,17 @@ impl CoreCommand {
             | Self::InspectDeviceResources { cluster_id, .. }
             | Self::InspectArgoCd { cluster_id, .. }
             | Self::InspectFluxCd { cluster_id, .. }
-            | Self::InspectExternalSecrets { cluster_id, .. } => Some(cluster_id),
+            | Self::InspectExternalSecrets { cluster_id, .. }
+            | Self::BuildImageInventory { cluster_id, .. }
+            | Self::CheckOutdatedImagesAndCharts { cluster_id, .. }
+            | Self::RunComplianceScorecard { cluster_id, .. }
+            | Self::AnalyzeStrandedCapacity { cluster_id, .. }
+            | Self::VeleroTriggerBackup { cluster_id, .. }
+            | Self::ExportSlicedGitOpsDirectory { cluster_id, .. }
+            | Self::InspectAiWorkloads { cluster_id, .. }
+            | Self::InspectVClusterLineage {
+                host_cluster_id: cluster_id,
+            } => Some(cluster_id),
             Self::LoadAuditHistory { cluster_id, .. }
             | Self::ListYamlTemplates { cluster_id }
             | Self::SendAiPrompt { cluster_id, .. } => cluster_id.as_ref(),
@@ -1183,6 +1289,11 @@ impl CoreCommand {
             | Self::ArgoCdTerminateOperation { key }
             | Self::FluxForceSync { key }
             | Self::ExternalSecretForceRefresh { key }
+            | Self::FlaggerCanaryAction { key, .. }
+            | Self::TailContainerFile { key, .. }
+            | Self::DownloadContainerTarArchive { key, .. }
+            | Self::UploadContainerFile { key, .. }
+            | Self::GenerateAutoFixPatch { target: key, .. }
             | Self::ComputeYamlBlame { key }
             | Self::PreviewResizePodInPlace { key, .. }
             | Self::ResizePodInPlace { key, .. }
@@ -1290,6 +1401,11 @@ impl CoreCommand {
             | Self::InstallWasmExtension(_)
             | Self::SetWasmExtensionEnabled { .. }
             | Self::RemoveWasmExtension { .. }
+            | Self::LoadCustomViews
+            | Self::SaveCustomViews { .. }
+            | Self::ListCustomThemes
+            | Self::SaveCustomTheme(_)
+            | Self::TestDesktopNotification { .. }
             | Self::StoreNetworkProfileSecret { .. }
             | Self::SaveConfig(_) => None,
         }
@@ -1624,6 +1740,28 @@ pub enum CoreEvent {
     ArgoCdDashboardReady(ArgoCdDashboardReport),
     FluxCdDashboardReady(FluxDashboardReport),
     ExternalSecretsDashboardReady(EsoDashboardReport),
+
+    // v0.2.0 Expansion Events (F-21.1–F-21.8, F-22.1–F-22.4)
+    ImageInventoryReady(ImageInventoryReport),
+    ComplianceScorecardReady(ComplianceScorecard),
+    StrandedCapacityReady(StrandedCapacityReport),
+    CustomViewsLoaded {
+        views: Vec<CustomGvkViewConfig>,
+    },
+    ContainerTailChunkReceived(ContainerTailChunk),
+    ContainerTarExported {
+        key: ObjectKey,
+        output_path: String,
+        bytes_written: u64,
+    },
+    SlicedGitOpsExported(SlicedExportResult),
+    CustomThemesLoaded {
+        themes: Vec<CustomThemeSpec>,
+    },
+    AiWorkloadsReportReady(AiWorkloadsReport),
+    AutoFixPatchReady(AutoFixPatchProposal),
+    VClusterLineageReady(VClusterLineageReport),
+    DesktopAlertTriggered(DesktopAlertPayload),
 
     WarningToast(String),
     Error(AppError),
@@ -2174,6 +2312,48 @@ impl std::fmt::Debug for CoreEvent {
                 .debug_tuple("ExternalSecretsDashboardReady")
                 .field(v)
                 .finish(),
+            Self::ImageInventoryReady(v) => f.debug_tuple("ImageInventoryReady").field(v).finish(),
+            Self::ComplianceScorecardReady(v) => {
+                f.debug_tuple("ComplianceScorecardReady").field(v).finish()
+            }
+            Self::StrandedCapacityReady(v) => {
+                f.debug_tuple("StrandedCapacityReady").field(v).finish()
+            }
+            Self::CustomViewsLoaded { views } => f
+                .debug_struct("CustomViewsLoaded")
+                .field("views", views)
+                .finish(),
+            Self::ContainerTailChunkReceived(v) => f
+                .debug_tuple("ContainerTailChunkReceived")
+                .field(v)
+                .finish(),
+            Self::ContainerTarExported {
+                key,
+                output_path,
+                bytes_written,
+            } => f
+                .debug_struct("ContainerTarExported")
+                .field("key", key)
+                .field("output_path", output_path)
+                .field("bytes_written", bytes_written)
+                .finish(),
+            Self::SlicedGitOpsExported(v) => {
+                f.debug_tuple("SlicedGitOpsExported").field(v).finish()
+            }
+            Self::CustomThemesLoaded { themes } => f
+                .debug_struct("CustomThemesLoaded")
+                .field("themes", themes)
+                .finish(),
+            Self::AiWorkloadsReportReady(v) => {
+                f.debug_tuple("AiWorkloadsReportReady").field(v).finish()
+            }
+            Self::AutoFixPatchReady(v) => f.debug_tuple("AutoFixPatchReady").field(v).finish(),
+            Self::VClusterLineageReady(v) => {
+                f.debug_tuple("VClusterLineageReady").field(v).finish()
+            }
+            Self::DesktopAlertTriggered(v) => {
+                f.debug_tuple("DesktopAlertTriggered").field(v).finish()
+            }
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),
         }

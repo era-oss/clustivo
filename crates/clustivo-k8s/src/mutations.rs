@@ -10,9 +10,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clustivo_types::{
-    AppError, ContainerFileContent, ContainerFileEntry, ContainerResizePolicy, CpuMillicores,
-    DrainPdbRisk, ErrorKind, MemoryBytes, NodeTaintLabelPatch, ObjectKey, PodContainerResizeSpec,
-    PodResizePreview, PodResizeStatus, ResourceKindRef,
+    AppError, ContainerFileContent, ContainerFileEntry, ContainerResizePolicy, ContainerTailChunk,
+    CpuMillicores, DrainPdbRisk, ErrorKind, MemoryBytes, NodeTaintLabelPatch, ObjectKey,
+    PodContainerResizeSpec, PodResizePreview, PodResizeStatus, ProgressiveDeliveryAction,
+    ResourceKindRef,
 };
 pub use clustivo_types::{DrainOptions, DrainReport};
 use http::Request;
@@ -27,9 +28,9 @@ use serde_json::{Map, Value, json};
 use tokio::io::AsyncReadExt;
 
 use crate::codec::{
-    DecodedSecretEntry, base64_encode, build_secret_data_patch, build_secret_data_patch_raw,
-    decode_secret_data_map, decode_secret_entries, format_rfc3339_utc, json_to_yaml, now_epoch_ms,
-    parse_yaml_documents, strip_managed_fields_in_place,
+    DecodedSecretEntry, base64_decode, base64_encode, build_secret_data_patch,
+    build_secret_data_patch_raw, decode_secret_data_map, decode_secret_entries, format_rfc3339_utc,
+    json_to_yaml, now_epoch_ms, parse_yaml_documents, strip_managed_fields_in_place,
 };
 use crate::discovery::{DiscoveryCache, split_api_version};
 use crate::error::map_kube_error;
@@ -2653,6 +2654,469 @@ async fn read_container_file_with_timeout(
         truncated,
         total_bytes,
     })
+}
+
+/// Maximum tar archive download size for container directory/file export (`64 MiB`, `F-21.6`).
+pub const MAX_CONTAINER_TAR_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum upload payload size for container file upload (`16 MiB`, `F-21.6`).
+pub const MAX_CONTAINER_FILE_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+/// Creates an on-demand Velero `Backup` (`velero.io/v1`) CR (`F-21.4`).
+pub async fn create_velero_backup(
+    client: &Client,
+    namespace: &str,
+    name: &str,
+    included_namespaces: &[String],
+    ttl: Option<&str>,
+) -> Result<DynamicObject, AppError> {
+    let ns = namespace.trim();
+    let backup_name = name.trim();
+    if ns.is_empty() || backup_name.is_empty() {
+        return Err(AppError::validation(
+            "Velero backup namespace and name must not be empty",
+        ));
+    }
+    let ar = ApiResource {
+        group: "velero.io".to_owned(),
+        version: "v1".to_owned(),
+        api_version: "velero.io/v1".to_owned(),
+        kind: "Backup".to_owned(),
+        plural: "backups".to_owned(),
+    };
+    let mut spec = Map::new();
+    let cleaned_ns: Vec<Value> = included_namespaces
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(|s| Value::String(s.to_owned()))
+        .collect();
+    if !cleaned_ns.is_empty() {
+        spec.insert("includedNamespaces".to_owned(), Value::Array(cleaned_ns));
+    }
+    if let Some(ttl_val) = ttl.map(str::trim).filter(|s| !s.is_empty()) {
+        spec.insert("ttl".to_owned(), Value::String(ttl_val.to_owned()));
+    }
+    let manifest = json!({
+        "apiVersion": "velero.io/v1",
+        "kind": "Backup",
+        "metadata": {
+            "name": backup_name,
+            "namespace": ns,
+        },
+        "spec": spec,
+    });
+    let obj: DynamicObject = serde_json::from_value(manifest).map_err(|err| {
+        AppError::internal(format!("failed building Velero Backup manifest: {err}"))
+    })?;
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &ar);
+    api.create(&PostParams::default(), &obj)
+        .await
+        .map_err(|err| map_kube_error(&format!("create Velero Backup {ns}/{backup_name}"), &err))
+}
+
+/// Applies an RFC 7396 merge patch (`Patch::Merge`) to trigger a Flagger `Canary` progressive
+/// delivery action (`F-21.4`).
+pub async fn patch_flagger_canary(
+    client: &Client,
+    key: &ObjectKey,
+    action: ProgressiveDeliveryAction,
+) -> Result<DynamicObject, AppError> {
+    let ns = key
+        .namespace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("patch_flagger_canary requires a namespace"))?;
+    let ar = ApiResource {
+        group: if key.kind.group.trim().is_empty() {
+            "flagger.app".to_owned()
+        } else {
+            key.kind.group.trim().to_owned()
+        },
+        version: if key.kind.version.trim().is_empty() {
+            "v1beta1".to_owned()
+        } else {
+            key.kind.version.trim().to_owned()
+        },
+        api_version: format!(
+            "{}/{}",
+            if key.kind.group.trim().is_empty() {
+                "flagger.app"
+            } else {
+                key.kind.group.trim()
+            },
+            if key.kind.version.trim().is_empty() {
+                "v1beta1"
+            } else {
+                key.kind.version.trim()
+            }
+        ),
+        kind: "Canary".to_owned(),
+        plural: "canaries".to_owned(),
+    };
+    let patch_body = match action {
+        ProgressiveDeliveryAction::Promote => json!({
+            "spec": { "analysis": { "stepWeightPromotion": 100 } },
+            "metadata": { "annotations": { "flagger.app/promote": "true" } }
+        }),
+        ProgressiveDeliveryAction::PromoteFull => json!({
+            "spec": { "analysis": { "stepWeight": 100 } },
+            "metadata": { "annotations": { "flagger.app/promote": "true", "clustivo.dev/action": "promote-full" } }
+        }),
+        ProgressiveDeliveryAction::Abort => json!({
+            "spec": { "suspend": true },
+            "metadata": { "annotations": { "flagger.app/abort": "true" } }
+        }),
+        ProgressiveDeliveryAction::Retry => json!({
+            "spec": { "suspend": false },
+            "metadata": { "annotations": { "flagger.app/abort": null, "flagger.app/retry": format!("{}", now_epoch_ms()) } }
+        }),
+    };
+    let api: Api<DynamicObject> = Api::namespaced_with(client.clone(), ns, &ar);
+    api.patch(
+        &key.name,
+        &PatchParams::apply(SSA_FIELD_MANAGER),
+        &Patch::Merge(&patch_body),
+    )
+    .await
+    .map_err(|err| {
+        map_kube_error(
+            &format!("patch Flagger Canary {ns}/{} ({action:?})", key.name),
+            &err,
+        )
+    })
+}
+
+/// Streams bounded non-interactive `tail -n <lines> -F -- <sanitized_path>` output from a running
+/// Pod container (`F-21.6`), emitting [`ContainerTailChunk`] frames until `cancel` fires or EOF.
+pub async fn tail_container_file_lines(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+    lines: usize,
+    tx: tokio::sync::mpsc::Sender<ContainerTailChunk>,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Result<(), AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "tail_container_file_lines only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("tail_container_file_lines requires a namespace"))?;
+    let sanitized = sanitize_container_path(path)?;
+    let clamped_lines = lines.clamp(1, 5_000);
+
+    let opts = PodExecOptions {
+        namespace: ns.to_owned(),
+        pod: key.name.clone(),
+        container: if container.trim().is_empty() {
+            None
+        } else {
+            Some(container.to_owned())
+        },
+        command: vec![
+            "tail".to_owned(),
+            "-n".to_owned(),
+            clamped_lines.to_string(),
+            "-F".to_owned(),
+            "--".to_owned(),
+            sanitized.clone(),
+        ],
+        tty: false,
+        stdin: false,
+        stdout: true,
+        stderr: true,
+    };
+
+    let mut session = tokio::select! {
+        biased;
+        () = cancel.cancelled() => return Ok(()),
+        res = exec_pod(client, &opts) => res?,
+    };
+    let Some(mut stdout) = session.take_stdout() else {
+        session.abort();
+        return Ok(());
+    };
+
+    let mut buf = [0u8; 8192];
+    let mut pending = String::new();
+    let mut eof = false;
+
+    loop {
+        let n = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                session.abort();
+                break;
+            }
+            res = stdout.read(&mut buf) => match res {
+                Ok(0) => {
+                    eof = true;
+                    0
+                }
+                Ok(n) => n,
+                Err(_) => {
+                    eof = true;
+                    0
+                }
+            }
+        };
+        if n > 0 {
+            pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+            let mut batch = Vec::new();
+            while let Some(pos) = pending.find('\n') {
+                let line = pending[..pos].trim_end_matches('\r').to_owned();
+                pending.drain(..=pos);
+                batch.push(line);
+                if batch.len() >= 128 {
+                    break;
+                }
+            }
+            if !batch.is_empty() {
+                let chunk = ContainerTailChunk {
+                    key: key.clone(),
+                    container: container.to_owned(),
+                    path: sanitized.clone(),
+                    lines: batch,
+                    eof: false,
+                };
+                if tx.send(chunk).await.is_err() {
+                    session.abort();
+                    return Ok(());
+                }
+            }
+        }
+        if eof {
+            let mut final_lines = Vec::new();
+            if !pending.is_empty() {
+                final_lines.push(pending.trim_end_matches('\r').to_owned());
+            }
+            drop(
+                tx.send(ContainerTailChunk {
+                    key: key.clone(),
+                    container: container.to_owned(),
+                    path: sanitized.clone(),
+                    lines: final_lines,
+                    eof: true,
+                })
+                .await,
+            );
+            drop(session.join().await);
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Downloads a bounded tar archive (`tar cf - -C <parent> -- <name>`) up to 64 MiB from a
+/// running Pod container over strictly sanitized paths (`F-21.6`).
+pub async fn download_container_tar_archive(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+) -> Result<Vec<u8>, AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "download_container_tar_archive only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            AppError::validation("download_container_tar_archive requires a namespace")
+        })?;
+    let sanitized = sanitize_container_path(path)?;
+    let (parent_dir, target_name) = if sanitized == "/" {
+        ("/".to_owned(), ".".to_owned())
+    } else if let Some(idx) = sanitized.rfind('/') {
+        let p = if idx == 0 { "/" } else { &sanitized[..idx] };
+        (p.to_owned(), sanitized[idx + 1..].to_owned())
+    } else {
+        ("/".to_owned(), sanitized.clone())
+    };
+    if target_name.is_empty() || target_name == ".." {
+        return Err(AppError::validation(format!(
+            "invalid container tar target `{sanitized}`"
+        )));
+    }
+
+    let opts = PodExecOptions {
+        namespace: ns.to_owned(),
+        pod: key.name.clone(),
+        container: if container.trim().is_empty() {
+            None
+        } else {
+            Some(container.to_owned())
+        },
+        command: vec![
+            "tar".to_owned(),
+            "cf".to_owned(),
+            "-".to_owned(),
+            "-C".to_owned(),
+            parent_dir,
+            "--".to_owned(),
+            target_name,
+        ],
+        tty: false,
+        stdin: false,
+        stdout: true,
+        stderr: true,
+    };
+
+    let (raw, stderr_bytes, exceeded) = tokio::time::timeout(Duration::from_secs(60), async {
+        let mut session = exec_pod(client, &opts).await?;
+        let raw = match session.take_stdout() {
+            Some(mut reader) => {
+                read_stream_bounded(&mut reader, MAX_CONTAINER_TAR_DOWNLOAD_BYTES + 1).await
+            }
+            None => Vec::new(),
+        };
+        let stderr_bytes = match session.take_stderr() {
+            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+            None => Vec::new(),
+        };
+        let exceeded = raw.len() > MAX_CONTAINER_TAR_DOWNLOAD_BYTES;
+        if exceeded {
+            session.abort();
+        } else {
+            drop(session.join().await);
+        }
+        Ok::<(Vec<u8>, Vec<u8>, bool), AppError>((raw, stderr_bytes, exceeded))
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!("container tar download timed out for `{sanitized}`"),
+        )
+    })??;
+
+    if exceeded {
+        return Err(AppError::validation(format!(
+            "container tar archive for `{sanitized}` exceeded 64 MiB limit"
+        )));
+    }
+    if raw.is_empty() && !stderr_bytes.is_empty() {
+        let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        if !err_msg.is_empty() {
+            return Err(AppError::new(
+                ErrorKind::Internal,
+                format!("container tar download failed for `{sanitized}`: {err_msg}"),
+            ));
+        }
+    }
+    Ok(raw)
+}
+
+/// Uploads a base64-encoded file into a running Pod container (capped at 16 MiB) using a
+/// strictly sanitized destination path (`F-21.6`).
+pub async fn upload_container_file(
+    client: &Client,
+    key: &ObjectKey,
+    container: &str,
+    path: &str,
+    content_base64: &str,
+) -> Result<u64, AppError> {
+    if key.kind.kind != "Pod" {
+        return Err(AppError::validation(format!(
+            "upload_container_file only supports Pods, got {}",
+            key.kind.kind
+        )));
+    }
+    let ns = key
+        .namespace
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| AppError::validation("upload_container_file requires a namespace"))?;
+    let sanitized = sanitize_container_path(path)?;
+    if sanitized == "/" {
+        return Err(AppError::validation(
+            "upload_container_file requires a file path, not `/`",
+        ));
+    }
+    let decoded = base64_decode(content_base64)?;
+    if decoded.len() > MAX_CONTAINER_FILE_UPLOAD_BYTES {
+        return Err(AppError::validation(format!(
+            "upload payload ({} bytes) exceeds 16 MiB limit",
+            decoded.len()
+        )));
+    }
+
+    let opts = PodExecOptions {
+        namespace: ns.to_owned(),
+        pod: key.name.clone(),
+        container: if container.trim().is_empty() {
+            None
+        } else {
+            Some(container.to_owned())
+        },
+        command: vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "cat > \"$1\"".to_owned(),
+            "clustivo-upload".to_owned(),
+            sanitized.clone(),
+        ],
+        tty: false,
+        stdin: true,
+        stdout: false,
+        stderr: true,
+    };
+
+    let bytes_len = decoded.len() as u64;
+    let stderr_bytes = tokio::time::timeout(Duration::from_secs(60), async {
+        use tokio::io::AsyncWriteExt;
+        let mut session = exec_pod(client, &opts).await?;
+        if let Some(mut stdin) = session.take_stdin() {
+            stdin.write_all(&decoded).await.map_err(|err| {
+                AppError::new(
+                    ErrorKind::Network,
+                    format!("failed writing upload payload to `{sanitized}`: {err}"),
+                )
+            })?;
+            stdin.shutdown().await.map_err(|err| {
+                AppError::new(
+                    ErrorKind::Network,
+                    format!("failed closing upload stdin for `{sanitized}`: {err}"),
+                )
+            })?;
+        }
+        let stderr_bytes = match session.take_stderr() {
+            Some(mut reader) => read_stream_bounded(&mut reader, 16 * 1024).await,
+            None => Vec::new(),
+        };
+        drop(session.join().await);
+        Ok::<Vec<u8>, AppError>(stderr_bytes)
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            ErrorKind::Network,
+            format!("container file upload timed out for `{sanitized}`"),
+        )
+    })??;
+
+    if !stderr_bytes.is_empty() {
+        let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        if !err_msg.is_empty() {
+            return Err(AppError::new(
+                ErrorKind::Internal,
+                format!("container file upload failed for `{sanitized}`: {err_msg}"),
+            ));
+        }
+    }
+    Ok(bytes_len)
 }
 
 async fn read_stream_bounded<R>(reader: &mut R, limit: usize) -> Vec<u8>

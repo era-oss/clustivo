@@ -12,7 +12,9 @@ use clustivo_types::{
     ArgoSyncOptions, GitOpsAppSummary, GitOpsTool, HealthLevel, ObjectKey, ResourceCategory,
     ResourceKindRef, ResourceUid,
 };
-use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
+use rune::{
+    Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
+};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
 
 use crate::host::GuiHost;
@@ -116,6 +118,106 @@ fn app_priority_rank(app: &GitOpsAppSummary) -> u8 {
     } else {
         3
     }
+}
+
+fn arc_path_range(cx: f32, cy: f32, r: f32, start_frac: f32, end_frac: f32) -> Path {
+    let steps = 40_usize.max(((end_frac - start_frac).abs() * 64.0).ceil() as usize);
+    let a0 = start_frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let a1 = end_frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let mut path = Path::new();
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        let x = cx + r * a.cos();
+        let y = cy + r * a.sin();
+        if i == 0 {
+            path = path.move_to([x, y]);
+        } else {
+            path = path.line_to([x, y]);
+        }
+    }
+    path
+}
+
+/// Renders a compact GPU-accelerated multi-segment donut gauge (`argocd.rs` Dashboard).
+fn multi_donut_gauge(
+    key: &str,
+    segments: Vec<(usize, Color)>,
+    center_value: String,
+    center_label: &str,
+    center_color: Color,
+    track_color: Color,
+    theme: &ClustivoTheme,
+) -> El {
+    let total: usize = segments.iter().map(|(c, _)| *c).sum();
+    let label_str = center_label.to_owned();
+    let sub_color = theme.kit.c.text_muted;
+    let size = 76.0_f32;
+    let canvas = canvas_with(move |[w, h], _scale| {
+        let mut shape = Shape::new();
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let r = 31.0_f32.min(w.min(h) * 0.42);
+        let sw = 7.0_f32;
+        let track_path = arc_path_range(cx, cy, r, 0.0, 1.0);
+        shape = shape.stroke_path(&track_path, sw, LineCap::Butt, track_color.alpha(0.22));
+        if total > 0 {
+            let mut start_frac = 0.0_f32;
+            for (count, col) in &segments {
+                if *count == 0 {
+                    continue;
+                }
+                let f = *count as f32 / total as f32;
+                let end_frac = (start_frac + f).min(1.0);
+                let p = arc_path_range(cx, cy, r, start_frac, end_frac);
+                shape = shape.stroke_path(&p, sw, LineCap::Butt, *col);
+                start_frac = end_frac;
+            }
+        }
+        shape
+    })
+    .size(size, size)
+    .a11y_hidden();
+
+    el().key(key.to_owned())
+        .role("progressbar")
+        .label(label_str.clone())
+        .size(size, size)
+        .shrink_by(0.0)
+        .child(canvas.absolute(0.0, 0.0))
+        .child(
+            col()
+                .size(size, size)
+                .absolute(0.0, 0.0)
+                .center()
+                .child(
+                    text(center_value)
+                        .font(theme.ty_mono_num)
+                        .color(center_color),
+                )
+                .child(text(label_str).font(theme.ty_overline).color(sub_color)),
+        )
+}
+
+/// Renders an 8px horizontal stacked proportion bar (`argocd.rs` Dashboard).
+fn stacked_status_bar(key: &str, segments: Vec<(usize, Color)>, track_color: Color) -> El {
+    let total: usize = segments.iter().map(|(c, _)| *c).sum();
+    let mut bar = row()
+        .key(key.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .h(8.0)
+        .gap(1.0)
+        .radius(4.0)
+        .fill(track_color);
+    if total > 0 {
+        for (count, col) in segments {
+            if count > 0 {
+                bar = bar.child(el().h(8.0).grow(count as f32).radius(2.0).fill(col));
+            }
+        }
+    }
+    bar
 }
 
 fn kpi_card(
@@ -390,18 +492,63 @@ fn render_dashboard<S: GuiHost>(
         .min_w(0.0)
         .gap(12.0);
 
-    // Sync KPI strip
+    let sync_total = kpis.apps_synced + kpis.apps_out_of_sync + kpis.apps_unknown_sync;
+    let sync_pct = if sync_total > 0 {
+        format!(
+            "{:.0}%",
+            (kpis.apps_synced as f64 / sync_total as f64) * 100.0
+        )
+    } else {
+        "—".to_owned()
+    };
+    let sync_accent = if kpis.apps_out_of_sync > 0 {
+        theme.k8s.pending.fg
+    } else if kpis.apps_synced > 0 {
+        theme.k8s.running.fg
+    } else {
+        k.c.text_muted
+    };
+    let sync_segs = vec![
+        (kpis.apps_synced, theme.k8s.running.fg),
+        (kpis.apps_out_of_sync, theme.k8s.pending.fg),
+        (kpis.apps_unknown_sync, k.c.border_base),
+    ];
+
+    let health_total = kpis.apps_healthy
+        + kpis.apps_progressing
+        + kpis.apps_degraded
+        + kpis.apps_suspended
+        + kpis.apps_missing;
+    let health_pct = if health_total > 0 {
+        format!(
+            "{:.0}%",
+            (kpis.apps_healthy as f64 / health_total as f64) * 100.0
+        )
+    } else {
+        "—".to_owned()
+    };
+    let health_accent = if kpis.apps_degraded > 0 || kpis.apps_missing > 0 {
+        theme.k8s.failed.fg
+    } else if kpis.apps_progressing > 0 || kpis.apps_suspended > 0 {
+        theme.k8s.pending.fg
+    } else if kpis.apps_healthy > 0 {
+        theme.k8s.running.fg
+    } else {
+        k.c.text_muted
+    };
+    let health_segs = vec![
+        (kpis.apps_healthy, theme.k8s.running.fg),
+        (kpis.apps_progressing, theme.k8s.pending.fg),
+        (kpis.apps_suspended, k.c.info.fg),
+        (kpis.apps_degraded + kpis.apps_missing, theme.k8s.failed.fg),
+    ];
+
+    // Sync & Health Hero Cards (side-by-side GPU Donut + Stacked Bar + KPIs)
     let sync_strip = card_shell(theme)
         .key("argo-sync-kpis")
+        .grow(1.0)
+        .min_w(280.0)
         .gap(8.0)
-        .child(
-            text("Sync Status")
-                .font(theme.ty_section)
-                .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
         .child(
             row()
                 .w_full()
@@ -409,46 +556,82 @@ fn render_dashboard<S: GuiHost>(
                 .gap(8.0)
                 .flex_wrap()
                 .shrink()
-                .child(kpi_card(
-                    "argo-kpi-synced",
+                .center_y()
+                .child(
+                    text("Sync Status")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(spacer())
+                .child(chip_pill(&format!("{sync_total} apps"), theme)),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .child(multi_donut_gauge(
+                    "argo-sync-donut",
+                    sync_segs.clone(),
+                    sync_pct,
                     "Synced",
-                    kpis.apps_synced,
-                    theme.k8s.running,
+                    sync_accent,
+                    k.c.bg_deep,
                     theme,
                 ))
-                .child(kpi_card(
-                    "argo-kpi-outofsync",
-                    "OutOfSync",
-                    kpis.apps_out_of_sync,
-                    if kpis.apps_out_of_sync > 0 {
-                        theme.k8s.pending
-                    } else {
-                        theme.k8s.neutral
-                    },
-                    theme,
-                ))
-                .child(kpi_card(
-                    "argo-kpi-sync-unknown",
-                    "Unknown",
-                    kpis.apps_unknown_sync,
-                    theme.k8s.neutral,
-                    theme,
-                )),
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(160.0)
+                        .gap(6.0)
+                        .child(stacked_status_bar("argo-sync-bar", sync_segs, k.c.bg_deep))
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .child(kpi_card(
+                                    "argo-kpi-synced",
+                                    "Synced",
+                                    kpis.apps_synced,
+                                    theme.k8s.running,
+                                    theme,
+                                ))
+                                .child(kpi_card(
+                                    "argo-kpi-outofsync",
+                                    "OutOfSync",
+                                    kpis.apps_out_of_sync,
+                                    if kpis.apps_out_of_sync > 0 {
+                                        theme.k8s.pending
+                                    } else {
+                                        theme.k8s.neutral
+                                    },
+                                    theme,
+                                ))
+                                .child(kpi_card(
+                                    "argo-kpi-sync-unknown",
+                                    "Unknown",
+                                    kpis.apps_unknown_sync,
+                                    theme.k8s.neutral,
+                                    theme,
+                                )),
+                        ),
+                ),
         );
-    body = body.child(sync_strip);
 
-    // Health KPI strip
     let health_strip = card_shell(theme)
         .key("argo-health-kpis")
+        .grow(1.2)
+        .min_w(320.0)
         .gap(8.0)
-        .child(
-            text("Health Status")
-                .font(theme.ty_section)
-                .color(k.c.text_base)
-                .truncate()
-                .shrink()
-                .min_w(0.0),
-        )
         .child(
             row()
                 .w_full()
@@ -456,59 +639,116 @@ fn render_dashboard<S: GuiHost>(
                 .gap(8.0)
                 .flex_wrap()
                 .shrink()
-                .child(kpi_card(
-                    "argo-kpi-healthy",
+                .center_y()
+                .child(
+                    text("Health Status")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(spacer())
+                .child(chip_pill(&format!("{health_total} total"), theme)),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .center_y()
+                .flex_wrap()
+                .shrink()
+                .child(multi_donut_gauge(
+                    "argo-health-donut",
+                    health_segs.clone(),
+                    health_pct,
                     "Healthy",
-                    kpis.apps_healthy,
-                    theme.k8s.running,
+                    health_accent,
+                    k.c.bg_deep,
                     theme,
                 ))
-                .child(kpi_card(
-                    "argo-kpi-progressing",
-                    "Progressing",
-                    kpis.apps_progressing,
-                    if kpis.apps_progressing > 0 {
-                        theme.k8s.pending
-                    } else {
-                        theme.k8s.neutral
-                    },
-                    theme,
-                ))
-                .child(kpi_card(
-                    "argo-kpi-degraded",
-                    "Degraded",
-                    kpis.apps_degraded,
-                    if kpis.apps_degraded > 0 {
-                        theme.k8s.failed
-                    } else {
-                        theme.k8s.neutral
-                    },
-                    theme,
-                ))
-                .child(kpi_card(
-                    "argo-kpi-suspended",
-                    "Suspended",
-                    kpis.apps_suspended,
-                    if kpis.apps_suspended > 0 {
-                        theme.k8s.pending
-                    } else {
-                        theme.k8s.neutral
-                    },
-                    theme,
-                ))
-                .child(kpi_card(
-                    "argo-kpi-missing",
-                    "Missing",
-                    kpis.apps_missing,
-                    if kpis.apps_missing > 0 {
-                        theme.k8s.failed
-                    } else {
-                        theme.k8s.neutral
-                    },
-                    theme,
-                )),
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(180.0)
+                        .gap(6.0)
+                        .child(stacked_status_bar(
+                            "argo-health-bar",
+                            health_segs,
+                            k.c.bg_deep,
+                        ))
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .child(kpi_card(
+                                    "argo-kpi-healthy",
+                                    "Healthy",
+                                    kpis.apps_healthy,
+                                    theme.k8s.running,
+                                    theme,
+                                ))
+                                .child(kpi_card(
+                                    "argo-kpi-progressing",
+                                    "Progressing",
+                                    kpis.apps_progressing,
+                                    if kpis.apps_progressing > 0 {
+                                        theme.k8s.pending
+                                    } else {
+                                        theme.k8s.neutral
+                                    },
+                                    theme,
+                                ))
+                                .child(kpi_card(
+                                    "argo-kpi-degraded",
+                                    "Degraded",
+                                    kpis.apps_degraded,
+                                    if kpis.apps_degraded > 0 {
+                                        theme.k8s.failed
+                                    } else {
+                                        theme.k8s.neutral
+                                    },
+                                    theme,
+                                ))
+                                .child(kpi_card(
+                                    "argo-kpi-suspended",
+                                    "Suspended",
+                                    kpis.apps_suspended,
+                                    if kpis.apps_suspended > 0 {
+                                        theme.k8s.pending
+                                    } else {
+                                        theme.k8s.neutral
+                                    },
+                                    theme,
+                                ))
+                                .child(kpi_card(
+                                    "argo-kpi-missing",
+                                    "Missing",
+                                    kpis.apps_missing,
+                                    if kpis.apps_missing > 0 {
+                                        theme.k8s.failed
+                                    } else {
+                                        theme.k8s.neutral
+                                    },
+                                    theme,
+                                )),
+                        ),
+                ),
         );
-    body = body.child(health_strip);
+    body = body.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(12.0)
+            .flex_wrap()
+            .shrink()
+            .child(sync_strip)
+            .child(health_strip),
+    );
 
     // Rollouts summary strip (if installed)
     if report.rollouts_installed || !report.rollouts.is_empty() {

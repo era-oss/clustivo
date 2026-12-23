@@ -230,6 +230,105 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     }
     body = body.child(capi_card);
 
+    // vCluster Host <-> Virtual Lineage Section (`F-22.3`)
+    let mut lineage_card = card_shell(theme)
+        .key("local-clusters-vcluster-lineage-card")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(tr(lang, "vcluster.lineage_title"))
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    Button::new("Scan Lineage")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::InspectVClusterLineage);
+                        })
+                        .build(k)
+                        .key("vcluster-scan-lineage-btn"),
+                ),
+        );
+
+    let lineage_report = gui
+        .active_cluster_state()
+        .and_then(|cs| cs.vcluster_lineage.as_ref());
+
+    match lineage_report {
+        Some(rep) if !rep.entries.is_empty() => {
+            for (idx, entry) in rep.entries.iter().enumerate() {
+                let mut r = row()
+                    .key(format!("vcluster-lineage-row-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .padding(8.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .radius(6.0)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_weak)
+                    .child(status_pill(
+                        &entry.status,
+                        health_colors(entry.health, theme),
+                        theme,
+                    ))
+                    .child(
+                        text(format!("{}/{}", entry.host_namespace, entry.vcluster_name))
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .child(chip_pill(
+                        &format!("{} synced pods", entry.synced_pod_count),
+                        theme,
+                    ));
+                if let Some(ctx_name) = &entry.virtual_context_name {
+                    r = r.child(chip_pill(&format!("virtual ctx: {ctx_name}"), theme));
+                }
+                if let Some(wk) = &entry.host_workload_key {
+                    r = r.child(chip_pill(&format!("host: {}", wk.name), theme));
+                }
+                lineage_card = lineage_card.child(r);
+            }
+        }
+        Some(_) => {
+            lineage_card = lineage_card.child(
+                text("No vCluster StatefulSets/Pods detected on the active host cluster.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+        None => {
+            lineage_card = lineage_card.child(
+                text("Click Scan Lineage to correlate host vCluster workloads with virtual cluster contexts.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+    }
+    body = body.child(lineage_card);
+
     root.child(
         col()
             .w_full()

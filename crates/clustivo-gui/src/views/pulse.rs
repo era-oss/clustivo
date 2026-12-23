@@ -18,7 +18,9 @@ use clustivo_types::{
     MetricsSourceKind, NamespaceScope, ObjectKey, ResourceCategory, ResourceKindRef,
     ResourceRecord, ResourceUid,
 };
-use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{
+    Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
+};
 use rune_kit::{
     BarChart, Button, ButtonVariant, ControlSize, LineChart, Progress, ScrollBar, StateColors,
 };
@@ -1173,6 +1175,247 @@ fn compute_overview_allocation(
     }
 }
 
+fn concentric_donut_gauge(
+    rings: [(f32, Color); 4],
+    center_value: String,
+    center_label: String,
+    center_color: Color,
+    track_color: Color,
+    a11y_label: &str,
+    theme: &ClustivoTheme,
+) -> El {
+    let size = 84.0_f32;
+    let canvas = canvas_with(move |[w, h], _scale| {
+        let mut shape = Shape::new();
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let radii = [36.0_f32, 29.0, 22.0, 15.0];
+        let widths = [4.0_f32, 4.0, 4.0, 4.0];
+        for i in 0..4 {
+            let r = radii[i].min(w.min(h) * 0.45);
+            let sw = widths[i];
+            let track_path = arc_path(cx, cy, r, 1.0);
+            shape = shape.stroke_path(&track_path, sw, LineCap::Butt, track_color.alpha(0.16));
+            let frac = rings[i].0.clamp(0.0, 1.0);
+            if frac > 0.005 {
+                let p = arc_path(cx, cy, r, frac);
+                shape = shape.stroke_path(&p, sw, LineCap::Round, rings[i].1);
+            }
+        }
+        shape
+    })
+    .size(size, size)
+    .a11y_hidden();
+
+    el().role("progressbar")
+        .label(a11y_label.to_owned())
+        .size(size, size)
+        .shrink_by(0.0)
+        .child(canvas.absolute(0.0, 0.0))
+        .child(
+            col()
+                .size(size, size)
+                .absolute(0.0, 0.0)
+                .center()
+                .child(
+                    text(center_value)
+                        .font(theme.ty_mono_num)
+                        .color(center_color),
+                )
+                .child(
+                    text(center_label)
+                        .font(theme.ty_overline)
+                        .color(theme.kit.c.text_faint),
+                ),
+        )
+}
+
+fn segmented_donut_gauge(
+    segments: Vec<(f32, Color)>,
+    center_value: String,
+    center_label: String,
+    center_color: Color,
+    track_color: Color,
+    a11y_label: &str,
+    theme: &ClustivoTheme,
+) -> El {
+    let size = 84.0_f32;
+    let canvas = canvas_with(move |[w, h], _scale| {
+        let mut shape = Shape::new();
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let r = 34.0_f32.min(w.min(h) * 0.42);
+        let sw = 8.0_f32;
+        let track_path = arc_path(cx, cy, r, 1.0);
+        shape = shape.stroke_path(&track_path, sw, LineCap::Butt, track_color.alpha(0.18));
+        let mut start_frac = 0.0_f32;
+        for (frac, color) in &segments {
+            let f = frac.clamp(0.0, 1.0);
+            if f > 0.004 {
+                let end_frac = (start_frac + f).min(1.0);
+                let p = arc_path_range(cx, cy, r, start_frac, end_frac);
+                shape = shape.stroke_path(&p, sw, LineCap::Butt, *color);
+                start_frac = end_frac;
+            }
+        }
+        shape
+    })
+    .size(size, size)
+    .a11y_hidden();
+
+    el().role("progressbar")
+        .label(a11y_label.to_owned())
+        .size(size, size)
+        .shrink_by(0.0)
+        .child(canvas.absolute(0.0, 0.0))
+        .child(
+            col()
+                .size(size, size)
+                .absolute(0.0, 0.0)
+                .center()
+                .child(
+                    text(center_value)
+                        .font(theme.ty_mono_num)
+                        .color(center_color),
+                )
+                .child(
+                    text(center_label)
+                        .font(theme.ty_overline)
+                        .color(theme.kit.c.text_faint),
+                ),
+        )
+}
+
+fn arc_path(cx: f32, cy: f32, r: f32, frac: f32) -> Path {
+    arc_path_range(cx, cy, r, 0.0, frac)
+}
+
+fn arc_path_range(cx: f32, cy: f32, r: f32, start_frac: f32, end_frac: f32) -> Path {
+    let steps = 40_usize.max(((end_frac - start_frac).abs() * 64.0).ceil() as usize);
+    let a0 = start_frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let a1 = end_frac * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+    let mut path = Path::new();
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        let a = a0 + (a1 - a0) * t;
+        let p = [cx + r * a.cos(), cy + r * a.sin()];
+        if s == 0 {
+            path = path.move_to(p);
+        } else {
+            path = path.line_to(p);
+        }
+    }
+    path
+}
+
+fn comparison_bar_chart(
+    bars: [(&str, u64, String, Color); 5],
+    allocatable: u64,
+    track_color: Color,
+    marker_color: Color,
+    theme: &ClustivoTheme,
+) -> El {
+    let max_val = bars
+        .iter()
+        .map(|(_, v, _, _)| *v)
+        .max()
+        .unwrap_or(0)
+        .max(allocatable)
+        .max(1);
+    let alloc_frac = if allocatable > 0 {
+        (allocatable as f32 / max_val as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let bar_vals: [(f32, Color); 5] = [
+        (bars[0].1 as f32 / max_val as f32, bars[0].3),
+        (bars[1].1 as f32 / max_val as f32, bars[1].3),
+        (bars[2].1 as f32 / max_val as f32, bars[2].3),
+        (bars[3].1 as f32 / max_val as f32, bars[3].3),
+        (bars[4].1 as f32 / max_val as f32, bars[4].3),
+    ];
+
+    let mut out = col().w_full().min_w(0.0).gap(4.0);
+    for (idx, (lbl, _, val_str, col_fg)) in bars.iter().enumerate() {
+        let (frac, color) = bar_vals[idx];
+        let bar_canvas = canvas_with(move |[w, h], _scale| {
+            let mut s = Shape::new();
+            let bh = 6.0_f32.min(h);
+            let by = (h - bh) * 0.5;
+            s = s.rounded_rect([0.0, by, w, bh], bh * 0.5, track_color.alpha(0.18));
+            let fw = (w * frac.clamp(0.0, 1.0)).max(if frac > 0.0 { 2.0 } else { 0.0 });
+            if fw > 0.0 {
+                s = s.rounded_rect([0.0, by, fw, bh], bh * 0.5, color);
+            }
+            if alloc_frac > 0.01 {
+                let mx = (w * alloc_frac).clamp(1.0, (w - 1.0).max(1.0));
+                s = s.line(
+                    [mx, 0.0],
+                    [mx, h],
+                    1.25,
+                    LineCap::Butt,
+                    marker_color.alpha(0.75),
+                );
+            }
+            s
+        })
+        .grow(1.0)
+        .min_w(40.0)
+        .h(10.0)
+        .a11y_hidden();
+
+        out = out.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(*lbl)
+                        .w(64.0)
+                        .font(theme.kit.ty.small)
+                        .color(theme.kit.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(bar_canvas)
+                .child(
+                    text(val_str.clone())
+                        .w(88.0)
+                        .font(theme.ty_mono_num)
+                        .color(*col_fg)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                ),
+        );
+    }
+    out
+}
+
+fn stacked_phase_bar(segments: Vec<(f32, Color)>, track_color: Color) -> El {
+    canvas_with(move |[w, h], _scale| {
+        let mut s = Shape::new();
+        s = s.rounded_rect([0.0, 0.0, w, h], h * 0.5, track_color.alpha(0.18));
+        let mut x = 0.0_f32;
+        for (frac, color) in &segments {
+            let seg_w = w * frac.clamp(0.0, 1.0);
+            if seg_w > 0.5 {
+                let clamped_w = seg_w.min((w - x).max(0.0));
+                if clamped_w > 0.0 {
+                    s = s.rect([x, 0.0, clamped_w, h], *color);
+                    x += clamped_w;
+                }
+            }
+        }
+        s
+    })
+    .w_full()
+    .h(10.0)
+    .a11y_hidden()
+}
+
 fn render_cpu_allocation_card(
     ov: &OverviewAllocation,
     lang: clustivo_types::Language,
@@ -1246,11 +1489,81 @@ fn render_cpu_allocation_card(
         "Usage: N/A — showing Requests/Allocatable".to_owned()
     };
 
+    let cap_f = if ov.cpu_capacity_m > 0 { 1.0 } else { 0.0 };
+    let alloc_ring = if ov.cpu_capacity_m > 0 {
+        (ov.cpu_allocatable_m as f32 / ov.cpu_capacity_m as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let req_ring = req_pct.map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0) as f32);
+    let usage_ring = if has_live && ov.cpu_allocatable_m > 0 {
+        (ov.cpu_usage_m.unwrap_or(0) as f32 / ov.cpu_allocatable_m as f32).clamp(0.0, 1.0)
+    } else {
+        bar_frac
+    };
+    let gauge = concentric_donut_gauge(
+        [
+            (cap_f, k.c.text_faint.alpha(0.45)),
+            (alloc_ring, k.c.text_muted),
+            (req_ring, theme.k8s.pending.fg),
+            (usage_ring, if has_live { accent } else { k.c.text_muted }),
+        ],
+        if denom > 0 {
+            format!("{pct_raw:.0}%")
+        } else {
+            "N/A".to_owned()
+        },
+        if has_live { "USE" } else { "REQ" }.to_owned(),
+        if denom > 0 { accent } else { k.c.text_muted },
+        k.c.icon_muted,
+        "CPU allocation concentric gauge",
+        theme,
+    );
+
+    let bars = comparison_bar_chart(
+        [
+            (
+                tr(lang, "overview.usage"),
+                ov.cpu_usage_m.unwrap_or(0),
+                usage_str,
+                if has_live { accent } else { k.c.text_faint },
+            ),
+            (
+                tr(lang, "overview.requests"),
+                ov.cpu_requests_m,
+                req_str,
+                k.c.text_base,
+            ),
+            (
+                tr(lang, "overview.limits"),
+                ov.cpu_limits_m,
+                lim_str,
+                lim_color,
+            ),
+            (
+                tr(lang, "overview.allocatable"),
+                ov.cpu_allocatable_m,
+                alloc_str,
+                k.c.text_muted,
+            ),
+            (
+                tr(lang, "overview.capacity"),
+                ov.cpu_capacity_m,
+                cap_str,
+                k.c.text_faint,
+            ),
+        ],
+        ov.cpu_allocatable_m,
+        k.c.icon_muted,
+        theme.k8s.pending.fg,
+        theme,
+    );
+
     card_shell(theme)
         .key("pulse-overview-cpu-card")
         .grow(1.0)
-        .min_w(240.0)
-        .gap(6.0)
+        .min_w(250.0)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
@@ -1282,59 +1595,27 @@ fn render_cpu_allocation_card(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
+                .child(gauge)
                 .child(
-                    text(if denom > 0 {
-                        format!("{pct_raw:.0}%")
-                    } else {
-                        "N/A".to_owned()
-                    })
-                    .font(theme.ty_kpi)
-                    .color(if denom > 0 { accent } else { k.c.text_muted })
-                    .shrink_by(0.0),
-                )
-                .child(
-                    text(mode_note)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
+                    col()
                         .grow(1.0)
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text(mode_note)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(Progress::new(Some(bar_frac)).build(k)),
                 ),
         )
-        .child(Progress::new(Some(bar_frac)).build(k))
         .child(h_divider(k.c.border_muted))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.usage"),
-            &usage_str,
-            if has_live { accent } else { k.c.text_faint },
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.requests"),
-            &req_str,
-            k.c.text_base,
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.limits"),
-            &lim_str,
-            lim_color,
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.allocatable"),
-            &alloc_str,
-            k.c.text_muted,
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.capacity"),
-            &cap_str,
-            k.c.text_faint,
-            theme,
-        ))
+        .child(bars)
 }
 
 fn render_memory_allocation_card(
@@ -1410,11 +1691,81 @@ fn render_memory_allocation_card(
         "Usage: N/A — showing Requests/Allocatable".to_owned()
     };
 
+    let cap_f = if ov.mem_capacity_bytes > 0 { 1.0 } else { 0.0 };
+    let alloc_ring = if ov.mem_capacity_bytes > 0 {
+        (ov.mem_allocatable_bytes as f32 / ov.mem_capacity_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let req_ring = req_pct.map_or(0.0, |p| (p / 100.0).clamp(0.0, 1.0) as f32);
+    let usage_ring = if has_live && ov.mem_allocatable_bytes > 0 {
+        (ov.mem_usage_bytes.unwrap_or(0) as f32 / ov.mem_allocatable_bytes as f32).clamp(0.0, 1.0)
+    } else {
+        bar_frac
+    };
+    let gauge = concentric_donut_gauge(
+        [
+            (cap_f, k.c.text_faint.alpha(0.45)),
+            (alloc_ring, k.c.text_muted),
+            (req_ring, theme.k8s.pending.fg),
+            (usage_ring, if has_live { accent } else { k.c.text_muted }),
+        ],
+        if denom > 0 {
+            format!("{pct_raw:.0}%")
+        } else {
+            "N/A".to_owned()
+        },
+        if has_live { "USE" } else { "REQ" }.to_owned(),
+        if denom > 0 { accent } else { k.c.text_muted },
+        k.c.icon_muted,
+        "Memory allocation concentric gauge",
+        theme,
+    );
+
+    let bars = comparison_bar_chart(
+        [
+            (
+                tr(lang, "overview.usage"),
+                ov.mem_usage_bytes.unwrap_or(0),
+                usage_str,
+                if has_live { accent } else { k.c.text_faint },
+            ),
+            (
+                tr(lang, "overview.requests"),
+                ov.mem_requests_bytes,
+                req_str,
+                k.c.text_base,
+            ),
+            (
+                tr(lang, "overview.limits"),
+                ov.mem_limits_bytes,
+                lim_str,
+                lim_color,
+            ),
+            (
+                tr(lang, "overview.allocatable"),
+                ov.mem_allocatable_bytes,
+                alloc_str,
+                k.c.text_muted,
+            ),
+            (
+                tr(lang, "overview.capacity"),
+                ov.mem_capacity_bytes,
+                cap_str,
+                k.c.text_faint,
+            ),
+        ],
+        ov.mem_allocatable_bytes,
+        k.c.icon_muted,
+        theme.k8s.pending.fg,
+        theme,
+    );
+
     card_shell(theme)
         .key("pulse-overview-memory-card")
         .grow(1.0)
-        .min_w(240.0)
-        .gap(6.0)
+        .min_w(250.0)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
@@ -1446,59 +1797,27 @@ fn render_memory_allocation_card(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
+                .child(gauge)
                 .child(
-                    text(if denom > 0 {
-                        format!("{pct_raw:.0}%")
-                    } else {
-                        "N/A".to_owned()
-                    })
-                    .font(theme.ty_kpi)
-                    .color(if denom > 0 { accent } else { k.c.text_muted })
-                    .shrink_by(0.0),
-                )
-                .child(
-                    text(mode_note)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
+                    col()
                         .grow(1.0)
-                        .min_w(0.0),
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text(mode_note)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
+                        )
+                        .child(Progress::new(Some(bar_frac)).build(k)),
                 ),
         )
-        .child(Progress::new(Some(bar_frac)).build(k))
         .child(h_divider(k.c.border_muted))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.usage"),
-            &usage_str,
-            if has_live { accent } else { k.c.text_faint },
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.requests"),
-            &req_str,
-            k.c.text_base,
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.limits"),
-            &lim_str,
-            lim_color,
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.allocatable"),
-            &alloc_str,
-            k.c.text_muted,
-            theme,
-        ))
-        .child(metric_breakdown_row(
-            tr(lang, "overview.capacity"),
-            &cap_str,
-            k.c.text_faint,
-            theme,
-        ))
+        .child(bars)
 }
 
 fn render_pods_allocation_card<S: GuiHost>(
@@ -1511,6 +1830,7 @@ fn render_pods_allocation_card<S: GuiHost>(
     let dispatch = ctx.dispatch;
 
     let cap = ov.pod_allocatable_capacity;
+    let denom = cap.max(ov.pods_total).max(1) as f32;
     let pct_raw = if cap > 0 {
         (ov.pods_active as f64 / cap as f64) * 100.0
     } else {
@@ -1525,11 +1845,90 @@ fn render_pods_allocation_card<S: GuiHost>(
         utilization_color(bar_frac, theme)
     };
 
+    let free_slots = cap.saturating_sub(ov.pods_active);
+    let segments = vec![
+        (ov.pods_running as f32 / denom, theme.k8s.running.fg),
+        (ov.pods_pending as f32 / denom, theme.k8s.pending.fg),
+        (ov.pods_failed as f32 / denom, theme.k8s.failed.fg),
+        (ov.pods_succeeded as f32 / denom, k.c.text_faint),
+        (free_slots as f32 / denom, k.c.icon_muted.alpha(0.22)),
+    ];
+
+    let gauge = segmented_donut_gauge(
+        segments.clone(),
+        if cap > 0 {
+            format!("{pct_raw:.0}%")
+        } else {
+            format!("{}", ov.pods_total)
+        },
+        if cap > 0 { "PODS" } else { "TOTAL" }.to_owned(),
+        accent,
+        k.c.icon_muted,
+        "Pod phase breakdown donut gauge",
+        theme,
+    );
+
+    let track_c = k.c.icon_muted;
+    let phase_row = |label: &str, count: u32, color: Color, jump: bool| {
+        let pct = (count as f32 / denom) * 100.0;
+        let mini = canvas_with(move |[w, h], _scale| {
+            let mut s = Shape::new();
+            let bh = 5.0_f32.min(h);
+            let by = (h - bh) * 0.5;
+            s = s.rounded_rect([0.0, by, w, bh], bh * 0.5, track_c.alpha(0.18));
+            let fw =
+                (w * (count as f32 / denom).clamp(0.0, 1.0)).max(if count > 0 { 2.0 } else { 0.0 });
+            if fw > 0.0 {
+                s = s.rounded_rect([0.0, by, fw, bh], bh * 0.5, color);
+            }
+            s
+        })
+        .grow(1.0)
+        .min_w(28.0)
+        .h(8.0)
+        .a11y_hidden();
+
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .center_y()
+            .child(el().size(7.0, 7.0).radius(3.5).fill(color).a11y_hidden())
+            .child(
+                text(label)
+                    .w(62.0)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            )
+            .child(mini)
+            .child(
+                text(format!("{count} ({pct:.0}%)"))
+                    .font(theme.ty_mono_num)
+                    .color(if count > 0 { color } else { k.c.text_faint })
+                    .shrink_by(0.0),
+            )
+            .child(if jump && count > 0 {
+                Button::new("→")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
+                        dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
+                    })
+                    .build(k)
+            } else {
+                el().size(0.0, 0.0).a11y_hidden()
+            })
+    };
+
     let mut card = card_shell(theme)
         .key("pulse-overview-pods-card")
         .grow(1.0)
-        .min_w(240.0)
-        .gap(6.0)
+        .min_w(250.0)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
@@ -1560,120 +1959,57 @@ fn render_pods_allocation_card<S: GuiHost>(
             row()
                 .w_full()
                 .min_w(0.0)
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
+                .child(gauge)
                 .child(
-                    text(if cap > 0 {
-                        format!("{pct_raw:.0}%")
-                    } else {
-                        format!("{}", ov.pods_total)
-                    })
-                    .font(theme.ty_kpi)
-                    .color(accent)
-                    .shrink_by(0.0),
-                )
-                .child(
-                    text(if cap > 0 {
-                        format!(
-                            "{} active / {cap} {}",
-                            ov.pods_active,
-                            tr(lang, "overview.allocatable")
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            text(if cap > 0 {
+                                format!(
+                                    "{} active / {cap} {}",
+                                    ov.pods_active,
+                                    tr(lang, "overview.allocatable")
+                                )
+                            } else {
+                                "Node pod capacity pending".to_owned()
+                            })
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .wrap()
+                            .w_full()
+                            .min_w(0.0),
                         )
-                    } else {
-                        "Node pod capacity pending".to_owned()
-                    })
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(0.0),
+                        .child(stacked_phase_bar(segments, k.c.icon_muted)),
                 ),
         )
-        .child(Progress::new(Some(bar_frac)).build(k))
         .child(h_divider(k.c.border_muted))
-        .child(metric_breakdown_row(
+        .child(phase_row(
             "Running",
-            &ov.pods_running.to_string(),
+            ov.pods_running,
             theme.k8s.running.fg,
-            theme,
+            false,
         ))
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text("Pending")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    text(ov.pods_pending.to_string())
-                        .font(theme.ty_mono_num)
-                        .color(if ov.pods_pending > 0 {
-                            theme.k8s.pending.fg
-                        } else {
-                            k.c.text_muted
-                        }),
-                )
-                .child(if ov.pods_pending > 0 {
-                    Button::new("View")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
-                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
-                        })
-                        .build(k)
-                } else {
-                    el().size(0.0, 0.0).a11y_hidden()
-                }),
-        )
-        .child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text("Failed")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                )
-                .child(
-                    text(ov.pods_failed.to_string())
-                        .font(theme.ty_mono_num)
-                        .color(if ov.pods_failed > 0 {
-                            theme.k8s.failed.fg
-                        } else {
-                            k.c.text_muted
-                        }),
-                )
-                .child(if ov.pods_failed > 0 {
-                    Button::new("View")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
-                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
-                        })
-                        .build(k)
-                } else {
-                    el().size(0.0, 0.0).a11y_hidden()
-                }),
-        )
-        .child(metric_breakdown_row(
+        .child(phase_row(
+            "Pending",
+            ov.pods_pending,
+            theme.k8s.pending.fg,
+            true,
+        ))
+        .child(phase_row(
+            "Failed",
+            ov.pods_failed,
+            theme.k8s.failed.fg,
+            true,
+        ))
+        .child(phase_row(
             "Succeeded",
-            &ov.pods_succeeded.to_string(),
+            ov.pods_succeeded,
             k.c.text_faint,
-            theme,
+            false,
         ))
         .child(metric_breakdown_row(
             tr(lang, "overview.allocatable"),

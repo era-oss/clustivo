@@ -763,6 +763,8 @@ async fn mock_logs_terminal_and_port_forward_lifecycles() {
                     max_concurrent_streams: 3,
                     include_init_containers: false,
                     watch_rollout: true,
+                    additional_namespaces: Vec::new(),
+                    additional_cluster_ids: Vec::new(),
                 }),
                 tx,
                 cancel_task,

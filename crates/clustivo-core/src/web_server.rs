@@ -2204,6 +2204,8 @@ async fn handle_sse_pod_logs(
         max_concurrent_streams: 4,
         include_init_containers: false,
         watch_rollout: false,
+        additional_namespaces: Vec::new(),
+        additional_cluster_ids: Vec::new(),
     };
 
     let (tx, mut rx) = mpsc::channel(64);

@@ -409,11 +409,17 @@ pub enum OperatorKind {
     KubeVirt,
     Olm,
     PrometheusOperator,
+    Velero,
+    Flagger,
+    SealedSecrets,
+    InferenceExtension,
+    LeaderWorkerSet,
+    KubeRay,
 }
 
 impl OperatorKind {
-    /// Exhaustive list of all 8 supported ecosystem operators (`F-05.6`).
-    pub const ALL: [Self; 8] = [
+    /// Exhaustive list of all 14 supported ecosystem operators (`F-05.6`, `F-21.4`, `F-22.1`).
+    pub const ALL: [Self; 14] = [
         Self::CertManager,
         Self::Keda,
         Self::Karpenter,
@@ -422,6 +428,12 @@ impl OperatorKind {
         Self::KubeVirt,
         Self::Olm,
         Self::PrometheusOperator,
+        Self::Velero,
+        Self::Flagger,
+        Self::SealedSecrets,
+        Self::InferenceExtension,
+        Self::LeaderWorkerSet,
+        Self::KubeRay,
     ];
 
     #[must_use]
@@ -435,6 +447,12 @@ impl OperatorKind {
             Self::KubeVirt => "KubeVirt",
             Self::Olm => "OLM (Operator Lifecycle Manager)",
             Self::PrometheusOperator => "Prometheus Operator",
+            Self::Velero => "Velero (DR)",
+            Self::Flagger => "Flagger (Progressive Delivery)",
+            Self::SealedSecrets => "Bitnami SealedSecrets",
+            Self::InferenceExtension => "Gateway Inference Extension",
+            Self::LeaderWorkerSet => "LeaderWorkerSet (LWS)",
+            Self::KubeRay => "KubeRay",
         }
     }
 
@@ -449,6 +467,12 @@ impl OperatorKind {
             Self::KubeVirt => "kubevirt.io",
             Self::Olm => "operators.coreos.com",
             Self::PrometheusOperator => "monitoring.coreos.com",
+            Self::Velero => "velero.io",
+            Self::Flagger => "flagger.app",
+            Self::SealedSecrets => "bitnami.com",
+            Self::InferenceExtension => "inference.networking.x-k8s.io",
+            Self::LeaderWorkerSet => "leaderworkerset.x-k8s.io",
+            Self::KubeRay => "ray.io",
         }
     }
 }

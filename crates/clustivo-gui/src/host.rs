@@ -1043,6 +1043,44 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
             TaskSlot::ExternalSecretsInspect,
             SpawnPolicy::ReplacePrevious,
         ),
+        CoreCommand::BuildImageInventory { .. }
+        | CoreCommand::CheckOutdatedImagesAndCharts { .. } => {
+            (TaskSlot::ImageInventory, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::RunComplianceScorecard { .. } => {
+            (TaskSlot::ComplianceScorecard, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::AnalyzeStrandedCapacity { .. } => {
+            (TaskSlot::StrandedCapacity, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::VeleroTriggerBackup { .. }
+        | CoreCommand::FlaggerCanaryAction { .. }
+        | CoreCommand::UploadContainerFile { .. }
+        | CoreCommand::DownloadContainerTarArchive { .. }
+        | CoreCommand::TestDesktopNotification { .. } => {
+            (TaskSlot::Mutation, SpawnPolicy::AlwaysRun)
+        }
+        CoreCommand::LoadCustomViews | CoreCommand::SaveCustomViews { .. } => {
+            (TaskSlot::CustomViews, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::TailContainerFile { .. } => {
+            (TaskSlot::ContainerTail, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::ExportSlicedGitOpsDirectory { .. } => {
+            (TaskSlot::SlicedExport, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::ListCustomThemes | CoreCommand::SaveCustomTheme(_) => {
+            (TaskSlot::CustomThemes, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::InspectAiWorkloads { .. } => {
+            (TaskSlot::AiWorkloads, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::GenerateAutoFixPatch { .. } => {
+            (TaskSlot::AutoFixPatch, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::InspectVClusterLineage { .. } => {
+            (TaskSlot::VClusterLineage, SpawnPolicy::ReplacePrevious)
+        }
         CoreCommand::RenderTemplatePreview(_) => {
             (TaskSlot::TemplatesPreview, SpawnPolicy::ReplacePrevious)
         }
@@ -1214,7 +1252,7 @@ fn apply_action_local_inner(
                     },
                 ));
                 if needs_hydration {
-                    enqueue_cluster_hydration_cmds(&cid, &ns, false, &mut cmds);
+                    enqueue_cluster_hydration_cmds(&cid, &ns, true, &mut cmds);
                 } else {
                     cmds.push((
                         TaskSlot::WorkspaceState,
@@ -7304,6 +7342,579 @@ fn apply_action_local_inner(
             gui.external_secrets_sub_tab = tab;
             gui.bump_revision();
         }
+        // Wave 4a: Cluster Catalog Redesign
+        GuiAction::SetCatalogSubTab(sub) => {
+            gui.catalog_sub_tab = sub;
+            gui.bump_revision();
+        }
+        GuiAction::SetCatalogViewMode(mode) => {
+            gui.catalog_view_mode = mode;
+            gui.bump_revision();
+        }
+        GuiAction::SetCatalogStatusFilter(filter) => {
+            gui.catalog_status_filter = filter;
+            gui.bump_revision();
+        }
+        GuiAction::SetCatalogSortBy(sort_by) => {
+            gui.catalog_sort_by = sort_by;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleCatalogFolderCollapsed(folder) => {
+            if !gui.catalog_collapsed_folders.remove(&folder) {
+                gui.catalog_collapsed_folders.insert(folder);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::OpenCatalogQuickEdit(cid) => {
+            let override_opt = gui.config.cluster_overrides.get(&cid);
+            let name = override_opt
+                .and_then(|o| o.display_name.clone())
+                .or_else(|| gui.clusters.get(&cid).map(|c| c.entry.display_name.clone()))
+                .unwrap_or_default();
+            let folder = override_opt
+                .and_then(|o| o.folder.clone())
+                .unwrap_or_default();
+            gui.catalog_editing_cluster = Some(cid);
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.widgets.catalog_edit_name.text = name;
+                gui.widgets.catalog_edit_folder.text = folder;
+            }
+            #[cfg(not(feature = "rune-ui"))]
+            let _ = (name, folder);
+            gui.bump_revision();
+        }
+        GuiAction::CloseCatalogQuickEdit => {
+            gui.catalog_editing_cluster = None;
+            gui.bump_revision();
+        }
+        GuiAction::SaveCatalogQuickEdit {
+            cluster_id,
+            display_name,
+            folder,
+            environment,
+        } => {
+            let clean_name = display_name.trim().to_owned();
+            let clean_folder = folder
+                .map(|f| f.trim().to_owned())
+                .filter(|f| !f.is_empty());
+            if let Some(cs) = gui.clusters.get_mut(&cluster_id)
+                && !clean_name.is_empty()
+            {
+                cs.entry.display_name = clean_name.clone();
+            }
+            let pref = gui
+                .config
+                .cluster_overrides
+                .entry(cluster_id.clone())
+                .or_default();
+            if !clean_name.is_empty() {
+                pref.display_name = Some(clean_name);
+            }
+            pref.folder = clean_folder;
+            pref.environment = environment;
+            gui.catalog_editing_cluster = None;
+            gui.settings_dirty = true;
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::SaveConfig(gui.config.clone()),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ConnectCatalogFolder(folder) => {
+            let target_ids: Vec<ClusterId> = gui
+                .clusters
+                .values()
+                .filter(|c| {
+                    gui.config
+                        .cluster_overrides
+                        .get(&c.entry.cluster_id)
+                        .and_then(|o| o.folder.as_deref())
+                        == Some(folder.as_str())
+                })
+                .filter(|c| c.entry.connection_state != ClusterConnectionState::Connected)
+                .map(|c| c.entry.cluster_id.clone())
+                .collect();
+            for cid in target_ids {
+                cmds.push((
+                    TaskSlot::ClusterConnect(cid.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ConnectCluster { cluster_id: cid },
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::OpenClusterView { cluster_id, view } => {
+            gui.select_cluster_local(cluster_id.clone());
+            gui.active_view = view;
+            gui.sync_active_tab();
+            let ns = gui.selected_single_namespace();
+            if !gui.is_cluster_connected(&cluster_id) {
+                enqueue_cluster_hydration_cmds(&cluster_id, &ns, true, &mut cmds);
+            }
+            enqueue_view_refresh(gui, &mut cmds);
+            gui.bump_revision();
+        }
+        // Wave 4a: v0.2.0 Expansion Actions
+        GuiAction::BuildImageInventory => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::ImageInventory,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::BuildImageInventory {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::CheckOutdatedImagesAndCharts => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::ImageInventory,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::CheckOutdatedImagesAndCharts {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::RunComplianceScorecard(framework) => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                if let Some(cs) = gui.clusters.get_mut(&cid) {
+                    cs.compliance_framework = framework;
+                }
+                cmds.push((
+                    TaskSlot::ComplianceScorecard,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunComplianceScorecard {
+                        cluster_id: cid,
+                        framework,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+                gui.bump_revision();
+            }
+        }
+        GuiAction::AnalyzeStrandedCapacity => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::StrandedCapacity,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::AnalyzeStrandedCapacity {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::VeleroTriggerBackup {
+            namespace,
+            backup_name,
+            included_namespaces,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::VeleroTriggerBackup {
+                        cluster_id: cid,
+                        namespace,
+                        backup_name,
+                        included_namespaces,
+                    },
+                ));
+            }
+        }
+        GuiAction::FlaggerCanaryAction { key, action } => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::FlaggerCanaryAction { key, action },
+            ));
+        }
+        GuiAction::LoadCustomViews => {
+            cmds.push((
+                TaskSlot::CustomViews,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::LoadCustomViews,
+            ));
+        }
+        GuiAction::SaveCustomViews(views) => {
+            gui.custom_views = views.clone();
+            cmds.push((
+                TaskSlot::CustomViews,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::SaveCustomViews { views },
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::ToggleTableWideMode => {
+            gui.table_wide_mode = !gui.table_wide_mode;
+            gui.bump_revision();
+        }
+        GuiAction::TailContainerFile {
+            key,
+            container,
+            path,
+        } => {
+            cmds.push((
+                TaskSlot::ContainerTail,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::TailContainerFile {
+                    key,
+                    container,
+                    path,
+                },
+            ));
+        }
+        GuiAction::DownloadContainerTarArchive {
+            key,
+            container,
+            paths,
+            output_path,
+        } => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::DownloadContainerTarArchive {
+                    key,
+                    container,
+                    paths,
+                    output_path,
+                },
+            ));
+        }
+        GuiAction::UploadContainerFile {
+            key,
+            container,
+            remote_path,
+            content_base64,
+        } => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::UploadContainerFile {
+                    key,
+                    container,
+                    remote_path,
+                    content_base64,
+                },
+            ));
+        }
+        GuiAction::ExportSlicedGitOpsDirectory {
+            namespace,
+            output_dir,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::SlicedExport,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::ExportSlicedGitOpsDirectory {
+                        cluster_id: cid,
+                        namespace,
+                        output_dir,
+                    },
+                ));
+            }
+        }
+        GuiAction::ListCustomThemes => {
+            cmds.push((
+                TaskSlot::CustomThemes,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ListCustomThemes,
+            ));
+        }
+        GuiAction::SaveCustomTheme(spec) => {
+            cmds.push((
+                TaskSlot::CustomThemes,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::SaveCustomTheme(spec),
+            ));
+        }
+        GuiAction::InspectAiWorkloads => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::AiWorkloads,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectAiWorkloads {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::GenerateAutoFixPatch { target, rule_id } => {
+            cmds.push((
+                TaskSlot::AutoFixPatch,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GenerateAutoFixPatch { target, rule_id },
+            ));
+        }
+        GuiAction::InspectVClusterLineage => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::VClusterLineage,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectVClusterLineage {
+                        host_cluster_id: cid,
+                    },
+                ));
+            }
+        }
+        GuiAction::TestDesktopNotification { title, body } => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::TestDesktopNotification { title, body },
+            ));
+        }
+        GuiAction::SetLogContainerFilter(container) => {
+            gui.log_container_filter = container.clone();
+            gui.logs.container_filter = container;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleLogAdditionalNamespace(ns) => {
+            let trimmed = ns.trim().to_owned();
+            if !trimmed.is_empty() {
+                if let Some(pos) = gui
+                    .log_additional_namespaces
+                    .iter()
+                    .position(|n| n == &trimmed)
+                {
+                    gui.log_additional_namespaces.remove(pos);
+                } else {
+                    gui.log_additional_namespaces.push(trimmed);
+                }
+                gui.logs.additional_namespaces = gui.log_additional_namespaces.clone();
+                gui.bump_revision();
+            }
+        }
+        GuiAction::TearOutCurrentTabToWindow => {
+            gui.tear_out_window_seq = gui.tear_out_window_seq.saturating_add(1);
+            let seq = gui.tear_out_window_seq;
+            let view_title = gui.active_view.label().to_owned();
+            let cluster_label = gui
+                .active_cluster
+                .as_ref()
+                .map(|c| c.0.clone())
+                .unwrap_or_else(|| "No cluster".to_owned());
+            let ns_label = gui
+                .selected_single_namespace()
+                .unwrap_or_else(|| "all namespaces".to_owned());
+            let resource_title = gui
+                .inspector
+                .key
+                .as_ref()
+                .map(|k| format!("{}/{}", k.kind.kind, k.name))
+                .unwrap_or_else(|| view_title.clone());
+            let snapshot_yaml = if !gui.inspector.yaml.is_empty() {
+                gui.inspector.yaml.clone()
+            } else {
+                format!("view: {view_title}\ncluster: {cluster_label}\nnamespace: {ns_label}\n")
+            };
+            #[cfg(feature = "rune-ui")]
+            {
+                use std::collections::VecDeque;
+                use std::sync::{Mutex, OnceLock};
+
+                #[derive(Clone)]
+                struct TearOutSnapshot {
+                    title: String,
+                    cluster: String,
+                    ns: String,
+                    body: String,
+                    is_dark: bool,
+                }
+
+                static QUEUE: OnceLock<Mutex<VecDeque<TearOutSnapshot>>> = OnceLock::new();
+                let queue = QUEUE.get_or_init(|| Mutex::new(VecDeque::new()));
+                let dark = gui.config.theme != clustivo_types::ThemeKind::StudioLight;
+                if let Ok(mut guard) = queue.lock() {
+                    guard.push_back(TearOutSnapshot {
+                        title: resource_title.clone(),
+                        cluster: cluster_label.clone(),
+                        ns: ns_label.clone(),
+                        body: snapshot_yaml.clone(),
+                        is_dark: dark,
+                    });
+                }
+
+                fn take_next_snapshot() -> TearOutSnapshot {
+                    QUEUE
+                        .get()
+                        .and_then(|q| q.lock().ok())
+                        .and_then(|mut g| g.pop_front())
+                        .unwrap_or(TearOutSnapshot {
+                            title: "Detached View".to_owned(),
+                            cluster: "—".to_owned(),
+                            ns: "—".to_owned(),
+                            body: String::new(),
+                            is_dark: true,
+                        })
+                }
+
+                let win_key = format!("clustivo-tearout-{seq}");
+                let spec = rune::WindowSpec::new(
+                    win_key,
+                    rune::AppSpec::new(
+                        "Clustivo Detached View",
+                        (760.0, 560.0),
+                        take_next_snapshot,
+                        |snap, _cx| {
+                            let theme = crate::theme::ClustivoTheme::resolve(
+                                if snap.is_dark {
+                                    clustivo_types::ThemeKind::Adaptive
+                                } else {
+                                    clustivo_types::ThemeKind::StudioLight
+                                },
+                                snap.is_dark,
+                            );
+                            let k = &theme.kit;
+                            rune::col()
+                                .w_full()
+                                .h_full()
+                                .min_w(0.0)
+                                .min_h(0.0)
+                                .padding(14.0)
+                                .gap(8.0)
+                                .fill(k.c.bg_base)
+                                .child(
+                                    rune::text(snap.title.clone())
+                                        .font(theme.ty_page_title)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                )
+                                .child(
+                                    rune::text(format!(
+                                        "Cluster: {}  •  Namespace: {}",
+                                        snap.cluster, snap.ns
+                                    ))
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                                )
+                                .child(
+                                    rune::el()
+                                        .w_full()
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .min_h(0.0)
+                                        .padding(10.0)
+                                        .radius(6.0)
+                                        .fill(k.c.layer_01)
+                                        .border(1.0, k.c.border_weak)
+                                        .child(
+                                            rune::text(snap.body.clone())
+                                                .font(theme.ty_mono_code)
+                                                .color(k.c.text_base)
+                                                .selectable(true)
+                                                .wrap()
+                                                .w_full()
+                                                .min_w(0.0),
+                                        ),
+                                )
+                        },
+                    ),
+                );
+                let _handle = rune::open_window(spec);
+            }
+            #[cfg(not(feature = "rune-ui"))]
+            let _ = (
+                seq,
+                view_title,
+                cluster_label,
+                ns_label,
+                resource_title,
+                snapshot_yaml,
+            );
+            gui.push_toast(
+                GuiToastLevel::Info,
+                "Tear Out",
+                format!("Opened detached window #{seq}"),
+            );
+            gui.bump_revision();
+        }
+        // Wave 4a: Settings Helpers
+        GuiAction::SetCustomAccentHex(hex) => {
+            let clean = hex.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            gui.config.custom_accent_hex = clean;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::SetActiveCustomThemeId(id) => {
+            let clean = id.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            gui.config.active_custom_theme_id = clean;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleSidebarVibrancy => {
+            gui.config.sidebar_vibrancy = !gui.config.sidebar_vibrancy;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleDesktopNotificationsEnabled => {
+            gui.config.desktop_notifications.enabled = !gui.config.desktop_notifications.enabled;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleDesktopNotifyCrashLoop => {
+            gui.config.desktop_notifications.notify_crashloop =
+                !gui.config.desktop_notifications.notify_crashloop;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleDesktopNotifyNodeNotReady => {
+            gui.config.desktop_notifications.notify_node_not_ready =
+                !gui.config.desktop_notifications.notify_node_not_ready;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleDesktopNotifyFiringAlerts => {
+            gui.config.desktop_notifications.notify_firing_alerts =
+                !gui.config.desktop_notifications.notify_firing_alerts;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::SetClusterTlsSniOverride { cluster_id, sni } => {
+            let clean = sni.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+            gui.config
+                .cluster_overrides
+                .entry(cluster_id)
+                .or_default()
+                .tls_server_name_override = clean;
+            gui.settings_dirty = true;
+            gui.bump_revision();
+        }
+        GuiAction::AddClusterPinnedGvk { cluster_id, gvk } => {
+            let key = gvk.canonical_key();
+            let pref = gui.config.cluster_overrides.entry(cluster_id).or_default();
+            if !pref
+                .pinned_gvks
+                .iter()
+                .any(|existing| existing.canonical_key() == key)
+            {
+                pref.pinned_gvks.push(gvk);
+                gui.settings_dirty = true;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::RemoveClusterPinnedGvk {
+            cluster_id,
+            gvk_key,
+        } => {
+            if let Some(pref) = gui.config.cluster_overrides.get_mut(&cluster_id) {
+                pref.pinned_gvks.retain(|g| g.canonical_key() != gvk_key);
+                gui.settings_dirty = true;
+                gui.bump_revision();
+            }
+        }
         GuiAction::OpenTargetSecret {
             cluster_id,
             namespace,
@@ -8377,6 +8988,8 @@ fn start_log_stream_for_key(
             max_concurrent_streams: 20,
             include_init_containers: gui.logs.include_init_containers,
             watch_rollout: gui.logs.watch_rollout,
+            additional_namespaces: gui.log_additional_namespaces.clone(),
+            additional_cluster_ids: Vec::new(),
         }),
     ));
 }
@@ -8997,6 +9610,32 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 SpawnPolicy::ReplacePrevious,
                 CoreCommand::InspectExternalSecrets {
                     cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::Images => {
+            cmds.push((
+                TaskSlot::ImageInventory,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::BuildImageInventory {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::Compliance => {
+            let framework = gui
+                .clusters
+                .get(&cid)
+                .map(|c| c.compliance_framework)
+                .unwrap_or_default();
+            cmds.push((
+                TaskSlot::ComplianceScorecard,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunComplianceScorecard {
+                    cluster_id: cid,
+                    framework,
                     namespace: ns,
                 },
             ));

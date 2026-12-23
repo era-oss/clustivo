@@ -45,18 +45,22 @@
 //! - [`federation`]: Karmada, OCM & Rancher Fleet multi-cluster federation inspector (`F-23.9`)
 //! - [`template_lint`]: Offline Helm/Kustomize static template & rendered manifest linter (`F-23.10`)
 
+pub mod ai_gpu;
 pub mod attack_paths;
+pub mod autofix;
 pub mod autoscaling;
 pub mod blame;
 pub mod capacity;
 pub mod capi;
 pub mod cloud_iam;
+pub mod compliance;
 pub mod device_resources;
 pub mod eso;
 pub mod federation;
 pub mod heatmap;
 mod helpers;
 pub mod hubble_flows;
+pub mod images;
 pub mod incidents;
 pub mod local_dev;
 pub mod node_topology;
@@ -71,6 +75,8 @@ pub mod reachability;
 pub mod rightsizing;
 pub mod runtime_security;
 pub mod sanitizer;
+pub mod scheduling;
+pub mod slice;
 pub mod snapshot_diff;
 pub mod startup_waterfall;
 pub mod sweep;
@@ -81,13 +87,16 @@ pub mod tls;
 pub mod topology;
 pub mod triage;
 pub mod upgrade;
+pub mod vcluster_lineage;
 pub mod webhooks;
 pub mod xray;
 
+pub use ai_gpu::{IDLE_GPU_UTIL_THRESHOLD_PCT, analyze_ai_workloads};
 pub use attack_paths::{
     MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, analyze_attack_paths_with_runtime,
     analyze_attack_paths_with_scope, canonical_attack_object_key,
 };
+pub use autofix::{SUPPORTED_AUTOFIX_RULES, generate_autofix_patch};
 pub use autoscaling::{analyze_autoscaling, analyze_autoscaling_raw};
 pub use blame::compute_yaml_blame;
 pub use capacity::{
@@ -96,6 +105,7 @@ pub use capacity::{
 };
 pub use capi::inspect_cluster_api;
 pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
+pub use compliance::evaluate_compliance_scorecard;
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
 pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
@@ -109,6 +119,7 @@ pub use hubble_flows::{
     hubble_summaries_to_traffic_edges_with_window_secs, parse_hubble_flow_json_line,
     parse_hubble_flow_ndjson,
 };
+pub use images::build_image_inventory;
 pub use incidents::{INCIDENT_CORRELATION_WINDOW_MS, build_correlated_incidents};
 pub use local_dev::{
     detect_local_dev_cluster, detect_local_dev_clusters, detect_local_dev_from_signals,
@@ -146,13 +157,15 @@ pub use runtime_security::{
 pub use sanitizer::{
     SanitizerContext, SanitizerOptions, SanitizerRule, run_sanitizer, run_sanitizer_with_options,
 };
+pub use scheduling::analyze_stranded_capacity;
+pub use slice::slice_manifests_to_paths;
 pub use snapshot_diff::{diff_cluster_snapshots, render_canonical_yaml, strip_volatile_json};
 pub use startup_waterfall::compute_pod_startup_waterfall;
 pub use sweep::{
     DEFAULT_GLOBAL_SEARCH_LIMIT, DEFAULT_SWEEP_MAX_RECORDS, EventBurstBucket, EventBurstHistogram,
     JsonPathError, compute_event_burst_histogram, eval_jsonpath, event_histogram_to_json,
     export_jsonpath_csv, export_jsonpath_json, global_search_snapshots, matches_label_selector_str,
-    run_jsonpath_query, sweep_all_resources,
+    project_custom_view_columns, run_jsonpath_query, sweep_all_resources,
 };
 pub use template_lint::{
     lint_helm_template_sources, lint_kustomization_yaml, lint_rendered_manifests,
@@ -177,6 +190,7 @@ pub use upgrade::{
     API_DEPRECATION_MATRIX, ApiDeprecationRule, K8sVersion, deprecation_matrix,
     lookup_deprecation_rule, parse_k8s_version, scan_upgrade_readiness,
 };
+pub use vcluster_lineage::analyze_vcluster_lineage;
 pub use webhooks::{
     DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS, analyze_webhook_objects, analyze_webhooks,
     summarize_webhooks_by_config,

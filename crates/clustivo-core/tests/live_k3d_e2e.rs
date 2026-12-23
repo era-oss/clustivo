@@ -1000,6 +1000,8 @@ async fn run_live_k3d_full_stack_e2e() {
             max_concurrent_streams: 4,
             include_init_containers: false,
             watch_rollout: true,
+            additional_namespaces: Vec::new(),
+            additional_cluster_ids: Vec::new(),
         }),
     )
     .await
@@ -1044,6 +1046,8 @@ async fn run_live_k3d_full_stack_e2e() {
             max_concurrent_streams: 4,
             include_init_containers: false,
             watch_rollout: true,
+            additional_namespaces: Vec::new(),
+            additional_cluster_ids: Vec::new(),
         }),
     )
     .await
@@ -1087,6 +1091,8 @@ async fn run_live_k3d_full_stack_e2e() {
             max_concurrent_streams: 4,
             include_init_containers: false,
             watch_rollout: true,
+            additional_namespaces: Vec::new(),
+            additional_cluster_ids: Vec::new(),
         }),
     )
     .await;
@@ -3197,4 +3203,329 @@ spec:
         tpl_report.documents.len(),
         tpl_report.diagnostics.len()
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires live k3d cluster with v0.1.3/v0.2.0 CRDs; set CLUSTIVO_LIVE_K3D_KUBECONFIG and run with -- --ignored"]
+async fn live_k3d_v013_and_v020_smoke() {
+    drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+    let kubeconfig_path = std::env::var("CLUSTIVO_LIVE_K3D_KUBECONFIG")
+        .expect("CLUSTIVO_LIVE_K3D_KUBECONFIG must point to the isolated k3d kubeconfig");
+    let home = tempfile::tempdir().expect("temp home");
+    let slice_dir = home.path().join("sliced-gitops");
+    let paths = StandardPaths::for_home(home.path().to_path_buf());
+    let cfg = AppConfig {
+        kubeconfig_paths: vec![kubeconfig_path],
+        ..AppConfig::default()
+    };
+    let backend = Arc::new(
+        RealCoreBackend::new_with_paths(paths, Arc::new(MockKeychainBackend::new()))
+            .expect("RealCoreBackend init"),
+    );
+    let _ = exec_collect(&backend, CoreCommand::SaveConfig(cfg))
+        .await
+        .expect("SaveConfig");
+
+    let catalog = exec_collect(&backend, CoreCommand::ReloadKubeconfigs)
+        .await
+        .expect("ReloadKubeconfigs");
+    let entry = catalog
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::CatalogUpdated(list) => list.into_iter().next(),
+            _ => None,
+        })
+        .expect("expected live k3d catalog entry");
+    let cid = entry.cluster_id;
+
+    let connect_events = exec_collect(
+        &backend,
+        CoreCommand::ConnectCluster {
+            cluster_id: cid.clone(),
+        },
+    )
+    .await
+    .expect("ConnectCluster");
+    let modules = connect_events
+        .iter()
+        .find_map(|e| match e {
+            CoreEvent::EcosystemModulesDetected { modules, .. } => Some(*modules),
+            _ => None,
+        })
+        .expect("expected EcosystemModulesDetected on connect");
+    assert!(modules.argo_cd, "expected argo_cd CRD detected live");
+    assert!(modules.flux_cd, "expected flux_cd CRD detected live");
+    assert!(
+        modules.external_secrets,
+        "expected external_secrets CRD detected live"
+    );
+    assert!(modules.keda, "expected keda CRD detected live");
+
+    // Watch Pods across cluster in the background (streaming informer never returns on its own!)
+    let watch_cancel = CancellationToken::new();
+    let watch_backend = Arc::clone(&backend);
+    let watch_cid = cid.clone();
+    let watch_tok = watch_cancel.clone();
+    let (watch_tx, _watch_rx) = mpsc::channel(256);
+    let watch_task = tokio::spawn(async move {
+        drop(
+            watch_backend
+                .execute(
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![watch_cid],
+                        kind: ResourceKindRef::pod(),
+                        namespace: None,
+                    },
+                    watch_tx,
+                    watch_tok,
+                )
+                .await,
+        );
+    });
+    // Allow informer initial sync briefly
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut img_rep = None;
+    while tokio::time::Instant::now() < deadline {
+        let evs = exec_collect(
+            &backend,
+            CoreCommand::BuildImageInventory {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+        )
+        .await
+        .expect("BuildImageInventory");
+        if let Some(r) = evs.into_iter().find_map(|e| match e {
+            CoreEvent::ImageInventoryReady(r) => Some(r),
+            _ => None,
+        }) && r.images.iter().any(|i| i.repository.contains("busybox"))
+        {
+            img_rep = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let img_rep = img_rep.expect("expected live busybox image in ImageInventoryReady");
+    assert!(img_rep.unique_images >= 1);
+    assert!(img_rep.mutable_tag_count >= 1 || img_rep.skewed_repo_count >= 1);
+    eprintln!(
+        "[v0.2.0] ImageInventory: unique={} mutable={} skew={}",
+        img_rep.unique_images, img_rep.mutable_tag_count, img_rep.skewed_repo_count
+    );
+
+    // v0.1.3 dashboards
+    for (cmd, name) in [
+        (
+            CoreCommand::InspectAutoScaling {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            "AutoScaling",
+        ),
+        (
+            CoreCommand::InspectDeviceResources {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            "DeviceResources",
+        ),
+        (
+            CoreCommand::InspectArgoCd {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            "ArgoCd",
+        ),
+        (
+            CoreCommand::InspectFluxCd {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            "FluxCd",
+        ),
+        (
+            CoreCommand::InspectExternalSecrets {
+                cluster_id: cid.clone(),
+                namespace: None,
+            },
+            "ExternalSecrets",
+        ),
+    ] {
+        let res = exec_collect(&backend, cmd).await;
+        assert!(res.is_ok(), "{name} failed: {res:?}");
+        eprintln!("[v0.1.3] {name} OK ({} events)", res.unwrap().len());
+    }
+
+    // v0.2.0 Compliance (all 3 frameworks) + Stranded Capacity + AI Workloads + Operators + Slice
+    for fw in clustivo_types::ComplianceFramework::ALL {
+        let evs = exec_collect(
+            &backend,
+            CoreCommand::RunComplianceScorecard {
+                cluster_id: cid.clone(),
+                framework: fw,
+                namespace: None,
+            },
+        )
+        .await
+        .expect("RunComplianceScorecard");
+        let card = evs
+            .into_iter()
+            .find_map(|e| match e {
+                CoreEvent::ComplianceScorecardReady(c) => Some(c),
+                _ => None,
+            })
+            .expect("expected ComplianceScorecardReady");
+        assert!(card.total_controls >= 10);
+        assert!(card.sarif_json.is_some());
+        eprintln!(
+            "[v0.2.0] Compliance {:?}: score={:.1}% controls={}",
+            fw, card.score_percent, card.total_controls
+        );
+    }
+
+    let stranded = exec_collect(
+        &backend,
+        CoreCommand::AnalyzeStrandedCapacity {
+            cluster_id: cid.clone(),
+            namespace: None,
+        },
+    )
+    .await
+    .expect("AnalyzeStrandedCapacity");
+    assert!(
+        stranded
+            .iter()
+            .any(|e| matches!(e, CoreEvent::StrandedCapacityReady(_)))
+    );
+
+    let ai = exec_collect(
+        &backend,
+        CoreCommand::InspectAiWorkloads {
+            cluster_id: cid.clone(),
+            namespace: None,
+        },
+    )
+    .await
+    .expect("InspectAiWorkloads");
+    assert!(
+        ai.iter()
+            .any(|e| matches!(e, CoreEvent::AiWorkloadsReportReady(_)))
+    );
+
+    let ops = exec_collect(
+        &backend,
+        CoreCommand::InspectOperators {
+            cluster_id: cid.clone(),
+        },
+    )
+    .await
+    .expect("InspectOperators");
+    let ops_summary = ops
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::OperatorsReady { summaries, .. } => Some(summaries),
+            _ => None,
+        })
+        .expect("expected OperatorsReady");
+    assert!(
+        ops_summary.iter().any(|s| {
+            s.operator == clustivo_types::OperatorKind::Keda && s.total_resources >= 1
+        })
+    );
+    assert!(ops_summary.iter().any(|s| {
+        s.operator == clustivo_types::OperatorKind::ExternalSecrets && s.total_resources >= 1
+    }));
+    assert!(
+        ops_summary.iter().any(|s| {
+            s.operator == clustivo_types::OperatorKind::Velero && s.total_resources >= 1
+        })
+    );
+    assert!(ops_summary.iter().any(|s| {
+        s.operator == clustivo_types::OperatorKind::Flagger && s.total_resources >= 1
+    }));
+    assert!(ops_summary.iter().any(|s| {
+        s.operator == clustivo_types::OperatorKind::KubeRay && s.total_resources >= 1
+    }));
+    eprintln!(
+        "[v0.2.0] InspectOperators detected {} operator families live",
+        ops_summary.len()
+    );
+
+    let kwok_mode = std::env::var("CLUSTIVO_KWOK_MODE").is_ok_and(|v| v == "1");
+    let slice_ns = if kwok_mode {
+        "clustivo-kwok-a"
+    } else {
+        "clustivo-e2e-a"
+    };
+    let sliced = exec_collect(
+        &backend,
+        CoreCommand::ExportSlicedGitOpsDirectory {
+            cluster_id: cid.clone(),
+            namespace: Some(slice_ns.to_owned()),
+            output_dir: slice_dir.to_string_lossy().into_owned(),
+        },
+    )
+    .await
+    .expect("ExportSlicedGitOpsDirectory");
+    let slice_res = sliced
+        .into_iter()
+        .find_map(|e| match e {
+            CoreEvent::SlicedGitOpsExported(r) => Some(r),
+            _ => None,
+        })
+        .expect("expected SlicedGitOpsExported");
+    assert!(slice_res.files_written >= 1);
+    eprintln!(
+        "[v0.2.0] ExportSlicedGitOpsDirectory wrote {} file(s)",
+        slice_res.files_written
+    );
+
+    if !kwok_mode {
+        // Multi-namespace live log streaming (F-07.1; requires real kubelet)
+        let log_evs = exec_collect(
+            &backend,
+            CoreCommand::StartLogStream(LogStreamSpec {
+                stream_id: LogStreamId::new("k3d-multi-ns"),
+                cluster_id: cid,
+                namespace: "clustivo-e2e-a".to_owned(),
+                target: LogTarget::LabelSelector("app in (e2e-a,e2e-b)".to_owned()),
+                follow: false,
+                previous: false,
+                timestamps: false,
+                tail_lines: Some(20),
+                since_seconds: None,
+                max_concurrent_streams: 4,
+                include_init_containers: false,
+                watch_rollout: false,
+                additional_namespaces: vec!["clustivo-e2e-b".to_owned()],
+                additional_cluster_ids: Vec::new(),
+            }),
+        )
+        .await
+        .expect("multi-ns StartLogStream");
+        let log_text: String = log_evs
+            .iter()
+            .filter_map(|e| match e {
+                CoreEvent::LogChunkReceived(c) => Some(
+                    c.lines
+                        .iter()
+                        .map(|l| l.plain_text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            log_text.contains("CLUSTIVO_NS_A_OK"),
+            "expected ns-a log line, got `{log_text}`"
+        );
+        eprintln!("[F-07.1] multi-ns StartLogStream captured `{log_text}`");
+    } else {
+        eprintln!("[KWOK] skipping kubelet-only StartLogStream assertion");
+    }
+
+    watch_cancel.cancel();
+    drop(watch_task.await);
 }
