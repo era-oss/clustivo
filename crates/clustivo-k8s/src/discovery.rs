@@ -67,6 +67,19 @@ impl std::fmt::Debug for DiscoveryCache {
     }
 }
 
+/// Returns `true` only when an aggregated discovery error indicates an older API server
+/// that lacks aggregated discovery support rather than a transport, auth, RBAC, or cancel failure.
+fn should_fallback_to_legacy_discovery(err: &kube::Error, mapped: &AppError) -> bool {
+    match mapped.kind {
+        ErrorKind::Network
+        | ErrorKind::SignInNeeded
+        | ErrorKind::Auth
+        | ErrorKind::Forbidden
+        | ErrorKind::Cancelled => false,
+        _ => !matches!(err, kube::Error::HyperError(_) | kube::Error::Service(_)),
+    }
+}
+
 impl DiscoveryCache {
     #[must_use]
     pub fn new() -> Self {
@@ -74,7 +87,8 @@ impl DiscoveryCache {
     }
 
     /// Runs `Discovery::run_aggregated()` first (2 HTTP requests on K8s >=1.26) and automatically
-    /// falls back to legacy `Discovery::run()` when aggregated discovery is unsupported.
+    /// falls back to legacy `Discovery::run()` ONLY when aggregated discovery is unsupported or
+    /// unparseable (never retrying transport/network/TLS/DNS/auth/403 failures).
     /// When discovery returns `403 Forbidden` (partial-RBAC cluster), seeds a standard built-in
     /// resource table with a non-fatal warning rather than failing connection.
     /// Indexes all served versions alongside preferred versions and fetches paginated CRD
@@ -83,8 +97,21 @@ impl DiscoveryCache {
         let (discovery, used_agg) = match Discovery::new(client.clone()).run_aggregated().await {
             Ok(d) => (d, true),
             Err(agg_err) => {
+                let agg_mapped = map_kube_error("API discovery", &agg_err);
+                if agg_mapped.kind == ErrorKind::Forbidden {
+                    let kinds = self.seed_builtin_fallback();
+                    tracing::warn!(
+                        error = %agg_mapped,
+                        fallback_kinds = kinds.len(),
+                        "API discovery returned 403 Forbidden; seeded built-in fallback resource table"
+                    );
+                    return Ok(kinds);
+                }
+                if !should_fallback_to_legacy_discovery(&agg_err, &agg_mapped) {
+                    return Err(agg_mapped);
+                }
                 tracing::debug!(
-                    error = %agg_err,
+                    error = %agg_mapped,
                     "aggregated discovery unavailable, falling back to legacy group discovery"
                 );
                 match Discovery::new(client.clone()).run().await {
@@ -2988,5 +3015,62 @@ mod tests {
         let resolved = cache.resolve_kind(&custom).expect("widget should resolve");
         assert_eq!(resolved.api_resource.plural, "widgets");
         assert_eq!(resolved.api_resource.api_version, "example.io/v1");
+    }
+
+    #[tokio::test]
+    async fn discovery_connect_failure_surfaces_root_cause_and_skips_legacy_retry() {
+        // Bind and immediately drop a loopback TCP listener to guarantee deterministic
+        // connection-refused errors without touching the network.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+
+        let uri: http::Uri = format!("http://127.0.0.1:{port}")
+            .parse()
+            .expect("valid uri");
+        let cfg = kube::Config::new(uri);
+        let client = Client::try_from(cfg).expect("build kube client");
+
+        let cache = DiscoveryCache::new();
+        let err = cache
+            .refresh(&client)
+            .await
+            .expect_err("unreachable endpoint must fail discovery");
+        assert_eq!(err.kind, ErrorKind::Network);
+        assert!(
+            err.message.contains("API discovery:"),
+            "unexpected message: {}",
+            err.message
+        );
+        // Must surface underlying OS/TCP cause instead of opaque `client error (Connect)` alone.
+        assert!(
+            err.message.len() > "API discovery: client error (Connect)".len(),
+            "expected underlying cause chain in message, got: {}",
+            err.message
+        );
+        let detail = err.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("Hint:"),
+            "expected troubleshooting hint in detail, got: {detail}"
+        );
+    }
+
+    #[test]
+    fn should_fallback_to_legacy_discovery_skips_transport_auth_and_forbidden() {
+        let net_err = kube::Error::Service(Box::new(std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "connection refused",
+        )));
+        let mapped_net = map_kube_error("API discovery", &net_err);
+        assert!(!should_fallback_to_legacy_discovery(&net_err, &mapped_net));
+
+        let serde_err = kube::Error::SerdeError(
+            serde_json::from_str::<serde_json::Value>("not-json").unwrap_err(),
+        );
+        let mapped_serde = map_kube_error("API discovery", &serde_err);
+        assert!(should_fallback_to_legacy_discovery(
+            &serde_err,
+            &mapped_serde
+        ));
     }
 }

@@ -1027,10 +1027,13 @@ pub fn is_benign_upstream_warning(target: &str, level: &Level, message: &str) ->
         return true;
     }
     // `kube-client`'s tower HTTP middleware logs `tracing::error!("failed with status ...")`
-    // on EVERY non-2xx response — including optional discovery/Prometheus probes that Clustivo
-    // degrades gracefully on, and real K8s failures that Clustivo already records via
-    // `clustivo_k8s` with cluster_id, error_code, and full context.
-    if target == "kube_client::client::builder" && message.starts_with("failed with status ") {
+    // and `tracing::error!("failed with error ...")` on EVERY non-2xx or transport error —
+    // including optional discovery/Prometheus probes that Clustivo degrades gracefully on, and
+    // real K8s failures that Clustivo already records via `clustivo_k8s` with cluster_id,
+    // error_code, and full root-cause error chain.
+    if target == "kube_client::client::builder"
+        && (message.starts_with("failed with status ") || message.starts_with("failed with error "))
+    {
         return true;
     }
     // Kubernetes API servers / ingress proxies routinely close long-lived watch connections
@@ -1245,11 +1248,22 @@ impl BreadcrumbRingBuffer {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
+        let now = current_epoch_ms();
+        // Coalesce consecutive identical navigation breadcrumbs so repeated clicks or
+        // re-dispatched view activations do not spam the 15-entry ring buffer.
+        if kind == DiagnosticBreadcrumbKind::Nav
+            && let Some(last) = guard.back_mut()
+            && last.kind == kind
+            && last.summary == single_line
+        {
+            last.timestamp_epoch_ms = now;
+            return;
+        }
         while guard.len() >= self.capacity {
             let _ = guard.pop_front();
         }
         guard.push_back(DiagnosticBreadcrumb {
-            timestamp_epoch_ms: current_epoch_ms(),
+            timestamp_epoch_ms: now,
             kind,
             summary: single_line,
         });
@@ -2974,6 +2988,11 @@ data:
             "failed with status 404 Not Found"
         ));
         assert!(is_benign_upstream_warning(
+            "kube_client::client::builder",
+            &Level::ERROR,
+            "failed with error client error (Connect)"
+        ));
+        assert!(is_benign_upstream_warning(
             "kube_client::client",
             &Level::WARN,
             r#"eof in poll: Custom { kind: UnexpectedEof, error: "peer closed connection without sending TLS close_notify" }"#
@@ -2983,6 +3002,39 @@ data:
             &Level::ERROR,
             "failed with status 503 Service Unavailable"
         ));
+        assert!(!is_benign_upstream_warning(
+            "clustivo_k8s",
+            &Level::ERROR,
+            "failed with error client error (Connect)"
+        ));
+    }
+
+    #[test]
+    fn breadcrumb_ring_coalesces_consecutive_duplicate_nav_entries() {
+        let ring = BreadcrumbRingBuffer::with_capacity(8);
+        ring.record(DiagnosticBreadcrumbKind::Nav, "global:Settings");
+        ring.record(DiagnosticBreadcrumbKind::Nav, "global:Settings");
+        ring.record(DiagnosticBreadcrumbKind::Nav, "global:Settings");
+        ring.record(DiagnosticBreadcrumbKind::Nav, "global:ErrorLogs");
+        ring.record(DiagnosticBreadcrumbKind::Nav, "global:ErrorLogs");
+        ring.record(DiagnosticBreadcrumbKind::Nav, "global:Settings");
+        // Distinct repeated Action breadcrumbs remain preserved.
+        ring.record(DiagnosticBreadcrumbKind::Action, "clear_app_error_logs");
+        ring.record(DiagnosticBreadcrumbKind::Action, "clear_app_error_logs");
+
+        let snap = ring.snapshot();
+        let summaries: Vec<(DiagnosticBreadcrumbKind, &str)> =
+            snap.iter().map(|b| (b.kind, b.summary.as_str())).collect();
+        assert_eq!(
+            summaries,
+            vec![
+                (DiagnosticBreadcrumbKind::Nav, "global:Settings"),
+                (DiagnosticBreadcrumbKind::Nav, "global:ErrorLogs"),
+                (DiagnosticBreadcrumbKind::Nav, "global:Settings"),
+                (DiagnosticBreadcrumbKind::Action, "clear_app_error_logs"),
+                (DiagnosticBreadcrumbKind::Action, "clear_app_error_logs"),
+            ]
+        );
     }
 
     #[test]

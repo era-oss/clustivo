@@ -3323,6 +3323,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             );
                         })
                         .build(k)
+                        .key("settings-ai-enable-switch")
                         .label("Enable Opt-In AI Agent"),
                 ),
         )

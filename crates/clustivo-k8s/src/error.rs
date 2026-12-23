@@ -317,8 +317,111 @@ pub fn is_sign_in_error(err: &AppError) -> bool {
     matches!(err.kind, ErrorKind::SignInNeeded | ErrorKind::Auth)
 }
 
-/// Classifies a [`kube::Error`] into a structured [`AppError`] preserving HTTP status semantics
-/// and surfacing `401` / exec-plugin failures as [`ErrorKind::SignInNeeded`].
+/// Walks the full [`std::error::Error::source`] chain of `err`, joining distinct non-empty
+/// segments with `": "` while skipping consecutive duplicates or redundant substrings.
+///
+/// This surfaces root causes hidden beneath opaque wrappers such as
+/// `hyper_util::client::legacy::Error`'s `"client error (Connect)"` (DNS lookup failures,
+/// TLS handshake / certificate errors, connection refused, timeouts, proxy errors).
+#[must_use]
+pub fn format_error_chain(err: &(dyn std::error::Error + 'static)) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    let mut depth = 0usize;
+    while let Some(e) = current {
+        if depth >= 16 {
+            break;
+        }
+        depth += 1;
+        let msg = e.to_string();
+        let trimmed = msg.trim();
+        if !trimmed.is_empty() {
+            if let Some(prev) = parts.last_mut() {
+                if prev.contains(trimmed) {
+                    // Already contained in parent message.
+                } else if trimmed.contains(prev.as_str()) {
+                    // Child message is strictly more informative superset of parent.
+                    *prev = trimmed.to_owned();
+                } else {
+                    parts.push(trimmed.to_owned());
+                }
+            } else {
+                parts.push(trimmed.to_owned());
+            }
+        }
+        current = e.source();
+    }
+    if parts.is_empty() {
+        err.to_string()
+    } else {
+        parts.join(": ")
+    }
+}
+
+/// Returns an actionable troubleshooting hint for common Kubernetes transport/connect error
+/// chains (DNS, TLS/certificates, proxy/bastion tunnels, timeouts, connection refused).
+#[must_use]
+pub fn network_troubleshooting_hint(error_chain: &str) -> Option<&'static str> {
+    let lower = error_chain.to_ascii_lowercase();
+    if lower.contains("dns error")
+        || lower.contains("failed to lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("temporary failure in name resolution")
+    {
+        return Some(
+            "DNS resolution failed. Check your VPN connection, corporate DNS resolver, or the cluster server hostname in your kubeconfig.",
+        );
+    }
+    if lower.contains("invalid peer certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("badcertificate")
+        || lower.contains("notvalidforname")
+        || lower.contains("self-signed")
+        || lower.contains("certificate")
+        || lower.contains("tls")
+        || lower.contains("handshake")
+    {
+        return Some(
+            "TLS handshake or certificate verification failed. Verify your cluster CA bundle, or configure a custom CA Bundle / TLS Server Name (SNI) override in Cluster Settings.",
+        );
+    }
+    if lower.contains("proxy")
+        || lower.contains("socks")
+        || lower.contains("tunnel")
+        || lower.contains("407")
+    {
+        return Some(
+            "Proxy or bastion tunnel connection failed. Verify your Network Profile proxy URL, credentials, SSH bastion host, or NO_PROXY rules.",
+        );
+    }
+    if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("deadline has elapsed")
+    {
+        return Some(
+            "Connection timed out. Check VPN connectivity, firewall rules, or cluster API server reachability.",
+        );
+    }
+    if lower.contains("connection refused")
+        || lower.contains("os error 61")
+        || lower.contains("os error 111")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("connection reset")
+    {
+        return Some(
+            "Cluster API server refused or dropped the connection. Verify the cluster is running, your VPN/SSH tunnel is active, and the kubeconfig server URL/port is reachable.",
+        );
+    }
+    None
+}
+
+/// Classifies a [`kube::Error`] into a structured [`AppError`] preserving HTTP status semantics,
+/// full underlying error source chains, and surfacing `401` / exec-plugin failures as
+/// [`ErrorKind::SignInNeeded`].
 #[must_use]
 pub fn map_kube_error(context: &str, err: &kube::Error) -> AppError {
     match err {
@@ -336,35 +439,55 @@ pub fn map_kube_error(context: &str, err: &kube::Error) -> AppError {
             AppError::new(kind, msg).with_detail(format!("{}: {}", status.reason, status.message))
         }
         kube::Error::Auth(auth_err) => {
-            let text = auth_err.to_string();
-            let lower = text.to_ascii_lowercase();
+            let chain = format_error_chain(auth_err);
+            let lower = chain.to_ascii_lowercase();
             let kind = if looks_like_sign_in_failure(&lower) {
                 ErrorKind::SignInNeeded
             } else {
                 ErrorKind::Auth
             };
-            AppError::new(kind, format!("{context}: authentication failed")).with_detail(text)
+            AppError::new(kind, format!("{context}: authentication failed")).with_detail(chain)
         }
         kube::Error::InferConfig(inf_err) => {
-            AppError::new(ErrorKind::Kubeconfig, format!("{context}: {inf_err}"))
+            let chain = format_error_chain(inf_err);
+            AppError::new(ErrorKind::Kubeconfig, format!("{context}: {chain}"))
         }
         kube::Error::HyperError(hyper_err) => {
-            AppError::new(ErrorKind::Network, format!("{context}: {hyper_err}"))
+            let chain = format_error_chain(hyper_err);
+            let mut mapped = AppError::new(ErrorKind::Network, format!("{context}: {chain}"));
+            if let Some(hint) = network_troubleshooting_hint(&chain) {
+                mapped = mapped.with_detail(format!("{chain}\nHint: {hint}"));
+            } else {
+                mapped = mapped.with_detail(chain);
+            }
+            mapped
         }
         kube::Error::Service(svc_err) => {
-            let text = svc_err.to_string();
-            let lower = text.to_ascii_lowercase();
+            let chain = format_error_chain(svc_err.as_ref());
+            let lower = chain.to_ascii_lowercase();
             let kind = if looks_like_sign_in_failure(&lower) {
                 ErrorKind::SignInNeeded
             } else {
                 ErrorKind::Network
             };
-            AppError::new(kind, format!("{context}: {text}"))
+            let mut mapped = AppError::new(kind, format!("{context}: {chain}"));
+            if kind == ErrorKind::Network
+                && let Some(hint) = network_troubleshooting_hint(&chain)
+            {
+                mapped = mapped.with_detail(format!("{chain}\nHint: {hint}"));
+            } else {
+                mapped = mapped.with_detail(chain);
+            }
+            mapped
         }
         kube::Error::SerdeError(serde_err) => {
-            AppError::new(ErrorKind::Validation, format!("{context}: {serde_err}"))
+            let chain = format_error_chain(serde_err);
+            AppError::new(ErrorKind::Validation, format!("{context}: {chain}"))
         }
-        other => AppError::new(ErrorKind::Internal, format!("{context}: {other}")),
+        other => {
+            let chain = format_error_chain(other);
+            AppError::new(ErrorKind::Internal, format!("{context}: {chain}"))
+        }
     }
 }
 
@@ -520,5 +643,124 @@ mod tests {
         assert!(!detect_encrypted_client_key(
             b"-----BEGIN PRIVATE KEY-----\nMII...\n-----END PRIVATE KEY-----"
         ));
+    }
+
+    #[derive(Debug)]
+    struct LayeredTestError {
+        msg: &'static str,
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    }
+
+    impl fmt::Display for LayeredTestError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(self.msg)
+        }
+    }
+
+    impl std::error::Error for LayeredTestError {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.source
+                .as_deref()
+                .map(|e| e as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[test]
+    fn map_kube_error_surfaces_full_source_chain_and_actionable_hint_for_connect_errors() {
+        let leaf = LayeredTestError {
+            msg: "failed to lookup address information: nodename nor servname provided",
+            source: None,
+        };
+        let mid = LayeredTestError {
+            msg: "dns error",
+            source: Some(Box::new(leaf)),
+        };
+        let outer = LayeredTestError {
+            msg: "client error (Connect)",
+            source: Some(Box::new(mid)),
+        };
+        let kube_err = kube::Error::Service(Box::new(outer));
+        let mapped = map_kube_error("API discovery", &kube_err);
+
+        assert_eq!(mapped.kind, ErrorKind::Network);
+        assert!(
+            mapped.message.contains("client error (Connect)"),
+            "expected outer wrapper in message: {}",
+            mapped.message
+        );
+        assert!(
+            mapped
+                .message
+                .contains("dns error: failed to lookup address information"),
+            "expected root cause source chain in message: {}",
+            mapped.message
+        );
+        let detail = mapped.detail.as_deref().unwrap_or_default();
+        assert!(
+            detail.contains("DNS resolution failed"),
+            "expected DNS troubleshooting hint in detail: {detail}"
+        );
+    }
+
+    #[test]
+    fn map_kube_error_classifies_nested_tls_and_sign_in_causes() {
+        let tls_leaf = LayeredTestError {
+            msg: "invalid peer certificate: UnknownIssuer",
+            source: None,
+        };
+        let tls_outer = LayeredTestError {
+            msg: "client error (Connect)",
+            source: Some(Box::new(tls_leaf)),
+        };
+        let mapped_tls =
+            map_kube_error("API discovery", &kube::Error::Service(Box::new(tls_outer)));
+        assert_eq!(mapped_tls.kind, ErrorKind::Network);
+        assert!(mapped_tls.message.contains("UnknownIssuer"));
+        assert!(
+            mapped_tls
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains("TLS handshake or certificate verification failed")
+        );
+
+        let auth_leaf = LayeredTestError {
+            msg: "exec plugin failed: your aws sso token has expired",
+            source: None,
+        };
+        let auth_outer = LayeredTestError {
+            msg: "client error (Connect)",
+            source: Some(Box::new(auth_leaf)),
+        };
+        let mapped_auth =
+            map_kube_error("API discovery", &kube::Error::Service(Box::new(auth_outer)));
+        assert_eq!(mapped_auth.kind, ErrorKind::SignInNeeded);
+        assert!(mapped_auth.message.contains("aws sso token has expired"));
+    }
+
+    #[test]
+    fn format_error_chain_deduplicates_nested_messages() {
+        let leaf = LayeredTestError {
+            msg: "Connection refused (os error 61)",
+            source: None,
+        };
+        let mid = LayeredTestError {
+            msg: "tcp connect error: Connection refused (os error 61)",
+            source: Some(Box::new(leaf)),
+        };
+        let outer = LayeredTestError {
+            msg: "client error (Connect)",
+            source: Some(Box::new(mid)),
+        };
+        let chain = format_error_chain(&outer);
+        assert_eq!(
+            chain,
+            "client error (Connect): tcp connect error: Connection refused (os error 61)"
+        );
+        assert!(
+            network_troubleshooting_hint(&chain)
+                .unwrap_or_default()
+                .contains("refused or dropped")
+        );
     }
 }

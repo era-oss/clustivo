@@ -1398,14 +1398,18 @@ impl ClusterPool {
     }
 
     /// Stops any active watch for `(cluster_id, kind)`.
+    ///
+    /// Idempotent when `cluster_id` is disconnected or never connected so switching away from
+    /// an unconnected/failed cluster never emits spurious `cluster is not connected` errors.
     pub fn unwatch_resource_kind(
         &self,
         cluster_id: &ClusterId,
         kind: &ResourceKindRef,
         namespace: Option<&str>,
     ) -> Result<(), AppError> {
-        let session = self.session(cluster_id)?;
-        session.watches.stop_watch(kind, namespace);
+        if let Some(entry) = self.sessions.get(cluster_id) {
+            entry.value().watches.stop_watch(kind, namespace);
+        }
         Ok(())
     }
 
@@ -2117,5 +2121,15 @@ mod tests {
         assert_eq!(body, expected_body);
 
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn unwatch_resource_kind_is_idempotent_when_cluster_not_connected() {
+        let pool = ClusterPool::new();
+        let cid = ClusterId::from("never-connected-cluster");
+        pool.unwatch_resource_kind(&cid, &ResourceKindRef::pod(), None)
+            .expect("unwatch on unconnected cluster must be a no-op, not a network error");
+        pool.unwatch_resource_kind(&cid, &ResourceKindRef::deployment(), Some("default"))
+            .expect("namespaced unwatch on unconnected cluster must also succeed cleanly");
     }
 }
