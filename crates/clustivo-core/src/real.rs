@@ -45,8 +45,7 @@ use clustivo_types::{
     TerminalSize, TerminalTarget,
 };
 use serde_json::Value;
-use tokio::sync::mpsc;
-use tokio::task::JoinSet;
+use tokio::sync::{Notify, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
@@ -133,8 +132,135 @@ pub struct RealCoreBackend {
     event_observer: Arc<RwLock<Option<EventObserverCallback>>>,
     term_gen_seq: AtomicU64,
     term_cancels: RwLock<BTreeMap<TerminalSessionId, ScopedCancelEntry>>,
-    debug_pods: RwLock<BTreeMap<TerminalSessionId, DebugPodCleanup>>,
+    debug_pods: RwLock<DebugPodRegistry>,
+    debug_pod_notify: Notify,
     updater: Arc<UpdateEngine>,
+}
+
+/// Debug-pod sessions plus the deletions currently in flight.
+///
+/// Keeping both in one lock is what makes teardown race-free: an entry is removed and its
+/// cluster's in-flight count bumped in the same critical section, so `DisconnectCluster`
+/// can never observe "no entry" while a DELETE it does not own is still pending (`CONC-06`).
+#[derive(Default)]
+struct DebugPodRegistry {
+    pods: BTreeMap<TerminalSessionId, DebugPodCleanup>,
+    deletes_in_flight: BTreeMap<ClusterId, usize>,
+}
+
+impl DebugPodRegistry {
+    /// Removes a session's entry and marks its DELETE as owned by the caller.
+    fn take_pod(&mut self, session_id: &TerminalSessionId, gen_id: u64) -> Option<DebugPodCleanup> {
+        if !matches!(self.pods.get(session_id), Some(dp) if dp.gen_id == gen_id) {
+            return None;
+        }
+        let dp = self.pods.remove(session_id)?;
+        *self
+            .deletes_in_flight
+            .entry(dp.cluster_id.clone())
+            .or_insert(0) += 1;
+        Some(dp)
+    }
+
+    /// Takes every entry for `cluster_id`, marking all of their deletions as in flight.
+    fn take_cluster_pods(&mut self, cluster_id: &ClusterId) -> Vec<DebugPodCleanup> {
+        let keys: Vec<TerminalSessionId> = self
+            .pods
+            .iter()
+            .filter(|(_, dp)| &dp.cluster_id == cluster_id)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut taken = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(dp) = self.pods.remove(&key) {
+                taken.push(dp);
+            }
+        }
+        if !taken.is_empty() {
+            *self
+                .deletes_in_flight
+                .entry(cluster_id.clone())
+                .or_insert(0) += taken.len();
+        }
+        taken
+    }
+
+    fn finish_delete(&mut self, cluster_id: &ClusterId) {
+        if let Some(count) = self.deletes_in_flight.get_mut(cluster_id) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                self.deletes_in_flight.remove(cluster_id);
+            }
+        }
+    }
+
+    fn has_pending(&self, cluster_id: &ClusterId) -> bool {
+        self.deletes_in_flight
+            .get(cluster_id)
+            .is_some_and(|n| *n > 0)
+    }
+}
+
+impl RealCoreBackend {
+    /// Runs a bounded DELETE for an already-taken entry and releases the in-flight mark.
+    async fn delete_debug_pod(&self, dp: &DebugPodCleanup) {
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                self.pool
+                    .delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
+            )
+            .await,
+        );
+        if let Ok(mut guard) = self.debug_pods.write() {
+            guard.finish_delete(&dp.cluster_id);
+        }
+        self.debug_pod_notify.notify_waiters();
+    }
+
+    /// Removes a session's debug pod regardless of generation (explicit user close).
+    async fn teardown_debug_pod_any(&self, session_id: &TerminalSessionId) {
+        let taken = self.debug_pods.write().ok().and_then(|mut guard| {
+            let dp = guard.pods.remove(session_id)?;
+            *guard
+                .deletes_in_flight
+                .entry(dp.cluster_id.clone())
+                .or_insert(0) += 1;
+            Some(dp)
+        });
+        if let Some(dp) = taken {
+            self.delete_debug_pod(&dp).await;
+        }
+    }
+
+    /// Removes a session's debug pod (if ours) and deletes it, marking the DELETE in flight.
+    async fn teardown_debug_pod(&self, session_id: &TerminalSessionId, gen_id: u64) {
+        let taken = self
+            .debug_pods
+            .write()
+            .ok()
+            .and_then(|mut guard| guard.take_pod(session_id, gen_id));
+        if let Some(dp) = taken {
+            self.delete_debug_pod(&dp).await;
+        }
+    }
+
+    /// Waits until no debug-pod DELETE for `cluster_id` is in flight, bounded by `timeout`.
+    async fn await_debug_pod_deletes(&self, cluster_id: &ClusterId, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let pending = self
+                .debug_pods
+                .read()
+                .ok()
+                .is_some_and(|guard| guard.has_pending(cluster_id));
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !pending || remaining.is_zero() {
+                return;
+            }
+            drop(tokio::time::timeout(remaining, self.debug_pod_notify.notified()).await);
+        }
+    }
 }
 
 impl Drop for RealCoreBackend {
@@ -313,7 +439,8 @@ impl RealCoreBackend {
             event_observer: Arc::new(RwLock::new(None)),
             term_gen_seq: AtomicU64::new(0),
             term_cancels: RwLock::new(BTreeMap::new()),
-            debug_pods: RwLock::new(BTreeMap::new()),
+            debug_pods: RwLock::new(DebugPodRegistry::default()),
+            debug_pod_notify: Notify::new(),
             updater,
         })
     }
@@ -2356,7 +2483,7 @@ impl RealCoreBackend {
                 // `DisconnectCluster` could otherwise slip in before the registry insert and
                 // leak the pod with no cleanup owner (`CONC-06`).
                 let replaced_dp = self.debug_pods.write().ok().and_then(|mut guard| {
-                    guard.insert(
+                    guard.pods.insert(
                         session_id.clone(),
                         DebugPodCleanup {
                             gen_id: term_gen,
@@ -2395,32 +2522,20 @@ impl RealCoreBackend {
                     .read()
                     .is_ok_and(|guard| guard.contains(&cluster_id))
                 {
-                    if let Ok(mut guard) = self.debug_pods.write()
-                        && matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen)
-                    {
-                        guard.remove(&session_id);
-                    }
-                    drop(
-                        self.pool
-                            .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
-                            .await,
-                    );
+                    self.teardown_debug_pod(&session_id, term_gen).await;
                     return Err(AppError::unsupported(
                         "cluster disconnected while opening node debug shell",
                     ));
                 }
                 if let Some(prev_dp) = replaced_dp {
-                    drop(
-                        tokio::time::timeout(
-                            Duration::from_secs(2),
-                            self.pool.delete_node_debug_pod(
-                                &prev_dp.cluster_id,
-                                &prev_dp.namespace,
-                                &prev_dp.pod_name,
-                            ),
-                        )
-                        .await,
-                    );
+                    // Already removed from the registry: mark in flight, delete, release.
+                    if let Ok(mut guard) = self.debug_pods.write() {
+                        *guard
+                            .deletes_in_flight
+                            .entry(prev_dp.cluster_id.clone())
+                            .or_insert(0) += 1;
+                    }
+                    self.delete_debug_pod(&prev_dp).await;
                 }
                 // Wait with bounded 60s cancellable timeout for NodeDebugPod `Running` phase before
                 // opening `exec_pod` (`T3-06`, `F-08.4`). Real K8s clusters always populate
@@ -2458,18 +2573,7 @@ impl RealCoreBackend {
                         )
                         .await
                 {
-                    if let Ok(mut guard) = self.debug_pods.write()
-                        && matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen)
-                    {
-                        guard.remove(&session_id);
-                    }
-                    drop(
-                        tokio::time::timeout(
-                            Duration::from_secs(2),
-                            self.pool.delete_node_debug_pod(&cluster_id, &ns, &pod_name),
-                        )
-                        .await,
-                    );
+                    self.teardown_debug_pod(&session_id, term_gen).await;
                     return Err(err);
                 }
                 let opts = PodExecOptions::interactive_shell(
@@ -2481,31 +2585,13 @@ impl RealCoreBackend {
                 let exec = match self.pool.exec_pod(&cluster_id, &opts).await {
                     Ok(exec) => exec,
                     Err(err) => {
-                        if let Ok(mut guard) = self.debug_pods.write()
-                            && matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen)
-                        {
-                            guard.remove(&session_id);
-                        }
-                        drop(
-                            self.pool
-                                .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
-                                .await,
-                        );
+                        self.teardown_debug_pod(&session_id, term_gen).await;
                         return Err(err);
                     }
                 };
                 let parts = exec.into_io_parts();
                 let (Some(stdout), Some(stdin)) = (parts.stdout, parts.stdin) else {
-                    if let Ok(mut guard) = self.debug_pods.write()
-                        && matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen)
-                    {
-                        guard.remove(&session_id);
-                    }
-                    drop(
-                        self.pool
-                            .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
-                            .await,
-                    );
+                    self.teardown_debug_pod(&session_id, term_gen).await;
                     return Err(AppError::internal("debug pod session missing stdio"));
                 };
                 let resize_tx = parts.resize.unwrap_or_else(|| {
@@ -2625,23 +2711,7 @@ impl RealCoreBackend {
         if removed_ours {
             drop(self.terminals.close(&session_id).await);
         }
-        let dp_cleanup = self.debug_pods.write().ok().and_then(|mut guard| {
-            if matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen) {
-                guard.remove(&session_id)
-            } else {
-                None
-            }
-        });
-        if let Some(dp) = dp_cleanup {
-            drop(
-                tokio::time::timeout(
-                    Duration::from_secs(2),
-                    self.pool
-                        .delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
-                )
-                .await,
-            );
-        }
+        self.teardown_debug_pod(&session_id, term_gen).await;
         drop(events.try_send(CoreEvent::TerminalClosed {
             session_id,
             exit_reason,
@@ -3267,34 +3337,16 @@ impl RealCoreBackend {
             .debug_pods
             .write()
             .ok()
-            .map(|mut guard| {
-                let keys: Vec<TerminalSessionId> = guard
-                    .iter()
-                    .filter(|(_, dp)| &dp.cluster_id == cluster_id)
-                    .map(|(k, _)| k.clone())
-                    .collect();
-                keys.into_iter().filter_map(|k| guard.remove(&k)).collect()
-            })
+            .map(|mut guard| guard.take_cluster_pods(cluster_id))
             .unwrap_or_default();
-        if !debug_pods.is_empty() {
-            // Bound each delete individually and await them all: aborting a shared join set at
-            // 2 s could drop a privileged pod before its DELETE was sent, leaking it past
-            // `DisconnectCluster` on loaded runners (`CONC-06`).
-            let mut join_set = JoinSet::new();
-            for dp in debug_pods {
-                let pool = Arc::clone(&self.pool);
-                join_set.spawn(async move {
-                    drop(
-                        tokio::time::timeout(
-                            Duration::from_secs(10),
-                            pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
-                        )
-                        .await,
-                    );
-                });
-            }
-            while join_set.join_next().await.is_some() {}
+        for dp in &debug_pods {
+            self.delete_debug_pod(dp).await;
         }
+        // A terminal-session teardown may have removed its own registry entry and still be
+        // deleting the same privileged pod; wait for it so `DisconnectCluster` never returns
+        // with a live debug pod (`CONC-06`).
+        self.await_debug_pod_deletes(cluster_id, Duration::from_secs(15))
+            .await;
     }
 
     async fn execute_inner(
@@ -3842,18 +3894,7 @@ impl RealCoreBackend {
                     tok.cancel();
                 }
                 self.terminals.close(&session_id).await?;
-                let cleanup = self
-                    .debug_pods
-                    .write()
-                    .ok()
-                    .and_then(|mut g| g.remove(&session_id));
-                if let Some(dp) = cleanup {
-                    drop(
-                        self.pool
-                            .delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name)
-                            .await,
-                    );
-                }
+                self.teardown_debug_pod_any(&session_id).await;
                 drop(
                     events
                         .send(CoreEvent::TerminalClosed {
@@ -5627,29 +5668,37 @@ impl CoreBackend for RealCoreBackend {
         // 2. Close all local/remote terminals (reaping PTYs and deleting ephemeral kubeconfigs).
         drop(self.terminals.close_all().await);
 
-        // 3. Delete all active privileged debug pods in parallel with a per-pod timeout
-        //    BEFORE disconnecting ClusterPool sessions so API clients remain usable (`CONC-06`).
+        // 3. Delete every active privileged debug pod BEFORE disconnecting ClusterPool
+        //    sessions so API clients remain usable, then wait for foreign teardowns (`CONC-06`).
         let debug_pods: Vec<DebugPodCleanup> = self
             .debug_pods
             .write()
             .ok()
-            .map(|mut guard| std::mem::take(&mut *guard).into_values().collect())
+            .map(|mut guard| {
+                let all: Vec<ClusterId> = guard
+                    .pods
+                    .values()
+                    .map(|dp| dp.cluster_id.clone())
+                    .collect();
+                let mut taken = Vec::new();
+                for cid in all {
+                    taken.extend(guard.take_cluster_pods(&cid));
+                }
+                taken
+            })
             .unwrap_or_default();
-        if !debug_pods.is_empty() {
-            let mut join_set = JoinSet::new();
-            for dp in debug_pods {
-                let pool = Arc::clone(&self.pool);
-                join_set.spawn(async move {
-                    drop(
-                        tokio::time::timeout(
-                            Duration::from_secs(10),
-                            pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
-                        )
-                        .await,
-                    );
-                });
-            }
-            while join_set.join_next().await.is_some() {}
+        for dp in &debug_pods {
+            self.delete_debug_pod(dp).await;
+        }
+        let cluster_ids: Vec<ClusterId> = debug_pods
+            .iter()
+            .map(|dp| dp.cluster_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for cluster_id in cluster_ids {
+            self.await_debug_pod_deletes(&cluster_id, Duration::from_secs(15))
+                .await;
         }
 
         // 4. Shut down all ClusterPool sessions (killing & reaping SSH bastion tunnels).
