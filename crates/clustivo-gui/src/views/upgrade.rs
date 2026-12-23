@@ -5,10 +5,12 @@ use clustivo_types::{HealthLevel, UpgradeSeverity};
 use rune::{El, ScrollSpec, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
+use crate::correlation::resolve_node_key;
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{GuiAction, InspectorTab};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_ego_map_button,
+    resource_jump_chip, status_pill, view_header,
 };
 
 const TARGET_VERSIONS: [&str; 5] = ["1.32", "1.33", "1.34", "1.35", "1.36"];
@@ -135,11 +137,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
 
         if !rep.kubelet_skew_nodes.is_empty() {
             let mut skew_pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
-            for (node, ver) in &rep.kubelet_skew_nodes {
-                skew_pills = skew_pills.child(status_pill(
+            for (n_idx, (node, ver)) in rep.kubelet_skew_nodes.iter().enumerate() {
+                let node_key = resolve_node_key(gui, &rep.cluster_id, node);
+                skew_pills = skew_pills.child(resource_jump_chip(
                     &format!("{node}: {ver}"),
-                    theme.k8s.pending,
-                    theme,
+                    node_key,
+                    InspectorTab::Overview,
+                    format!("upgrade-skew-node-{n_idx}"),
+                    ctx,
                 ));
             }
             list = list.child(
@@ -154,7 +159,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             );
         }
 
-        for f in &rep.findings {
+        for (f_idx, f) in rep.findings.iter().enumerate() {
             let health = match f.severity {
                 UpgradeSeverity::Removed | UpgradeSeverity::DrainBlocker => HealthLevel::Error,
                 UpgradeSeverity::Deprecated | UpgradeSeverity::SkewWarning => HealthLevel::Warning,
@@ -165,37 +170,59 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 UpgradeSeverity::SkewWarning => "SKEW",
                 UpgradeSeverity::DrainBlocker => "DRAIN BLOCKER",
             };
+            let mut finding_header = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(
+                    sev_label,
+                    theme.status_colors(sev_label, health),
+                    theme,
+                ))
+                .child(chip_pill(&f.api_version, theme))
+                .child(if let Some(repl) = &f.replacement_api {
+                    chip_pill(&format!("use {repl}"), theme)
+                } else {
+                    chip_pill("no replacement", theme)
+                })
+                .child(
+                    text(f.message.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(140.0),
+                );
+            if let Some(obj_key) = &f.object_key {
+                finding_header = finding_header
+                    .child(resource_jump_chip(
+                        &obj_key.display_qualified(),
+                        obj_key.clone(),
+                        InspectorTab::Overview,
+                        format!("upgrade-finding-inspect-{f_idx}"),
+                        ctx,
+                    ))
+                    .child(resource_jump_chip(
+                        "YAML",
+                        obj_key.clone(),
+                        InspectorTab::Yaml,
+                        format!("upgrade-finding-yaml-{f_idx}"),
+                        ctx,
+                    ))
+                    .child(resource_ego_map_button(
+                        obj_key.clone(),
+                        format!("upgrade-finding-ego-{f_idx}"),
+                        ctx,
+                    ));
+            }
             list = list.child(
                 card_shell(theme)
+                    .key(format!("upgrade-finding-{f_idx}"))
                     .gap(5.0)
-                    .child(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(6.0)
-                            .flex_wrap()
-                            .shrink()
-                            .center_y()
-                            .child(status_pill(
-                                sev_label,
-                                theme.status_colors(sev_label, health),
-                                theme,
-                            ))
-                            .child(chip_pill(&f.api_version, theme))
-                            .child(if let Some(repl) = &f.replacement_api {
-                                chip_pill(&format!("use {repl}"), theme)
-                            } else {
-                                chip_pill("no replacement", theme)
-                            })
-                            .child(
-                                text(f.message.clone())
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.text_base)
-                                    .wrap()
-                                    .grow(1.0)
-                                    .min_w(140.0),
-                            ),
-                    )
+                    .child(finding_header)
                     .child(
                         text(f.remediation.clone())
                             .font(k.ty.small)

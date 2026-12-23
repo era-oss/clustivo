@@ -8,8 +8,6 @@
 //!   safe Markdown README viewer, `values.schema.json` form fields & `helm template` dry-run diff.
 //! - **GitOps Fleet Matrix**: cross-cluster Apps × Clusters sync matrix (`BuildGitOpsFleetMatrix`).
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-
 use clustivo_i18n::tr;
 use clustivo_types::{GitOpsTool, HealthLevel, HelmChartSearchHit, HelmRepoEntry};
 use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
@@ -20,15 +18,10 @@ use crate::host::GuiHost;
 use crate::state::{
     ConfirmActionKind, GuiAction, HelmDetailTab, HelmDiffTarget, HelmSubTab, InspectorTab,
 };
+use crate::view_state::HelmValuesViewMode;
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
-
-/// View-local flag showing the Helm Lifecycle Hooks tab (`T4-53`).
-static HELM_HOOKS_TAB_ACTIVE: AtomicBool = AtomicBool::new(false);
-
-/// View-local Values mode inside Helm Values tab: `0 = Computed`, `1 = User`, `2 = Default` (`T4-53`).
-static HELM_VALUES_MODE: AtomicU8 = AtomicU8::new(0);
 
 /// Returns `false` for `ApplicationSet` and `AppProject` which do not support Reconcile/Suspend (`T4-39`).
 #[must_use]
@@ -1297,7 +1290,7 @@ fn render_detail_pane<S: GuiHost>(
     let un_name = rel.name.clone();
     let diff_ns = rel.namespace.clone();
     let diff_name = rel.name.clone();
-    let hooks_active = HELM_HOOKS_TAB_ACTIVE.load(Ordering::Relaxed);
+    let hooks_active = gui.view_states.helm.hooks_tab_active;
     let hooks_count = cs.helm_detail.as_ref().map_or(0, |d| d.hooks.len());
 
     // Available revisions selector (`T4-53`)
@@ -1532,7 +1525,7 @@ fn render_detail_pane<S: GuiHost>(
                         })
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                            HELM_HOOKS_TAB_ACTIVE.store(true, Ordering::Relaxed);
+                            s.gui_mut().view_states.helm.hooks_tab_active = true;
                             s.gui_mut().bump_revision();
                         })
                         .build(k)
@@ -1548,7 +1541,7 @@ fn render_detail_pane<S: GuiHost>(
                         })
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            HELM_HOOKS_TAB_ACTIVE.store(false, Ordering::Relaxed);
+                            s.gui_mut().view_states.helm.hooks_tab_active = false;
                             dispatch(
                                 s,
                                 tx,
@@ -1566,7 +1559,7 @@ fn render_detail_pane<S: GuiHost>(
                         })
                         .control_size(ControlSize::Small)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            HELM_HOOKS_TAB_ACTIVE.store(false, Ordering::Relaxed);
+                            s.gui_mut().view_states.helm.hooks_tab_active = false;
                             dispatch(s, tx, GuiAction::SetHelmDiffTarget(HelmDiffTarget::Values));
                         })
                         .build(k),
@@ -1709,17 +1702,17 @@ fn render_detail_pane<S: GuiHost>(
             }
             HelmDetailTab::Values => {
                 if let Some(detail) = &cs.helm_detail {
-                    let val_mode = HELM_VALUES_MODE.load(Ordering::Relaxed);
+                    let val_mode = gui.view_states.helm.values_mode;
                     let (selected_yaml, empty_comment) = match val_mode {
-                        1 => (
+                        HelmValuesViewMode::User => (
                             detail.user_values_yaml.as_str(),
                             "# No user-supplied values recorded for this revision.\n",
                         ),
-                        2 => (
+                        HelmValuesViewMode::Default => (
                             detail.default_values_yaml.as_str(),
                             "# No chart default values recorded for this revision.\n",
                         ),
-                        _ => (
+                        HelmValuesViewMode::Computed => (
                             detail.computed_values_yaml.as_str(),
                             "# No computed values recorded for this revision.\n",
                         ),
@@ -1741,14 +1734,15 @@ fn render_detail_pane<S: GuiHost>(
                         .fill(k.c.bg_deep)
                         .child(
                             Button::new("User")
-                                .variant(if val_mode == 1 {
+                                .variant(if val_mode == HelmValuesViewMode::User {
                                     ButtonVariant::Submit
                                 } else {
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                    HELM_VALUES_MODE.store(1, Ordering::Relaxed);
+                                    s.gui_mut().view_states.helm.values_mode =
+                                        HelmValuesViewMode::User;
                                     s.gui_mut().bump_revision();
                                 })
                                 .build(k)
@@ -1756,14 +1750,15 @@ fn render_detail_pane<S: GuiHost>(
                         )
                         .child(
                             Button::new("Default")
-                                .variant(if val_mode == 2 {
+                                .variant(if val_mode == HelmValuesViewMode::Default {
                                     ButtonVariant::Submit
                                 } else {
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                    HELM_VALUES_MODE.store(2, Ordering::Relaxed);
+                                    s.gui_mut().view_states.helm.values_mode =
+                                        HelmValuesViewMode::Default;
                                     s.gui_mut().bump_revision();
                                 })
                                 .build(k)
@@ -1771,14 +1766,15 @@ fn render_detail_pane<S: GuiHost>(
                         )
                         .child(
                             Button::new("Computed")
-                                .variant(if val_mode == 0 {
+                                .variant(if val_mode == HelmValuesViewMode::Computed {
                                     ButtonVariant::Submit
                                 } else {
                                     ButtonVariant::Outline
                                 })
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                                    HELM_VALUES_MODE.store(0, Ordering::Relaxed);
+                                    s.gui_mut().view_states.helm.values_mode =
+                                        HelmValuesViewMode::Computed;
                                     s.gui_mut().bump_revision();
                                 })
                                 .build(k)
@@ -1909,7 +1905,7 @@ fn detail_tab_btn<S: GuiHost>(
         })
         .control_size(ControlSize::Small)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            HELM_HOOKS_TAB_ACTIVE.store(false, Ordering::Relaxed);
+            s.gui_mut().view_states.helm.hooks_tab_active = false;
             dispatch(s, tx, GuiAction::SetHelmDetailTab(tab));
         })
         .build(&ctx.theme.kit)

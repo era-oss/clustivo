@@ -12,11 +12,13 @@ use clustivo_types::{
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
+use crate::correlation::resolve_pod_key;
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{ActiveView, GuiAction, InspectorTab};
 use crate::theme::ClustivoTheme;
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_ego_map_button,
+    resource_jump_chip, status_pill, view_header,
 };
 
 fn source_label(lang: clustivo_types::Language, src: RuntimeSecuritySource) -> &'static str {
@@ -402,7 +404,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         );
     } else {
         for (idx, pol) in report.tracing_policies.iter().enumerate() {
-            policies_card = policies_card.child(render_policy_row(pol, idx, theme));
+            policies_card = policies_card.child(render_policy_row(pol, idx, ctx));
         }
     }
     body = body.child(policies_card);
@@ -466,6 +468,54 @@ fn render_alert_row<S: GuiHost>(
         badges = badges.child(chip_pill(bin, theme));
     }
 
+    let dispatch = ctx.dispatch;
+    if let (Some(ns), Some(pod)) = (&alert.namespace, &alert.pod_name) {
+        let pod_key = resolve_pod_key(ctx.gui, &alert.cluster_id, Some(ns.as_str()), pod);
+        let logs_key = pod_key.clone();
+        badges = badges
+            .child(spacer())
+            .child(resource_jump_chip(
+                "Inspect Pod",
+                pod_key.clone(),
+                InspectorTab::Overview,
+                format!("runtime-sec-alert-pod-{idx}"),
+                ctx,
+            ))
+            .child(
+                Button::new("Logs")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: logs_key.clone(),
+                                previous: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("runtime-sec-alert-logs-{idx}")),
+            )
+            .child(resource_ego_map_button(
+                pod_key,
+                format!("runtime-sec-alert-ego-{idx}"),
+                ctx,
+            ))
+            .child(
+                Button::new("Attack Paths")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SetActiveView(ActiveView::AttackPaths));
+                        dispatch(s, tx, GuiAction::AnalyzeAttackPaths);
+                    })
+                    .build(k)
+                    .key(format!("runtime-sec-alert-attackpaths-{idx}")),
+            );
+    }
+
     card_shell(theme)
         .key(format!("runtime-sec-alert-{idx}"))
         .child(badges)
@@ -488,7 +538,12 @@ fn render_alert_row<S: GuiHost>(
         )
 }
 
-fn render_policy_row(pol: &TetragonPolicySummary, idx: usize, theme: &ClustivoTheme) -> El {
+fn render_policy_row<S: GuiHost>(
+    pol: &TetragonPolicySummary,
+    idx: usize,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
     let k = &theme.kit;
     let mut row_el = row()
         .key(format!("runtime-sec-policy-{idx}"))
@@ -530,4 +585,19 @@ fn render_policy_row(pol: &TetragonPolicySummary, idx: usize, theme: &ClustivoTh
         row_el = row_el.child(chip_pill("Audit / Monitor", theme));
     }
     row_el
+        .child(spacer())
+        .child(resource_jump_chip(
+            "Inspect",
+            pol.key.clone(),
+            InspectorTab::Overview,
+            format!("runtime-sec-policy-inspect-{idx}"),
+            ctx,
+        ))
+        .child(resource_jump_chip(
+            "YAML",
+            pol.key.clone(),
+            InspectorTab::Yaml,
+            format!("runtime-sec-policy-yaml-{idx}"),
+            ctx,
+        ))
 }

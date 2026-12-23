@@ -267,6 +267,7 @@ fn normalize_column_name(col: &str) -> String {
         "label" | "labels" => "labels".to_owned(),
         "annotation" | "annotations" => "annotations".to_owned(),
         "image" | "images" => "image".to_owned(),
+        "sa" | "serviceaccount" | "service_account" => "serviceaccount".to_owned(),
         other => other.to_owned(),
     }
 }
@@ -504,6 +505,30 @@ fn extract_record_images(record: &ResourceRecord) -> Vec<String> {
     images
 }
 
+fn extract_record_service_account(record: &ResourceRecord) -> Option<String> {
+    if let Some(spec) = extract_pod_spec_from_summary(record) {
+        for field in ["serviceAccountName", "serviceAccount"] {
+            if let Some(sa) = spec
+                .get(field)
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(sa.to_owned());
+            }
+        }
+    }
+    record
+        .extra_columns
+        .iter()
+        .find(|(k, _)| {
+            k.eq_ignore_ascii_case("sa")
+                || k.eq_ignore_ascii_case("serviceaccount")
+                || k.eq_ignore_ascii_case("service_account")
+        })
+        .map(|(_, v)| v.clone())
+}
+
 fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64) -> Option<String> {
     if let Some(label_key) = column
         .strip_prefix("label.")
@@ -536,6 +561,7 @@ fn extract_column_text(record: &ResourceRecord, column: &str, now_epoch_ms: i64)
             let imgs = extract_record_images(record);
             (!imgs.is_empty()).then(|| imgs.join(", "))
         }
+        "serviceaccount" => extract_record_service_account(record),
         "labels" => (!record.labels.is_empty()).then(|| {
             record
                 .labels

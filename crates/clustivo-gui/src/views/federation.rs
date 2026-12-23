@@ -7,14 +7,16 @@ use clustivo_i18n::tr;
 use clustivo_types::{
     FederatedMemberCluster, FederationBindingRow, FederationControllerKind, HealthLevel,
 };
-use rune::{El, ScrollSpec, Tx, col, row, text};
+use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar, StateColors};
 
+use crate::correlation::resolve_federation_member_cluster_id;
 use crate::host::GuiHost;
-use crate::state::GuiAction;
+use crate::state::{ActiveView, GuiAction, InspectorTab};
 use crate::theme::ClustivoTheme;
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_jump_chip, status_pill,
+    view_header,
 };
 
 fn controller_label(
@@ -44,14 +46,31 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let refresh_btn = Button::new(tr(lang, "shell.refresh"))
-        .variant(ButtonVariant::Submit)
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::InspectFederation);
-        })
-        .build(k)
-        .key("federation-refresh-btn");
+    let trailing = row()
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .min_w(0.0)
+        .child(
+            Button::new("Fleet Hub")
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Fleet));
+                })
+                .build(k)
+                .key("federation-open-fleet-btn"),
+        )
+        .child(
+            Button::new(tr(lang, "shell.refresh"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::InspectFederation);
+                })
+                .build(k)
+                .key("federation-refresh-btn"),
+        );
 
     let mut root = col()
         .key("view-federation")
@@ -64,7 +83,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(view_header(
             tr(lang, "federation.title"),
             tr(lang, "federation.nav"),
-            Some(refresh_btn),
+            Some(trailing),
             theme,
         ));
 
@@ -225,6 +244,27 @@ fn render_member_row<S: GuiHost>(
         meta = meta.child(chip_pill(ver, theme));
     }
 
+    let dispatch = ctx.dispatch;
+    meta = meta.child(spacer()).child(resource_jump_chip(
+        "Inspect",
+        m.key.clone(),
+        InspectorTab::Overview,
+        format!("federation-member-inspect-{idx}"),
+        ctx,
+    ));
+    if let Some(target_cid) = resolve_federation_member_cluster_id(ctx.gui, &m.member_name) {
+        meta = meta.child(
+            Button::new("Switch Cluster")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SelectCluster(target_cid.clone()));
+                })
+                .build(k)
+                .key(format!("federation-member-switch-{idx}")),
+        );
+    }
+
     col()
         .key(format!("federation-member-{idx}"))
         .w_full()
@@ -259,6 +299,7 @@ fn render_binding_row<S: GuiHost>(
         (b.ready_clusters as f32 / b.desired_clusters as f32).clamp(0.0, 1.0)
     };
 
+    let dispatch = ctx.dispatch;
     let meta = row()
         .w_full()
         .min_w(0.0)
@@ -280,11 +321,39 @@ fn render_binding_row<S: GuiHost>(
                 .min_w(0.0),
         )
         .child(chip_pill(controller_label(lang, b.controller), theme))
-        .child(chip_pill(&b.target_resource, theme));
+        .child(chip_pill(&b.target_resource, theme))
+        .child(spacer())
+        .child(resource_jump_chip(
+            "Inspect",
+            b.key.clone(),
+            InspectorTab::Overview,
+            format!("federation-binding-inspect-{idx}"),
+            ctx,
+        ))
+        .child(resource_jump_chip(
+            "YAML",
+            b.key.clone(),
+            InspectorTab::Yaml,
+            format!("federation-binding-yaml-{idx}"),
+            ctx,
+        ));
 
     let mut placed_row = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
-    for c in &b.placed_clusters {
-        placed_row = placed_row.child(chip_pill(c, theme));
+    for (p_idx, c) in b.placed_clusters.iter().enumerate() {
+        if let Some(target_cid) = resolve_federation_member_cluster_id(ctx.gui, c) {
+            placed_row = placed_row.child(
+                Button::new(c.clone())
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectCluster(target_cid.clone()));
+                    })
+                    .build(k)
+                    .key(format!("federation-placed-{idx}-{p_idx}")),
+            );
+        } else {
+            placed_row = placed_row.child(chip_pill(c, theme));
+        }
     }
 
     col()

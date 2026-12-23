@@ -921,9 +921,25 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         CoreCommand::ListLocalDevClusters | CoreCommand::ListAppProjects => {
             (TaskSlot::CatalogMeta, SpawnPolicy::ReplacePrevious)
         }
-        CoreCommand::ListPrometheusAlerts { .. } => {
+        CoreCommand::ListPrometheusAlerts { .. } | CoreCommand::RunPromQlQuery(_) => {
             (TaskSlot::PromQl, SpawnPolicy::ReplacePrevious)
         }
+        CoreCommand::StartLogStream(spec) => (
+            TaskSlot::LogStream(spec.stream_id.clone()),
+            SpawnPolicy::ReplacePrevious,
+        ),
+        CoreCommand::OpenTerminal { session_id, .. } => (
+            TaskSlot::Terminal(session_id.clone()),
+            SpawnPolicy::ReplacePrevious,
+        ),
+        CoreCommand::StartPortForward(spec) => (
+            TaskSlot::PortForward(spec.id.clone()),
+            SpawnPolicy::AlwaysRun,
+        ),
+        CoreCommand::DiffResources { .. } => {
+            (TaskSlot::ResourceInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::ScaleWorkload { .. } => (TaskSlot::Mutation, SpawnPolicy::AlwaysRun),
         CoreCommand::RunUpgradeReadinessScan { .. } => {
             (TaskSlot::UpgradeScan, SpawnPolicy::ReplacePrevious)
         }
@@ -2603,6 +2619,7 @@ fn apply_action_local_inner(
                 PaletteMode::CommandPalette => String::new(),
             };
             gui.palette_selected_idx = 0;
+            gui.palette_history.reset_cursor();
             gui.widgets.palette_edit = rune::TextEdit::new(gui.palette_query.clone());
             tx.focus("command-palette-input", true);
             gui.bump_revision();
@@ -2610,6 +2627,7 @@ fn apply_action_local_inner(
         GuiAction::ClosePalette => {
             gui.palette_mode = None;
             gui.palette_query.clear();
+            gui.palette_history.reset_cursor();
             tx.blur();
             gui.bump_revision();
             gui.maybe_flush_pending_update_modal();
@@ -2617,19 +2635,47 @@ fn apply_action_local_inner(
         GuiAction::SetPaletteQuery(q) => {
             gui.palette_query = q;
             gui.palette_selected_idx = 0;
+            gui.palette_history.reset_cursor();
             gui.bump_revision();
         }
         GuiAction::MovePaletteSelection(delta) => {
-            let items = gui.palette_items();
-            if !items.is_empty() {
-                let len = items.len();
-                gui.palette_selected_idx = if delta < 0 {
-                    gui.palette_selected_idx
-                        .saturating_sub(delta.unsigned_abs())
+            // U-10: In k9s `:` mode, Up/Down cycles `:command` history when at empty `:` prompt
+            // or already stepping through history.
+            let trimmed_q = gui.palette_query.trim();
+            let at_empty_k9s = gui.palette_mode == Some(PaletteMode::K9sCommand)
+                && (trimmed_q.is_empty() || trimmed_q == ":");
+            let browsing_history = gui.palette_mode == Some(PaletteMode::K9sCommand)
+                && gui.palette_history.history_cursor.is_some();
+            if (at_empty_k9s && delta < 0 && !gui.palette_history.k9s_history.is_empty())
+                || browsing_history
+            {
+                let next_text = if delta < 0 {
+                    gui.palette_history
+                        .step_history_up()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| ":".to_owned())
                 } else {
-                    (gui.palette_selected_idx + delta as usize).min(len - 1)
+                    gui.palette_history
+                        .step_history_down()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| ":".to_owned())
                 };
+                gui.palette_query = next_text.clone();
+                gui.widgets.palette_edit = rune::TextEdit::new(next_text);
+                gui.palette_selected_idx = 0;
                 gui.bump_revision();
+            } else {
+                let items = gui.palette_items();
+                if !items.is_empty() {
+                    let len = items.len();
+                    gui.palette_selected_idx = if delta < 0 {
+                        gui.palette_selected_idx
+                            .saturating_sub(delta.unsigned_abs())
+                    } else {
+                        (gui.palette_selected_idx + delta as usize).min(len - 1)
+                    };
+                    gui.bump_revision();
+                }
             }
         }
         GuiAction::ExecutePaletteSelected => {
@@ -2649,8 +2695,10 @@ fn apply_action_local_inner(
             } else {
                 let items = gui.palette_items();
                 if let Some(item) = items.get(gui.palette_selected_idx).cloned() {
+                    gui.palette_history.record_palette_id(&item.id);
                     gui.palette_mode = None;
                     gui.palette_query.clear();
+                    gui.palette_history.reset_cursor();
                     let nested =
                         apply_action_local_inner(gui, tx, item.action, os_io.as_deref_mut());
                     cmds.extend(nested);
