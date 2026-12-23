@@ -6,6 +6,7 @@
 pub mod autoscaling;
 pub mod command;
 pub mod config;
+pub mod crossplane;
 pub mod daemon;
 pub mod dra;
 pub mod ecosystem;
@@ -28,6 +29,7 @@ pub mod terminal;
 pub mod topology;
 pub mod update;
 pub mod v020;
+pub mod what_if;
 
 pub use autoscaling::{
     AutoScalingKpis, AutoScalingOperatorState, AutoScalingOperatorStatus, AutoScalingOverallStatus,
@@ -41,6 +43,12 @@ pub use config::{
     ExternalLinkTemplate, ExternalPrometheusConfig, KeymapBinding, KeymapEntry, KubeBinaryOverride,
     Language, LocalPricingConfig, McpConfig, NetworkProfile, NetworkTransport, OsKind,
     PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
+};
+pub use crossplane::{
+    CrossplaneCompositionSummary, CrossplaneCondition, CrossplaneEdge, CrossplaneEventRow,
+    CrossplaneKpis, CrossplaneMutationAction, CrossplaneNode, CrossplaneNodeKind,
+    CrossplanePackageSummary, CrossplanePipelineStep, CrossplaneRelationKind, CrossplaneReport,
+    CrossplaneXrdSummary,
 };
 pub use daemon::{DaemonClientKind, DaemonStatusInfo};
 pub use dra::{
@@ -165,6 +173,10 @@ pub use v020::{
     ImageInventoryReport, ImageInventoryRow, ImageUsageRole, PendingPodFitReport, PinnedGvkRef,
     ProgressiveDeliveryAction, SchedulingBlockerKind, SlicedExportResult, StrandedCapacityFinding,
     StrandedCapacityReport, VClusterLineageEntry, VClusterLineageReport,
+};
+pub use what_if::{
+    WhatIfAction, WhatIfAffectedResource, WhatIfDimensionDelta, WhatIfDimensionKind,
+    WhatIfImpactReport, WhatIfSimulationRequest, WhatIfVerdict,
 };
 
 #[cfg(test)]

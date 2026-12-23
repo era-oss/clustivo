@@ -1046,6 +1046,15 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
             TaskSlot::ExternalSecretsInspect,
             SpawnPolicy::ReplacePrevious,
         ),
+        CoreCommand::InspectCrossplane { .. } => {
+            (TaskSlot::CrossplaneInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::CrossplaneMutateAnnotation { .. } => {
+            (TaskSlot::Mutation, SpawnPolicy::AlwaysRun)
+        }
+        CoreCommand::RunWhatIfSimulation(_) => {
+            (TaskSlot::WhatIfSimulate, SpawnPolicy::ReplacePrevious)
+        }
         CoreCommand::BuildImageInventory { .. }
         | CoreCommand::CheckOutdatedImagesAndCharts { .. } => {
             (TaskSlot::ImageInventory, SpawnPolicy::ReplacePrevious)
@@ -7404,6 +7413,78 @@ fn apply_action_local_inner(
             gui.external_secrets_sub_tab = tab;
             gui.bump_revision();
         }
+        GuiAction::InspectCrossplane => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::CrossplaneInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectCrossplane {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetCrossplaneSubTab(tab) => {
+            gui.crossplane_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::SetCrossplaneReadinessFilter(rf) => {
+            gui.crossplane_readiness_filter = rf;
+            gui.bump_revision();
+        }
+        GuiAction::SetCrossplaneScopeFilter(sc) => {
+            gui.crossplane_scope_filter = sc;
+            gui.bump_revision();
+        }
+        GuiAction::SelectCrossplaneNode(node_id) => {
+            gui.crossplane_selected_node_id = node_id;
+            gui.bump_revision();
+        }
+        GuiAction::CrossplaneMutateAnnotation { key, action } => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::CrossplaneMutateAnnotation {
+                    key,
+                    action,
+                    confirmation_name: None,
+                },
+            ));
+        }
+        GuiAction::SetWhatIfActionMode(mode) => {
+            gui.what_if_ui.action_mode = mode;
+            gui.bump_revision();
+        }
+        GuiAction::SelectWhatIfTarget(target) => {
+            gui.what_if_ui.selected_target = target;
+            gui.bump_revision();
+        }
+        GuiAction::SetWhatIfScaleReplicas(replicas) => {
+            gui.what_if_ui.scale_replicas = replicas.clamp(0, 50);
+            gui.bump_revision();
+        }
+        GuiAction::RunWhatIfSimulation => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let action = crate::views::what_if::action_from_ui_mode(
+                    gui.what_if_ui.action_mode,
+                    gui.what_if_ui.scale_replicas,
+                );
+                let yaml = (gui.what_if_ui.action_mode == crate::state::WhatIfActionMode::Apply)
+                    .then(|| gui.widgets.what_if_yaml_edit.text.clone());
+                cmds.push((
+                    TaskSlot::WhatIfSimulate,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunWhatIfSimulation(clustivo_types::WhatIfSimulationRequest {
+                        cluster_id: cid,
+                        action,
+                        yaml,
+                        target_key: gui.what_if_ui.selected_target.clone(),
+                        namespace: gui.selected_single_namespace(),
+                    }),
+                ));
+            }
+        }
         // Wave 4a: Cluster Catalog Redesign
         GuiAction::SetCatalogSubTab(sub) => {
             gui.catalog_sub_tab = sub;
@@ -9694,6 +9775,35 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                     cluster_id: cid,
                     namespace: ns,
                 },
+            ));
+        }
+        ActiveView::Crossplane => {
+            cmds.push((
+                TaskSlot::CrossplaneInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectCrossplane {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::WhatIf => {
+            let action = crate::views::what_if::action_from_ui_mode(
+                gui.what_if_ui.action_mode,
+                gui.what_if_ui.scale_replicas,
+            );
+            let yaml = (gui.what_if_ui.action_mode == crate::state::WhatIfActionMode::Apply)
+                .then(|| gui.widgets.what_if_yaml_edit.text.clone());
+            cmds.push((
+                TaskSlot::WhatIfSimulate,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunWhatIfSimulation(clustivo_types::WhatIfSimulationRequest {
+                    cluster_id: cid,
+                    action,
+                    yaml,
+                    target_key: gui.what_if_ui.selected_target.clone(),
+                    namespace: ns,
+                }),
             ));
         }
         ActiveView::Images => {

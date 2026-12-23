@@ -5121,6 +5121,11 @@ impl RealCoreBackend {
             | CoreCommand::TestDesktopNotification { .. }) => {
                 self.execute_v020_command(other, events, cancel).await
             }
+            other @ (CoreCommand::InspectCrossplane { .. }
+            | CoreCommand::CrossplaneMutateAnnotation { .. }
+            | CoreCommand::RunWhatIfSimulation(_)) => {
+                self.execute_xplane_whatif_command(other, events).await
+            }
             other => self.execute_f20_f23_command(other, events, cancel).await,
         }
     }

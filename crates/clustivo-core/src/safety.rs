@@ -53,6 +53,7 @@ pub enum MutationAction {
     GitOpsReconcile,
     ArgoRolloutHighRisk,
     ExternalSecretForceSync,
+    CrossplaneMutate,
     RunPlugin,
     DeleteOrphanedResources,
     ResizePodInPlace,
@@ -90,6 +91,7 @@ impl MutationAction {
             Self::GitOpsReconcile => "gitops_reconcile",
             Self::ArgoRolloutHighRisk => "argo_rollout_high_risk",
             Self::ExternalSecretForceSync => "external_secret_force_sync",
+            Self::CrossplaneMutate => "crossplane_mutate",
             Self::RunPlugin => "run_plugin",
             Self::DeleteOrphanedResources => "delete_orphaned_resources",
             Self::ResizePodInPlace => "resize_pod_in_place",
@@ -167,6 +169,7 @@ impl MutationAction {
             CoreCommand::ArgoRolloutMutate { .. } => Some(Self::GitOpsReconcile),
             CoreCommand::ArgoCdTerminateOperation { .. } => Some(Self::ArgoRolloutHighRisk),
             CoreCommand::ExternalSecretForceRefresh { .. } => Some(Self::ExternalSecretForceSync),
+            CoreCommand::CrossplaneMutateAnnotation { .. } => Some(Self::CrossplaneMutate),
             CoreCommand::RunPluginAction { .. } => Some(Self::RunPlugin),
             CoreCommand::DeleteOrphanedResources { .. } => Some(Self::DeleteOrphanedResources),
             CoreCommand::ResizePodInPlace { .. } => Some(Self::ResizePodInPlace),
@@ -215,7 +218,8 @@ impl MutationAction {
             | Self::ResizePodInPlace
             | Self::UpdatePvcVolumeAttributesClass
             | Self::LocalVClusterAction
-            | Self::ArgoRolloutHighRisk => is_production,
+            | Self::ArgoRolloutHighRisk
+            | Self::CrossplaneMutate => is_production,
             Self::FlaggerCanaryAction { high_risk } => is_production && high_risk,
             Self::VeleroTriggerBackup | Self::UploadContainerFile => false,
             Self::ApplyYaml {

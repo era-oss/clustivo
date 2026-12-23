@@ -5,6 +5,7 @@
 
 pub mod ai_acp;
 pub mod cloud_wizards;
+pub mod crossplane_whatif;
 pub mod daemon;
 pub mod diagnostics;
 pub mod gitops_pr;
@@ -56,6 +57,9 @@ pub use cloud_wizards::{
     import_cloud_cluster_non_destructive, is_gke_zonal_location, parse_aks_clusters_json,
     parse_eks_clusters_json, parse_gke_clusters_json, validate_cloud_cli_token,
     validate_discovered_cloud_cluster,
+};
+pub use crossplane_whatif::{
+    DEFAULT_WHAT_IF_RISKY_YAML, build_mock_crossplane_raw, default_what_if_preview_request,
 };
 pub use diagnostics::{
     CLUSTIVO_GITHUB_ISSUES_URL, ClustivoDiagnosticEnv, GITHUB_ISSUE_URL_BUDGET_UNIX,

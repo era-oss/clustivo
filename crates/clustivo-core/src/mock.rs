@@ -3912,6 +3912,11 @@ impl CoreBackend for MockCoreBackend {
             | CoreCommand::TestDesktopNotification { .. }) => {
                 self.execute_v020_command(other, events).await
             }
+            other @ (CoreCommand::InspectCrossplane { .. }
+            | CoreCommand::CrossplaneMutateAnnotation { .. }
+            | CoreCommand::RunWhatIfSimulation(_)) => {
+                self.execute_xplane_whatif_command(other, events).await
+            }
         }
     }
 

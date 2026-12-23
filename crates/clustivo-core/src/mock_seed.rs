@@ -5978,9 +5978,39 @@ fn seed_lens_2026_ecosystem(
         &[],
         ResourceCategory::Custom,
     );
+    let k_xplane_xrd = kind(
+        "apiextensions.crossplane.io",
+        "v1",
+        "CompositeResourceDefinition",
+        "compositeresourcedefinitions",
+        false,
+        &["xrd"],
+        ResourceCategory::Custom,
+    );
+    let k_xplane_comp = kind(
+        "apiextensions.crossplane.io",
+        "v1",
+        "Composition",
+        "compositions",
+        false,
+        &["comp"],
+        ResourceCategory::Custom,
+    );
+    let k_xplane_fn = kind(
+        "pkg.crossplane.io",
+        "v1beta1",
+        "Function",
+        "functions",
+        false,
+        &[],
+        ResourceCategory::Custom,
+    );
 
     for k in [
         &k_keda_so,
+        &k_xplane_xrd,
+        &k_xplane_comp,
+        &k_xplane_fn,
         &k_argo_app,
         &k_argo_appset,
         &k_argo_proj,

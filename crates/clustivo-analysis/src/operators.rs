@@ -100,6 +100,11 @@ fn apply_ecosystem_group_kind(flags: &mut DetectedEcosystemModules, group: &str,
         flags.karpenter = true;
     } else if g == "autoscaling.k8s.io" && k == "VerticalPodAutoscaler" {
         flags.vpa = true;
+    } else if g == "apiextensions.crossplane.io"
+        || g == "pkg.crossplane.io"
+        || g.ends_with(".crossplane.io")
+    {
+        flags.crossplane = true;
     }
 }
 

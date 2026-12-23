@@ -88,6 +88,7 @@ pub enum SidebarSectionId {
     EcoArgoCd,
     EcoFluxCd,
     EcoExternalSecrets,
+    EcoCrossplane,
     DomainObserve,
     DomainDelivery,
     DomainSecurity,
@@ -134,6 +135,7 @@ impl SidebarSectionId {
             Self::EcoArgoCd => "sidebar-section-argocd",
             Self::EcoFluxCd => "sidebar-section-fluxcd",
             Self::EcoExternalSecrets => "sidebar-section-external-secrets",
+            Self::EcoCrossplane => "sidebar-section-crossplane",
             Self::DomainObserve => "sidebar-section-observe",
             Self::DomainDelivery => "sidebar-section-delivery",
             Self::DomainSecurity => "sidebar-section-security",
@@ -161,6 +163,7 @@ impl SidebarSectionId {
             Self::EcoArgoCd => "eco_argocd",
             Self::EcoFluxCd => "eco_fluxcd",
             Self::EcoExternalSecrets => "eco_external_secrets",
+            Self::EcoCrossplane => "eco_crossplane",
             Self::DomainObserve => "domain_observe",
             Self::DomainDelivery => "domain_delivery",
             Self::DomainSecurity => "domain_security",
@@ -188,6 +191,7 @@ impl SidebarSectionId {
             "eco_argocd" => Self::EcoArgoCd,
             "eco_fluxcd" => Self::EcoFluxCd,
             "eco_external_secrets" => Self::EcoExternalSecrets,
+            "eco_crossplane" => Self::EcoCrossplane,
             "domain_observe" => Self::DomainObserve,
             "domain_delivery" => Self::DomainDelivery,
             "domain_security" => Self::DomainSecurity,
@@ -3505,6 +3509,8 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::ArgoCd => "argocd",
         ActiveView::FluxCd => "fluxcd",
         ActiveView::ExternalSecrets => "external_secrets",
+        ActiveView::Crossplane => "crossplane",
+        ActiveView::WhatIf => "what_if",
     }
 }
 
@@ -3549,6 +3555,8 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "argocd" | "argo" | "rollouts" => ActiveView::ArgoCd,
         "fluxcd" | "flux" => ActiveView::FluxCd,
         "external_secrets" | "eso" => ActiveView::ExternalSecrets,
+        "crossplane" | "xplane" | "xp" => ActiveView::Crossplane,
+        "what_if" | "what-if" | "whatif" | "preflight" => ActiveView::WhatIf,
         _ => return None,
     })
 }
@@ -3608,6 +3616,52 @@ pub enum ExternalSecretsSubTab {
     ClusterExternalSecrets,
     PushSecrets,
     Generators,
+}
+
+/// Active sub-tab inside `ActiveView::Crossplane`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossplaneSubTab {
+    #[default]
+    Dag,
+    PipelinesAndPackages,
+    XrdsAndCompositions,
+}
+
+/// Readiness filter pill inside `ActiveView::Crossplane`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossplaneReadinessFilter {
+    #[default]
+    All,
+    Ready,
+    Degraded,
+    Orphaned,
+}
+
+/// Action mode selector inside `ActiveView::WhatIf`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WhatIfActionMode {
+    #[default]
+    Apply,
+    Scale,
+    Delete,
+}
+
+/// Per-instance UI state for `:what-if` (zero static globals!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhatIfUiState {
+    pub action_mode: WhatIfActionMode,
+    pub selected_target: Option<ObjectKey>,
+    pub scale_replicas: i32,
+}
+
+impl Default for WhatIfUiState {
+    fn default() -> Self {
+        Self {
+            action_mode: WhatIfActionMode::Apply,
+            selected_target: None,
+            scale_replicas: 2,
+        }
+    }
 }
 
 /// Active sub-tab inside the redesigned `ActiveView::Catalog`.

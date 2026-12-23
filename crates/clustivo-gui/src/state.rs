@@ -22,47 +22,50 @@ use clustivo_types::{
     ClusterConnectionState, ClusterEnvironment, ClusterId, ClusterWorkspaceDef, ColumnFilterExpr,
     ComplianceFramework, ComplianceScorecard, ConfigSnapshotDiff, ConfigSnapshotMeta,
     ContainerTailChunk, ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident,
-    CustomGvkViewConfig, CustomThemeSpec, DaemonStatusInfo, DetectedEcosystemModules,
-    DeviceResourcesReport, DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions,
-    EphemeralContainerSpec, ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState,
-    FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult,
-    GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
-    HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
-    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult,
-    HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeletNodeStats,
-    Language, LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProviderStatus,
-    LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
-    McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
-    OpenApiSchemaDoc, OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, OptimizationPlan,
-    OrphanDeleteResult, OrphanSweepReport, PipelineHubReport, PlatformProfile, PluginActionDef,
-    PluginExecutionResult, PodStartupWaterfall, PodTriageCard, PolicyEvaluationReport,
-    PolicyReportSummary, PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus,
-    ProgressiveDeliveryAction, PromQlQueryResult, PrometheusAlert, PvcDiskUsageRow,
-    RbacEffectiveSummary, RbacSubjectTree, ReachabilityMatrix, RedactedSecret, ResourceCategory,
-    ResourceKindRef, ResourceRecord, ResourceUid, RightsizingRecommendation, RuntimeSecurityReport,
-    SanitizerReport, SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry,
-    SecurityReportSummary, SidebarPersona, SlicedExportResult, SshConfigHost,
-    StrandedCapacityReport, SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary,
-    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
-    TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
-    TopologyOverlayMode, TrafficEdgeMetric, TrafficInterceptMode, TrafficInterceptTool,
-    TrafficInterceptToolStatus, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport,
-    VClusterLineageReport, VtGridSnapshot, WasmExtensionInstallSpec, WasmExtensionSummary,
-    WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig, WebServerState,
-    WebhookAuditReport, XRayTreeNode, YamlBlameReport, YamlTemplateCategory, YamlTemplateEntry,
+    CrossplaneMutationAction, CrossplaneReport, CustomGvkViewConfig, CustomThemeSpec,
+    DaemonStatusInfo, DetectedEcosystemModules, DeviceResourcesReport, DiagnosticExportFormat,
+    DiscoveredCloudCluster, DrainOptions, EphemeralContainerSpec, ErrorKind, EsoDashboardReport,
+    FalcoWebhookReceiverState, FederationReport, FluxDashboardReport, GitOpsFleetMatrix,
+    GitOpsPrRequest, GitOpsPrResult, GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme,
+    HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail,
+    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
+    HttpBenchmarkResult, HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding,
+    KubeletNodeStats, Language, LocalClusterActionResult, LocalClusterActionSpec,
+    LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine,
+    LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch,
+    NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation, OperatorKind,
+    OperatorMicroViewSummary, OptimizationPlan, OrphanDeleteResult, OrphanSweepReport,
+    PipelineHubReport, PlatformProfile, PluginActionDef, PluginExecutionResult,
+    PodStartupWaterfall, PodTriageCard, PolicyEvaluationReport, PolicyReportSummary, PortForwardId,
+    PortForwardSpec, PortForwardState, PortForwardStatus, ProgressiveDeliveryAction,
+    PromQlQueryResult, PrometheusAlert, PvcDiskUsageRow, RbacEffectiveSummary, RbacSubjectTree,
+    ReachabilityMatrix, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, RightsizingRecommendation, RuntimeSecurityReport, SanitizerReport,
+    SanitizerSeverity, SavedPromQlSnippet, SecretPatchEntry, SecurityReportSummary, SidebarPersona,
+    SlicedExportResult, SshConfigHost, StrandedCapacityReport, SyncConflictResolution,
+    TeamSyncConfig, TeamSyncSpaceSummary, TeamSyncStatusReport, TemplatePreviewReport,
+    TemplatePreviewRequest, TerminalSessionId, TerminalSize, TerminalTarget, ThemeKind,
+    TlsCertInfo, TopologyGraph, TopologyLayoutKind, TopologyOverlayMode, TrafficEdgeMetric,
+    TrafficInterceptMode, TrafficInterceptTool, TrafficInterceptToolStatus, UpdateChannel,
+    UpdateStatusSnapshot, UpgradeReadinessReport, VClusterLineageReport, VtGridSnapshot,
+    WasmExtensionInstallSpec, WasmExtensionSummary, WasmHostDispatchRequest,
+    WasmHostDispatchResult, WebServerConfig, WebServerState, WebhookAuditReport, WhatIfAction,
+    WhatIfImpactReport, WhatIfSimulationRequest, XRayTreeNode, YamlBlameReport,
+    YamlTemplateCategory, YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
     ArgoCdSubTab, AutoScalingAttentionFilter, BottomDockPreset, BreakGlassModalState,
     CapacitySubTab, CatalogSortBy, CatalogStatusFilter, CatalogSubTab, CatalogViewMode,
-    ConflictMergeState, ContainerFileBrowserState, DeviceResourcesSubTab, DiffSubMode,
-    DirtyYamlGuardAction, DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab,
-    GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
-    InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
-    LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
-    PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
-    SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm, SweepAllState,
-    TimelineSubTab, TrafficInterceptModalState, TrivyScanMode, WorkspaceTab, YamlCrossRef,
+    ConflictMergeState, ContainerFileBrowserState, CrossplaneReadinessFilter, CrossplaneSubTab,
+    DeviceResourcesSubTab, DiffSubMode, DirtyYamlGuardAction, DrainDialogState,
+    ExternalSecretsSubTab, FluxCdSubTab, GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy,
+    InspectorPresentationMode, InspectorYamlSubMode, JsonPathBarState,
+    LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES, LogContainerOption, LogsPresentationMode,
+    PersistedUiWorkspaceState, PodResizeModalState, PromQlSubTab, PromQlWindowMode, RbacPerm,
+    SecretEditRow, SecuritySubTab, SettingsSubTab, SidebarPinnedItem, SidebarSectionId, SignInHint,
+    StructuredResourceForm, SweepAllState, TimelineSubTab, TrafficInterceptModalState,
+    TrivyScanMode, WhatIfActionMode, WhatIfUiState, WorkspaceTab, YamlCrossRef,
     active_view_from_slug, active_view_to_slug, apply_form_to_json_value, apply_form_to_yaml,
     build_rightsizing_patch_yaml, collect_dynamic_extra_columns, crd_domain_for_group,
     csv_escape_cell, default_promql_snippets, derive_workload_name_from_raw_json,
@@ -277,10 +280,12 @@ pub enum ActiveView {
     ArgoCd,
     FluxCd,
     ExternalSecrets,
+    Crossplane,
+    WhatIf,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 40] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -319,6 +324,8 @@ impl ActiveView {
         Self::ArgoCd,
         Self::FluxCd,
         Self::ExternalSecrets,
+        Self::Crossplane,
+        Self::WhatIf,
     ];
 
     #[must_use]
@@ -361,7 +368,9 @@ impl ActiveView {
             | Self::DeviceResources
             | Self::ArgoCd
             | Self::FluxCd
-            | Self::ExternalSecrets => ViewScope::Cluster,
+            | Self::ExternalSecrets
+            | Self::Crossplane
+            | Self::WhatIf => ViewScope::Cluster,
         }
     }
 
@@ -406,6 +415,8 @@ impl ActiveView {
             Self::ArgoCd => "nav.argocd",
             Self::FluxCd => "nav.fluxcd",
             Self::ExternalSecrets => "nav.external_secrets",
+            Self::Crossplane => "nav.crossplane",
+            Self::WhatIf => "nav.what_if",
         }
     }
 
@@ -465,6 +476,8 @@ impl ActiveView {
             Self::ArgoCd => "Argo CD",
             Self::FluxCd => "Flux CD",
             Self::ExternalSecrets => "External Secrets",
+            Self::Crossplane => "Crossplane DAG",
+            Self::WhatIf => "What-If Impact",
         }
     }
 }
@@ -1098,6 +1111,8 @@ pub enum TaskSlot {
     ArgoCdInspect,
     FluxCdInspect,
     ExternalSecretsInspect,
+    CrossplaneInspect,
+    WhatIfSimulate,
     // v0.2.0 Expansion Slots
     ImageInventory,
     ComplianceScorecard,
@@ -1191,6 +1206,8 @@ pub struct ClusterRuntimeState {
     pub argocd: Option<ArgoCdDashboardReport>,
     pub fluxcd: Option<FluxDashboardReport>,
     pub external_secrets: Option<EsoDashboardReport>,
+    pub crossplane: Option<CrossplaneReport>,
+    pub what_if_report: Option<WhatIfImpactReport>,
     // v0.2.0 Cluster-Scoped Caches
     pub image_inventory: Option<ImageInventoryReport>,
     pub compliance_scorecard: Option<ComplianceScorecard>,
@@ -1262,6 +1279,8 @@ impl ClusterRuntimeState {
         self.argocd = None;
         self.fluxcd = None;
         self.external_secrets = None;
+        self.crossplane = None;
+        self.what_if_report = None;
         self.image_inventory = None;
         self.compliance_scorecard = None;
         self.stranded_capacity = None;
@@ -2275,6 +2294,20 @@ pub enum GuiAction {
     SetFluxCdSubTab(FluxCdSubTab),
     InspectExternalSecrets,
     SetExternalSecretsSubTab(ExternalSecretsSubTab),
+    // v0.3.0 Crossplane DAG & Pre-Flight What-If Actions
+    InspectCrossplane,
+    SetCrossplaneSubTab(CrossplaneSubTab),
+    SetCrossplaneReadinessFilter(CrossplaneReadinessFilter),
+    SetCrossplaneScopeFilter(Option<String>),
+    SelectCrossplaneNode(Option<String>),
+    CrossplaneMutateAnnotation {
+        key: ObjectKey,
+        action: CrossplaneMutationAction,
+    },
+    SetWhatIfActionMode(WhatIfActionMode),
+    SelectWhatIfTarget(Option<ObjectKey>),
+    SetWhatIfScaleReplicas(i32),
+    RunWhatIfSimulation,
     OpenTargetSecret {
         cluster_id: ClusterId,
         namespace: String,
@@ -2760,6 +2793,12 @@ pub struct GuiState {
     pub argocd_sub_tab: ArgoCdSubTab,
     pub fluxcd_sub_tab: FluxCdSubTab,
     pub external_secrets_sub_tab: ExternalSecretsSubTab,
+    // v0.3.0 Crossplane DAG & Pre-Flight What-If UI State
+    pub crossplane_sub_tab: CrossplaneSubTab,
+    pub crossplane_readiness_filter: CrossplaneReadinessFilter,
+    pub crossplane_scope_filter: Option<String>,
+    pub crossplane_selected_node_id: Option<String>,
+    pub what_if_ui: WhatIfUiState,
 
     // Wave 4a: Catalog Redesign & v0.2.0 Global State
     pub catalog_sub_tab: CatalogSubTab,
@@ -3056,6 +3095,11 @@ impl GuiState {
             argocd_sub_tab: ArgoCdSubTab::Dashboard,
             fluxcd_sub_tab: FluxCdSubTab::Dashboard,
             external_secrets_sub_tab: ExternalSecretsSubTab::Dashboard,
+            crossplane_sub_tab: CrossplaneSubTab::Dag,
+            crossplane_readiness_filter: CrossplaneReadinessFilter::All,
+            crossplane_scope_filter: None,
+            crossplane_selected_node_id: None,
+            what_if_ui: WhatIfUiState::default(),
             catalog_sub_tab: CatalogSubTab::Clusters,
             catalog_view_mode: CatalogViewMode::Grid,
             catalog_status_filter: CatalogStatusFilter::All,
@@ -3113,6 +3157,11 @@ impl GuiState {
                 m.karpenter = true;
             } else if g == "autoscaling.k8s.io" && k == "VerticalPodAutoscaler" {
                 m.vpa = true;
+            } else if g == "apiextensions.crossplane.io"
+                || g == "pkg.crossplane.io"
+                || g.ends_with(".crossplane.io")
+            {
+                m.crossplane = true;
             }
         }
         if !m.dra_or_gpu
@@ -5209,6 +5258,44 @@ impl GuiState {
                         cluster_id: cid,
                         namespace: self.selected_single_namespace(),
                     });
+                }
+            }
+            "crossplane" | "xplane" | "xp" => {
+                self.active_view = ActiveView::Crossplane;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::InspectCrossplane {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "what-if" | "whatif" | "preflight" => {
+                self.active_view = ActiveView::WhatIf;
+                if let Some(cid) = active_cid {
+                    let yaml = {
+                        #[cfg(feature = "rune-ui")]
+                        {
+                            Some(self.widgets.what_if_yaml_edit.text.clone())
+                        }
+                        #[cfg(not(feature = "rune-ui"))]
+                        {
+                            Some(clustivo_core::DEFAULT_WHAT_IF_RISKY_YAML.to_owned())
+                        }
+                    };
+                    let action = match self.what_if_ui.action_mode {
+                        WhatIfActionMode::Apply => WhatIfAction::Apply,
+                        WhatIfActionMode::Scale => WhatIfAction::Scale {
+                            replicas: self.what_if_ui.scale_replicas,
+                        },
+                        WhatIfActionMode::Delete => WhatIfAction::Delete,
+                    };
+                    cmds.push(CoreCommand::RunWhatIfSimulation(WhatIfSimulationRequest {
+                        cluster_id: cid,
+                        action,
+                        yaml,
+                        target_key: self.what_if_ui.selected_target.clone(),
+                        namespace: self.selected_single_namespace(),
+                    }));
                 }
             }
             "images" | "img" => {
@@ -7405,6 +7492,16 @@ impl GuiState {
                 let cid = report.cluster_id.clone();
                 let cs = self.clusters.entry(cid).or_default();
                 cs.external_secrets = Some(report);
+            }
+            CoreEvent::CrossplaneReportReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.crossplane = Some(report);
+            }
+            CoreEvent::WhatIfReportReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.what_if_report = Some(report);
             }
             CoreEvent::ImageInventoryReady(report) => {
                 let cid = report.cluster_id.clone();

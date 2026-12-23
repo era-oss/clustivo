@@ -269,7 +269,9 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::GenerateAutoFixPatch { .. }
         | CoreCommand::InspectVClusterLineage { .. }
         | CoreCommand::TailContainerFile { .. }
-        | CoreCommand::InspectExternalSecrets { .. } => true,
+        | CoreCommand::InspectExternalSecrets { .. }
+        | CoreCommand::InspectCrossplane { .. }
+        | CoreCommand::RunWhatIfSimulation(_) => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
         CoreCommand::DisconnectCluster { .. }
@@ -324,6 +326,7 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::ArgoCdTerminateOperation { .. }
         | CoreCommand::FluxForceSync { .. }
         | CoreCommand::ExternalSecretForceRefresh { .. }
+        | CoreCommand::CrossplaneMutateAnnotation { .. }
         | CoreCommand::ConfigureExternalPrometheus { .. }
         | CoreCommand::ExportServiceAccountKubeconfig { .. }
         | CoreCommand::ImportCloudCluster { .. }
