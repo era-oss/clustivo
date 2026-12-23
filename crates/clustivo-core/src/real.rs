@@ -2352,6 +2352,20 @@ impl RealCoreBackend {
             } => {
                 let spec = NodeDebugPodSpec::for_node(node_name.clone(), image.clone());
                 let (ns, pod_name) = self.pool.create_node_debug_pod(&cluster_id, &spec).await?;
+                // Register the privileged pod for teardown *before* any other awaiting work:
+                // `DisconnectCluster` could otherwise slip in before the registry insert and
+                // leak the pod with no cleanup owner (`CONC-06`).
+                let replaced_dp = self.debug_pods.write().ok().and_then(|mut guard| {
+                    guard.insert(
+                        session_id.clone(),
+                        DebugPodCleanup {
+                            gen_id: term_gen,
+                            cluster_id: cluster_id.clone(),
+                            namespace: ns.clone(),
+                            pod_name: pod_name.clone(),
+                        },
+                    )
+                });
                 {
                     let store = Arc::clone(&self.store);
                     let cid_audit = cluster_id.clone();
@@ -2374,17 +2388,27 @@ impl RealCoreBackend {
                         .await,
                     );
                 }
-                let replaced_dp = self.debug_pods.write().ok().and_then(|mut guard| {
-                    guard.insert(
-                        session_id.clone(),
-                        DebugPodCleanup {
-                            gen_id: term_gen,
-                            cluster_id: cluster_id.clone(),
-                            namespace: ns.clone(),
-                            pod_name: pod_name.clone(),
-                        },
-                    )
-                });
+                // The session's cluster disconnected while the audit write was in flight:
+                // nothing will close this session later, so delete the pod here.
+                if !self
+                    .connected_clusters
+                    .read()
+                    .is_ok_and(|guard| guard.contains(&cluster_id))
+                {
+                    if let Ok(mut guard) = self.debug_pods.write()
+                        && matches!(guard.get(&session_id), Some(dp) if dp.gen_id == term_gen)
+                    {
+                        guard.remove(&session_id);
+                    }
+                    drop(
+                        self.pool
+                            .delete_node_debug_pod(&cluster_id, &ns, &pod_name)
+                            .await,
+                    );
+                    return Err(AppError::unsupported(
+                        "cluster disconnected while opening node debug shell",
+                    ));
+                }
                 if let Some(prev_dp) = replaced_dp {
                     drop(
                         tokio::time::timeout(
@@ -3253,23 +3277,23 @@ impl RealCoreBackend {
             })
             .unwrap_or_default();
         if !debug_pods.is_empty() {
+            // Bound each delete individually and await them all: aborting a shared join set at
+            // 2 s could drop a privileged pod before its DELETE was sent, leaking it past
+            // `DisconnectCluster` on loaded runners (`CONC-06`).
             let mut join_set = JoinSet::new();
             for dp in debug_pods {
                 let pool = Arc::clone(&self.pool);
                 join_set.spawn(async move {
                     drop(
-                        pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name)
-                            .await,
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
+                        )
+                        .await,
                     );
                 });
             }
-            drop(
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while join_set.join_next().await.is_some() {}
-                })
-                .await,
-            );
-            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
         }
     }
 
@@ -5603,7 +5627,7 @@ impl CoreBackend for RealCoreBackend {
         // 2. Close all local/remote terminals (reaping PTYs and deleting ephemeral kubeconfigs).
         drop(self.terminals.close_all().await);
 
-        // 3. Best-effort delete all active privileged debug pods in parallel (2 s timeout)
+        // 3. Delete all active privileged debug pods in parallel with a per-pod timeout
         //    BEFORE disconnecting ClusterPool sessions so API clients remain usable (`CONC-06`).
         let debug_pods: Vec<DebugPodCleanup> = self
             .debug_pods
@@ -5617,18 +5641,15 @@ impl CoreBackend for RealCoreBackend {
                 let pool = Arc::clone(&self.pool);
                 join_set.spawn(async move {
                     drop(
-                        pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name)
-                            .await,
+                        tokio::time::timeout(
+                            Duration::from_secs(10),
+                            pool.delete_node_debug_pod(&dp.cluster_id, &dp.namespace, &dp.pod_name),
+                        )
+                        .await,
                     );
                 });
             }
-            drop(
-                tokio::time::timeout(Duration::from_secs(2), async {
-                    while join_set.join_next().await.is_some() {}
-                })
-                .await,
-            );
-            join_set.abort_all();
+            while join_set.join_next().await.is_some() {}
         }
 
         // 4. Shut down all ClusterPool sessions (killing & reaping SSH bastion tunnels).
