@@ -19,6 +19,7 @@ pub mod identity;
 pub mod intelligence;
 pub mod logs;
 pub mod metrics;
+pub mod obs_net;
 pub mod ops;
 pub mod portforward;
 pub mod quantity;
@@ -113,6 +114,15 @@ pub use metrics::{
     MetricUnit, MetricsSeries, MetricsSourceKind, OpenCostAllocation, PromQlQueryKind,
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PvcDiskUsageRow,
     RightsizingKind, RightsizingRecommendation, SavedPromQlSnippet,
+};
+pub use obs_net::{
+    ActiveDnsProbeResult, ActiveDnsProbeSpec, AuthContextHealthRow, AuthHealthSeverity,
+    AuthHygieneIssue, AuthIssueKind, CoreDnsHealthSummary, DEFAULT_OTLP_GRPC_PORT,
+    DEFAULT_OTLP_HTTP_PORT, DEFAULT_OTLP_MAX_SPANS, DEFAULT_OTLP_MAX_TRACES, DnsDiagnosticFinding,
+    DnsProbeReport, DnsProbeSeverity, KubeconfigAuthHealthReport, NdotsDiagnostic,
+    OtlpReceiverConfig, OtlpReceiverStatus, ServiceDnsMatrixRow, ServiceTraceStats,
+    TraceAnalyticsReport, TraceSpan, TraceSpanEvent, TraceSpanKind, TraceSpanStatus, TraceSummary,
+    TraceWaterfallRow,
 };
 pub use ops::{
     AppProject, AppProjectSelector, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotDiffEntry,

@@ -7,11 +7,13 @@
 pub mod ai_panel;
 pub mod argocd;
 pub mod attack_paths;
+pub mod auth_health;
 pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
 pub mod compliance;
 pub mod device_resources;
+pub mod dns_probe;
 pub mod error_logs;
 pub mod external_secrets;
 pub mod federation;
@@ -44,6 +46,7 @@ pub mod templates_preview;
 pub mod terminal;
 pub mod timeline;
 pub mod topology;
+pub mod traces;
 pub mod upgrade;
 pub mod xray;
 
@@ -139,6 +142,9 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::ArgoCd => argocd::render(ctx, layer),
         ActiveView::FluxCd => fluxcd::render(ctx, layer),
         ActiveView::ExternalSecrets => external_secrets::render(ctx, layer),
+        ActiveView::Traces => traces::render(ctx, layer),
+        ActiveView::DnsProbe => dns_probe::render(ctx, layer),
+        ActiveView::AuthHealth => auth_health::render(ctx, layer),
     }
 }
 

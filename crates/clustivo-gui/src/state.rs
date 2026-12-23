@@ -23,18 +23,19 @@ use clustivo_types::{
     ComplianceFramework, ComplianceScorecard, ConfigSnapshotDiff, ConfigSnapshotMeta,
     ContainerTailChunk, ControlPlaneHealth, CoreCommand, CoreEvent, CorrelatedIncident,
     CustomGvkViewConfig, CustomThemeSpec, DaemonStatusInfo, DetectedEcosystemModules,
-    DeviceResourcesReport, DiagnosticExportFormat, DiscoveredCloudCluster, DrainOptions,
-    EphemeralContainerSpec, ErrorKind, EsoDashboardReport, FalcoWebhookReceiverState,
-    FederationReport, FluxDashboardReport, GitOpsFleetMatrix, GitOpsPrRequest, GitOpsPrResult,
-    GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme, HelmChartSearchHit, HelmDiffLine,
-    HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
-    HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec, HttpBenchmarkResult,
-    HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding, KubeletNodeStats,
-    Language, LocalClusterActionResult, LocalClusterActionSpec, LocalClusterProviderStatus,
-    LocalDevClusterInfo, LocalDriftEntry, LogChunk, LogLine, LogSeverity, LogStreamId,
-    McpServerState, MetricsSeries, NamespaceScope, NodeTaintLabelPatch, NodeTopology, ObjectKey,
-    OpenApiSchemaDoc, OpenCostAllocation, OperatorKind, OperatorMicroViewSummary, OptimizationPlan,
-    OrphanDeleteResult, OrphanSweepReport, PipelineHubReport, PlatformProfile, PluginActionDef,
+    DeviceResourcesReport, DiagnosticExportFormat, DiscoveredCloudCluster, DnsProbeReport,
+    DnsProbeSeverity, DrainOptions, EphemeralContainerSpec, ErrorKind, EsoDashboardReport,
+    FalcoWebhookReceiverState, FederationReport, FluxDashboardReport, GitOpsFleetMatrix,
+    GitOpsPrRequest, GitOpsPrResult, GitOpsTool, GlobalSearchQuery, HealthLevel, HelmChartReadme,
+    HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind, HelmInstallSpec, HelmReleaseDetail,
+    HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff, HelmTemplateDryRunResult, HelmUpgradeSpec,
+    HttpBenchmarkResult, HubbleFlowBatch, HubbleStreamFilter, ImageInventoryReport, KeymapBinding,
+    KubeconfigAuthHealthReport, KubeletNodeStats, Language, LocalClusterActionResult,
+    LocalClusterActionSpec, LocalClusterProviderStatus, LocalDevClusterInfo, LocalDriftEntry,
+    LogChunk, LogLine, LogSeverity, LogStreamId, McpServerState, MetricsSeries, NamespaceScope,
+    NodeTaintLabelPatch, NodeTopology, ObjectKey, OpenApiSchemaDoc, OpenCostAllocation,
+    OperatorKind, OperatorMicroViewSummary, OptimizationPlan, OrphanDeleteResult,
+    OrphanSweepReport, OtlpReceiverConfig, PipelineHubReport, PlatformProfile, PluginActionDef,
     PluginExecutionResult, PodStartupWaterfall, PodTriageCard, PolicyEvaluationReport,
     PolicyReportSummary, PortForwardId, PortForwardSpec, PortForwardState, PortForwardStatus,
     ProgressiveDeliveryAction, PromQlQueryResult, PrometheusAlert, PvcDiskUsageRow,
@@ -45,25 +46,27 @@ use clustivo_types::{
     StrandedCapacityReport, SyncConflictResolution, TeamSyncConfig, TeamSyncSpaceSummary,
     TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
     TerminalSize, TerminalTarget, ThemeKind, TlsCertInfo, TopologyGraph, TopologyLayoutKind,
-    TopologyOverlayMode, TrafficEdgeMetric, TrafficInterceptMode, TrafficInterceptTool,
-    TrafficInterceptToolStatus, UpdateChannel, UpdateStatusSnapshot, UpgradeReadinessReport,
-    VClusterLineageReport, VtGridSnapshot, WasmExtensionInstallSpec, WasmExtensionSummary,
-    WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig, WebServerState,
-    WebhookAuditReport, XRayTreeNode, YamlBlameReport, YamlTemplateCategory, YamlTemplateEntry,
+    TopologyOverlayMode, TraceAnalyticsReport, TrafficEdgeMetric, TrafficInterceptMode,
+    TrafficInterceptTool, TrafficInterceptToolStatus, UpdateChannel, UpdateStatusSnapshot,
+    UpgradeReadinessReport, VClusterLineageReport, VtGridSnapshot, WasmExtensionInstallSpec,
+    WasmExtensionSummary, WasmHostDispatchRequest, WasmHostDispatchResult, WebServerConfig,
+    WebServerState, WebhookAuditReport, XRayTreeNode, YamlBlameReport, YamlTemplateCategory,
+    YamlTemplateEntry,
 };
 
 pub use crate::state_models::{
-    ArgoCdSubTab, AutoScalingAttentionFilter, BottomDockPreset, BreakGlassModalState,
-    CapacitySubTab, CatalogSortBy, CatalogStatusFilter, CatalogSubTab, CatalogViewMode,
-    ConflictMergeState, ContainerFileBrowserState, DeviceResourcesSubTab, DiffSubMode,
-    DirtyYamlGuardAction, DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab,
-    GlobalSearchModalState, HeatmapColorBy, HeatmapGroupBy, InspectorPresentationMode,
-    InspectorYamlSubMode, JsonPathBarState, LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES,
-    LogContainerOption, LogsPresentationMode, PersistedUiWorkspaceState, PodResizeModalState,
-    PromQlSubTab, PromQlWindowMode, RbacPerm, SecretEditRow, SecuritySubTab, SettingsSubTab,
-    SidebarPinnedItem, SidebarSectionId, SignInHint, StructuredResourceForm, SweepAllState,
-    TimelineSubTab, TrafficInterceptModalState, TrivyScanMode, WorkspaceTab, YamlCrossRef,
-    active_view_from_slug, active_view_to_slug, apply_form_to_json_value, apply_form_to_yaml,
+    ArgoCdSubTab, AuthHealthFilter, AuthHealthViewState, AutoScalingAttentionFilter,
+    BottomDockPreset, BreakGlassModalState, CapacitySubTab, CatalogSortBy, CatalogStatusFilter,
+    CatalogSubTab, CatalogViewMode, ConflictMergeState, ContainerFileBrowserState,
+    DeviceResourcesSubTab, DiffSubMode, DirtyYamlGuardAction, DnsProbeSubTab, DnsProbeViewState,
+    DrainDialogState, ExternalSecretsSubTab, FluxCdSubTab, GlobalSearchModalState, HeatmapColorBy,
+    HeatmapGroupBy, InspectorPresentationMode, InspectorYamlSubMode, JsonPathBarState,
+    LARGE_YAML_DEBOUNCE_THRESHOLD_BYTES, LogContainerOption, LogsPresentationMode,
+    PersistedUiWorkspaceState, PodResizeModalState, PromQlSubTab, PromQlWindowMode, RbacPerm,
+    SecretEditRow, SecuritySubTab, SettingsSubTab, SidebarPinnedItem, SidebarSectionId, SignInHint,
+    StructuredResourceForm, SweepAllState, TimelineSubTab, TracesViewState,
+    TrafficInterceptModalState, TrivyScanMode, WorkspaceTab, YamlCrossRef, active_view_from_slug,
+    active_view_to_slug, apply_form_to_json_value, apply_form_to_yaml,
     build_rightsizing_patch_yaml, collect_dynamic_extra_columns, crd_domain_for_group,
     csv_escape_cell, default_promql_snippets, derive_workload_name_from_raw_json,
     expand_external_link_template, expand_external_link_template_full,
@@ -277,10 +280,13 @@ pub enum ActiveView {
     ArgoCd,
     FluxCd,
     ExternalSecrets,
+    Traces,
+    DnsProbe,
+    AuthHealth,
 }
 
 impl ActiveView {
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 41] = [
         Self::Catalog,
         Self::Fleet,
         Self::Pulse,
@@ -319,6 +325,9 @@ impl ActiveView {
         Self::ArgoCd,
         Self::FluxCd,
         Self::ExternalSecrets,
+        Self::Traces,
+        Self::DnsProbe,
+        Self::AuthHealth,
     ];
 
     #[must_use]
@@ -332,7 +341,9 @@ impl ActiveView {
             | Self::TemplatesPreview
             | Self::AiPanel
             | Self::ErrorLogs
-            | Self::Settings => ViewScope::Global,
+            | Self::Settings
+            | Self::Traces
+            | Self::AuthHealth => ViewScope::Global,
             Self::Pulse
             | Self::Workloads
             | Self::Topology
@@ -361,7 +372,8 @@ impl ActiveView {
             | Self::DeviceResources
             | Self::ArgoCd
             | Self::FluxCd
-            | Self::ExternalSecrets => ViewScope::Cluster,
+            | Self::ExternalSecrets
+            | Self::DnsProbe => ViewScope::Cluster,
         }
     }
 
@@ -406,6 +418,9 @@ impl ActiveView {
             Self::ArgoCd => "nav.argocd",
             Self::FluxCd => "nav.fluxcd",
             Self::ExternalSecrets => "nav.external_secrets",
+            Self::Traces => "nav.traces",
+            Self::DnsProbe => "nav.dns_probe",
+            Self::AuthHealth => "nav.auth_health",
         }
     }
 
@@ -465,6 +480,9 @@ impl ActiveView {
             Self::ArgoCd => "Argo CD",
             Self::FluxCd => "Flux CD",
             Self::ExternalSecrets => "External Secrets",
+            Self::Traces => "OTLP Traces",
+            Self::DnsProbe => "DNS & Net Probe",
+            Self::AuthHealth => "Auth Health",
         }
     }
 }
@@ -1109,6 +1127,10 @@ pub enum TaskSlot {
     AiWorkloads,
     AutoFixPatch,
     VClusterLineage,
+    // v0.3.0 Observability & Networking Slots
+    OtlpTraces,
+    DnsProbe,
+    AuthHealth,
     Mutation,
 }
 
@@ -1201,6 +1223,8 @@ pub struct ClusterRuntimeState {
     pub autofix_proposal: Option<AutoFixPatchProposal>,
     pub tail_chunks: Vec<ContainerTailChunk>,
     pub last_slice_export: Option<SlicedExportResult>,
+    // v0.3.0 :dns-probe Cache
+    pub dns_probe: Option<DnsProbeReport>,
 }
 
 impl ClusterRuntimeState {
@@ -2260,6 +2284,33 @@ pub enum GuiAction {
         auth_token: Option<RedactedSecret>,
     },
     StopFalcoWebhookReceiver,
+    // v0.3.0 :traces, :dns-probe, :auth-health Actions
+    StartOtlpReceiver {
+        config: OtlpReceiverConfig,
+    },
+    StopOtlpReceiver,
+    ClearOtlpTraces,
+    RefreshOtlpTraces,
+    ExportOtlpTracesJson,
+    SelectTrace(Option<String>),
+    SelectTraceSpan(Option<String>),
+    SetTracesServiceFilter(Option<String>),
+    ToggleTracesErrorsOnly,
+    SetTracesMinDuration(Option<f64>),
+    JumpToTraceResource {
+        kind: String,
+        namespace: Option<String>,
+        name: String,
+    },
+    RunDnsProbeStatic,
+    SetDnsProbeSubTab(DnsProbeSubTab),
+    SetDnsProbeSeverityFilter(Option<DnsProbeSeverity>),
+    SelectDnsProbeService(Option<String>),
+    ToggleDnsProbeActiveConfirm,
+    RunDnsProbeActive,
+    InspectAuthHealth,
+    SetAuthHealthFilter(AuthHealthFilter),
+    SelectAuthHealthContext(Option<String>),
     InspectFederation,
     RenderTemplatePreview(TemplatePreviewRequest),
 
@@ -2775,6 +2826,13 @@ pub struct GuiState {
     pub log_additional_namespaces: Vec<String>,
     pub tear_out_window_seq: u64,
 
+    // v0.3.0 :traces, :dns-probe, :auth-health State
+    pub otlp_traces: TraceAnalyticsReport,
+    pub auth_health: Option<KubeconfigAuthHealthReport>,
+    pub traces_ui: TracesViewState,
+    pub dns_probe_ui: DnsProbeViewState,
+    pub auth_health_ui: AuthHealthViewState,
+
     // Persistent Rune widget states (gated behind `rune-ui`)
     #[cfg(feature = "rune-ui")]
     pub widgets: crate::widgets::GuiWidgets,
@@ -3068,9 +3126,26 @@ impl GuiState {
             log_container_filter: None,
             log_additional_namespaces: Vec::new(),
             tear_out_window_seq: 0,
+            otlp_traces: TraceAnalyticsReport::default(),
+            auth_health: None,
+            traces_ui: TracesViewState::default(),
+            dns_probe_ui: DnsProbeViewState::default(),
+            auth_health_ui: AuthHealthViewState::default(),
             #[cfg(feature = "rune-ui")]
             widgets: crate::widgets::GuiWidgets::default(),
         }
+    }
+
+    /// Returns `true` when the active cluster is locked read-only (global or per-cluster).
+    #[must_use]
+    pub fn is_active_cluster_read_only(&self) -> bool {
+        self.is_read_only(self.active_cluster.as_ref())
+    }
+
+    /// Returns `true` when the active cluster is tagged as Production.
+    #[must_use]
+    pub fn is_active_cluster_production(&self) -> bool {
+        self.is_production(self.active_cluster.as_ref())
     }
 
     /// Returns auto-detected ecosystem module visibility flags for the active cluster.
@@ -5130,6 +5205,25 @@ impl GuiState {
                         namespace: self.selected_single_namespace(),
                     });
                 }
+            }
+            "traces" | "otlp" | "trace" => {
+                self.active_view = ActiveView::Traces;
+                cmds.push(CoreCommand::GetOtlpTracesReport);
+            }
+            "dns-probe" | "dns_probe" | "dnsprobe" | "dns" => {
+                self.active_view = ActiveView::DnsProbe;
+                if let Some(cid) = active_cid {
+                    cmds.push(CoreCommand::RunDnsProbeStatic {
+                        cluster_id: cid,
+                        namespace: self.selected_single_namespace(),
+                    });
+                }
+            }
+            "auth-health" | "auth_health" | "authhealth" => {
+                self.active_view = ActiveView::AuthHealth;
+                cmds.push(CoreCommand::InspectAuthHealth {
+                    kubeconfig_paths: self.config.kubeconfig_paths.clone(),
+                });
             }
             "federation" | "karmada" | "ocm" | "rancher-fleet" => {
                 self.active_view = ActiveView::Federation;
@@ -7368,6 +7462,28 @@ impl GuiState {
             }
             CoreEvent::FalcoWebhookStatusUpdated(state) => {
                 self.falco_webhook_state = state;
+            }
+            CoreEvent::OtlpTracesUpdated(report) => {
+                self.otlp_traces = report;
+            }
+            CoreEvent::OtlpTracesExported {
+                output_path,
+                trace_count,
+                span_count,
+            } => {
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    "OTLP Traces Exported",
+                    format!("Saved {trace_count} traces ({span_count} spans) to {output_path}"),
+                );
+            }
+            CoreEvent::DnsProbeReportReady(report) => {
+                let cid = report.cluster_id.clone();
+                let cs = self.clusters.entry(cid).or_default();
+                cs.dns_probe = Some(report);
+            }
+            CoreEvent::AuthHealthReportReady(report) => {
+                self.auth_health = Some(report);
             }
             CoreEvent::FederationReady(report) => {
                 let cid = report.hub_cluster_id.clone();

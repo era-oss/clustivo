@@ -3195,6 +3195,9 @@ impl RealCoreBackend {
             | CoreCommand::InspectPipelines { .. }
             | CoreCommand::InspectRuntimeSecurity { .. }
             | CoreCommand::StartRuntimeSecurityStream { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }
             | CoreCommand::InspectFederation { .. } => (AppErrorSource::K8s, "clustivo_k8s"),
             CoreCommand::ReloadKubeconfigs
             | CoreCommand::ConnectCluster { .. }

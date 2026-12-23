@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use crate::CoreBackend;
 use crate::ai_acp::AiApprovalStore;
 use crate::mcp::LocalMcpServer;
+use crate::otlp_receiver::OtlpLocalReceiver;
 use crate::real_helpers::{
     LogStreamIndex, ShardedClusterSnapshot, SnapshotShardMap,
     apply_watch_batch_to_indexed_snapshot, build_local_pty_env_and_path, cached_events_for_pod,
@@ -115,6 +116,7 @@ pub struct RealCoreBackend {
     web_server_backend: RwLock<Option<Weak<dyn CoreBackend>>>,
     runtime_alerts: Arc<RuntimeAlertRing>,
     falco_webhook: Arc<FalcoWebhookReceiver>,
+    otlp_receiver: Arc<OtlpLocalReceiver>,
     runtime_stream_gen_seq: AtomicU64,
     runtime_stream_cancels: RwLock<BTreeMap<ClusterId, (u64, CancellationToken)>>,
     hubble_gen_seq: AtomicU64,
@@ -393,6 +395,7 @@ impl RealCoreBackend {
         }
         let runtime_alerts = Arc::new(RuntimeAlertRing::new());
         let falco_webhook = Arc::new(FalcoWebhookReceiver::new(Arc::clone(&runtime_alerts)));
+        let otlp_receiver = Arc::new(OtlpLocalReceiver::new());
         Ok(Self {
             paths,
             profile,
@@ -422,6 +425,7 @@ impl RealCoreBackend {
             web_server_backend: RwLock::new(None),
             runtime_alerts,
             falco_webhook,
+            otlp_receiver,
             runtime_stream_gen_seq: AtomicU64::new(0),
             runtime_stream_cancels: RwLock::new(BTreeMap::new()),
             hubble_gen_seq: AtomicU64::new(0),
@@ -774,6 +778,12 @@ impl RealCoreBackend {
     #[must_use]
     pub fn falco_webhook(&self) -> &Arc<FalcoWebhookReceiver> {
         &self.falco_webhook
+    }
+
+    /// Returns the opt-in local OTLP receiver (strictly OFF by default; zero sockets at startup).
+    #[must_use]
+    pub fn otlp_receiver(&self) -> &Arc<OtlpLocalReceiver> {
+        &self.otlp_receiver
     }
 
     pub(crate) fn runtime_stream_cancels(
@@ -5400,6 +5410,16 @@ impl RealCoreBackend {
             }),
             CoreCommand::StopFalcoWebhookReceiver => {
                 Box::pin(async move { self.handle_stop_falco_webhook_receiver(&events).await })
+            }
+            other @ (CoreCommand::StartOtlpReceiver { .. }
+            | CoreCommand::StopOtlpReceiver
+            | CoreCommand::ClearOtlpTraces
+            | CoreCommand::GetOtlpTracesReport
+            | CoreCommand::ExportOtlpTracesJson { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }) => {
+                self.execute_obs_net_command(other, events, cancel)
             }
             CoreCommand::InspectFederation {
                 cluster_id,

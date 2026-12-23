@@ -284,6 +284,8 @@ pub struct MockCoreBackend {
     pub(crate) team_sync_spaces: RwLock<Vec<TeamSyncSpaceSummary>>,
     pub(crate) wasm_extensions: RwLock<Vec<WasmExtensionSummary>>,
     pub(crate) last_opt_plans: RwLock<BTreeMap<ClusterId, OptimizationPlan>>,
+    pub(crate) mock_otlp_status: RwLock<clustivo_types::OtlpReceiverStatus>,
+    pub(crate) mock_otlp_spans: RwLock<Vec<clustivo_types::TraceSpan>>,
 }
 
 impl Drop for MockCoreBackend {
@@ -398,6 +400,10 @@ impl MockCoreBackend {
             team_sync_spaces: RwLock::new(seed_mock_team_sync_spaces(now_epoch_ms)),
             wasm_extensions: RwLock::new(seed_mock_wasm_extensions()),
             last_opt_plans: RwLock::new(BTreeMap::new()),
+            mock_otlp_status: RwLock::new(crate::obs_net_handlers::default_mock_otlp_status()),
+            mock_otlp_spans: RwLock::new(crate::obs_net_handlers::seed_mock_otlp_spans(
+                now_epoch_ms,
+            )),
         }
     }
 
@@ -3850,6 +3856,16 @@ impl CoreBackend for MockCoreBackend {
             }
             CoreCommand::StopFalcoWebhookReceiver => {
                 self.mock_stop_falco_webhook_receiver(&events).await
+            }
+            other @ (CoreCommand::StartOtlpReceiver { .. }
+            | CoreCommand::StopOtlpReceiver
+            | CoreCommand::ClearOtlpTraces
+            | CoreCommand::GetOtlpTracesReport
+            | CoreCommand::ExportOtlpTracesJson { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }) => {
+                self.execute_obs_net_command(other, events).await
             }
             CoreCommand::InspectFederation {
                 cluster_id,

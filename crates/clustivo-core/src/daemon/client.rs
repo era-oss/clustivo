@@ -269,7 +269,10 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::GenerateAutoFixPatch { .. }
         | CoreCommand::InspectVClusterLineage { .. }
         | CoreCommand::TailContainerFile { .. }
-        | CoreCommand::InspectExternalSecrets { .. } => true,
+        | CoreCommand::InspectExternalSecrets { .. }
+        | CoreCommand::GetOtlpTracesReport
+        | CoreCommand::RunDnsProbeStatic { .. }
+        | CoreCommand::InspectAuthHealth { .. } => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
         CoreCommand::DisconnectCluster { .. }
@@ -384,7 +387,12 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::UploadContainerFile { .. }
         | CoreCommand::ExportSlicedGitOpsDirectory { .. }
         | CoreCommand::SaveCustomTheme(_)
-        | CoreCommand::TestDesktopNotification { .. } => false,
+        | CoreCommand::TestDesktopNotification { .. }
+        | CoreCommand::StartOtlpReceiver { .. }
+        | CoreCommand::StopOtlpReceiver
+        | CoreCommand::ClearOtlpTraces
+        | CoreCommand::ExportOtlpTracesJson { .. }
+        | CoreCommand::RunDnsProbeActive(_) => false,
     }
 }
 

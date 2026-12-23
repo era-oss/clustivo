@@ -50,6 +50,10 @@ use crate::metrics::{
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow,
     RightsizingRecommendation, SavedPromQlSnippet,
 };
+use crate::obs_net::{
+    ActiveDnsProbeSpec, DnsProbeReport, KubeconfigAuthHealthReport, OtlpReceiverConfig,
+    TraceAnalyticsReport,
+};
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
     ContainerFileEntry, DrainOptions, DrainReport, EphemeralContainerSpec, GlobalSearchHit,
@@ -928,6 +932,26 @@ pub enum CoreCommand {
         body: String,
     },
 
+    // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
+    StartOtlpReceiver {
+        config: OtlpReceiverConfig,
+    },
+    StopOtlpReceiver,
+    ClearOtlpTraces,
+    GetOtlpTracesReport,
+    ExportOtlpTracesJson {
+        output_path: String,
+    },
+    RunDnsProbeStatic {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    /// Mutating active in-cluster ephemeral debug pod probe (SafetyGuard-gated!).
+    RunDnsProbeActive(ActiveDnsProbeSpec),
+    InspectAuthHealth {
+        kubeconfig_paths: Vec<String>,
+    },
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -978,7 +1002,8 @@ impl CoreCommand {
             | Self::DeleteOrphanedResources { .. }
             | Self::ResizePodInPlace { .. }
             | Self::UpdatePvcVolumeAttributesClass { .. }
-            | Self::LaunchTrafficIntercept { .. } => true,
+            | Self::LaunchTrafficIntercept { .. }
+            | Self::RunDnsProbeActive(_) => true,
             Self::OpenTerminal { target, .. } => match target {
                 TerminalTarget::NodeDebugShell { .. }
                 | TerminalTarget::PodExec { .. }
@@ -1160,6 +1185,13 @@ impl CoreCommand {
             | Self::GenerateAutoFixPatch { .. }
             | Self::InspectVClusterLineage { .. }
             | Self::TestDesktopNotification { .. }
+            | Self::StartOtlpReceiver { .. }
+            | Self::StopOtlpReceiver
+            | Self::ClearOtlpTraces
+            | Self::GetOtlpTracesReport
+            | Self::ExportOtlpTracesJson { .. }
+            | Self::RunDnsProbeStatic { .. }
+            | Self::InspectAuthHealth { .. }
             | Self::RenderTemplatePreview(_)
             | Self::InstallWasmExtension(_)
             | Self::SetWasmExtensionEnabled { .. }
@@ -1236,6 +1268,7 @@ impl CoreCommand {
             | Self::InspectClusterApi { cluster_id, .. }
             | Self::InspectPipelines { cluster_id, .. }
             | Self::InspectRuntimeSecurity { cluster_id, .. }
+            | Self::RunDnsProbeStatic { cluster_id, .. }
             | Self::StartRuntimeSecurityStream { cluster_id, .. }
             | Self::StopRuntimeSecurityStream { cluster_id }
             | Self::InspectFederation { cluster_id, .. }
@@ -1326,6 +1359,7 @@ impl CoreCommand {
                 }
             },
             Self::StartFalcoWebhookReceiver { cluster_id, .. } => cluster_id.as_ref(),
+            Self::RunDnsProbeActive(spec) => Some(&spec.cluster_id),
             Self::ReloadKubeconfigs
             | Self::WatchResourceKind { .. }
             | Self::SweepAllResources { .. }
@@ -1375,6 +1409,12 @@ impl CoreCommand {
             | Self::LoadKeymaps
             | Self::LoadAliases
             | Self::SaveAliases { .. }
+            | Self::StartOtlpReceiver { .. }
+            | Self::StopOtlpReceiver
+            | Self::ClearOtlpTraces
+            | Self::GetOtlpTracesReport
+            | Self::ExportOtlpTracesJson { .. }
+            | Self::InspectAuthHealth { .. }
             | Self::ListAppErrorLogs { .. }
             | Self::RecordAppErrorLog { .. }
             | Self::ClearAppErrorLogs { .. }
@@ -1762,6 +1802,16 @@ pub enum CoreEvent {
     AutoFixPatchReady(AutoFixPatchProposal),
     VClusterLineageReady(VClusterLineageReport),
     DesktopAlertTriggered(DesktopAlertPayload),
+
+    // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
+    OtlpTracesUpdated(TraceAnalyticsReport),
+    OtlpTracesExported {
+        output_path: String,
+        trace_count: usize,
+        span_count: usize,
+    },
+    DnsProbeReportReady(DnsProbeReport),
+    AuthHealthReportReady(KubeconfigAuthHealthReport),
 
     WarningToast(String),
     Error(AppError),
@@ -2353,6 +2403,21 @@ impl std::fmt::Debug for CoreEvent {
             }
             Self::DesktopAlertTriggered(v) => {
                 f.debug_tuple("DesktopAlertTriggered").field(v).finish()
+            }
+            Self::OtlpTracesUpdated(v) => f.debug_tuple("OtlpTracesUpdated").field(v).finish(),
+            Self::OtlpTracesExported {
+                output_path,
+                trace_count,
+                span_count,
+            } => f
+                .debug_struct("OtlpTracesExported")
+                .field("output_path", output_path)
+                .field("trace_count", trace_count)
+                .field("span_count", span_count)
+                .finish(),
+            Self::DnsProbeReportReady(v) => f.debug_tuple("DnsProbeReportReady").field(v).finish(),
+            Self::AuthHealthReportReady(v) => {
+                f.debug_tuple("AuthHealthReportReady").field(v).finish()
             }
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),

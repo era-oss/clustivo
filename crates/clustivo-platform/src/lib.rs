@@ -44,16 +44,16 @@ pub use notifications::{is_within_quiet_hours, send_desktop_notification};
 pub use os_utils::{
     ClipboardBackend, InMemoryClipboard, OsClipboardBackend, bump_clipboard_generation,
     copy_to_clipboard, copy_to_clipboard_with_auto_clear, copy_with_auto_clear_using,
-    current_clipboard_generation, fill_os_random, open_external_url, open_local_file_in_os,
-    validate_external_url, write_export_file_atomic,
+    current_clipboard_generation, fill_os_random, gunzip_bounded, open_external_url,
+    open_local_file_in_os, validate_external_url, write_export_file_atomic,
 };
 pub use paths::{
     CLUSTIVO_HOME_ENV, StandardPaths, enforce_private_file_permissions, ensure_private_dir,
     resolve_os_home_dir,
 };
 pub use process::{
-    command_no_window, detect_platform_profile, resolve_login_shell_path, split_kubeconfig_env,
-    split_kubeconfig_env_for_mode, std_command_no_window,
+    command_no_window, detect_platform_profile, find_binary_in_path, resolve_login_shell_path,
+    split_kubeconfig_env, split_kubeconfig_env_for_mode, std_command_no_window,
 };
 pub use slice_export::{validate_relative_slice_path, write_sliced_gitops_directory};
 pub use ssh_config::{

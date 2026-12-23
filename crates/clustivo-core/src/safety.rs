@@ -62,6 +62,7 @@ pub enum MutationAction {
     VeleroTriggerBackup,
     FlaggerCanaryAction { high_risk: bool },
     UploadContainerFile,
+    ActiveDnsDebugProbe,
 }
 
 impl MutationAction {
@@ -99,6 +100,7 @@ impl MutationAction {
             Self::VeleroTriggerBackup => "velero_trigger_backup",
             Self::FlaggerCanaryAction { .. } => "flagger_canary_action",
             Self::UploadContainerFile => "upload_container_file",
+            Self::ActiveDnsDebugProbe => "active_dns_debug_probe",
         }
     }
 
@@ -193,6 +195,7 @@ impl MutationAction {
                 ),
             }),
             CoreCommand::UploadContainerFile { .. } => Some(Self::UploadContainerFile),
+            CoreCommand::RunDnsProbeActive(_) => Some(Self::ActiveDnsDebugProbe),
             _ => None,
         }
     }
@@ -215,7 +218,8 @@ impl MutationAction {
             | Self::ResizePodInPlace
             | Self::UpdatePvcVolumeAttributesClass
             | Self::LocalVClusterAction
-            | Self::ArgoRolloutHighRisk => is_production,
+            | Self::ArgoRolloutHighRisk
+            | Self::ActiveDnsDebugProbe => is_production,
             Self::FlaggerCanaryAction { high_risk } => is_production && high_risk,
             Self::VeleroTriggerBackup | Self::UploadContainerFile => false,
             Self::ApplyYaml {
@@ -570,6 +574,13 @@ impl SafetyGuard {
         let Some(action) = MutationAction::from_command(cmd) else {
             return Ok(());
         };
+        if let CoreCommand::RunDnsProbeActive(spec) = cmd
+            && !spec.confirmed
+        {
+            return Err(AppError::validation(
+                "active in-cluster DNS debug probe requires explicit user confirmation",
+            ));
+        }
         if let CoreCommand::DeleteOrphanedResources {
             cluster_id, keys, ..
         } = cmd
@@ -620,6 +631,10 @@ impl SafetyGuard {
                 confirmation_name,
                 ..
             } => (Some(key.name.as_str()), confirmation_name.as_deref()),
+            CoreCommand::RunDnsProbeActive(spec) => (
+                Some(spec.target_host.as_str()),
+                spec.confirmation_name.as_deref(),
+            ),
             CoreCommand::DeleteOrphanedResources {
                 cluster_id,
                 confirmation_name,
