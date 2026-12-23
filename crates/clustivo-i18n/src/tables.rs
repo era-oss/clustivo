@@ -2312,6 +2312,46 @@ define_i18n_catalog! {
         "Conditions",
         "Trạng thái điều kiện"
     ),
+    InspectorConditionsAllHealthy => (
+        "inspector.conditions.all_healthy",
+        "All Healthy",
+        "Bình thường"
+    ),
+    InspectorConditionsActiveIssues => (
+        "inspector.conditions.active_issues",
+        "Active Issues",
+        "Đang xảy ra"
+    ),
+    InspectorConditionsHealthy => (
+        "inspector.conditions.healthy",
+        "Healthy",
+        "Ổn định"
+    ),
+    InspectorConditionsNotOccurring => (
+        "inspector.conditions.not_occurring",
+        "Not Occurring",
+        "Chưa xảy ra"
+    ),
+    InspectorConditionsStateActive => (
+        "inspector.conditions.state_active",
+        "Active",
+        "Đang xảy ra"
+    ),
+    InspectorConditionsStateFalse => (
+        "inspector.conditions.state_false",
+        "Not Met",
+        "Không đạt"
+    ),
+    InspectorConditionsStateUnknown => (
+        "inspector.conditions.state_unknown",
+        "Unknown",
+        "Không rõ"
+    ),
+    InspectorConditionsNoneActive => (
+        "inspector.conditions.none_active",
+        "No active pressure conditions",
+        "Không có cảnh báo áp lực tài nguyên"
+    ),
     InspectorContainers => (
         "inspector.containers",
         "Containers",

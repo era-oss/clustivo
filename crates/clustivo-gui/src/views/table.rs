@@ -900,36 +900,72 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         && let Some(found) = rows.iter().find(|r| &r.record.key.uid.0 == uid)
     {
         let rec = &found.record;
-        let cond_str = rec
+        let active_flags: Vec<&str> = rec
             .extra_columns
             .get("Conditions")
             .or_else(|| rec.extra_columns.get("conditions"))
-            .cloned()
-            .unwrap_or_else(|| rec.status_phase.clone());
-        let card = col()
+            .map(|s| {
+                s.split(',')
+                    .map(str::trim)
+                    .filter(|f| !f.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let node_status_colors = theme.status_colors(&rec.status_phase, rec.health);
+        let mut card = col()
             .key("node-condition-hover-card")
-            .w(280.0)
+            .w(292.0)
             .padding(10.0)
             .gap(6.0)
             .radius(8.0)
             .fill(k.c.layer_01)
             .border(1.0, k.c.border_strong)
             .child(
-                text(format!("Node {} Conditions", rec.key.name))
-                    .font(theme.ty_section)
-                    .color(k.c.text_base)
-                    .truncate()
+                row()
                     .w_full()
-                    .min_w(0.0),
-            )
-            .child(
-                text(cond_str)
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text(&rec.key.name)
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(status_pill(&rec.status_phase, node_status_colors, theme)),
+            );
+        if active_flags.is_empty() {
+            card = card.child(
+                text(tr(lang, "inspector.conditions.none_active"))
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
                     .w_full()
                     .min_w(0.0),
             );
+        } else {
+            let mut pills = row().w_full().min_w(0.0).gap(4.0).flex_wrap().shrink();
+            for flag in &active_flags {
+                pills = pills.child(status_pill(
+                    &format!("{flag} = True"),
+                    theme.k8s.failed,
+                    theme,
+                ));
+            }
+            card = card
+                .child(
+                    text(format!(
+                        "{} ({})",
+                        tr(lang, "inspector.conditions.active_issues"),
+                        active_flags.len()
+                    ))
+                    .font(k.ty.small)
+                    .color(theme.k8s.failed.fg),
+                )
+                .child(pills);
+        }
         layer.push(
             k.elevate(card, &k.elevation.overlay)
                 .pin(None, Some(124.0), Some(28.0), None),

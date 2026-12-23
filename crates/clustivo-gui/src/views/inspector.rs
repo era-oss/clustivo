@@ -2004,23 +2004,78 @@ fn render_overview_summary_list<S: GuiHost>(
     list.build(k)
 }
 
-/// Single-row wrapping Conditions Pill Strip extracted from `/status/conditions`.
-fn render_conditions_strip<S: GuiHost>(
-    ctx: &ViewRenderCtx<'_, S>,
-    raw_json: Option<&serde_json::Value>,
-) -> Option<El> {
-    let theme = ctx.theme;
-    let k = &theme.kit;
-    let lang = ctx.lang;
-    let conds = raw_json
-        .and_then(|v| v.pointer("/status/conditions"))
-        .and_then(serde_json::Value::as_array)?;
-    if conds.is_empty() {
-        return None;
-    }
+/// Semantic display bucket for a `/status/conditions` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionBucket {
+    /// Condition is actively failing or occurring (`inverted && True`, or `!inverted && False`).
+    ActiveIssue,
+    /// Condition status is `Unknown` or unrecognized (needs attention).
+    Unknown,
+    /// Positive condition is healthy (`!inverted && True`, e.g. `Ready=True`).
+    HealthyPositive,
+    /// Inverted condition is not occurring (`inverted && False`, e.g. `MemoryPressure=False`).
+    InactiveNegative,
+}
 
-    let mut pills = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
-    let mut rendered = 0usize;
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ParsedCondition {
+    ctype: String,
+    status: String,
+    reason: String,
+    message: String,
+    last_transition: String,
+    inverted: bool,
+    bucket: ConditionBucket,
+}
+
+/// Returns true for Kubernetes conditions where `status == "False"` is healthy
+/// and `status == "True"` signals an active fault or pressure condition.
+fn is_inverted_condition(ctype: &str) -> bool {
+    ctype.ends_with("Pressure")
+        || ctype.starts_with("Frequent")
+        || matches!(
+            ctype,
+            "ReplicaFailure"
+                | "NetworkUnavailable"
+                | "KernelDeadlock"
+                | "ReadonlyFilesystem"
+                | "CorruptDockerOverlay2"
+                | "DiskFull"
+                | "ContainerRuntimeUnhealthy"
+                | "Unschedulable"
+                | "Degraded"
+                | "Stalled"
+        )
+}
+
+fn classify_condition(ctype: &str, status: &str) -> (bool, ConditionBucket) {
+    let inverted = is_inverted_condition(ctype);
+    let bucket = if status.eq_ignore_ascii_case("True") {
+        if inverted {
+            ConditionBucket::ActiveIssue
+        } else {
+            ConditionBucket::HealthyPositive
+        }
+    } else if status.eq_ignore_ascii_case("False") {
+        if inverted {
+            ConditionBucket::InactiveNegative
+        } else {
+            ConditionBucket::ActiveIssue
+        }
+    } else {
+        ConditionBucket::Unknown
+    };
+    (inverted, bucket)
+}
+
+fn parse_status_conditions(raw_json: Option<&serde_json::Value>) -> Vec<ParsedCondition> {
+    let Some(conds) = raw_json
+        .and_then(|v| v.pointer("/status/conditions"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(conds.len());
     for c in conds {
         let Some(ctype) = c.get("type").and_then(serde_json::Value::as_str) else {
             continue;
@@ -2037,65 +2092,326 @@ fn render_conditions_strip<S: GuiHost>(
             .get("message")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-
-        // For Pressure / ReplicaFailure / NetworkUnavailable, "False" is healthy and "True" is bad.
-        let inverted = ctype.ends_with("Pressure")
-            || ctype == "ReplicaFailure"
-            || ctype == "NetworkUnavailable";
-        let is_good = if inverted {
-            status.eq_ignore_ascii_case("False")
-        } else {
-            status.eq_ignore_ascii_case("True")
-        };
-        let is_unknown = status.eq_ignore_ascii_case("Unknown");
-
-        let (label, colors) = if is_good {
-            (format!("{ctype} ✓"), theme.k8s.running)
-        } else if is_unknown {
-            let lbl = if reason.is_empty() {
-                format!("{ctype} ?")
-            } else {
-                format!("{ctype} ? {reason}")
-            };
-            (lbl, theme.k8s.pending)
-        } else {
-            let lbl = if reason.is_empty() {
-                format!("{ctype} ✕")
-            } else {
-                format!("{ctype} ✕ {reason}")
-            };
-            (lbl, theme.k8s.failed)
-        };
-
-        let tooltip = if !message.is_empty() {
-            format!("{ctype}={status} ({reason}): {message}")
-        } else if !reason.is_empty() {
-            format!("{ctype}={status} ({reason})")
-        } else {
-            format!("{ctype}={status}")
-        };
-        pills = pills.child(status_pill(&label, colors, theme).help(tooltip));
-        rendered += 1;
+        let last_transition = c
+            .get("lastTransitionTime")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let (inverted, bucket) = classify_condition(ctype, status);
+        out.push(ParsedCondition {
+            ctype: ctype.to_owned(),
+            status: status.to_owned(),
+            reason: reason.to_owned(),
+            message: message.to_owned(),
+            last_transition: last_transition.to_owned(),
+            inverted,
+            bucket,
+        });
     }
+    out
+}
 
-    if rendered == 0 {
+fn format_condition_tooltip(cond: &ParsedCondition) -> String {
+    let mut tip = if cond.reason.is_empty() {
+        format!("{} = {}", cond.ctype, cond.status)
+    } else {
+        format!("{} = {} ({})", cond.ctype, cond.status, cond.reason)
+    };
+    if !cond.message.is_empty() {
+        tip.push('\n');
+        tip.push_str(&cond.message);
+    }
+    if !cond.last_transition.is_empty() {
+        tip.push_str("\nLast transition: ");
+        tip.push_str(&cond.last_transition);
+    }
+    tip
+}
+
+/// Structured Conditions section separating active issues, unknown states,
+/// healthy positive conditions (`Ready = True`), and inactive negative conditions
+/// (`MemoryPressure = False`, `DiskPressure = False`, etc.).
+fn render_conditions_strip<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    raw_json: Option<&serde_json::Value>,
+) -> Option<El> {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let parsed = parse_status_conditions(raw_json);
+    if parsed.is_empty() {
         return None;
     }
 
-    Some(
-        col()
-            .key("inspector-conditions-strip")
+    let mut active_issues = Vec::new();
+    let mut unknown_conds = Vec::new();
+    let mut healthy_positive = Vec::new();
+    let mut inactive_negative = Vec::new();
+
+    for cond in parsed {
+        match cond.bucket {
+            ConditionBucket::ActiveIssue => active_issues.push(cond),
+            ConditionBucket::Unknown => unknown_conds.push(cond),
+            ConditionBucket::HealthyPositive => healthy_positive.push(cond),
+            ConditionBucket::InactiveNegative => inactive_negative.push(cond),
+        }
+    }
+
+    let active_count = active_issues.len();
+    let unknown_count = unknown_conds.len();
+    let issue_count = active_count + unknown_count;
+    let healthy_count = healthy_positive.len() + inactive_negative.len();
+    let total = issue_count + healthy_count;
+
+    // Header row: overline + immediate health summary badge
+    let mut header = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(tr(lang, "inspector.conditions"))
+                .font(theme.ty_overline)
+                .color(k.c.text_muted),
+        )
+        .child(spacer());
+
+    if issue_count == 0 {
+        header = header.child(status_pill(
+            &format!(
+                "{} ({total}/{total})",
+                tr(lang, "inspector.conditions.all_healthy")
+            ),
+            theme.k8s.running,
+            theme,
+        ));
+    } else {
+        let badge_colors = if active_count > 0 {
+            theme.k8s.failed
+        } else {
+            theme.k8s.pending
+        };
+        header = header.child(status_pill(
+            &format!(
+                "{} ({issue_count})",
+                tr(lang, "inspector.conditions.active_issues")
+            ),
+            badge_colors,
+            theme,
+        ));
+        if healthy_count > 0 {
+            header = header.child(chip_pill(&format!("{healthy_count}/{total}"), theme));
+        }
+    }
+
+    let mut section = col()
+        .key("inspector-conditions-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(h_divider(k.c.border_weak))
+        .child(header);
+
+    // 1. Active / Abnormal / Unknown conditions rendered as full-width alert rows with inline reason & message.
+    if issue_count > 0 {
+        let mut issues_col = col()
+            .key("inspector-conditions-active")
             .w_full()
             .min_w(0.0)
-            .gap(5.0)
-            .child(h_divider(k.c.border_weak))
+            .gap(5.0);
+        for cond in active_issues.into_iter().chain(unknown_conds) {
+            let (badge_label, colors) = match cond.bucket {
+                ConditionBucket::Unknown => (
+                    tr(lang, "inspector.conditions.state_unknown"),
+                    theme.k8s.pending,
+                ),
+                ConditionBucket::ActiveIssue if cond.inverted => (
+                    tr(lang, "inspector.conditions.state_active"),
+                    theme.k8s.failed,
+                ),
+                _ => (
+                    tr(lang, "inspector.conditions.state_false"),
+                    theme.k8s.failed,
+                ),
+            };
+            let mut top = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(badge_label, colors, theme))
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!("= {}", cond.status))
+                        .font(theme.ty_mono_num)
+                        .color(colors.fg),
+                );
+            if !cond.reason.is_empty() {
+                top = top.child(
+                    text(&cond.reason)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                );
+            }
+            let mut body = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .gap(3.0)
+                .child(top);
+            if !cond.message.is_empty() {
+                body = body.child(
+                    text(&cond.message)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            let issue_row = row()
+                .w_full()
+                .min_w(0.0)
+                .radius(6.0)
+                .fill(colors.bg)
+                .border(1.0, colors.border)
+                .child(el().w(3.0).radius(2.0).fill(colors.fg).a11y_hidden())
+                .child(body)
+                .help(format_condition_tooltip(&cond));
+            issues_col = issues_col.child(issue_row);
+        }
+        section = section.child(issues_col);
+    }
+
+    // 2. Healthy positive conditions (`Ready = True`, `PodScheduled = True`, etc.).
+    let show_group_labels = issue_count > 0 || !inactive_negative.is_empty();
+    if !healthy_positive.is_empty() {
+        let mut group = col()
+            .key("inspector-conditions-healthy")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0);
+        if show_group_labels {
+            group = group.child(
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "inspector.conditions.healthy"),
+                    healthy_positive.len()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        }
+        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+        for cond in &healthy_positive {
+            let chip = row()
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(5.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(theme.k8s.running.bg)
+                .border(1.0, theme.k8s.running.border)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(theme.k8s.running.fg)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small_medium)
+                        .color(theme.k8s.running.fg)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(&cond.status)
+                        .font(theme.ty_mono_num)
+                        .color(theme.k8s.running.fg)
+                        .opacity(0.8),
+                )
+                .help(format_condition_tooltip(cond));
+            chips = chips.child(chip);
+        }
+        section = section.child(group.child(chips));
+    }
+
+    // 3. Inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`, etc.)
+    //    rendered quietly in neutral style so they are never confused with active faults or `Ready ✓`.
+    if !inactive_negative.is_empty() {
+        let mut group = col()
+            .key("inspector-conditions-inactive")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
             .child(
-                text(tr(lang, "inspector.conditions"))
-                    .font(theme.ty_overline)
-                    .color(k.c.text_muted),
-            )
-            .child(pills),
-    )
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "inspector.conditions.not_occurring"),
+                    inactive_negative.len()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+        for cond in &inactive_negative {
+            let chip = row()
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(5.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .border(1.0, k.c.text_muted)
+                        .opacity(0.65)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(&cond.status)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .opacity(0.75),
+                )
+                .help(format_condition_tooltip(cond));
+            chips = chips.child(chip);
+        }
+        group = group.child(chips);
+        section = section.child(group);
+    }
+
+    Some(section)
 }
 
 struct PodContainerDetail {
@@ -7941,5 +8257,97 @@ mod tests {
         assert_eq!(details[1].role, "init");
         assert_eq!(details[2].name, "envoy");
         assert_eq!(details[2].role, "sidecar");
+    }
+
+    #[test]
+    fn node_conditions_separate_active_unknown_healthy_and_not_occurring() {
+        let raw = serde_json::json!({
+            "status": {
+                "conditions": [
+                    {
+                        "type": "MemoryPressure",
+                        "status": "True",
+                        "reason": "KubeletHasInsufficientMemory",
+                        "message": "kubelet has insufficient memory available",
+                        "lastTransitionTime": "2026-12-23T06:00:00Z"
+                    },
+                    {
+                        "type": "DiskPressure",
+                        "status": "False",
+                        "reason": "KubeletHasNoDiskPressure"
+                    },
+                    {
+                        "type": "PIDPressure",
+                        "status": "False"
+                    },
+                    {
+                        "type": "NetworkUnavailable",
+                        "status": "False"
+                    },
+                    {
+                        "type": "KernelDeadlock",
+                        "status": "False"
+                    },
+                    {
+                        "type": "FrequentKubeletRestart",
+                        "status": "Unknown"
+                    },
+                    {
+                        "type": "Ready",
+                        "status": "True",
+                        "reason": "KubeletReady"
+                    }
+                ]
+            }
+        });
+        let parsed = parse_status_conditions(Some(&raw));
+        let by_type = |name: &str| parsed.iter().find(|c| c.ctype == name).unwrap();
+
+        assert_eq!(
+            by_type("MemoryPressure").bucket,
+            ConditionBucket::ActiveIssue
+        );
+        assert!(by_type("MemoryPressure").inverted);
+        assert_eq!(
+            by_type("DiskPressure").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("PIDPressure").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("NetworkUnavailable").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("KernelDeadlock").bucket,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            by_type("FrequentKubeletRestart").bucket,
+            ConditionBucket::Unknown
+        );
+        assert_eq!(by_type("Ready").bucket, ConditionBucket::HealthyPositive);
+        assert!(!by_type("Ready").inverted);
+
+        let tip = format_condition_tooltip(by_type("MemoryPressure"));
+        assert!(tip.contains("MemoryPressure = True (KubeletHasInsufficientMemory)"));
+        assert!(tip.contains("kubelet has insufficient memory available"));
+        assert!(tip.contains("2026-12-23T06:00:00Z"));
+
+        // Positive condition with False and unrecognized status strings classify safely.
+        assert_eq!(
+            classify_condition("Ready", "False").1,
+            ConditionBucket::ActiveIssue
+        );
+        assert_eq!(
+            classify_condition("Ready", "Bogus").1,
+            ConditionBucket::Unknown
+        );
+        assert_eq!(
+            classify_condition("Initialized", "True").1,
+            ConditionBucket::HealthyPositive
+        );
     }
 }
