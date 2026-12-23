@@ -608,6 +608,21 @@ fn make_node(
     if gpu > 0 {
         extras.insert("GPU".to_owned(), format!("nvidia.com/gpu: {gpu}"));
     }
+    let disk_cap_gib: u64 = if cpu_alloc >= 16_000 || gpu > 0 {
+        200
+    } else if mem_alloc <= 8 * GIB {
+        80
+    } else {
+        100
+    };
+    let disk_alloc_gib = (disk_cap_gib * 92) / 100;
+    let pod_cap: u32 = if cpu_alloc >= 16_000 {
+        58
+    } else if gpu > 0 {
+        24
+    } else {
+        29
+    };
     ResourceRecord {
         key: key_for(cid, ResourceKindRef::node(), None, name, uid),
         resource_version: "1001".to_owned(),
@@ -634,9 +649,24 @@ fn make_node(
             "kind": "Node",
             "metadata": { "name": name, "uid": uid },
             "status": {
+                "nodeInfo": {
+                    "kubeletVersion": "v1.31.6-eks",
+                    "osImage": "Bottlerocket OS 1.32.0",
+                    "containerRuntimeVersion": "containerd://1.7.25",
+                    "kernelVersion": "6.1.119-129.201.amzn2023.x86_64"
+                },
+                "capacity": {
+                    "cpu": format!("{cpu_alloc}m"),
+                    "memory": format!("{}Mi", mem_alloc / MIB),
+                    "ephemeral-storage": format!("{disk_cap_gib}Gi"),
+                    "pods": pod_cap.to_string(),
+                    "nvidia.com/gpu": gpu.to_string()
+                },
                 "allocatable": {
                     "cpu": format!("{cpu_alloc}m"),
                     "memory": format!("{}Mi", mem_alloc / MIB),
+                    "ephemeral-storage": format!("{disk_alloc_gib}Gi"),
+                    "pods": pod_cap.to_string(),
                     "nvidia.com/gpu": gpu.to_string()
                 }
             }

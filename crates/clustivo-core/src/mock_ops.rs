@@ -1370,20 +1370,32 @@ impl MockCoreBackend {
         Ok(())
     }
 
-    pub(crate) async fn mock_fetch_kubelet_node_stats(
+    pub(crate) fn build_mock_kubelet_node_stats(
         &self,
         cluster_id: ClusterId,
         node_name: String,
-        events: &mpsc::Sender<CoreEvent>,
-    ) -> Result<(), AppError> {
+    ) -> KubeletNodeStats {
         let gib = 1024_u64 * 1024 * 1024;
-        let stats = KubeletNodeStats {
+        let (fs_used, fs_cap, img_used) = match node_name.as_str() {
+            "ip-10-0-12-41.ec2.internal" => (42 * gib, 100 * gib, 14 * gib),
+            "ip-10-0-18-92.ec2.internal" => (58 * gib, 100 * gib, 18 * gib),
+            "ip-10-0-25-17.ec2.internal" => (172 * gib, 200 * gib, 44 * gib),
+            "ip-10-0-44-88.ec2.internal" => (186 * gib, 200 * gib, 68 * gib),
+            "gke-staging-eu-pool-a1" => (31 * gib, 100 * gib, 11 * gib),
+            "gke-staging-eu-pool-b2" => (45 * gib, 100 * gib, 15 * gib),
+            "k3d-dev-server-0" => (24 * gib, 80 * gib, 8 * gib),
+            _ => (34 * gib, 100 * gib, 12 * gib),
+        };
+        let fs_avail = fs_cap.saturating_sub(fs_used);
+        KubeletNodeStats {
             cluster_id,
             node_name,
-            fs_used_bytes: 34 * gib,
-            fs_capacity_bytes: 100 * gib,
-            fs_available_bytes: 66 * gib,
-            image_fs_used_bytes: Some(12 * gib),
+            fs_used_bytes: fs_used,
+            fs_capacity_bytes: fs_cap,
+            fs_available_bytes: fs_avail,
+            image_fs_used_bytes: Some(img_used),
+            image_fs_capacity_bytes: Some(fs_cap),
+            image_fs_available_bytes: Some(fs_cap.saturating_sub(img_used)),
             cpu_cfs_throttled_percent: Some(4.5),
             psi_cpu_some_avg10: Some(0.18),
             psi_memory_some_avg10: Some(0.05),
@@ -1398,8 +1410,18 @@ impl MockCoreBackend {
                 inodes_used: Some(14_200),
                 inodes_total: Some(1_048_576),
             }],
+            stats_unavailable_reason: None,
             collected_at_epoch_ms: self.mock_now_ms(),
-        };
+        }
+    }
+
+    pub(crate) async fn mock_fetch_kubelet_node_stats(
+        &self,
+        cluster_id: ClusterId,
+        node_name: String,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let stats = self.build_mock_kubelet_node_stats(cluster_id, node_name);
         drop(events.send(CoreEvent::KubeletNodeStatsReady(stats)).await);
         Ok(())
     }

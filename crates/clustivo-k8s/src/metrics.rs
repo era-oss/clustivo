@@ -2316,6 +2316,17 @@ pub fn parse_kubelet_stats_summary(
     let image_fs_used_bytes = val
         .pointer("/node/runtime/imageFs/usedBytes")
         .and_then(Value::as_u64);
+    let image_fs_capacity_bytes = val
+        .pointer("/node/runtime/imageFs/capacityBytes")
+        .and_then(Value::as_u64);
+    let image_fs_available_bytes = val
+        .pointer("/node/runtime/imageFs/availableBytes")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            let cap = image_fs_capacity_bytes?;
+            let used = image_fs_used_bytes?;
+            Some(cap.saturating_sub(used))
+        });
 
     let psi_cpu_some_avg10 = val
         .pointer("/node/cpu/psi/some/avg10")
@@ -2392,11 +2403,14 @@ pub fn parse_kubelet_stats_summary(
         fs_capacity_bytes,
         fs_available_bytes,
         image_fs_used_bytes,
+        image_fs_capacity_bytes,
+        image_fs_available_bytes,
         cpu_cfs_throttled_percent: None,
         psi_cpu_some_avg10,
         psi_memory_some_avg10,
         psi_io_some_avg10,
         volumes,
+        stats_unavailable_reason: None,
         collected_at_epoch_ms: now_epoch_ms(),
     })
 }
@@ -2960,7 +2974,7 @@ mod tests {
             "node": {
                 "nodeName": "worker-1",
                 "fs": { "usedBytes": 1000, "capacityBytes": 4000, "availableBytes": 3000 },
-                "runtime": { "imageFs": { "usedBytes": 500 } }
+                "runtime": { "imageFs": { "usedBytes": 500, "capacityBytes": 4000 } }
             },
             "pods": [{
                 "podRef": { "name": "db-0", "namespace": "default" },
@@ -2979,7 +2993,11 @@ mod tests {
             parse_kubelet_stats_summary(&ClusterId::from("c1"), "worker-1", summary_json).unwrap();
         assert_eq!(stats.fs_used_bytes, 1000);
         assert_eq!(stats.fs_capacity_bytes, 4000);
+        assert_eq!(stats.fs_available_bytes, 3000);
         assert_eq!(stats.image_fs_used_bytes, Some(500));
+        assert_eq!(stats.image_fs_capacity_bytes, Some(4000));
+        assert_eq!(stats.image_fs_available_bytes, Some(3500));
+        assert_eq!(stats.stats_unavailable_reason, None);
         assert_eq!(stats.volumes.len(), 1);
         assert_eq!(stats.volumes[0].pvc_name, "pg-data");
         assert_eq!(stats.volumes[0].inodes_used, Some(42));

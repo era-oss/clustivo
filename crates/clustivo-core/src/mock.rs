@@ -2560,24 +2560,33 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::PollMetrics { cluster_id, .. } => {
-                let series = {
+                let (series, node_names) = {
                     let world = self
                         .world
                         .read()
                         .map_err(|_| AppError::internal("mock world lock poisoned"))?;
-                    world
-                        .clusters
-                        .get(&cluster_id)
-                        .map(|c| c.metrics.clone())
-                        .ok_or_else(|| {
-                            AppError::not_found(format!("unknown cluster `{cluster_id}`"))
-                        })?
+                    let cluster = world.clusters.get(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!("unknown cluster `{cluster_id}`"))
+                    })?;
+                    let nodes = cluster
+                        .resources
+                        .get(&ResourceKindRef::node().canonical_key())
+                        .map(|rows| rows.iter().map(|r| r.key.name.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    (cluster.metrics.clone(), nodes)
                 };
                 drop(
                     events
-                        .send(CoreEvent::MetricsUpdated { cluster_id, series })
+                        .send(CoreEvent::MetricsUpdated {
+                            cluster_id: cluster_id.clone(),
+                            series,
+                        })
                         .await,
                 );
+                for node_name in node_names {
+                    let stats = self.build_mock_kubelet_node_stats(cluster_id.clone(), node_name);
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(stats)));
+                }
                 Ok(())
             }
             CoreCommand::StoreNetworkProfileSecret { secret_ref, secret } => {

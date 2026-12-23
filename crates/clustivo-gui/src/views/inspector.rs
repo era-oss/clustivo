@@ -12,7 +12,7 @@ use clustivo_i18n::{format_bytes, format_millicores, tr};
 use clustivo_types::{
     CpuMillicores, HealthLevel, LocalDriftStatus, MemoryBytes, ObjectKey, OpenApiFieldDoc,
     PodTriageCause, PolicyReportResult, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, TlsCertInfo, TlsCertStatus, YamlTemplateCategory,
+    ResourceUid, TlsCertInfo, TlsCertStatus, YamlTemplateCategory, resolve_node_disk_summary,
 };
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
@@ -817,6 +817,17 @@ fn util_bar_color(frac: f32, theme: &crate::theme::ClustivoTheme) -> Color {
         theme.k8s.pending.fg
     } else {
         theme.kit.c.text_accent
+    }
+}
+
+/// Semantic disk utilization bar color (healthy <80%, warning 80–89%, critical >=90%).
+fn disk_util_bar_color(frac: f32, theme: &crate::theme::ClustivoTheme) -> Color {
+    if frac >= 0.90 {
+        theme.k8s.failed.fg
+    } else if frac >= 0.80 {
+        theme.k8s.pending.fg
+    } else {
+        theme.k8s.running.fg
     }
 }
 
@@ -2238,19 +2249,14 @@ fn render_hero_kpi_strip<S: GuiHost>(
             ));
         }
         "Node" => {
-            let kubelet = raw_json
-                .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
-                .and_then(serde_json::Value::as_str)
-                .or_else(|| record.and_then(|r| r.extra_columns.get("Version").map(String::as_str)))
-                .unwrap_or("—");
-            tiles.push(kpi_metric_tile(
-                "KUBELET",
-                kubelet,
-                None,
-                k.c.info.fg,
-                None,
-                theme,
-            ));
+            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+            let kubelet_stats = ctx
+                .gui
+                .clusters
+                .get(&key.cluster_id)
+                .and_then(|cs| cs.kubelet_stats.iter().find(|s| s.node_name == key.name));
+            let disk = resolve_node_disk_summary(node_json, kubelet_stats);
+
             if let Some(rec) = record {
                 if let Some(cpu_a) = rec.cpu_limit_m {
                     let cpu_bar = rec.cpu_usage_m.map(|u| {
@@ -2289,23 +2295,127 @@ fn render_hero_kpi_strip<S: GuiHost>(
                     ));
                 }
             }
-            let taint_cnt = extract_node_taints(raw_json).len();
-            tiles.push(kpi_metric_tile(
-                "TAINTS",
-                &taint_cnt.to_string(),
-                Some(if taint_cnt == 0 {
-                    "Schedulable"
-                } else {
-                    "Scheduling rules"
-                }),
-                if taint_cnt > 0 {
-                    theme.k8s.pending.fg
-                } else {
-                    k.c.text_base
+
+            // DISK KPI tile: live kubelet `used / total` + semantic bar, or graceful `N/A / total`.
+            let disk_tile = match &disk {
+                Some(d) => match (d.used_bytes, d.total_bytes, d.used_percent) {
+                    (Some(used), Some(total), Some(pct)) => {
+                        let frac = (pct / 100.0).clamp(0.0, 1.0);
+                        let col = disk_util_bar_color(frac, theme);
+                        let sub = match d.available_bytes {
+                            Some(avail) => {
+                                format!("{pct:.0}% used · {} free", format_bytes(lang, avail))
+                            }
+                            None => format!("{pct:.0}% used"),
+                        };
+                        kpi_metric_tile(
+                            "DISK",
+                            &format!(
+                                "{} / {}",
+                                format_bytes(lang, used),
+                                format_bytes(lang, total)
+                            ),
+                            Some(&sub),
+                            col,
+                            Some((frac, col)),
+                            theme,
+                        )
+                    }
+                    (_, Some(total), _) => {
+                        let basis = if d.ephemeral_allocatable_bytes.is_some() {
+                            "Used: N/A · ephemeral alloc"
+                        } else {
+                            "Used: N/A · ephemeral cap"
+                        };
+                        kpi_metric_tile(
+                            "DISK",
+                            &format!("N/A / {}", format_bytes(lang, total)),
+                            Some(basis),
+                            k.c.text_muted,
+                            None,
+                            theme,
+                        )
+                    }
+                    _ => kpi_metric_tile(
+                        "DISK",
+                        "N/A",
+                        Some("Used: N/A · stats unavailable"),
+                        k.c.text_muted,
+                        None,
+                        theme,
+                    ),
                 },
-                None,
-                theme,
-            ));
+                None => kpi_metric_tile(
+                    "DISK",
+                    "N/A",
+                    Some("Used: N/A"),
+                    k.c.text_muted,
+                    None,
+                    theme,
+                ),
+            };
+            tiles.push(disk_tile.key("inspector-node-disk-kpi"));
+
+            let taint_cnt = extract_node_taints(raw_json).len();
+            let pod_alloc = node_json
+                .and_then(|v| v.pointer("/status/allocatable/pods"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .filter(|&p| p > 0);
+            if let Some(pod_cap) = pod_alloc {
+                let pod_count = ctx
+                    .gui
+                    .clusters
+                    .get(&key.cluster_id)
+                    .and_then(|cs| {
+                        cs.resources_by_kind
+                            .get(&ResourceKindRef::pod().canonical_key())
+                    })
+                    .map(|pods| {
+                        pods.iter()
+                            .filter(|p| p.node_name.as_deref() == Some(key.name.as_str()))
+                            .count() as u64
+                    })
+                    .unwrap_or(0);
+                let frac = (pod_count as f32 / pod_cap as f32).clamp(0.0, 1.0);
+                let pod_col = util_bar_color(frac, theme);
+                let sub = if taint_cnt == 0 {
+                    format!("{:.0}% · Schedulable", frac * 100.0)
+                } else {
+                    format!("{:.0}% · {taint_cnt} taints", frac * 100.0)
+                };
+                tiles.push(kpi_metric_tile(
+                    "PODS",
+                    &format!("{pod_count} / {pod_cap}"),
+                    Some(&sub),
+                    pod_col,
+                    Some((frac, pod_col)),
+                    theme,
+                ));
+            } else {
+                let kubelet = node_json
+                    .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        record.and_then(|r| r.extra_columns.get("Version").map(String::as_str))
+                    })
+                    .unwrap_or("—");
+                let sub = if taint_cnt == 0 {
+                    "Schedulable".to_owned()
+                } else {
+                    format!("{taint_cnt} taints")
+                };
+                tiles.push(kpi_metric_tile(
+                    "KUBELET",
+                    kubelet,
+                    Some(&sub),
+                    k.c.info.fg,
+                    None,
+                    theme,
+                ));
+            }
         }
         "PersistentVolumeClaim" => {
             let cap = raw_json
@@ -3129,25 +3239,33 @@ fn render_overview_summary_list<S: GuiHost>(
             ));
         }
         "Node" => {
-            if let Some(os_img) = raw_json
+            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+            if let Some(kubelet) = node_json
+                .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| record.and_then(|r| r.extra_columns.get("Version").map(String::as_str)))
+            {
+                rows = rows.child(meta_kv_mono("Kubelet", kubelet, theme));
+            }
+            if let Some(os_img) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/osImage"))
                 .and_then(serde_json::Value::as_str)
             {
                 rows = rows.child(meta_kv_mono("OS", os_img, theme));
             }
-            if let Some(rt) = raw_json
+            if let Some(rt) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/containerRuntimeVersion"))
                 .and_then(serde_json::Value::as_str)
             {
                 rows = rows.child(meta_kv_mono("Runtime", rt, theme));
             }
-            if let Some(kern) = raw_json
+            if let Some(kern) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/kernelVersion"))
                 .and_then(serde_json::Value::as_str)
             {
                 rows = rows.child(meta_kv_mono("Kernel", kern, theme));
             }
-            let taints = extract_node_taints(raw_json);
+            let taints = extract_node_taints(node_json);
             if !taints.is_empty() {
                 let mut t_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
                 for t in taints.iter().take(6) {
@@ -5109,6 +5227,179 @@ fn render_primary_kind_section<S: GuiHost>(
                     ),
             ),
         );
+    }
+
+    if key.kind.kind == "Node" {
+        let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+        let kubelet_stats = gui
+            .clusters
+            .get(&key.cluster_id)
+            .and_then(|cs| cs.kubelet_stats.iter().find(|s| s.node_name == key.name));
+        let disk = resolve_node_disk_summary(node_json, kubelet_stats);
+        let refresh_node = key.name.clone();
+
+        let source_badge = if disk.as_ref().is_some_and(|d| d.from_kubelet_stats) {
+            status_pill("kubelet stats/summary", k.c.info, theme)
+        } else {
+            chip_pill("ephemeral-storage baseline", theme)
+        };
+
+        let mut card = inspector_section_card(theme)
+            .key("inspector-node-storage-card")
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text("DISK & STORAGE")
+                            .font(theme.ty_overline)
+                            .color(k.c.text_muted),
+                    )
+                    .child(source_badge)
+                    .child(spacer())
+                    .child(
+                        Button::new("Refresh")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::FetchKubeletNodeStats(refresh_node.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key("inspector-node-disk-refresh-btn"),
+                    ),
+            );
+
+        if let Some(d) = disk {
+            if let (Some(used), Some(total), Some(pct)) =
+                (d.used_bytes, d.total_bytes, d.used_percent)
+            {
+                let frac = (pct / 100.0).clamp(0.0, 1.0);
+                let bar_col = disk_util_bar_color(frac, theme);
+                card = card.child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(4.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .center_y()
+                                .child(
+                                    text("Root Filesystem (node.fs)")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                )
+                                .child(spacer())
+                                .child(
+                                    text(format!(
+                                        "{} / {} ({:.0}%)",
+                                        format_bytes(lang, used),
+                                        format_bytes(lang, total),
+                                        pct
+                                    ))
+                                    .font(theme.ty_mono_num)
+                                    .color(bar_col),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(k.c.layer_03)
+                                .child(
+                                    el().grow(frac.max(0.02))
+                                        .h_full()
+                                        .radius(3.0)
+                                        .fill(bar_col)
+                                        .a11y_hidden(),
+                                )
+                                .child(el().grow((1.0 - frac).max(0.0)).h_full().a11y_hidden()),
+                        ),
+                );
+                card = card.child(meta_kv_mono("Used", &format_bytes(lang, used), theme));
+                if let Some(avail) = d.available_bytes {
+                    card = card.child(meta_kv_mono("Available", &format_bytes(lang, avail), theme));
+                }
+                if let Some(fs_cap) = d.fs_capacity_bytes {
+                    card = card.child(meta_kv_mono(
+                        "Root FS Capacity",
+                        &format_bytes(lang, fs_cap),
+                        theme,
+                    ));
+                }
+            } else {
+                card = card.child(meta_kv_mono("Used", "N/A", theme));
+            }
+
+            if let Some(eph_cap) = d.ephemeral_capacity_bytes {
+                card = card.child(meta_kv_mono(
+                    "Ephemeral Cap",
+                    &format_bytes(lang, eph_cap),
+                    theme,
+                ));
+            }
+            if let Some(eph_alloc) = d.ephemeral_allocatable_bytes {
+                card = card.child(meta_kv_mono(
+                    "Ephemeral Alloc",
+                    &format_bytes(lang, eph_alloc),
+                    theme,
+                ));
+            }
+            if let Some(img_used) = d.image_fs_used_bytes {
+                let img_lbl = match d.image_fs_capacity_bytes {
+                    Some(img_cap) if img_cap > 0 => format!(
+                        "{} used / {}",
+                        format_bytes(lang, img_used),
+                        format_bytes(lang, img_cap)
+                    ),
+                    _ => format!("{} used", format_bytes(lang, img_used)),
+                };
+                card = card.child(meta_kv_mono("Image Filesystem", &img_lbl, theme));
+            }
+            if !d.from_kubelet_stats {
+                let note = match &d.stats_unavailable_reason {
+                    Some(reason) => format!(
+                        "Used: N/A — {reason}. Displaying Node status.ephemeral-storage baseline."
+                    ),
+                    None => "Used: N/A — kubelet stats/summary unavailable. Displaying Node status.ephemeral-storage baseline.".to_owned(),
+                };
+                card = card.child(
+                    text(note)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+        } else {
+            card = card.child(
+                text("Disk metrics unavailable for this Node.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+
+        return Some(card);
     }
 
     None

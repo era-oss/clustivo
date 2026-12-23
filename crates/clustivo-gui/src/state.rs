@@ -4458,6 +4458,29 @@ impl GuiState {
                         .cmp(&(b_used * a_alloc))
                         .then_with(|| a_used.cmp(&b_used))
                 }
+                "node_disk_bar" => {
+                    let disk_sort_key = |rec: &ResourceRecord| -> (u8, u64, u64, u64) {
+                        let stats = self.clusters.get(&rec.key.cluster_id).and_then(|cs| {
+                            cs.kubelet_stats
+                                .iter()
+                                .find(|s| s.node_name == rec.key.name)
+                        });
+                        match clustivo_types::resolve_node_disk_summary(
+                            rec.summary_json.as_ref(),
+                            stats,
+                        ) {
+                            Some(d) => match (d.used_percent, d.used_bytes, d.total_bytes) {
+                                (Some(pct), Some(used), Some(total)) => {
+                                    (2, (pct * 100.0).round() as u64, used, total)
+                                }
+                                (_, _, Some(total)) => (1, 0, 0, total),
+                                _ => (0, 0, 0, 0),
+                            },
+                            None => (0, 0, 0, 0),
+                        }
+                    };
+                    disk_sort_key(&a.record).cmp(&disk_sort_key(&b.record))
+                }
                 "age" => a
                     .record
                     .created_at_epoch_ms

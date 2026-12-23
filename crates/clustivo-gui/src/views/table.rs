@@ -10,11 +10,14 @@
 //! - RBAC-aware button gating + tooltips (`F-13.3`)
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{ObjectKey, ResourceRecord, WebhookKind, WebhookRiskLevel};
+use clustivo_types::{
+    ClusterId, KubeletNodeStats, ObjectKey, ResourceRecord, WebhookKind, WebhookRiskLevel,
+    resolve_node_disk_summary,
+};
 use rune::{Align, Cursor, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, SortDir, Table, TableColumn, TableStyle, TextInput,
@@ -1015,6 +1018,19 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .map(|cid| (cid.0.clone(), gui.cluster_display_name(cid)))
             .collect(),
     );
+    let node_kubelet_stats: Rc<HashMap<(ClusterId, String), KubeletNodeStats>> =
+        Rc::new(if kind_name == "Node" {
+            gui.clusters
+                .iter()
+                .flat_map(|(cid, cs)| {
+                    cs.kubelet_stats
+                        .iter()
+                        .map(|st| ((cid.clone(), st.node_name.clone()), st.clone()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        });
     let cell_tooltip_layer: Rc<std::cell::RefCell<Vec<El>>> =
         Rc::new(std::cell::RefCell::new(Vec::new()));
     let cell_tooltip_layer_for_cell = Rc::clone(&cell_tooltip_layer);
@@ -1296,6 +1312,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         TableColumn::new("node_mem_bar", "Mem Alloc")
                             .width(136.0)
                             .min(108.0)
+                            .sortable(),
+                    )
+                    .column(
+                        TableColumn::new("node_disk_bar", "Disk")
+                            .width(142.0)
+                            .min(112.0)
                             .sortable(),
                     );
             }
@@ -1679,6 +1701,35 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         None => Cell::text("N/A").muted(),
                     }
                 }
+                "node_disk_bar" => {
+                    let st =
+                        node_kubelet_stats.get(&(rec.key.cluster_id.clone(), rec.key.name.clone()));
+                    match resolve_node_disk_summary(rec.summary_json.as_ref(), st) {
+                        Some(disk) => {
+                            match (disk.used_bytes, disk.total_bytes, disk.used_percent) {
+                                (Some(used), Some(total), Some(pct)) => {
+                                    Cell::el(render_disk_usage_bar(
+                                        &format!(
+                                            "{}/{} ({:.0}%)",
+                                            format_bytes(lang, used),
+                                            format_bytes(lang, total),
+                                            pct
+                                        ),
+                                        pct,
+                                        &theme_cloned,
+                                    ))
+                                }
+                                (_, Some(total), _) => {
+                                    Cell::text(format!("N/A / {}", format_bytes(lang, total)))
+                                        .mono()
+                                        .muted()
+                                }
+                                _ => Cell::text("N/A").muted(),
+                            }
+                        }
+                        None => Cell::text("N/A").muted(),
+                    }
+                }
                 "jsonpath_val" => {
                     let matched = jp_result_rc
                         .as_ref()
@@ -1953,10 +2004,25 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
 /// Renders an inline Node allocatable bar colored amber at >=80% and red at >=95% (`F-04.4`).
 fn render_allocatable_bar(label: &str, pct: f32, theme: &ClustivoTheme) -> El {
+    render_inline_usage_bar(label, pct, 80.0, 95.0, theme)
+}
+
+/// Renders an inline Node disk bar colored amber at >=80% and red at >=90%.
+fn render_disk_usage_bar(label: &str, pct: f32, theme: &ClustivoTheme) -> El {
+    render_inline_usage_bar(label, pct, 80.0, 90.0, theme)
+}
+
+fn render_inline_usage_bar(
+    label: &str,
+    pct: f32,
+    warn_pct: f32,
+    crit_pct: f32,
+    theme: &ClustivoTheme,
+) -> El {
     let k = &theme.kit;
-    let fill_col = if pct >= 95.0 {
+    let fill_col = if pct >= crit_pct {
         theme.k8s.failed.fg
-    } else if pct >= 80.0 {
+    } else if pct >= warn_pct {
         theme.k8s.pending.fg
     } else {
         theme.k8s.running.fg
