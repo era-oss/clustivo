@@ -1448,6 +1448,10 @@ fn apply_action_local_inner(
                     .insert(crate::state_models::crd_domain_for_group(&kind.group));
             }
             gui.selected_key = None;
+            gui.clear_table_selection();
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.sync_active_tab();
             gui.bump_revision();
             let connected_ids = gui.connected_table_clusters();
@@ -1493,10 +1497,16 @@ fn apply_action_local_inner(
         }
         GuiAction::SetFilterQuery(q) => {
             gui.set_filter_query(q);
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::ClearFilter => {
             gui.set_filter_query(String::new());
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.widgets.filter_edit = rune::TextEdit::new("");
             enqueue_save_workspace_state(gui, &mut cmds);
         }
@@ -1507,6 +1517,9 @@ fn apply_action_local_inner(
         GuiAction::SetSort { column, dir } => {
             gui.sort_column = column;
             gui.sort_dir = dir;
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.bump_revision();
         }
         GuiAction::MoveSelection(delta) => {
@@ -1835,6 +1848,65 @@ fn apply_action_local_inner(
             tx.blur();
             gui.bump_revision();
             gui.maybe_flush_pending_update_modal();
+        }
+        GuiAction::ToggleTableRowSelection { key, shift, multi } => {
+            let visible_keys: Vec<_> = gui
+                .filtered_resources(now_epoch_ms())
+                .into_iter()
+                .map(|r| r.record.key)
+                .collect();
+            gui.toggle_table_row_selection(key, shift, multi, &visible_keys);
+        }
+        GuiAction::ToggleTableSelectAllVisible => {
+            let visible_keys: Vec<_> = gui
+                .filtered_resources(now_epoch_ms())
+                .into_iter()
+                .map(|r| r.record.key)
+                .collect();
+            gui.toggle_select_all_visible(&visible_keys);
+        }
+        GuiAction::ClearTableSelection => {
+            gui.clear_table_selection();
+            gui.bump_revision();
+        }
+        GuiAction::RequestBulkTableAction(action) => {
+            if let Err(msg) = gui.request_bulk_table_action(action) {
+                gui.status_message = msg;
+            }
+        }
+        GuiAction::SetBulkTableConfirmInput(val) => {
+            if let Some(modal) = &mut gui.bulk_table_modal {
+                modal.typed_input = val;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SubmitBulkTableModal => {
+            if let Ok(bulk_cmds) = gui.submit_bulk_table_modal() {
+                tx.blur();
+                for cmd in bulk_cmds {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+            }
+            gui.maybe_flush_pending_update_modal();
+        }
+        GuiAction::DismissBulkTableModal => {
+            gui.bulk_table_modal = None;
+            tx.blur();
+            gui.bump_revision();
+            gui.maybe_flush_pending_update_modal();
+        }
+        GuiAction::UpdateTableScrollOffset(y) => {
+            gui.update_table_scroll_offset(y);
+        }
+        GuiAction::JumpTableToTop => {
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
+            gui.bump_revision();
+        }
+        GuiAction::AckTablePendingScrollTop => {
+            gui.table_pending_scroll_top = false;
+            gui.table_scroll_y = 0.0;
         }
         GuiAction::ToggleBottomDock => {
             gui.bottom_dock_open = !gui.bottom_dock_open;
@@ -3118,6 +3190,10 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleSweepAllMode => {
             gui.sweep_all.active = !gui.sweep_all.active;
+            gui.clear_table_selection();
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.sync_active_tab();
             gui.bump_revision();
             if gui.sweep_all.active {

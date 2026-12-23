@@ -983,6 +983,54 @@ impl ConfirmModalState {
     }
 }
 
+/// Bulk operation kind for multi-selected resource table rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BulkTableActionKind {
+    Delete,
+    Restart,
+}
+
+impl BulkTableActionKind {
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Delete => "Delete",
+            Self::Restart => "Restart",
+        }
+    }
+}
+
+/// Explicit confirmation modal enforcing `SafetyGuard` gates for bulk table mutations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkTableModalState {
+    pub action: BulkTableActionKind,
+    pub keys: Vec<ObjectKey>,
+    pub kind_label: String,
+    pub is_production: bool,
+    pub requires_typed_confirmation: Option<String>,
+    pub typed_input: String,
+}
+
+impl BulkTableModalState {
+    #[must_use]
+    pub fn can_confirm(&self) -> bool {
+        match &self.requires_typed_confirmation {
+            Some(expected) => self.typed_input.trim() == expected.as_str(),
+            None => true,
+        }
+    }
+}
+
+/// Tracks per-resource completion & partial failure reporting for an in-flight bulk operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BulkMutationProgress {
+    pub action: BulkTableActionKind,
+    pub total: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
 /// Severity level for transient toast notifications.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GuiToastLevel {
@@ -1760,6 +1808,22 @@ pub enum GuiAction {
     SetConfirmInput(String),
     SubmitConfirmModal,
     DismissConfirmModal,
+
+    // Generic Table Multi-Select, Bulk Operations & Sticky-Top Scroll
+    ToggleTableRowSelection {
+        key: ObjectKey,
+        shift: bool,
+        multi: bool,
+    },
+    ToggleTableSelectAllVisible,
+    ClearTableSelection,
+    RequestBulkTableAction(BulkTableActionKind),
+    SetBulkTableConfirmInput(String),
+    SubmitBulkTableModal,
+    DismissBulkTableModal,
+    UpdateTableScrollOffset(f32),
+    JumpTableToTop,
+    AckTablePendingScrollTop,
 
     // Bottom Dock (Logs, Terminal, PortForwards, Audit)
     ToggleBottomDock,
@@ -2568,6 +2632,13 @@ pub struct GuiState {
     pub palette_query: String,
     pub palette_selected_idx: usize,
     pub confirm_modal: Option<ConfirmModalState>,
+    pub table_selected_keys: Vec<ObjectKey>,
+    pub table_selection_anchor_uid: Option<String>,
+    pub table_pinned_top: bool,
+    pub table_scroll_y: f32,
+    pub table_pending_scroll_top: bool,
+    pub bulk_table_modal: Option<BulkTableModalState>,
+    pub bulk_mutation_progress: Option<BulkMutationProgress>,
     pub shortcuts_help_open: bool,
     pub toasts: Vec<GuiToast>,
     pub next_toast_id: u64,
@@ -2874,6 +2945,13 @@ impl GuiState {
             palette_query: String::new(),
             palette_selected_idx: 0,
             confirm_modal: None,
+            table_selected_keys: Vec::new(),
+            table_selection_anchor_uid: None,
+            table_pinned_top: true,
+            table_scroll_y: 0.0,
+            table_pending_scroll_top: false,
+            bulk_table_modal: None,
+            bulk_mutation_progress: None,
             shortcuts_help_open: false,
             toasts: Vec::new(),
             next_toast_id: 1,
@@ -3208,6 +3286,7 @@ impl GuiState {
     #[must_use]
     pub fn has_other_modal_open(&self) -> bool {
         self.confirm_modal.is_some()
+            || self.bulk_table_modal.is_some()
             || self.palette_mode.is_some()
             || self.shortcuts_help_open
             || self.argo_sync_dialog_open
@@ -5435,6 +5514,10 @@ impl GuiState {
         if changed {
             self.confirm_modal = None;
             self.selected_key = None;
+            self.clear_table_selection();
+            self.table_pinned_top = true;
+            self.table_pending_scroll_top = true;
+            self.table_scroll_y = 0.0;
             self.orphan_selected_keys.clear();
             self.snapshot_active_diff_idx = None;
             self.argo_sync_dialog_open = false;
@@ -5443,6 +5526,292 @@ impl GuiState {
             self.hover_node_uid = None;
         }
         self.bump_revision();
+    }
+
+    /// Clears generic multi-selected rows, anchor, and any open bulk confirmation modal.
+    pub fn clear_table_selection(&mut self) {
+        self.table_selected_keys.clear();
+        self.table_selection_anchor_uid = None;
+        self.bulk_table_modal = None;
+    }
+
+    /// Returns `true` if `key` is currently checked in multi-select mode.
+    #[must_use]
+    pub fn is_table_key_selected(&self, key: &ObjectKey) -> bool {
+        self.table_selected_keys
+            .iter()
+            .any(|k| k.cluster_id == key.cluster_id && k.uid == key.uid)
+    }
+
+    /// Toggles selection for `key` with optional `Shift+Click` contiguous range selection
+    /// across `visible_keys` and `Cmd/Ctrl+Click` additive multi-toggle.
+    pub fn toggle_table_row_selection(
+        &mut self,
+        key: ObjectKey,
+        shift: bool,
+        _multi: bool,
+        visible_keys: &[ObjectKey],
+    ) {
+        if shift
+            && let Some(anchor_uid) = self.table_selection_anchor_uid.as_deref()
+            && let Some(anchor_idx) = visible_keys.iter().position(|k| k.uid.0 == anchor_uid)
+            && let Some(target_idx) = visible_keys
+                .iter()
+                .position(|k| k.cluster_id == key.cluster_id && k.uid == key.uid)
+        {
+            let (lo, hi) = if anchor_idx <= target_idx {
+                (anchor_idx, target_idx)
+            } else {
+                (target_idx, anchor_idx)
+            };
+            for k in &visible_keys[lo..=hi] {
+                if !self.is_table_key_selected(k) {
+                    self.table_selected_keys.push(k.clone());
+                }
+            }
+            self.table_selection_anchor_uid = Some(key.uid.0);
+            self.bump_revision();
+            return;
+        }
+
+        if let Some(pos) = self
+            .table_selected_keys
+            .iter()
+            .position(|k| k.cluster_id == key.cluster_id && k.uid == key.uid)
+        {
+            self.table_selected_keys.remove(pos);
+        } else {
+            self.table_selected_keys.push(key.clone());
+        }
+        self.table_selection_anchor_uid = Some(key.uid.0);
+        self.bump_revision();
+    }
+
+    /// Toggles select-all across currently filtered `visible_keys` (clears visible keys if all
+    /// visible rows are already selected; otherwise adds every missing visible key).
+    pub fn toggle_select_all_visible(&mut self, visible_keys: &[ObjectKey]) {
+        if visible_keys.is_empty() {
+            return;
+        }
+        let all_selected = visible_keys.iter().all(|k| self.is_table_key_selected(k));
+        if all_selected {
+            self.table_selected_keys.retain(|sel| {
+                !visible_keys
+                    .iter()
+                    .any(|v| v.cluster_id == sel.cluster_id && v.uid == sel.uid)
+            });
+            self.table_selection_anchor_uid = None;
+        } else {
+            for k in visible_keys {
+                if !self.is_table_key_selected(k) {
+                    self.table_selected_keys.push(k.clone());
+                }
+            }
+        }
+        self.bump_revision();
+    }
+
+    /// Updates sticky-top tracking from an observed vertical scroll offset (`y <= 4.0` re-pins).
+    pub fn update_table_scroll_offset(&mut self, scroll_y: f32) {
+        const TOP_EPSILON: f32 = 4.0;
+        let clamped = scroll_y.max(0.0);
+        let prev_pinned = self.table_pinned_top;
+        self.table_scroll_y = clamped;
+        self.table_pinned_top = clamped <= TOP_EPSILON;
+        if prev_pinned != self.table_pinned_top {
+            self.bump_revision();
+        }
+    }
+
+    /// Checks whether all currently selected items belong to restartable workload kinds.
+    #[must_use]
+    pub fn bulk_selection_all_restartable(&self) -> bool {
+        !self.table_selected_keys.is_empty()
+            && self.table_selected_keys.iter().all(|k| {
+                matches!(
+                    k.kind.kind.as_str(),
+                    "Deployment" | "StatefulSet" | "DaemonSet"
+                )
+            })
+    }
+
+    /// Checks Read-Only & RBAC gating for a bulk table action across all selected clusters.
+    #[must_use]
+    pub fn bulk_action_gate_reason(&self, _action: BulkTableActionKind) -> Option<&'static str> {
+        if self.table_selected_keys.is_empty() {
+            return Some("No rows selected");
+        }
+        for key in &self.table_selected_keys {
+            if let Some(reason) =
+                self.action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+            {
+                return Some(reason);
+            }
+        }
+        None
+    }
+
+    /// Opens the explicit `SafetyGuard` confirmation modal for a bulk Delete/Restart action.
+    pub fn request_bulk_table_action(&mut self, action: BulkTableActionKind) -> Result<(), String> {
+        if self.table_selected_keys.is_empty() {
+            return Err("No resources selected".to_owned());
+        }
+        if action == BulkTableActionKind::Restart && !self.bulk_selection_all_restartable() {
+            let msg =
+                "Bulk restart is available only for Deployments, StatefulSets, and DaemonSets"
+                    .to_owned();
+            self.push_toast(GuiToastLevel::Warn, "Bulk Action", msg.clone());
+            return Err(msg);
+        }
+        if let Some(reason) = self.bulk_action_gate_reason(action) {
+            let msg = format!("Blocked: {reason}");
+            self.push_toast(GuiToastLevel::Warn, "SafetyGuard", msg.clone());
+            return Err(msg);
+        }
+        let keys = self.table_selected_keys.clone();
+        let prod_cid = keys
+            .iter()
+            .find(|k| self.is_production(Some(&k.cluster_id)))
+            .map(|k| k.cluster_id.clone());
+        let is_production = prod_cid.is_some();
+        let requires_typed_confirmation = prod_cid.as_ref().map(|cid| {
+            let display = self.cluster_display_name(cid);
+            if display.trim().is_empty() {
+                cid.0.clone()
+            } else {
+                display
+            }
+        });
+        let kind_label = if keys.iter().all(|k| k.kind.kind == keys[0].kind.kind) {
+            keys[0].kind.plural.clone()
+        } else {
+            "resources".to_owned()
+        };
+        self.bulk_table_modal = Some(BulkTableModalState {
+            action,
+            keys,
+            kind_label,
+            is_production,
+            requires_typed_confirmation,
+            typed_input: String::new(),
+        });
+        #[cfg(feature = "rune-ui")]
+        {
+            self.widgets.bulk_confirm_input_edit = rune::TextEdit::new("");
+        }
+        self.bump_revision();
+        Ok(())
+    }
+
+    /// Validates and submits the open bulk confirmation modal, returning one `CoreCommand` per
+    /// target resource only after every item passes `SafetyGuard`.
+    pub fn submit_bulk_table_modal(&mut self) -> Result<Vec<CoreCommand>, String> {
+        let Some(modal) = self.bulk_table_modal.clone() else {
+            return Ok(Vec::new());
+        };
+        if !modal.can_confirm() {
+            return Err("Confirmation text does not match the production cluster name".to_owned());
+        }
+        let mut out_cmds = Vec::with_capacity(modal.keys.len());
+        for key in &modal.keys {
+            if self.is_read_only(Some(&key.cluster_id)) {
+                self.bulk_table_modal = None;
+                let msg = format!(
+                    "Blocked: Read-Only mode is active on `{}`",
+                    self.cluster_display_name(&key.cluster_id)
+                );
+                self.push_toast(GuiToastLevel::Warn, "SafetyGuard", msg.clone());
+                return Err(msg);
+            }
+            let is_prod = self.is_production(Some(&key.cluster_id));
+            let cmd = match modal.action {
+                BulkTableActionKind::Delete => CoreCommand::DeleteResource {
+                    key: key.clone(),
+                    force: false,
+                    confirmation_name: is_prod.then(|| key.name.clone()),
+                },
+                BulkTableActionKind::Restart => CoreCommand::RolloutRestart { key: key.clone() },
+            };
+            let is_break_glass_unlocked = self.active_break_glass_for(&key.cluster_id).is_some();
+            let aliases = self.accepted_cluster_name_aliases(&key.cluster_id);
+            let alias_refs: Vec<&str> = aliases.iter().map(String::as_str).collect();
+            if let Err(err) = SafetyGuard::check_command_with_unlock_flag_and_aliases(
+                &cmd,
+                &self.config,
+                is_break_glass_unlocked,
+                &alias_refs,
+            ) {
+                let msg = err.to_string();
+                self.push_toast(GuiToastLevel::Error, "SafetyGuard", msg.clone());
+                return Err(msg);
+            }
+            out_cmds.push(cmd);
+        }
+
+        for key in &modal.keys {
+            self.pending_mutation_audit
+                .push_back((key.cluster_id.clone(), key.name.clone()));
+            while self.pending_mutation_audit.len() > 64 {
+                self.pending_mutation_audit.pop_front();
+            }
+        }
+        self.bulk_mutation_progress = Some(BulkMutationProgress {
+            action: modal.action,
+            total: out_cmds.len(),
+            succeeded: 0,
+            failed: 0,
+            errors: Vec::new(),
+        });
+        self.clear_table_selection();
+        self.bump_revision();
+        Ok(out_cmds)
+    }
+
+    /// Records one completed/failed bulk mutation and emits a clear summary toast once all finish.
+    fn record_bulk_mutation_outcome(&mut self, success: bool, err_msg: Option<&str>) {
+        let Some(progress) = self.bulk_mutation_progress.as_mut() else {
+            return;
+        };
+        if success {
+            progress.succeeded = progress.succeeded.saturating_add(1);
+        } else {
+            progress.failed = progress.failed.saturating_add(1);
+            if let Some(msg) = err_msg
+                && progress.errors.len() < 3
+            {
+                progress.errors.push(msg.to_owned());
+            }
+        }
+        if progress.succeeded + progress.failed >= progress.total {
+            let Some(done) = self.bulk_mutation_progress.take() else {
+                return;
+            };
+            let action_lbl = done.action.label();
+            if done.failed == 0 {
+                self.push_toast(
+                    GuiToastLevel::Success,
+                    format!("Bulk {action_lbl}"),
+                    format!(
+                        "{action_lbl} succeeded for {}/{} resources",
+                        done.succeeded, done.total
+                    ),
+                );
+            } else {
+                let detail = if done.errors.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", done.errors.join("; "))
+                };
+                self.push_toast(
+                    GuiToastLevel::Warn,
+                    format!("Bulk {action_lbl} (partial)"),
+                    format!(
+                        "{} succeeded, {} failed out of {}{detail}",
+                        done.succeeded, done.failed, done.total
+                    ),
+                );
+            }
+        }
     }
 
     /// Toggles multi-cluster merged table membership for `cluster_id`.
@@ -5469,6 +5838,10 @@ impl GuiState {
         if self.namespace_scope != scope {
             self.previous_namespace_scope = self.namespace_scope.clone();
             self.namespace_scope = scope;
+            self.clear_table_selection();
+            self.table_pinned_top = true;
+            self.table_pending_scroll_top = true;
+            self.table_scroll_y = 0.0;
             self.bump_revision();
         }
     }
@@ -6259,6 +6632,18 @@ impl GuiState {
                 if kind.kind == "Pod" || kind.kind == "Node" {
                     Self::apply_metrics_to_cluster_resources(cs);
                 }
+                if self.active_view == ActiveView::Workloads
+                    && kind.canonical_key() == self.active_kind.canonical_key()
+                {
+                    if self.table_pinned_top {
+                        self.table_pending_scroll_top = true;
+                    }
+                    if !deletes.is_empty() && !self.table_selected_keys.is_empty() {
+                        self.table_selected_keys.retain(|sel| {
+                            sel.cluster_id != cluster_id || !deletes.contains(&sel.uid)
+                        });
+                    }
+                }
             }
             CoreEvent::ResourceFullLoaded {
                 key,
@@ -6421,7 +6806,11 @@ impl GuiState {
                     self.pending_apply_yaml_key = None;
                 }
                 self.record_audit(&cid, &action, &target, &summary, true);
-                self.push_toast(GuiToastLevel::Success, action, summary);
+                if self.bulk_mutation_progress.is_some() {
+                    self.record_bulk_mutation_outcome(true, None);
+                } else {
+                    self.push_toast(GuiToastLevel::Success, action, summary);
+                }
             }
             CoreEvent::LogChunkReceived(chunk) => {
                 self.apply_log_chunk(chunk);
@@ -7608,7 +7997,11 @@ impl GuiState {
                     self.push_app_error_log(synthetic);
                 }
                 self.status_message = err.to_string();
-                self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
+                if self.bulk_mutation_progress.is_some() {
+                    self.record_bulk_mutation_outcome(false, Some(&err.message));
+                } else {
+                    self.push_toast(GuiToastLevel::Error, format!("{:?}", err.kind), err.message);
+                }
             }
         }
         self.bump_revision();
