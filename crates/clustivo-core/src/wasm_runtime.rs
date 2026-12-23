@@ -19,6 +19,7 @@
 //! Modules that do **not** export `clustivo_run` return `Ok(None)` so declarative
 //! `"clustivo.abi.v1"` custom-section extensions (`F-23.10`) remain 100% compatible.
 
+use std::sync::LazyLock;
 use std::time::Instant;
 
 use clustivo_types::AppError;
@@ -81,6 +82,15 @@ struct WasmHostState {
     limits: StoreLimits,
 }
 
+fn shared_wasm_engine() -> &'static Engine {
+    static ENGINE: LazyLock<Engine> = LazyLock::new(|| {
+        let mut cfg = Config::default();
+        cfg.consume_fuel(true);
+        Engine::new(&cfg)
+    });
+    &ENGINE
+}
+
 /// Executes `wasm_bytes` inside a fuel-metered, WASI-less `wasmi` sandbox if the module exports
 /// `clustivo_run`. Returns `Ok(None)` when the module has no `clustivo_run` export (declarative
 /// `"clustivo.abi.v1"` custom-section modules).
@@ -89,11 +99,9 @@ pub fn execute_wasm_sandbox(
     opts: &WasmSandboxExecOptions,
 ) -> Result<Option<WasmSandboxOutcome>, AppError> {
     let started = Instant::now();
-    let mut cfg = Config::default();
-    cfg.consume_fuel(true);
-    let engine = Engine::new(&cfg);
+    let engine = shared_wasm_engine();
 
-    let module = Module::new(&engine, wasm_bytes)
+    let module = Module::new(engine, wasm_bytes)
         .map_err(|e| AppError::validation(format!("invalid WASM module bytecode: {e}")))?;
 
     // Fast path for declarative `"clustivo.abi.v1"` modules without executable entrypoint.
@@ -119,13 +127,13 @@ pub fn execute_wasm_sandbox(
         limits,
     };
 
-    let mut store = Store::new(&engine, host_state);
+    let mut store = Store::new(engine, host_state);
     store.limiter(|s| &mut s.limits);
     store
         .set_fuel(opts.max_fuel)
         .map_err(|e| AppError::internal(format!("failed setting WASM fuel budget: {e}")))?;
 
-    let mut linker: Linker<WasmHostState> = Linker::new(&engine);
+    let mut linker: Linker<WasmHostState> = Linker::new(engine);
     register_readonly_host_imports(&mut linker)?;
 
     // Rejects any unapproved import (such as WASI filesystem/net/env/process) automatically.

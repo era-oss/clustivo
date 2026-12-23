@@ -17,12 +17,13 @@
 //!     extensions (`F-23.10`).
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use clustivo_platform::updater::crypto::{
-    extract_binary_from_archive_file_to_path, sha256_hex_matches,
+    extract_binary_from_archive_file_to_path, sha256_hex, sha256_hex_matches,
 };
 use clustivo_platform::{
     StandardPaths, enforce_private_file_permissions, ensure_private_dir, save_config_atomic,
@@ -36,8 +37,8 @@ use serde_json::{Value, json};
 
 use crate::safety::SafetyGuard;
 use crate::wasm_abi::{
-    WasmCapability, discover_wasm_extension_summaries, load_trusted_wasm_pubkeys,
-    load_wasm_extension_dir, load_wasm_extension_dir_with_trusted_keys,
+    MAX_WASM_MODULE_BYTES, WasmCapability, discover_wasm_extension_summaries,
+    load_trusted_wasm_pubkeys, load_wasm_extension_dir, load_wasm_extension_dir_with_trusted_keys,
     parse_extension_manifest_toml,
 };
 use crate::wasm_runtime::{
@@ -437,12 +438,7 @@ pub fn dispatch_wasm_extension_readonly(
     let safe_input: Value = serde_json::from_str(&redacted_input_str).unwrap_or(redacted_input_val);
 
     let safe_input_json = serde_json::to_string(&safe_input)?;
-    let wasm_bytes = fs::read(&loaded.wasm_path).map_err(|e| {
-        AppError::storage(format!(
-            "failed reading verified WASM module `{}`: {e}",
-            loaded.wasm_path.display()
-        ))
-    })?;
+    let wasm_bytes = read_verified_wasm_bytes(&loaded.wasm_path, &loaded.sha256_hex)?;
     let sandbox_opts = WasmSandboxExecOptions {
         extension_id: ext_id.to_owned(),
         active_capability: requested_cap,
@@ -643,6 +639,54 @@ fn evaluate_abi_v1_descriptor(
     }
 }
 
+fn read_verified_wasm_bytes(path: &Path, expected_sha256: &str) -> Result<Vec<u8>, AppError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        AppError::storage(format!(
+            "failed inspecting verified WASM module `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(AppError::validation(format!(
+            "refusing non-regular or symlinked WASM module `{}`",
+            path.display()
+        )));
+    }
+    let file = fs::File::open(path).map_err(|e| {
+        AppError::storage(format!(
+            "failed opening verified WASM module `{}`: {e}",
+            path.display()
+        ))
+    })?;
+    let mut bytes = Vec::with_capacity(
+        usize::try_from(meta.len())
+            .unwrap_or(0)
+            .min(MAX_WASM_MODULE_BYTES),
+    );
+    file.take((MAX_WASM_MODULE_BYTES as u64) + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| {
+            AppError::storage(format!(
+                "failed reading verified WASM module `{}`: {e}",
+                path.display()
+            ))
+        })?;
+    if bytes.len() > MAX_WASM_MODULE_BYTES {
+        return Err(AppError::validation(format!(
+            "WASM module `{}` exceeds {MAX_WASM_MODULE_BYTES} byte limit",
+            path.display()
+        )));
+    }
+    let actual_sha = sha256_hex(&bytes);
+    if !sha256_hex_matches(&actual_sha, expected_sha256) {
+        return Err(AppError::validation(format!(
+            "WASM module `{}` changed during dispatch (SHA-256 mismatch)",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 fn escape_ptr(seg: &str) -> String {
     seg.replace('~', "~0").replace('/', "~1")
 }
@@ -783,5 +827,21 @@ capabilities = ["custom_column", "sanitizer_rule"]
         let remaining = remove_wasm_extension(&paths, &mut cfg, "acme.owner").unwrap();
         assert!(remaining.is_empty());
         assert!(cfg.enabled_wasm_extensions.is_empty());
+    }
+
+    #[test]
+    fn read_verified_wasm_bytes_rejects_tampered_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mod.wasm");
+        let original = encode_wasm_with_abi_v1_descriptor("{}");
+        let expected_sha = clustivo_platform::updater::crypto::sha256_hex(&original);
+        std::fs::write(&path, &original).unwrap();
+        assert_eq!(
+            super::read_verified_wasm_bytes(&path, &expected_sha).unwrap(),
+            original
+        );
+        std::fs::write(&path, b"\x00asm\x01\x00\x00\x00\x00").unwrap();
+        let err = super::read_verified_wasm_bytes(&path, &expected_sha).unwrap_err();
+        assert!(err.message.contains("SHA-256 mismatch"));
     }
 }
