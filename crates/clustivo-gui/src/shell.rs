@@ -2567,20 +2567,6 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             })
             .collect();
         if cat_kinds.is_empty() {
-            if cat == ResourceCategory::Networking {
-                sb = append_gateway_api_sidebar_section(
-                    sb,
-                    gui,
-                    &kinds,
-                    has_filter,
-                    &query_lower,
-                    &mut total_filter_matches,
-                    row_h,
-                    lang,
-                    theme,
-                    dispatch,
-                );
-            }
             continue;
         }
         if has_filter {
@@ -2722,83 +2708,27 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             section = section.action(dot);
         }
         sb = sb.section(section);
-
-        // Dedicated Gateway API section sits immediately below Networking.
-        if cat == ResourceCategory::Networking {
-            sb = append_gateway_api_sidebar_section(
-                sb,
-                gui,
-                &kinds,
-                has_filter,
-                &query_lower,
-                &mut total_filter_matches,
-                row_h,
-                lang,
-                theme,
-                dispatch,
-            );
-        }
-
-        // Auto-detected External Secrets module sits immediately below Config & Secrets (Lens 2026 §5.1).
-        if cat == ResourceCategory::Config && modules.external_secrets {
-            sb = append_external_secrets_sidebar_section(
-                sb,
-                gui,
-                has_filter,
-                &query_lower,
-                &mut total_filter_matches,
-                row_h,
-                lang,
-                theme,
-                dispatch,
-            );
-        }
     }
 
     // -------------------------------------------------------------------------
-    // Zone 2A: Auto-Detected Ecosystem Modules (Device Resources, Argo CD, Flux CD)
-    // Strictly hidden when the corresponding CRDs/GPUs are absent on the cluster!
+    // Zone 2A: Unified Auto-Detected Add-ons & Ecosystem Section
+    // Groups separately installed extensions (Argo CD, Flux CD, External Secrets,
+    // Gateway API, and Device Resources) with official CNCF/K8s logos.
+    // Strictly hidden when no add-on CRDs/APIs are present on the cluster!
     // -------------------------------------------------------------------------
-    if modules.dra_or_gpu {
-        sb = append_device_resources_sidebar_section(
-            sb,
-            gui,
-            has_filter,
-            &query_lower,
-            &mut total_filter_matches,
-            row_h,
-            lang,
-            theme,
-            dispatch,
-        );
-    }
-    if modules.show_argo_cd_section() {
-        sb = append_argocd_sidebar_section(
-            sb,
-            gui,
-            modules.argo_rollouts,
-            has_filter,
-            &query_lower,
-            &mut total_filter_matches,
-            row_h,
-            lang,
-            theme,
-            dispatch,
-        );
-    }
-    if modules.flux_cd {
-        sb = append_fluxcd_sidebar_section(
-            sb,
-            gui,
-            has_filter,
-            &query_lower,
-            &mut total_filter_matches,
-            row_h,
-            lang,
-            theme,
-            dispatch,
-        );
-    }
+    sb = append_addons_sidebar_section(
+        sb,
+        gui,
+        &kinds,
+        modules,
+        has_filter,
+        &query_lower,
+        &mut total_filter_matches,
+        row_h,
+        lang,
+        theme,
+        dispatch,
+    );
 
     // -------------------------------------------------------------------------
     // Zone 2B: Collapsible Custom Resources (CRDs) — preserves existing test keys!
@@ -3736,7 +3666,7 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         ActiveView::DeviceResources => &sidebar_icons::ICON_DRA,
         ActiveView::ArgoCd => &sidebar_icons::ICON_ARGOCD,
         ActiveView::FluxCd => &sidebar_icons::ICON_FLUXCD,
-        ActiveView::ExternalSecrets => &sidebar_icons::ICON_SECRET,
+        ActiveView::ExternalSecrets => &sidebar_icons::ICON_EXTERNAL_SECRETS,
     }
 }
 
@@ -4021,11 +3951,125 @@ fn crd_matches_search(rk: &ResourceKindRef, domain: &str, query_lower: &str) -> 
             .any(|s| s.to_ascii_lowercase().contains(query_lower))
 }
 
+struct AddonGroup {
+    element: El,
+    active: bool,
+    health: Option<HealthLevel>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn append_gateway_api_sidebar_section<S: GuiHost>(
+fn build_addon_group<S: GuiHost>(
+    sec_id: SidebarSectionId,
+    heading: &str,
+    logo: &'static Icon,
+    child_rows: Vec<El>,
+    active_in_group: bool,
+    expanded: bool,
+    health: Option<HealthLevel>,
+    row_h: f32,
+    theme: &ClustivoTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> AddonGroup {
+    let k = &theme.kit;
+    let count = child_rows.len();
+    let slug = sec_id.slug().to_owned();
+    let chevron = if expanded {
+        &sidebar_icons::ICON_EXPAND
+    } else {
+        &sidebar_icons::ICON_COLLAPSE
+    };
+    let mut header = row()
+        .key(format!("{}-header", sec_id.key()))
+        .role("button")
+        .label(heading.to_owned())
+        .description(format!("{count} items"))
+        .expanded(expanded)
+        .w_full()
+        .min_w(0.0)
+        .h(row_h.max(26.0))
+        .px(8.0)
+        .gap(6.0)
+        .center_y()
+        .radius(k.radius.md)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+        })
+        .child(
+            icon(logo, 16.0)
+                .color(if active_in_group || expanded {
+                    k.c.icon_base
+                } else {
+                    k.c.icon_muted
+                })
+                .shrink_by(0.0)
+                .a11y_hidden(),
+        )
+        .child(
+            text(heading.to_owned())
+                .font(k.ty.small_medium)
+                .color(if active_in_group || expanded {
+                    k.c.text_base
+                } else {
+                    k.c.text_muted
+                })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some(dot) = health_dot_el(health, theme) {
+        header = header.child(dot);
+    }
+    header = header.child(chip_pill(&count.to_string(), theme)).child(
+        icon(chevron, 11.0)
+            .color(k.c.icon_faint)
+            .shrink_by(0.0)
+            .a11y_hidden(),
+    );
+    if active_in_group && !expanded {
+        header = header.fill(k.c.bg_accent.alpha(0.14));
+    }
+
+    let mut group_col = col()
+        .key(sec_id.key())
+        .role("group")
+        .label(heading.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .gap(1.0)
+        .child(k.interactive(header));
+
+    if expanded && !child_rows.is_empty() {
+        let children_list = col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(1.0)
+            .children(child_rows);
+        group_col = group_col.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .pl(15.0)
+                .gap(6.0)
+                .child(el().w(1.0).h_full().fill(k.c.border_weak).a11y_hidden())
+                .child(children_list),
+        );
+    }
+
+    AddonGroup {
+        element: group_col,
+        active: active_in_group,
+        health,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_addons_sidebar_section<S: GuiHost>(
     mut sb: Sidebar,
     gui: &crate::state::GuiState,
     kinds: &[ResourceKindRef],
+    modules: clustivo_types::DetectedEcosystemModules,
     has_filter: bool,
     query_lower: &str,
     total_filter_matches: &mut usize,
@@ -4034,438 +4078,522 @@ fn append_gateway_api_sidebar_section<S: GuiHost>(
     theme: &ClustivoTheme,
     dispatch: fn(&mut S, &mut Tx, GuiAction),
 ) -> Sidebar {
-    let heading = tr(lang, "nav.gateway_api");
-    let heading_matches = has_filter && heading.to_ascii_lowercase().contains(query_lower);
-    let mut gw_kinds: Vec<&ResourceKindRef> = kinds
-        .iter()
-        .filter(|rk| is_gateway_api_group(&rk.group))
-        .filter(|rk| {
-            !has_filter
-                || heading_matches
-                || kind_matches_filter(rk, localized_kind_nav_label(lang, rk), query_lower)
-        })
-        .collect();
-    if gw_kinds.is_empty() {
-        return sb;
-    }
-    if has_filter {
-        *total_filter_matches += gw_kinds.len();
-    }
-    gw_kinds.sort_by(|a, b| {
-        gateway_api_sort_rank(&a.kind)
-            .cmp(&gateway_api_sort_rank(&b.kind))
-            .then_with(|| a.kind.cmp(&b.kind))
-    });
+    let outer_heading = tr(lang, "sidebar.addons_section");
+    let outer_heading_matches = has_filter
+        && (outer_heading.to_ascii_lowercase().contains(query_lower)
+            || "add-on".contains(query_lower)
+            || "addon".contains(query_lower)
+            || "ecosystem".contains(query_lower)
+            || "extension".contains(query_lower));
+    let sub_has_filter = has_filter && !outer_heading_matches;
 
-    let sec_id = SidebarSectionId::K8sGatewayApi;
-    let active_in_gw = gui.active_view == ActiveView::Workloads
-        && !gui.sweep_all.active
-        && gw_kinds
+    let mut groups: Vec<AddonGroup> = Vec::new();
+
+    // 1. Argo CD (official CNCF logo)
+    if modules.show_argo_cd_section() {
+        use crate::state::ArgoCdSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon, bool)] = &[
+            (
+                Tab::Dashboard,
+                "argo.tab_dashboard",
+                "dashboard",
+                &sidebar_icons::ICON_PULSE,
+                true,
+            ),
+            (
+                Tab::Applications,
+                "argo.tab_applications",
+                "applications",
+                &sidebar_icons::ICON_DEPLOY,
+                true,
+            ),
+            (
+                Tab::AppSets,
+                "argo.tab_app_sets",
+                "app-sets",
+                &sidebar_icons::ICON_FLEET,
+                true,
+            ),
+            (
+                Tab::Projects,
+                "argo.tab_projects",
+                "projects",
+                &sidebar_icons::ICON_NAMESPACE,
+                true,
+            ),
+            (
+                Tab::Rollouts,
+                "argo.tab_rollouts",
+                "rollouts",
+                &sidebar_icons::ICON_OBSERVE,
+                modules.argo_rollouts,
+            ),
+            (
+                Tab::Settings,
+                "argo.tab_settings",
+                "settings",
+                &sidebar_icons::ICON_SETTINGS,
+                true,
+            ),
+        ];
+        let heading = tr(lang, "nav.argocd");
+        let matched: Vec<_> = items
             .iter()
-            .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
-    let expanded = has_filter || active_in_gw || gui.sidebar_section_expanded(sec_id);
-
-    let mut worst_health: Option<HealthLevel> = None;
-    let mut rows = Vec::with_capacity(gw_kinds.len());
-    for rk in &gw_kinds {
-        worst_health = merge_health_level(worst_health, kind_health_level(gui, rk));
-        let count = gui.count_for_kind(rk);
-        let active = gui.active_view == ActiveView::Workloads
-            && !gui.sweep_all.active
-            && gui.active_kind.canonical_key() == rk.canonical_key();
-        let rk_cloned = (*rk).clone();
-        let badge = (count > 0).then(|| count.to_string());
-        let pin_id = format!("kind:{}", rk.canonical_key());
-        let pinned = gui.is_sidebar_item_pinned(&pin_id);
-        rows.push(sidebar_icon_row(
-            &format!("nav-kind-{}-{}", rk.group, rk.plural),
-            localized_kind_nav_label(lang, rk),
-            icon_for_kind(rk),
-            badge,
-            kind_health_level(gui, rk),
-            active,
-            Some(pin_id),
-            pinned,
-            row_h,
-            lang,
-            theme,
-            move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SelectResourceKind(rk_cloned.clone()));
-            },
-            dispatch,
-        ));
-    }
-
-    let slug = sec_id.slug().to_owned();
-    let mut section = SidebarSection::new(heading.to_uppercase())
-        .key(sec_id.key())
-        .collapsed(!expanded)
-        .count(rows.len())
-        .on_toggle(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
-        })
-        .rows(rows);
-    if let Some(dot) = health_dot_el(worst_health, theme) {
-        section = section.action(dot);
-    }
-    sb = sb.section(section);
-    sb
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_device_resources_sidebar_section<S: GuiHost>(
-    mut sb: Sidebar,
-    gui: &crate::state::GuiState,
-    has_filter: bool,
-    query_lower: &str,
-    total_filter_matches: &mut usize,
-    row_h: f32,
-    lang: Language,
-    theme: &ClustivoTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> Sidebar {
-    use crate::state::DeviceResourcesSubTab as Tab;
-    let items: &[(Tab, &str, &str)] = &[
-        (Tab::Overview, "dra.tab_overview", "overview"),
-        (Tab::Claims, "dra.tab_claims", "claims"),
-        (Tab::Templates, "dra.tab_templates", "templates"),
-        (Tab::Classes, "dra.tab_classes", "classes"),
-        (Tab::Slices, "dra.tab_slices", "slices"),
-    ];
-    let heading = tr(lang, "nav.device_resources");
-    let matched: Vec<_> = items
-        .iter()
-        .copied()
-        .filter(|(_, key, slug)| {
-            !has_filter
-                || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                || heading.to_ascii_lowercase().contains(query_lower)
-                || "dra".contains(query_lower)
-                || "gpu".contains(query_lower)
-                || slug.contains(query_lower)
-        })
-        .collect();
-    if matched.is_empty() {
-        return sb;
-    }
-    if has_filter {
-        *total_filter_matches += matched.len();
-    }
-    let sec_id = SidebarSectionId::EcoDeviceResources;
-    let expanded = has_filter
-        || gui.active_view == ActiveView::DeviceResources
-        || gui.sidebar_section_expanded(sec_id);
-    let rows: Vec<El> = matched
-        .into_iter()
-        .map(|(tab, key, slug)| {
-            let active = gui.active_view == ActiveView::DeviceResources
-                && gui.device_resources_sub_tab == tab;
-            sidebar_icon_row(
-                &format!("nav-eco-dra-{slug}"),
-                tr(lang, key),
-                &sidebar_icons::ICON_DRA,
-                None,
-                None,
-                active,
-                None,
-                false,
+            .copied()
+            .filter(|(_, key, slug, _, visible)| {
+                *visible
+                    && (!sub_has_filter
+                        || tr(lang, key).to_ascii_lowercase().contains(query_lower)
+                        || heading.to_ascii_lowercase().contains(query_lower)
+                        || "argo".contains(query_lower)
+                        || slug.contains(query_lower))
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoArgoCd;
+            let active_in_group = gui.active_view == ActiveView::ArgoCd;
+            let expanded =
+                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic, _)| {
+                    let active = active_in_group && gui.argocd_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-argocd-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetArgoCdSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ArgoCd));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_ARGOCD,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::ArgoCd),
                 row_h,
-                lang,
                 theme,
-                move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetDeviceResourcesSubTab(tab));
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::DeviceResources));
-                },
                 dispatch,
-            )
-        })
-        .collect();
-    let slug = sec_id.slug().to_owned();
-    let mut section = SidebarSection::new(heading.to_uppercase())
-        .key(sec_id.key())
-        .collapsed(!expanded)
-        .count(rows.len())
-        .on_toggle(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
-        })
-        .rows(rows);
-    if let Some(dot) = health_dot_el(view_health_level(gui, ActiveView::DeviceResources), theme) {
-        section = section.action(dot);
+            ));
+        }
     }
-    sb = sb.section(section);
-    sb
-}
 
-#[allow(clippy::too_many_arguments)]
-fn append_argocd_sidebar_section<S: GuiHost>(
-    mut sb: Sidebar,
-    gui: &crate::state::GuiState,
-    rollouts_installed: bool,
-    has_filter: bool,
-    query_lower: &str,
-    total_filter_matches: &mut usize,
-    row_h: f32,
-    lang: Language,
-    theme: &ClustivoTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> Sidebar {
-    use crate::state::ArgoCdSubTab as Tab;
-    let items: &[(Tab, &str, &str, bool)] = &[
-        (Tab::Dashboard, "argo.tab_dashboard", "dashboard", true),
-        (
-            Tab::Applications,
-            "argo.tab_applications",
-            "applications",
-            true,
-        ),
-        (Tab::AppSets, "argo.tab_app_sets", "app-sets", true),
-        (Tab::Projects, "argo.tab_projects", "projects", true),
-        (
-            Tab::Rollouts,
-            "argo.tab_rollouts",
-            "rollouts",
-            rollouts_installed,
-        ),
-        (Tab::Settings, "argo.tab_settings", "settings", true),
-    ];
-    let heading = tr(lang, "nav.argocd");
-    let matched: Vec<_> = items
-        .iter()
-        .copied()
-        .filter(|(_, key, slug, visible)| {
-            *visible
-                && (!has_filter
+    // 2. Flux CD (official CNCF logo)
+    if modules.flux_cd {
+        use crate::state::FluxCdSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon)] = &[
+            (
+                Tab::Dashboard,
+                "flux.tab_dashboard",
+                "dashboard",
+                &sidebar_icons::ICON_PULSE,
+            ),
+            (
+                Tab::HelmReleases,
+                "flux.tab_helm_releases",
+                "helm-releases",
+                &sidebar_icons::ICON_HELM,
+            ),
+            (
+                Tab::Kustomizations,
+                "flux.tab_kustomizations",
+                "kustomizations",
+                &sidebar_icons::ICON_CONFIG,
+            ),
+            (
+                Tab::Notifications,
+                "flux.tab_notifications",
+                "notifications",
+                &sidebar_icons::ICON_EVENTS,
+            ),
+            (
+                Tab::Sources,
+                "flux.tab_sources",
+                "sources",
+                &sidebar_icons::ICON_GLOBE,
+            ),
+        ];
+        let heading = tr(lang, "nav.fluxcd");
+        let matched: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, key, slug, _)| {
+                !sub_has_filter
                     || tr(lang, key).to_ascii_lowercase().contains(query_lower)
                     || heading.to_ascii_lowercase().contains(query_lower)
-                    || "argo".contains(query_lower)
-                    || slug.contains(query_lower))
-        })
-        .collect();
-    if matched.is_empty() {
-        return sb;
-    }
-    if has_filter {
-        *total_filter_matches += matched.len();
-    }
-    let sec_id = SidebarSectionId::EcoArgoCd;
-    let expanded =
-        has_filter || gui.active_view == ActiveView::ArgoCd || gui.sidebar_section_expanded(sec_id);
-    let rows: Vec<El> = matched
-        .into_iter()
-        .map(|(tab, key, slug, _)| {
-            let active = gui.active_view == ActiveView::ArgoCd && gui.argocd_sub_tab == tab;
-            sidebar_icon_row(
-                &format!("nav-eco-argocd-{slug}"),
-                tr(lang, key),
-                &sidebar_icons::ICON_ARGOCD,
-                None,
-                None,
-                active,
-                None,
-                false,
-                row_h,
-                lang,
-                theme,
-                move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetArgoCdSubTab(tab));
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ArgoCd));
-                },
-                dispatch,
-            )
-        })
-        .collect();
-    let slug = sec_id.slug().to_owned();
-    let mut section = SidebarSection::new(heading.to_uppercase())
-        .key(sec_id.key())
-        .collapsed(!expanded)
-        .count(rows.len())
-        .on_toggle(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
-        })
-        .rows(rows);
-    if let Some(dot) = health_dot_el(view_health_level(gui, ActiveView::ArgoCd), theme) {
-        section = section.action(dot);
-    }
-    sb = sb.section(section);
-    sb
-}
-
-#[allow(clippy::too_many_arguments)]
-fn append_fluxcd_sidebar_section<S: GuiHost>(
-    mut sb: Sidebar,
-    gui: &crate::state::GuiState,
-    has_filter: bool,
-    query_lower: &str,
-    total_filter_matches: &mut usize,
-    row_h: f32,
-    lang: Language,
-    theme: &ClustivoTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> Sidebar {
-    use crate::state::FluxCdSubTab as Tab;
-    let items: &[(Tab, &str, &str)] = &[
-        (Tab::Dashboard, "flux.tab_dashboard", "dashboard"),
-        (Tab::HelmReleases, "flux.tab_helm_releases", "helm-releases"),
-        (
-            Tab::Kustomizations,
-            "flux.tab_kustomizations",
-            "kustomizations",
-        ),
-        (
-            Tab::Notifications,
-            "flux.tab_notifications",
-            "notifications",
-        ),
-        (Tab::Sources, "flux.tab_sources", "sources"),
-    ];
-    let heading = tr(lang, "nav.fluxcd");
-    let matched: Vec<_> = items
-        .iter()
-        .copied()
-        .filter(|(_, key, slug)| {
-            !has_filter
-                || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                || heading.to_ascii_lowercase().contains(query_lower)
-                || "flux".contains(query_lower)
-                || slug.contains(query_lower)
-        })
-        .collect();
-    if matched.is_empty() {
-        return sb;
-    }
-    if has_filter {
-        *total_filter_matches += matched.len();
-    }
-    let sec_id = SidebarSectionId::EcoFluxCd;
-    let expanded =
-        has_filter || gui.active_view == ActiveView::FluxCd || gui.sidebar_section_expanded(sec_id);
-    let rows: Vec<El> = matched
-        .into_iter()
-        .map(|(tab, key, slug)| {
-            let active = gui.active_view == ActiveView::FluxCd && gui.fluxcd_sub_tab == tab;
-            sidebar_icon_row(
-                &format!("nav-eco-fluxcd-{slug}"),
-                tr(lang, key),
+                    || "flux".contains(query_lower)
+                    || slug.contains(query_lower)
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoFluxCd;
+            let active_in_group = gui.active_view == ActiveView::FluxCd;
+            let expanded =
+                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic)| {
+                    let active = active_in_group && gui.fluxcd_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-fluxcd-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetFluxCdSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::FluxCd));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
                 &sidebar_icons::ICON_FLUXCD,
-                None,
-                None,
-                active,
-                None,
-                false,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::FluxCd),
                 row_h,
-                lang,
                 theme,
-                move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetFluxCdSubTab(tab));
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::FluxCd));
-                },
                 dispatch,
-            )
-        })
-        .collect();
-    let slug = sec_id.slug().to_owned();
-    let mut section = SidebarSection::new(heading.to_uppercase())
-        .key(sec_id.key())
-        .collapsed(!expanded)
-        .count(rows.len())
-        .on_toggle(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
-        })
-        .rows(rows);
-    if let Some(dot) = health_dot_el(view_health_level(gui, ActiveView::FluxCd), theme) {
-        section = section.action(dot);
+            ));
+        }
     }
-    sb = sb.section(section);
-    sb
-}
 
-#[allow(clippy::too_many_arguments)]
-fn append_external_secrets_sidebar_section<S: GuiHost>(
-    mut sb: Sidebar,
-    gui: &crate::state::GuiState,
-    has_filter: bool,
-    query_lower: &str,
-    total_filter_matches: &mut usize,
-    row_h: f32,
-    lang: Language,
-    theme: &ClustivoTheme,
-    dispatch: fn(&mut S, &mut Tx, GuiAction),
-) -> Sidebar {
-    use crate::state::ExternalSecretsSubTab as Tab;
-    let items: &[(Tab, &str, &str)] = &[
-        (Tab::Dashboard, "eso.tab_dashboard", "dashboard"),
-        (
-            Tab::ExternalSecrets,
-            "eso.tab_external_secrets",
-            "external-secrets",
-        ),
-        (Tab::SecretStores, "eso.tab_secret_stores", "secret-stores"),
-        (
-            Tab::ClusterExternalSecrets,
-            "eso.tab_cluster_external_secrets",
-            "cluster-external-secrets",
-        ),
-        (Tab::PushSecrets, "eso.tab_push_secrets", "push-secrets"),
-        (Tab::Generators, "eso.tab_generators", "generators"),
-    ];
-    let heading = tr(lang, "nav.external_secrets");
-    let matched: Vec<_> = items
-        .iter()
-        .copied()
-        .filter(|(_, key, slug)| {
-            !has_filter
-                || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                || heading.to_ascii_lowercase().contains(query_lower)
-                || "eso".contains(query_lower)
-                || "external".contains(query_lower)
-                || slug.contains(query_lower)
-        })
-        .collect();
-    if matched.is_empty() {
+    // 3. External Secrets (official CNCF logo)
+    if modules.external_secrets {
+        use crate::state::ExternalSecretsSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon)] = &[
+            (
+                Tab::Dashboard,
+                "eso.tab_dashboard",
+                "dashboard",
+                &sidebar_icons::ICON_PULSE,
+            ),
+            (
+                Tab::ExternalSecrets,
+                "eso.tab_external_secrets",
+                "external-secrets",
+                &sidebar_icons::ICON_SECRET,
+            ),
+            (
+                Tab::SecretStores,
+                "eso.tab_secret_stores",
+                "secret-stores",
+                &sidebar_icons::ICON_STORAGE,
+            ),
+            (
+                Tab::ClusterExternalSecrets,
+                "eso.tab_cluster_external_secrets",
+                "cluster-external-secrets",
+                &sidebar_icons::ICON_GLOBE,
+            ),
+            (
+                Tab::PushSecrets,
+                "eso.tab_push_secrets",
+                "push-secrets",
+                &sidebar_icons::ICON_INGRESS,
+            ),
+            (
+                Tab::Generators,
+                "eso.tab_generators",
+                "generators",
+                &sidebar_icons::ICON_AI,
+            ),
+        ];
+        let heading = tr(lang, "nav.external_secrets");
+        let matched: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, key, slug, _)| {
+                !sub_has_filter
+                    || tr(lang, key).to_ascii_lowercase().contains(query_lower)
+                    || heading.to_ascii_lowercase().contains(query_lower)
+                    || "eso".contains(query_lower)
+                    || "external".contains(query_lower)
+                    || slug.contains(query_lower)
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoExternalSecrets;
+            let active_in_group = gui.active_view == ActiveView::ExternalSecrets;
+            let expanded =
+                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic)| {
+                    let active = active_in_group && gui.external_secrets_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-eso-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetExternalSecretsSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ExternalSecrets));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_EXTERNAL_SECRETS,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::ExternalSecrets),
+                row_h,
+                theme,
+                dispatch,
+            ));
+        }
+    }
+
+    // 4. Gateway API (official Kubernetes emblem)
+    {
+        let heading = tr(lang, "nav.gateway_api");
+        let heading_matches = sub_has_filter && heading.to_ascii_lowercase().contains(query_lower);
+        let mut gw_kinds: Vec<&ResourceKindRef> = kinds
+            .iter()
+            .filter(|rk| is_gateway_api_group(&rk.group))
+            .filter(|rk| {
+                !sub_has_filter
+                    || heading_matches
+                    || kind_matches_filter(rk, localized_kind_nav_label(lang, rk), query_lower)
+            })
+            .collect();
+        if !gw_kinds.is_empty() {
+            if has_filter {
+                *total_filter_matches += gw_kinds.len();
+            }
+            gw_kinds.sort_by(|a, b| {
+                gateway_api_sort_rank(&a.kind)
+                    .cmp(&gateway_api_sort_rank(&b.kind))
+                    .then_with(|| a.kind.cmp(&b.kind))
+            });
+            let sec_id = SidebarSectionId::K8sGatewayApi;
+            let active_in_group = gui.active_view == ActiveView::Workloads
+                && !gui.sweep_all.active
+                && gw_kinds
+                    .iter()
+                    .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
+            let expanded =
+                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+
+            let mut worst_health: Option<HealthLevel> = None;
+            let mut rows = Vec::with_capacity(gw_kinds.len());
+            for rk in &gw_kinds {
+                let kind_health = kind_health_level(gui, rk);
+                worst_health = merge_health_level(worst_health, kind_health);
+                let count = gui.count_for_kind(rk);
+                let active = gui.active_view == ActiveView::Workloads
+                    && !gui.sweep_all.active
+                    && gui.active_kind.canonical_key() == rk.canonical_key();
+                let rk_cloned = (*rk).clone();
+                let badge = (count > 0).then(|| count.to_string());
+                let pin_id = format!("kind:{}", rk.canonical_key());
+                let pinned = gui.is_sidebar_item_pinned(&pin_id);
+                let child_ic = match rk.kind.as_str() {
+                    "GatewayClass" => &sidebar_icons::ICON_NAMESPACE,
+                    "Gateway" => &sidebar_icons::ICON_INGRESS,
+                    "ReferenceGrant" | "BackendTLSPolicy" => &sidebar_icons::ICON_SECURITY,
+                    _ => &sidebar_icons::ICON_SERVICE,
+                };
+                rows.push(sidebar_icon_row(
+                    &format!("nav-kind-{}-{}", rk.group, rk.plural),
+                    localized_kind_nav_label(lang, rk),
+                    child_ic,
+                    badge,
+                    kind_health,
+                    active,
+                    Some(pin_id),
+                    pinned,
+                    row_h,
+                    lang,
+                    theme,
+                    move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SelectResourceKind(rk_cloned.clone()));
+                    },
+                    dispatch,
+                ));
+            }
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_GATEWAY_API,
+                rows,
+                active_in_group,
+                expanded,
+                worst_health,
+                row_h,
+                theme,
+                dispatch,
+            ));
+        }
+    }
+
+    // 5. Device Resources (DRA / GPU accelerators)
+    if modules.dra_or_gpu {
+        use crate::state::DeviceResourcesSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon)] = &[
+            (
+                Tab::Overview,
+                "dra.tab_overview",
+                "overview",
+                &sidebar_icons::ICON_PULSE,
+            ),
+            (
+                Tab::Claims,
+                "dra.tab_claims",
+                "claims",
+                &sidebar_icons::ICON_CONFIG,
+            ),
+            (
+                Tab::Templates,
+                "dra.tab_templates",
+                "templates",
+                &sidebar_icons::ICON_DEPLOY,
+            ),
+            (
+                Tab::Classes,
+                "dra.tab_classes",
+                "classes",
+                &sidebar_icons::ICON_NAMESPACE,
+            ),
+            (
+                Tab::Slices,
+                "dra.tab_slices",
+                "slices",
+                &sidebar_icons::ICON_STORAGE,
+            ),
+        ];
+        let heading = tr(lang, "nav.device_resources");
+        let matched: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, key, slug, _)| {
+                !sub_has_filter
+                    || tr(lang, key).to_ascii_lowercase().contains(query_lower)
+                    || heading.to_ascii_lowercase().contains(query_lower)
+                    || "dra".contains(query_lower)
+                    || "gpu".contains(query_lower)
+                    || slug.contains(query_lower)
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoDeviceResources;
+            let active_in_group = gui.active_view == ActiveView::DeviceResources;
+            let expanded =
+                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic)| {
+                    let active = active_in_group && gui.device_resources_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-dra-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetDeviceResourcesSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::DeviceResources));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_DRA,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::DeviceResources),
+                row_h,
+                theme,
+                dispatch,
+            ));
+        }
+    }
+
+    if groups.is_empty() {
         return sb;
     }
-    if has_filter {
-        *total_filter_matches += matched.len();
+
+    let mut worst_health: Option<HealthLevel> = None;
+    let mut any_active = false;
+    let mut group_els = Vec::with_capacity(groups.len());
+    for g in groups {
+        worst_health = merge_health_level(worst_health, g.health);
+        any_active |= g.active;
+        group_els.push(g.element);
     }
-    let sec_id = SidebarSectionId::EcoExternalSecrets;
-    let expanded = has_filter
-        || gui.active_view == ActiveView::ExternalSecrets
-        || gui.sidebar_section_expanded(sec_id);
-    let rows: Vec<El> = matched
-        .into_iter()
-        .map(|(tab, key, slug)| {
-            let active = gui.active_view == ActiveView::ExternalSecrets
-                && gui.external_secrets_sub_tab == tab;
-            sidebar_icon_row(
-                &format!("nav-eco-eso-{slug}"),
-                tr(lang, key),
-                &sidebar_icons::ICON_SECRET,
-                None,
-                None,
-                active,
-                None,
-                false,
-                row_h,
-                lang,
-                theme,
-                move |s: &mut S, tx: &mut Tx| {
-                    dispatch(s, tx, GuiAction::SetExternalSecretsSubTab(tab));
-                    dispatch(s, tx, GuiAction::SetActiveView(ActiveView::ExternalSecrets));
-                },
-                dispatch,
-            )
-        })
-        .collect();
-    let slug = sec_id.slug().to_owned();
-    let mut section = SidebarSection::new(heading.to_uppercase())
-        .key(sec_id.key())
-        .collapsed(!expanded)
-        .count(rows.len())
+
+    let outer_sec_id = SidebarSectionId::EcosystemAddons;
+    let outer_expanded = has_filter || any_active || gui.sidebar_section_expanded(outer_sec_id);
+    let outer_slug = outer_sec_id.slug().to_owned();
+    let mut section = SidebarSection::new(outer_heading.to_uppercase())
+        .key(outer_sec_id.key())
+        .collapsed(!outer_expanded)
+        .count(group_els.len())
         .on_toggle(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+            dispatch(s, tx, GuiAction::ToggleSidebarDomain(outer_slug.clone()));
         })
-        .rows(rows);
-    if let Some(dot) = health_dot_el(view_health_level(gui, ActiveView::ExternalSecrets), theme) {
+        .rows(group_els);
+    if let Some(dot) = health_dot_el(worst_health, theme) {
         section = section.action(dot);
     }
     sb = sb.section(section);
@@ -6402,10 +6530,42 @@ mod tests {
             icon_for_view(ActiveView::ArgoCd).name,
             icon_for_view(ActiveView::FluxCd).name
         );
+        assert_eq!(
+            icon_for_view(ActiveView::ExternalSecrets).name,
+            sidebar_icons::ICON_EXTERNAL_SECRETS.name
+        );
         assert_ne!(
             icon_for_view(ActiveView::ArgoCd).name,
             icon_for_view(ActiveView::Helm).name
         );
+        assert_eq!(
+            SidebarSectionId::from_slug("eco_addons"),
+            Some(SidebarSectionId::EcosystemAddons)
+        );
+        assert_eq!(
+            SidebarSectionId::EcosystemAddons.key(),
+            "sidebar-section-addons"
+        );
+        assert!(SidebarSectionId::EcosystemAddons.default_expanded(SidebarPersona::Operator));
+        assert!(SidebarSectionId::EcosystemAddons.default_expanded(SidebarPersona::Developer));
+        // Official CNCF / Kubernetes logos must carry explicit hex colors so Rune classifies them as IconKind::Color.
+        for logo in [
+            &sidebar_icons::ICON_ARGOCD,
+            &sidebar_icons::ICON_FLUXCD,
+            &sidebar_icons::ICON_EXTERNAL_SECRETS,
+            &sidebar_icons::ICON_GATEWAY_API,
+        ] {
+            assert!(
+                logo.body.contains("fill=\"#") || logo.body.contains("stroke=\"#"),
+                "expected color SVG attributes in {}",
+                logo.name
+            );
+            assert!(
+                !logo.body.contains("xlink:href"),
+                "unexpected xlink:href in {}",
+                logo.name
+            );
+        }
         assert_eq!(
             SidebarSectionId::from_slug("k8s_gateway_api"),
             Some(SidebarSectionId::K8sGatewayApi)

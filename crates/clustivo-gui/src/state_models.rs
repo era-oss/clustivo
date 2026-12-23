@@ -83,6 +83,7 @@ pub enum SidebarSectionId {
     K8sRbac,
     K8sDra,
     K8sCrds,
+    EcosystemAddons,
     EcoDeviceResources,
     EcoArgoCd,
     EcoFluxCd,
@@ -101,7 +102,11 @@ impl SidebarSectionId {
         matches!(
             (self, persona),
             (
-                Self::Pinned | Self::K8sWorkloads | Self::K8sNetworking | Self::K8sCluster,
+                Self::Pinned
+                    | Self::K8sWorkloads
+                    | Self::K8sNetworking
+                    | Self::K8sCluster
+                    | Self::EcosystemAddons,
                 _
             ) | (
                 Self::K8sConfig | Self::DomainDelivery,
@@ -124,6 +129,7 @@ impl SidebarSectionId {
             Self::K8sRbac => "sidebar-section-rbac",
             Self::K8sDra => "sidebar-section-dra",
             Self::K8sCrds => "sidebar-crds-header",
+            Self::EcosystemAddons => "sidebar-section-addons",
             Self::EcoDeviceResources => "sidebar-section-device-resources",
             Self::EcoArgoCd => "sidebar-section-argocd",
             Self::EcoFluxCd => "sidebar-section-fluxcd",
@@ -150,6 +156,7 @@ impl SidebarSectionId {
             Self::K8sRbac => "k8s_rbac",
             Self::K8sDra => "k8s_dra",
             Self::K8sCrds => "k8s_crds",
+            Self::EcosystemAddons => "eco_addons",
             Self::EcoDeviceResources => "eco_device_resources",
             Self::EcoArgoCd => "eco_argocd",
             Self::EcoFluxCd => "eco_fluxcd",
@@ -176,6 +183,7 @@ impl SidebarSectionId {
             "k8s_rbac" => Self::K8sRbac,
             "k8s_dra" => Self::K8sDra,
             "k8s_crds" => Self::K8sCrds,
+            "eco_addons" => Self::EcosystemAddons,
             "eco_device_resources" => Self::EcoDeviceResources,
             "eco_argocd" => Self::EcoArgoCd,
             "eco_fluxcd" => Self::EcoFluxCd,
