@@ -2583,7 +2583,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             && cat_kinds
                 .iter()
                 .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
-        let expanded = has_filter || active_in_cat || gui.sidebar_section_expanded(sec_id);
+        let expanded = effective_sidebar_section_expanded(gui, sec_id, active_in_cat, has_filter);
 
         let (primary_list, secondary_list): (Vec<&ResourceKindRef>, Vec<&ResourceKindRef>) =
             if has_filter {
@@ -2599,8 +2599,14 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             && secondary_list
                 .iter()
                 .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
-        let more_expanded =
-            has_filter || active_in_secondary || gui.sidebar_more_kinds_is_expanded(&cat_slug);
+        let more_override_key = format!("more:{cat_slug}");
+        let more_expanded = if has_filter {
+            true
+        } else if let Some(&override_val) = gui.sidebar_domain_overrides.get(&more_override_key) {
+            override_val
+        } else {
+            active_in_secondary || gui.sidebar_more_kinds_is_expanded(&cat_slug)
+        };
 
         let mut sec_rows: Vec<El> = Vec::new();
         let mut worst_health: Option<HealthLevel> = None;
@@ -2657,6 +2663,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 }
             }
             let more_slug = cat_slug.clone();
+            let more_override_for_click = more_override_key.clone();
             let more_label = if more_expanded {
                 format!("▾ {}", tr(lang, "sidebar.less_kinds"))
             } else {
@@ -2680,7 +2687,23 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         .center_y()
                         .radius(k.radius.md)
                         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleSidebarMoreKinds(more_slug.clone()));
+                            let next_open = !more_expanded;
+                            let g = s.gui_mut();
+                            // Pre-seed visual state so ToggleSidebarDomain flips it to `next_open`
+                            // and persists workspace state even when `active_in_secondary` had
+                            // auto-opened the fold without an explicit override entry.
+                            g.sidebar_domain_overrides
+                                .insert(more_override_for_click.clone(), more_expanded);
+                            if next_open {
+                                g.sidebar_more_kinds_expanded.insert(more_slug.clone());
+                            } else {
+                                g.sidebar_more_kinds_expanded.remove(&more_slug);
+                            }
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ToggleSidebarDomain(more_override_for_click.clone()),
+                            );
                         })
                         .child(
                             text(more_label)
@@ -2701,7 +2724,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .collapsed(!expanded)
             .count(cat_kinds.len())
             .on_toggle(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSidebarDomain(toggle_slug.clone()));
+                toggle_sidebar_section_from_visual(s, tx, toggle_slug.clone(), expanded, dispatch);
             })
             .rows(sec_rows);
         if let Some(dot) = health_dot_el(worst_health, theme) {
@@ -2974,7 +2997,8 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             total_filter_matches += matching_views.len();
         }
         let active_in_domain = matching_views.contains(&gui.active_view);
-        let expanded = has_filter || active_in_domain || gui.sidebar_section_expanded(sec_id);
+        let expanded =
+            effective_sidebar_section_expanded(gui, sec_id, active_in_domain, has_filter);
         let domain_rows: Vec<El> = matching_views
             .iter()
             .map(|&v| {
@@ -3007,7 +3031,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             .collapsed(!expanded)
             .count(matching_views.len())
             .on_toggle(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+                toggle_sidebar_section_from_visual(s, tx, slug.clone(), expanded, dispatch);
             })
             .rows(domain_rows);
         if let Some(dot) = health_dot_el(sidebar_domain_health(gui, sec_id), theme) {
@@ -3957,6 +3981,46 @@ struct AddonGroup {
     health: Option<HealthLevel>,
 }
 
+/// Computes whether a collapsible sidebar section should render expanded.
+///
+/// Active search filters force matching sections open so filtered results remain visible.
+/// Otherwise, an explicit user override in `sidebar_domain_overrides` always takes precedence
+/// over `active_in_section` auto-expansion so collapsing a section containing the active view
+/// or resource kind always sticks.
+fn effective_sidebar_section_expanded(
+    gui: &crate::state::GuiState,
+    sec_id: SidebarSectionId,
+    active_in_section: bool,
+    has_filter: bool,
+) -> bool {
+    if has_filter {
+        return true;
+    }
+    if let Some(&override_val) = gui.sidebar_domain_overrides.get(sec_id.slug()) {
+        return override_val;
+    }
+    active_in_section || sec_id.default_expanded(gui.config.persona)
+}
+
+/// Toggles a collapsible sidebar section relative to its rendered `currently_expanded` state.
+///
+/// When a default-collapsed section is visually open solely because `active_in_section`
+/// auto-expanded it (with no entry in `sidebar_domain_overrides`), pre-seeding the override
+/// with `currently_expanded` ensures `GuiAction::ToggleSidebarDomain` flips it to `false`
+/// on the very first click instead of inverting it to `true`.
+fn toggle_sidebar_section_from_visual<S: GuiHost>(
+    s: &mut S,
+    tx: &mut Tx,
+    slug: String,
+    currently_expanded: bool,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) {
+    s.gui_mut()
+        .sidebar_domain_overrides
+        .insert(slug.clone(), currently_expanded);
+    dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug));
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_addon_group<S: GuiHost>(
     sec_id: SidebarSectionId,
@@ -3992,7 +4056,7 @@ fn build_addon_group<S: GuiHost>(
         .center_y()
         .radius(k.radius.md)
         .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+            toggle_sidebar_section_from_visual(s, tx, slug.clone(), expanded, dispatch);
         })
         .child(
             icon(logo, 16.0)
@@ -4156,7 +4220,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
             let sec_id = SidebarSectionId::EcoArgoCd;
             let active_in_group = gui.active_view == ActiveView::ArgoCd;
             let expanded =
-                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
             let rows: Vec<El> = matched
                 .into_iter()
                 .map(|(tab, key, slug, ic, _)| {
@@ -4250,7 +4314,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
             let sec_id = SidebarSectionId::EcoFluxCd;
             let active_in_group = gui.active_view == ActiveView::FluxCd;
             let expanded =
-                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
             let rows: Vec<El> = matched
                 .into_iter()
                 .map(|(tab, key, slug, ic)| {
@@ -4351,7 +4415,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
             let sec_id = SidebarSectionId::EcoExternalSecrets;
             let active_in_group = gui.active_view == ActiveView::ExternalSecrets;
             let expanded =
-                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
             let rows: Vec<El> = matched
                 .into_iter()
                 .map(|(tab, key, slug, ic)| {
@@ -4420,7 +4484,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
                     .iter()
                     .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
             let expanded =
-                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
 
             let mut worst_health: Option<HealthLevel> = None;
             let mut rows = Vec::with_capacity(gw_kinds.len());
@@ -4529,7 +4593,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
             let sec_id = SidebarSectionId::EcoDeviceResources;
             let active_in_group = gui.active_view == ActiveView::DeviceResources;
             let expanded =
-                sub_has_filter || active_in_group || gui.sidebar_section_expanded(sec_id);
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
             let rows: Vec<El> = matched
                 .into_iter()
                 .map(|(tab, key, slug, ic)| {
@@ -4583,14 +4647,15 @@ fn append_addons_sidebar_section<S: GuiHost>(
     }
 
     let outer_sec_id = SidebarSectionId::EcosystemAddons;
-    let outer_expanded = has_filter || any_active || gui.sidebar_section_expanded(outer_sec_id);
+    let outer_expanded =
+        effective_sidebar_section_expanded(gui, outer_sec_id, any_active, has_filter);
     let outer_slug = outer_sec_id.slug().to_owned();
     let mut section = SidebarSection::new(outer_heading.to_uppercase())
         .key(outer_sec_id.key())
         .collapsed(!outer_expanded)
         .count(group_els.len())
         .on_toggle(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleSidebarDomain(outer_slug.clone()));
+            toggle_sidebar_section_from_visual(s, tx, outer_slug.clone(), outer_expanded, dispatch);
         })
         .rows(group_els);
     if let Some(dot) = health_dot_el(worst_health, theme) {
