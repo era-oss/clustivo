@@ -286,6 +286,26 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         filter_bar = filter_bar.child(btn);
     }
 
+    if let Some(sel_key) = gui.selected_key.clone() {
+        filter_bar = filter_bar.child(
+            Button::new(tr(lang, "ai.diagnose_selected"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::AskAiAboutTarget {
+                            key: sel_key.clone(),
+                            prompt_prefix: "Diagnose and summarize".to_owned(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("table-ask-ai-btn"),
+        );
+    }
+
     if has_custom_view_cols {
         filter_bar = filter_bar.child(chip_pill("Custom Views", theme));
     }

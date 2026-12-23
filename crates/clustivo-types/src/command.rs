@@ -983,7 +983,9 @@ impl CoreCommand {
                 TerminalTarget::NodeDebugShell { .. }
                 | TerminalTarget::PodExec { .. }
                 | TerminalTarget::PodAttach { .. } => true,
-                TerminalTarget::LocalContextShell { .. } => false,
+                TerminalTarget::LocalContextShell { .. } | TerminalTarget::AiAgentShell { .. } => {
+                    false
+                }
             },
             Self::DrainNode { options, .. } => !options.dry_run,
             Self::HelmInstall(spec) => !spec.dry_run,
@@ -1321,7 +1323,8 @@ impl CoreCommand {
                 crate::terminal::TerminalTarget::LocalContextShell { cluster_id, .. }
                 | crate::terminal::TerminalTarget::PodExec { cluster_id, .. }
                 | crate::terminal::TerminalTarget::PodAttach { cluster_id, .. }
-                | crate::terminal::TerminalTarget::NodeDebugShell { cluster_id, .. } => {
+                | crate::terminal::TerminalTarget::NodeDebugShell { cluster_id, .. }
+                | crate::terminal::TerminalTarget::AiAgentShell { cluster_id, .. } => {
                     Some(cluster_id)
                 }
             },

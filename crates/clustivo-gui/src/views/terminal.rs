@@ -220,6 +220,24 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     tab_strip = tab_strip
         .child(spacer())
         .child(
+            Button::new(tr(lang, "ai.ask_in_terminal"))
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Small)
+                .disabled(gui.active_cluster.is_none())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenAiTerminal {
+                            agent_id: None,
+                            initial_prompt: None,
+                        },
+                    );
+                })
+                .build(k)
+                .key("terminal-ask-ai-btn"),
+        )
+        .child(
             Button::new("+ Local Shell")
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)

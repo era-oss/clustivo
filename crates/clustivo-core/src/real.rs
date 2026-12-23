@@ -2334,6 +2334,7 @@ impl RealCoreBackend {
         let session_cancel = cancel.child_token();
         let target_cluster_id = match &target {
             TerminalTarget::LocalContextShell { cluster_id, .. }
+            | TerminalTarget::AiAgentShell { cluster_id, .. }
             | TerminalTarget::PodExec { cluster_id, .. }
             | TerminalTarget::PodAttach { cluster_id, .. }
             | TerminalTarget::NodeDebugShell { cluster_id, .. } => Some(cluster_id.clone()),
@@ -2351,10 +2352,109 @@ impl RealCoreBackend {
                 _session_link_guard = Some(guard);
                 linked
             }
-            TerminalTarget::LocalContextShell { .. } => session_cancel.clone(),
+            TerminalTarget::LocalContextShell { .. } | TerminalTarget::AiAgentShell { .. } => {
+                session_cancel.clone()
+            }
         };
 
+        // Keep Read-Only Loopback K8s Proxy & ephemeral MCP config alive for the entire PTY
+        // session lifetime (dropped cleanly on terminal close or cancellation).
+        let mut _ai_ro_proxy_guard: Option<crate::k8s_ro_proxy::K8sReadOnlyProxyHandle> = None;
+        let mut _ai_mcp_cfg_guard: Option<crate::ai_acp::EphemeralMcpConfigGuard> = None;
+
         let snapshot = match target {
+            TerminalTarget::AiAgentShell {
+                cluster_id,
+                namespace,
+                agent_id,
+                model,
+                initial_prompt: _,
+                session_resume_id,
+            } => {
+                let login_path = resolve_login_shell_path().await;
+                let cfg = self.config();
+                let mut ephemeral_kubeconfig: Option<Arc<EphemeralKubeconfigGuard>> = None;
+
+                // Prefer Read-Only Loopback K8s Proxy (`127.0.0.1:0`) with zero real creds on disk!
+                if cfg.ai_config.use_ro_proxy
+                    && let Ok(sess) = self.pool.session(&cluster_id)
+                {
+                    let upstream = Arc::new(crate::k8s_ro_proxy::ClusterSessionUpstream::new(sess));
+                    if let Ok(handle) = crate::k8s_ro_proxy::K8sReadOnlyProxyHandle::start(
+                        crate::k8s_ro_proxy::K8sReadOnlyProxyConfig {
+                            cluster_id: cluster_id.clone(),
+                            default_namespace: namespace.clone(),
+                            allowed_namespaces: cfg.ai_config.allowed_namespaces.clone(),
+                            io_timeout: None,
+                        },
+                        upstream,
+                    )
+                    .await
+                    {
+                        ephemeral_kubeconfig = Some(Arc::clone(handle.kubeconfig_guard()));
+                        _ai_ro_proxy_guard = Some(handle);
+                    }
+                }
+
+                // Auto-attach ephemeral `--mcp-config` (`0o600`) when LocalMcpServer is running.
+                if cfg.ai_config.auto_mcp_config {
+                    let mcp_status = self.mcp_server().status();
+                    if mcp_status.running && mcp_status.port > 0 {
+                        _ai_mcp_cfg_guard = self.mcp_server().active_auth_token().and_then(|tok| {
+                            crate::ai_acp::EphemeralMcpConfigGuard::for_http_mcp(
+                                mcp_status.port,
+                                &tok,
+                            )
+                            .ok()
+                        });
+                    }
+                }
+
+                let opts = crate::ai_acp::AcpCliLaunchOptions {
+                    model: model.or_else(|| cfg.ai_config.model.clone()),
+                    read_only: true,
+                    mcp_config_path: _ai_mcp_cfg_guard.as_ref().map(|g| g.path().to_path_buf()),
+                    session_resume_id,
+                };
+                let resolved_bin = crate::ai_acp::resolve_ai_cli_binary(&agent_id).await;
+                let (shell_bin, args) = if let Some(bin) = resolved_bin {
+                    let cli_args =
+                        crate::ai_acp::build_interactive_ai_terminal_args(&agent_id, &opts)
+                            .unwrap_or_default();
+                    (Some(bin.display().to_string()), cli_args)
+                } else {
+                    // Honest fallback to context-scoped shell if the requested CLI isn't installed
+                    (None, Vec::new())
+                };
+
+                let mut pty_env = BTreeMap::new();
+                pty_env.insert("CLUSTIVO_AI_READ_ONLY".to_owned(), "1".to_owned());
+                pty_env.insert("CLUSTIVO_AI_AGENT".to_owned(), agent_id);
+                if let Some(ref mcp_g) = _ai_mcp_cfg_guard {
+                    pty_env.insert(
+                        "CLUSTIVO_MCP_CONFIG".to_owned(),
+                        mcp_g.path().display().to_string(),
+                    );
+                }
+
+                let pty_cfg = LocalPtyConfig {
+                    shell: shell_bin,
+                    args,
+                    size,
+                    kubeconfig_path: None,
+                    ephemeral_kubeconfig,
+                    login_path,
+                    context_name: Some(cluster_id.0),
+                    namespace,
+                    env: pty_env,
+                    // Never pass host/keychain secrets into an external AI agent PTY!
+                    secret_env: BTreeMap::new(),
+                    ..LocalPtyConfig::default()
+                };
+                self.terminals
+                    .open_local_with_notify(session_id.clone(), pty_cfg, Arc::clone(&output_signal))
+                    .await?
+            }
             TerminalTarget::LocalContextShell {
                 cluster_id,
                 namespace,

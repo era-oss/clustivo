@@ -45,6 +45,7 @@
 //! - [`federation`]: Karmada, OCM & Rancher Fleet multi-cluster federation inspector (`F-23.9`)
 //! - [`template_lint`]: Offline Helm/Kustomize static template & rendered manifest linter (`F-23.10`)
 
+pub mod ai_bundle;
 pub mod ai_gpu;
 pub mod attack_paths;
 pub mod autofix;
@@ -91,6 +92,10 @@ pub mod vcluster_lineage;
 pub mod webhooks;
 pub mod xray;
 
+pub use ai_bundle::{
+    BUNDLE_REDACTED_MARKER, DEFAULT_DIAGNOSTIC_BUNDLE_MAX_BYTES, DiagnosticBundleInput,
+    build_diagnostic_bundle, build_error_log_diagnostic_bundle, redact_bundle_text,
+};
 pub use ai_gpu::{IDLE_GPU_UTIL_THRESHOLD_PCT, analyze_ai_workloads};
 pub use attack_paths::{
     MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, analyze_attack_paths_with_runtime,

@@ -1967,6 +1967,21 @@ pub enum GuiAction {
     RunUpgradeScan(String),
     RunSecurityScan,
     SendAiPrompt(String),
+    /// Lens-style "Ask AI in Terminal Tab" backed by Read-Only K8s Loopback Proxy (`TerminalTarget::AiAgentShell`).
+    OpenAiTerminal {
+        agent_id: Option<String>,
+        initial_prompt: Option<String>,
+    },
+    /// Opens AI Panel (or Terminal Tab when `prefer_terminal_tab` is set) seeded with a redacted
+    /// diagnostic prompt for the target Kubernetes resource.
+    AskAiAboutTarget {
+        key: ObjectKey,
+        prompt_prefix: String,
+    },
+    /// Sends recent filtered/redacted Pod logs from the Logs Dock to the AI Panel.
+    AskAiAboutLogs,
+    /// Sends a redacted application `AppErrorLogEntry` from Error Logs to the AI Panel.
+    AskAiAboutErrorLog(u64),
 
     // Track R1-E2 Specialized View Actions (Helm/GitOps, Pulse, PromQL, Heatmap, Topology, Upgrade, Security, Capacity, Snapshots, Settings, AI/MCP)
     HelmListRepos,

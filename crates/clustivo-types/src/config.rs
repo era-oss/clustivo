@@ -338,6 +338,19 @@ pub struct AiConfig {
     /// Explicit opt-in required to send API keys over non-loopback `http://` endpoints.
     #[serde(default)]
     pub allow_insecure_http: bool,
+    /// Route local AI CLI agents through Clustivo's Read-Only Loopback K8s API Proxy (`127.0.0.1:0`)
+    /// so zero real credentials are written to temporary kubeconfigs and mutations are blocked.
+    #[serde(default = "default_true")]
+    pub use_ro_proxy: bool,
+    /// Automatically attach an ephemeral `--mcp-config` when Clustivo's local MCP server is running.
+    #[serde(default = "default_true")]
+    pub auto_mcp_config: bool,
+    /// When true, "Ask AI" context actions default to opening an interactive AI Terminal Tab.
+    #[serde(default)]
+    pub prefer_terminal_tab: bool,
+    /// Optional per-cluster/agent session IDs used for `--resume` / `--session` continuity.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub session_resume_ids: BTreeMap<String, String>,
 }
 
 impl Default for AiConfig {
@@ -353,6 +366,10 @@ impl Default for AiConfig {
             require_diff_approval: true,
             allowed_namespaces: Vec::new(),
             allow_insecure_http: false,
+            use_ro_proxy: true,
+            auto_mcp_config: true,
+            prefer_terminal_tab: false,
+            session_resume_ids: BTreeMap::new(),
         }
     }
 }

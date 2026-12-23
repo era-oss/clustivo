@@ -4,12 +4,14 @@
 //! lightweight WASM Extension ABI validation).
 
 pub mod ai_acp;
+pub mod ai_acp_stream;
 pub mod cloud_wizards;
 pub mod daemon;
 pub mod diagnostics;
 pub mod gitops_pr;
 pub mod http_local;
 pub mod hubble_bridge;
+pub mod k8s_ro_proxy;
 pub mod local_clusters;
 pub mod mcp;
 pub mod mock;
@@ -46,10 +48,17 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 pub use ai_acp::{
-    AiApprovalStore, AiPromptOutcome, PendingAiProposal, attach_confirmation_name,
-    build_acp_cli_args, build_redacted_ai_context, create_scoped_agent_kubeconfig,
-    create_scoped_agent_kubeconfig_with_auth, discover_ai_agents, outcome_to_events, run_ai_prompt,
-    validate_ai_http_auth_transport,
+    AcpCliLaunchOptions, AiApprovalStore, AiPromptOutcome, EphemeralMcpConfigGuard,
+    PendingAiProposal, attach_confirmation_name, build_acp_cli_args,
+    build_acp_cli_args_with_options, build_interactive_ai_terminal_args, build_redacted_ai_context,
+    build_redacted_ai_context_with_logs, create_scoped_agent_kubeconfig,
+    create_scoped_agent_kubeconfig_with_auth, discover_ai_agents, outcome_to_events,
+    resolve_ai_cli_binary, run_ai_prompt, validate_ai_http_auth_transport,
+};
+pub use ai_acp_stream::{
+    AiStreamLaunchSpec, AiStreamOutcome, ClaudeStreamEvent, drive_acp_stdio_exchange,
+    drive_pi_rpc_jsonl_exchange, parse_claude_stream_json_line, parse_structured_ai_proposals,
+    run_acp_stdio_process, run_pi_rpc_jsonl_process, supports_native_acp_stdio,
 };
 pub use cloud_wizards::{
     build_import_command_args, context_matches_cluster_name, discover_cloud_clusters,
@@ -74,12 +83,19 @@ pub use hubble_bridge::{
     build_hubble_observe_args, probe_hubble_cli_path, probe_hubble_cli_path_async,
     spawn_hubble_flow_bridge,
 };
+pub use k8s_ro_proxy::{
+    ClusterSessionUpstream, K8sReadOnlyProxyConfig, K8sReadOnlyProxyHandle, K8sReadOnlyUpstream,
+    validate_ro_proxy_request,
+};
 pub use local_clusters::{
     MAX_LOCAL_CLUSTER_WORKERS, build_local_cluster_command, managed_local_kubeconfig_path,
     probe_local_cluster_providers, run_local_cluster_action, validate_local_cluster_action,
     validate_local_cluster_name,
 };
-pub use mcp::{LocalMcpServer, McpDataSource, StaticMcpDataSource, dispatch_jsonrpc_message};
+pub use mcp::{
+    LocalMcpServer, McpDataSource, StaticMcpDataSource, dispatch_jsonrpc_message, serve_mcp_stdio,
+    serve_mcp_stdio_sync,
+};
 pub use mock::MockCoreBackend;
 pub use mock_seed::{DEV_CLUSTER_ID, PROD_CLUSTER_ID, STAGING_CLUSTER_ID};
 pub use opencost::{

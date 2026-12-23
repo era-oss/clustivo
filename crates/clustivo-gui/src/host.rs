@@ -4121,6 +4121,188 @@ fn apply_action_local_inner(
                 }
             }
         }
+        GuiAction::OpenAiTerminal {
+            agent_id,
+            initial_prompt,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let seq = gui.next_local_shell_seq;
+                gui.next_local_shell_seq = gui.next_local_shell_seq.saturating_add(1).max(1);
+                let chosen_agent = agent_id
+                    .or_else(|| gui.ai_selected_agent_id.clone())
+                    .or_else(|| gui.config.ai_config.acp_agent_id.clone())
+                    .or_else(|| {
+                        gui.ai_agents
+                            .iter()
+                            .find(|a| a.available)
+                            .map(|a| a.id.clone())
+                    })
+                    .unwrap_or_else(|| "claude".to_owned());
+                let session_id = TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
+                let resume_key = format!("{}:{chosen_agent}", cid.0);
+                let session_resume_id = gui
+                    .config
+                    .ai_config
+                    .session_resume_ids
+                    .get(&resume_key)
+                    .cloned();
+                gui.terminal.active_session_id = Some(session_id.clone());
+                gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Terminal;
+                gui.bump_revision();
+                cmds.push((
+                    TaskSlot::Terminal(session_id.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::OpenTerminal {
+                        session_id,
+                        target: TerminalTarget::AiAgentShell {
+                            cluster_id: cid,
+                            namespace: gui.selected_single_namespace(),
+                            agent_id: chosen_agent,
+                            model: gui.config.ai_config.model.clone(),
+                            initial_prompt,
+                            session_resume_id,
+                        },
+                        size: TerminalSize {
+                            cols: gui.terminal.cols,
+                            rows: gui.terminal.rows,
+                        },
+                    },
+                ));
+            }
+        }
+        GuiAction::AskAiAboutTarget { key, prompt_prefix } => {
+            let prompt = format!(
+                "{} {} `{}` (namespace: {}). Explain the root cause and propose a minimal Ask-First YAML diff only if a change is required.",
+                prompt_prefix,
+                key.kind.kind,
+                key.name,
+                key.namespace.as_deref().unwrap_or("cluster-scoped")
+            );
+            gui.inspector.key = Some(key);
+            if gui.config.ai_config.prefer_terminal_tab && gui.active_cluster.is_some() {
+                let seq = gui.next_local_shell_seq;
+                gui.next_local_shell_seq = gui.next_local_shell_seq.saturating_add(1).max(1);
+                let cid = gui.active_cluster.clone().unwrap_or_default();
+                let chosen_agent = gui
+                    .ai_selected_agent_id
+                    .clone()
+                    .or_else(|| gui.config.ai_config.acp_agent_id.clone())
+                    .unwrap_or_else(|| "claude".to_owned());
+                let session_id = TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
+                gui.terminal.active_session_id = Some(session_id.clone());
+                gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Terminal;
+                cmds.push((
+                    TaskSlot::Terminal(session_id.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::OpenTerminal {
+                        session_id,
+                        target: TerminalTarget::AiAgentShell {
+                            cluster_id: cid,
+                            namespace: gui.selected_single_namespace(),
+                            agent_id: chosen_agent,
+                            model: gui.config.ai_config.model.clone(),
+                            initial_prompt: Some(prompt),
+                            session_resume_id: None,
+                        },
+                        size: TerminalSize {
+                            cols: gui.terminal.cols,
+                            rows: gui.terminal.rows,
+                        },
+                    },
+                ));
+            } else {
+                gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                gui.active_view = ActiveView::AiPanel;
+                gui.sync_active_tab();
+                if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::ListAiAgents,
+                    ));
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::AskAiAboutLogs => {
+            let tail_lines: Vec<String> = gui
+                .logs
+                .lines
+                .iter()
+                .rev()
+                .take(40)
+                .rev()
+                .map(|l| clustivo_core::SafetyGuard::redact_text_secrets(&l.plain_text))
+                .collect();
+            let target_lbl = if gui.logs.target_label.is_empty() {
+                "active pod logs".to_owned()
+            } else {
+                gui.logs.target_label.clone()
+            };
+            let snippet = tail_lines.join("\n");
+            let prompt = format!(
+                "Analyze these redacted logs from `{target_lbl}` and identify the root cause:\n```text\n{snippet}\n```"
+            );
+            if let Some(ref key) = gui.logs.last_stream_key {
+                gui.inspector.key = Some(key.clone());
+            }
+            gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+            gui.active_view = ActiveView::AiPanel;
+            gui.sync_active_tab();
+            if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListAiAgents,
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::AskAiAboutErrorLog(entry_id) => {
+            if let Some(entry) = gui
+                .app_error_logs
+                .iter()
+                .find(|e| e.id == entry_id)
+                .cloned()
+            {
+                let redacted_msg = clustivo_core::SafetyGuard::redact_text_secrets(&entry.message);
+                let redacted_detail = entry
+                    .detail
+                    .as_deref()
+                    .map(|d| {
+                        let s: String = d.chars().take(1_200).collect();
+                        clustivo_core::SafetyGuard::redact_text_secrets(&s)
+                    })
+                    .unwrap_or_default();
+                let prompt = if redacted_detail.is_empty() {
+                    format!(
+                        "Explain this Clustivo {:?} error (`{}`) and suggest fixes:\n{}",
+                        entry.source, entry.target, redacted_msg
+                    )
+                } else {
+                    format!(
+                        "Explain this Clustivo {:?} error (`{}`) and suggest fixes:\n{}\n```text\n{}\n```",
+                        entry.source, entry.target, redacted_msg, redacted_detail
+                    )
+                };
+                gui.app_error_detail_modal_open = false;
+                gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                gui.active_view = ActiveView::AiPanel;
+                gui.sync_active_tab();
+                if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::ListAiAgents,
+                    ));
+                }
+                gui.bump_revision();
+            }
+        }
 
         // Track R1-E2 Specialized View Actions
         GuiAction::HelmListRepos => {
@@ -11197,5 +11379,86 @@ mod diag_bugfix_regression_tests {
             vec!["global:Settings", "global:ErrorLogs"],
             "duplicate nav actions must not push extra breadcrumbs"
         );
+    }
+
+    #[test]
+    fn ask_ai_terminal_and_context_hooks_route_safely_with_redaction() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("dev-cluster");
+        gui.active_cluster = Some(cid.clone());
+        let mut tx = rune::Tx::default();
+
+        // 1. OpenAiTerminal emits CoreCommand::OpenTerminal with TerminalTarget::AiAgentShell
+        let term_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenAiTerminal {
+                agent_id: Some("pi".to_owned()),
+                initial_prompt: Some("Why is api-0 crashing?".to_owned()),
+            },
+        );
+        assert!(gui.bottom_dock_open);
+        assert_eq!(gui.bottom_dock_tab, BottomDockTab::Terminal);
+        assert!(term_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::AiAgentShell { agent_id, .. },
+                ..
+            } if agent_id == "pi"
+        )));
+
+        // 2. AskAiAboutTarget opens AiPanel with target key
+        let pod_key = clustivo_types::ObjectKey {
+            cluster_id: cid,
+            kind: ResourceKindRef::pod(),
+            namespace: Some("default".to_owned()),
+            name: "api-0".to_owned(),
+            uid: clustivo_types::ResourceUid::from("pod-1"),
+        };
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AskAiAboutTarget {
+                key: pod_key.clone(),
+                prompt_prefix: "Diagnose".to_owned(),
+            },
+        );
+        assert_eq!(gui.active_view, ActiveView::AiPanel);
+        assert_eq!(gui.inspector.key, Some(pod_key));
+        assert!(gui.widgets.ai_prompt_edit.text.contains("api-0"));
+
+        // 3. AskAiAboutErrorLog redacts secrets in error message before populating AI prompt
+        gui.app_error_logs.push(clustivo_types::AppErrorLogEntry {
+            id: 77,
+            timestamp_epoch_ms: 1_700_000_000_000,
+            severity: clustivo_types::AppErrorSeverity::Error,
+            source: clustivo_types::AppErrorSource::K8s,
+            target: "clustivo_k8s::pool".to_owned(),
+            error_kind: None,
+            error_code: None,
+            os_errno: None,
+            cluster_id: None,
+            message: "connect failed with Bearer sk-ant-secret-999999".to_owned(),
+            detail: None,
+            callsite: None,
+            thread_name: None,
+            span_trace: Vec::new(),
+            session_id: None,
+            app_version: None,
+            schema_version: None,
+            origin: clustivo_types::AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: None,
+            last_seen_epoch_ms: None,
+        });
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::AskAiAboutErrorLog(77));
+        assert_eq!(gui.active_view, ActiveView::AiPanel);
+        assert!(
+            !gui.widgets
+                .ai_prompt_edit
+                .text
+                .contains("sk-ant-secret-999999")
+        );
+        assert!(gui.widgets.ai_prompt_edit.text.contains("[REDACTED]"));
     }
 }

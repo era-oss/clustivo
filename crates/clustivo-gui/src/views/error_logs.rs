@@ -820,7 +820,7 @@ fn mount_error_log_detail_modal<S: GuiHost>(
         );
     body_col = body_col.child(preview_card);
 
-    // 6. Wrapping footer (Open GitHub Issue, Copy Bug Report, Close)
+    // 6. Wrapping footer (Explain with AI, Open GitHub Issue, Copy Bug Report, Close)
     let footer = row()
         .key("error-log-detail-footer")
         .w_full()
@@ -830,6 +830,16 @@ fn mount_error_log_detail_modal<S: GuiHost>(
         .shrink()
         .justify_end()
         .center_y()
+        .child(
+            Button::new(tr(lang, "ai.explain_error"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::AskAiAboutErrorLog(entry_id));
+                })
+                .build(k)
+                .key("error-log-ask-ai-btn"),
+        )
         .child(
             Button::new(tr(lang, "error_logs.btn_github_issue"))
                 .variant(ButtonVariant::Outline)
