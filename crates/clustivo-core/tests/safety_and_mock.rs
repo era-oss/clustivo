@@ -1173,8 +1173,31 @@ fn safety_guard_redacts_text_tokens_and_new_mutation_audits() {
     assert!(entries[0].diff_summary.contains(REDACTED_MARKER));
 }
 
-#[tokio::test]
-async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
+// Runs on a dedicated large-stack thread + runtime: the debug build of this 800-line mock
+// sweep overflows MSVC's default 1 MiB test-thread stack on Windows (0xc00000fd).
+#[test]
+fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence() {
+    run_on_large_stack(|| {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_stack_size(8 * 1024 * 1024)
+            .build()
+            .expect("build tokio runtime");
+        rt.block_on(mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body());
+    });
+}
+
+fn run_on_large_stack<F: FnOnce() + Send + 'static>(f: F) {
+    let handle = std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(f)
+        .expect("spawn large-stack test thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
+async fn mock_backend_all_round_1_commands_and_sqlite_v2_persistence_body() {
     let backend = MockCoreBackend::with_now(FIXED_NOW_MS);
     let dev = ClusterId::from(DEV_CLUSTER_ID);
     let prod = ClusterId::from(PROD_CLUSTER_ID);
@@ -4567,9 +4590,10 @@ fn preset_roundtrip_does_not_create_temp_files() {
 #[test]
 fn wasm_loader_rejects_symlink_escape_windows_prefix_and_oversized_file_without_oom() {
     use clustivo_core::wasm_abi::{
-        MAX_WASM_MODULE_BYTES, WASM_BINARY_VERSION_1, WASM_MAGIC, load_wasm_extension_dir,
-        parse_extension_manifest_toml,
+        MAX_WASM_MODULE_BYTES, load_wasm_extension_dir, parse_extension_manifest_toml,
     };
+    #[cfg(unix)]
+    use clustivo_core::wasm_abi::{WASM_BINARY_VERSION_1, WASM_MAGIC};
 
     // 1. Windows drive/backslash paths rejected at manifest parse time
     for bad_entry in ["C:evil.wasm", "\\evil.wasm", "../escape.wasm", "a\\b.wasm"] {

@@ -30,14 +30,14 @@ use clustivo_platform::process::command_no_window;
 use clustivo_platform::{KeychainBackend, MockKeychainBackend, StandardPaths, save_config_atomic};
 use clustivo_types::{
     AiActionProposal, AiSessionId, AppConfig, AppError, ClusterConnectionState, ClusterEnvironment,
-    ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent, ErrorKind,
+    ClusterId, ClusterSnapshot, ClusterUserSettings, CoreCommand, CoreEvent,
     InstallOrigin, LogStreamId, LogStreamSpec, LogTarget, McpConfig, ObjectKey, PortForwardId,
     PortForwardSpec, PortForwardState, PortForwardTarget, RedactedSecret, ResourceKindRef,
     ResourceRecord, ResourceUid, TerminalSessionId, TerminalSize, TerminalTarget, UpdateProgress,
     UpdateReleaseInfo, UpdateSettings, UpdateStage, UpdateState,
 };
 #[cfg(unix)]
-use clustivo_types::{PluginActionDef, PluginScope};
+use clustivo_types::{ErrorKind, PluginActionDef, PluginScope};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;

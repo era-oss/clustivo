@@ -2560,12 +2560,27 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         let mut cat_kinds: Vec<&ResourceKindRef> = kinds
             .iter()
             .filter(|rk| rk.category == cat)
+            .filter(|rk| cat != ResourceCategory::Networking || !is_gateway_api_group(&rk.group))
             .filter(|rk| {
                 !has_filter
                     || kind_matches_filter(rk, localized_kind_nav_label(lang, rk), &query_lower)
             })
             .collect();
         if cat_kinds.is_empty() {
+            if cat == ResourceCategory::Networking {
+                sb = append_gateway_api_sidebar_section(
+                    sb,
+                    gui,
+                    &kinds,
+                    has_filter,
+                    &query_lower,
+                    &mut total_filter_matches,
+                    row_h,
+                    lang,
+                    theme,
+                    dispatch,
+                );
+            }
             continue;
         }
         if has_filter {
@@ -2708,6 +2723,22 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         }
         sb = sb.section(section);
 
+        // Dedicated Gateway API section sits immediately below Networking.
+        if cat == ResourceCategory::Networking {
+            sb = append_gateway_api_sidebar_section(
+                sb,
+                gui,
+                &kinds,
+                has_filter,
+                &query_lower,
+                &mut total_filter_matches,
+                row_h,
+                lang,
+                theme,
+                dispatch,
+            );
+        }
+
         // Auto-detected External Secrets module sits immediately below Config & Secrets (Lens 2026 §5.1).
         if cat == ResourceCategory::Config && modules.external_secrets {
             sb = append_external_secrets_sidebar_section(
@@ -2774,7 +2805,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     // -------------------------------------------------------------------------
     let crd_kinds: Vec<&ResourceKindRef> = kinds
         .iter()
-        .filter(|rk| rk.category == ResourceCategory::Custom)
+        .filter(|rk| rk.category == ResourceCategory::Custom && !is_gateway_api_group(&rk.group))
         .collect();
     if !crd_kinds.is_empty() {
         let crd_expanded = gui.crds_section_expanded || has_filter;
@@ -3618,7 +3649,30 @@ fn kind_matches_filter(rk: &ResourceKindRef, localized_label: &str, query_lower:
             .any(|s| s.to_ascii_lowercase().contains(query_lower))
 }
 
+fn is_gateway_api_group(group: &str) -> bool {
+    group == "gateway.networking.k8s.io" || group == "gateway.networking.x-k8s.io"
+}
+
+fn gateway_api_sort_rank(kind: &str) -> u8 {
+    match kind {
+        "GatewayClass" => 0,
+        "Gateway" => 1,
+        "HTTPRoute" => 2,
+        "GRPCRoute" => 3,
+        "TLSRoute" => 4,
+        "TCPRoute" => 5,
+        "UDPRoute" => 6,
+        "ReferenceGrant" => 7,
+        "BackendTLSPolicy" => 8,
+        "BackendLBPolicy" => 9,
+        _ => 10,
+    }
+}
+
 fn icon_for_kind(rk: &ResourceKindRef) -> &'static Icon {
+    if is_gateway_api_group(&rk.group) {
+        return &sidebar_icons::ICON_GATEWAY_API;
+    }
     match rk.kind.as_str() {
         "Pod" => &sidebar_icons::ICON_POD,
         "Deployment" | "ReplicaSet" => &sidebar_icons::ICON_DEPLOY,
@@ -3680,7 +3734,8 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         ActiveView::Settings => &sidebar_icons::ICON_SETTINGS,
         ActiveView::AutoScaling => &sidebar_icons::ICON_CAPACITY,
         ActiveView::DeviceResources => &sidebar_icons::ICON_DRA,
-        ActiveView::ArgoCd | ActiveView::FluxCd => &sidebar_icons::ICON_HELM,
+        ActiveView::ArgoCd => &sidebar_icons::ICON_ARGOCD,
+        ActiveView::FluxCd => &sidebar_icons::ICON_FLUXCD,
         ActiveView::ExternalSecrets => &sidebar_icons::ICON_SECRET,
     }
 }
@@ -3967,6 +4022,97 @@ fn crd_matches_search(rk: &ResourceKindRef, domain: &str, query_lower: &str) -> 
 }
 
 #[allow(clippy::too_many_arguments)]
+fn append_gateway_api_sidebar_section<S: GuiHost>(
+    mut sb: Sidebar,
+    gui: &crate::state::GuiState,
+    kinds: &[ResourceKindRef],
+    has_filter: bool,
+    query_lower: &str,
+    total_filter_matches: &mut usize,
+    row_h: f32,
+    lang: Language,
+    theme: &ClustivoTheme,
+    dispatch: fn(&mut S, &mut Tx, GuiAction),
+) -> Sidebar {
+    let heading = tr(lang, "nav.gateway_api");
+    let heading_matches = has_filter && heading.to_ascii_lowercase().contains(query_lower);
+    let mut gw_kinds: Vec<&ResourceKindRef> = kinds
+        .iter()
+        .filter(|rk| is_gateway_api_group(&rk.group))
+        .filter(|rk| {
+            !has_filter
+                || heading_matches
+                || kind_matches_filter(rk, localized_kind_nav_label(lang, rk), query_lower)
+        })
+        .collect();
+    if gw_kinds.is_empty() {
+        return sb;
+    }
+    if has_filter {
+        *total_filter_matches += gw_kinds.len();
+    }
+    gw_kinds.sort_by(|a, b| {
+        gateway_api_sort_rank(&a.kind)
+            .cmp(&gateway_api_sort_rank(&b.kind))
+            .then_with(|| a.kind.cmp(&b.kind))
+    });
+
+    let sec_id = SidebarSectionId::K8sGatewayApi;
+    let active_in_gw = gui.active_view == ActiveView::Workloads
+        && !gui.sweep_all.active
+        && gw_kinds
+            .iter()
+            .any(|rk| rk.canonical_key() == gui.active_kind.canonical_key());
+    let expanded = has_filter || active_in_gw || gui.sidebar_section_expanded(sec_id);
+
+    let mut worst_health: Option<HealthLevel> = None;
+    let mut rows = Vec::with_capacity(gw_kinds.len());
+    for rk in &gw_kinds {
+        worst_health = merge_health_level(worst_health, kind_health_level(gui, rk));
+        let count = gui.count_for_kind(rk);
+        let active = gui.active_view == ActiveView::Workloads
+            && !gui.sweep_all.active
+            && gui.active_kind.canonical_key() == rk.canonical_key();
+        let rk_cloned = (*rk).clone();
+        let badge = (count > 0).then(|| count.to_string());
+        let pin_id = format!("kind:{}", rk.canonical_key());
+        let pinned = gui.is_sidebar_item_pinned(&pin_id);
+        rows.push(sidebar_icon_row(
+            &format!("nav-kind-{}-{}", rk.group, rk.plural),
+            localized_kind_nav_label(lang, rk),
+            icon_for_kind(rk),
+            badge,
+            kind_health_level(gui, rk),
+            active,
+            Some(pin_id),
+            pinned,
+            row_h,
+            lang,
+            theme,
+            move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::SelectResourceKind(rk_cloned.clone()));
+            },
+            dispatch,
+        ));
+    }
+
+    let slug = sec_id.slug().to_owned();
+    let mut section = SidebarSection::new(heading.to_uppercase())
+        .key(sec_id.key())
+        .collapsed(!expanded)
+        .count(rows.len())
+        .on_toggle(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::ToggleSidebarDomain(slug.clone()));
+        })
+        .rows(rows);
+    if let Some(dot) = health_dot_el(worst_health, theme) {
+        section = section.action(dot);
+    }
+    sb = sb.section(section);
+    sb
+}
+
+#[allow(clippy::too_many_arguments)]
 fn append_device_resources_sidebar_section<S: GuiHost>(
     mut sb: Sidebar,
     gui: &crate::state::GuiState,
@@ -4111,7 +4257,7 @@ fn append_argocd_sidebar_section<S: GuiHost>(
             sidebar_icon_row(
                 &format!("nav-eco-argocd-{slug}"),
                 tr(lang, key),
-                &sidebar_icons::ICON_HELM,
+                &sidebar_icons::ICON_ARGOCD,
                 None,
                 None,
                 active,
@@ -4200,7 +4346,7 @@ fn append_fluxcd_sidebar_section<S: GuiHost>(
             sidebar_icon_row(
                 &format!("nav-eco-fluxcd-{slug}"),
                 tr(lang, key),
-                &sidebar_icons::ICON_HELM,
+                &sidebar_icons::ICON_FLUXCD,
                 None,
                 None,
                 active,
@@ -6185,5 +6331,86 @@ fn mount_f20_f23_and_t4_modals<S: GuiHost>(
                 .padding(24.0)
                 .child(dialog),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_kind(
+        group: &str,
+        kind: &str,
+        plural: &str,
+        category: ResourceCategory,
+    ) -> ResourceKindRef {
+        ResourceKindRef {
+            group: group.to_owned(),
+            version: "v1".to_owned(),
+            kind: kind.to_owned(),
+            plural: plural.to_owned(),
+            namespaced: kind != "GatewayClass",
+            short_names: Vec::new(),
+            category,
+        }
+    }
+
+    #[test]
+    fn gateway_api_group_and_icons_are_distinct() {
+        assert!(is_gateway_api_group("gateway.networking.k8s.io"));
+        assert!(is_gateway_api_group("gateway.networking.x-k8s.io"));
+        assert!(!is_gateway_api_group("networking.k8s.io"));
+        assert!(!is_gateway_api_group("inference.networking.x-k8s.io"));
+        assert!(!is_gateway_api_group(""));
+
+        let gw = mk_kind(
+            "gateway.networking.k8s.io",
+            "Gateway",
+            "gateways",
+            ResourceCategory::Networking,
+        );
+        let hr = mk_kind(
+            "gateway.networking.k8s.io",
+            "HTTPRoute",
+            "httproutes",
+            ResourceCategory::Networking,
+        );
+        let ing = mk_kind(
+            "networking.k8s.io",
+            "Ingress",
+            "ingresses",
+            ResourceCategory::Networking,
+        );
+        assert_eq!(
+            icon_for_kind(&gw).name,
+            sidebar_icons::ICON_GATEWAY_API.name
+        );
+        assert_eq!(
+            icon_for_kind(&hr).name,
+            sidebar_icons::ICON_GATEWAY_API.name
+        );
+        assert_eq!(icon_for_kind(&ing).name, sidebar_icons::ICON_INGRESS.name);
+        assert_eq!(
+            icon_for_view(ActiveView::ArgoCd).name,
+            sidebar_icons::ICON_ARGOCD.name
+        );
+        assert_eq!(
+            icon_for_view(ActiveView::FluxCd).name,
+            sidebar_icons::ICON_FLUXCD.name
+        );
+        assert_ne!(
+            icon_for_view(ActiveView::ArgoCd).name,
+            icon_for_view(ActiveView::FluxCd).name
+        );
+        assert_ne!(
+            icon_for_view(ActiveView::ArgoCd).name,
+            icon_for_view(ActiveView::Helm).name
+        );
+        assert_eq!(
+            SidebarSectionId::from_slug("k8s_gateway_api"),
+            Some(SidebarSectionId::K8sGatewayApi)
+        );
+        assert!(gateway_api_sort_rank("GatewayClass") < gateway_api_sort_rank("Gateway"));
+        assert!(gateway_api_sort_rank("Gateway") < gateway_api_sort_rank("HTTPRoute"));
     }
 }

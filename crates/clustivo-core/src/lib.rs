@@ -31,6 +31,7 @@ pub mod traffic_intercept;
 pub mod updater;
 pub mod wasm_abi;
 pub mod wasm_registry;
+pub mod wasm_runtime;
 pub mod web_assets;
 pub mod web_server;
 

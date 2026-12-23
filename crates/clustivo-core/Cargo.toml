@@ -38,6 +38,7 @@ tokio = { workspace = true, features = [
 ] }
 tokio-util = { workspace = true }
 tracing = { workspace = true }
+wasmi = { workspace = true }
 
 [dev-dependencies]
 clustivo-core = { path = ".", features = ["test-support"] }

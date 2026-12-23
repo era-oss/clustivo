@@ -124,6 +124,12 @@ which = "6.0.3"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt"] }
 thiserror = "2.0.21"
+wasmi = { version = "2.0.6", default-features = false, features = [
+  "stable",
+  "std",
+  "validate",
+  "auto-dispatch",
+] }
 
 # Media & GUI (Rune)
 image = { version = "0.25.10", default-features = false, features = [

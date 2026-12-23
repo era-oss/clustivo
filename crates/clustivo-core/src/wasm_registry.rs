@@ -11,8 +11,10 @@
 //!   - Enforces read-only capability allowlist (`WasmCapability::parse`).
 //!   - Enforces `64 KiB` input / `256 KiB` output caps and unconditional [`SafetyGuard`] Secret
 //!     redaction on BOTH input and output.
-//!   - Evaluates declarative `"clustivo.abi.v1"` custom section descriptors cleanly without
-//!     executing untrusted bytecode.
+//!   - Executes real `.wasm` bytecode exporting `clustivo_run` inside the fuel-metered, WASI-less
+//!     pure-Rust [`crate::wasm_runtime`] (`wasmi`) sandbox (`64 MiB` memory cap), falling back
+//!     seamlessly to declarative `"clustivo.abi.v1"` custom section descriptors for header-only
+//!     extensions (`F-23.10`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,6 +39,9 @@ use crate::wasm_abi::{
     WasmCapability, discover_wasm_extension_summaries, load_trusted_wasm_pubkeys,
     load_wasm_extension_dir, load_wasm_extension_dir_with_trusted_keys,
     parse_extension_manifest_toml,
+};
+use crate::wasm_runtime::{
+    DEFAULT_WASM_FUEL, MAX_WASM_MEMORY_BYTES, WasmSandboxExecOptions, execute_wasm_sandbox,
 };
 
 /// Maximum JSON input payload accepted by [`dispatch_wasm_extension_readonly`] (`64 KiB`).
@@ -430,6 +435,33 @@ pub fn dispatch_wasm_extension_readonly(
     let redacted_input_val = SafetyGuard::redact_json_secrets(&parsed_input);
     let redacted_input_str = SafetyGuard::redact_text_secrets(&redacted_input_val.to_string());
     let safe_input: Value = serde_json::from_str(&redacted_input_str).unwrap_or(redacted_input_val);
+
+    let safe_input_json = serde_json::to_string(&safe_input)?;
+    let wasm_bytes = fs::read(&loaded.wasm_path).map_err(|e| {
+        AppError::storage(format!(
+            "failed reading verified WASM module `{}`: {e}",
+            loaded.wasm_path.display()
+        ))
+    })?;
+    let sandbox_opts = WasmSandboxExecOptions {
+        extension_id: ext_id.to_owned(),
+        active_capability: requested_cap,
+        granted_capabilities: loaded.manifest.capabilities.clone(),
+        redacted_input_json: safe_input_json,
+        max_output_bytes: MAX_WASM_DISPATCH_OUTPUT_BYTES,
+        max_fuel: DEFAULT_WASM_FUEL,
+        max_memory_bytes: MAX_WASM_MEMORY_BYTES,
+    };
+    if let Some(outcome) = execute_wasm_sandbox(&wasm_bytes, &sandbox_opts)? {
+        return Ok(WasmHostDispatchResult {
+            extension_id: ext_id.to_owned(),
+            capability: requested_cap.as_str().to_owned(),
+            ok: true,
+            output_json: outcome.output_json,
+            duration_ms: outcome.duration_ms,
+            error: None,
+        });
+    }
 
     let result_value = if let Some(ref desc_json) = loaded.binary_info.abi_v1_descriptor_json {
         let descriptor: Value = serde_json::from_str(desc_json).map_err(|e| {
