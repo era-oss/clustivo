@@ -92,7 +92,7 @@ pub async fn resolve_login_shell_path() -> Option<String> {
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MACOS_HOMEBREW_BIN_PREFIXES: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin"];
 
-#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+#[cfg(test)]
 fn cli_exists_in_prefixes(name: &str, prefixes: &[&Path]) -> bool {
     prefixes.iter().any(|dir| dir.join(name).is_file())
 }
