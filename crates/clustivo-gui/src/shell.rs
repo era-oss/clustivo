@@ -1111,6 +1111,7 @@ fn render_icon_rail<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>)
                 ActiveView::Pipelines,
                 ActiveView::TemplatesPreview,
                 ActiveView::GitOpsPr,
+                ActiveView::WhatIf,
             ],
         ),
         (
@@ -2994,6 +2995,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 ActiveView::Pipelines,
                 ActiveView::TemplatesPreview,
                 ActiveView::GitOpsPr,
+                ActiveView::WhatIf,
             ],
         ),
         (
@@ -3792,6 +3794,8 @@ fn icon_for_view(view: ActiveView) -> &'static Icon {
         ActiveView::ArgoCd => &sidebar_icons::ICON_ARGOCD,
         ActiveView::FluxCd => &sidebar_icons::ICON_FLUXCD,
         ActiveView::ExternalSecrets => &sidebar_icons::ICON_EXTERNAL_SECRETS,
+        ActiveView::Crossplane => &sidebar_icons::ICON_CRD,
+        ActiveView::WhatIf => &sidebar_icons::ICON_SECURITY,
     }
 }
 
@@ -3937,6 +3941,33 @@ fn view_health_level(gui: &crate::state::GuiState, view: ActiveView) -> Option<H
         {
             Some(HealthLevel::Error)
         }
+        ActiveView::Crossplane
+            if cs.crossplane.as_ref().is_some_and(|r| {
+                r.kpis.claims_ready < r.kpis.claims_total
+                    || r.kpis.managed_ready < r.kpis.managed_total
+            }) =>
+        {
+            Some(HealthLevel::Error)
+        }
+        ActiveView::Crossplane
+            if cs
+                .crossplane
+                .as_ref()
+                .is_some_and(|r| r.kpis.orphaned_count > 0 || r.kpis.paused_count > 0) =>
+        {
+            Some(HealthLevel::Warning)
+        }
+        ActiveView::WhatIf
+            if cs.what_if_report.as_ref().is_some_and(|r| {
+                matches!(
+                    r.verdict,
+                    clustivo_types::WhatIfVerdict::HighRisk
+                        | clustivo_types::WhatIfVerdict::Blocked
+                )
+            }) =>
+        {
+            Some(HealthLevel::Error)
+        }
         _ => None,
     }
 }
@@ -4004,6 +4035,14 @@ fn view_badge_text(gui: &crate::state::GuiState, view: ActiveView) -> Option<Str
                 + r.kpis.generators_total;
             (total > 0).then(|| total.to_string())
         }),
+        ActiveView::Crossplane => cs.crossplane.as_ref().and_then(|r| {
+            let total = r.kpis.claims_total + r.kpis.xrs_total + r.kpis.managed_total;
+            (total > 0).then(|| total.to_string())
+        }),
+        ActiveView::WhatIf => cs
+            .what_if_report
+            .as_ref()
+            .map(|r| format!("{}", r.risk_score)),
         _ => None,
     }
 }
@@ -4561,6 +4600,89 @@ fn append_addons_sidebar_section<S: GuiHost>(
                 active_in_group,
                 expanded,
                 view_health_level(gui, ActiveView::ExternalSecrets),
+                row_h,
+                theme,
+                dispatch,
+            ));
+        }
+    }
+
+    // 6. Crossplane Composition DAG (auto-detected when Crossplane CRDs exist)
+    if modules.crossplane {
+        use crate::state::CrossplaneSubTab as Tab;
+        let items: &[(Tab, &str, &str, &'static Icon)] = &[
+            (
+                Tab::Dag,
+                "crossplane.tab_dag",
+                "dag",
+                &sidebar_icons::ICON_OBSERVE,
+            ),
+            (
+                Tab::PipelinesAndPackages,
+                "crossplane.tab_pipeline",
+                "pipelines",
+                &sidebar_icons::ICON_CONFIG,
+            ),
+            (
+                Tab::XrdsAndCompositions,
+                "crossplane.tab_xrds",
+                "xrds",
+                &sidebar_icons::ICON_CRD,
+            ),
+        ];
+        let heading = tr(lang, "nav.crossplane");
+        let matched: Vec<_> = items
+            .iter()
+            .copied()
+            .filter(|(_, key, slug, _)| {
+                !sub_has_filter
+                    || tr(lang, key).to_ascii_lowercase().contains(query_lower)
+                    || heading.to_ascii_lowercase().contains(query_lower)
+                    || "crossplane".contains(query_lower)
+                    || "xplane".contains(query_lower)
+                    || slug.contains(query_lower)
+            })
+            .collect();
+        if !matched.is_empty() {
+            if has_filter {
+                *total_filter_matches += matched.len();
+            }
+            let sec_id = SidebarSectionId::EcoCrossplane;
+            let active_in_group = gui.active_view == ActiveView::Crossplane;
+            let expanded =
+                effective_sidebar_section_expanded(gui, sec_id, active_in_group, sub_has_filter);
+            let rows: Vec<El> = matched
+                .into_iter()
+                .map(|(tab, key, slug, ic)| {
+                    let active = active_in_group && gui.crossplane_sub_tab == tab;
+                    sidebar_icon_row(
+                        &format!("nav-eco-crossplane-{slug}"),
+                        tr(lang, key),
+                        ic,
+                        None,
+                        None,
+                        active,
+                        None,
+                        false,
+                        row_h,
+                        lang,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SetCrossplaneSubTab(tab));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Crossplane));
+                        },
+                        dispatch,
+                    )
+                })
+                .collect();
+            groups.push(build_addon_group(
+                sec_id,
+                heading,
+                &sidebar_icons::ICON_CRD,
+                rows,
+                active_in_group,
+                expanded,
+                view_health_level(gui, ActiveView::Crossplane),
                 row_h,
                 theme,
                 dispatch,

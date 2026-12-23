@@ -37,6 +37,9 @@ pub struct DetectedEcosystemModules {
     /// True when `cluster-autoscaler` status ConfigMap or controller pod is detected.
     #[serde(default)]
     pub cluster_autoscaler: bool,
+    /// True when Crossplane CRDs (`apiextensions.crossplane.io`, `pkg.crossplane.io`) exist.
+    #[serde(default)]
+    pub crossplane: bool,
 }
 
 impl DetectedEcosystemModules {

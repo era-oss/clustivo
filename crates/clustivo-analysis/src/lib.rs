@@ -55,6 +55,7 @@ pub mod capacity;
 pub mod capi;
 pub mod cloud_iam;
 pub mod compliance;
+pub mod crossplane;
 pub mod device_resources;
 pub mod eso;
 pub mod federation;
@@ -91,6 +92,7 @@ pub mod triage;
 pub mod upgrade;
 pub mod vcluster_lineage;
 pub mod webhooks;
+pub mod what_if;
 pub mod xray;
 
 pub use ai_bundle::{
@@ -112,6 +114,7 @@ pub use capacity::{
 pub use capi::inspect_cluster_api;
 pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
 pub use compliance::evaluate_compliance_scorecard;
+pub use crossplane::{CrossplaneAnalysisInput, analyze_crossplane_raw};
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
 pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
@@ -202,4 +205,5 @@ pub use webhooks::{
     DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS, analyze_webhook_objects, analyze_webhooks,
     summarize_webhooks_by_config,
 };
+pub use what_if::simulate_what_if;
 pub use xray::build_xray_tree;

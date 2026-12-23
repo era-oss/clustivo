@@ -2831,6 +2831,39 @@ define_i18n_catalog! {
         "Protected by SafetyGuard: blocked in Read-Only mode; Production requires typing the resource name.",
         "Được bảo vệ bởi SafetyGuard: bị khoá ở chế độ Chỉ-đọc; Production bắt buộc nhập tên tài nguyên."
     ),
+
+    // v0.3.0 Crossplane Composition DAG (:crossplane) & Pre-Flight What-If Impact Card (:what-if)
+    NavCrossplane => ("nav.crossplane", "Crossplane DAG", "Crossplane DAG"),
+    NavWhatIf => ("nav.what_if", "What-If Impact", "Mô Phỏng Tác Động"),
+    CrossplaneSubtitle => (
+        "crossplane.subtitle",
+        "Claim -> XR -> Composition -> Pipeline Functions -> Managed Resource DAG",
+        "DAG Claim -> XR -> Composition -> Pipeline Function -> Managed Resource"
+    ),
+    CrossplaneTabDag => ("crossplane.tab_dag", "DAG Canvas", "Sơ Đồ DAG"),
+    CrossplaneTabPipeline => ("crossplane.tab_pipeline", "Pipelines & Packages", "Pipeline & Gói"),
+    CrossplaneTabXrds => ("crossplane.tab_xrds", "XRDs & Compositions", "XRD & Composition"),
+    CrossplaneNotInstalledTitle => (
+        "crossplane.not_installed_title",
+        "Crossplane CRDs not detected on this cluster",
+        "Không phát hiện CRD Crossplane trên cụm này"
+    ),
+    CrossplaneNotInstalledBody => (
+        "crossplane.not_installed_body",
+        "Install Crossplane (apiextensions.crossplane.io / pkg.crossplane.io) to visualize Claim -> XR -> Composition -> Function -> Managed Resource DAGs.",
+        "Cài đặt Crossplane (apiextensions.crossplane.io / pkg.crossplane.io) để trực quan hóa DAG Claim -> XR -> Composition -> Function -> Managed Resource."
+    ),
+    WhatIfSubtitle => (
+        "what_if.subtitle",
+        "Pre-flight 6-dimension simulation before any mutation hits the cluster",
+        "Mô phỏng trước 6 chiều trước khi thay đổi chạm tới cụm"
+    ),
+    WhatIfRunBtn => ("what_if.run", "Run Simulation", "Chạy Mô Phỏng"),
+    WhatIfActionApply => ("what_if.action_apply", "Apply YAML", "Áp Dụng YAML"),
+    WhatIfActionScale => ("what_if.action_scale", "Scale Workload", "Thay Đổi Replica"),
+    WhatIfActionDelete => ("what_if.action_delete", "Delete Resource", "Xóa Tài Nguyên"),
+    WhatIfMitigationTitle => ("what_if.mitigations", "Actionable Mitigation Tips", "Gợi Ý Giảm Thiểu Rủi Ro"),
+    WhatIfAffectedTitle => ("what_if.affected", "Affected Downstream Resources", "Tài Nguyên Hạ Lưu Bị Ảnh Hưởng"),
 }
 
 /// Looks up a static localized string by key.

@@ -2015,7 +2015,7 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
     };
 
     // 1. All 36 ActiveView variants round-trip via slug & have non-empty EN+VI labels
-    assert_eq!(ActiveView::ALL.len(), 38);
+    assert_eq!(ActiveView::ALL.len(), 40);
     for view in ActiveView::ALL {
         let slug = view.as_slug();
         assert_eq!(

@@ -9,6 +9,7 @@ use crate::config::{
     AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
     ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
 };
+use crate::crossplane::{CrossplaneMutationAction, CrossplaneReport};
 use crate::daemon::DaemonStatusInfo;
 use crate::dra::DeviceResourcesReport;
 use crate::ecosystem::{
@@ -78,6 +79,7 @@ use crate::v020::{
     ImageInventoryReport, ProgressiveDeliveryAction, SlicedExportResult, StrandedCapacityReport,
     VClusterLineageReport,
 };
+use crate::what_if::{WhatIfImpactReport, WhatIfSimulationRequest};
 
 /// Secret string wrapper that always redacts its value in `Debug` output and scrubs its buffer
 /// on drop without adding runtime dependencies to `clustivo-types`.
@@ -933,6 +935,19 @@ pub enum CoreCommand {
         body: String,
     },
 
+    // v0.3.0 Crossplane DAG & Pre-Flight What-If Simulator
+    InspectCrossplane {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    CrossplaneMutateAnnotation {
+        key: ObjectKey,
+        action: CrossplaneMutationAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
+    },
+    RunWhatIfSimulation(WhatIfSimulationRequest),
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -978,6 +993,7 @@ impl CoreCommand {
             | Self::FluxForceSync { .. }
             | Self::FluxPullSource { .. }
             | Self::ExternalSecretForceRefresh { .. }
+            | Self::CrossplaneMutateAnnotation { .. }
             | Self::VeleroTriggerBackup { .. }
             | Self::FlaggerCanaryAction { .. }
             | Self::UploadContainerFile { .. }
@@ -1155,6 +1171,8 @@ impl CoreCommand {
             | Self::InspectArgoCd { .. }
             | Self::InspectFluxCd { .. }
             | Self::InspectExternalSecrets { .. }
+            | Self::InspectCrossplane { .. }
+            | Self::RunWhatIfSimulation(_)
             | Self::BuildImageInventory { .. }
             | Self::CheckOutdatedImagesAndCharts { .. }
             | Self::RunComplianceScorecard { .. }
@@ -1254,6 +1272,7 @@ impl CoreCommand {
             | Self::InspectArgoCd { cluster_id, .. }
             | Self::InspectFluxCd { cluster_id, .. }
             | Self::InspectExternalSecrets { cluster_id, .. }
+            | Self::InspectCrossplane { cluster_id, .. }
             | Self::BuildImageInventory { cluster_id, .. }
             | Self::CheckOutdatedImagesAndCharts { cluster_id, .. }
             | Self::RunComplianceScorecard { cluster_id, .. }
@@ -1300,6 +1319,7 @@ impl CoreCommand {
             | Self::FluxForceSync { key }
             | Self::FluxPullSource { key }
             | Self::ExternalSecretForceRefresh { key }
+            | Self::CrossplaneMutateAnnotation { key, .. }
             | Self::FlaggerCanaryAction { key, .. }
             | Self::TailContainerFile { key, .. }
             | Self::DownloadContainerTarArchive { key, .. }
@@ -1322,6 +1342,7 @@ impl CoreCommand {
                 Some(&filter.cluster_id)
             }
             Self::CreateGitOpsPr(req) => Some(&req.cluster_id),
+            Self::RunWhatIfSimulation(req) => Some(&req.cluster_id),
             Self::RunLocalClusterAction(spec) => spec.host_cluster_id.as_ref(),
             Self::PreviewTrafficIntercept(spec) | Self::LaunchTrafficIntercept { spec, .. } => {
                 Some(&spec.target.cluster_id)
@@ -1781,6 +1802,10 @@ pub enum CoreEvent {
     AutoFixPatchReady(AutoFixPatchProposal),
     VClusterLineageReady(VClusterLineageReport),
     DesktopAlertTriggered(DesktopAlertPayload),
+
+    // v0.3.0 Crossplane DAG & Pre-Flight What-If Events
+    CrossplaneReportReady(CrossplaneReport),
+    WhatIfReportReady(WhatIfImpactReport),
 
     WarningToast(String),
     Error(AppError),
@@ -2379,6 +2404,10 @@ impl std::fmt::Debug for CoreEvent {
             Self::DesktopAlertTriggered(v) => {
                 f.debug_tuple("DesktopAlertTriggered").field(v).finish()
             }
+            Self::CrossplaneReportReady(v) => {
+                f.debug_tuple("CrossplaneReportReady").field(v).finish()
+            }
+            Self::WhatIfReportReady(v) => f.debug_tuple("WhatIfReportReady").field(v).finish(),
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),
         }

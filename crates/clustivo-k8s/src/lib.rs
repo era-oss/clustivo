@@ -5,6 +5,7 @@
 pub mod benchmark;
 pub mod codec;
 pub mod control_plane;
+pub mod crossplane;
 pub mod discovery;
 pub mod error;
 pub mod exec;
@@ -35,6 +36,12 @@ pub use codec::{
     strip_neat_gitops_fields, strip_neat_gitops_fields_in_place, strip_neat_gitops_yaml,
 };
 pub use control_plane::{ControlPlaneProber, parse_verbose_health_failures};
+pub use crossplane::{
+    CLUSTIVO_RECONCILE_ANNOTATION, CROSSPLANE_APIEXTENSIONS_GROUP, CROSSPLANE_PAUSED_ANNOTATION,
+    CROSSPLANE_PKG_GROUP, CrossplaneRawSnapshot, XrdDynamicGvk, build_crossplane_annotation_patch,
+    detect_crossplane_crds, extract_xr_resource_refs, extract_xrd_dynamic_gvks,
+    fetch_crossplane_resources, patch_crossplane_annotation,
+};
 pub use discovery::{
     AiWorkloadRawSnapshot, ArgoCdRawSnapshot, AutoScalingRawSnapshot, CapiRawSnapshot,
     DEFAULT_SWEEP_ALL_MAX_RECORDS, DiscoveredResource, DiscoveryCache, DraRawSnapshot,

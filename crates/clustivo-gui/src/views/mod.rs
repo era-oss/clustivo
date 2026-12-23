@@ -11,6 +11,7 @@ pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
 pub mod compliance;
+pub mod crossplane;
 pub mod device_resources;
 pub mod error_logs;
 pub mod external_secrets;
@@ -46,6 +47,7 @@ pub mod terminal;
 pub mod timeline;
 pub mod topology;
 pub mod upgrade;
+pub mod what_if;
 pub mod xray;
 
 use clustivo_i18n::format_age;
@@ -140,6 +142,8 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::ArgoCd => argocd::render(ctx, layer),
         ActiveView::FluxCd => fluxcd::render(ctx, layer),
         ActiveView::ExternalSecrets => external_secrets::render(ctx, layer),
+        ActiveView::Crossplane => crossplane::render(ctx, layer),
+        ActiveView::WhatIf => what_if::render(ctx, layer),
     }
 }
 
