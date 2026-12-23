@@ -138,6 +138,116 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         theme,
     );
 
+    if !ai_enabled {
+        let opt_in_card = card_shell(theme)
+            .key("ai-opt-in-card")
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(status_pill(
+                        "AI Disabled (Opt-In)",
+                        theme.k8s.neutral,
+                        theme,
+                    ))
+                    .child(
+                        text(tr(lang, "ai.title"))
+                            .font(theme.ty_section)
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0),
+                    ),
+            )
+            .child(
+                text(tr(lang, "ai.disabled_notice"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                text("Clustivo keeps AI off by default for local-first privacy. When enabled, secrets are automatically redacted before prompts leave the app and every proposed cluster mutation requires explicit human Approve/Deny through SafetyGuard.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        Button::new("Enable AI Agent Panel")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                let cur = s.gui().config.ai_config.clone();
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SaveAiSettings {
+                                        enabled: true,
+                                        provider: cur.provider,
+                                        endpoint: cur.endpoint_url.unwrap_or_default(),
+                                        model: cur.model.unwrap_or_default(),
+                                        api_key: None,
+                                    },
+                                );
+                            })
+                            .build(k)
+                            .key("ai-enable-opt-in-btn"),
+                    )
+                    .child(
+                        Button::new("Configure in Settings")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::SetSettingsSubTab(SettingsSubTab::Ecosystem),
+                                );
+                                dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Settings));
+                            })
+                            .build(k)
+                            .key("ai-open-settings-opt-in-btn"),
+                    ),
+            );
+
+        let disabled_body = col()
+            .w_full()
+            .min_w(0.0)
+            .padding(14.0)
+            .gap(12.0)
+            .child(header)
+            .child(opt_in_card);
+
+        return col()
+            .key("ai-panel-view")
+            .w_full()
+            .h_full()
+            .min_w(0.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(disabled_body)
+            .scroll_bar(k);
+    }
+
     let mut agent_bar = row()
         .w_full()
         .min_w(0.0)

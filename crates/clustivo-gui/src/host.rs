@@ -391,6 +391,9 @@ impl RuneAppState {
     /// streaming `WatchResourceKind` loops never starve finite metadata hydration (`CONC-04`)
     /// and `SelectCluster` never races watches ahead of cluster connect (`CONC-09`).
     pub fn on_cluster_connected(&mut self, cid: &ClusterId) {
+        if !self.gui.is_cluster_connected(cid) {
+            return;
+        }
         let ns = self.gui.selected_single_namespace();
         let active_kind = self.gui.active_kind.clone();
         if self.pending_hydration_watches.remove(cid) {
@@ -1199,11 +1202,18 @@ fn apply_action_local_inner(
     let mut cmds = Vec::new();
     match action {
         GuiAction::SelectCluster(cid) => {
-            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("cluster:{}", cid.0));
+            if gui.active_cluster.as_ref() != Some(&cid)
+                || gui.active_view.scope() == ViewScope::Global
+            {
+                record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("cluster:{}", cid.0));
+            }
             let prev_kind = gui.active_kind.clone();
             let prev_clusters = gui.active_table_clusters();
             for prev_cid in prev_clusters {
-                if prev_cid != cid {
+                let prev_may_have_watch = gui.clusters.get(&prev_cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                });
+                if prev_cid != cid && prev_may_have_watch {
                     cmds.push((
                         TaskSlot::Mutation,
                         SpawnPolicy::AlwaysRun,
@@ -1297,7 +1307,10 @@ fn apply_action_local_inner(
             let was_selected = gui.selected_clusters.contains(&cid);
             gui.toggle_multi_cluster_local(cid.clone());
             let still_selected = gui.selected_clusters.contains(&cid);
-            if was_selected && !still_selected {
+            let may_have_watch = gui.clusters.get(&cid).is_none_or(|c| {
+                matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+            });
+            if was_selected && !still_selected && may_have_watch {
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
@@ -1383,7 +1396,9 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::SetActiveView(view) => {
-            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("view:{view:?}"));
+            if gui.active_view != view {
+                record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("view:{view:?}"));
+            }
             if view.scope() == ViewScope::Global {
                 if gui.active_view.scope() == ViewScope::Cluster
                     && let Some(cid) = gui.active_cluster.clone()
@@ -1408,6 +1423,12 @@ fn apply_action_local_inner(
             let cluster_ids = gui.active_table_clusters();
             if prev_kind.canonical_key() != kind.canonical_key() {
                 for cid in &cluster_ids {
+                    let may_have_watch = gui.clusters.get(cid).is_none_or(|c| {
+                        matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                    });
+                    if !may_have_watch {
+                        continue;
+                    }
                     cmds.push((
                         TaskSlot::Mutation,
                         SpawnPolicy::AlwaysRun,
@@ -3453,7 +3474,11 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::InspectTlsCerts => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::TlsInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -4066,25 +4091,34 @@ fn apply_action_local_inner(
         }
         GuiAction::SendAiPrompt(prompt) => {
             if !prompt.trim().is_empty() {
-                gui.push_ai_message("user", prompt.clone());
-                gui.widgets.ai_prompt_edit = rune::TextEdit::new("");
-                let agent_id = gui
-                    .ai_selected_agent_id
-                    .clone()
-                    .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
-                    .unwrap_or_else(|| "default".to_owned());
-                cmds.push((
-                    TaskSlot::AiSession,
-                    SpawnPolicy::ReplacePrevious,
-                    CoreCommand::SendAiPrompt {
-                        session_id: AiSessionId::new("default"),
-                        agent_id,
-                        cluster_id: gui.active_cluster.clone(),
-                        context_key: gui.inspector.key.clone(),
-                        prompt,
-                    },
-                ));
-                gui.bump_revision();
+                if !gui.config.ai_config.enabled {
+                    gui.push_toast(
+                        GuiToastLevel::Info,
+                        "AI Agent",
+                        "AI Agent Panel is disabled by default. Enable it in the AI Panel or Settings -> Ecosystem to opt in.",
+                    );
+                    gui.bump_revision();
+                } else {
+                    gui.push_ai_message("user", prompt.clone());
+                    gui.widgets.ai_prompt_edit = rune::TextEdit::new("");
+                    let agent_id = gui
+                        .ai_selected_agent_id
+                        .clone()
+                        .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
+                        .unwrap_or_else(|| "default".to_owned());
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::SendAiPrompt {
+                            session_id: AiSessionId::new("default"),
+                            agent_id,
+                            cluster_id: gui.active_cluster.clone(),
+                            context_key: gui.inspector.key.clone(),
+                            prompt,
+                        },
+                    ));
+                    gui.bump_revision();
+                }
             }
         }
 
@@ -5340,6 +5374,7 @@ fn apply_action_local_inner(
             ));
         }
         GuiAction::SetUpdateChannel(channel) => {
+            let changed = gui.config.update_settings.channel != channel;
             gui.config.update_settings.channel = channel;
             gui.bump_revision();
             cmds.push((
@@ -5349,6 +5384,13 @@ fn apply_action_local_inner(
                     settings: gui.config.update_settings.clone(),
                 },
             ));
+            if changed && gui.config.update_settings.auto_check {
+                cmds.push((
+                    TaskSlot::Updater,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::CheckForUpdates { force: false },
+                ));
+            }
         }
         GuiAction::ToggleAutoCheckUpdates => {
             gui.config.update_settings.auto_check = !gui.config.update_settings.auto_check;
@@ -5459,7 +5501,7 @@ fn apply_action_local_inner(
                 gui.active_view = ActiveView::AiPanel;
                 gui.sync_active_tab();
                 gui.bump_revision();
-                if gui.ai_agents.is_empty() {
+                if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
                     cmds.push((
                         TaskSlot::AiSession,
                         SpawnPolicy::IgnoreIfRunning,
@@ -5774,7 +5816,11 @@ fn apply_action_local_inner(
         }
         GuiAction::InspectWebhooks => {
             gui.webhooks_panel_expanded = true;
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::WebhooksInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -5790,6 +5836,9 @@ fn apply_action_local_inner(
                     .active_cluster_state()
                     .is_some_and(|c| c.webhook_report.is_none())
                 && let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
             {
                 cmds.push((
                     TaskSlot::WebhooksInspect,
@@ -5800,7 +5849,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::InspectOperators => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::OperatorsInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -7296,7 +7349,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::InspectArgoCd => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::ArgoCdInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -7312,7 +7369,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::InspectFluxCd => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::FluxCdInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -8186,6 +8247,7 @@ fn apply_action_local_inner(
             model,
             api_key,
         } => {
+            let was_enabled = gui.config.ai_config.enabled;
             gui.config.ai_config.enabled = enabled;
             gui.config.ai_config.provider = provider;
             let ep = endpoint.trim();
@@ -8207,6 +8269,13 @@ fn apply_action_local_inner(
                 SpawnPolicy::AlwaysRun,
                 CoreCommand::SaveConfig(gui.config.clone()),
             ));
+            if enabled && !was_enabled && gui.ai_agents.is_empty() {
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListAiAgents,
+                ));
+            }
             gui.push_toast(
                 GuiToastLevel::Success,
                 "AI Settings",
@@ -8218,23 +8287,31 @@ fn apply_action_local_inner(
             // T4-42: Copy ExternallyManaged upgrade command directly with localized toast.
             let lang = gui.config.language;
             let cmd_text = match &gui.update_state {
-                clustivo_types::UpdateState::ExternallyManaged { origin, .. } => origin
-                    .guided_upgrade_command()
-                    .unwrap_or_else(|| "brew upgrade clustivo".to_owned()),
-                _ => "brew upgrade clustivo".to_owned(),
+                clustivo_types::UpdateState::ExternallyManaged { origin, .. } => {
+                    origin.guided_upgrade_command()
+                }
+                _ => gui.update_status.install_origin.guided_upgrade_command(),
             };
-            perform_clipboard_copy(
-                gui,
-                tr(lang, "update.copy_command_btn"),
-                &cmd_text,
-                false,
-                os_io,
-            );
-            gui.push_toast(
-                GuiToastLevel::Success,
-                tr(lang, "update.updater_title"),
-                tr(lang, "update.copy_command_toast"),
-            );
+            if let Some(cmd_text) = cmd_text {
+                perform_clipboard_copy(
+                    gui,
+                    tr(lang, "update.copy_command_btn"),
+                    &cmd_text,
+                    false,
+                    os_io,
+                );
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "update.updater_title"),
+                    tr(lang, "update.copy_command_toast"),
+                );
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "update.updater_title"),
+                    tr(lang, "update.external_hint"),
+                );
+            }
             gui.bump_revision();
         }
         GuiAction::ToggleNamespaceInMultiScope(ns) => {
@@ -8296,17 +8373,19 @@ fn apply_action_local_inner(
 
         // Wave 1B: Global-vs-Cluster Scope & Sidebar Redesign
         GuiAction::EnterGlobalScope(view) => {
-            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("global:{view:?}"));
-            if gui.active_view.scope() == ViewScope::Cluster
-                && let Some(cid) = gui.active_cluster.clone()
-            {
-                gui.last_cluster_view.insert(cid, gui.active_view);
-            }
             let target = if view.scope() == ViewScope::Global {
                 view
             } else {
                 gui.last_global_view
             };
+            if gui.active_view != target {
+                record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("global:{target:?}"));
+            }
+            if gui.active_view.scope() == ViewScope::Cluster
+                && let Some(cid) = gui.active_cluster.clone()
+            {
+                gui.last_cluster_view.insert(cid, gui.active_view);
+            }
             gui.last_global_view = target;
             gui.active_view = target;
             if target == ActiveView::ErrorLogs {
@@ -9233,11 +9312,13 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             return;
         }
         ActiveView::AiPanel => {
-            cmds.push((
-                TaskSlot::AiSession,
-                SpawnPolicy::IgnoreIfRunning,
-                CoreCommand::ListAiAgents,
-            ));
+            if gui.config.ai_config.enabled {
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListAiAgents,
+                ));
+            }
             return;
         }
         ActiveView::LocalClusters => {
@@ -10881,4 +10962,240 @@ pub fn run_gui_headless_preview() {
         .titlebar(Titlebar::new(38.0))
         .tab_visits_controls(true)
         .run();
+}
+
+#[cfg(all(test, feature = "rune-ui"))]
+mod diag_bugfix_regression_tests {
+    use super::*;
+    use clustivo_types::{
+        AiProviderKind, AppConfig, ClusterCatalogEntry, CoreEvent, PlatformProfile,
+    };
+
+    /// Serializes tests in this module that observe the process-global `global_breadcrumbs()` ring
+    /// when executed concurrently inside a single `cargo test` binary.
+    static BREADCRUMB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gui_with_clusters(entries: &[(&str, ClusterConnectionState)]) -> GuiState {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let catalog: Vec<ClusterCatalogEntry> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, state))| ClusterCatalogEntry {
+                cluster_id: ClusterId::from(*id),
+                display_name: (*id).to_owned(),
+                context_name: (*id).to_owned(),
+                is_current_context: idx == 0,
+                connection_state: state.clone(),
+                ..ClusterCatalogEntry::default()
+            })
+            .collect();
+        gui.apply_core_event(CoreEvent::CatalogUpdated(catalog));
+        gui
+    }
+
+    #[test]
+    fn ai_panel_disabled_skips_rpc_and_blocks_send_without_error_until_enabled() {
+        let _guard = BREADCRUMB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        assert!(!gui.config.ai_config.enabled);
+        let mut tx = rune::Tx::default();
+
+        // 1. Navigating to AiPanel while disabled must fire zero backend RPCs.
+        let nav_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::AiPanel),
+        );
+        assert!(
+            nav_cmds.is_empty(),
+            "navigating to AiPanel while disabled must not fire ListAiAgents RPC: {nav_cmds:?}"
+        );
+
+        // 2. Submitting a prompt while disabled must NOT dispatch SendAiPrompt (no ERROR log).
+        let send_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SendAiPrompt("why is my pod crashing?".to_owned()),
+        );
+        assert!(
+            send_cmds.is_empty(),
+            "SendAiPrompt while disabled must not dispatch CoreCommand::SendAiPrompt: {send_cmds:?}"
+        );
+        assert!(
+            gui.ai_messages.is_empty(),
+            "disabled AI panel must not append fake user messages"
+        );
+        assert!(
+            gui.toasts
+                .iter()
+                .any(|t| t.source == "AI Agent" && t.message.contains("disabled")),
+            "expected opt-in guidance toast"
+        );
+
+        // 3. Enabling AI via SaveAiSettings updates live config, persists SaveConfig, and triggers ListAiAgents.
+        let enable_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SaveAiSettings {
+                enabled: true,
+                provider: AiProviderKind::AcpCli,
+                endpoint: String::new(),
+                model: String::new(),
+                api_key: None,
+            },
+        );
+        assert!(gui.config.ai_config.enabled);
+        assert!(
+            enable_cmds.iter().any(
+                |(_, _, c)| matches!(c, CoreCommand::SaveConfig(cfg) if cfg.ai_config.enabled)
+            ),
+            "expected SaveConfig with ai_config.enabled=true"
+        );
+        assert!(
+            enable_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::ListAiAgents)),
+            "enabling AI should immediately discover agents"
+        );
+
+        // 4. Once enabled, SendAiPrompt dispatches normally.
+        let live_send = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SendAiPrompt("check pods".to_owned()),
+        );
+        assert!(
+            live_send
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::SendAiPrompt { .. })),
+            "enabled AI panel must dispatch CoreCommand::SendAiPrompt"
+        );
+    }
+
+    #[test]
+    fn switching_between_unconnected_clusters_never_emits_unwatch() {
+        let _guard = BREADCRUMB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut gui = gui_with_clusters(&[
+            ("fspa-uat-v2", ClusterConnectionState::Disconnected),
+            (
+                "getx-dev",
+                ClusterConnectionState::Error("connect failed".to_owned()),
+            ),
+            ("arn-aws-eks", ClusterConnectionState::Connecting),
+            ("cvx-dev-fke", ClusterConnectionState::Connected),
+        ]);
+        let mut tx = rune::Tx::default();
+
+        // Active cluster is fspa-uat-v2 (Disconnected); switching to getx-dev must NOT emit UnwatchResourceKind.
+        let cmds1 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("getx-dev")),
+        );
+        assert!(
+            !cmds1
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::UnwatchResourceKind { .. })),
+            "must not emit UnwatchResourceKind for Disconnected cluster: {cmds1:?}"
+        );
+
+        // Switching away from getx-dev (Error) to arn-aws-eks must NOT emit UnwatchResourceKind.
+        let cmds2 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("arn-aws-eks")),
+        );
+        assert!(
+            !cmds2
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::UnwatchResourceKind { .. })),
+            "must not emit UnwatchResourceKind for Error cluster: {cmds2:?}"
+        );
+
+        // Switching away from arn-aws-eks (Connecting) to cvx-dev-fke (Connected) must NOT emit UnwatchResourceKind.
+        let cmds3 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("cvx-dev-fke")),
+        );
+        assert!(
+            !cmds3
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::UnwatchResourceKind { .. })),
+            "must not emit UnwatchResourceKind for Connecting cluster: {cmds3:?}"
+        );
+
+        // Switching away from cvx-dev-fke (Connected) SHOULD emit UnwatchResourceKind for cvx-dev-fke.
+        let cmds4 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("fspa-uat-v2")),
+        );
+        assert!(
+            cmds4.iter().any(|(_, _, c)| matches!(
+                c,
+                CoreCommand::UnwatchResourceKind { cluster_id, .. } if cluster_id.0 == "cvx-dev-fke"
+            )),
+            "must still emit UnwatchResourceKind when leaving a Connected cluster"
+        );
+    }
+
+    #[test]
+    fn repeated_same_view_navigation_does_not_spam_duplicate_nav_breadcrumbs() {
+        let _guard = BREADCRUMB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        global_breadcrumbs().clear();
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+
+        // Start from Catalog so navigating to Settings records one transition.
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Catalog),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Settings),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Settings),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetActiveView(ActiveView::Settings),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::ErrorLogs),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::ErrorLogs),
+        );
+
+        let snap = global_breadcrumbs().snapshot();
+        let nav_entries: Vec<&str> = snap
+            .iter()
+            .filter(|b| b.kind == DiagnosticBreadcrumbKind::Nav)
+            .map(|b| b.summary.as_str())
+            .filter(|s| matches!(*s, "global:Settings" | "view:Settings" | "global:ErrorLogs"))
+            .collect();
+        assert_eq!(
+            nav_entries,
+            vec!["global:Settings", "global:ErrorLogs"],
+            "duplicate nav actions must not push extra breadcrumbs"
+        );
+    }
 }

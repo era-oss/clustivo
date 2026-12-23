@@ -17,13 +17,13 @@ use clustivo_k8s::resolve_network_endpoint;
 use clustivo_platform::updater::crypto::{
     MAX_SELF_UPDATE_DOWNLOAD_BYTES, MinisignPublicKey, Sha256Hasher,
     compiled_release_minisign_public_keys, extract_binary_from_archive_file_to_path,
-    is_elf_payload, is_msi_payload, parse_sha256_checksum, read_file_head,
-    verify_checksum_manifest_minisig_with_keys, verify_checksum_manifest_minisig_with_tag,
-    verify_download,
+    is_elf_payload, is_macho_payload, is_msi_payload, is_pe_payload, parse_sha256_checksum,
+    read_file_head, verify_checksum_manifest_minisig_with_keys,
+    verify_checksum_manifest_minisig_with_tag, verify_download,
 };
 use clustivo_platform::updater::http::{
-    HttpClientError, HttpRequestOptions, execute as http_execute,
-    stream_to_writer as http_stream_to_writer, validate_https_update_url,
+    HttpClientError, HttpRequestOptions, HttpResponse, HttpStreamSummary, execute as http_execute,
+    parse_retry_after_secs, stream_to_writer as http_stream_to_writer, validate_https_update_url,
 };
 use clustivo_platform::updater::macos_signing::{
     MacosCodeSignature, MacosSigningKind, MacosSigningOps, SystemMacosSigningOps,
@@ -53,6 +53,9 @@ const CHECKSUM_DOC_MAX_BYTES: u64 = 1024 * 1024;
 const MINISIG_DOC_MAX_BYTES: u64 = 64 * 1024;
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(1800);
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+const MAX_TRANSIENT_HTTP_RETRIES: usize = 2;
+const RETRY_BACKOFF_MS: [u64; MAX_TRANSIENT_HTTP_RETRIES] = [250, 750];
+const MAX_RETRY_AFTER_WAIT_SECS: u64 = 5;
 
 /// Strips a single leading `v`/`V` prefix and outer whitespace from a version string.
 #[must_use]
@@ -370,13 +373,189 @@ pub fn strip_release_install_boilerplate(raw: &str) -> &str {
     raw.trim()
 }
 
-fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
-    let trimmed = strip_release_install_boilerplate(body?);
+/// Sanitizes a GitHub Release HTML URL, enforcing `https://github.com/...` with no control
+/// characters or whitespace and falling back to the canonical `DEFAULT_UPDATE_REPO` release URL.
+#[must_use]
+pub fn sanitize_release_url(raw: Option<&str>, repo: &str, raw_tag: &str) -> String {
+    if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty())
+        && validate_https_update_url(candidate, "release page").is_ok()
+        && candidate
+            .to_ascii_lowercase()
+            .starts_with("https://github.com/")
+    {
+        return candidate.to_owned();
+    }
+    let clean_tag = raw_tag.trim();
+    if !clean_tag.is_empty()
+        && clean_tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        format!(
+            "https://github.com/{}/releases/tag/{clean_tag}",
+            repo.trim()
+        )
+    } else {
+        format!("https://github.com/{}/releases", repo.trim())
+    }
+}
+
+fn is_bidi_or_unsafe_control(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+    ) || (ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+}
+
+fn strip_ansi_and_unsafe_chars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if is_bidi_or_unsafe_control(ch) {
+            continue;
+        }
+        if ch != '\r' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn strip_raw_html_tags(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<'
+            && i + 1 < bytes.len()
+            && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'/' || bytes[i + 1] == b'!')
+            && let Some(rel_end) = raw[i + 1..].find('>')
+        {
+            let tag_inner = &raw[i + 1..i + 1 + rel_end];
+            if !tag_inner.contains('\n') && tag_inner.len() <= 512 {
+                i += rel_end + 2;
+                continue;
+            }
+        }
+        if let Some(ch) = raw[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn is_safe_markdown_href(href: &str) -> bool {
+    let trimmed = href.trim().trim_matches(|c| c == '<' || c == '>');
+    let target = trimmed.split_whitespace().next().unwrap_or("");
+    target.len() > "https://".len()
+        && target
+            .get(.."https://".len())
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+        && !target.chars().any(char::is_control)
+}
+
+/// Sanitizes Markdown links and remote image embeds outside fenced code blocks:
+/// - Strips `![alt](url)` image embeds to plain alt text (zero remote image fetches / pixels).
+/// - Keeps `[label](https://...)` links; downgrades non-HTTPS (`javascript:`, `file:`, `data:`,
+///   `http:`) links to plain `label`.
+fn sanitize_markdown_links_and_images(raw: &str) -> String {
+    let mut result = String::with_capacity(raw.len());
+    let mut in_fence = false;
+    for (idx, line) in raw.lines().enumerate() {
+        if idx > 0 {
+            result.push('\n');
+        }
+        let trimmed_start = line.trim_start();
+        if trimmed_start.starts_with("```") || trimmed_start.starts_with("~~~") {
+            in_fence = !in_fence;
+            result.push_str(line);
+            continue;
+        }
+        if in_fence {
+            result.push_str(line);
+            continue;
+        }
+        result.push_str(&sanitize_markdown_line_links(line));
+    }
+    result
+}
+
+fn sanitize_markdown_line_links(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_image = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
+        let is_link = bytes[i] == b'[';
+        if is_image || is_link {
+            let label_start = if is_image { i + 2 } else { i + 1 };
+            if let Some(rel_close_bracket) = line[label_start..].find(']') {
+                let close_bracket = label_start + rel_close_bracket;
+                if close_bracket + 1 < bytes.len()
+                    && bytes[close_bracket + 1] == b'('
+                    && let Some(rel_close_paren) = line[close_bracket + 2..].find(')')
+                {
+                    let label = &line[label_start..close_bracket];
+                    let href = &line[close_bracket + 2..close_bracket + 2 + rel_close_paren];
+                    let end = close_bracket + 2 + rel_close_paren + 1;
+                    if is_image {
+                        // Never render remote image embeds in release notes (prevents tracking pixels).
+                        if !label.trim().is_empty() {
+                            out.push_str(label.trim());
+                        }
+                    } else if is_safe_markdown_href(href) {
+                        out.push_str(&line[i..end]);
+                    } else {
+                        out.push_str(label);
+                    }
+                    i = end;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = line[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+/// Sanitizes GitHub release notes Markdown for safe, zero-telemetry desktop UI rendering:
+/// strips CI boilerplate, ANSI escapes, BiDi/control chars, raw HTML tags, remote image embeds,
+/// and non-`https://` links, then truncates cleanly at a line boundary while closing any open
+/// fenced code block.
+#[must_use]
+pub fn sanitize_release_notes_markdown(raw: &str) -> String {
+    let stripped = strip_release_install_boilerplate(raw);
+    let clean_chars = strip_ansi_and_unsafe_chars(stripped);
+    let no_html = strip_raw_html_tags(&clean_chars);
+    let safe_md = sanitize_markdown_links_and_images(&no_html);
+    let trimmed = safe_md.trim();
     if trimmed.is_empty() {
-        return None;
+        return String::new();
     }
     if trimmed.chars().count() <= MAX_NOTES_EXCERPT_CHARS {
-        return Some(trimmed.to_owned());
+        return trimmed.to_owned();
     }
     let mut prefix: String = trimmed.chars().take(MAX_NOTES_EXCERPT_CHARS).collect();
     if let Some(last_nl) = prefix.rfind('\n')
@@ -384,7 +563,24 @@ fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
     {
         prefix.truncate(last_nl);
     }
-    Some(format!("{}\n\n...", prefix.trim_end()))
+    let body = prefix.trim_end();
+    let mut open_fence = false;
+    for line in body.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            open_fence = !open_fence;
+        }
+    }
+    if open_fence {
+        format!("{body}\n```\n\n...")
+    } else {
+        format!("{body}\n\n...")
+    }
+}
+
+fn excerpt_release_notes(body: Option<&str>) -> Option<String> {
+    let sanitized = sanitize_release_notes_markdown(body?);
+    (!sanitized.is_empty()).then_some(sanitized)
 }
 
 /// Parses GitHub Releases JSON (single release object or releases array) honoring `channel`.
@@ -463,12 +659,11 @@ fn parse_single_release_object(
         .ok_or_else(|| AppError::validation("GitHub release JSON missing `tag_name`"))?;
     let latest_version = strip_v_prefix(raw_tag).to_owned();
     let update_available = is_newer_version(current_version, &latest_version);
-    let release_url = obj
-        .get("html_url")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .unwrap_or_default()
-        .to_owned();
+    let release_url = sanitize_release_url(
+        obj.get("html_url").and_then(serde_json::Value::as_str),
+        DEFAULT_UPDATE_REPO,
+        raw_tag,
+    );
     let notes_excerpt = excerpt_release_notes(obj.get("body").and_then(serde_json::Value::as_str));
 
     let mut all_assets = Vec::new();
@@ -899,20 +1094,187 @@ where
 }
 
 fn map_http_err(err: HttpClientError) -> AppError {
-    if matches!(err, HttpClientError::Cancelled) {
-        AppError::cancelled()
-    } else if err.is_network_unavailable()
-        || matches!(
-            err,
-            HttpClientError::Timeout(_)
-                | HttpClientError::Transport(_)
-                | HttpClientError::DnsResolutionFailed(_)
-        )
-    {
-        AppError::update_check_unavailable(err.to_string())
-    } else {
-        AppError::internal(err.to_string())
+    match err {
+        HttpClientError::Cancelled => AppError::cancelled(),
+        HttpClientError::Tls(detail) => AppError::internal(format!(
+            "TLS certificate or handshake error contacting GitHub: {detail}"
+        )),
+        HttpClientError::HttpStatus {
+            status: 403 | 429,
+            retry_after_secs,
+            ..
+        } => {
+            let wait = match retry_after_secs {
+                Some(s) if s < 60 => format!("; try again in {s} sec"),
+                Some(s) => format!("; try again in {} min", s.div_ceil(60)),
+                None => "; try again later".to_owned(),
+            };
+            AppError::update_check_unavailable(format!("GitHub update request rate-limited{wait}"))
+        }
+        HttpClientError::HttpStatus {
+            status: 404, url, ..
+        } => AppError::not_found(format!(
+            "Release artifact or metadata not found (HTTP 404) at `{url}`"
+        )),
+        HttpClientError::HttpStatus { status, .. } if (500..=599).contains(&status) => {
+            AppError::update_check_unavailable(format!(
+                "GitHub Releases temporarily unavailable (HTTP {status}); try again shortly"
+            ))
+        }
+        HttpClientError::HttpStatus { status, url, .. } => AppError::internal(format!(
+            "Update request to `{url}` failed with HTTP {status}"
+        )),
+        other
+            if other.is_network_unavailable()
+                || matches!(
+                    other,
+                    HttpClientError::Timeout(_)
+                        | HttpClientError::Transport(_)
+                        | HttpClientError::DnsResolutionFailed(_)
+                ) =>
+        {
+            AppError::update_check_unavailable(format!(
+                "Unable to reach GitHub Releases (offline, proxy, or timeout): {other}"
+            ))
+        }
+        other => AppError::internal(other.to_string()),
     }
+}
+
+fn is_retryable_http_status(status: u16) -> bool {
+    matches!(status, 408 | 500 | 502 | 503 | 504)
+}
+
+fn wait_backoff_cancellable(
+    delay: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), HttpClientError> {
+    if delay.is_zero() {
+        return if cancel.is_cancelled() {
+            Err(HttpClientError::Cancelled)
+        } else {
+            Ok(())
+        };
+    }
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        if cancel.is_cancelled() {
+            return Err(HttpClientError::Cancelled);
+        }
+        let step =
+            Duration::from_millis(25).min(deadline.saturating_duration_since(Instant::now()));
+        std::thread::park_timeout(step);
+    }
+    if cancel.is_cancelled() {
+        Err(HttpClientError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn retry_delay_for_attempt(
+    attempt: usize,
+    retry_after_secs: Option<u64>,
+    scale_override: Option<Duration>,
+) -> Duration {
+    if let Some(fixed) = scale_override {
+        return fixed;
+    }
+    let base_ms = RETRY_BACKOFF_MS.get(attempt).copied().unwrap_or(750);
+    if let Some(ra) = retry_after_secs {
+        Duration::from_secs(ra.min(MAX_RETRY_AFTER_WAIT_SECS)).max(Duration::from_millis(base_ms))
+    } else {
+        Duration::from_millis(base_ms)
+    }
+}
+
+fn execute_http_with_retry_opts(
+    opts: &HttpRequestOptions,
+    cancel: &CancellationToken,
+    backoff_override: Option<Duration>,
+) -> Result<HttpResponse, HttpClientError> {
+    for attempt in 0..=MAX_TRANSIENT_HTTP_RETRIES {
+        match http_execute(opts, cancel) {
+            Ok(resp)
+                if is_retryable_http_status(resp.status)
+                    && attempt < MAX_TRANSIENT_HTTP_RETRIES =>
+            {
+                let delay = retry_delay_for_attempt(
+                    attempt,
+                    parse_retry_after_secs(&resp.headers),
+                    backoff_override,
+                );
+                wait_backoff_cancellable(delay, cancel)?;
+            }
+            Ok(resp) => return Ok(resp),
+            Err(err) if err.is_transient_retryable() && attempt < MAX_TRANSIENT_HTTP_RETRIES => {
+                let ra = match &err {
+                    HttpClientError::HttpStatus {
+                        retry_after_secs, ..
+                    } => *retry_after_secs,
+                    _ => None,
+                };
+                let delay = retry_delay_for_attempt(attempt, ra, backoff_override);
+                wait_backoff_cancellable(delay, cancel)?;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    unreachable!("loop always returns on final attempt")
+}
+
+fn stream_file_with_retry_opts(
+    opts: &HttpRequestOptions,
+    download_path: &Path,
+    asset_name: &str,
+    expected_size: Option<u64>,
+    cancel: &CancellationToken,
+    backoff_override: Option<Duration>,
+    on_progress: &mut dyn FnMut(UpdateProgress),
+) -> Result<(HttpStreamSummary, String), AppError> {
+    for attempt in 0..=MAX_TRANSIENT_HTTP_RETRIES {
+        if attempt > 0 {
+            drop(std::fs::remove_file(download_path));
+        }
+        let mut dl_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(download_path)?;
+        let mut writer = HashingProgressWriter {
+            inner: &mut dl_file,
+            hasher: Sha256Hasher::new(),
+            total_bytes: 0,
+            expected_size,
+            asset_label: asset_name,
+            last_emit: None,
+            on_progress,
+        };
+        match http_stream_to_writer(opts, &mut writer, cancel) {
+            Ok(summary) => {
+                let actual_sha = writer.hasher.finalize_hex();
+                dl_file.sync_all()?;
+                return Ok((summary, actual_sha));
+            }
+            Err(err) if err.is_transient_retryable() && attempt < MAX_TRANSIENT_HTTP_RETRIES => {
+                drop(dl_file);
+                drop(std::fs::remove_file(download_path));
+                let ra = match &err {
+                    HttpClientError::HttpStatus {
+                        retry_after_secs, ..
+                    } => *retry_after_secs,
+                    _ => None,
+                };
+                let delay = retry_delay_for_attempt(attempt, ra, backoff_override);
+                wait_backoff_cancellable(delay, cancel).map_err(map_http_err)?;
+            }
+            Err(err) => {
+                drop(dl_file);
+                drop(std::fs::remove_file(download_path));
+                return Err(map_http_err(err));
+            }
+        }
+    }
+    unreachable!("loop always returns on final attempt")
 }
 
 /// Extracts the validated filename basename from a release asset / checksum URL, stripping any
@@ -1000,7 +1362,7 @@ fn fetch_live_github_release(
 ) -> Result<ConditionalReleaseFetch, AppError> {
     let url = match channel {
         UpdateChannel::Stable => format!("https://api.github.com/repos/{repo}/releases/latest"),
-        UpdateChannel::Beta => format!("https://api.github.com/repos/{repo}/releases?per_page=10"),
+        UpdateChannel::Beta => format!("https://api.github.com/repos/{repo}/releases?per_page=20"),
     };
     validate_https_update_url(&url, "release API").map_err(map_http_err)?;
     let triple = host_dist_target_triple(profile).ok_or_else(|| {
@@ -1025,7 +1387,7 @@ fn fetch_live_github_release(
         opts.headers
             .push(("Cache-Control".to_owned(), "no-cache".to_owned()));
     }
-    let resp = http_execute(&opts, cancel).map_err(map_http_err)?;
+    let resp = execute_http_with_retry_opts(&opts, cancel, None).map_err(map_http_err)?;
     let body = String::from_utf8_lossy(&resp.body);
     interpret_github_http_response(
         resp.status,
@@ -1048,6 +1410,7 @@ struct HashingProgressWriter<'a, W: Write> {
     hasher: Sha256Hasher,
     total_bytes: u64,
     expected_size: Option<u64>,
+    asset_label: &'a str,
     last_emit: Option<Instant>,
     on_progress: &'a mut dyn FnMut(UpdateProgress),
 }
@@ -1066,7 +1429,7 @@ impl<W: Write> Write for HashingProgressWriter<'_, W> {
                 stage: UpdateStage::Downloading,
                 downloaded_bytes: self.total_bytes,
                 total_bytes: self.expected_size,
-                detail: String::new(),
+                detail: self.asset_label.to_owned(),
             });
         }
         Ok(buf.len())
@@ -1074,6 +1437,30 @@ impl<W: Write> Write for HashingProgressWriter<'_, W> {
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
+    }
+}
+
+/// RAII cleanup guard for per-download staging directories so cancelled or failed updates never
+/// leave orphaned archives or partial files on disk.
+struct StageDirGuard {
+    dir: Option<PathBuf>,
+}
+
+impl StageDirGuard {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
+    }
+
+    fn disarm(&mut self) {
+        self.dir = None;
+    }
+}
+
+impl Drop for StageDirGuard {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.dir {
+            drop(std::fs::remove_dir_all(dir));
+        }
     }
 }
 
@@ -1331,11 +1718,71 @@ impl UpdateEngine {
         }
     }
 
+    /// Applies an [`UpdateSettings`] change safely:
+    /// - If `channel` changed (`Stable <-> Beta`), cancels any active download for the previous
+    ///   channel, invalidates the cached release from the previous channel, and returns
+    ///   `Some(UpdateState::Idle)` so the caller can emit the reset state (or trigger a check).
+    /// - If `skipped_version` changed, re-evaluates any cached release for the active channel.
+    /// - If only `auto_check` or `check_interval_hours` changed, preserves any active download,
+    ///   `UpToDate`, or `StagedReady` state without interrupting transfers (`Some` only when a
+    ///   cached release matches and no download is active, or `None` to leave current state).
+    #[must_use]
+    pub fn apply_settings_update(
+        &self,
+        prev: &UpdateSettings,
+        next: &UpdateSettings,
+    ) -> Option<UpdateState> {
+        if prev.channel != next.channel {
+            if let Ok(mut guard) = self.inner.write() {
+                if let Some((_, tok)) = guard.active_download_cancel.take() {
+                    tok.cancel();
+                }
+                guard.last_release = None;
+                guard.last_auto_attempt = None;
+                guard.staged_handoff_path = None;
+            }
+            return Some(UpdateState::Idle);
+        }
+        if prev.skipped_version != next.skipped_version {
+            return Some(self.state_after_skip_change(next));
+        }
+        None
+    }
+
+    /// Recomputes the [`UpdateState`] after `skipped_version` is set or cleared, restoring
+    /// `Available(info)` when the user clears a skipped version and preserving
+    /// `ExternallyManaged` installs.
+    #[must_use]
+    pub fn state_after_skip_change(&self, settings: &UpdateSettings) -> UpdateState {
+        let last_release = self
+            .inner
+            .read()
+            .ok()
+            .and_then(|g| g.last_release.clone())
+            .filter(|rel| rel.channel == settings.channel);
+        match last_release {
+            Some(info) => self.state_from_release(info, settings),
+            None => {
+                if !self.origin.is_self_updatable() {
+                    UpdateState::ExternallyManaged {
+                        origin: self.origin.clone(),
+                        release: None,
+                    }
+                } else {
+                    UpdateState::Idle
+                }
+            }
+        }
+    }
+
     fn restored_state_after_cancel(
         &self,
         info: UpdateReleaseInfo,
         settings: &UpdateSettings,
     ) -> UpdateState {
+        if info.channel != settings.channel {
+            return UpdateState::Idle;
+        }
         if !self.origin.is_self_updatable() {
             UpdateState::ExternallyManaged {
                 origin: self.origin.clone(),
@@ -1344,7 +1791,11 @@ impl UpdateEngine {
         } else if info.update_available && !settings.is_version_skipped(&info.latest_version) {
             UpdateState::Available(Box::new(info))
         } else {
-            UpdateState::Idle
+            UpdateState::UpToDate {
+                current_version: info.current_version,
+                checked_at_epoch_ms: info.checked_at_epoch_ms,
+                from_cache: info.from_cache,
+            }
         }
     }
 
@@ -1373,9 +1824,9 @@ impl UpdateEngine {
     ) -> Result<UpdateState, AppError> {
         let current_ver = env!("CARGO_PKG_VERSION");
 
-        // Throttle automatic offline retries cleanly (T3-30)
+        // Zero-telemetry opt-out and automatic offline retry throttling (T3-30)
         if !force {
-            if !settings.auto_check {
+            if !settings.auto_check || is_no_update_check_env_set() {
                 return Ok(UpdateState::Idle);
             }
             if let Ok(guard) = self.inner.read()
@@ -1383,6 +1834,7 @@ impl UpdateEngine {
             {
                 if prev.elapsed() < Duration::from_secs(settings.check_interval_secs())
                     && let Some(rel) = &guard.last_release
+                    && rel.channel == settings.channel
                 {
                     return Ok(self.state_from_release(rel.clone(), settings));
                 }
@@ -1590,9 +2042,52 @@ impl UpdateEngine {
         let checksum_filename = extract_url_basename(&plan.sha256_url)?;
         let expected_tag = format!("v{}", strip_v_prefix(&info.latest_version));
 
-        let sha_opts = HttpRequestOptions::updater_get(&plan.sha256_url, CHECKSUM_DOC_MAX_BYTES)
-            .with_proxy_url(proxy_url.map(str::to_owned));
-        let sha_resp = http_execute(&sha_opts, cancel).map_err(map_http_err)?;
+        self.download_and_stage_plan(
+            paths,
+            profile,
+            &info,
+            &plan,
+            &checksum_filename,
+            &expected_tag,
+            proxy_url,
+            None,
+            cancel,
+            on_progress,
+            |url, max_bytes, proxy| {
+                HttpRequestOptions::updater_get(url, max_bytes)
+                    .with_proxy_url(proxy.map(str::to_owned))
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn download_and_stage_plan<B>(
+        &self,
+        paths: &StandardPaths,
+        profile: &PlatformProfile,
+        info: &UpdateReleaseInfo,
+        plan: &UpdateInstallPlan,
+        checksum_filename: &str,
+        expected_tag: &str,
+        proxy_url: Option<&str>,
+        backoff_override: Option<Duration>,
+        cancel: &CancellationToken,
+        on_progress: &mut dyn FnMut(UpdateProgress),
+        build_http_opts: B,
+    ) -> Result<UpdateState, AppError>
+    where
+        B: Fn(&str, u64, Option<&str>) -> HttpRequestOptions,
+    {
+        let (override_pk, compiled_pks) = self.effective_minisign_pubkeys()?;
+        if override_pk.is_none() && compiled_pks.is_empty() {
+            return Err(AppError::validation(
+                "This build has no compiled release signing key; download updates manually from GitHub Releases",
+            ));
+        }
+
+        let sha_opts = build_http_opts(&plan.sha256_url, CHECKSUM_DOC_MAX_BYTES, proxy_url);
+        let sha_resp = execute_http_with_retry_opts(&sha_opts, cancel, backoff_override)
+            .map_err(map_http_err)?;
         if !(200..300).contains(&sha_resp.status) {
             return Err(AppError::internal(format!(
                 "checksum manifest fetch returned HTTP {}",
@@ -1615,9 +2110,9 @@ impl UpdateEngine {
                 info.latest_version, plan.asset_name
             ))
         })?;
-        let sig_opts = HttpRequestOptions::updater_get(sig_url, MINISIG_DOC_MAX_BYTES)
-            .with_proxy_url(proxy_url.map(str::to_owned));
-        let sig_resp = http_execute(&sig_opts, cancel).map_err(map_http_err)?;
+        let sig_opts = build_http_opts(sig_url, MINISIG_DOC_MAX_BYTES, proxy_url);
+        let sig_resp = execute_http_with_retry_opts(&sig_opts, cancel, backoff_override)
+            .map_err(map_http_err)?;
         if !(200..300).contains(&sig_resp.status) {
             return Err(AppError::validation(format!(
                 "Minisign signature fetch returned HTTP {}",
@@ -1630,16 +2125,16 @@ impl UpdateEngine {
             verify_checksum_manifest_minisig_with_keys(
                 &sha_resp.body,
                 &sig_text,
-                &checksum_filename,
-                Some(&expected_tag),
+                checksum_filename,
+                Some(expected_tag),
                 &[pk],
             )?;
         } else {
             verify_checksum_manifest_minisig_with_tag(
                 &sha_resp.body,
                 &sig_text,
-                &checksum_filename,
-                Some(&expected_tag),
+                checksum_filename,
+                Some(expected_tag),
                 None,
             )?;
         }
@@ -1659,6 +2154,7 @@ impl UpdateEngine {
         let staging_root = paths.cache_dir.join("updates");
         ensure_private_dir(&staging_root)?;
         let stage_dir = create_unique_private_stage_dir(&staging_root)?;
+        let mut stage_guard = StageDirGuard::new(stage_dir.clone());
         let download_path = stage_dir.join(&plan.asset_name);
 
         on_progress(UpdateProgress {
@@ -1669,24 +2165,17 @@ impl UpdateEngine {
         });
 
         let mut dl_opts =
-            HttpRequestOptions::updater_get(&plan.asset_url, MAX_SELF_UPDATE_DOWNLOAD_BYTES)
-                .with_proxy_url(proxy_url.map(str::to_owned));
+            build_http_opts(&plan.asset_url, MAX_SELF_UPDATE_DOWNLOAD_BYTES, proxy_url);
         dl_opts.timeout = DOWNLOAD_TIMEOUT;
-        let mut dl_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&download_path)?;
-        let mut writer = HashingProgressWriter {
-            inner: &mut dl_file,
-            hasher: Sha256Hasher::new(),
-            total_bytes: 0,
-            expected_size: plan.asset_size,
-            last_emit: None,
+        let (summary, actual_sha) = stream_file_with_retry_opts(
+            &dl_opts,
+            &download_path,
+            &plan.asset_name,
+            plan.asset_size,
+            cancel,
+            backoff_override,
             on_progress,
-        };
-        let summary = http_stream_to_writer(&dl_opts, &mut writer, cancel).map_err(map_http_err)?;
-        let actual_sha = writer.hasher.finalize_hex();
-        dl_file.sync_all()?;
+        )?;
 
         on_progress(UpdateProgress {
             stage: UpdateStage::Verifying,
@@ -1694,16 +2183,13 @@ impl UpdateEngine {
             total_bytes: Some(summary.bytes_written),
             detail: format!("SHA-256 {expected_sha}"),
         });
-        if let Err(err) = verify_download(
+        verify_download(
             &plan.asset_name,
             summary.bytes_written,
             &actual_sha,
             plan.asset_size,
             &expected_sha,
-        ) {
-            drop(std::fs::remove_file(&download_path));
-            return Err(err);
-        }
+        )?;
 
         let target_exe = resolve_update_target_binary(&self.origin);
         let (staged_binary, handoff_sha256, pending_msi, pending_dmg, macos_bundle, run_smoke) =
@@ -1720,6 +2206,7 @@ impl UpdateEngine {
                         "clustivo",
                         &extracted,
                     )?;
+                    verify_standalone_binary_magic(&extracted, profile.os, &plan.asset_name)?;
                     // T3-03: Persist the SHA-256 of the EXTRACTED binary (not the outer archive)
                     // so trampoline pre-swap verification matches `staged_binary`.
                     let extracted_sha = sha256_file(&extracted)?;
@@ -1766,14 +2253,24 @@ impl UpdateEngine {
                         false,
                     )
                 }
-                InstallOrigin::MacAppBundle { bundle_path, .. } => (
-                    target_exe.clone(),
-                    expected_sha.clone(),
-                    None,
-                    Some(download_path.clone()),
-                    Some(PathBuf::from(bundle_path)),
-                    false,
-                ),
+                InstallOrigin::MacAppBundle { bundle_path, .. } => {
+                    // Stage a detached trampoline copy outside the `.app` bundle being replaced so
+                    // the trampoline never executes from inside the bundle directory being moved.
+                    let trampoline_bin =
+                        clustivo_platform::updater::trampoline::stage_trampoline_copy(
+                            &target_exe,
+                            &stage_dir,
+                        )
+                        .unwrap_or_else(|_| target_exe.clone());
+                    (
+                        trampoline_bin,
+                        expected_sha.clone(),
+                        None,
+                        Some(download_path.clone()),
+                        Some(PathBuf::from(bundle_path)),
+                        false,
+                    )
+                }
                 other => {
                     return Err(AppError::unsupported(format!(
                         "in-app staging is unsupported for install origin `{}`",
@@ -1803,6 +2300,8 @@ impl UpdateEngine {
             run_smoke_probe: run_smoke,
             already_swapped: false,
         })?;
+        // Staging committed to `update_handoff.json`; disarm RAII cleanup so trampoline owns it.
+        stage_guard.disarm();
         let mpath = handoff_manifest_path(&paths.state_dir);
         if let Ok(mut guard) = self.inner.write() {
             guard.staged_handoff_path = Some(mpath.clone());
@@ -1930,15 +2429,65 @@ pub(crate) fn run_cancellable_blocking_command(
     Ok(())
 }
 
+/// Verifies that an extracted standalone executable matches the target OS native binary magic
+/// (ELF on Linux, Mach-O on macOS, PE/MZ on Windows).
+fn verify_standalone_binary_magic(
+    extracted: &Path,
+    os: OsKind,
+    asset_name: &str,
+) -> Result<(), AppError> {
+    let head = read_file_head(extracted, 4)?;
+    let valid = match os {
+        OsKind::Linux => is_elf_payload(&head),
+        OsKind::MacOs => is_macho_payload(&head),
+        OsKind::Windows => is_pe_payload(&head),
+        OsKind::Other => !head.is_empty(),
+    };
+    if !valid {
+        return Err(AppError::validation(format!(
+            "extracted binary from `{asset_name}` does not match expected {os:?} executable magic"
+        )));
+    }
+    Ok(())
+}
+
 /// Resolves the on-disk binary path that the update trampoline should replace and relaunch.
 ///
-/// For `InstallOrigin::LinuxAppImage`, this targets `appimage_path` on disk rather than
-/// `std::env::current_exe()` (which points inside the read-only FUSE mount, `SEC-05`).
+/// Prefers the canonical path recorded in [`InstallOrigin`] so symlinked launchers (e.g.
+/// `/usr/local/bin/clustivo -> ~/.local/bin/clustivo`) and Linux AppImages (`$APPIMAGE` vs
+/// read-only FUSE mount, `SEC-05`) always target the real backing executable.
 #[must_use]
 pub fn resolve_update_target_binary(origin: &InstallOrigin) -> PathBuf {
     match origin {
-        InstallOrigin::LinuxAppImage { appimage_path } => PathBuf::from(appimage_path),
-        _ => std::env::current_exe().unwrap_or_else(|_| PathBuf::from("clustivo")),
+        InstallOrigin::LinuxAppImage { appimage_path } if !appimage_path.trim().is_empty() => {
+            PathBuf::from(appimage_path)
+        }
+        InstallOrigin::StandaloneBinary { exe_path }
+        | InstallOrigin::WindowsInstaller { exe_path }
+            if !exe_path.trim().is_empty() =>
+        {
+            PathBuf::from(exe_path)
+        }
+        InstallOrigin::MacAppBundle {
+            bundle_path,
+            exe_name,
+        } if !bundle_path.trim().is_empty() => {
+            let name = if exe_name.trim().is_empty() {
+                "clustivo"
+            } else {
+                exe_name.as_str()
+            };
+            PathBuf::from(bundle_path)
+                .join("Contents")
+                .join("MacOS")
+                .join(name)
+        }
+        InstallOrigin::HomebrewFormula { relaunch_exe, .. } if !relaunch_exe.trim().is_empty() => {
+            PathBuf::from(relaunch_exe)
+        }
+        _ => std::env::current_exe()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .unwrap_or_else(|_| PathBuf::from("clustivo")),
     }
 }
 
@@ -2433,5 +2982,479 @@ mod tests {
             sha256_file(&bin).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn sanitize_release_url_and_markdown_notes_block_unsafe_schemes_html_images_and_bidi() {
+        assert_eq!(
+            sanitize_release_url(
+                Some("https://github.com/era-oss/clustivo/releases/tag/v0.3.0"),
+                DEFAULT_UPDATE_REPO,
+                "v0.3.0"
+            ),
+            "https://github.com/era-oss/clustivo/releases/tag/v0.3.0"
+        );
+        // Non-GitHub, HTTP, javascript:, and empty URLs fall back safely to canonical GitHub tag URL
+        for bad in [
+            Some("javascript:alert(1)"),
+            Some("http://github.com/era-oss/clustivo/releases/tag/v0.3.0"),
+            Some("https://evil.example/phish"),
+            Some("https://github.com/era-oss/clustivo\r\nX-Injected: 1"),
+            None,
+        ] {
+            assert_eq!(
+                sanitize_release_url(bad, DEFAULT_UPDATE_REPO, "v0.3.0"),
+                "https://github.com/era-oss/clustivo/releases/tag/v0.3.0"
+            );
+        }
+        assert_eq!(
+            sanitize_release_url(None, DEFAULT_UPDATE_REPO, "../bad tag"),
+            "https://github.com/era-oss/clustivo/releases"
+        );
+
+        let raw_notes = concat!(
+            "## Highlights\n",
+            "- Safe link: [Changelog](https://github.com/era-oss/clustivo/compare/v0.2.0...v0.3.0)\n",
+            "- Bad JS link: [Click me](javascript:alert(1))\n",
+            "- Bad file link: [Local](file:///etc/passwd)\n",
+            "- Bad HTTP link: [Plain](http://example.com/a)\n",
+            "- Remote tracking pixel: ![badge](https://tracker.evil/pixel.png)\n",
+            "- Raw HTML: <script>alert(1)</script><img src=\"https://evil/p.png\">SafeText\n",
+            "- BiDi & ANSI: \x1b[31mred\x1b[0m \u{202E}spoof\n",
+            "```rust\nlet x = \"[not-a-link](javascript:ok-in-code)\";\n```\n",
+            "\n---\n\n## Installation, License & Supply-Chain Verification Notes\nBoilerplate\n"
+        );
+        let clean = sanitize_release_notes_markdown(raw_notes);
+        assert!(
+            clean.contains(
+                "[Changelog](https://github.com/era-oss/clustivo/compare/v0.2.0...v0.3.0)"
+            )
+        );
+        assert!(!clean.contains("javascript:alert(1)"));
+        assert!(clean.contains("Click me"));
+        assert!(!clean.contains("file:///etc/passwd"));
+        assert!(!clean.contains("http://example.com/a"));
+        assert!(!clean.contains("tracker.evil"));
+        assert!(clean.contains("badge"));
+        assert!(!clean.contains("<script>"));
+        assert!(!clean.contains("<img"));
+        assert!(clean.contains("SafeText"));
+        assert!(!clean.contains('\x1b'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(clean.contains("red spoof"));
+        // Code fence content preserved verbatim
+        assert!(clean.contains("let x = \"[not-a-link](javascript:ok-in-code)\";"));
+        assert!(!clean.contains("Boilerplate"));
+    }
+
+    #[test]
+    fn settings_channel_switch_and_skip_clear_preserve_and_restore_states_correctly() {
+        let engine = UpdateEngine::with_origin_and_signing_warning(
+            InstallOrigin::StandaloneBinary {
+                exe_path: "/home/dev/.local/bin/clustivo".to_owned(),
+            },
+            None,
+        );
+        let stable_rel = UpdateReleaseInfo {
+            current_version: "0.2.0".to_owned(),
+            latest_version: "0.3.0".to_owned(),
+            update_available: true,
+            channel: UpdateChannel::Stable,
+            checked_at_epoch_ms: Some(1_760_000_000_000),
+            next_check_at_epoch_ms: Some(1_760_043_200_000),
+            ..UpdateReleaseInfo::default()
+        };
+        engine.seed_cached_release(stable_rel);
+
+        let stable_settings = UpdateSettings::default();
+        // 1. Toggling auto_check does NOT cancel active download or reset cached state
+        let parent = CancellationToken::new();
+        let (_tid, child) = engine.begin_download_cancel_token(&parent);
+        let toggled = UpdateSettings {
+            auto_check: false,
+            ..stable_settings.clone()
+        };
+        assert_eq!(
+            engine.apply_settings_update(&stable_settings, &toggled),
+            None
+        );
+        assert!(
+            !child.is_cancelled(),
+            "toggling auto_check must not cancel an active download"
+        );
+
+        // 2. Skipping v0.3.0 -> UpToDate; clearing skipped_version -> restores Available(0.3.0)
+        let skipped = UpdateSettings {
+            skipped_version: Some("0.3.0".to_owned()),
+            ..stable_settings.clone()
+        };
+        assert!(matches!(
+            engine.state_after_skip_change(&skipped),
+            UpdateState::UpToDate { .. }
+        ));
+        assert!(matches!(
+            engine.state_after_skip_change(&stable_settings),
+            UpdateState::Available(ref info) if info.latest_version == "0.3.0"
+        ));
+
+        // 3. Switching channel Stable -> Beta cancels stale download, clears stale Stable release, returns Idle
+        let beta_settings = UpdateSettings {
+            channel: UpdateChannel::Beta,
+            ..stable_settings.clone()
+        };
+        assert_eq!(
+            engine.apply_settings_update(&stable_settings, &beta_settings),
+            Some(UpdateState::Idle)
+        );
+        assert!(
+            child.is_cancelled(),
+            "switching channel must cancel in-flight download from old channel"
+        );
+        assert_eq!(
+            engine.state_after_skip_change(&beta_settings),
+            UpdateState::Idle
+        );
+
+        // 4. ExternallyManaged preserves ExternallyManaged across SkipUpdateVersion
+        let ext_engine = UpdateEngine::with_origin_and_signing_warning(
+            InstallOrigin::LinuxFlatpak {
+                app_id: "dev.clustivo.app".to_owned(),
+            },
+            None,
+        );
+        assert!(matches!(
+            ext_engine.state_after_skip_change(&skipped),
+            UpdateState::ExternallyManaged { .. }
+        ));
+    }
+
+    #[test]
+    fn resolve_update_target_binary_prefers_canonical_origin_paths() {
+        assert_eq!(
+            resolve_update_target_binary(&InstallOrigin::StandaloneBinary {
+                exe_path: "/home/dev/.local/bin/clustivo".to_owned(),
+            }),
+            PathBuf::from("/home/dev/.local/bin/clustivo")
+        );
+        assert_eq!(
+            resolve_update_target_binary(&InstallOrigin::LinuxAppImage {
+                appimage_path: "/home/dev/Apps/Clustivo.AppImage".to_owned(),
+            }),
+            PathBuf::from("/home/dev/Apps/Clustivo.AppImage")
+        );
+        assert_eq!(
+            resolve_update_target_binary(&InstallOrigin::MacAppBundle {
+                bundle_path: "/Applications/Clustivo.app".to_owned(),
+                exe_name: "clustivo".to_owned(),
+            }),
+            PathBuf::from("/Applications/Clustivo.app/Contents/MacOS/clustivo")
+        );
+        assert_eq!(
+            resolve_update_target_binary(&InstallOrigin::HomebrewFormula {
+                formula: "clustivo".to_owned(),
+                relaunch_exe: "/opt/homebrew/opt/clustivo/bin/clustivo".to_owned(),
+            }),
+            PathBuf::from("/opt/homebrew/opt/clustivo/bin/clustivo")
+        );
+    }
+
+    #[test]
+    fn loopback_mock_http_download_retry_verify_stage_and_cleanup_on_failure() {
+        use std::io::Read as _;
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        use clustivo_platform::updater::crypto::{
+            Ed25519Keypair, MinisignAlgorithm, sha256_hex, sign_minisig_document,
+        };
+
+        fn compile_test_binary(dir: &Path, name: &str, ver: &str) -> PathBuf {
+            let rs = dir.join(format!("{name}.rs"));
+            let exe = dir.join(if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_owned()
+            });
+            std::fs::write(
+                &rs,
+                format!(
+                    "fn main() {{ if std::env::args().any(|a| a == \"--version\") {{ println!(\"clustivo {ver}\"); }} }}\n"
+                ),
+            )
+            .unwrap();
+            let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+            let out = std::process::Command::new(rustc)
+                .args(["--edition", "2021"])
+                .arg(&rs)
+                .arg("-o")
+                .arg(&exe)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "rustc failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            exe
+        }
+
+        fn build_posix_tar(bin_path: &Path, entry_name: &str) -> Vec<u8> {
+            let payload = std::fs::read(bin_path).unwrap();
+            let mut header = [0u8; 512];
+            let name_bytes = entry_name.as_bytes();
+            assert!(name_bytes.len() <= 100);
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            header[100..108].copy_from_slice(b"0000755\0");
+            header[108..116].copy_from_slice(b"0000000\0");
+            header[116..124].copy_from_slice(b"0000000\0");
+            let size_octal = format!("{:011o}\0", payload.len());
+            header[124..136].copy_from_slice(size_octal.as_bytes());
+            header[136..148].copy_from_slice(b"00000000000\0");
+            header[148..156].fill(b' ');
+            header[156] = b'0'; // regular file
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let cksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            let cksum_str = format!("{cksum:06o}\0 ");
+            header[148..156].copy_from_slice(cksum_str.as_bytes());
+
+            let mut tar_buf = Vec::with_capacity(512 + payload.len() + 1536);
+            tar_buf.extend_from_slice(&header);
+            tar_buf.extend_from_slice(&payload);
+            let rem = payload.len() % 512;
+            if rem != 0 {
+                tar_buf.resize(tar_buf.len() + (512 - rem), 0);
+            }
+            tar_buf.resize(tar_buf.len() + 1024, 0);
+            tar_buf
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+        let bin_dir = tmp.path().join("bin");
+        let build_dir = tmp.path().join("build");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&build_dir).unwrap();
+
+        let target_exe = compile_test_binary(&bin_dir, "clustivo", "0.2.0");
+        let new_bin = compile_test_binary(&build_dir, "clustivo_v3", "0.3.0");
+        let entry_name = if cfg!(windows) {
+            "clustivo-dist/clustivo.exe"
+        } else {
+            "clustivo-dist/clustivo"
+        };
+        let archive_bytes = build_posix_tar(&new_bin, entry_name);
+        let archive_sha = sha256_hex(&archive_bytes);
+        let asset_name = "clustivo-gui-test.tar".to_owned();
+        let sums_body = format!("{archive_sha}  {asset_name}\n").into_bytes();
+
+        let kp = Ed25519Keypair::from_seed_bytes([0x77; 32]);
+        let key_id = [0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70, 0x80];
+        let pubkey = MinisignPublicKey::from_parts(key_id, kp.public_key());
+        let valid_sig = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            &sums_body,
+            "clustivo test",
+            "clustivo v0.3.0 SHA256SUMS",
+        )
+        .into_bytes();
+        let wrong_tag_sig = sign_minisig_document(
+            &kp,
+            key_id,
+            MinisignAlgorithm::PrehashedBlake2b,
+            &sums_body,
+            "clustivo test",
+            "clustivo v0.2.0 SHA256SUMS",
+        )
+        .into_bytes();
+
+        // Spin up a loopback HTTP server that serves:
+        // - `/SHA256SUMS`: fails once with 503 (proving retry!), then 200
+        // - `/SHA256SUMS.minisig`: 200 valid sig
+        // - `/bad-tag.minisig`: 200 wrong release tag sig
+        // - `/asset.tar.gz`: fails once with 502 (proving stream retry!), then 200
+        // - `/corrupt.tar.gz`: 200 wrong bytes (proving SHA-256 mismatch + stage_dir cleanup!)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sums_hits = Arc::new(AtomicUsize::new(0));
+        let asset_hits = Arc::new(AtomicUsize::new(0));
+        let sums_hits_srv = Arc::clone(&sums_hits);
+        let asset_hits_srv = Arc::clone(&asset_hits);
+        let sums_srv = sums_body.clone();
+        let valid_sig_srv = valid_sig.clone();
+        let wrong_tag_srv = wrong_tag_sig.clone();
+        let archive_srv = archive_bytes.clone();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..10 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status_line, body): (&str, Vec<u8>) = match path {
+                    "/SHA256SUMS" => {
+                        if sums_hits_srv.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                            ("HTTP/1.1 503 Service Unavailable", b"retry".to_vec())
+                        } else {
+                            ("HTTP/1.1 200 OK", sums_srv.clone())
+                        }
+                    }
+                    "/SHA256SUMS.minisig" => ("HTTP/1.1 200 OK", valid_sig_srv.clone()),
+                    "/bad-tag.minisig" => ("HTTP/1.1 200 OK", wrong_tag_srv.clone()),
+                    "/asset.tar.gz" => {
+                        if asset_hits_srv.fetch_add(1, AtomicOrdering::SeqCst) == 0 {
+                            ("HTTP/1.1 502 Bad Gateway", b"partial-err".to_vec())
+                        } else {
+                            ("HTTP/1.1 200 OK", archive_srv.clone())
+                        }
+                    }
+                    "/corrupt.tar.gz" => ("HTTP/1.1 200 OK", vec![0xAA; archive_srv.len()]),
+                    _ => ("HTTP/1.1 404 Not Found", Vec::new()),
+                };
+                let header = format!(
+                    "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                drop(stream.write_all(header.as_bytes()));
+                drop(stream.write_all(&body));
+            }
+        });
+
+        let host_os = if cfg!(target_os = "macos") {
+            OsKind::MacOs
+        } else if cfg!(windows) {
+            OsKind::Windows
+        } else {
+            OsKind::Linux
+        };
+        let profile = PlatformProfile {
+            os: host_os,
+            arch: std::env::consts::ARCH.to_owned(),
+            hostname: "test-host".to_owned(),
+            has_helm_cli: false,
+            has_kubectl_cli: false,
+        };
+        let engine = UpdateEngine::with_origin_and_signing_warning(
+            InstallOrigin::StandaloneBinary {
+                exe_path: target_exe.to_string_lossy().into_owned(),
+            },
+            None,
+        );
+        engine.set_test_minisign_pubkey(Some(pubkey));
+
+        let loopback_opts = |url: &str, max_bytes: u64, _proxy: Option<&str>| {
+            let mut o = HttpRequestOptions::updater_get(url, max_bytes);
+            o.https_only = false;
+            o.ssrf_policy.block_loopback = false;
+            o
+        };
+
+        let release = UpdateReleaseInfo {
+            current_version: "0.2.0".to_owned(),
+            latest_version: "0.3.0".to_owned(),
+            update_available: true,
+            ..UpdateReleaseInfo::default()
+        };
+
+        // 1. Happy path with automatic retries on 503 (SHA256SUMS) + 502 (asset.tar.gz)
+        let good_plan = UpdateInstallPlan {
+            asset_name: asset_name.clone(),
+            asset_url: format!("http://{addr}/asset.tar.gz"),
+            sha256_url: format!("http://{addr}/SHA256SUMS"),
+            minisig_url: Some(format!("http://{addr}/SHA256SUMS.minisig")),
+            asset_size: Some(archive_bytes.len() as u64),
+        };
+        let mut progress_events = Vec::new();
+        let state = engine
+            .download_and_stage_plan(
+                &paths,
+                &profile,
+                &release,
+                &good_plan,
+                "SHA256SUMS",
+                "v0.3.0",
+                None,
+                Some(Duration::ZERO),
+                &CancellationToken::new(),
+                &mut |p| progress_events.push(p),
+                loopback_opts,
+            )
+            .expect("full loopback download/retry/verify/extract/smoke-probe should succeed");
+        assert!(
+            matches!(state, UpdateState::StagedReady { ref target_version, .. } if target_version == "0.3.0"),
+            "expected StagedReady v0.3.0, got {state:?}"
+        );
+        assert_eq!(sums_hits.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(asset_hits.load(AtomicOrdering::SeqCst), 2);
+        assert!(
+            progress_events
+                .iter()
+                .filter(|p| p.stage == UpdateStage::Downloading)
+                .all(|p| p.detail == asset_name),
+            "all Downloading progress events must preserve asset_name detail"
+        );
+
+        // 2. Wrong release tag in trusted comment fails closed BEFORE creating stage dir
+        let bad_tag_plan = UpdateInstallPlan {
+            minisig_url: Some(format!("http://{addr}/bad-tag.minisig")),
+            ..good_plan.clone()
+        };
+        let err = engine
+            .download_and_stage_plan(
+                &paths,
+                &profile,
+                &release,
+                &bad_tag_plan,
+                "SHA256SUMS",
+                "v0.3.0",
+                None,
+                Some(Duration::ZERO),
+                &CancellationToken::new(),
+                &mut |_| {},
+                loopback_opts,
+            )
+            .expect_err("wrong release tag must fail closed");
+        assert!(err.message.contains("release tag"), "got: {err}");
+
+        // 3. Corrupted asset fails SHA-256 check AND RAII StageDirGuard removes failed stage dir
+        let updates_dir = paths.cache_dir.join("updates");
+        let dirs_before = std::fs::read_dir(&updates_dir).unwrap().count();
+        let corrupt_plan = UpdateInstallPlan {
+            asset_url: format!("http://{addr}/corrupt.tar.gz"),
+            ..good_plan
+        };
+        let err = engine
+            .download_and_stage_plan(
+                &paths,
+                &profile,
+                &release,
+                &corrupt_plan,
+                "SHA256SUMS",
+                "v0.3.0",
+                None,
+                Some(Duration::ZERO),
+                &CancellationToken::new(),
+                &mut |_| {},
+                loopback_opts,
+            )
+            .expect_err("corrupted download must fail SHA-256 verification");
+        assert!(err.message.contains("SHA-256"), "got: {err}");
+        let dirs_after = std::fs::read_dir(&updates_dir).unwrap().count();
+        assert_eq!(
+            dirs_after, dirs_before,
+            "failed download stage_dir must be cleaned up by RAII StageDirGuard"
+        );
+
+        drop(server.join());
     }
 }

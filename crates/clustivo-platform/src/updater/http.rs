@@ -302,6 +302,12 @@ pub enum HttpClientError {
     ResponseTooLarge { limit: u64 },
     #[error("TLS error: {0}")]
     Tls(String),
+    #[error("HTTP status {status} from `{url}`")]
+    HttpStatus {
+        status: u16,
+        url: String,
+        retry_after_secs: Option<u64>,
+    },
     #[error("HTTP transport error: {0}")]
     Transport(String),
     #[error("I/O error: {0}")]
@@ -319,10 +325,72 @@ impl HttpClientError {
                 io::ErrorKind::NetworkDown
                     | io::ErrorKind::NetworkUnreachable
                     | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
             ),
             _ => false,
         }
     }
+
+    /// Returns `true` when an idempotent GET request may safely be retried with backoff.
+    ///
+    /// Security/policy failures (SSRF, redirect host pinning, HTTPS-only, TLS, response size,
+    /// cancellation) and permanent 4xx statuses are NEVER retryable.
+    #[must_use]
+    pub fn is_transient_retryable(&self) -> bool {
+        match self {
+            Self::Timeout(_) | Self::Transport(_) => true,
+            Self::HttpStatus { status, .. } => matches!(*status, 408 | 500 | 502 | 503 | 504),
+            Self::Io(io_err) => matches!(
+                io_err.kind(),
+                io::ErrorKind::TimedOut
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::Interrupted
+            ),
+            Self::InvalidUrl(_)
+            | Self::HttpsRequired(_)
+            | Self::SsrfBlocked { .. }
+            | Self::RedirectHostNotAllowed { .. }
+            | Self::DnsResolutionFailed(_)
+            | Self::Cancelled
+            | Self::TooManyRedirects
+            | Self::ResponseTooLarge { .. }
+            | Self::Tls(_) => false,
+        }
+    }
+}
+
+/// Parses an integer `Retry-After` response header (in seconds) if present and positive.
+#[must_use]
+pub fn parse_retry_after_secs(headers: &[(String, String)]) -> Option<u64> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+}
+
+fn check_content_length_cap(
+    headers: &[(String, String)],
+    limit: u64,
+) -> Result<(), HttpClientError> {
+    if let Some(len) = headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, v)| v.trim().parse::<u64>().ok())
+        && len > limit
+    {
+        return Err(HttpClientError::ResponseTooLarge { limit });
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -884,6 +952,7 @@ pub fn execute(
         .map_err(|e| map_ureq_error(e, &rejection, cancel))?;
     let status = resp.status().as_u16();
     let headers = collect_headers(&resp);
+    check_content_length_cap(&headers, opts.max_response_bytes)?;
     let mut body = Vec::new();
     let mut reader = resp.body_mut().as_reader();
     let mut chunk = [0u8; STREAM_CHUNK_BYTES];
@@ -940,11 +1009,13 @@ pub fn stream_to_writer<W: Write>(
     let status = resp.status().as_u16();
     let headers = collect_headers(&resp);
     if !(200..300).contains(&status) {
-        return Err(HttpClientError::Transport(format!(
-            "HTTP status {status} while streaming `{}`",
-            opts.url
-        )));
+        return Err(HttpClientError::HttpStatus {
+            status,
+            url: opts.url.clone(),
+            retry_after_secs: parse_retry_after_secs(&headers),
+        });
     }
+    check_content_length_cap(&headers, opts.max_response_bytes)?;
     let mut reader = resp.body_mut().as_reader();
     let mut chunk = [0u8; STREAM_CHUNK_BYTES];
     let mut bytes_written: u64 = 0;
@@ -1195,5 +1266,64 @@ mod tests {
         opts.proxy_url = Some("http://127.0.0.1:8080".to_owned());
         let rejection = Arc::new(Mutex::new(None));
         assert!(build_agent(&opts, rejection).is_ok());
+    }
+
+    #[test]
+    fn content_length_cap_and_http_status_retry_classification() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            for idx in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    drop(stream.read(&mut buf));
+                    let resp = if idx == 0 {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 999999\r\nConnection: close\r\n\r\nhi"
+                    } else {
+                        "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    };
+                    drop(stream.write_all(resp.as_bytes()));
+                }
+            }
+        });
+
+        // 1. Oversized Content-Length fails fast before reading body
+        let mut opts = HttpRequestOptions::updater_get(format!("http://{addr}/big"), 128);
+        opts.https_only = false;
+        opts.ssrf_policy.block_loopback = false;
+        let err = execute(&opts, &CancellationToken::new()).unwrap_err();
+        assert!(
+            matches!(err, HttpClientError::ResponseTooLarge { limit: 128 }),
+            "expected ResponseTooLarge, got {err:?}"
+        );
+
+        // 2. Non-2xx streaming response yields structured HttpStatus with Retry-After
+        let mut sink = Vec::new();
+        let err = stream_to_writer(&opts, &mut sink, &CancellationToken::new()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                HttpClientError::HttpStatus {
+                    status: 503,
+                    retry_after_secs: Some(5),
+                    ..
+                }
+            ),
+            "expected HttpStatus 503 with Retry-After, got {err:?}"
+        );
+        assert!(err.is_transient_retryable());
+        assert!(
+            !HttpClientError::HttpStatus {
+                status: 404,
+                url: "https://github.com/missing".to_owned(),
+                retry_after_secs: None,
+            }
+            .is_transient_retryable()
+        );
+        assert!(!HttpClientError::Tls("cert invalid".to_owned()).is_transient_retryable());
+        assert!(
+            HttpClientError::Io(io::Error::from(io::ErrorKind::TimedOut)).is_network_unavailable()
+        );
+        drop(handle.join());
     }
 }

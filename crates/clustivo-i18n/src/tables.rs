@@ -2650,6 +2650,11 @@ define_i18n_catalog! {
     ),
     NotifyTest => ("notify.test", "Send Test Alert", "Gửi thông báo thử"),
     SidebarPinnedTitle => ("sidebar.pinned_section", "PINNED", "ĐÃ GHIM"),
+    SidebarAddonsSection => (
+        "sidebar.addons_section",
+        "Add-ons & Ecosystem",
+        "Tiện Ích & Hệ Sinh Thái"
+    ),
     InspectorOverflowMenu => ("inspector.more_actions", "More", "Thêm"),
     InspectorTearOut => ("inspector.tear_out", "Pop out window", "Tách cửa sổ riêng"),
     LogsClearBuffer => ("logs.clear_buffer", "Clear", "Xoá log"),

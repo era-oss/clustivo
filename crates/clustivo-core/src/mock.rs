@@ -477,6 +477,41 @@ impl MockCoreBackend {
         snap
     }
 
+    fn mock_state_after_skip_change(&self) -> UpdateState {
+        let cfg = self.config();
+        let origin = self
+            .update_origin
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let last_rel = self.last_update_release.read().ok().and_then(|g| g.clone());
+        match last_rel {
+            Some(info) => {
+                if !origin.is_self_updatable() {
+                    UpdateState::ExternallyManaged {
+                        origin,
+                        release: Some(Box::new(info)),
+                    }
+                } else if info.update_available
+                    && !cfg.update_settings.is_version_skipped(&info.latest_version)
+                {
+                    UpdateState::Available(Box::new(info))
+                } else {
+                    UpdateState::UpToDate {
+                        current_version: info.current_version,
+                        checked_at_epoch_ms: info.checked_at_epoch_ms,
+                        from_cache: info.from_cache,
+                    }
+                }
+            }
+            None if !origin.is_self_updatable() => UpdateState::ExternallyManaged {
+                origin,
+                release: None,
+            },
+            None => UpdateState::Idle,
+        }
+    }
+
     fn mock_restored_update_state_after_cancel(&self) -> UpdateState {
         let cfg = self.config();
         let origin = self
@@ -3324,11 +3359,7 @@ impl CoreBackend for MockCoreBackend {
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.update_settings.skipped_version = (!norm.is_empty()).then_some(norm);
                 }
-                let state = clustivo_types::UpdateState::UpToDate {
-                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    checked_at_epoch_ms: Some(current_epoch_ms()),
-                    from_cache: true,
-                };
+                let state = self.mock_state_after_skip_change();
                 let snapshot = self.mock_update_status_snapshot(state.clone());
                 drop(
                     events
@@ -3343,16 +3374,40 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::SetUpdateSettings { settings } => {
+                let prev = self.config().update_settings;
                 if let Ok(mut cfg) = self.config.write() {
-                    cfg.update_settings = settings;
+                    cfg.update_settings = settings.clone();
                 }
-                let snapshot = self
-                    .mock_update_status_snapshot(self.mock_restored_update_state_after_cancel());
-                drop(
-                    events
-                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
-                        .await,
-                );
+                if prev.channel != settings.channel {
+                    if let Ok(mut g) = self.last_update_release.write() {
+                        *g = None;
+                    }
+                    let state = clustivo_types::UpdateState::Idle;
+                    let snapshot = self.mock_update_status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                } else if prev.skipped_version != settings.skipped_version {
+                    let state = self.mock_state_after_skip_change();
+                    let snapshot = self.mock_update_status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                }
                 Ok(())
             }
 
