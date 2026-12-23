@@ -3356,15 +3356,19 @@ struct ParsedCondition {
 fn is_inverted_condition(ctype: &str) -> bool {
     ctype.ends_with("Pressure")
         || ctype.starts_with("Frequent")
+        || ctype.ends_with("Problem")
+        || ctype.ends_with("Unavailable")
+        || ctype.ends_with("Unhealthy")
+        || ctype.ends_with("Failure")
+        || ctype.ends_with("Full")
+        || ctype.ends_with("Deadlock")
+        || ctype.ends_with("Corruption")
         || matches!(
             ctype,
-            "ReplicaFailure"
-                | "NetworkUnavailable"
-                | "KernelDeadlock"
+            "OutOfDisk"
+                | "KernelOops"
                 | "ReadonlyFilesystem"
                 | "CorruptDockerOverlay2"
-                | "DiskFull"
-                | "ContainerRuntimeUnhealthy"
                 | "Unschedulable"
                 | "Degraded"
                 | "Stalled"
@@ -3450,9 +3454,9 @@ fn format_condition_tooltip(cond: &ParsedCondition) -> String {
     tip
 }
 
-/// Structured Conditions section separating active issues, unknown states,
-/// healthy positive conditions (`Ready = True`), and inactive negative conditions
-/// (`MemoryPressure = False`, `DiskPressure = False`, etc.).
+/// Structured Conditions section prioritizing `Healthy` positive conditions (`Ready = True`)
+/// and healthy inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`)
+/// at the top, followed by `Not Met` / active fault / unknown conditions below.
 fn render_conditions_strip<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     raw_json: Option<&serde_json::Value>,
@@ -3478,6 +3482,34 @@ fn render_conditions_strip<S: GuiHost>(
             ConditionBucket::InactiveNegative => inactive_negative.push(cond),
         }
     }
+
+    // Deterministic ordering within every group:
+    // - Healthy positive: `Ready` pinned first, then alphabetical by condition type.
+    // - Inactive negative, active issues, unknown: alphabetical by condition type.
+    healthy_positive.sort_by(|a, b| {
+        let a_ready = a.ctype.eq_ignore_ascii_case("Ready");
+        let b_ready = b.ctype.eq_ignore_ascii_case("Ready");
+        b_ready.cmp(&a_ready).then_with(|| {
+            a.ctype
+                .to_ascii_lowercase()
+                .cmp(&b.ctype.to_ascii_lowercase())
+        })
+    });
+    inactive_negative.sort_by(|a, b| {
+        a.ctype
+            .to_ascii_lowercase()
+            .cmp(&b.ctype.to_ascii_lowercase())
+    });
+    active_issues.sort_by(|a, b| {
+        a.ctype
+            .to_ascii_lowercase()
+            .cmp(&b.ctype.to_ascii_lowercase())
+    });
+    unknown_conds.sort_by(|a, b| {
+        a.ctype
+            .to_ascii_lowercase()
+            .cmp(&b.ctype.to_ascii_lowercase())
+    });
 
     let active_count = active_issues.len();
     let unknown_count = unknown_conds.len();
@@ -3533,7 +3565,121 @@ fn render_conditions_strip<S: GuiHost>(
         .gap(8.0)
         .child(header);
 
-    // 1. Active / Abnormal / Unknown conditions rendered as full-width alert rows with inline reason & message.
+    // 1. Healthy positive conditions FIRST (`Ready = True`, `PodScheduled = True`, etc.).
+    let show_group_labels = issue_count > 0 || !inactive_negative.is_empty();
+    if !healthy_positive.is_empty() {
+        let mut group = col()
+            .key("inspector-conditions-healthy")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0);
+        if show_group_labels {
+            group = group.child(
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "inspector.conditions.healthy"),
+                    healthy_positive.len()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        }
+        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+        for cond in &healthy_positive {
+            let chip = row()
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(5.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(999.0)
+                .fill(theme.k8s.running.bg)
+                .border(1.0, theme.k8s.running.border)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .fill(theme.k8s.running.fg)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small_medium)
+                        .color(theme.k8s.running.fg)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(&cond.status)
+                        .font(theme.ty_mono_num)
+                        .color(theme.k8s.running.fg)
+                        .opacity(0.8),
+                )
+                .help(format_condition_tooltip(cond));
+            chips = chips.child(chip);
+        }
+        section = section.child(group.child(chips));
+    }
+
+    // 2. Healthy inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`, etc.)
+    //    rendered quietly in neutral style below positive `Healthy` chips and above `Not Met` alerts.
+    if !inactive_negative.is_empty() {
+        let mut group = col()
+            .key("inspector-conditions-inactive")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .child(
+                text(format!(
+                    "{} ({})",
+                    tr(lang, "inspector.conditions.not_occurring"),
+                    inactive_negative.len()
+                ))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+            );
+        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+        for cond in &inactive_negative {
+            let chip = row()
+                .shrink()
+                .min_w(0.0)
+                .center_y()
+                .gap(5.0)
+                .px(7.0)
+                .py(2.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    el().size(6.0, 6.0)
+                        .radius(3.0)
+                        .border(1.0, k.c.text_muted)
+                        .opacity(0.65)
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(&cond.status)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_muted)
+                        .opacity(0.75),
+                )
+                .help(format_condition_tooltip(cond));
+            chips = chips.child(chip);
+        }
+        group = group.child(chips);
+        section = section.child(group);
+    }
+
+    // 3. `Not Met` / Active fault / Unknown conditions placed BELOW healthy conditions.
     if issue_count > 0 {
         let mut issues_col = col()
             .key("inspector-conditions-active")
@@ -3615,120 +3761,6 @@ fn render_conditions_strip<S: GuiHost>(
             issues_col = issues_col.child(issue_row);
         }
         section = section.child(issues_col);
-    }
-
-    // 2. Healthy positive conditions (`Ready = True`, `PodScheduled = True`, etc.).
-    let show_group_labels = issue_count > 0 || !inactive_negative.is_empty();
-    if !healthy_positive.is_empty() {
-        let mut group = col()
-            .key("inspector-conditions-healthy")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0);
-        if show_group_labels {
-            group = group.child(
-                text(format!(
-                    "{} ({})",
-                    tr(lang, "inspector.conditions.healthy"),
-                    healthy_positive.len()
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-            );
-        }
-        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
-        for cond in &healthy_positive {
-            let chip = row()
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .gap(5.0)
-                .px(7.0)
-                .py(2.0)
-                .radius(999.0)
-                .fill(theme.k8s.running.bg)
-                .border(1.0, theme.k8s.running.border)
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .fill(theme.k8s.running.fg)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(&cond.ctype)
-                        .font(k.ty.small_medium)
-                        .color(theme.k8s.running.fg)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(&cond.status)
-                        .font(theme.ty_mono_num)
-                        .color(theme.k8s.running.fg)
-                        .opacity(0.8),
-                )
-                .help(format_condition_tooltip(cond));
-            chips = chips.child(chip);
-        }
-        section = section.child(group.child(chips));
-    }
-
-    // 3. Inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`, etc.)
-    //    rendered quietly in neutral style so they are never confused with active faults or `Ready ✓`.
-    if !inactive_negative.is_empty() {
-        let mut group = col()
-            .key("inspector-conditions-inactive")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .child(
-                text(format!(
-                    "{} ({})",
-                    tr(lang, "inspector.conditions.not_occurring"),
-                    inactive_negative.len()
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted),
-            );
-        let mut chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
-        for cond in &inactive_negative {
-            let chip = row()
-                .shrink()
-                .min_w(0.0)
-                .center_y()
-                .gap(5.0)
-                .px(7.0)
-                .py(2.0)
-                .radius(6.0)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak)
-                .child(
-                    el().size(6.0, 6.0)
-                        .radius(3.0)
-                        .border(1.0, k.c.text_muted)
-                        .opacity(0.65)
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(&cond.ctype)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(&cond.status)
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .opacity(0.75),
-                )
-                .help(format_condition_tooltip(cond));
-            chips = chips.child(chip);
-        }
-        group = group.child(chips);
-        section = section.child(group);
     }
 
     Some(section)
@@ -10498,6 +10530,19 @@ mod tests {
         assert_eq!(
             classify_condition("Initialized", "True").1,
             ConditionBucket::HealthyPositive
+        );
+        // Node Problem Detector inverted conditions (`False` = healthy inactive, `True` = active issue).
+        assert_eq!(
+            classify_condition("NTPProblem", "False").1,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            classify_condition("OutOfDisk", "False").1,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            classify_condition("KernelOops", "True").1,
+            ConditionBucket::ActiveIssue
         );
     }
 

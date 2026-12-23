@@ -558,3 +558,126 @@ fn inspector_narrow_960x620_pod_and_resource_containment() {
         }
     });
 }
+
+#[test]
+fn node_overview_renders_healthy_conditions_above_not_met_conditions() {
+    run_on_large_stack(|| {
+        let mut state = build_mock_preview_state("workloads");
+        state.config.theme = ThemeKind::Adaptive;
+        state.active_view = ActiveView::Workloads;
+        state.active_kind = ResourceKindRef::node();
+
+        let cid = state.active_cluster.clone().expect("active cluster");
+        let node_canonical = ResourceKindRef::node().canonical_key();
+        let node_key = state
+            .clusters
+            .get(&cid)
+            .and_then(|cs| cs.resources_by_kind.get(&node_canonical))
+            .and_then(|v| v.first())
+            .map(|r| r.key.clone())
+            .expect("seeded node");
+
+        state.open_inspector_local(node_key.clone(), InspectorTab::Overview);
+        state.inspector.presentation = InspectorPresentationMode::SideDrawer;
+        state.widgets.inspector_pane.set_open(true);
+        state.inspector.raw_json = Some(serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Node",
+            "metadata": {
+                "name": node_key.name,
+                "uid": node_key.uid.0
+            },
+            "status": {
+                "nodeInfo": {
+                    "kubeletVersion": "v1.31.6-eks",
+                    "osImage": "Bottlerocket OS 1.32.0",
+                    "containerRuntimeVersion": "containerd://1.7.25"
+                },
+                "conditions": [
+                    {
+                        "type": "CustomNodePluginReady",
+                        "status": "False",
+                        "reason": "PluginNotInitialized",
+                        "message": "Waiting for optional node plugin warmup"
+                    },
+                    {
+                        "type": "MemoryPressure",
+                        "status": "False",
+                        "reason": "KubeletHasSufficientMemory"
+                    },
+                    {
+                        "type": "DiskPressure",
+                        "status": "False",
+                        "reason": "KubeletHasNoDiskPressure"
+                    },
+                    {
+                        "type": "PIDPressure",
+                        "status": "False",
+                        "reason": "KubeletHasSufficientPID"
+                    },
+                    {
+                        "type": "NetworkUnavailable",
+                        "status": "False",
+                        "reason": "RouteCreated"
+                    },
+                    {
+                        "type": "NTPProblem",
+                        "status": "False",
+                        "reason": "NTPUp"
+                    },
+                    {
+                        "type": "Ready",
+                        "status": "True",
+                        "reason": "KubeletReady",
+                        "message": "kubelet is posting ready status"
+                    }
+                ]
+            }
+        }));
+        state.reference_now_ms = Some(PREVIEW_NOW_MS);
+
+        let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt.settle_all();
+        rt.frame(0.0);
+
+        let elems = rt.elements();
+        let healthy = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("inspector-conditions-healthy"))
+            .expect("inspector-conditions-healthy must be mounted");
+        let inactive = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("inspector-conditions-inactive"))
+            .expect("inspector-conditions-inactive must be mounted");
+        let active = elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some("inspector-conditions-active"))
+            .expect("inspector-conditions-active must be mounted");
+
+        assert!(
+            healthy.rect[1] < inactive.rect[1],
+            "Healthy conditions (y={}) must render above Not Occurring conditions (y={})",
+            healthy.rect[1],
+            inactive.rect[1]
+        );
+        assert!(
+            inactive.rect[1] < active.rect[1],
+            "Healthy/Not Occurring conditions (y={}) must render above Not Met conditions (y={})",
+            inactive.rect[1],
+            active.rect[1]
+        );
+        assert!(
+            healthy.rect[1] < active.rect[1],
+            "Healthy conditions (y={}) must render above Not Met conditions (y={})",
+            healthy.rect[1],
+            active.rect[1]
+        );
+
+        maybe_save_shot(
+            &mut rt,
+            "CLUSTIVO_INSPECTOR_SHOT_PREFIX",
+            "node_overview_conditions_dark.png",
+        );
+    });
+}
