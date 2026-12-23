@@ -611,3 +611,236 @@ fn wave1b_sidebar_above_fold_logs_modal_inspector_wide_modal_and_global_scope_au
         );
     });
 }
+
+#[test]
+fn toolbar_pills_never_overlap_across_viewports_locales_and_inspector() {
+    run_on_large_stack(|| {
+        let dump_dir = std::env::var_os("CLUSTIVO_BRAND_DUMP_DIR").map(std::path::PathBuf::from);
+        let leading_keys = [
+            "header-version-pill",
+            "header-prod-pill",
+            "toolbar-break-glass-countdown-pill",
+        ];
+        let trailing_keys = [
+            "header-new-manifest-btn",
+            "header-namespace-btn",
+            "header-error-zoom-btn",
+            "header-ro-lock-btn",
+            "header-palette-btn",
+            "header-theme-btn",
+            "header-lang-btn",
+        ];
+
+        struct Case {
+            tag: &'static str,
+            scene: &'static str,
+            viewport: (f32, f32),
+            lang: clustivo_types::Language,
+            theme: clustivo_types::ThemeKind,
+            dark: bool,
+            font_scale: f32,
+            inspector_open: bool,
+            break_glass: bool,
+        }
+
+        let cases = [
+            Case {
+                tag: "brand_pulse_1280_dark",
+                scene: "pulse",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_1280_light",
+                scene: "pulse",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::StudioLight,
+                dark: false,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_workloads_1280_inspector",
+                scene: "workloads-inspector",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: true,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_dark",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_scaled",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.15,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_1280_vi",
+                scene: "pulse",
+                viewport: (1280.0, 800.0),
+                lang: clustivo_types::Language::Vi,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_vi",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::Vi,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_vi_scaled",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::Vi,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.15,
+                inspector_open: false,
+                break_glass: false,
+            },
+            Case {
+                tag: "brand_pulse_960_break_glass",
+                scene: "pulse",
+                viewport: (960.0, 620.0),
+                lang: clustivo_types::Language::En,
+                theme: clustivo_types::ThemeKind::Adaptive,
+                dark: true,
+                font_scale: 1.0,
+                inspector_open: false,
+                break_glass: true,
+            },
+        ];
+
+        for c in cases {
+            let mut state = build_mock_preview_state(c.scene);
+            state.config.language = c.lang;
+            state.config.theme = c.theme;
+            state.config.ui_font_scale = c.font_scale;
+            state.inspector.open = c.inspector_open;
+            if c.break_glass {
+                let cid = state.active_cluster.clone().expect("active cluster");
+                let cluster_name = state.cluster_display_name(&cid);
+                state
+                    .break_glass_states
+                    .push(clustivo_types::BreakGlassUnlockState {
+                        cluster_id: cid,
+                        cluster_name,
+                        unlocked_at_epoch_ms: state.reference_now_ms.unwrap_or(0) - 60_000,
+                        expires_at_epoch_ms: state.reference_now_ms.unwrap_or(0) + 540_000,
+                        duration: clustivo_types::BreakGlassDuration::Minutes15,
+                        reason: Some("Incident verification".to_owned()),
+                    });
+            }
+
+            let mut rt = Runtime::new(state, view_gui, c.viewport, Env::new(c.dark, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+
+            let elements = rt.elements();
+            let toolbar = elements
+                .iter()
+                .find(|e| e.key.as_deref() == Some("toolbar"))
+                .unwrap_or_else(|| panic!("[{}] missing toolbar", c.tag));
+            let tb_right = toolbar.rect[0] + toolbar.rect[2];
+
+            let present_leading: Vec<(&str, [f32; 4])> = leading_keys
+                .iter()
+                .filter_map(|k| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(*k))
+                        .map(|e| (*k, e.rect))
+                })
+                .collect();
+            let present_trailing: Vec<(&str, [f32; 4])> = trailing_keys
+                .iter()
+                .filter_map(|k| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(*k))
+                        .map(|e| (*k, e.rect))
+                })
+                .collect();
+
+            for (lk, lr) in &present_leading {
+                for (tk, tr_rect) in &present_trailing {
+                    assert!(
+                        lr[0] + lr[2] <= tr_rect[0] + 1.0,
+                        "[{}] leading pill `{lk}` ({lr:?}) overlaps trailing `{tk}` ({tr_rect:?})",
+                        c.tag
+                    );
+                }
+            }
+            for (tk, tr_rect) in &present_trailing {
+                assert!(
+                    tr_rect[0] + tr_rect[2] <= tb_right + 1.5,
+                    "[{}] trailing `{tk}` ({tr_rect:?}) overflows toolbar right edge {tb_right:.1}",
+                    c.tag
+                );
+            }
+
+            if let Some(dir) = &dump_dir {
+                let path = dir.join(format!("{}.png", c.tag));
+                let (w, h) = render_runtime_png_cpu(&mut rt, &path).expect("render png");
+                assert_eq!((w, h), (c.viewport.0 as u32, c.viewport.1 as u32));
+            }
+        }
+    });
+}
+
+#[test]
+fn vietnamese_sidebar_filter_matches_diacritic_and_ascii_queries() {
+    run_on_large_stack(|| {
+        for query in ["tổng quan", "TONG QUAN", "tong"] {
+            let mut state = build_mock_preview_state("pulse");
+            state.config.language = clustivo_types::Language::Vi;
+            state.sidebar_filter_query = query.to_owned();
+            state.widgets.sidebar_filter_edit.text = query.to_owned();
+            let mut rt = Runtime::new(state, view_gui, (1280.0, 800.0), Env::new(true, 1.0));
+            rt.frame(0.0);
+            rt.settle_all();
+            rt.frame(0.0);
+            let els = rt.elements();
+            assert!(
+                els.iter()
+                    .any(|e| e.key.as_deref() == Some("nav-view-Pulse")),
+                "Vietnamese query `{query}` must match Tổng Quan Cụm (`nav-view-Pulse`)"
+            );
+        }
+    });
+}

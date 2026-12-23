@@ -373,15 +373,15 @@ pub fn strip_release_install_boilerplate(raw: &str) -> &str {
     raw.trim()
 }
 
-/// Sanitizes a GitHub Release HTML URL, enforcing `https://github.com/...` with no control
-/// characters or whitespace and falling back to the canonical `DEFAULT_UPDATE_REPO` release URL.
+/// Sanitizes a GitHub Release HTML URL, enforcing `https://github.com/<repo>/` with no control
+/// characters or whitespace and falling back to the canonical `repo` release URL.
 #[must_use]
 pub fn sanitize_release_url(raw: Option<&str>, repo: &str, raw_tag: &str) -> String {
+    let clean_repo = repo.trim().trim_matches('/');
+    let expected_prefix = format!("https://github.com/{}/", clean_repo.to_ascii_lowercase());
     if let Some(candidate) = raw.map(str::trim).filter(|s| !s.is_empty())
         && validate_https_update_url(candidate, "release page").is_ok()
-        && candidate
-            .to_ascii_lowercase()
-            .starts_with("https://github.com/")
+        && candidate.to_ascii_lowercase().starts_with(&expected_prefix)
     {
         return candidate.to_owned();
     }
@@ -391,12 +391,9 @@ pub fn sanitize_release_url(raw: Option<&str>, repo: &str, raw_tag: &str) -> Str
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
     {
-        format!(
-            "https://github.com/{}/releases/tag/{clean_tag}",
-            repo.trim()
-        )
+        format!("https://github.com/{clean_repo}/releases/tag/{clean_tag}")
     } else {
-        format!("https://github.com/{}/releases", repo.trim())
+        format!("https://github.com/{clean_repo}/releases")
     }
 }
 
@@ -2994,11 +2991,14 @@ mod tests {
             ),
             "https://github.com/era-oss/clustivo/releases/tag/v0.3.0"
         );
-        // Non-GitHub, HTTP, javascript:, and empty URLs fall back safely to canonical GitHub tag URL
+        // Non-GitHub, wrong-repo, prefix-spoofed, HTTP, javascript:, and empty URLs fall back safely
         for bad in [
             Some("javascript:alert(1)"),
             Some("http://github.com/era-oss/clustivo/releases/tag/v0.3.0"),
             Some("https://evil.example/phish"),
+            Some("https://github.com/other-org/other-repo/releases/tag/v0.3.0"),
+            Some("https://github.com/era-oss/clustivo-fork/releases/tag/v0.3.0"),
+            Some("https://github.com/era-oss/clustivo"),
             Some("https://github.com/era-oss/clustivo\r\nX-Injected: 1"),
             None,
         ] {

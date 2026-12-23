@@ -1550,17 +1550,18 @@ fn stacked_phase_bar(segments: Vec<(f32, Color)>, track_color: Color) -> El {
 
 fn format_cpu_headline(lang: clustivo_types::Language, used_m: u64, alloc_m: u64) -> String {
     let used = format_millicores(lang, used_m);
+    let cores_unit = tr(lang, "overview.cores_unit");
     if alloc_m > 0 {
         let alloc = format_millicores(lang, alloc_m);
         if alloc.ends_with('m') {
             format!("{used} / {alloc}")
         } else {
-            format!("{used} / {alloc} cores")
+            format!("{used} / {alloc} {cores_unit}")
         }
     } else if used.ends_with('m') {
         used
     } else {
-        format!("{used} cores")
+        format!("{used} {cores_unit}")
     }
 }
 
@@ -1692,7 +1693,7 @@ fn render_cpu_allocation_card(
                 theme,
             ))
             .child(
-                text("Usage N/A (Req/Alloc)")
+                text(tr(lang, "overview.usage_na_req_alloc"))
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .truncate()
@@ -1937,7 +1938,7 @@ fn render_memory_allocation_card(
                 theme,
             ))
             .child(
-                text("Usage N/A (Req/Alloc)")
+                text(tr(lang, "overview.usage_na_req_alloc"))
                     .font(k.ty.small)
                     .color(k.c.text_faint)
                     .truncate()
@@ -2157,7 +2158,8 @@ fn render_pods_allocation_card<S: GuiHost>(
     };
 
     let pods_sub = if cap > 0 {
-        format!("{free_slots} free slots")
+        let count_s = free_slots.to_string();
+        tr_fmt(lang, "overview.pods_free_slots", &[("count", &count_s)])
     } else {
         "Node pod capacity pending".to_owned()
     };
@@ -2207,7 +2209,13 @@ fn render_pods_allocation_card<S: GuiHost>(
                         .gap(5.0)
                         .child(
                             text(if cap > 0 {
-                                format!("{} / {cap} active", ov.pods_active)
+                                let active_s = ov.pods_active.to_string();
+                                let cap_s = cap.to_string();
+                                tr_fmt(
+                                    lang,
+                                    "overview.pods_active_ratio",
+                                    &[("active", &active_s), ("cap", &cap_s)],
+                                )
                             } else {
                                 format!("{} total pods", ov.pods_total)
                             })

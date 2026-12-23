@@ -257,3 +257,17 @@ pub static ICON_COLLAPSE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.2 4L10.2 8L6.2 12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
 };
+
+/// Clustivo Concept B (Cluster Triad) full-color brand mark tuned for dark surfaces.
+pub static ICON_CLUSTIVO_BRAND_DARK: Icon = Icon {
+    name: "clustivo-brand-triad-dark",
+    view: 640.0,
+    body: r##"<g transform="translate(-192 -182)"><path d="M 489.48 459.00 Q 512.00 472.00 534.52 459.00 L 709.45 358.00 Q 731.97 345.00 709.45 332.00 L 534.52 231.00 Q 512.00 218.00 489.48 231.00 L 314.55 332.00 Q 292.03 345.00 314.55 358.00 Z" fill="#F8FAFC"/><path d="M 454.84 519.00 Q 477.36 532.00 477.36 558.00 L 477.36 760.00 Q 477.36 786.00 454.84 773.00 L 279.91 672.00 Q 257.39 659.00 257.39 633.00 L 257.39 431.00 Q 257.39 405.00 279.91 418.00 Z" fill="#38BDF8"/><path d="M 546.64 558.00 Q 546.64 532.00 569.16 519.00 L 744.09 418.00 Q 766.61 405.00 766.61 431.00 L 766.61 633.00 Q 766.61 659.00 744.09 672.00 L 569.16 773.00 Q 546.64 786.00 546.64 760.00 Z" fill="#0284C7"/></g>"##,
+};
+
+/// Clustivo Concept B (Cluster Triad) full-color brand mark tuned for light surfaces.
+pub static ICON_CLUSTIVO_BRAND_LIGHT: Icon = Icon {
+    name: "clustivo-brand-triad-light",
+    view: 640.0,
+    body: r##"<g transform="translate(-192 -182)"><path d="M 489.48 459.00 Q 512.00 472.00 534.52 459.00 L 709.45 358.00 Q 731.97 345.00 709.45 332.00 L 534.52 231.00 Q 512.00 218.00 489.48 231.00 L 314.55 332.00 Q 292.03 345.00 314.55 358.00 Z" fill="#38BDF8"/><path d="M 454.84 519.00 Q 477.36 532.00 477.36 558.00 L 477.36 760.00 Q 477.36 786.00 454.84 773.00 L 279.91 672.00 Q 257.39 659.00 257.39 633.00 L 257.39 431.00 Q 257.39 405.00 279.91 418.00 Z" fill="#0284C7"/><path d="M 546.64 558.00 Q 546.64 532.00 569.16 519.00 L 744.09 418.00 Q 766.61 405.00 766.61 431.00 L 766.61 633.00 Q 766.61 659.00 744.09 672.00 L 569.16 773.00 Q 546.64 786.00 546.64 760.00 Z" fill="#0F172A"/></g>"##,
+};

@@ -87,9 +87,29 @@ pub fn render_shell<S: GuiHost>(
         dispatch,
     );
 
+    let sidebar_est_w = if gui.sidebar_icon_rail {
+        64.0
+    } else if gui.widgets.sidebar_pane.is_open() {
+        gui.widgets.sidebar_pane.width().max(220.0)
+    } else {
+        0.0
+    };
+    let inspector_est_w = if gui.inspector.open
+        && gui.inspector.presentation != InspectorPresentationMode::WideModal
+    {
+        ctx.inspector_width
+    } else {
+        0.0
+    };
+    let toolbar_w = cx
+        .layout_size("toolbar")
+        .map(|s| s[0])
+        .filter(|w| *w >= 120.0)
+        .unwrap_or_else(|| (root_size[0] - 54.0 - sidebar_est_w - inspector_est_w).max(200.0));
+
     let mut layer = Vec::new();
     let sidebar_el = render_sidebar(&ctx);
-    let toolbar = build_toolbar(&ctx);
+    let toolbar = build_toolbar(&ctx, toolbar_w);
     let primary_view = crate::views::render_active_view(&ctx, &mut layer);
     let inspector_is_wide_modal =
         gui.inspector.open && gui.inspector.presentation == InspectorPresentationMode::WideModal;
@@ -1481,6 +1501,21 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
         clusters_col = clusters_col.child(tipped_tile);
     }
 
+    let brand_icon = if theme.dark {
+        &sidebar_icons::ICON_CLUSTIVO_BRAND_DARK
+    } else {
+        &sidebar_icons::ICON_CLUSTIVO_BRAND_LIGHT
+    };
+    let brand_bg = if theme.dark {
+        k.c.bg_deep
+    } else {
+        k.c.layer_01
+    };
+    let brand_border = if theme.dark {
+        Color::WHITE.alpha(0.16)
+    } else {
+        Color::BLACK.alpha(0.14)
+    };
     let brand_btn = Tooltip::new("tt-hotbar-brand")
         .placement(Placement::Right)
         .trigger(
@@ -1488,20 +1523,15 @@ fn render_hotbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) ->
                 .key("hotbar-brand")
                 .role("button")
                 .label(tr(lang, "a11y.hotbar_brand"))
-                .size(38.0, 32.0)
+                .size(34.0, 34.0)
                 .center()
-                .radius(8.0)
-                .fill(k.c.text_accent.alpha(0.16))
-                .border(1.0, k.c.text_accent)
+                .radius(9.0)
+                .fill(brand_bg)
+                .border(1.0, brand_border)
                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                     dispatch(s, tx, GuiAction::EnterGlobalScope(ActiveView::Fleet));
                 })
-                .child(
-                    text("CL")
-                        .font(theme.ty_section)
-                        .color(k.c.text_accent)
-                        .a11y_hidden(),
-                ),
+                .child(icon(brand_icon, 24.0).a11y_hidden()),
         )
         .text(k, tr(lang, "nav.fleet"))
         .build(k, layer);
@@ -1886,7 +1916,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
         .key("ns-picker-search-input")
         .w_full();
 
-    let query = gui.ns_picker_filter.trim().to_ascii_lowercase();
+    let query = fold_search_text(gui.ns_picker_filter.trim());
     // T4-48: Union of namespaces across all selected clusters + multi-select checkboxes for `NamespaceScope::Multiple`.
     let namespaces = gui.union_selected_namespaces();
 
@@ -1918,7 +1948,7 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
         );
 
     for ns in &namespaces {
-        if !query.is_empty() && !ns.to_ascii_lowercase().contains(&query) {
+        if !query.is_empty() && !fold_search_text(ns).contains(&query) {
             continue;
         }
         let is_checked = match &gui.namespace_scope {
@@ -2035,13 +2065,18 @@ fn mount_namespace_picker_popover<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer:
 
 /// Unified single Toolbar header inside `SplitView::toolbar`, adapting cleanly between
 /// Global Mode (`All Clusters`) and Per-Cluster Mode (`lens-2026` §1.3, `BUG-18`).
-fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
+fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, toolbar_w: f32) -> Toolbar {
     let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
     let in_global_scope = gui.active_view.scope() == ViewScope::Global;
+    let font_scale = gui.config.clamped_font_scale();
+    // Scale thresholds inversely with font scale so enlarged UI text also compacts gracefully.
+    let eff_toolbar_w = toolbar_w / font_scale.max(1.0);
+    let compact_toolbar = eff_toolbar_w < 820.0;
+    let ultra_compact_toolbar = eff_toolbar_w < 640.0;
 
     let cluster_label = gui
         .active_cluster
@@ -2065,32 +2100,41 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         format!("{cluster_label} › {}", tr(lang, gui.active_view.i18n_key()))
     };
 
-    let mut title_row = row().gap(8.0).center_y().shrink().min_w(0.0).child(
-        text(view_title)
-            .key("header-view-title")
-            .font(theme.ty_page_title)
-            .color(k.c.text_base)
-            .truncate()
-            .shrink()
-            .min_w(0.0),
-    );
+    let mut title_row = row()
+        .gap(if compact_toolbar { 6.0 } else { 8.0 })
+        .center_y()
+        .shrink()
+        .min_w(0.0)
+        .clip_rounded(0.0)
+        .child(
+            text(view_title)
+                .key("header-view-title")
+                .font(theme.ty_page_title)
+                .color(k.c.text_base)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
 
     if !in_global_scope {
-        if let Some(ver) = gui
-            .active_cluster_state()
-            .and_then(|cs| cs.entry.server_version.as_deref())
+        if !compact_toolbar
+            && let Some(ver) = gui
+                .active_cluster_state()
+                .and_then(|cs| cs.entry.server_version.as_deref())
         {
             // T4-49: Attach full distro version hover tooltip on stripped version pill.
-            title_row =
-                title_row.child(chip_pill(&strip_distro_version(ver), theme).help(ver.to_owned()));
+            title_row = title_row.child(
+                chip_pill(&strip_distro_version(ver), theme)
+                    .key("header-version-pill")
+                    .help(ver.to_owned()),
+            );
         }
 
         if gui.is_production(None) {
-            title_row = title_row.child(status_pill(
-                tr(lang, "shell.prod_badge"),
-                theme.k8s.prod_lock,
-                theme,
-            ));
+            title_row = title_row.child(
+                status_pill(tr(lang, "shell.prod_badge"), theme.k8s.prod_lock, theme)
+                    .key("header-prod-pill"),
+            );
         }
 
         // F-20.8 / BUG-18: Active-cluster-aware Break-Glass Countdown Pill with cluster name + `+N` count & 1-click Re-lock!
@@ -2105,7 +2149,11 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
                 String::new()
             };
             let base_pill = tr_fmt(lang, "break_glass.countdown_pill", &[("time", &time_str)]);
-            let pill_label = format!("{bg_name}: {base_pill}{extra}");
+            let pill_label = if compact_toolbar {
+                format!("{base_pill}{extra}")
+            } else {
+                format!("{bg_name}: {base_pill}{extra}")
+            };
             let bg_cid = bg.cluster_id.clone();
             title_row = title_row.child(
                 Button::new(pill_label)
@@ -2116,7 +2164,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
                     })
                     .build(k)
                     .key("toolbar-break-glass-countdown-pill")
-                    .max_w(240.0),
+                    .max_w(if compact_toolbar { 140.0 } else { 240.0 }),
             );
         }
     }
@@ -2125,12 +2173,17 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
     let global_ro = gui.config.global_read_only;
     let cluster_ro = !in_global_scope && gui.is_cluster_only_read_only(None);
     let ro_active = global_ro || cluster_ro;
-    let ro_label = if global_ro {
+    let ro_full_label = if global_ro {
         "🔒 Global RO"
     } else if cluster_ro {
         "🔒 Cluster RO"
     } else {
         "RW"
+    };
+    let ro_label = if compact_toolbar && ro_active {
+        "🔒 RO"
+    } else {
+        ro_full_label
     };
     let ro_btn = Button::new(ro_label)
         .variant(if ro_active {
@@ -2144,7 +2197,8 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         })
         .build(k)
         .key("header-ro-lock-btn")
-        .label(tr(lang, "shell.read_only_badge"));
+        .label(tr(lang, "shell.read_only_badge"))
+        .help(ro_full_label);
 
     // Command Palette (`:` / `Ctrl+K`) Trigger
     let palette_btn = Button::new("⌘K")
@@ -2164,20 +2218,22 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         ThemeKind::HighContrast => ThemeKind::K9sDense,
         ThemeKind::K9sDense => ThemeKind::Adaptive,
     };
-    let theme_btn = Button::new(match gui.config.theme {
-        ThemeKind::Adaptive => tr(lang, "theme.short.adaptive"),
-        ThemeKind::StudioLight => tr(lang, "theme.short.studio_light"),
-        ThemeKind::HighContrast => tr(lang, "theme.short.high_contrast"),
-        ThemeKind::K9sDense => tr(lang, "theme.short.k9s_dense"),
-    })
-    .variant(ButtonVariant::Ghost)
-    .control_size(ControlSize::Small)
-    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-        dispatch(s, tx, GuiAction::SetTheme(next_theme));
-    })
-    .build(k)
-    .key("header-theme-btn")
-    .label(tr(lang, "settings.theme"));
+    let theme_btn = (!ultra_compact_toolbar).then(|| {
+        Button::new(match gui.config.theme {
+            ThemeKind::Adaptive => tr(lang, "theme.short.adaptive"),
+            ThemeKind::StudioLight => tr(lang, "theme.short.studio_light"),
+            ThemeKind::HighContrast => tr(lang, "theme.short.high_contrast"),
+            ThemeKind::K9sDense => tr(lang, "theme.short.k9s_dense"),
+        })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetTheme(next_theme));
+        })
+        .build(k)
+        .key("header-theme-btn")
+        .label(tr(lang, "settings.theme"))
+    });
 
     let next_lang = match lang {
         Language::En => Language::Vi,
@@ -2193,7 +2249,11 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
         .key("header-lang-btn")
         .label(tr(lang, "settings.language"));
 
-    let mut trailing = row().gap(5.0).center_y().shrink().min_w(0.0);
+    let mut trailing = row()
+        .gap(if compact_toolbar { 4.0 } else { 5.0 })
+        .center_y()
+        .shrink()
+        .min_w(0.0);
 
     if !in_global_scope {
         // Searchable Namespace Picker trigger (`F-01.6`), truncated cleanly for narrow panes (`GUI-14`)
@@ -2203,6 +2263,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             NamespaceScope::Multiple(list) => format!("ns ({}) ▾", list.len()),
         };
         let ns_display = ns_label.clone();
+        let ns_max_w = if ultra_compact_toolbar { 86.0 } else { 116.0 };
         let ns_btn = Button::new(ns_label)
             .label_with(move |font, ink| {
                 text(ns_display)
@@ -2211,7 +2272,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
                     .truncate()
                     .shrink()
                     .min_w(0.0)
-                    .max_w(116.0)
+                    .max_w(ns_max_w)
             })
             .variant(if gui.ns_picker_open {
                 ButtonVariant::Submit
@@ -2228,7 +2289,7 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             .min_w(0.0);
 
         // T4-61: `+ New Manifest` launcher in toolbar (Blank YAML + 36 built-in templates).
-        let new_manifest_btn = Button::new("+ YAML")
+        let new_manifest_btn = Button::new(if ultra_compact_toolbar { "+" } else { "+ YAML" })
             .variant(ButtonVariant::Ghost)
             .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2236,34 +2297,41 @@ fn build_toolbar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> Toolbar {
             })
             .build(k)
             .key("header-new-manifest-btn")
-            .label("New Manifest");
+            .label("New Manifest")
+            .help("New Manifest (+ YAML)");
 
         // Error Zoom Pill
-        let ez_btn = Button::new(if gui.error_zoom {
-            format!("{} ●", tr(lang, "shell.error_zoom"))
+        let ez_full_label = tr(lang, "shell.error_zoom");
+        let ez_label = if ultra_compact_toolbar {
+            if gui.error_zoom { "! ●" } else { "!" }.to_owned()
+        } else if gui.error_zoom {
+            format!("{ez_full_label} ●")
         } else {
-            tr(lang, "shell.error_zoom").to_owned()
-        })
-        .variant(if gui.error_zoom {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Ghost
-        })
-        .control_size(ControlSize::Small)
-        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-            dispatch(s, tx, GuiAction::ToggleErrorZoom);
-        })
-        .build(k)
-        .key("header-error-zoom-btn");
+            ez_full_label.to_owned()
+        };
+        let ez_btn = Button::new(ez_label)
+            .variant(if gui.error_zoom {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleErrorZoom);
+            })
+            .build(k)
+            .key("header-error-zoom-btn")
+            .label(ez_full_label)
+            .help(ez_full_label);
 
         trailing = trailing.child(new_manifest_btn).child(ns_btn).child(ez_btn);
     }
 
-    trailing = trailing
-        .child(ro_btn)
-        .child(palette_btn)
-        .child(theme_btn)
-        .child(lang_btn);
+    trailing = trailing.child(ro_btn).child(palette_btn);
+    if let Some(tb) = theme_btn {
+        trailing = trailing.child(tb);
+    }
+    trailing = trailing.child(lang_btn);
 
     Toolbar::new().leading(title_row).trailing(trailing)
 }
@@ -2297,7 +2365,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     } else {
         gui.crd_search_query.trim()
     };
-    let query_lower = raw_query.to_ascii_lowercase();
+    let query_lower = fold_search_text(raw_query);
     let has_filter = !query_lower.is_empty();
 
     // -------------------------------------------------------------------------
@@ -2393,7 +2461,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     // -------------------------------------------------------------------------
     let pulse_label = tr(lang, "nav.cluster_overview");
     let pulse_matches = !has_filter
-        || pulse_label.to_ascii_lowercase().contains(&query_lower)
+        || fold_search_text(pulse_label).contains(&query_lower)
         || "pulse".contains(&query_lower)
         || "overview".contains(&query_lower);
     if pulse_matches {
@@ -2424,9 +2492,7 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let modules = gui.detected_modules();
     let autoscaling_label = tr(lang, "nav.autoscaling");
     let autoscaling_matches = !has_filter
-        || autoscaling_label
-            .to_ascii_lowercase()
-            .contains(&query_lower)
+        || fold_search_text(autoscaling_label).contains(&query_lower)
         || "autoscaling".contains(&query_lower)
         || "hpa".contains(&query_lower)
         || "keda".contains(&query_lower)
@@ -2984,10 +3050,10 @@ fn render_sidebar<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 if !has_filter {
                     return true;
                 }
-                let lbl = tr(lang, v.i18n_key()).to_ascii_lowercase();
+                let lbl = fold_search_text(tr(lang, v.i18n_key()));
                 lbl.contains(&query_lower)
-                    || v.as_slug().to_ascii_lowercase().contains(&query_lower)
-                    || title.to_ascii_lowercase().contains(&query_lower)
+                    || fold_search_text(v.as_slug()).contains(&query_lower)
+                    || fold_search_text(title).contains(&query_lower)
             })
             .collect();
         if matching_views.is_empty() {
@@ -3593,14 +3659,49 @@ fn is_ops_only_view(view: ActiveView) -> bool {
     )
 }
 
+/// Case- and diacritic-insensitive search folding for sidebar and namespace filtering,
+/// covering Vietnamese precomposed letters, `đ`/`Đ`, and Unicode combining marks.
+fn fold_search_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ('\u{0300}'..='\u{036F}').contains(&ch) {
+            continue;
+        }
+        let folded = match ch {
+            'đ' | 'Đ' => Some('d'),
+            'à' | 'á' | 'ả' | 'ã' | 'ạ' | 'ă' | 'ằ' | 'ắ' | 'ẳ' | 'ẵ' | 'ặ' | 'â' | 'ầ' | 'ấ'
+            | 'ẩ' | 'ẫ' | 'ậ' | 'À' | 'Á' | 'Ả' | 'Ã' | 'Ạ' | 'Ă' | 'Ằ' | 'Ắ' | 'Ẳ' | 'Ẵ' | 'Ặ'
+            | 'Â' | 'Ầ' | 'Ấ' | 'Ẩ' | 'Ẫ' | 'Ậ' => Some('a'),
+            'è' | 'é' | 'ẻ' | 'ẽ' | 'ẹ' | 'ê' | 'ề' | 'ế' | 'ể' | 'ễ' | 'ệ' | 'È' | 'É' | 'Ẻ'
+            | 'Ẽ' | 'Ẹ' | 'Ê' | 'Ề' | 'Ế' | 'Ể' | 'Ễ' | 'Ệ' => Some('e'),
+            'ì' | 'í' | 'ỉ' | 'ĩ' | 'ị' | 'Ì' | 'Í' | 'Ỉ' | 'Ĩ' | 'Ị' => Some('i'),
+            'ò' | 'ó' | 'ỏ' | 'õ' | 'ọ' | 'ô' | 'ồ' | 'ố' | 'ổ' | 'ỗ' | 'ộ' | 'ơ' | 'ờ' | 'ớ'
+            | 'ở' | 'ỡ' | 'ợ' | 'Ò' | 'Ó' | 'Ỏ' | 'Õ' | 'Ọ' | 'Ô' | 'Ồ' | 'Ố' | 'Ổ' | 'Ỗ' | 'Ộ'
+            | 'Ơ' | 'Ờ' | 'Ớ' | 'Ở' | 'Ỡ' | 'Ợ' => Some('o'),
+            'ù' | 'ú' | 'ủ' | 'ũ' | 'ụ' | 'ư' | 'ừ' | 'ứ' | 'ử' | 'ữ' | 'ự' | 'Ù' | 'Ú' | 'Ủ'
+            | 'Ũ' | 'Ụ' | 'Ư' | 'Ừ' | 'Ứ' | 'Ử' | 'Ữ' | 'Ự' => Some('u'),
+            'ỳ' | 'ý' | 'ỷ' | 'ỹ' | 'ỵ' | 'Ỳ' | 'Ý' | 'Ỷ' | 'Ỹ' | 'Ỵ' => {
+                Some('y')
+            }
+            _ => None,
+        };
+        if let Some(base) = folded {
+            out.push(base);
+        } else {
+            out.extend(ch.to_lowercase());
+        }
+    }
+    out
+}
+
 fn kind_matches_filter(rk: &ResourceKindRef, localized_label: &str, query_lower: &str) -> bool {
-    rk.kind.to_ascii_lowercase().contains(query_lower)
-        || rk.plural.to_ascii_lowercase().contains(query_lower)
-        || localized_label.to_ascii_lowercase().contains(query_lower)
+    fold_search_text(&rk.kind).contains(query_lower)
+        || fold_search_text(&rk.plural).contains(query_lower)
+        || fold_search_text(localized_label).contains(query_lower)
         || rk
             .short_names
             .iter()
-            .any(|s| s.to_ascii_lowercase().contains(query_lower))
+            .any(|s| fold_search_text(s).contains(query_lower))
 }
 
 fn is_gateway_api_group(group: &str) -> bool {
@@ -3964,15 +4065,15 @@ fn sidebar_domain_health(
 }
 
 fn crd_matches_search(rk: &ResourceKindRef, domain: &str, query_lower: &str) -> bool {
-    rk.kind.to_ascii_lowercase().contains(query_lower)
-        || rk.plural.to_ascii_lowercase().contains(query_lower)
-        || rk.group.to_ascii_lowercase().contains(query_lower)
-        || rk.api_version().to_ascii_lowercase().contains(query_lower)
-        || domain.to_ascii_lowercase().contains(query_lower)
+    fold_search_text(&rk.kind).contains(query_lower)
+        || fold_search_text(&rk.plural).contains(query_lower)
+        || fold_search_text(&rk.group).contains(query_lower)
+        || fold_search_text(&rk.api_version()).contains(query_lower)
+        || fold_search_text(domain).contains(query_lower)
         || rk
             .short_names
             .iter()
-            .any(|s| s.to_ascii_lowercase().contains(query_lower))
+            .any(|s| fold_search_text(s).contains(query_lower))
 }
 
 struct AddonGroup {
@@ -4144,7 +4245,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
 ) -> Sidebar {
     let outer_heading = tr(lang, "sidebar.addons_section");
     let outer_heading_matches = has_filter
-        && (outer_heading.to_ascii_lowercase().contains(query_lower)
+        && (fold_search_text(outer_heading).contains(query_lower)
             || "add-on".contains(query_lower)
             || "addon".contains(query_lower)
             || "ecosystem".contains(query_lower)
@@ -4207,8 +4308,8 @@ fn append_addons_sidebar_section<S: GuiHost>(
             .filter(|(_, key, slug, _, visible)| {
                 *visible
                     && (!sub_has_filter
-                        || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                        || heading.to_ascii_lowercase().contains(query_lower)
+                        || fold_search_text(tr(lang, key)).contains(query_lower)
+                        || fold_search_text(heading).contains(query_lower)
                         || "argo".contains(query_lower)
                         || slug.contains(query_lower))
             })
@@ -4301,8 +4402,8 @@ fn append_addons_sidebar_section<S: GuiHost>(
             .copied()
             .filter(|(_, key, slug, _)| {
                 !sub_has_filter
-                    || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                    || heading.to_ascii_lowercase().contains(query_lower)
+                    || fold_search_text(tr(lang, key)).contains(query_lower)
+                    || fold_search_text(heading).contains(query_lower)
                     || "flux".contains(query_lower)
                     || slug.contains(query_lower)
             })
@@ -4401,8 +4502,8 @@ fn append_addons_sidebar_section<S: GuiHost>(
             .copied()
             .filter(|(_, key, slug, _)| {
                 !sub_has_filter
-                    || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                    || heading.to_ascii_lowercase().contains(query_lower)
+                    || fold_search_text(tr(lang, key)).contains(query_lower)
+                    || fold_search_text(heading).contains(query_lower)
                     || "eso".contains(query_lower)
                     || "external".contains(query_lower)
                     || slug.contains(query_lower)
@@ -4458,7 +4559,7 @@ fn append_addons_sidebar_section<S: GuiHost>(
     // 4. Gateway API (official Kubernetes emblem)
     {
         let heading = tr(lang, "nav.gateway_api");
-        let heading_matches = sub_has_filter && heading.to_ascii_lowercase().contains(query_lower);
+        let heading_matches = sub_has_filter && fold_search_text(heading).contains(query_lower);
         let mut gw_kinds: Vec<&ResourceKindRef> = kinds
             .iter()
             .filter(|rk| is_gateway_api_group(&rk.group))
@@ -4579,8 +4680,8 @@ fn append_addons_sidebar_section<S: GuiHost>(
             .copied()
             .filter(|(_, key, slug, _)| {
                 !sub_has_filter
-                    || tr(lang, key).to_ascii_lowercase().contains(query_lower)
-                    || heading.to_ascii_lowercase().contains(query_lower)
+                    || fold_search_text(tr(lang, key)).contains(query_lower)
+                    || fold_search_text(heading).contains(query_lower)
                     || "dra".contains(query_lower)
                     || "gpu".contains(query_lower)
                     || slug.contains(query_lower)
@@ -6615,6 +6716,8 @@ mod tests {
         assert!(SidebarSectionId::EcosystemAddons.default_expanded(SidebarPersona::Developer));
         // Official CNCF / Kubernetes logos must carry explicit hex colors so Rune classifies them as IconKind::Color.
         for logo in [
+            &sidebar_icons::ICON_CLUSTIVO_BRAND_DARK,
+            &sidebar_icons::ICON_CLUSTIVO_BRAND_LIGHT,
             &sidebar_icons::ICON_ARGOCD,
             &sidebar_icons::ICON_FLUXCD,
             &sidebar_icons::ICON_EXTERNAL_SECRETS,
@@ -6637,5 +6740,21 @@ mod tests {
         );
         assert!(gateway_api_sort_rank("GatewayClass") < gateway_api_sort_rank("Gateway"));
         assert!(gateway_api_sort_rank("Gateway") < gateway_api_sort_rank("HTTPRoute"));
+    }
+
+    #[test]
+    fn fold_search_text_handles_vietnamese_diacritics_and_case() {
+        assert_eq!(fold_search_text("Tổng Quan Cụm"), "tong quan cum");
+        assert_eq!(fold_search_text("TỔNG QUAN"), "tong quan");
+        assert_eq!(fold_search_text("Điều Chỉnh"), "dieu chinh");
+        assert_eq!(fold_search_text("ĐỊA CHỈ"), "dia chi");
+        assert_eq!(
+            fold_search_text("Bảo Mật & Kiểm Toán"),
+            "bao mat & kiem toan"
+        );
+        // NFD decomposed form (e.g. `o` + combining circumflex + combining hook above)
+        assert_eq!(fold_search_text("To\u{0302}\u{0309}ng"), "tong");
+        assert!(fold_search_text("Tổng Quan Cụm").contains(&fold_search_text("tổng")));
+        assert!(fold_search_text("Tổng Quan Cụm").contains(&fold_search_text("TONG")));
     }
 }
