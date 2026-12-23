@@ -369,6 +369,9 @@ pub fn network_troubleshooting_hint(error_chain: &str) -> Option<&'static str> {
         || lower.contains("name or service not known")
         || lower.contains("no such host")
         || lower.contains("temporary failure in name resolution")
+        || lower.contains("os error 11001")
+        || lower.contains("os error 11002")
+        || lower.contains("os error 11004")
     {
         return Some(
             "DNS resolution failed. Check your VPN connection, corporate DNS resolver, or the cluster server hostname in your kubeconfig.",
@@ -399,14 +402,21 @@ pub fn network_troubleshooting_hint(error_chain: &str) -> Option<&'static str> {
     if lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("deadline has elapsed")
+        || lower.contains("os error 10060")
     {
         return Some(
             "Connection timed out. Check VPN connectivity, firewall rules, or cluster API server reachability.",
         );
     }
     if lower.contains("connection refused")
+        || lower.contains("actively refused")
+        || lower.contains("forcibly closed")
         || lower.contains("os error 61")
         || lower.contains("os error 111")
+        || lower.contains("os error 10061")
+        || lower.contains("os error 10054")
+        || lower.contains("os error 10051")
+        || lower.contains("os error 10065")
         || lower.contains("network is unreachable")
         || lower.contains("host is unreachable")
         || lower.contains("no route to host")
@@ -762,5 +772,21 @@ mod tests {
                 .unwrap_or_default()
                 .contains("refused or dropped")
         );
+    }
+
+    #[test]
+    fn network_troubleshooting_hint_handles_windows_winsock_errors() {
+        let refused = network_troubleshooting_hint(
+            "tcp connect error: No connection could be made because the target machine actively refused it. (os error 10061)",
+        );
+        assert!(refused.is_some_and(|h| h.contains("refused")));
+
+        let timeout = network_troubleshooting_hint(
+            "A connection attempt failed because the connected party did not properly respond after a period of time (os error 10060)",
+        );
+        assert!(timeout.is_some_and(|h| h.contains("timed out")));
+
+        let dns = network_troubleshooting_hint("No such host is known. (os error 11001)");
+        assert!(dns.is_some_and(|h| h.contains("DNS")));
     }
 }

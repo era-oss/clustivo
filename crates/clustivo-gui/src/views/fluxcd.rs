@@ -154,7 +154,8 @@ fn state_colors(
         || lower.contains("progress")
         || lower.contains("pend")
         || lower.contains("suspend")
-        || lower.contains("terminat")
+        || lower.contains("terminating")
+        || lower.contains("terminated")
         || health == HealthLevel::Pending
         || health == HealthLevel::Warning
     {

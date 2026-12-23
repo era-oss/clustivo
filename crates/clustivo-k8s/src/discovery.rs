@@ -88,7 +88,7 @@ impl DiscoveryCache {
 
     /// Runs `Discovery::run_aggregated()` first (2 HTTP requests on K8s >=1.26) and automatically
     /// falls back to legacy `Discovery::run()` ONLY when aggregated discovery is unsupported or
-    /// unparseable (never retrying transport/network/TLS/DNS/auth/403 failures).
+    /// unparsable (never retrying transport/network/TLS/DNS/auth/403 failures).
     /// When discovery returns `403 Forbidden` (partial-RBAC cluster), seeds a standard built-in
     /// resource table with a non-fatal warning rather than failing connection.
     /// Indexes all served versions alongside preferred versions and fetches paginated CRD

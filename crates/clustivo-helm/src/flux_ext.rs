@@ -651,7 +651,7 @@ fn derive_kstatus(rec: &ResourceRecord) -> (String, Option<String>) {
         })
         .or_else(|| rec.ready_ratio.map(|(r, d)| format!("{r}/{d}")));
 
-    if phase_lower.contains("terminat") {
+    if phase_lower.contains("terminating") || phase_lower.contains("terminated") {
         return ("Terminating".to_owned(), ready_summary);
     }
     if rec.health == HealthLevel::Error

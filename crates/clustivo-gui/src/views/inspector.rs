@@ -3158,7 +3158,7 @@ fn render_overview_summary_list<S: GuiHost>(
                 })
                 .and_then(serde_json::Value::as_str)
             {
-                let mut strat_chips = row()
+                let mut strategy_chips = row()
                     .w_full()
                     .min_w(0.0)
                     .gap(5.0)
@@ -3170,16 +3170,17 @@ fn render_overview_summary_list<S: GuiHost>(
                     .and_then(|v| v.pointer("/spec/strategy/rollingUpdate/maxSurge"))
                     .map(|v| v.to_string().trim_matches('"').to_owned())
                 {
-                    strat_chips = strat_chips.child(chip_pill(&format!("maxSurge {surge}"), theme));
+                    strategy_chips =
+                        strategy_chips.child(chip_pill(&format!("maxSurge {surge}"), theme));
                 }
                 if let Some(unavail) = raw_json
                     .and_then(|v| v.pointer("/spec/strategy/rollingUpdate/maxUnavailable"))
                     .map(|v| v.to_string().trim_matches('"').to_owned())
                 {
-                    strat_chips =
-                        strat_chips.child(chip_pill(&format!("maxUnavail {unavail}"), theme));
+                    strategy_chips =
+                        strategy_chips.child(chip_pill(&format!("maxUnavail {unavail}"), theme));
                 }
-                rows = rows.child(meta_kv_el("Rollout", strat_chips, theme));
+                rows = rows.child(meta_kv_el("Rollout", strategy_chips, theme));
             }
 
             if let Some(sel_obj) = raw_json
