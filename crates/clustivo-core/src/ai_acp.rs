@@ -9,12 +9,15 @@
 //!   explicit `ApproveAiAction` (which still enforces [`SafetyGuard`]) or `DenyAiAction`.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clustivo_analysis::{DiagnosticBundleInput, build_diagnostic_bundle};
 use clustivo_platform::process::{command_no_window, resolve_login_shell_path};
 use clustivo_platform::{CLUSTIVO_KEYCHAIN_SERVICE, KeychainBackend, resolve_os_home_dir};
 use clustivo_terminal::{
@@ -27,8 +30,11 @@ use clustivo_types::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::ai_acp_stream::parse_structured_ai_proposals;
 use crate::http_local::{http_request, is_loopback_http_url};
 use crate::safety::SafetyGuard;
+
+static MCP_CONFIG_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const AI_HTTP_TIMEOUT: Duration = Duration::from_secs(45);
 /// Maximum number of pending AI approval proposals retained concurrently (`CONC-23`).
@@ -43,12 +49,146 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// user-managed binary directories (`~/.local/bin`, `~/.bun/bin`, Homebrew, nvm/fnm) (`T3-38`).
 const KNOWN_ACP_CLI_BINARIES: &[(&str, &str, AiProviderKind)] = &[
     ("claude", "Claude Code (ACP CLI)", AiProviderKind::AcpCli),
-    ("codex", "Codex CLI (CLI adapter)", AiProviderKind::AcpCli),
+    (
+        "opencode",
+        "OpenCode (Native ACP CLI)",
+        AiProviderKind::AcpCli,
+    ),
+    (
+        "codex",
+        "Codex CLI (Read-Only Sandbox)",
+        AiProviderKind::AcpCli,
+    ),
+    (
+        "pi",
+        "Pi Coding Agent (@earendil-works/pi)",
+        AiProviderKind::AcpCli,
+    ),
+    ("omp", "Oh My Pi (oh-my-pi)", AiProviderKind::AcpCli),
     ("gemini", "Gemini CLI (CLI adapter)", AiProviderKind::AcpCli),
     ("aider", "Aider (CLI adapter)", AiProviderKind::AcpCli),
-    ("opencode", "OpenCode (ACP CLI)", AiProviderKind::AcpCli),
     ("ollama", "Ollama (Local LLM)", AiProviderKind::Ollama),
 ];
+
+/// Options controlling read-only CLI flags, auto `--mcp-config`, and session resume.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AcpCliLaunchOptions {
+    pub model: Option<String>,
+    pub read_only: bool,
+    pub mcp_config_path: Option<PathBuf>,
+    pub session_resume_id: Option<String>,
+}
+
+/// RAII guard owning an ephemeral `0o600` `--mcp-config` JSON file pointing at Clustivo's
+/// loopback read-only MCP server (deleted automatically on drop).
+pub struct EphemeralMcpConfigGuard {
+    path: PathBuf,
+}
+
+impl std::fmt::Debug for EphemeralMcpConfigGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EphemeralMcpConfigGuard")
+            .field("path", &self.path)
+            .finish()
+    }
+}
+
+impl EphemeralMcpConfigGuard {
+    /// Creates a `0o600` ephemeral MCP config JSON file connecting an external AI CLI agent
+    /// to Clustivo's running read-only HTTP MCP server (`127.0.0.1:<port>`).
+    pub fn for_http_mcp(port: u16, bearer_token: &str) -> Result<Self, AppError> {
+        let payload = json!({
+            "mcpServers": {
+                "clustivo": {
+                    "type": "http",
+                    "url": format!("http://127.0.0.1:{port}/mcp"),
+                    "headers": {
+                        "Authorization": format!("Bearer {bearer_token}")
+                    }
+                }
+            }
+        })
+        .to_string();
+        Self::write_private_json(&payload)
+    }
+
+    /// Creates a `0o600` ephemeral MCP config JSON file wiring `clustivo --mcp-stdio`.
+    pub fn for_stdio_mcp(clustivo_exe: &Path, context: Option<&str>) -> Result<Self, AppError> {
+        let mut args = vec!["--mcp-stdio".to_owned()];
+        if let Some(ctx) = context.filter(|s| !s.trim().is_empty()) {
+            args.push("--context".to_owned());
+            args.push(ctx.to_owned());
+        }
+        let payload = json!({
+            "mcpServers": {
+                "clustivo": {
+                    "command": clustivo_exe.display().to_string(),
+                    "args": args
+                }
+            }
+        })
+        .to_string();
+        Self::write_private_json(&payload)
+    }
+
+    fn write_private_json(content: &str) -> Result<Self, AppError> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        let seq = MCP_CONFIG_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = dir.join(format!("clustivo-mcp-cfg-{pid}-{seq}-{nanos}.json"));
+
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&path).map_err(|e| {
+            AppError::internal(format!("failed creating ephemeral mcp config: {e}"))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            drop(file.set_permissions(std::fs::Permissions::from_mode(0o600)));
+        }
+        file.write_all(content.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|e| {
+                drop(std::fs::remove_file(&path));
+                AppError::internal(format!("failed writing ephemeral mcp config: {e}"))
+            })?;
+        Ok(Self { path })
+    }
+
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for EphemeralMcpConfigGuard {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.path));
+    }
+}
+
+/// Resolves an installed AI CLI binary path on `PATH` and common user directories.
+pub async fn resolve_ai_cli_binary(agent_id: &str) -> Option<PathBuf> {
+    let search_path = if cfg!(target_os = "macos") {
+        resolve_login_shell_path()
+            .await
+            .or_else(|| std::env::var("PATH").ok())
+            .unwrap_or_default()
+    } else {
+        std::env::var("PATH").unwrap_or_default()
+    };
+    let extra_dirs = expanded_ai_cli_search_dirs(resolve_os_home_dir().as_deref());
+    find_executable_in_path_and_dirs(agent_id, &search_path, &extra_dirs)
+}
 
 /// Pending AI-proposed action awaiting human review (`ApproveAiAction` / `DenyAiAction`).
 #[derive(Clone, Debug)]
@@ -291,7 +431,9 @@ pub async fn discover_ai_agents(config: &AiConfig) -> Vec<AiAgentInfo> {
     agents
 }
 
-/// Builds a strictly secret-redacted diagnostic context payload for an AI troubleshooting prompt.
+/// Builds a strictly secret-redacted diagnostic context payload for an AI troubleshooting prompt,
+/// using `clustivo_analysis::ai_bundle` when a [`ClusterSnapshot`] is present so the AI receives
+/// Pod status, Triage, Warning Events, OwnerChain, Related Refs, Logs, and Sanitizer hits.
 ///
 /// Unconditionally redacts Kubernetes `Secret` payloads and scrubs bearer tokens / API keys.
 #[must_use]
@@ -301,49 +443,43 @@ pub fn build_redacted_ai_context(
     context_key: Option<&ObjectKey>,
     allowed_namespaces: &[String],
 ) -> String {
+    build_redacted_ai_context_with_logs(
+        cluster_id,
+        snapshot,
+        context_key,
+        allowed_namespaces,
+        &[],
+        &[],
+        None,
+    )
+}
+
+/// Rich diagnostic context builder including optional current/previous pod log tails and
+/// cluster environment label.
+#[must_use]
+pub fn build_redacted_ai_context_with_logs(
+    cluster_id: Option<&ClusterId>,
+    snapshot: Option<&ClusterSnapshot>,
+    context_key: Option<&ObjectKey>,
+    allowed_namespaces: &[String],
+    current_logs: &[String],
+    previous_logs: &[String],
+    environment_label: Option<&str>,
+) -> String {
+    if let Some(snap) = snapshot {
+        let mut input = DiagnosticBundleInput::new(snap, crate::real_helpers::current_epoch_ms());
+        input.target = context_key;
+        input.environment_label = environment_label;
+        input.current_logs = current_logs;
+        input.previous_logs = previous_logs;
+        input.allowed_namespaces = allowed_namespaces;
+        let bundle = build_diagnostic_bundle(&input);
+        return SafetyGuard::redact_text_secrets(&bundle.rendered_markdown);
+    }
+
     let mut parts = Vec::new();
     if let Some(cid) = cluster_id {
         parts.push(format!("cluster_id: {cid}"));
-    }
-    if let Some(snap) = snapshot {
-        if let Some(ref ver) = snap.server_version {
-            parts.push(format!("k8s_version: {ver}"));
-        }
-        if let Some(key) = context_key {
-            let ns_allowed = allowed_namespaces.is_empty()
-                || key
-                    .namespace
-                    .as_ref()
-                    .is_some_and(|ns| allowed_namespaces.iter().any(|a| a == ns));
-            if ns_allowed {
-                if let Some(rec) = snap
-                    .resources_by_kind
-                    .get(&key.kind.canonical_key())
-                    .and_then(|rows| {
-                        rows.iter().find(|r| {
-                            r.key.uid == key.uid
-                                || (r.key.name == key.name && r.key.namespace == key.namespace)
-                        })
-                    })
-                {
-                    let safe_json = rec
-                        .summary_json
-                        .as_ref()
-                        .map(SafetyGuard::redact_json_secrets)
-                        .unwrap_or_else(|| {
-                            json!({
-                                "kind": rec.key.kind.kind,
-                                "name": rec.key.name,
-                                "namespace": rec.key.namespace,
-                                "phase": rec.status_phase,
-                            })
-                        });
-                    parts.push(format!("target_object:\n{safe_json}"));
-                }
-            } else {
-                parts.push("target_object: [excluded by allowed_namespaces policy]".to_owned());
-            }
-        }
     }
     SafetyGuard::redact_text_secrets(&parts.join("\n"))
 }
@@ -400,10 +536,11 @@ pub struct AiPromptOutcome {
     pub pending_proposal: Option<PendingAiProposal>,
 }
 
-/// Executes an opt-in AI troubleshooting prompt with strict Secret redaction and "Ask First"
-/// mutation gating, resolving any OS Keychain secret via `spawn_blocking` (`CONC-14`).
+/// Executes an opt-in AI troubleshooting prompt with strict Secret redaction, rich
+/// `DiagnosticBundle` context, optional ephemeral `--mcp-config`, session resume, and
+/// structured "Ask First" mutation gating (`CONC-14`).
 #[allow(clippy::too_many_arguments)]
-pub async fn run_ai_prompt_with_keychain_arc(
+pub async fn run_ai_prompt_with_options(
     session_id: &AiSessionId,
     agent_id: &str,
     prompt: &str,
@@ -413,6 +550,9 @@ pub async fn run_ai_prompt_with_keychain_arc(
     ai_config: &AiConfig,
     keychain: Arc<dyn KeychainBackend>,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
+    mcp_config: Option<&EphemeralMcpConfigGuard>,
+    recent_logs: &[String],
+    environment_label: Option<&str>,
 ) -> Result<AiPromptOutcome, AppError> {
     let needs_keychain_key = matches!(ai_config.provider, AiProviderKind::Anthropic)
         || (matches!(ai_config.provider, AiProviderKind::OpenAiCompatible)
@@ -444,6 +584,40 @@ pub async fn run_ai_prompt_with_keychain_arc(
         ai_config,
         preloaded_api_key,
         scoped_kubeconfig,
+        mcp_config,
+        recent_logs,
+        environment_label,
+    )
+    .await
+}
+
+/// Executes an opt-in AI troubleshooting prompt with strict Secret redaction and "Ask First"
+/// mutation gating, resolving any OS Keychain secret via `spawn_blocking` (`CONC-14`).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ai_prompt_with_keychain_arc(
+    session_id: &AiSessionId,
+    agent_id: &str,
+    prompt: &str,
+    cluster_id: Option<&ClusterId>,
+    snapshot: Option<&ClusterSnapshot>,
+    context_key: Option<&ObjectKey>,
+    ai_config: &AiConfig,
+    keychain: Arc<dyn KeychainBackend>,
+    scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
+) -> Result<AiPromptOutcome, AppError> {
+    run_ai_prompt_with_options(
+        session_id,
+        agent_id,
+        prompt,
+        cluster_id,
+        snapshot,
+        context_key,
+        ai_config,
+        keychain,
+        scoped_kubeconfig,
+        None,
+        &[],
+        None,
     )
     .await
 }
@@ -487,6 +661,9 @@ pub async fn run_ai_prompt(
         ai_config,
         preloaded_api_key,
         scoped_kubeconfig,
+        None,
+        &[],
+        None,
     )
     .await
 }
@@ -502,6 +679,9 @@ async fn run_ai_prompt_inner(
     ai_config: &AiConfig,
     preloaded_api_key: Option<String>,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
+    mcp_config: Option<&EphemeralMcpConfigGuard>,
+    recent_logs: &[String],
+    environment_label: Option<&str>,
 ) -> Result<AiPromptOutcome, AppError> {
     if !ai_config.enabled {
         return Err(AppError::new(
@@ -511,15 +691,18 @@ async fn run_ai_prompt_inner(
     }
 
     let safe_prompt = SafetyGuard::redact_text_secrets(prompt);
-    let safe_context = build_redacted_ai_context(
+    let safe_context = build_redacted_ai_context_with_logs(
         cluster_id,
         snapshot,
         context_key,
         &ai_config.allowed_namespaces,
+        recent_logs,
+        &[],
+        environment_label,
     );
 
-    // Check if the prompt asks for a cluster mutation -> always produce an Ask-First proposal!
-    let proposed_mutation = detect_requested_mutation_proposal(
+    // Guarded imperative fallback (ignores questions like "Should I delete this pod?").
+    let fallback_proposal = detect_requested_mutation_proposal(
         session_id,
         &safe_prompt,
         cluster_id,
@@ -527,17 +710,30 @@ async fn run_ai_prompt_inner(
         snapshot,
     );
 
+    let resume_key = format!(
+        "{}:{}",
+        cluster_id.map_or("global", |c| c.0.as_str()),
+        agent_id.trim()
+    );
+    let session_resume_id = ai_config.session_resume_ids.get(&resume_key).cloned();
+    let launch_opts = AcpCliLaunchOptions {
+        model: ai_config.model.clone(),
+        read_only: true,
+        mcp_config_path: mcp_config.map(|g| g.path().to_path_buf()),
+        session_resume_id,
+    };
+
     // Route explicitly by selected `agent_id` first (`BUG-20`):
     // - `"byok-http"` always dispatches to the configured HTTP provider (OpenAI-compatible /
     //   Anthropic / Ollama), even when `ai_config.provider` is still `AcpCli`.
-    // - Known local ACP CLI IDs (`claude`/`codex`/`gemini`/`opencode`/`aider`) always dispatch
-    //   to `call_local_acp_cli`, even when `ai_config.provider` is set to an HTTP provider.
+    // - Known local ACP CLI IDs (`claude`/`opencode`/`codex`/`pi`/`omp`/`gemini`/`aider`)
+    //   always dispatch to `call_local_acp_cli` with strict read-only flags & RO proxy kubeconfig.
     let trimmed_agent = agent_id.trim();
     let provider_text = match trimmed_agent {
-        "claude" | "codex" | "gemini" | "opencode" | "aider" => {
+        "claude" | "opencode" | "codex" | "pi" | "omp" | "gemini" | "aider" => {
             call_local_acp_cli(
                 trimmed_agent,
-                ai_config.model.as_deref(),
+                &launch_opts,
                 &safe_prompt,
                 &safe_context,
                 scoped_kubeconfig,
@@ -668,7 +864,7 @@ async fn run_ai_prompt_inner(
             AiProviderKind::AcpCli => {
                 call_local_acp_cli(
                     trimmed_agent,
-                    ai_config.model.as_deref(),
+                    &launch_opts,
                     &safe_prompt,
                     &safe_context,
                     scoped_kubeconfig,
@@ -678,15 +874,31 @@ async fn run_ai_prompt_inner(
         },
     };
 
-    let response_text = match provider_text {
-        Ok(text) => SafetyGuard::redact_text_secrets(&text),
+    let (response_text, pending_proposal) = match provider_text {
+        Ok(text) => {
+            let safe_text = SafetyGuard::redact_text_secrets(&text);
+            // Prefer explicit structured `clustivo-proposal` YAML/JSON blocks emitted by the AI
+            // over imperative fallback detection (`G5`).
+            let structured = parse_structured_ai_proposals(
+                session_id,
+                &safe_text,
+                cluster_id,
+                context_key,
+                None,
+            );
+            let chosen = structured.into_iter().next().or(fallback_proposal);
+            (safe_text, chosen)
+        }
         Err(err) => {
             // Honest offline diagnostic summary if local agent/endpoint is unreachable,
             // while still preserving Ask-First proposal workflow when applicable.
-            if proposed_mutation.is_some() {
+            if fallback_proposal.is_some() {
                 let safe_err = SafetyGuard::redact_text_secrets(&err.message);
-                format!(
-                    "Prepared redacted change proposal for review (provider `{agent_id}` unavailable: {safe_err}). Approve or Deny below before any cluster mutation executes."
+                (
+                    format!(
+                        "Prepared redacted change proposal for review (provider `{agent_id}` unavailable: {safe_err}). Approve or Deny below before any cluster mutation executes."
+                    ),
+                    fallback_proposal,
                 )
             } else {
                 return Err(err);
@@ -698,9 +910,10 @@ async fn run_ai_prompt_inner(
         response_text,
         tool_notice: Some((
             "context_redactor".to_owned(),
-            "Scrubbed Kubernetes Secrets and credentials before sending context".to_owned(),
+            "Scrubbed Kubernetes Secrets and credentials before sending diagnostic bundle"
+                .to_owned(),
         )),
-        pending_proposal: proposed_mutation,
+        pending_proposal,
     })
 }
 
@@ -914,37 +1127,127 @@ async fn call_anthropic_messages(
 /// When `model` is `Some(m)` (non-empty and not `"default"`), passes `--model <m>` (or `run <m>`
 /// for Ollama) after rejecting option injection / whitespace / control characters.
 pub fn build_acp_cli_args(agent_id: &str, model: Option<&str>) -> Result<Vec<String>, AppError> {
-    let clean_model = match model
+    build_acp_cli_args_with_options(
+        agent_id,
+        &AcpCliLaunchOptions {
+            model: model.map(str::to_owned),
+            read_only: false,
+            mcp_config_path: None,
+            session_resume_id: None,
+        },
+    )
+}
+
+fn validate_safe_cli_token(label: &str, raw: Option<&str>) -> Result<Option<String>, AppError> {
+    match raw
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("default"))
     {
-        Some(mdl) => {
-            if mdl.starts_with('-') || mdl.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err(AppError::validation(format!(
-                    "invalid AI model name `{mdl}`"
-                )));
+        Some(tok) => {
+            if tok.starts_with('-') || tok.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(AppError::validation(format!("invalid {label} `{tok}`")));
             }
-            Some(mdl.to_owned())
+            Ok(Some(tok.to_owned()))
         }
-        None => None,
-    };
+        None => Ok(None),
+    }
+}
+
+/// Maps each supported local AI CLI binary to its non-interactive invocation argv with explicit
+/// read-only permission flags, optional `--mcp-config`, and session resume (`G2`, `G3`).
+pub fn build_acp_cli_args_with_options(
+    agent_id: &str,
+    opts: &AcpCliLaunchOptions,
+) -> Result<Vec<String>, AppError> {
+    let clean_model = validate_safe_cli_token("AI model name", opts.model.as_deref())?;
+    let clean_resume =
+        validate_safe_cli_token("AI session resume ID", opts.session_resume_id.as_deref())?;
 
     match agent_id {
         "claude" => {
             let mut args = vec!["--print".to_owned()];
+            if opts.read_only {
+                args.push("--permission-mode".to_owned());
+                args.push("plan".to_owned());
+            }
             if let Some(mdl) = clean_model {
                 args.push("--model".to_owned());
                 args.push(mdl);
+            }
+            if let Some(ref mcp_path) = opts.mcp_config_path {
+                args.push("--mcp-config".to_owned());
+                args.push(mcp_path.display().to_string());
+            }
+            if let Some(sid) = clean_resume {
+                args.push("--resume".to_owned());
+                args.push(sid);
             }
             Ok(args)
         }
         "codex" => {
             let mut args = vec!["exec".to_owned()];
+            if let Some(sid) = clean_resume {
+                args.push("resume".to_owned());
+                args.push(sid);
+            }
+            if opts.read_only {
+                args.push("--sandbox".to_owned());
+                args.push("read-only".to_owned());
+                args.push("--ask-for-approval".to_owned());
+                args.push("never".to_owned());
+            }
             if let Some(mdl) = clean_model {
                 args.push("--model".to_owned());
                 args.push(mdl);
             }
             args.push("-".to_owned());
+            Ok(args)
+        }
+        "opencode" => {
+            let mut args = vec!["run".to_owned()];
+            if opts.read_only {
+                args.push("--agent".to_owned());
+                args.push("plan".to_owned());
+            }
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if let Some(sid) = clean_resume {
+                args.push("--session".to_owned());
+                args.push(sid);
+            }
+            Ok(args)
+        }
+        "pi" => {
+            let mut args = vec!["--print".to_owned(), "--mode".to_owned(), "json".to_owned()];
+            if opts.read_only {
+                args.push("--tools".to_owned());
+                args.push("read".to_owned());
+            }
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if let Some(sid) = clean_resume {
+                args.push("--session".to_owned());
+                args.push(sid);
+            }
+            Ok(args)
+        }
+        "omp" => {
+            let mut args = vec!["-p".to_owned()];
+            if opts.read_only {
+                args.push("--approval-mode".to_owned());
+                args.push("always-ask".to_owned());
+            }
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if clean_resume.is_some() {
+                args.push("--resume".to_owned());
+            }
             Ok(args)
         }
         "gemini" => {
@@ -964,14 +1267,6 @@ pub fn build_acp_cli_args(agent_id: &str, model: Option<&str>) -> Result<Vec<Str
             let mdl = clean_model.unwrap_or_else(|| "llama3.2".to_owned());
             Ok(vec!["run".to_owned(), mdl])
         }
-        "opencode" => {
-            let mut args = vec!["run".to_owned()];
-            if let Some(mdl) = clean_model {
-                args.push("--model".to_owned());
-                args.push(mdl);
-            }
-            Ok(args)
-        }
         "aider" => {
             let mut args = Vec::new();
             if let Some(mdl) = clean_model {
@@ -989,6 +1284,98 @@ pub fn build_acp_cli_args(agent_id: &str, model: Option<&str>) -> Result<Vec<Str
         }
         other => Err(AppError::validation(format!(
             "unknown ACP agent `{other}`; refusing to spawn arbitrary binary"
+        ))),
+    }
+}
+
+/// Builds interactive read-only CLI argv for the Lens-style **Ask AI in Terminal Tab** (`TerminalTarget::AiAgentShell`).
+pub fn build_interactive_ai_terminal_args(
+    agent_id: &str,
+    opts: &AcpCliLaunchOptions,
+) -> Result<Vec<String>, AppError> {
+    let clean_model = validate_safe_cli_token("AI model name", opts.model.as_deref())?;
+    let clean_resume =
+        validate_safe_cli_token("AI session resume ID", opts.session_resume_id.as_deref())?;
+
+    match agent_id {
+        "claude" => {
+            let mut args = vec!["--permission-mode".to_owned(), "plan".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if let Some(ref mcp_path) = opts.mcp_config_path {
+                args.push("--mcp-config".to_owned());
+                args.push(mcp_path.display().to_string());
+            }
+            if let Some(sid) = clean_resume {
+                args.push("--resume".to_owned());
+                args.push(sid);
+            }
+            Ok(args)
+        }
+        "opencode" => {
+            let mut args = vec!["--agent".to_owned(), "plan".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if let Some(sid) = clean_resume {
+                args.push("--session".to_owned());
+                args.push(sid);
+            }
+            Ok(args)
+        }
+        "codex" => {
+            let mut args = vec![
+                "--sandbox".to_owned(),
+                "read-only".to_owned(),
+                "--ask-for-approval".to_owned(),
+                "on-request".to_owned(),
+            ];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            Ok(args)
+        }
+        "pi" => {
+            let mut args = vec!["--tools".to_owned(), "read".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if let Some(sid) = clean_resume {
+                args.push("--session".to_owned());
+                args.push(sid);
+            }
+            Ok(args)
+        }
+        "omp" => {
+            let mut args = vec!["--approval-mode".to_owned(), "always-ask".to_owned()];
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            if clean_resume.is_some() {
+                args.push("--resume".to_owned());
+            }
+            Ok(args)
+        }
+        "ollama" => {
+            let mdl = clean_model.unwrap_or_else(|| "llama3.2".to_owned());
+            Ok(vec!["run".to_owned(), mdl])
+        }
+        "gemini" | "aider" => {
+            let mut args = Vec::new();
+            if let Some(mdl) = clean_model {
+                args.push("--model".to_owned());
+                args.push(mdl);
+            }
+            Ok(args)
+        }
+        other => Err(AppError::validation(format!(
+            "unknown AI terminal agent `{other}`"
         ))),
     }
 }
@@ -1026,7 +1413,7 @@ fn isolated_missing_kubeconfig_path() -> PathBuf {
 
 async fn call_local_acp_cli(
     agent_id: &str,
-    model: Option<&str>,
+    launch_opts: &AcpCliLaunchOptions,
     prompt: &str,
     context: &str,
     scoped_kubeconfig: Option<&EphemeralKubeconfigGuard>,
@@ -1039,9 +1426,9 @@ async fn call_local_acp_cli(
             "unknown ACP agent `{agent_id}`; refusing to spawn arbitrary binary"
         )));
     }
-    let cli_args = build_acp_cli_args(agent_id, model)?;
+    let cli_args = build_acp_cli_args_with_options(agent_id, launch_opts)?;
     let combined = format!(
-        "Read-only Kubernetes diagnosis (do not apply mutations).\nContext:\n{context}\n\nRequest:\n{prompt}"
+        "Read-only Kubernetes diagnosis (do not apply mutations; if recommending a cluster change, emit a ```clustivo-proposal``` YAML block for Ask-First SafetyGuard approval).\nContext:\n{context}\n\nRequest:\n{prompt}"
     );
 
     let login_path = if cfg!(target_os = "macos") {
@@ -1134,6 +1521,18 @@ pub async fn run_acp_child_with_stdin_timeout(
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
 }
 
+fn is_interrogative_question(lower: &str) -> bool {
+    let trimmed = lower.trim();
+    trimmed.ends_with('?')
+        || trimmed.starts_with("should i ")
+        || trimmed.starts_with("why ")
+        || trimmed.starts_with("what ")
+        || trimmed.starts_with("how ")
+        || trimmed.starts_with("can you explain ")
+        || trimmed.starts_with("is it safe ")
+        || trimmed.starts_with("do i need ")
+}
+
 fn detect_requested_mutation_proposal(
     session_id: &AiSessionId,
     prompt: &str,
@@ -1142,6 +1541,10 @@ fn detect_requested_mutation_proposal(
     snapshot: Option<&ClusterSnapshot>,
 ) -> Option<PendingAiProposal> {
     let lower = prompt.to_ascii_lowercase();
+    // Never false-positive on diagnostic questions ("Should I delete this pod?").
+    if is_interrogative_question(&lower) {
+        return None;
+    }
     let key = context_key?.clone();
     let cid = cluster_id
         .cloned()
@@ -1573,5 +1976,97 @@ mod tests {
         assert!(!err.message.contains("sk-ant-secret-token-999999"));
         assert!(!err.message.contains("hunter2"));
         assert!(err.message.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn phase1_pi_omp_readonly_flags_mcp_config_and_question_guard() {
+        use std::path::PathBuf;
+
+        // 1. KNOWN_ACP_CLI_BINARIES includes `pi` and `omp`
+        assert!(
+            super::KNOWN_ACP_CLI_BINARIES
+                .iter()
+                .any(|(b, _, _)| *b == "pi")
+        );
+        assert!(
+            super::KNOWN_ACP_CLI_BINARIES
+                .iter()
+                .any(|(b, _, _)| *b == "omp")
+        );
+
+        // 2. Read-only flags + --mcp-config + session resume
+        let mcp_guard = super::EphemeralMcpConfigGuard::for_http_mcp(3847, "tok-abc").unwrap();
+        let mcp_text = std::fs::read_to_string(mcp_guard.path()).unwrap();
+        assert!(mcp_text.contains("http://127.0.0.1:3847/mcp"));
+        assert!(mcp_text.contains("Bearer tok-abc"));
+
+        let opts = super::AcpCliLaunchOptions {
+            model: Some("claude-sonnet-4-5".to_owned()),
+            read_only: true,
+            mcp_config_path: Some(mcp_guard.path().to_path_buf()),
+            session_resume_id: Some("sess-99".to_owned()),
+        };
+        let claude_args = super::build_acp_cli_args_with_options("claude", &opts).unwrap();
+        assert!(claude_args.contains(&"--permission-mode".to_owned()));
+        assert!(claude_args.contains(&"plan".to_owned()));
+        assert!(claude_args.contains(&"--mcp-config".to_owned()));
+        assert!(claude_args.contains(&"--resume".to_owned()));
+        assert!(claude_args.contains(&"sess-99".to_owned()));
+
+        let opencode_args = super::build_acp_cli_args_with_options("opencode", &opts).unwrap();
+        assert!(opencode_args.contains(&"--agent".to_owned()));
+        assert!(opencode_args.contains(&"plan".to_owned()));
+        assert!(opencode_args.contains(&"--session".to_owned()));
+
+        let codex_args = super::build_acp_cli_args_with_options("codex", &opts).unwrap();
+        assert!(codex_args.contains(&"--sandbox".to_owned()));
+        assert!(codex_args.contains(&"read-only".to_owned()));
+        assert!(codex_args.contains(&"resume".to_owned()));
+
+        let pi_args = super::build_acp_cli_args_with_options("pi", &opts).unwrap();
+        assert!(pi_args.contains(&"--tools".to_owned()));
+        assert!(pi_args.contains(&"read".to_owned()));
+        assert!(pi_args.contains(&"--session".to_owned()));
+
+        let omp_args = super::build_acp_cli_args_with_options("omp", &opts).unwrap();
+        assert!(omp_args.contains(&"--approval-mode".to_owned()));
+        assert!(omp_args.contains(&"always-ask".to_owned()));
+        assert!(omp_args.contains(&"--resume".to_owned()));
+
+        // 3. Interactive terminal args for Lens-style Ask AI tab
+        let term_claude = super::build_interactive_ai_terminal_args("claude", &opts).unwrap();
+        assert_eq!(&term_claude[0..2], ["--permission-mode", "plan"]);
+        assert!(term_claude.contains(&"--mcp-config".to_owned()));
+
+        let term_pi = super::build_interactive_ai_terminal_args(
+            "pi",
+            &super::AcpCliLaunchOptions {
+                model: None,
+                read_only: true,
+                mcp_config_path: Some(PathBuf::from("/tmp/x.json")),
+                session_resume_id: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(term_pi, vec!["--tools", "read"]);
+
+        // 4. Question guard prevents false-positive mutation proposals on innocent questions
+        let key = ObjectKey {
+            cluster_id: ClusterId::from("prod-eks"),
+            kind: ResourceKindRef::pod(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout-0".to_owned(),
+            uid: ResourceUid::from("uid-1"),
+        };
+        assert!(
+            detect_requested_mutation_proposal(
+                &AiSessionId::new("s-q"),
+                "Should I delete this pod?",
+                Some(&ClusterId::from("prod-eks")),
+                Some(&key),
+                None,
+            )
+            .is_none()
+        );
     }
 }

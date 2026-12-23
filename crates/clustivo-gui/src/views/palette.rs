@@ -148,6 +148,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         let item = &items[idx];
         let is_sel = idx == selected_idx;
         let action = item.action.clone();
+        let item_id = item.id.clone();
         let mut row_el = row()
             .key(format!("palette-item-{}", item.id))
             .role("button")
@@ -169,6 +170,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 },
             )
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                s.gui_mut().palette_history.record_palette_id(&item_id);
                 dispatch(s, tx, GuiAction::ClosePalette);
                 dispatch(s, tx, action.clone());
             });
@@ -235,14 +237,36 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
         );
     }
 
+    let syntax_hint = crate::command_parser::syntax_hint_for_input(
+        &ctx.gui.palette_query,
+        mode == PaletteMode::K9sCommand,
+    );
+    let mut input_block = col()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(4.0)
+        .child(input);
+    if let Some(hint) = syntax_hint {
+        input_block = input_block.child(
+            text(hint)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
     let card = col()
         .key("command-palette-modal")
         .role("dialog")
         .label(title)
         .w(580.0)
         .max_w(620.0)
-        .h(440.0)
-        .max_h(500.0)
+        .h(460.0)
+        .max_h(520.0)
         .radius(10.0)
         .fill(theme.surface_glass)
         .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_strong)
@@ -250,6 +274,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
             let gui = s.gui_mut();
             gui.palette_mode = None;
             gui.palette_query.clear();
+            gui.palette_history.reset_cursor();
             gui.maybe_flush_pending_update_modal();
         })
         .modal_click_outside(true)
@@ -273,7 +298,7 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .child(Keybind::new(&["Esc"]).build(k)),
         )
         .child(h_divider(k.c.border_weak))
-        .child(col().w_full().px(12.0).py(8.0).child(input))
+        .child(input_block)
         .child(h_divider(k.c.border_muted))
         .child(
             col()
@@ -292,14 +317,16 @@ fn mount_command_palette<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec
                 .min_w(0.0)
                 .px(12.0)
                 .py(6.0)
-                .gap(12.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
                 .center_y()
                 .child(
-                    text("Aliases: :po :deploy :svc :no :ev :helm :map :pulse :san :cap :rbac :pf :errors :blame :kor :policies :attackpaths :dfpv :find :pipelines :runtime-sec :federation :gitops-pr :templates-preview :sync :local-clusters :hubble :intercept :wasm :ro")
+                    text("↑/↓ navigate & history · Enter run · Prefixes: > actions  @ clusters  # ns  ! plugins · :po -A /regex · :logs · :pf · :scale")
                         .font(k.ty.small)
                         .color(k.c.text_faint)
-                        .truncate()
-                        .shrink()
+                        .wrap()
+                        .w_full()
                         .min_w(0.0),
                 ),
         );
@@ -888,10 +915,16 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 format!("v{current_version}"),
                 tr(lang, "update.up_to_date").to_owned(),
             ),
-            UpdateState::ExternallyManaged { origin, .. } => (
+            UpdateState::ExternallyManaged { origin, release } => (
                 tr(lang, "update.latest_version"),
-                origin.manager_name().unwrap_or("—").to_owned(),
-                tr(lang, "update.external_hint").to_owned(),
+                release
+                    .as_ref()
+                    .map(|r| format!("v{}", r.latest_version))
+                    .unwrap_or_else(|| origin.manager_name().unwrap_or("—").to_owned()),
+                origin
+                    .manager_name()
+                    .map(|mgr| tr_fmt(lang, "update.external_title", &[("manager", mgr)]))
+                    .unwrap_or_else(|| tr(lang, "update.external_hint").to_owned()),
             ),
             UpdateState::Error { .. } | UpdateState::Unavailable { .. } => (
                 tr(lang, "update.latest_version"),
@@ -1249,6 +1282,10 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 ),
                 None => format_bytes(lang, p.downloaded_bytes),
             };
+            let cancel_disabled = matches!(
+                p.stage,
+                UpdateStage::Installing | UpdateStage::Finalizing | UpdateStage::Completed
+            );
             body_col = body_col
                 .child(
                     row()
@@ -1283,6 +1320,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.cancel_download_btn"))
                                 .variant(ButtonVariant::Danger)
                                 .control_size(ControlSize::Small)
+                                .disabled(cancel_disabled)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CancelUpdate);
                                 })
@@ -1292,6 +1330,12 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                 );
         }
         UpdateState::Verifying { detail } => {
+            let cancel_disabled = gui.update_progress.as_ref().is_some_and(|p| {
+                matches!(
+                    p.stage,
+                    UpdateStage::Installing | UpdateStage::Finalizing | UpdateStage::Completed
+                )
+            });
             body_col = body_col
                 .child(status_pill(
                     tr(lang, "update.stage.verifying"),
@@ -1318,6 +1362,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             Button::new(tr(lang, "update.cancel_download_btn"))
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
+                                .disabled(cancel_disabled)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                                     dispatch(s, tx, GuiAction::CancelUpdate);
                                 })
@@ -1335,7 +1380,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             if gui.update_restart_confirm_armed {
                 staged_actions = staged_actions
                     .child(
-                        Button::new("Confirm Restart Anyway")
+                        Button::new(tr(lang, "update.confirm_restart_anyway"))
                             .variant(ButtonVariant::Danger)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -1391,7 +1436,7 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                             theme,
                         ))
                         .child(chip_pill(&format!("v{target_version}"), theme))
-                        .child(chip_pill("Smoke probe passed", theme)),
+                        .child(chip_pill(tr(lang, "update.smoke_probe_passed"), theme)),
                 )
                 .child(
                     text(format!("Verified SHA-256: {sha256_verified}"))
@@ -1414,14 +1459,16 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
             body_col = body_col.child(staged_actions);
         }
         UpdateState::ExternallyManaged { origin, release } => {
-            let mgr = origin.manager_name().unwrap_or("External Package Manager");
+            let mgr = origin
+                .manager_name()
+                .unwrap_or_else(|| tr(lang, "update.package_manager_fallback"));
             let cmd_text = origin
                 .guided_upgrade_command()
                 .unwrap_or_else(|| "Upgrade via your package manager".to_owned());
-            let copy_cmd = cmd_text.clone();
             let release_url = release
                 .as_ref()
                 .map(|r| r.release_url.clone())
+                .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| "https://github.com/era-oss/clustivo/releases".to_owned());
 
             body_col = body_col
@@ -1444,6 +1491,8 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                         .min_w(0.0)
                         .padding(10.0)
                         .gap(8.0)
+                        .flex_wrap()
+                        .shrink()
                         .center_y()
                         .radius(6.0)
                         .fill(k.c.bg_deep)
@@ -1462,28 +1511,48 @@ fn mount_update_modal<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::CopyText {
-                                            label: "Upgrade Command".to_owned(),
-                                            text: copy_cmd.clone(),
-                                            sensitive: false,
-                                        },
-                                    );
+                                    dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
                                 })
                                 .build(k),
                         ),
-                )
-                .child(
-                    Button::new(tr(lang, "update.open_release_btn"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
-                        })
-                        .build(k),
                 );
+            if let Some(notes) = release
+                .as_ref()
+                .and_then(|r| r.notes_excerpt.as_deref())
+                .filter(|s| !s.trim().is_empty())
+            {
+                body_col = body_col
+                    .child(
+                        text(tr(lang, "update.release_notes"))
+                            .font(theme.ty_overline)
+                            .color(k.c.text_muted),
+                    )
+                    .child(
+                        col()
+                            .key("update-external-release-notes")
+                            .w_full()
+                            .max_h(160.0)
+                            .min_w(0.0)
+                            .padding(10.0)
+                            .radius(6.0)
+                            .fill(k.c.bg_deep)
+                            .border(1.0, k.c.border_weak)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(Markdown::new(notes).build(k))
+                            .scroll_bar(k),
+                    );
+            }
+            body_col = body_col.child(
+                Button::new(tr(lang, "update.open_release_btn"))
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                    })
+                    .build(k),
+            );
         }
         UpdateState::Unavailable { reason } => {
             body_col = body_col

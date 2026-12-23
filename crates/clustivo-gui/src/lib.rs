@@ -4,6 +4,8 @@
 //! for fast headless state/logic verification.
 
 pub mod cli;
+pub mod command_parser;
+pub mod correlation;
 pub mod host;
 #[cfg(feature = "rune-ui")]
 pub mod preview;
@@ -17,6 +19,7 @@ pub mod state_models;
 pub mod task_manager;
 #[cfg(feature = "rune-ui")]
 pub mod theme;
+pub mod view_state;
 #[cfg(feature = "rune-ui")]
 pub mod views;
 #[cfg(feature = "rune-ui")]

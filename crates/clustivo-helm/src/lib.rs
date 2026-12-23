@@ -7,6 +7,7 @@ pub mod cli;
 pub mod decoder;
 pub mod diff;
 pub mod flux;
+pub mod flux_ext;
 pub mod gitops;
 pub mod local_drift;
 pub mod schema;
@@ -35,15 +36,22 @@ pub use decoder::{
 };
 pub use diff::{HelmDiffHunk, diff_helm_revisions, diff_hunks, diff_text, format_unified_diff};
 pub use flux::{
-    build_flux_dashboard_report, build_flux_lineage_graph, extract_flux_source_ref,
-    flux_force_at_patch, parse_flux_notification, parse_flux_source,
+    FluxExtendedInputs, build_flux_dashboard_report, build_flux_dashboard_report_full,
+    build_flux_lineage_graph, extract_flux_source_ref, flux_force_at_patch,
+    parse_flux_notification, parse_flux_source,
+};
+pub use flux_ext::{
+    build_reconciler_deep_dive, enrich_flux_lineage_full_stack,
+    extract_flux_controllers_and_distribution, extract_suspension_attribution,
+    join_inventory_with_snapshot, parse_flux_image_automation, parse_flux_input_provider,
+    parse_flux_resource_set, redact_flux_values_json,
 };
 pub use gitops::{
     ArgoAppProjectSummary, ArgoApplicationSetSummary, ArgoGeneratorSummary, ArgoGroupKind,
     ArgoProjectDestination, ArgoStatusCondition, ArgoSyncResourceTarget, FluxGitRepositorySummary,
     GitOpsAppDetail, GitOpsManagedResource, argocd_refresh_patch, argocd_sync_patch,
     argocd_terminate_patch, build_gitops_fleet_matrix, flux_reconcile_patch, flux_suspend_patch,
-    lookup_fleet_cell, parse_argocd_app_project, parse_argocd_application,
+    flux_suspend_patch_at, lookup_fleet_cell, parse_argocd_app_project, parse_argocd_application,
     parse_argocd_application_set, parse_flux_git_repository, parse_flux_helm_release,
     parse_flux_kustomization, parse_gitops_object,
 };

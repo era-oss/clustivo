@@ -686,3 +686,187 @@ fn argo_multi_source_surfaces_count_and_chart_without_breaking_revision() {
         Some("2 sources (chart: my-chart)")
     );
 }
+
+#[test]
+fn flux_resume_patch_sets_requested_at_and_clears_suspend_annotations() {
+    let suspend_patch = clustivo_helm::flux_suspend_patch_at(true, "2026-12-23T10:00:00Z");
+    assert_eq!(suspend_patch["spec"]["suspend"], true);
+    assert_eq!(
+        suspend_patch["metadata"]["annotations"]["clustivo.io/suspendedAt"],
+        "2026-12-23T10:00:00Z"
+    );
+
+    let resume_patch = clustivo_helm::flux_suspend_patch(false);
+    assert_eq!(resume_patch["spec"]["suspend"], false);
+    let requested = resume_patch["metadata"]["annotations"]["reconcile.fluxcd.io/requestedAt"]
+        .as_str()
+        .expect("resume patch must set reconcile.fluxcd.io/requestedAt");
+    assert!(requested.ends_with('Z') && requested.len() >= 20);
+    assert!(resume_patch["metadata"]["annotations"]["clustivo.io/suspendedAt"].is_null());
+}
+
+#[test]
+fn flux_full_report_wires_inventory_controllers_deep_dive_and_downstream_impact() {
+    use clustivo_helm::{FluxExtendedInputs, build_flux_dashboard_report_full};
+    use clustivo_types::{
+        ClusterSnapshot, FluxLineageTier, ObjectKey, ResourceKindRef, ResourceRecord, ResourceUid,
+    };
+
+    let cid = ClusterId::from("prod-flux");
+    let mut snap = ClusterSnapshot {
+        cluster_id: cid.clone(),
+        ..ClusterSnapshot::default()
+    };
+    let dep_rec = ResourceRecord {
+        key: ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("payments".to_owned()),
+            name: "checkout".to_owned(),
+            uid: ResourceUid::from("uid-checkout"),
+        },
+        status_phase: "OOMKilled".to_owned(),
+        health: HealthLevel::Error,
+        ready_ratio: Some((1, 3)),
+        ..ResourceRecord::default()
+    };
+    let ctrl_dep = ResourceRecord {
+        key: ObjectKey {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::deployment(),
+            namespace: Some("flux-system".to_owned()),
+            name: "source-controller".to_owned(),
+            uid: ResourceUid::from("uid-src-ctrl"),
+        },
+        status_phase: "Running".to_owned(),
+        health: HealthLevel::Healthy,
+        ready_ratio: Some((1, 1)),
+        ..ResourceRecord::default()
+    };
+    snap.resources_by_kind.insert(
+        ResourceKindRef::deployment().canonical_key(),
+        vec![dep_rec, ctrl_dep],
+    );
+
+    let sources = vec![json!({
+        "apiVersion": "source.toolkit.fluxcd.io/v1",
+        "kind": "GitRepository",
+        "metadata": { "name": "fleet", "namespace": "flux-system" },
+        "spec": { "url": "https://github.com/org/fleet.git", "ref": { "branch": "main" } },
+        "status": {
+            "artifact": { "revision": "main@sha1:abc", "size": 4096, "digest": "sha256:123456" },
+            "conditions": [{ "type": "Ready", "status": "False", "reason": "GitOperationFailed" }]
+        }
+    })];
+    let kustoms = vec![json!({
+        "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+        "kind": "Kustomization",
+        "metadata": { "name": "payments", "namespace": "flux-system" },
+        "spec": {
+            "interval": "5m",
+            "path": "./payments",
+            "sourceRef": { "kind": "GitRepository", "name": "fleet" }
+        },
+        "status": {
+            "lastAppliedRevision": "main@sha1:old",
+            "lastAttemptedRevision": "main@sha1:new",
+            "inventory": {
+                "entries": [{ "id": "payments_checkout_apps_Deployment", "v": "v1" }]
+            },
+            "conditions": [{ "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded" }]
+        }
+    })];
+    let hrs = vec![json!({
+        "apiVersion": "helm.toolkit.fluxcd.io/v2",
+        "kind": "HelmRelease",
+        "metadata": { "name": "redis", "namespace": "payments" },
+        "spec": {
+            "values": { "auth": { "password": "secret-value" }, "replicas": 3 },
+            "valuesFrom": [{ "kind": "Secret", "name": "redis-secret", "valuesKey": "values.yaml" }]
+        },
+        "status": {
+            "history": [{ "version": 2, "chartName": "redis", "chartVersion": "19.5.0", "status": "deployed" }],
+            "conditions": [{ "type": "Ready", "status": "True" }]
+        }
+    })];
+    let rsets = vec![json!({
+        "apiVersion": "fluxcd.controlplane.io/v1",
+        "kind": "ResourceSet",
+        "metadata": { "name": "tenants", "namespace": "flux-system" },
+        "spec": { "inputs": [{ "id": "a" }, { "id": "b" }] },
+        "status": { "conditions": [{ "type": "Ready", "status": "True" }] }
+    })];
+    let img_auto = vec![json!({
+        "apiVersion": "image.toolkit.fluxcd.io/v1",
+        "kind": "ImagePolicy",
+        "metadata": { "name": "app-policy", "namespace": "flux-system" },
+        "spec": { "imageRepositoryRef": { "name": "app-repo" } },
+        "status": { "latestRef": { "tag": "v2.4.1" }, "conditions": [{ "type": "Ready", "status": "True" }] }
+    })];
+
+    let report = build_flux_dashboard_report_full(
+        &cid,
+        None,
+        &sources,
+        &kustoms,
+        &hrs,
+        &[],
+        &[],
+        FluxExtendedInputs {
+            resource_sets_raw: &rsets,
+            image_automations_raw: &img_auto,
+            snapshot: Some(&snap),
+            ..FluxExtendedInputs::default()
+        },
+    );
+
+    assert_eq!(report.controllers.len(), 1);
+    assert_eq!(report.controllers[0].name, "source-controller");
+    assert_eq!(report.controllers[0].source, "Deployment");
+    assert_eq!(report.sources[0].artifact_size_bytes, Some(4096));
+
+    assert_eq!(report.resource_sets.len(), 1);
+    assert_eq!(report.resource_sets[0].input_count, 2);
+    assert_eq!(report.image_automations.len(), 1);
+    assert_eq!(
+        report.image_automations[0].latest_tag.as_deref(),
+        Some("v2.4.1")
+    );
+
+    let ks_deep = report
+        .reconciler_details
+        .get("Kustomization/flux-system/payments")
+        .expect("ks deep dive");
+    assert!(ks_deep.has_revision_drift);
+    assert_eq!(ks_deep.inventory.len(), 1);
+    assert_eq!(ks_deep.inventory[0].kstatus, "Failed");
+    assert_eq!(ks_deep.inventory[0].ready_summary.as_deref(), Some("1/3"));
+
+    let hr_deep = report
+        .reconciler_details
+        .get("HelmRelease/payments/redis")
+        .expect("hr deep dive");
+    assert_eq!(hr_deep.history.len(), 1);
+    assert_eq!(hr_deep.values_from.len(), 1);
+    let inline = hr_deep
+        .inline_values_redacted
+        .as_deref()
+        .expect("redacted values");
+    assert!(inline.contains("[REDACTED]"));
+    assert!(!inline.contains("secret-value"));
+
+    let ks_node = report
+        .lineage
+        .nodes
+        .iter()
+        .find(|n| n.id == "Kustomization/flux-system/payments")
+        .expect("ks lineage node");
+    assert!(ks_node.downstream_impacted);
+    let wl_node = report
+        .lineage
+        .nodes
+        .iter()
+        .find(|n| n.tier == FluxLineageTier::Workload && n.name == "checkout")
+        .expect("workload lineage node");
+    assert!(wl_node.downstream_impacted);
+}

@@ -22,12 +22,12 @@ use clustivo_analysis::{
     run_sanitizer_with_options, scan_orphaned_resources_with_verified_crds, scan_upgrade_readiness,
 };
 use clustivo_helm::{
-    HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel, argo_rollout_action_patch,
-    argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch,
-    build_argo_cd_dashboard_report, build_flux_dashboard_report, build_gitops_fleet_matrix,
+    FluxExtendedInputs, HelmChartOptions, HelmCli, LocalDriftOptions, VersionSkewLevel,
+    argo_rollout_action_patch, argocd_refresh_patch, argocd_sync_patch, argocd_terminate_patch,
+    build_argo_cd_dashboard_report, build_flux_dashboard_report_full, build_gitops_fleet_matrix,
     compute_local_drift, extract_flux_source_ref, flux_force_at_patch, flux_reconcile_patch,
-    flux_suspend_patch, parse_yaml_documents as parse_drift_yaml_documents, render_local_manifests,
-    render_template_preview,
+    flux_suspend_patch_at, parse_yaml_documents as parse_drift_yaml_documents,
+    render_local_manifests, render_template_preview,
 };
 use clustivo_k8s::codec::json_to_yaml;
 use clustivo_k8s::metrics::{
@@ -61,15 +61,15 @@ use clustivo_types::{
     DrainReport, EphemeralContainerSpec, ErrorKind, ExternalPrometheusConfig, GitOpsPrRequest,
     GitOpsTool, GlobalSearchQuery, HelmChartSearchHit, HelmInstallSpec, HelmRepoEntry,
     HelmUpgradeSpec, HttpBenchmarkSpec, HubbleFlowBatch, HubbleStreamFilter, KeymapBinding,
-    LocalClusterActionKind, LocalClusterActionSpec, LocalClusterProvider, LocalManifestSourceKind,
-    LogChunk, LogStreamId, LogStreamSpec, LogTarget, MetricUnit, NodeTaintLabelPatch, ObjectKey,
-    OrphanDeleteResult, PodContainerResizeSpec, PortForwardId, PortForwardSpec, PromQlQuerySpec,
-    PrometheusAuthKind, RedactedSecret, ResourceCategory, ResourceKindRef, ResourceRecord,
-    ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource, SavedPromQlSnippet, SecretPatchEntry,
-    SweepAllFilter, SyncConflictResolution, TeamSyncBackendKind, TeamSyncConfig,
-    TeamSyncStatusReport, TemplatePreviewReport, TemplatePreviewRequest, TerminalSessionId,
-    TerminalSize, TrafficInterceptSpec, WasmExtensionInstallSpec, WasmHostDispatchRequest,
-    WebServerConfig,
+    KubeletNodeStats, LocalClusterActionKind, LocalClusterActionSpec, LocalClusterProvider,
+    LocalManifestSourceKind, LogChunk, LogStreamId, LogStreamSpec, LogTarget, MetricUnit,
+    NodeTaintLabelPatch, ObjectKey, OrphanDeleteResult, PodContainerResizeSpec, PortForwardId,
+    PortForwardSpec, PromQlQuerySpec, PrometheusAuthKind, RedactedSecret, ResourceCategory,
+    ResourceKindRef, ResourceRecord, ResourceUid, RuntimeSecurityAlert, RuntimeSecuritySource,
+    SavedPromQlSnippet, SecretPatchEntry, SweepAllFilter, SyncConflictResolution,
+    TeamSyncBackendKind, TeamSyncConfig, TeamSyncStatusReport, TemplatePreviewReport,
+    TemplatePreviewRequest, TerminalSessionId, TerminalSize, TrafficInterceptSpec,
+    WasmExtensionInstallSpec, WasmHostDispatchRequest, WebServerConfig,
 };
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -77,8 +77,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::CoreBackend;
 use crate::ai_acp::{
-    attach_confirmation_name, create_scoped_agent_kubeconfig, discover_ai_agents,
-    outcome_to_events, run_ai_prompt_with_keychain_arc,
+    EphemeralMcpConfigGuard, attach_confirmation_name, discover_ai_agents, outcome_to_events,
+    run_ai_prompt_with_options,
 };
 use crate::cloud_wizards::{discover_cloud_clusters, import_cloud_cluster_non_destructive};
 use crate::diagnostics::{
@@ -88,6 +88,7 @@ use crate::diagnostics::{
 };
 use crate::gitops_pr::{execute_gitops_pr, orchestrate_optimization_plan};
 use crate::hubble_bridge::HubbleBridgeHandle;
+use crate::k8s_ro_proxy::{ClusterSessionUpstream, K8sReadOnlyProxyConfig, K8sReadOnlyProxyHandle};
 use crate::local_clusters::{
     probe_local_cluster_providers, run_local_cluster_action_with_host_kubeconfig,
 };
@@ -1267,9 +1268,11 @@ impl RealCoreBackend {
         let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
         let patch = match tool {
             GitOpsTool::ArgoCd => argocd_refresh_patch(false),
-            GitOpsTool::FluxKustomization | GitOpsTool::FluxHelmRelease => {
-                flux_reconcile_patch(&now_rfc3339)
-            }
+            GitOpsTool::FluxKustomization
+            | GitOpsTool::FluxHelmRelease
+            | GitOpsTool::FluxSource
+            | GitOpsTool::FluxResourceSet
+            | GitOpsTool::FluxImageAutomation => flux_reconcile_patch(&now_rfc3339),
         };
         self.apply_gitops_patch_object(key, patch, false).await?;
         let summary = format!("Triggered GitOps reconcile on {}", key.display_qualified());
@@ -1293,6 +1296,7 @@ impl RealCoreBackend {
         suspend: bool,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
         let patch = match tool {
             GitOpsTool::ArgoCd => {
                 // Only toggle `spec.syncPolicy.automated` so `syncOptions` & `retry` survive (`BUG-08`).
@@ -1304,9 +1308,11 @@ impl RealCoreBackend {
                     }
                 })
             }
-            GitOpsTool::FluxKustomization | GitOpsTool::FluxHelmRelease => {
-                flux_suspend_patch(suspend)
-            }
+            GitOpsTool::FluxKustomization
+            | GitOpsTool::FluxHelmRelease
+            | GitOpsTool::FluxSource
+            | GitOpsTool::FluxResourceSet
+            | GitOpsTool::FluxImageAutomation => flux_suspend_patch_at(suspend, &now_rfc3339),
         };
         self.apply_gitops_patch_object(key, patch, false).await?;
         let summary = format!(
@@ -1443,10 +1449,52 @@ impl RealCoreBackend {
         node_name: String,
         events: &mpsc::Sender<CoreEvent>,
     ) -> Result<(), AppError> {
-        let mut stats = self
+        // Ensure cluster session exists (surfaces genuine unknown/disconnected cluster errors).
+        let _ = self.pool.session(&cluster_id)?;
+
+        let mut stats = match self
             .pool
             .fetch_kubelet_node_stats(&cluster_id, &node_name)
-            .await?;
+            .await
+        {
+            Ok(stats) => stats,
+            Err(err)
+                if matches!(
+                    err.kind,
+                    ErrorKind::Forbidden
+                        | ErrorKind::NotFound
+                        | ErrorKind::Network
+                        | ErrorKind::Unsupported
+                        | ErrorKind::Auth
+                ) =>
+            {
+                let reason = match err.kind {
+                    ErrorKind::Forbidden => "RBAC denied (nodes/proxy GET)".to_owned(),
+                    ErrorKind::NotFound => "Kubelet stats endpoint unavailable".to_owned(),
+                    _ => "Kubelet stats proxy unavailable".to_owned(),
+                };
+                tracing::debug!(
+                    cluster = %cluster_id,
+                    node = %node_name,
+                    kind = ?err.kind,
+                    "kubelet stats/summary unavailable; falling back to Node ephemeral-storage"
+                );
+                let fallback = KubeletNodeStats {
+                    cluster_id,
+                    node_name,
+                    stats_unavailable_reason: Some(reason),
+                    collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                    ..KubeletNodeStats::default()
+                };
+                drop(
+                    events
+                        .send(CoreEvent::KubeletNodeStatsReady(fallback))
+                        .await,
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
 
         let snap = self.snapshot_or_empty(&cluster_id);
         let mut extra_series = Vec::new();
@@ -2256,28 +2304,80 @@ impl RealCoreBackend {
             .as_ref()
             .and_then(|cid| self.cached_snapshot(cid));
 
-        // Prepare isolated ephemeral read-only kubeconfig via `spawn_blocking` (`CONC-14`).
-        let scoped_kc_spec = effective_cid.as_ref().and_then(|cid| {
-            let sess = self.pool.session(cid).ok()?;
-            Some((
-                cid.clone(),
-                sess.server_url.clone(),
-                sess.ca_data_base64(),
-                context_key.as_ref().and_then(|k| k.namespace.clone()),
-            ))
-        });
-        let scoped_kc = if let Some((cid, server_url, ca_b64, ns)) = scoped_kc_spec {
-            tokio::task::spawn_blocking(move || {
-                create_scoped_agent_kubeconfig(&cid, &server_url, ca_b64, ns).ok()
-            })
-            .await
-            .ok()
-            .flatten()
+        // 1. Prefer Read-Only Loopback K8s API Proxy (`127.0.0.1:0`) so CLI agents get real
+        //    authenticated K8s access (EKS/GKE/OIDC/client-cert) with zero real credentials on
+        //    disk and physical GET/HEAD/OPTIONS enforcement (`G1`).
+        let mut ro_proxy_guard: Option<K8sReadOnlyProxyHandle> = None;
+        let mut fallback_ephemeral_kc: Option<Arc<clustivo_terminal::EphemeralKubeconfigGuard>> =
+            None;
+        if let Some(ref cid) = effective_cid {
+            let target_ns = context_key.as_ref().and_then(|k| k.namespace.clone());
+            if cfg.ai_config.use_ro_proxy
+                && let Ok(sess) = self.pool.session(cid)
+            {
+                let upstream = Arc::new(ClusterSessionUpstream::new(sess));
+                if let Ok(handle) = K8sReadOnlyProxyHandle::start(
+                    K8sReadOnlyProxyConfig {
+                        cluster_id: cid.clone(),
+                        default_namespace: target_ns.clone(),
+                        allowed_namespaces: cfg.ai_config.allowed_namespaces.clone(),
+                        io_timeout: None,
+                    },
+                    upstream,
+                )
+                .await
+                {
+                    ro_proxy_guard = Some(handle);
+                }
+            }
+            if ro_proxy_guard.is_none() {
+                // Hydrate full cluster auth (`token`, client certs, `exec` plugin) instead of
+                // empty default auth (`G1`).
+                let (ephemeral, _) = self.build_scoped_ephemeral_kubeconfig(cid, target_ns).await;
+                fallback_ephemeral_kc = ephemeral;
+            }
+        }
+        let scoped_kc_ref = ro_proxy_guard
+            .as_ref()
+            .map(|h| h.kubeconfig_guard().as_ref())
+            .or(fallback_ephemeral_kc.as_deref());
+
+        // 2. Auto-wire ephemeral `--mcp-config` (`0o600`) when LocalMcpServer is running (`G3`).
+        let mcp_guard = if cfg.ai_config.auto_mcp_config {
+            let mcp_status = self.mcp_server().status();
+            if mcp_status.running && mcp_status.port > 0 {
+                self.mcp_server().active_auth_token().and_then(|tok| {
+                    EphemeralMcpConfigGuard::for_http_mcp(mcp_status.port, &tok).ok()
+                })
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        match run_ai_prompt_with_keychain_arc(
+        // 3. Collect buffered pod logs & cluster environment label for DiagnosticBundle (`G4`).
+        let recent_logs = match (&effective_cid, &context_key) {
+            (Some(cid), Some(key)) if key.kind.kind.eq_ignore_ascii_case("Pod") => {
+                if let Some(ref ns) = key.namespace {
+                    let ds = RealMcpDataSource {
+                        snapshots: self.snapshots_arc(),
+                        logs: self.logs_arc(),
+                        log_streams: self.log_streams_arc(),
+                    };
+                    crate::mcp::McpDataSource::get_recent_logs(&ds, cid, ns, &key.name)
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        };
+        let env_label = effective_cid
+            .as_ref()
+            .and_then(|cid| cfg.cluster_overrides.get(cid))
+            .map(|ov| format!("{:?}", ov.environment));
+
+        let res = run_ai_prompt_with_options(
             &session_id,
             &agent_id,
             &prompt,
@@ -2286,10 +2386,18 @@ impl RealCoreBackend {
             context_key.as_ref(),
             &cfg.ai_config,
             Arc::clone(self.keychain()),
-            scoped_kc.as_ref(),
+            scoped_kc_ref,
+            mcp_guard.as_ref(),
+            &recent_logs,
+            env_label.as_deref(),
         )
-        .await
-        {
+        .await;
+
+        if let Some(proxy) = ro_proxy_guard {
+            proxy.stop_async().await;
+        }
+
+        match res {
             Ok(outcome) => {
                 for ev in outcome_to_events(&session_id, outcome, self.ai_approvals()) {
                     drop(events.send(CoreEvent::AiEvent(ev)).await);
@@ -3144,6 +3252,7 @@ impl RealCoreBackend {
             | CoreCommand::ArgoCdTerminateOperation { .. }
             | CoreCommand::InspectFluxCd { .. }
             | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::FluxPullSource { .. }
             | CoreCommand::DiffLocalManifests { .. } => (AppErrorSource::Helm, "clustivo_helm"),
             CoreCommand::OpenTerminal { .. }
             | CoreCommand::AttachPod { .. }
@@ -3195,6 +3304,9 @@ impl RealCoreBackend {
             | CoreCommand::InspectPipelines { .. }
             | CoreCommand::InspectRuntimeSecurity { .. }
             | CoreCommand::StartRuntimeSecurityStream { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }
             | CoreCommand::InspectFederation { .. } => (AppErrorSource::K8s, "clustivo_k8s"),
             CoreCommand::ReloadKubeconfigs
             | CoreCommand::ConnectCluster { .. }
@@ -5929,8 +6041,13 @@ fn flux_source_kind_ref(
         "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket" => {
             "source.toolkit.fluxcd.io"
         }
+        "ExternalArtifact" | "ArtifactGenerator" => "source.extensions.fluxcd.io",
         "Kustomization" => "kustomize.toolkit.fluxcd.io",
         "HelmRelease" => "helm.toolkit.fluxcd.io",
+        "ResourceSet" | "ResourceSetInputProvider" | "FluxInstance" | "FluxReport" => {
+            "fluxcd.controlplane.io"
+        }
+        "ImageRepository" | "ImagePolicy" | "ImageUpdateAutomation" => "image.toolkit.fluxcd.io",
         _ => "source.toolkit.fluxcd.io",
     };
     let (plural, fallback_version) = match kind_name {
@@ -5939,8 +6056,15 @@ fn flux_source_kind_ref(
         "HelmChart" => ("helmcharts", "v1"),
         "OCIRepository" => ("ocirepositories", "v1"),
         "Bucket" => ("buckets", "v1"),
+        "ExternalArtifact" => ("externalartifacts", "v1beta1"),
+        "ArtifactGenerator" => ("artifactgenerators", "v1beta1"),
         "Kustomization" => ("kustomizations", "v1"),
         "HelmRelease" => ("helmreleases", "v2"),
+        "ResourceSet" => ("resourcesets", "v1"),
+        "ResourceSetInputProvider" => ("resourcesetinputproviders", "v1"),
+        "ImageRepository" => ("imagerepositories", "v1"),
+        "ImagePolicy" => ("imagepolicies", "v1"),
+        "ImageUpdateAutomation" => ("imageupdateautomations", "v1"),
         _ => ("gitrepositories", "v1"),
     };
     let candidate = ResourceKindRef {
@@ -6225,13 +6349,17 @@ impl RealCoreBackend {
                     + raw.helm_repositories.len()
                     + raw.helm_charts.len()
                     + raw.oci_repositories.len()
-                    + raw.buckets.len(),
+                    + raw.buckets.len()
+                    + raw.artifact_generators.len()
+                    + raw.external_artifacts.len(),
             );
             sources_raw.extend(raw.git_repositories);
             sources_raw.extend(raw.helm_repositories);
             sources_raw.extend(raw.helm_charts);
             sources_raw.extend(raw.oci_repositories);
             sources_raw.extend(raw.buckets);
+            sources_raw.extend(raw.artifact_generators);
+            sources_raw.extend(raw.external_artifacts);
 
             let mut notifications_raw =
                 Vec::with_capacity(raw.alerts.len() + raw.providers.len() + raw.receivers.len());
@@ -6239,7 +6367,16 @@ impl RealCoreBackend {
             notifications_raw.extend(raw.providers);
             notifications_raw.extend(raw.receivers);
 
-            build_flux_dashboard_report(
+            let mut image_automations_raw = Vec::with_capacity(
+                raw.image_repositories.len()
+                    + raw.image_policies.len()
+                    + raw.image_update_automations.len(),
+            );
+            image_automations_raw.extend(raw.image_repositories);
+            image_automations_raw.extend(raw.image_policies);
+            image_automations_raw.extend(raw.image_update_automations);
+
+            build_flux_dashboard_report_full(
                 &cluster_id,
                 namespace.as_deref(),
                 &sources_raw,
@@ -6247,11 +6384,125 @@ impl RealCoreBackend {
                 &raw.helm_releases,
                 &notifications_raw,
                 &events_raw,
+                FluxExtendedInputs {
+                    flux_instances_raw: &raw.flux_instances,
+                    flux_reports_raw: &raw.flux_reports,
+                    resource_sets_raw: &raw.resource_sets,
+                    input_providers_raw: &raw.resource_set_input_providers,
+                    image_automations_raw: &image_automations_raw,
+                    snapshot: Some(&snap),
+                },
             )
         })
         .await
         .map_err(|e| AppError::internal(format!("Flux CD dashboard task failed: {e}")))?;
         drop(events.send(CoreEvent::FluxCdDashboardReady(report)).await);
+        Ok(())
+    }
+
+    /// Reconciles ONLY the upstream Flux source referenced by a reconciler (`FL-07` `Pull Source`),
+    /// or reconciles a Source directly. Refuses `ExternalArtifact` (read-only managed output).
+    pub(crate) async fn handle_flux_pull_source(
+        &self,
+        cmd: &CoreCommand,
+        key: &ObjectKey,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let now_rfc3339 = format_rfc3339_utc(current_epoch_ms());
+        let target_key = if matches!(
+            key.kind.kind.as_str(),
+            "GitRepository" | "HelmRepository" | "HelmChart" | "OCIRepository" | "Bucket"
+        ) {
+            key.clone()
+        } else if key.kind.kind == "ExternalArtifact" {
+            return Err(AppError::validation(
+                "ExternalArtifact is managed by an ArtifactGenerator and cannot be pulled directly",
+            ));
+        } else {
+            let reconciler_json: Option<Value> =
+                match self.pool.fetch_resource_yaml(key, false).await {
+                    Ok((_yaml, json_val)) => Some(json_val),
+                    Err(_) => self
+                        .snapshot_or_empty(&key.cluster_id)
+                        .resources_by_kind
+                        .get(&key.kind.canonical_key())
+                        .and_then(|list| {
+                            list.iter().find(|r| {
+                                r.key.namespace == key.namespace && r.key.name == key.name
+                            })
+                        })
+                        .and_then(|r| r.summary_json.clone()),
+                };
+            let Some(ref obj) = reconciler_json else {
+                return Err(AppError::not_found(format!(
+                    "could not resolve upstream sourceRef for {}",
+                    key.display_qualified()
+                )));
+            };
+            let Some((src_kind, src_ns_opt, src_name)) = extract_flux_source_ref(obj) else {
+                return Err(AppError::validation(format!(
+                    "{} does not declare a spec.sourceRef / spec.chartRef",
+                    key.display_qualified()
+                )));
+            };
+            if src_kind == "ExternalArtifact" {
+                return Err(AppError::validation(
+                    "Upstream source is an ExternalArtifact and cannot be pulled directly",
+                ));
+            }
+            let session = self.pool.session(&key.cluster_id)?;
+            ObjectKey {
+                cluster_id: key.cluster_id.clone(),
+                kind: flux_source_kind_ref(&src_kind, &session.discovery),
+                namespace: src_ns_opt.or_else(|| key.namespace.clone()),
+                name: src_name,
+                uid: ResourceUid::default(),
+            }
+        };
+
+        let src_patch = flux_reconcile_patch(&now_rfc3339);
+        let _ = self
+            .pool
+            .merge_patch_object(&target_key, src_patch, false)
+            .await?;
+        let summary = format!("Pulled Flux source {}", target_key.display_qualified());
+        drop(self.audit_mutation(cmd, &summary));
+        drop(
+            events
+                .send(CoreEvent::MutationCompleted {
+                    action: "flux_pull_source".to_owned(),
+                    summary,
+                })
+                .await,
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn handle_load_favorites(
+        &self,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        let store = self.store().clone();
+        let favs = tokio::task::spawn_blocking(move || store.list_favorites(None))
+            .await
+            .map_err(|e| AppError::internal(format!("favorites load task failed: {e}")))??;
+        drop(events.send(CoreEvent::FavoritesUpdated(favs)).await);
+        Ok(())
+    }
+
+    pub(crate) async fn handle_toggle_favorite(
+        &self,
+        mut fav: clustivo_types::FavoriteResourceRef,
+        events: &mpsc::Sender<CoreEvent>,
+    ) -> Result<(), AppError> {
+        if fav.pinned_at_epoch_ms == 0 {
+            fav.pinned_at_epoch_ms = current_epoch_ms();
+        }
+        let store = self.store().clone();
+        let (_added, all) = tokio::task::spawn_blocking(move || store.toggle_favorite(&fav))
+            .await
+            .map_err(|e| AppError::internal(format!("favorites toggle task failed: {e}")))??;
+        drop(events.send(CoreEvent::FavoritesUpdated(all)).await);
         Ok(())
     }
 

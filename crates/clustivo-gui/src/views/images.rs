@@ -5,13 +5,16 @@
 //! same repository, and opt-in upstream freshness checks.
 
 use clustivo_i18n::tr;
-use clustivo_types::ImageUsageRole;
+use clustivo_types::{ImageUsageRole, ResourceKindRef};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar};
 
+use crate::correlation::build_image_pod_filter;
 use crate::host::GuiHost;
-use crate::state::GuiAction;
-use crate::views::{ViewRenderCtx, card_shell, chip_pill, empty_state, status_pill, view_header};
+use crate::state::{ActiveView, GuiAction, InspectorTab};
+use crate::views::{
+    ViewRenderCtx, card_shell, chip_pill, empty_state, resource_jump_chip, status_pill, view_header,
+};
 
 fn role_label(role: ImageUsageRole) -> &'static str {
     match role {
@@ -304,6 +307,57 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 ));
             }
 
+            let img_filter = build_image_pod_filter(&img.image_raw);
+            let trivy_image = img.image_raw.clone();
+            let img_header = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(img.image_raw.clone())
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(160.0),
+                )
+                .child(
+                    Button::new("Show Pods")
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::SelectResourceKind(ResourceKindRef::pod()));
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Workloads));
+                            s.gui_mut().widgets.filter_edit =
+                                rune::TextEdit::new(img_filter.clone());
+                            dispatch(s, tx, GuiAction::SetFilterQuery(img_filter.clone()));
+                        })
+                        .build(k)
+                        .key(format!("image-show-pods-{idx}")),
+                )
+                .child(
+                    Button::new("Scan Trivy")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            s.gui_mut().widgets.security_trivy_image_edit =
+                                rune::TextEdit::new(trivy_image.clone());
+                            dispatch(s, tx, GuiAction::SetActiveView(ActiveView::Security));
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::RunLocalTrivyScan {
+                                    target_image: Some(trivy_image.clone()),
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("image-scan-trivy-{idx}")),
+                );
+
             let mut item = col()
                 .key(format!("image-row-{idx}"))
                 .w_full()
@@ -313,15 +367,39 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 .radius(6.0)
                 .fill(k.c.bg_base)
                 .border(1.0, k.c.border_weak)
-                .child(
-                    text(img.image_raw.clone())
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                )
+                .child(img_header)
                 .child(pills);
+
+            if !img.workloads.is_empty() {
+                let mut wl_row = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text("Workloads:")
+                            .font(theme.ty_overline)
+                            .color(k.c.text_faint),
+                    );
+                for (w_idx, wl_key) in img.workloads.iter().take(4).enumerate() {
+                    wl_row = wl_row.child(resource_jump_chip(
+                        &wl_key.display_qualified(),
+                        wl_key.clone(),
+                        InspectorTab::Overview,
+                        format!("image-wl-{idx}-{w_idx}"),
+                        ctx,
+                    ));
+                }
+                if img.workloads.len() > 4 {
+                    wl_row = wl_row.child(chip_pill(
+                        &format!("+{} more", img.workloads.len() - 4),
+                        theme,
+                    ));
+                }
+                item = item.child(wl_row);
+            }
 
             if let Some(note) = &img.freshness_note {
                 item = item.child(
@@ -398,6 +476,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 };
                 chart_row = chart_row.child(status_pill(&label, colors, theme));
             }
+            let rel_cid = report.cluster_id.clone();
+            let rel_ns = chart.namespace.clone();
+            let rel_name = chart.release_name.clone();
+            chart_row = chart_row.child(spacer()).child(
+                Button::new("Open Release")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenDecodedHelmRelease {
+                                cluster_id: rel_cid.clone(),
+                                namespace: rel_ns.clone(),
+                                name: rel_name.clone(),
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("chart-open-release-{idx}")),
+            );
             charts_card = charts_card.child(chart_row);
         }
     }

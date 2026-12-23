@@ -37,7 +37,8 @@
    - [4.1 Milestone 1 (M1) — Foundation & Live Multi-Cluster Daily Driver](#41-milestone-1-m1--foundation--live-multi-cluster-daily-driver)
    - [4.2 Milestone 2 (M2) — Full Operational Mutations, Tunnels, Metrics & GitOps](#42-milestone-2-m2--full-operational-mutations-tunnels-metrics--gitops)
    - [4.3 Milestone 3 (M3) — Cloud Wizards, Schema Docs, Security, FinOps, AI/MCP & Packaging](#43-milestone-3-m3--cloud-wizards-schema-docs-security-finops-aimcp--packaging)
-   - [4.4 Post-v0.1.0 Roadmap (`v0.2.0` — `F-21` P1 & `F-22` P2)](#44-post-v010-roadmap-v020--f-21-p1--f-22-p2)
+   - [4.4 `v0.2.0` Expansion (`F-21` P1 & `F-22` P2) — Implemented Status](#44-v020-expansion-f-21-p1--f-22-p2--implemented-status)
+   - [4.5 `v0.3.0` Expansion — Brand, AI Agent, Flux UI, Crossplane/What-If, Obs/Net & Core Upgrades](#45-v030-expansion--brand-ai-agent-flux-ui-crossplanewhat-if-obsnet--core-upgrades)
 5. [Future Research Backlog — Remaining Non-Local-First & Mobile Capabilities (`R-04`, `R-11`)](#5-future-research-backlog--remaining-non-local-first--mobile-capabilities-r-04-r-11)
 
 ---
@@ -73,7 +74,7 @@ These constraints are enforced at architecture review and CI levels across every
 
 ## 3. Deduplicated Master Feature Catalog
 
-**Catalog Summary:** **155 features across 21+ pillars (`F-01.1`–`F-20.8`, `F-21.1`–`F-21.6`, `F-21.8`, `F-22.1`–`F-22.4`, `F-23.1`–`F-23.10`)** — all core `v0.1.x` features (`F-01`–`F-20`, `F-23.1`–`F-23.10`), **Lens 2026 Sprints 1–3** (`Cluster Overview`, `Auto Scaling`, `Device Resources`, `Argo CD` + Rollouts, `Flux CD`, `External Secrets`), **UX Phase 2** (Sidebar vibrancy/`PINNED`, `Cluster Catalog` redesign + double-click open, Pod `Actions` 5-group redesign, GPU charts on `Cluster Overview`, `Logs` container/multi-ns controls, `Inspector` `SegmentedControl` + tear-out window `F-02.6`), and **`v0.2.0` desktop features** (`F-21.1`–`F-21.6`, `F-21.8`, `F-22.1`–`F-22.4`, including OS desktop notifications and the fuel-metered pure-Rust `wasmi` sandbox runtime) are implemented. *(Note: `F-21.7` is consolidated into `F-23.6` `:intercept`.)* Only **`R-04`** (ClickHouse / cloud billing APIs) and **`R-11`** (mobile companion) remain in §5 Future Research Backlog. See [feature-map-verification.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/audits/feature-map-verification.md) for traceability.
+**Catalog Summary:** **155+ features across 22+ pillars (`F-01.1`–`F-20.8`, `F-21.1`–`F-21.6`, `F-21.8`, `F-22.1`–`F-22.4`, `F-23.1`–`F-23.10`, plus `v0.3.0` capabilities `FL-01`–`FL-08`, `U-01`/`U-10`/`U-12`, 3-phase AI Agent + RO proxy + 19-tool MCP/`--mcp-stdio`, `:crossplane`, `:what-if`, `:traces`, `:dns-probe`, `:auth-health`, Node Disk, and generic multi-select bulk table operations)** — across **`43` `ActiveView`s** with zero new external crates, 100% EN/VI i18n parity, and strict `SafetyGuard` enforcement. *(Note: `F-21.7` is consolidated into `F-23.6` `:intercept`.)* Only **`R-04`** (ClickHouse / cloud billing APIs) and **`R-11`** (mobile companion) remain in §5 Future Research Backlog. See [feature-map-verification.md](file:///home/oo00spy00oo/Work/Sources/clustivo/docs/audits/feature-map-verification.md) for traceability.
 
 **Legend:**
 - **Milestone:** `M1` (Core Daily Driver) · `M2` (Full Ops, Tunnels, Metrics & GitOps) · `M3` (Cloud Wizards, Schema Docs, Security, FinOps, AI/MCP & Packaging)
@@ -439,6 +440,18 @@ All local-first, zero-bloat items from [research-global-gap-round2.md](file:///h
   - `F-22.3` **Implemented:** `vCluster` Host↔Virtual Lineage (inside Local Clusters view)
   - `F-22.4` **Implemented:** Opt-in Background OS Desktop Notifications (`clustivo-platform::notifications`, quiet hours, Settings card) + fuel-metered, WASI-less pure-Rust **`wasmi`** sandbox runtime (`clustivo-core/src/wasm_runtime.rs`, `64 MiB` memory cap, `5M` fuel budget, zero Cranelift/LLVM bloat, backwards-compatible with declarative `"clustivo.abi.v1"` custom-section modules).
   - `F-02.6` **Implemented:** Secondary OS Window Tab Tear-Out (`rune::open_window` via `TearOutCurrentTabToWindow`) alongside M1 per-cluster workspace persistence.
+
+### 4.5 `v0.3.0` Expansion — Brand, AI Agent, Flux UI, Crossplane/What-If, Obs/Net & Core Upgrades
+
+All `v0.3.0` capabilities are **Implemented** with zero new external crates, strict `SafetyGuard` gating, and 100% EN/VI localization parity:
+
+- **Brand Identity & Table Power UX — Implemented:** **Logo B Cluster Triad** icons across all platforms; Lens-style Pods `Containers` visual dots + clickable `Controlled By` chips; non-disruptive `Stick Top ●` live-update scroll tracking; generic multi-select checkboxes + `SafetyGuard`-gated bulk **Delete** / **Restart** (typed Production confirmation modal, RBAC/RO enforcement).
+- **3-Phase Lens-Style AI Agent Integration — Implemented:** Scoped loopback Read-Only K8s API proxy (`k8s_ro_proxy`) with Secret redaction, expanded **19-tool MCP server** + `--mcp-stdio` transport, streaming **ACP/RPC** client (`ai_acp_stream`), and 1-click **Ask AI** across Resource Table, Logs, Error Logs, and Terminal.
+- **Flux Operator Web UI (`FL-01`–`FL-08`) — Implemented:** Flux Controllers health strip, SQLite-persisted `★ Favorites` (and Command Palette entries), `ResourceSets`, `Image Automation`, interactive 4-tier **`ZoomPan` Lineage DAG** (`Sources → Reconcilers → Workloads → Pods` with `dependsOn` and failure propagation), `parse_flux_inventory` live Managed Inventory + `DRIFT` banner, `Resume` reconcile, `FluxPullSource` (`SafetyGuard`-gated), and Inspector **GitOps Provenance Breadcrumb** (`gitops_trace`).
+- **Crossplane Composition DAG (`:crossplane`) & Pre-Flight What-If Impact Card (`:what-if`) — Implemented:** Full `Claim → XR → Composition → Pipeline Functions → Managed Resource` `ZoomPan` DAG (`ActiveView::Crossplane`, `MutationAction::CrossplaneMutate`) and 6-dimension pre-flight impact simulator (`ActiveView::WhatIf`) covering Apply, Scale, and Delete before cluster mutation.
+- **Observability & Networking (`:traces`, `:dns-probe`, `:auth-health`) — Implemented:** Opt-in loopback-only (`127.0.0.1`) OTLP gRPC (`:4317`) + HTTP/JSON (`:4318`) receiver & waterfall (`ActiveView::Traces`, OFF by default with zero listening sockets); 100% read-only CoreDNS / `Service → Endpoints → NetworkPolicy → Pod` readiness matrix + `ndots` audit with opt-in `SafetyGuard`-gated active debug-pod probe (`ActiveView::DnsProbe`, `MutationAction::ActiveDnsDebugProbe`); and 100% offline read-only kubeconfig X.509 expiry, exec `PATH`, and TLS hygiene audit (`ActiveView::AuthHealth`).
+- **Node Disk Usage (`used / total`) — Implemented:** Kubelet `stats/summary` disk utilization column & Inspector KPI/card with graceful `403` and `ephemeral-storage` capacity fallback.
+- **Core Upgrades (`U-01`, `U-10`, `U-12`) — Implemented:** `U-12` elimination of view-local static globals (`LocalViewStates`), `U-01` correlation mesh connecting 8 previously isolated views, and `U-10` parameterized `:command` parser (`:po`, `:logs`, `:exec`, `:pf`, `:scale`, `:diff`, `:prom`, `:find`, `:ns`, `:ctx`), palette scope prefixes (`>`, `@`, `#`, `!`), syntax hints, and MRU/command history.
 
 ---
 

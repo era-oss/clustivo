@@ -45,6 +45,7 @@
 //! - [`federation`]: Karmada, OCM & Rancher Fleet multi-cluster federation inspector (`F-23.9`)
 //! - [`template_lint`]: Offline Helm/Kustomize static template & rendered manifest linter (`F-23.10`)
 
+pub mod ai_bundle;
 pub mod ai_gpu;
 pub mod attack_paths;
 pub mod autofix;
@@ -54,9 +55,12 @@ pub mod capacity;
 pub mod capi;
 pub mod cloud_iam;
 pub mod compliance;
+pub mod crossplane;
 pub mod device_resources;
+pub mod dns_probe;
 pub mod eso;
 pub mod federation;
+pub mod gitops_trace;
 pub mod heatmap;
 mod helpers;
 pub mod hubble_flows;
@@ -85,12 +89,18 @@ pub mod templates;
 pub mod timeline;
 pub mod tls;
 pub mod topology;
+pub mod traces;
 pub mod triage;
 pub mod upgrade;
 pub mod vcluster_lineage;
 pub mod webhooks;
+pub mod what_if;
 pub mod xray;
 
+pub use ai_bundle::{
+    BUNDLE_REDACTED_MARKER, DEFAULT_DIAGNOSTIC_BUNDLE_MAX_BYTES, DiagnosticBundleInput,
+    build_diagnostic_bundle, build_error_log_diagnostic_bundle, redact_bundle_text,
+};
 pub use ai_gpu::{IDLE_GPU_UTIL_THRESHOLD_PCT, analyze_ai_workloads};
 pub use attack_paths::{
     MAX_ATTACK_PATH_CHAINS, analyze_attack_paths, analyze_attack_paths_with_runtime,
@@ -106,9 +116,14 @@ pub use capacity::{
 pub use capi::inspect_cluster_api;
 pub use cloud_iam::{analyze_cloud_iam, summarize_cloud_iam_by_provider};
 pub use compliance::evaluate_compliance_scorecard;
+pub use crossplane::{CrossplaneAnalysisInput, analyze_crossplane_raw};
 pub use device_resources::{analyze_device_resources, analyze_device_resources_raw};
+pub use dns_probe::{
+    analyze_dns_and_connectivity, attach_active_probe_result, parse_active_dns_probe_output,
+};
 pub use eso::{analyze_external_secrets, analyze_external_secrets_raw};
 pub use federation::inspect_federation;
+pub use gitops_trace::trace_gitops_provenance;
 pub use heatmap::{
     HeatmapColorBy, HeatmapGroup, HeatmapGroupBy, HeatmapSeverity, HeatmapTile, PodHeatmap,
     build_node_heatmap, build_pod_heatmap,
@@ -181,6 +196,10 @@ pub use topology::{
     FORCE_LAYOUT_MAX_NODES, MAX_TOPOLOGY_NODES, TopologyOptions, build_topology,
     compute_blast_radius, graph_namespaces,
 };
+pub use traces::{
+    TraceFilterOptions, build_trace_analytics_report, decode_otlp_trace_protobuf,
+    export_traces_to_json, filter_traces, parse_otlp_trace_json, percentile_sorted,
+};
 pub use triage::{
     RestartAnomaly, classify_container_role, classify_pod_state, derive_cronjob_status,
     derive_workload_status, derive_workload_status_from_snapshot, restart_anomaly_score,
@@ -195,4 +214,5 @@ pub use webhooks::{
     DEFAULT_WEBHOOK_TIMEOUT_WARN_SECS, analyze_webhook_objects, analyze_webhooks,
     summarize_webhooks_by_config,
 };
+pub use what_if::simulate_what_if;
 pub use xray::build_xray_tree;

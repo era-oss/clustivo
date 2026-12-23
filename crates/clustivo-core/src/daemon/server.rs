@@ -1022,6 +1022,8 @@ async fn handle_client_connection(
                                 | CoreCommand::StopWebServer
                                 | CoreCommand::StartFalcoWebhookReceiver { .. }
                                 | CoreCommand::StopFalcoWebhookReceiver
+                                | CoreCommand::StartOtlpReceiver { .. }
+                                | CoreCommand::StopOtlpReceiver
                                 | CoreCommand::SaveConfig(_)
                         );
                         let active_guard = ActiveCommandDropGuard::acquire(

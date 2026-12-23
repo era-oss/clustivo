@@ -6,6 +6,7 @@
 pub mod autoscaling;
 pub mod command;
 pub mod config;
+pub mod crossplane;
 pub mod daemon;
 pub mod dra;
 pub mod ecosystem;
@@ -19,6 +20,7 @@ pub mod identity;
 pub mod intelligence;
 pub mod logs;
 pub mod metrics;
+pub mod obs_net;
 pub mod ops;
 pub mod portforward;
 pub mod quantity;
@@ -28,6 +30,7 @@ pub mod terminal;
 pub mod topology;
 pub mod update;
 pub mod v020;
+pub mod what_if;
 
 pub use autoscaling::{
     AutoScalingKpis, AutoScalingOperatorState, AutoScalingOperatorStatus, AutoScalingOverallStatus,
@@ -38,9 +41,16 @@ pub use command::{CoreCommand, CoreEvent, RedactedSecret};
 pub use config::{
     AiConfig, AiProviderKind, AliasRule, AppConfig, BreakGlassDuration, BreakGlassUnlockState,
     ClusterEnvironment, ClusterUserSettings, ClusterWorkspaceDef, ExternalLinkKind,
-    ExternalLinkTemplate, ExternalPrometheusConfig, KeymapBinding, KeymapEntry, KubeBinaryOverride,
-    Language, LocalPricingConfig, McpConfig, NetworkProfile, NetworkTransport, OsKind,
-    PlatformProfile, PrometheusAuthKind, PrometheusConfig, SidebarPersona, ThemeKind,
+    ExternalLinkTemplate, ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
+    KeymapEntry, KubeBinaryOverride, Language, LocalPricingConfig, McpConfig, NetworkProfile,
+    NetworkTransport, OsKind, PlatformProfile, PrometheusAuthKind, PrometheusConfig,
+    SidebarPersona, ThemeKind,
+};
+pub use crossplane::{
+    CrossplaneCompositionSummary, CrossplaneCondition, CrossplaneEdge, CrossplaneEventRow,
+    CrossplaneKpis, CrossplaneMutationAction, CrossplaneNode, CrossplaneNodeKind,
+    CrossplanePackageSummary, CrossplanePipelineStep, CrossplaneRelationKind, CrossplaneReport,
+    CrossplaneXrdSummary,
 };
 pub use daemon::{DaemonClientKind, DaemonStatusInfo};
 pub use dra::{
@@ -48,9 +58,9 @@ pub use dra::{
     DraClaimTemplateSummary, DraClassSummary, DraDeviceEntry, DraSliceSummary, NodeAcceleratorRow,
 };
 pub use ecosystem::{
-    AiActionProposal, AiAgentInfo, AiEvent, AiSessionId, CloudProviderKind, DiscoveredCloudCluster,
-    McpServerState, PluginActionDef, PluginExecutionResult, PluginScope, SshConfigHost,
-    SshConfigHostSource, WasmExtensionSummary, WorkspacePresetBundle,
+    AiActionProposal, AiAgentInfo, AiDiagnosticBundle, AiEvent, AiSessionId, CloudProviderKind,
+    DiscoveredCloudCluster, McpServerState, PluginActionDef, PluginExecutionResult, PluginScope,
+    SshConfigHost, SshConfigHostSource, WasmExtensionSummary, WorkspacePresetBundle,
 };
 pub use error::{AppError, ErrorKind};
 pub use error_logs::{
@@ -84,9 +94,13 @@ pub use helm::{
     ArgoAnalysisSummary, ArgoAppSetRow, ArgoCdDashboardReport, ArgoCdKpis, ArgoClusterSettingRow,
     ArgoConfigEntry, ArgoExperimentSummary, ArgoProjectRow, ArgoRepoSettingRow, ArgoRolloutAction,
     ArgoRolloutStep, ArgoRolloutStrategy, ArgoRolloutSummary, ArgoSettingsSnapshot,
-    ArgoSyncOptions, FluxDashboardReport, FluxEventRow, FluxKpis, FluxLineageEdge,
-    FluxLineageGraph, FluxLineageNode, FluxNotificationKind, FluxNotificationSummary,
-    FluxSourceKind, FluxSourceSummary, GitOpsAppSummary, GitOpsFleetCell, GitOpsFleetMatrix,
+    ArgoSyncOptions, FluxConditionRow, FluxControllerHealth, FluxDashboardReport,
+    FluxDistributionInfo, FluxEventRow, FluxHelmHistoryEntry, FluxImageAutomationKind,
+    FluxImageAutomationSummary, FluxInputProviderSummary, FluxKpis, FluxLineageEdge,
+    FluxLineageGraph, FluxLineageNode, FluxLineageTier, FluxManagedResourceStatus,
+    FluxNotificationKind, FluxNotificationSummary, FluxReconcilerDeepDive, FluxResourceSetSummary,
+    FluxSourceKind, FluxSourceSummary, FluxValuesFromRef, GitOpsAppSummary, GitOpsFleetCell,
+    GitOpsFleetMatrix, GitOpsProvenanceChain, GitOpsProvenanceHop, GitOpsProvenanceTool,
     GitOpsTool, HelmChartReadme, HelmChartSearchHit, HelmDiffLine, HelmDiffLineKind,
     HelmHookSummary, HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry,
     HelmRevisionDiff, HelmStorageDriver, HelmTemplateDryRunResult, HelmUpgradeSpec,
@@ -110,9 +124,19 @@ pub use logs::{
 pub use metrics::{
     CapacityRow, CapacityRowLevel, ControlPlaneComponent, ControlPlaneComponentStatus,
     ControlPlaneHealth, ControlPlaneProbeState, KubeletNodeStats, KubeletVolumeStat, MetricPoint,
-    MetricUnit, MetricsSeries, MetricsSourceKind, OpenCostAllocation, PromQlQueryKind,
-    PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState, PvcDiskUsageRow,
-    RightsizingKind, RightsizingRecommendation, SavedPromQlSnippet,
+    MetricUnit, MetricsSeries, MetricsSourceKind, NodeDiskSummary, OpenCostAllocation,
+    PromQlQueryKind, PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PrometheusAlertState,
+    PvcDiskUsageRow, RightsizingKind, RightsizingRecommendation, SavedPromQlSnippet,
+    parse_node_ephemeral_storage, resolve_node_disk_summary,
+};
+pub use obs_net::{
+    ActiveDnsProbeResult, ActiveDnsProbeSpec, AuthContextHealthRow, AuthHealthSeverity,
+    AuthHygieneIssue, AuthIssueKind, CoreDnsHealthSummary, DEFAULT_OTLP_GRPC_PORT,
+    DEFAULT_OTLP_HTTP_PORT, DEFAULT_OTLP_MAX_SPANS, DEFAULT_OTLP_MAX_TRACES, DnsDiagnosticFinding,
+    DnsProbeReport, DnsProbeSeverity, KubeconfigAuthHealthReport, NdotsDiagnostic,
+    OtlpReceiverConfig, OtlpReceiverStatus, ServiceDnsMatrixRow, ServiceTraceStats,
+    TraceAnalyticsReport, TraceSpan, TraceSpanEvent, TraceSpanKind, TraceSpanStatus, TraceSummary,
+    TraceWaterfallRow,
 };
 pub use ops::{
     AppProject, AppProjectSelector, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotDiffEntry,
@@ -165,6 +189,10 @@ pub use v020::{
     ImageInventoryReport, ImageInventoryRow, ImageUsageRole, PendingPodFitReport, PinnedGvkRef,
     ProgressiveDeliveryAction, SchedulingBlockerKind, SlicedExportResult, StrandedCapacityFinding,
     StrandedCapacityReport, VClusterLineageEntry, VClusterLineageReport,
+};
+pub use what_if::{
+    WhatIfAction, WhatIfAffectedResource, WhatIfDimensionDelta, WhatIfDimensionKind,
+    WhatIfImpactReport, WhatIfSimulationRequest, WhatIfVerdict,
 };
 
 #[cfg(test)]

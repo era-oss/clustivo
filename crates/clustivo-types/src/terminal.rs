@@ -60,6 +60,20 @@ pub enum TerminalTarget {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         confirmation_name: Option<String>,
     },
+    /// Lens-style interactive AI CLI agent tab backed by a Read-Only Loopback K8s API Proxy
+    /// and optional scoped MCP configuration (zero real credentials written to disk).
+    AiAgentShell {
+        cluster_id: ClusterId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        initial_prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_resume_id: Option<String>,
+    },
 }
 
 /// Color specification for a rendered VT terminal cell.

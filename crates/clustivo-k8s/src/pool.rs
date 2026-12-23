@@ -287,6 +287,74 @@ impl ClusterSession {
             handle.stop().await;
         }
     }
+
+    /// Forwards a strictly read-only (`GET`, `HEAD`, `OPTIONS`) Kubernetes API HTTP request
+    /// through this session's configured [`kube::Client`], inheriting its `NetworkProfile`,
+    /// TLS CA bundle, exec-plugin auth, and client-side rate limiter.
+    ///
+    /// Returns `(status_code, content_type, body_bytes)`. Non-read-only methods are rejected
+    /// fail-closed before any network request is attempted.
+    pub async fn forward_readonly_http(
+        &self,
+        method: &str,
+        path_and_query: &str,
+        accept: Option<&str>,
+        max_response_bytes: usize,
+    ) -> Result<(u16, String, Vec<u8>), AppError> {
+        let http_method = match method.trim().to_ascii_uppercase().as_str() {
+            "GET" => http::Method::GET,
+            "HEAD" => http::Method::HEAD,
+            "OPTIONS" => http::Method::OPTIONS,
+            other => {
+                return Err(AppError::new(
+                    ErrorKind::Forbidden,
+                    format!(
+                        "read-only K8s forwarder refuses HTTP method `{other}` (only GET/HEAD/OPTIONS allowed)"
+                    ),
+                ));
+            }
+        };
+        if !path_and_query.starts_with('/') {
+            return Err(AppError::validation(format!(
+                "read-only K8s forwarder requires an absolute API path starting with `/`, got `{path_and_query}`"
+            )));
+        }
+
+        self.rate_limiter.acquire().await;
+
+        let mut builder = http::Request::builder()
+            .method(http_method)
+            .uri(path_and_query);
+        if let Some(acc) = accept.filter(|s| !s.trim().is_empty()) {
+            builder = builder.header(http::header::ACCEPT, acc.trim());
+        }
+        let req = builder
+            .body(kube::client::Body::empty())
+            .map_err(|e| AppError::validation(format!("invalid K8s API request: {e}")))?;
+
+        let resp = self
+            .client
+            .send(req)
+            .await
+            .map_err(|e| map_kube_error(&format!("{method} {path_and_query}"), &e))?;
+        let status = resp.status().as_u16();
+        let content_type = resp
+            .headers()
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("application/json")
+            .to_owned();
+        let raw_bytes = resp.into_body().collect_bytes().await.map_err(|e| {
+            AppError::new(ErrorKind::Network, format!("K8s proxy read failed: {e}"))
+        })?;
+        let cap = max_response_bytes.max(1024);
+        let body = if raw_bytes.len() > cap {
+            raw_bytes[..cap].to_vec()
+        } else {
+            raw_bytes.to_vec()
+        };
+        Ok((status, content_type, body))
+    }
 }
 
 static ACTIVE_CANCEL_BRIDGES: AtomicUsize = AtomicUsize::new(0);
@@ -1398,14 +1466,18 @@ impl ClusterPool {
     }
 
     /// Stops any active watch for `(cluster_id, kind)`.
+    ///
+    /// Idempotent when `cluster_id` is disconnected or never connected so switching away from
+    /// an unconnected/failed cluster never emits spurious `cluster is not connected` errors.
     pub fn unwatch_resource_kind(
         &self,
         cluster_id: &ClusterId,
         kind: &ResourceKindRef,
         namespace: Option<&str>,
     ) -> Result<(), AppError> {
-        let session = self.session(cluster_id)?;
-        session.watches.stop_watch(kind, namespace);
+        if let Some(entry) = self.sessions.get(cluster_id) {
+            entry.value().watches.stop_watch(kind, namespace);
+        }
         Ok(())
     }
 
@@ -2117,5 +2189,15 @@ mod tests {
         assert_eq!(body, expected_body);
 
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn unwatch_resource_kind_is_idempotent_when_cluster_not_connected() {
+        let pool = ClusterPool::new();
+        let cid = ClusterId::from("never-connected-cluster");
+        pool.unwatch_resource_kind(&cid, &ResourceKindRef::pod(), None)
+            .expect("unwatch on unconnected cluster must be a no-op, not a network error");
+        pool.unwatch_resource_kind(&cid, &ResourceKindRef::deployment(), Some("default"))
+            .expect("namespaced unwatch on unconnected cluster must also succeed cleanly");
     }
 }

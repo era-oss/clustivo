@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{ClusterId, ObjectKey};
+use crate::quantity::MemoryBytes;
 
 /// Display unit for a [`MetricsSeries`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -274,6 +275,10 @@ pub struct KubeletNodeStats {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_fs_used_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fs_capacity_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fs_available_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_cfs_throttled_percent: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub psi_cpu_some_avg10: Option<f32>,
@@ -283,7 +288,145 @@ pub struct KubeletNodeStats {
     pub psi_io_some_avg10: Option<f32>,
     #[serde(default)]
     pub volumes: Vec<KubeletVolumeStat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_unavailable_reason: Option<String>,
     pub collected_at_epoch_ms: i64,
+}
+
+/// Resolved Node disk usage & capacity combining kubelet `/stats/summary` (`node.fs`)
+/// with Kubernetes `Node.status.{capacity,allocatable}["ephemeral-storage"]` baselines.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeDiskSummary {
+    /// Total disk capacity in bytes: prefers `node.fs.capacityBytes` when live kubelet stats
+    /// report it, otherwise falls back to `status.allocatable["ephemeral-storage"]` then
+    /// `status.capacity["ephemeral-storage"]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    /// Live used bytes from kubelet `node.fs.usedBytes` (`None` when stats/summary is unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_bytes: Option<u64>,
+    /// Live available bytes from kubelet `node.fs.availableBytes` (`None` when unavailable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_bytes: Option<u64>,
+    /// Disk utilization percentage in `0.0..=100.0` when both `used_bytes` and `total_bytes > 0` exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f32>,
+    /// Baseline `status.capacity["ephemeral-storage"]` from the Node object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_capacity_bytes: Option<u64>,
+    /// Baseline `status.allocatable["ephemeral-storage"]` from the Node object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ephemeral_allocatable_bytes: Option<u64>,
+    /// Live kubelet `node.fs.capacityBytes` when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_capacity_bytes: Option<u64>,
+    /// Container runtime `node.runtime.imageFs.usedBytes` when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fs_used_bytes: Option<u64>,
+    /// Container runtime `node.runtime.imageFs.capacityBytes` when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fs_capacity_bytes: Option<u64>,
+    /// Container runtime `node.runtime.imageFs.availableBytes` when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_fs_available_bytes: Option<u64>,
+    /// `true` when `used_bytes` was populated from live kubelet `/stats/summary`.
+    pub from_kubelet_stats: bool,
+    /// Optional reason why kubelet `/stats/summary` could not be queried (e.g. RBAC 403).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_unavailable_reason: Option<String>,
+}
+
+fn parse_k8s_storage_value(val: &serde_json::Value) -> Option<u64> {
+    if let Some(s) = val.as_str() {
+        MemoryBytes::parse_k8s(s).ok().map(MemoryBytes::as_bytes)
+    } else {
+        val.as_u64()
+    }
+}
+
+/// Extracts `(capacity_bytes, allocatable_bytes)` from a Kubernetes Node JSON object's
+/// `status.capacity["ephemeral-storage"]` and `status.allocatable["ephemeral-storage"]`.
+#[must_use]
+pub fn parse_node_ephemeral_storage(
+    node_json: Option<&serde_json::Value>,
+) -> (Option<u64>, Option<u64>) {
+    let Some(v) = node_json else {
+        return (None, None);
+    };
+    let cap = v
+        .pointer("/status/capacity/ephemeral-storage")
+        .and_then(parse_k8s_storage_value)
+        .filter(|&b| b > 0);
+    let alloc = v
+        .pointer("/status/allocatable/ephemeral-storage")
+        .and_then(parse_k8s_storage_value)
+        .filter(|&b| b > 0);
+    (cap, alloc)
+}
+
+/// Resolves a Node's disk summary by combining live kubelet `/stats/summary` metrics (when
+/// available) with Kubernetes `Node.status.{capacity,allocatable}["ephemeral-storage"]` baselines.
+#[must_use]
+pub fn resolve_node_disk_summary(
+    node_json: Option<&serde_json::Value>,
+    stats: Option<&KubeletNodeStats>,
+) -> Option<NodeDiskSummary> {
+    let (ephemeral_capacity_bytes, ephemeral_allocatable_bytes) =
+        parse_node_ephemeral_storage(node_json);
+    let baseline_total = ephemeral_allocatable_bytes.or(ephemeral_capacity_bytes);
+
+    let unavailable_reason = stats.and_then(|s| s.stats_unavailable_reason.clone());
+    let live_stats = stats.filter(|s| {
+        s.stats_unavailable_reason.is_none()
+            && (s.fs_capacity_bytes > 0 || s.fs_used_bytes > 0 || s.fs_available_bytes > 0)
+    });
+
+    if let Some(st) = live_stats {
+        let fs_capacity_bytes = (st.fs_capacity_bytes > 0).then_some(st.fs_capacity_bytes);
+        let total_bytes = fs_capacity_bytes.or(baseline_total);
+        let used_bytes = Some(st.fs_used_bytes);
+        let available_bytes = if st.fs_available_bytes > 0 || st.fs_capacity_bytes > 0 {
+            Some(st.fs_available_bytes)
+        } else {
+            total_bytes.map(|t| t.saturating_sub(st.fs_used_bytes))
+        };
+        let used_percent = total_bytes
+            .filter(|&t| t > 0)
+            .map(|t| ((st.fs_used_bytes as f64 / t as f64) * 100.0).clamp(0.0, 100.0) as f32);
+        return Some(NodeDiskSummary {
+            total_bytes,
+            used_bytes,
+            available_bytes,
+            used_percent,
+            ephemeral_capacity_bytes,
+            ephemeral_allocatable_bytes,
+            fs_capacity_bytes,
+            image_fs_used_bytes: st.image_fs_used_bytes,
+            image_fs_capacity_bytes: st.image_fs_capacity_bytes,
+            image_fs_available_bytes: st.image_fs_available_bytes,
+            from_kubelet_stats: true,
+            stats_unavailable_reason: None,
+        });
+    }
+
+    if baseline_total.is_none() && unavailable_reason.is_none() {
+        return None;
+    }
+
+    Some(NodeDiskSummary {
+        total_bytes: baseline_total,
+        used_bytes: None,
+        available_bytes: None,
+        used_percent: None,
+        ephemeral_capacity_bytes,
+        ephemeral_allocatable_bytes,
+        fs_capacity_bytes: None,
+        image_fs_used_bytes: None,
+        image_fs_capacity_bytes: None,
+        image_fs_available_bytes: None,
+        from_kubelet_stats: false,
+        stats_unavailable_reason: unavailable_reason,
+    })
 }
 
 /// Reason a workload/pod was flagged for rightsizing (`F-14.1`).
@@ -371,4 +514,98 @@ pub struct PvcDiskUsageRow {
     pub source: MetricsSourceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_node_disk_summary_combines_kubelet_stats_and_ephemeral_storage() {
+        let gib = MemoryBytes::GIB;
+        let node_json = serde_json::json!({
+            "status": {
+                "capacity": { "ephemeral-storage": "104857600Ki" },
+                "allocatable": { "ephemeral-storage": "92Gi" }
+            }
+        });
+        let stats = KubeletNodeStats {
+            cluster_id: ClusterId::from("c1"),
+            node_name: "worker-1".to_owned(),
+            fs_used_bytes: 42 * gib,
+            fs_capacity_bytes: 100 * gib,
+            fs_available_bytes: 58 * gib,
+            image_fs_used_bytes: Some(12 * gib),
+            image_fs_capacity_bytes: Some(100 * gib),
+            image_fs_available_bytes: Some(88 * gib),
+            ..KubeletNodeStats::default()
+        };
+
+        let summary = resolve_node_disk_summary(Some(&node_json), Some(&stats))
+            .expect("disk summary should resolve");
+        assert!(summary.from_kubelet_stats);
+        assert_eq!(summary.total_bytes, Some(100 * gib));
+        assert_eq!(summary.used_bytes, Some(42 * gib));
+        assert_eq!(summary.available_bytes, Some(58 * gib));
+        assert!((summary.used_percent.expect("percent") - 42.0).abs() < 0.01);
+        assert_eq!(summary.ephemeral_capacity_bytes, Some(100 * gib));
+        assert_eq!(summary.ephemeral_allocatable_bytes, Some(92 * gib));
+        assert_eq!(summary.image_fs_used_bytes, Some(12 * gib));
+        assert_eq!(summary.image_fs_capacity_bytes, Some(100 * gib));
+        assert_eq!(summary.stats_unavailable_reason, None);
+    }
+
+    #[test]
+    fn resolve_node_disk_summary_falls_back_to_ephemeral_storage_when_proxy_denied() {
+        let gib = MemoryBytes::GIB;
+        let node_json = serde_json::json!({
+            "status": {
+                "capacity": { "ephemeral-storage": "120Gi" },
+                "allocatable": { "ephemeral-storage": "110Gi" }
+            }
+        });
+        let denied = KubeletNodeStats {
+            cluster_id: ClusterId::from("c1"),
+            node_name: "worker-1".to_owned(),
+            stats_unavailable_reason: Some("RBAC denied (nodes/proxy GET)".to_owned()),
+            ..KubeletNodeStats::default()
+        };
+
+        let summary = resolve_node_disk_summary(Some(&node_json), Some(&denied))
+            .expect("baseline fallback should resolve");
+        assert!(!summary.from_kubelet_stats);
+        assert_eq!(summary.total_bytes, Some(110 * gib));
+        assert_eq!(summary.used_bytes, None);
+        assert_eq!(summary.available_bytes, None);
+        assert_eq!(summary.used_percent, None);
+        assert_eq!(summary.ephemeral_capacity_bytes, Some(120 * gib));
+        assert_eq!(summary.ephemeral_allocatable_bytes, Some(110 * gib));
+        assert_eq!(
+            summary.stats_unavailable_reason.as_deref(),
+            Some("RBAC denied (nodes/proxy GET)")
+        );
+
+        // Without any stats object at all, still resolves from ephemeral-storage baseline.
+        let no_stats = resolve_node_disk_summary(Some(&node_json), None)
+            .expect("ephemeral-storage baseline without stats should resolve");
+        assert!(!no_stats.from_kubelet_stats);
+        assert_eq!(no_stats.total_bytes, Some(110 * gib));
+        assert_eq!(no_stats.used_bytes, None);
+    }
+
+    #[test]
+    fn resolve_node_disk_summary_uses_capacity_when_allocatable_absent() {
+        let gib = MemoryBytes::GIB;
+        let node_json = serde_json::json!({
+            "status": {
+                "capacity": { "ephemeral-storage": "80Gi" }
+            }
+        });
+        let summary = resolve_node_disk_summary(Some(&node_json), None)
+            .expect("capacity baseline should resolve");
+        assert_eq!(summary.total_bytes, Some(80 * gib));
+        assert_eq!(summary.ephemeral_capacity_bytes, Some(80 * gib));
+        assert_eq!(summary.ephemeral_allocatable_bytes, None);
+        assert_eq!(resolve_node_disk_summary(None, None), None);
+    }
 }

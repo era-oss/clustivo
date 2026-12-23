@@ -13,7 +13,7 @@
 
 use clustivo_gui::cli::{
     CliArgs, execute_headless_cli, run_daemon_foreground, run_daemon_subcommand,
-    run_trampoline_from_manifest, run_web_server_foreground,
+    run_mcp_stdio_foreground, run_trampoline_from_manifest, run_web_server_foreground,
 };
 #[cfg(feature = "rune-ui")]
 use clustivo_gui::cli::{
@@ -271,6 +271,7 @@ fn classify_cli_frontend(cli: &CliArgs, gui_available: bool) -> (&'static str, b
         ("web", false)
     } else if cli.daemon_subcommand.is_some()
         || cli.has_headless_cli_command()
+        || cli.mcp_stdio
         || cli.apply_staged_update
         || cli.show_help
         || cli.show_version
@@ -354,6 +355,16 @@ fn handle_early_cli_modes(cli: &CliArgs) {
             Ok(()) => std::process::exit(0),
             Err(err) => {
                 eprintln!("clustivo web server failed: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    if cli.mcp_stdio {
+        match run_mcp_stdio_foreground(cli) {
+            Ok(()) => std::process::exit(0),
+            Err(err) => {
+                eprintln!("clustivo --mcp-stdio failed: {err}");
                 std::process::exit(1);
             }
         }

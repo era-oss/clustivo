@@ -391,6 +391,9 @@ impl RuneAppState {
     /// streaming `WatchResourceKind` loops never starve finite metadata hydration (`CONC-04`)
     /// and `SelectCluster` never races watches ahead of cluster connect (`CONC-09`).
     pub fn on_cluster_connected(&mut self, cid: &ClusterId) {
+        if !self.gui.is_cluster_connected(cid) {
+            return;
+        }
         let ns = self.gui.selected_single_namespace();
         let active_kind = self.gui.active_kind.clone();
         if self.pending_hydration_watches.remove(cid) {
@@ -918,9 +921,25 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         CoreCommand::ListLocalDevClusters | CoreCommand::ListAppProjects => {
             (TaskSlot::CatalogMeta, SpawnPolicy::ReplacePrevious)
         }
-        CoreCommand::ListPrometheusAlerts { .. } => {
+        CoreCommand::ListPrometheusAlerts { .. } | CoreCommand::RunPromQlQuery(_) => {
             (TaskSlot::PromQl, SpawnPolicy::ReplacePrevious)
         }
+        CoreCommand::StartLogStream(spec) => (
+            TaskSlot::LogStream(spec.stream_id.clone()),
+            SpawnPolicy::ReplacePrevious,
+        ),
+        CoreCommand::OpenTerminal { session_id, .. } => (
+            TaskSlot::Terminal(session_id.clone()),
+            SpawnPolicy::ReplacePrevious,
+        ),
+        CoreCommand::StartPortForward(spec) => (
+            TaskSlot::PortForward(spec.id.clone()),
+            SpawnPolicy::AlwaysRun,
+        ),
+        CoreCommand::DiffResources { .. } => {
+            (TaskSlot::ResourceInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::ScaleWorkload { .. } => (TaskSlot::Mutation, SpawnPolicy::AlwaysRun),
         CoreCommand::RunUpgradeReadinessScan { .. } => {
             (TaskSlot::UpgradeScan, SpawnPolicy::ReplacePrevious)
         }
@@ -1023,6 +1042,18 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
         CoreCommand::StartFalcoWebhookReceiver { .. } | CoreCommand::StopFalcoWebhookReceiver => {
             (TaskSlot::FalcoWebhook, SpawnPolicy::ReplacePrevious)
         }
+        CoreCommand::StartOtlpReceiver { .. }
+        | CoreCommand::StopOtlpReceiver
+        | CoreCommand::ClearOtlpTraces
+        | CoreCommand::GetOtlpTracesReport
+        | CoreCommand::ExportOtlpTracesJson { .. } => {
+            (TaskSlot::OtlpTraces, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::RunDnsProbeStatic { .. } => (TaskSlot::DnsProbe, SpawnPolicy::ReplacePrevious),
+        CoreCommand::RunDnsProbeActive(_) => (TaskSlot::Mutation, SpawnPolicy::AlwaysRun),
+        CoreCommand::InspectAuthHealth { .. } => {
+            (TaskSlot::AuthHealth, SpawnPolicy::ReplacePrevious)
+        }
         CoreCommand::InspectFederation { .. } => {
             (TaskSlot::FederationInspect, SpawnPolicy::ReplacePrevious)
         }
@@ -1043,6 +1074,15 @@ fn slot_and_policy_for_k9s_command(cmd: &CoreCommand) -> (TaskSlot, SpawnPolicy)
             TaskSlot::ExternalSecretsInspect,
             SpawnPolicy::ReplacePrevious,
         ),
+        CoreCommand::InspectCrossplane { .. } => {
+            (TaskSlot::CrossplaneInspect, SpawnPolicy::ReplacePrevious)
+        }
+        CoreCommand::CrossplaneMutateAnnotation { .. } => {
+            (TaskSlot::Mutation, SpawnPolicy::AlwaysRun)
+        }
+        CoreCommand::RunWhatIfSimulation(_) => {
+            (TaskSlot::WhatIfSimulate, SpawnPolicy::ReplacePrevious)
+        }
         CoreCommand::BuildImageInventory { .. }
         | CoreCommand::CheckOutdatedImagesAndCharts { .. } => {
             (TaskSlot::ImageInventory, SpawnPolicy::ReplacePrevious)
@@ -1143,6 +1183,11 @@ fn enqueue_cluster_hydration_cmds(
         CoreCommand::LoadSavedPortForwards,
     ));
     cmds.push((
+        TaskSlot::WorkspaceState,
+        SpawnPolicy::IgnoreIfRunning,
+        CoreCommand::LoadFavorites,
+    ));
+    cmds.push((
         slot.clone(),
         SpawnPolicy::ReplacePrevious,
         CoreCommand::LoadAuditHistory {
@@ -1199,11 +1244,18 @@ fn apply_action_local_inner(
     let mut cmds = Vec::new();
     match action {
         GuiAction::SelectCluster(cid) => {
-            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("cluster:{}", cid.0));
+            if gui.active_cluster.as_ref() != Some(&cid)
+                || gui.active_view.scope() == ViewScope::Global
+            {
+                record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("cluster:{}", cid.0));
+            }
             let prev_kind = gui.active_kind.clone();
             let prev_clusters = gui.active_table_clusters();
             for prev_cid in prev_clusters {
-                if prev_cid != cid {
+                let prev_may_have_watch = gui.clusters.get(&prev_cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                });
+                if prev_cid != cid && prev_may_have_watch {
                     cmds.push((
                         TaskSlot::Mutation,
                         SpawnPolicy::AlwaysRun,
@@ -1297,7 +1349,10 @@ fn apply_action_local_inner(
             let was_selected = gui.selected_clusters.contains(&cid);
             gui.toggle_multi_cluster_local(cid.clone());
             let still_selected = gui.selected_clusters.contains(&cid);
-            if was_selected && !still_selected {
+            let may_have_watch = gui.clusters.get(&cid).is_none_or(|c| {
+                matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+            });
+            if was_selected && !still_selected && may_have_watch {
                 cmds.push((
                     TaskSlot::Mutation,
                     SpawnPolicy::AlwaysRun,
@@ -1383,7 +1438,9 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::SetActiveView(view) => {
-            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("view:{view:?}"));
+            if gui.active_view != view {
+                record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("view:{view:?}"));
+            }
             if view.scope() == ViewScope::Global {
                 if gui.active_view.scope() == ViewScope::Cluster
                     && let Some(cid) = gui.active_cluster.clone()
@@ -1408,6 +1465,12 @@ fn apply_action_local_inner(
             let cluster_ids = gui.active_table_clusters();
             if prev_kind.canonical_key() != kind.canonical_key() {
                 for cid in &cluster_ids {
+                    let may_have_watch = gui.clusters.get(cid).is_none_or(|c| {
+                        matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                    });
+                    if !may_have_watch {
+                        continue;
+                    }
                     cmds.push((
                         TaskSlot::Mutation,
                         SpawnPolicy::AlwaysRun,
@@ -1427,6 +1490,10 @@ fn apply_action_local_inner(
                     .insert(crate::state_models::crd_domain_for_group(&kind.group));
             }
             gui.selected_key = None;
+            gui.clear_table_selection();
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.sync_active_tab();
             gui.bump_revision();
             let connected_ids = gui.connected_table_clusters();
@@ -1472,10 +1539,16 @@ fn apply_action_local_inner(
         }
         GuiAction::SetFilterQuery(q) => {
             gui.set_filter_query(q);
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             enqueue_save_workspace_state(gui, &mut cmds);
         }
         GuiAction::ClearFilter => {
             gui.set_filter_query(String::new());
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.widgets.filter_edit = rune::TextEdit::new("");
             enqueue_save_workspace_state(gui, &mut cmds);
         }
@@ -1486,6 +1559,9 @@ fn apply_action_local_inner(
         GuiAction::SetSort { column, dir } => {
             gui.sort_column = column;
             gui.sort_dir = dir;
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.bump_revision();
         }
         GuiAction::MoveSelection(delta) => {
@@ -1522,8 +1598,11 @@ fn apply_action_local_inner(
                 let strip = gui.inspector.strip_managed_fields;
                 let is_secret = key.kind.kind == "Secret" || tab == InspectorTab::Secrets;
                 let is_pod = key.kind.kind == "Pod";
+                let is_node = key.kind.kind == "Node";
                 let tls_cid = key.cluster_id.clone();
                 let tls_ns = key.namespace.clone();
+                let node_stats_cid = key.cluster_id.clone();
+                let node_stats_name = key.name.clone();
                 gui.open_inspector_local(key.clone(), tab);
                 cmds.push((
                     TaskSlot::ResourceInspect,
@@ -1545,6 +1624,16 @@ fn apply_action_local_inner(
                         TaskSlot::PodStartupWaterfall,
                         SpawnPolicy::ReplacePrevious,
                         CoreCommand::ComputePodStartupWaterfall { key },
+                    ));
+                }
+                if is_node {
+                    cmds.push((
+                        TaskSlot::KubeletStats,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::FetchKubeletNodeStats {
+                            cluster_id: node_stats_cid,
+                            node_name: node_stats_name,
+                        },
                     ));
                 }
                 if is_secret {
@@ -1814,6 +1903,65 @@ fn apply_action_local_inner(
             tx.blur();
             gui.bump_revision();
             gui.maybe_flush_pending_update_modal();
+        }
+        GuiAction::ToggleTableRowSelection { key, shift, multi } => {
+            let visible_keys: Vec<_> = gui
+                .filtered_resources(now_epoch_ms())
+                .into_iter()
+                .map(|r| r.record.key)
+                .collect();
+            gui.toggle_table_row_selection(key, shift, multi, &visible_keys);
+        }
+        GuiAction::ToggleTableSelectAllVisible => {
+            let visible_keys: Vec<_> = gui
+                .filtered_resources(now_epoch_ms())
+                .into_iter()
+                .map(|r| r.record.key)
+                .collect();
+            gui.toggle_select_all_visible(&visible_keys);
+        }
+        GuiAction::ClearTableSelection => {
+            gui.clear_table_selection();
+            gui.bump_revision();
+        }
+        GuiAction::RequestBulkTableAction(action) => {
+            if let Err(msg) = gui.request_bulk_table_action(action) {
+                gui.status_message = msg;
+            }
+        }
+        GuiAction::SetBulkTableConfirmInput(val) => {
+            if let Some(modal) = &mut gui.bulk_table_modal {
+                modal.typed_input = val;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SubmitBulkTableModal => {
+            if let Ok(bulk_cmds) = gui.submit_bulk_table_modal() {
+                tx.blur();
+                for cmd in bulk_cmds {
+                    cmds.push((TaskSlot::Mutation, SpawnPolicy::AlwaysRun, cmd));
+                }
+            }
+            gui.maybe_flush_pending_update_modal();
+        }
+        GuiAction::DismissBulkTableModal => {
+            gui.bulk_table_modal = None;
+            tx.blur();
+            gui.bump_revision();
+            gui.maybe_flush_pending_update_modal();
+        }
+        GuiAction::UpdateTableScrollOffset(y) => {
+            gui.update_table_scroll_offset(y);
+        }
+        GuiAction::JumpTableToTop => {
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
+            gui.bump_revision();
+        }
+        GuiAction::AckTablePendingScrollTop => {
+            gui.table_pending_scroll_top = false;
+            gui.table_scroll_y = 0.0;
         }
         GuiAction::ToggleBottomDock => {
             gui.bottom_dock_open = !gui.bottom_dock_open;
@@ -2582,6 +2730,7 @@ fn apply_action_local_inner(
                 PaletteMode::CommandPalette => String::new(),
             };
             gui.palette_selected_idx = 0;
+            gui.palette_history.reset_cursor();
             gui.widgets.palette_edit = rune::TextEdit::new(gui.palette_query.clone());
             tx.focus("command-palette-input", true);
             gui.bump_revision();
@@ -2589,6 +2738,7 @@ fn apply_action_local_inner(
         GuiAction::ClosePalette => {
             gui.palette_mode = None;
             gui.palette_query.clear();
+            gui.palette_history.reset_cursor();
             tx.blur();
             gui.bump_revision();
             gui.maybe_flush_pending_update_modal();
@@ -2596,19 +2746,47 @@ fn apply_action_local_inner(
         GuiAction::SetPaletteQuery(q) => {
             gui.palette_query = q;
             gui.palette_selected_idx = 0;
+            gui.palette_history.reset_cursor();
             gui.bump_revision();
         }
         GuiAction::MovePaletteSelection(delta) => {
-            let items = gui.palette_items();
-            if !items.is_empty() {
-                let len = items.len();
-                gui.palette_selected_idx = if delta < 0 {
-                    gui.palette_selected_idx
-                        .saturating_sub(delta.unsigned_abs())
+            // U-10: In k9s `:` mode, Up/Down cycles `:command` history when at empty `:` prompt
+            // or already stepping through history.
+            let trimmed_q = gui.palette_query.trim();
+            let at_empty_k9s = gui.palette_mode == Some(PaletteMode::K9sCommand)
+                && (trimmed_q.is_empty() || trimmed_q == ":");
+            let browsing_history = gui.palette_mode == Some(PaletteMode::K9sCommand)
+                && gui.palette_history.history_cursor.is_some();
+            if (at_empty_k9s && delta < 0 && !gui.palette_history.k9s_history.is_empty())
+                || browsing_history
+            {
+                let next_text = if delta < 0 {
+                    gui.palette_history
+                        .step_history_up()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| ":".to_owned())
                 } else {
-                    (gui.palette_selected_idx + delta as usize).min(len - 1)
+                    gui.palette_history
+                        .step_history_down()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| ":".to_owned())
                 };
+                gui.palette_query = next_text.clone();
+                gui.widgets.palette_edit = rune::TextEdit::new(next_text);
+                gui.palette_selected_idx = 0;
                 gui.bump_revision();
+            } else {
+                let items = gui.palette_items();
+                if !items.is_empty() {
+                    let len = items.len();
+                    gui.palette_selected_idx = if delta < 0 {
+                        gui.palette_selected_idx
+                            .saturating_sub(delta.unsigned_abs())
+                    } else {
+                        (gui.palette_selected_idx + delta as usize).min(len - 1)
+                    };
+                    gui.bump_revision();
+                }
             }
         }
         GuiAction::ExecutePaletteSelected => {
@@ -2628,8 +2806,10 @@ fn apply_action_local_inner(
             } else {
                 let items = gui.palette_items();
                 if let Some(item) = items.get(gui.palette_selected_idx).cloned() {
+                    gui.palette_history.record_palette_id(&item.id);
                     gui.palette_mode = None;
                     gui.palette_query.clear();
+                    gui.palette_history.reset_cursor();
                     let nested =
                         apply_action_local_inner(gui, tx, item.action, os_io.as_deref_mut());
                     cmds.extend(nested);
@@ -3097,6 +3277,10 @@ fn apply_action_local_inner(
         }
         GuiAction::ToggleSweepAllMode => {
             gui.sweep_all.active = !gui.sweep_all.active;
+            gui.clear_table_selection();
+            gui.table_pinned_top = true;
+            gui.table_pending_scroll_top = true;
+            gui.table_scroll_y = 0.0;
             gui.sync_active_tab();
             gui.bump_revision();
             if gui.sweep_all.active {
@@ -3453,7 +3637,11 @@ fn apply_action_local_inner(
             }
         }
         GuiAction::InspectTlsCerts => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::TlsInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -4066,24 +4254,215 @@ fn apply_action_local_inner(
         }
         GuiAction::SendAiPrompt(prompt) => {
             if !prompt.trim().is_empty() {
-                gui.push_ai_message("user", prompt.clone());
-                gui.widgets.ai_prompt_edit = rune::TextEdit::new("");
-                let agent_id = gui
-                    .ai_selected_agent_id
-                    .clone()
-                    .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
-                    .unwrap_or_else(|| "default".to_owned());
+                if !gui.config.ai_config.enabled {
+                    gui.push_toast(
+                        GuiToastLevel::Info,
+                        "AI Agent",
+                        "AI Agent Panel is disabled by default. Enable it in the AI Panel or Settings -> Ecosystem to opt in.",
+                    );
+                    gui.bump_revision();
+                } else {
+                    gui.push_ai_message("user", prompt.clone());
+                    gui.widgets.ai_prompt_edit = rune::TextEdit::new("");
+                    let agent_id = gui
+                        .ai_selected_agent_id
+                        .clone()
+                        .or_else(|| gui.ai_agents.first().map(|a| a.id.clone()))
+                        .unwrap_or_else(|| "default".to_owned());
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::ReplacePrevious,
+                        CoreCommand::SendAiPrompt {
+                            session_id: AiSessionId::new("default"),
+                            agent_id,
+                            cluster_id: gui.active_cluster.clone(),
+                            context_key: gui.inspector.key.clone(),
+                            prompt,
+                        },
+                    ));
+                    gui.bump_revision();
+                }
+            }
+        }
+        GuiAction::OpenAiTerminal {
+            agent_id,
+            initial_prompt,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let seq = gui.next_local_shell_seq;
+                gui.next_local_shell_seq = gui.next_local_shell_seq.saturating_add(1).max(1);
+                let chosen_agent = agent_id
+                    .or_else(|| gui.ai_selected_agent_id.clone())
+                    .or_else(|| gui.config.ai_config.acp_agent_id.clone())
+                    .or_else(|| {
+                        gui.ai_agents
+                            .iter()
+                            .find(|a| a.available)
+                            .map(|a| a.id.clone())
+                    })
+                    .unwrap_or_else(|| "claude".to_owned());
+                let session_id = TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
+                let resume_key = format!("{}:{chosen_agent}", cid.0);
+                let session_resume_id = gui
+                    .config
+                    .ai_config
+                    .session_resume_ids
+                    .get(&resume_key)
+                    .cloned();
+                gui.terminal.active_session_id = Some(session_id.clone());
+                gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Terminal;
+                gui.bump_revision();
                 cmds.push((
-                    TaskSlot::AiSession,
+                    TaskSlot::Terminal(session_id.clone()),
                     SpawnPolicy::ReplacePrevious,
-                    CoreCommand::SendAiPrompt {
-                        session_id: AiSessionId::new("default"),
-                        agent_id,
-                        cluster_id: gui.active_cluster.clone(),
-                        context_key: gui.inspector.key.clone(),
-                        prompt,
+                    CoreCommand::OpenTerminal {
+                        session_id,
+                        target: TerminalTarget::AiAgentShell {
+                            cluster_id: cid,
+                            namespace: gui.selected_single_namespace(),
+                            agent_id: chosen_agent,
+                            model: gui.config.ai_config.model.clone(),
+                            initial_prompt,
+                            session_resume_id,
+                        },
+                        size: TerminalSize {
+                            cols: gui.terminal.cols,
+                            rows: gui.terminal.rows,
+                        },
                     },
                 ));
+            }
+        }
+        GuiAction::AskAiAboutTarget { key, prompt_prefix } => {
+            let prompt = format!(
+                "{} {} `{}` (namespace: {}). Explain the root cause and propose a minimal Ask-First YAML diff only if a change is required.",
+                prompt_prefix,
+                key.kind.kind,
+                key.name,
+                key.namespace.as_deref().unwrap_or("cluster-scoped")
+            );
+            gui.inspector.key = Some(key);
+            if gui.config.ai_config.prefer_terminal_tab && gui.active_cluster.is_some() {
+                let seq = gui.next_local_shell_seq;
+                gui.next_local_shell_seq = gui.next_local_shell_seq.saturating_add(1).max(1);
+                let cid = gui.active_cluster.clone().unwrap_or_default();
+                let chosen_agent = gui
+                    .ai_selected_agent_id
+                    .clone()
+                    .or_else(|| gui.config.ai_config.acp_agent_id.clone())
+                    .unwrap_or_else(|| "claude".to_owned());
+                let session_id = TerminalSessionId::new(format!("ai:{chosen_agent}:{cid}:{seq}"));
+                gui.terminal.active_session_id = Some(session_id.clone());
+                gui.terminal.target_label = format!("AI {chosen_agent} [RO] ({cid})");
+                gui.bottom_dock_open = true;
+                gui.bottom_dock_tab = BottomDockTab::Terminal;
+                cmds.push((
+                    TaskSlot::Terminal(session_id.clone()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::OpenTerminal {
+                        session_id,
+                        target: TerminalTarget::AiAgentShell {
+                            cluster_id: cid,
+                            namespace: gui.selected_single_namespace(),
+                            agent_id: chosen_agent,
+                            model: gui.config.ai_config.model.clone(),
+                            initial_prompt: Some(prompt),
+                            session_resume_id: None,
+                        },
+                        size: TerminalSize {
+                            cols: gui.terminal.cols,
+                            rows: gui.terminal.rows,
+                        },
+                    },
+                ));
+            } else {
+                gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                gui.active_view = ActiveView::AiPanel;
+                gui.sync_active_tab();
+                if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::ListAiAgents,
+                    ));
+                }
+            }
+            gui.bump_revision();
+        }
+        GuiAction::AskAiAboutLogs => {
+            let tail_lines: Vec<String> = gui
+                .logs
+                .lines
+                .iter()
+                .rev()
+                .take(40)
+                .rev()
+                .map(|l| clustivo_core::SafetyGuard::redact_text_secrets(&l.plain_text))
+                .collect();
+            let target_lbl = if gui.logs.target_label.is_empty() {
+                "active pod logs".to_owned()
+            } else {
+                gui.logs.target_label.clone()
+            };
+            let snippet = tail_lines.join("\n");
+            let prompt = format!(
+                "Analyze these redacted logs from `{target_lbl}` and identify the root cause:\n```text\n{snippet}\n```"
+            );
+            if let Some(ref key) = gui.logs.last_stream_key {
+                gui.inspector.key = Some(key.clone());
+            }
+            gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+            gui.active_view = ActiveView::AiPanel;
+            gui.sync_active_tab();
+            if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListAiAgents,
+                ));
+            }
+            gui.bump_revision();
+        }
+        GuiAction::AskAiAboutErrorLog(entry_id) => {
+            if let Some(entry) = gui
+                .app_error_logs
+                .iter()
+                .find(|e| e.id == entry_id)
+                .cloned()
+            {
+                let redacted_msg = clustivo_core::SafetyGuard::redact_text_secrets(&entry.message);
+                let redacted_detail = entry
+                    .detail
+                    .as_deref()
+                    .map(|d| {
+                        let s: String = d.chars().take(1_200).collect();
+                        clustivo_core::SafetyGuard::redact_text_secrets(&s)
+                    })
+                    .unwrap_or_default();
+                let prompt = if redacted_detail.is_empty() {
+                    format!(
+                        "Explain this Clustivo {:?} error (`{}`) and suggest fixes:\n{}",
+                        entry.source, entry.target, redacted_msg
+                    )
+                } else {
+                    format!(
+                        "Explain this Clustivo {:?} error (`{}`) and suggest fixes:\n{}\n```text\n{}\n```",
+                        entry.source, entry.target, redacted_msg, redacted_detail
+                    )
+                };
+                gui.app_error_detail_modal_open = false;
+                gui.widgets.ai_prompt_edit = rune::TextEdit::new(prompt);
+                gui.active_view = ActiveView::AiPanel;
+                gui.sync_active_tab();
+                if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
+                    cmds.push((
+                        TaskSlot::AiSession,
+                        SpawnPolicy::IgnoreIfRunning,
+                        CoreCommand::ListAiAgents,
+                    ));
+                }
                 gui.bump_revision();
             }
         }
@@ -5340,6 +5719,7 @@ fn apply_action_local_inner(
             ));
         }
         GuiAction::SetUpdateChannel(channel) => {
+            let changed = gui.config.update_settings.channel != channel;
             gui.config.update_settings.channel = channel;
             gui.bump_revision();
             cmds.push((
@@ -5349,6 +5729,13 @@ fn apply_action_local_inner(
                     settings: gui.config.update_settings.clone(),
                 },
             ));
+            if changed && gui.config.update_settings.auto_check {
+                cmds.push((
+                    TaskSlot::Updater,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::CheckForUpdates { force: false },
+                ));
+            }
         }
         GuiAction::ToggleAutoCheckUpdates => {
             gui.config.update_settings.auto_check = !gui.config.update_settings.auto_check;
@@ -5459,7 +5846,7 @@ fn apply_action_local_inner(
                 gui.active_view = ActiveView::AiPanel;
                 gui.sync_active_tab();
                 gui.bump_revision();
-                if gui.ai_agents.is_empty() {
+                if gui.config.ai_config.enabled && gui.ai_agents.is_empty() {
                     cmds.push((
                         TaskSlot::AiSession,
                         SpawnPolicy::IgnoreIfRunning,
@@ -5774,7 +6161,11 @@ fn apply_action_local_inner(
         }
         GuiAction::InspectWebhooks => {
             gui.webhooks_panel_expanded = true;
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::WebhooksInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -5790,6 +6181,9 @@ fn apply_action_local_inner(
                     .active_cluster_state()
                     .is_some_and(|c| c.webhook_report.is_none())
                 && let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
             {
                 cmds.push((
                     TaskSlot::WebhooksInspect,
@@ -5800,7 +6194,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::InspectOperators => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::OperatorsInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -7247,6 +7645,199 @@ fn apply_action_local_inner(
                 CoreCommand::StopFalcoWebhookReceiver,
             ));
         }
+        GuiAction::StartOtlpReceiver { config } => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::StartOtlpReceiver { config },
+            ));
+        }
+        GuiAction::StopOtlpReceiver => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::StopOtlpReceiver,
+            ));
+        }
+        GuiAction::ClearOtlpTraces => {
+            gui.traces_ui.selected_trace_id = None;
+            gui.traces_ui.selected_span_id = None;
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::ClearOtlpTraces,
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::RefreshOtlpTraces => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetOtlpTracesReport,
+            ));
+        }
+        GuiAction::ExportOtlpTracesJson => {
+            let export_path = clustivo_platform::StandardPaths::resolve()
+                .map(|p| p.state_dir.join("otlp-traces-export.json"))
+                .unwrap_or_else(|_| std::env::temp_dir().join("clustivo-otlp-traces.json"));
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ExportOtlpTracesJson {
+                    output_path: export_path.display().to_string(),
+                },
+            ));
+        }
+        GuiAction::SelectTrace(tid) => {
+            gui.traces_ui.selected_trace_id = tid;
+            gui.traces_ui.selected_span_id = None;
+            gui.bump_revision();
+        }
+        GuiAction::SelectTraceSpan(sid) => {
+            gui.traces_ui.selected_span_id = sid;
+            gui.bump_revision();
+        }
+        GuiAction::SetTracesServiceFilter(svc) => {
+            gui.traces_ui.service_filter = svc;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleTracesErrorsOnly => {
+            gui.traces_ui.errors_only = !gui.traces_ui.errors_only;
+            gui.bump_revision();
+        }
+        GuiAction::SetTracesMinDuration(ms) => {
+            gui.traces_ui.min_duration_ms = ms;
+            gui.bump_revision();
+        }
+        GuiAction::JumpToTraceResource {
+            kind,
+            namespace,
+            name,
+        } => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let target_kind = if kind.eq_ignore_ascii_case("Service") {
+                    clustivo_types::ResourceKindRef::service()
+                } else {
+                    clustivo_types::ResourceKindRef::pod()
+                };
+                if let Some(ns) = namespace {
+                    gui.namespace_scope = clustivo_types::NamespaceScope::Named(ns);
+                }
+                gui.active_view = ActiveView::Workloads;
+                gui.active_kind = target_kind.clone();
+                gui.filter_query = name.clone();
+                #[cfg(feature = "rune-ui")]
+                {
+                    gui.widgets.filter_edit = rune::TextEdit::new(&name);
+                }
+                gui.sync_active_tab();
+                cmds.push((
+                    TaskSlot::ResourceWatch(cid.clone(), target_kind.canonical_key()),
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::WatchResourceKind {
+                        cluster_ids: vec![cid],
+                        kind: target_kind,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+                gui.bump_revision();
+            } else {
+                gui.push_toast(
+                    crate::state::GuiToastLevel::Warn,
+                    "No Active Cluster",
+                    format!("Connect a cluster to inspect {kind} `{name}`."),
+                );
+                gui.bump_revision();
+            }
+        }
+        GuiAction::RunDnsProbeStatic => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::DnsProbe,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunDnsProbeStatic {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetDnsProbeSubTab(tab) => {
+            gui.dns_probe_ui.sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::SetDnsProbeSeverityFilter(sev) => {
+            gui.dns_probe_ui.severity_filter = sev;
+            gui.bump_revision();
+        }
+        GuiAction::SelectDnsProbeService(key) => {
+            gui.dns_probe_ui.selected_service_key = key;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleDnsProbeActiveConfirm => {
+            gui.dns_probe_ui.active_confirmed = !gui.dns_probe_ui.active_confirmed;
+            gui.bump_revision();
+        }
+        GuiAction::RunDnsProbeActive => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                #[cfg(feature = "rune-ui")]
+                let (host, port_opt, image, confirm_text) = (
+                    gui.widgets.dns_probe_host_edit.text.trim().to_owned(),
+                    gui.widgets
+                        .dns_probe_port_edit
+                        .text
+                        .trim()
+                        .parse::<u16>()
+                        .ok(),
+                    gui.widgets.dns_probe_image_edit.text.trim().to_owned(),
+                    {
+                        let t = gui.widgets.dns_probe_confirm_edit.text.trim().to_owned();
+                        (!t.is_empty()).then_some(t)
+                    },
+                );
+                #[cfg(not(feature = "rune-ui"))]
+                let (host, port_opt, image, confirm_text) = (
+                    "kubernetes.default.svc.cluster.local".to_owned(),
+                    Some(443_u16),
+                    "busybox:1.36".to_owned(),
+                    None,
+                );
+                let spec = clustivo_types::ActiveDnsProbeSpec {
+                    cluster_id: cid,
+                    namespace: gui
+                        .selected_single_namespace()
+                        .unwrap_or_else(|| "default".to_owned()),
+                    target_host: host,
+                    target_port: port_opt,
+                    debug_image: image,
+                    timeout_secs: 10,
+                    confirmed: gui.dns_probe_ui.active_confirmed,
+                    confirmation_name: confirm_text,
+                };
+                cmds.push((
+                    TaskSlot::Mutation,
+                    SpawnPolicy::AlwaysRun,
+                    CoreCommand::RunDnsProbeActive(spec),
+                ));
+            }
+        }
+        GuiAction::InspectAuthHealth => {
+            cmds.push((
+                TaskSlot::AuthHealth,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectAuthHealth {
+                    kubeconfig_paths: gui.config.kubeconfig_paths.clone(),
+                },
+            ));
+        }
+        GuiAction::SetAuthHealthFilter(f) => {
+            gui.auth_health_ui.filter = f;
+            gui.bump_revision();
+        }
+        GuiAction::SelectAuthHealthContext(ctx_key) => {
+            gui.auth_health_ui.selected_context_key = ctx_key;
+            gui.bump_revision();
+        }
         GuiAction::InspectFederation => {
             if let Some(cid) = gui.active_cluster.clone() {
                 cmds.push((
@@ -7296,7 +7887,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::InspectArgoCd => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::ArgoCdInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -7312,7 +7907,11 @@ fn apply_action_local_inner(
             gui.bump_revision();
         }
         GuiAction::InspectFluxCd => {
-            if let Some(cid) = gui.active_cluster.clone() {
+            if let Some(cid) = gui.active_cluster.clone()
+                && gui.clusters.get(&cid).is_none_or(|c| {
+                    matches!(c.entry.connection_state, ClusterConnectionState::Connected)
+                })
+            {
                 cmds.push((
                     TaskSlot::FluxCdInspect,
                     SpawnPolicy::ReplacePrevious,
@@ -7325,6 +7924,88 @@ fn apply_action_local_inner(
         }
         GuiAction::SetFluxCdSubTab(tab) => {
             gui.fluxcd_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleFavoriteResource(key) => {
+            let fav = clustivo_types::FavoriteResourceRef::from_object_key(
+                &key,
+                crate::state::now_epoch_ms(),
+            );
+            // Optimistic local toggle for immediate UI feedback & headless unit tests
+            if let Some(pos) = gui
+                .favorites
+                .iter()
+                .position(|f| f.matches_object_key(&key))
+            {
+                gui.favorites.remove(pos);
+            } else {
+                gui.favorites.insert(0, fav.clone());
+            }
+            cmds.push((
+                TaskSlot::WorkspaceState,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::ToggleFavorite(fav),
+            ));
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxSearchQuery(q) => {
+            gui.flux_search_query = q;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxStatusFilter(f) => {
+            gui.flux_status_filter = f;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxSourceKindFilter(k) => {
+            gui.flux_source_kind_filter = k;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxEventFilter(q) => {
+            gui.flux_event_filter = q;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleFluxEventsWarningsOnly => {
+            gui.flux_events_warnings_only = !gui.flux_events_warnings_only;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxEventKindFilter(k) => {
+            gui.flux_event_kind_filter = k;
+            gui.bump_revision();
+        }
+        GuiAction::ToggleFluxReconcilerExpanded(id) => {
+            if !gui.flux_expanded_reconcilers.remove(&id) {
+                gui.flux_expanded_reconcilers.insert(id);
+            }
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxDagSelectedNode(id) => {
+            gui.flux_dag_selected_node_id = id;
+            gui.bump_revision();
+        }
+        GuiAction::SetFluxDagHoveredNode(id) => {
+            if gui.flux_dag_hovered_node_id != id {
+                gui.flux_dag_hovered_node_id = id;
+                gui.bump_revision();
+            }
+        }
+        GuiAction::SetFluxLineageMode(mode) => {
+            gui.flux_lineage_mode = mode;
+            gui.bump_revision();
+        }
+        GuiAction::ResetFluxDagZoom => {
+            #[cfg(feature = "rune-ui")]
+            {
+                gui.widgets.flux_dag_zoom = rune_kit::zoom_pan::ZoomPan::new();
+            }
+            gui.flux_dag_selected_node_id = None;
+            gui.bump_revision();
+        }
+        GuiAction::SetArgoSearchQuery(q) => {
+            gui.argo_search_query = q;
+            gui.bump_revision();
+        }
+        GuiAction::SetArgoStatusFilter(f) => {
+            gui.argo_status_filter = f;
             gui.bump_revision();
         }
         GuiAction::InspectExternalSecrets => {
@@ -7342,6 +8023,78 @@ fn apply_action_local_inner(
         GuiAction::SetExternalSecretsSubTab(tab) => {
             gui.external_secrets_sub_tab = tab;
             gui.bump_revision();
+        }
+        GuiAction::InspectCrossplane => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                cmds.push((
+                    TaskSlot::CrossplaneInspect,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::InspectCrossplane {
+                        cluster_id: cid,
+                        namespace: gui.selected_single_namespace(),
+                    },
+                ));
+            }
+        }
+        GuiAction::SetCrossplaneSubTab(tab) => {
+            gui.crossplane_sub_tab = tab;
+            gui.bump_revision();
+        }
+        GuiAction::SetCrossplaneReadinessFilter(rf) => {
+            gui.crossplane_readiness_filter = rf;
+            gui.bump_revision();
+        }
+        GuiAction::SetCrossplaneScopeFilter(sc) => {
+            gui.crossplane_scope_filter = sc;
+            gui.bump_revision();
+        }
+        GuiAction::SelectCrossplaneNode(node_id) => {
+            gui.crossplane_selected_node_id = node_id;
+            gui.bump_revision();
+        }
+        GuiAction::CrossplaneMutateAnnotation { key, action } => {
+            cmds.push((
+                TaskSlot::Mutation,
+                SpawnPolicy::AlwaysRun,
+                CoreCommand::CrossplaneMutateAnnotation {
+                    key,
+                    action,
+                    confirmation_name: None,
+                },
+            ));
+        }
+        GuiAction::SetWhatIfActionMode(mode) => {
+            gui.what_if_ui.action_mode = mode;
+            gui.bump_revision();
+        }
+        GuiAction::SelectWhatIfTarget(target) => {
+            gui.what_if_ui.selected_target = target;
+            gui.bump_revision();
+        }
+        GuiAction::SetWhatIfScaleReplicas(replicas) => {
+            gui.what_if_ui.scale_replicas = replicas.clamp(0, 50);
+            gui.bump_revision();
+        }
+        GuiAction::RunWhatIfSimulation => {
+            if let Some(cid) = gui.active_cluster.clone() {
+                let action = crate::views::what_if::action_from_ui_mode(
+                    gui.what_if_ui.action_mode,
+                    gui.what_if_ui.scale_replicas,
+                );
+                let yaml = (gui.what_if_ui.action_mode == crate::state::WhatIfActionMode::Apply)
+                    .then(|| gui.widgets.what_if_yaml_edit.text.clone());
+                cmds.push((
+                    TaskSlot::WhatIfSimulate,
+                    SpawnPolicy::ReplacePrevious,
+                    CoreCommand::RunWhatIfSimulation(clustivo_types::WhatIfSimulationRequest {
+                        cluster_id: cid,
+                        action,
+                        yaml,
+                        target_key: gui.what_if_ui.selected_target.clone(),
+                        namespace: gui.selected_single_namespace(),
+                    }),
+                ));
+            }
         }
         // Wave 4a: Cluster Catalog Redesign
         GuiAction::SetCatalogSubTab(sub) => {
@@ -8186,6 +8939,7 @@ fn apply_action_local_inner(
             model,
             api_key,
         } => {
+            let was_enabled = gui.config.ai_config.enabled;
             gui.config.ai_config.enabled = enabled;
             gui.config.ai_config.provider = provider;
             let ep = endpoint.trim();
@@ -8207,6 +8961,13 @@ fn apply_action_local_inner(
                 SpawnPolicy::AlwaysRun,
                 CoreCommand::SaveConfig(gui.config.clone()),
             ));
+            if enabled && !was_enabled && gui.ai_agents.is_empty() {
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListAiAgents,
+                ));
+            }
             gui.push_toast(
                 GuiToastLevel::Success,
                 "AI Settings",
@@ -8218,23 +8979,31 @@ fn apply_action_local_inner(
             // T4-42: Copy ExternallyManaged upgrade command directly with localized toast.
             let lang = gui.config.language;
             let cmd_text = match &gui.update_state {
-                clustivo_types::UpdateState::ExternallyManaged { origin, .. } => origin
-                    .guided_upgrade_command()
-                    .unwrap_or_else(|| "brew upgrade clustivo".to_owned()),
-                _ => "brew upgrade clustivo".to_owned(),
+                clustivo_types::UpdateState::ExternallyManaged { origin, .. } => {
+                    origin.guided_upgrade_command()
+                }
+                _ => gui.update_status.install_origin.guided_upgrade_command(),
             };
-            perform_clipboard_copy(
-                gui,
-                tr(lang, "update.copy_command_btn"),
-                &cmd_text,
-                false,
-                os_io,
-            );
-            gui.push_toast(
-                GuiToastLevel::Success,
-                tr(lang, "update.updater_title"),
-                tr(lang, "update.copy_command_toast"),
-            );
+            if let Some(cmd_text) = cmd_text {
+                perform_clipboard_copy(
+                    gui,
+                    tr(lang, "update.copy_command_btn"),
+                    &cmd_text,
+                    false,
+                    os_io,
+                );
+                gui.push_toast(
+                    GuiToastLevel::Success,
+                    tr(lang, "update.updater_title"),
+                    tr(lang, "update.copy_command_toast"),
+                );
+            } else {
+                gui.push_toast(
+                    GuiToastLevel::Info,
+                    tr(lang, "update.updater_title"),
+                    tr(lang, "update.external_hint"),
+                );
+            }
             gui.bump_revision();
         }
         GuiAction::ToggleNamespaceInMultiScope(ns) => {
@@ -8296,17 +9065,19 @@ fn apply_action_local_inner(
 
         // Wave 1B: Global-vs-Cluster Scope & Sidebar Redesign
         GuiAction::EnterGlobalScope(view) => {
-            record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("global:{view:?}"));
-            if gui.active_view.scope() == ViewScope::Cluster
-                && let Some(cid) = gui.active_cluster.clone()
-            {
-                gui.last_cluster_view.insert(cid, gui.active_view);
-            }
             let target = if view.scope() == ViewScope::Global {
                 view
             } else {
                 gui.last_global_view
             };
+            if gui.active_view != target {
+                record_breadcrumb(DiagnosticBreadcrumbKind::Nav, &format!("global:{target:?}"));
+            }
+            if gui.active_view.scope() == ViewScope::Cluster
+                && let Some(cid) = gui.active_cluster.clone()
+            {
+                gui.last_cluster_view.insert(cid, gui.active_view);
+            }
             gui.last_global_view = target;
             gui.active_view = target;
             if target == ActiveView::ErrorLogs {
@@ -9233,11 +10004,13 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
             return;
         }
         ActiveView::AiPanel => {
-            cmds.push((
-                TaskSlot::AiSession,
-                SpawnPolicy::IgnoreIfRunning,
-                CoreCommand::ListAiAgents,
-            ));
+            if gui.config.ai_config.enabled {
+                cmds.push((
+                    TaskSlot::AiSession,
+                    SpawnPolicy::IgnoreIfRunning,
+                    CoreCommand::ListAiAgents,
+                ));
+            }
             return;
         }
         ActiveView::LocalClusters => {
@@ -9555,6 +10328,32 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                 },
             ));
         }
+        ActiveView::Traces => {
+            cmds.push((
+                TaskSlot::OtlpTraces,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::GetOtlpTracesReport,
+            ));
+        }
+        ActiveView::DnsProbe => {
+            cmds.push((
+                TaskSlot::DnsProbe,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunDnsProbeStatic {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::AuthHealth => {
+            cmds.push((
+                TaskSlot::AuthHealth,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectAuthHealth {
+                    kubeconfig_paths: gui.config.kubeconfig_paths.clone(),
+                },
+            ));
+        }
         ActiveView::Federation => {
             cmds.push((
                 TaskSlot::FederationInspect,
@@ -9613,6 +10412,35 @@ fn enqueue_view_refresh(gui: &GuiState, cmds: &mut Vec<(TaskSlot, SpawnPolicy, C
                     cluster_id: cid,
                     namespace: ns,
                 },
+            ));
+        }
+        ActiveView::Crossplane => {
+            cmds.push((
+                TaskSlot::CrossplaneInspect,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::InspectCrossplane {
+                    cluster_id: cid,
+                    namespace: ns,
+                },
+            ));
+        }
+        ActiveView::WhatIf => {
+            let action = crate::views::what_if::action_from_ui_mode(
+                gui.what_if_ui.action_mode,
+                gui.what_if_ui.scale_replicas,
+            );
+            let yaml = (gui.what_if_ui.action_mode == crate::state::WhatIfActionMode::Apply)
+                .then(|| gui.widgets.what_if_yaml_edit.text.clone());
+            cmds.push((
+                TaskSlot::WhatIfSimulate,
+                SpawnPolicy::ReplacePrevious,
+                CoreCommand::RunWhatIfSimulation(clustivo_types::WhatIfSimulationRequest {
+                    cluster_id: cid,
+                    action,
+                    yaml,
+                    target_key: gui.what_if_ui.selected_target.clone(),
+                    namespace: ns,
+                }),
             ));
         }
         ActiveView::Images => {
@@ -10881,4 +11709,321 @@ pub fn run_gui_headless_preview() {
         .titlebar(Titlebar::new(38.0))
         .tab_visits_controls(true)
         .run();
+}
+
+#[cfg(all(test, feature = "rune-ui"))]
+mod diag_bugfix_regression_tests {
+    use super::*;
+    use clustivo_types::{
+        AiProviderKind, AppConfig, ClusterCatalogEntry, CoreEvent, PlatformProfile,
+    };
+
+    /// Serializes tests in this module that observe the process-global `global_breadcrumbs()` ring
+    /// when executed concurrently inside a single `cargo test` binary.
+    static BREADCRUMB_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn gui_with_clusters(entries: &[(&str, ClusterConnectionState)]) -> GuiState {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let catalog: Vec<ClusterCatalogEntry> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, state))| ClusterCatalogEntry {
+                cluster_id: ClusterId::from(*id),
+                display_name: (*id).to_owned(),
+                context_name: (*id).to_owned(),
+                is_current_context: idx == 0,
+                connection_state: state.clone(),
+                ..ClusterCatalogEntry::default()
+            })
+            .collect();
+        gui.apply_core_event(CoreEvent::CatalogUpdated(catalog));
+        gui
+    }
+
+    #[test]
+    fn ai_panel_disabled_skips_rpc_and_blocks_send_without_error_until_enabled() {
+        let _guard = BREADCRUMB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        assert!(!gui.config.ai_config.enabled);
+        let mut tx = rune::Tx::default();
+
+        // 1. Navigating to AiPanel while disabled must fire zero backend RPCs.
+        let nav_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::AiPanel),
+        );
+        assert!(
+            nav_cmds.is_empty(),
+            "navigating to AiPanel while disabled must not fire ListAiAgents RPC: {nav_cmds:?}"
+        );
+
+        // 2. Submitting a prompt while disabled must NOT dispatch SendAiPrompt (no ERROR log).
+        let send_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SendAiPrompt("why is my pod crashing?".to_owned()),
+        );
+        assert!(
+            send_cmds.is_empty(),
+            "SendAiPrompt while disabled must not dispatch CoreCommand::SendAiPrompt: {send_cmds:?}"
+        );
+        assert!(
+            gui.ai_messages.is_empty(),
+            "disabled AI panel must not append fake user messages"
+        );
+        assert!(
+            gui.toasts
+                .iter()
+                .any(|t| t.source == "AI Agent" && t.message.contains("disabled")),
+            "expected opt-in guidance toast"
+        );
+
+        // 3. Enabling AI via SaveAiSettings updates live config, persists SaveConfig, and triggers ListAiAgents.
+        let enable_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SaveAiSettings {
+                enabled: true,
+                provider: AiProviderKind::AcpCli,
+                endpoint: String::new(),
+                model: String::new(),
+                api_key: None,
+            },
+        );
+        assert!(gui.config.ai_config.enabled);
+        assert!(
+            enable_cmds.iter().any(
+                |(_, _, c)| matches!(c, CoreCommand::SaveConfig(cfg) if cfg.ai_config.enabled)
+            ),
+            "expected SaveConfig with ai_config.enabled=true"
+        );
+        assert!(
+            enable_cmds
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::ListAiAgents)),
+            "enabling AI should immediately discover agents"
+        );
+
+        // 4. Once enabled, SendAiPrompt dispatches normally.
+        let live_send = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SendAiPrompt("check pods".to_owned()),
+        );
+        assert!(
+            live_send
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::SendAiPrompt { .. })),
+            "enabled AI panel must dispatch CoreCommand::SendAiPrompt"
+        );
+    }
+
+    #[test]
+    fn switching_between_unconnected_clusters_never_emits_unwatch() {
+        let _guard = BREADCRUMB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let mut gui = gui_with_clusters(&[
+            ("fspa-uat-v2", ClusterConnectionState::Disconnected),
+            (
+                "getx-dev",
+                ClusterConnectionState::Error("connect failed".to_owned()),
+            ),
+            ("arn-aws-eks", ClusterConnectionState::Connecting),
+            ("cvx-dev-fke", ClusterConnectionState::Connected),
+        ]);
+        let mut tx = rune::Tx::default();
+
+        // Active cluster is fspa-uat-v2 (Disconnected); switching to getx-dev must NOT emit UnwatchResourceKind.
+        let cmds1 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("getx-dev")),
+        );
+        assert!(
+            !cmds1
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::UnwatchResourceKind { .. })),
+            "must not emit UnwatchResourceKind for Disconnected cluster: {cmds1:?}"
+        );
+
+        // Switching away from getx-dev (Error) to arn-aws-eks must NOT emit UnwatchResourceKind.
+        let cmds2 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("arn-aws-eks")),
+        );
+        assert!(
+            !cmds2
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::UnwatchResourceKind { .. })),
+            "must not emit UnwatchResourceKind for Error cluster: {cmds2:?}"
+        );
+
+        // Switching away from arn-aws-eks (Connecting) to cvx-dev-fke (Connected) must NOT emit UnwatchResourceKind.
+        let cmds3 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("cvx-dev-fke")),
+        );
+        assert!(
+            !cmds3
+                .iter()
+                .any(|(_, _, c)| matches!(c, CoreCommand::UnwatchResourceKind { .. })),
+            "must not emit UnwatchResourceKind for Connecting cluster: {cmds3:?}"
+        );
+
+        // Switching away from cvx-dev-fke (Connected) SHOULD emit UnwatchResourceKind for cvx-dev-fke.
+        let cmds4 = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SelectCluster(ClusterId::from("fspa-uat-v2")),
+        );
+        assert!(
+            cmds4.iter().any(|(_, _, c)| matches!(
+                c,
+                CoreCommand::UnwatchResourceKind { cluster_id, .. } if cluster_id.0 == "cvx-dev-fke"
+            )),
+            "must still emit UnwatchResourceKind when leaving a Connected cluster"
+        );
+    }
+
+    #[test]
+    fn repeated_same_view_navigation_does_not_spam_duplicate_nav_breadcrumbs() {
+        let _guard = BREADCRUMB_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        global_breadcrumbs().clear();
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let mut tx = rune::Tx::default();
+
+        // Start from Catalog so navigating to Settings records one transition.
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Catalog),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Settings),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::Settings),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::SetActiveView(ActiveView::Settings),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::ErrorLogs),
+        );
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::EnterGlobalScope(ActiveView::ErrorLogs),
+        );
+
+        let snap = global_breadcrumbs().snapshot();
+        let nav_entries: Vec<&str> = snap
+            .iter()
+            .filter(|b| b.kind == DiagnosticBreadcrumbKind::Nav)
+            .map(|b| b.summary.as_str())
+            .filter(|s| matches!(*s, "global:Settings" | "view:Settings" | "global:ErrorLogs"))
+            .collect();
+        assert_eq!(
+            nav_entries,
+            vec!["global:Settings", "global:ErrorLogs"],
+            "duplicate nav actions must not push extra breadcrumbs"
+        );
+    }
+
+    #[test]
+    fn ask_ai_terminal_and_context_hooks_route_safely_with_redaction() {
+        let mut gui = GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("dev-cluster");
+        gui.active_cluster = Some(cid.clone());
+        let mut tx = rune::Tx::default();
+
+        // 1. OpenAiTerminal emits CoreCommand::OpenTerminal with TerminalTarget::AiAgentShell
+        let term_cmds = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::OpenAiTerminal {
+                agent_id: Some("pi".to_owned()),
+                initial_prompt: Some("Why is api-0 crashing?".to_owned()),
+            },
+        );
+        assert!(gui.bottom_dock_open);
+        assert_eq!(gui.bottom_dock_tab, BottomDockTab::Terminal);
+        assert!(term_cmds.iter().any(|(_, _, c)| matches!(
+            c,
+            CoreCommand::OpenTerminal {
+                target: TerminalTarget::AiAgentShell { agent_id, .. },
+                ..
+            } if agent_id == "pi"
+        )));
+
+        // 2. AskAiAboutTarget opens AiPanel with target key
+        let pod_key = clustivo_types::ObjectKey {
+            cluster_id: cid,
+            kind: ResourceKindRef::pod(),
+            namespace: Some("default".to_owned()),
+            name: "api-0".to_owned(),
+            uid: clustivo_types::ResourceUid::from("pod-1"),
+        };
+        let _ = apply_action_local(
+            &mut gui,
+            &mut tx,
+            GuiAction::AskAiAboutTarget {
+                key: pod_key.clone(),
+                prompt_prefix: "Diagnose".to_owned(),
+            },
+        );
+        assert_eq!(gui.active_view, ActiveView::AiPanel);
+        assert_eq!(gui.inspector.key, Some(pod_key));
+        assert!(gui.widgets.ai_prompt_edit.text.contains("api-0"));
+
+        // 3. AskAiAboutErrorLog redacts secrets in error message before populating AI prompt
+        gui.app_error_logs.push(clustivo_types::AppErrorLogEntry {
+            id: 77,
+            timestamp_epoch_ms: 1_700_000_000_000,
+            severity: clustivo_types::AppErrorSeverity::Error,
+            source: clustivo_types::AppErrorSource::K8s,
+            target: "clustivo_k8s::pool".to_owned(),
+            error_kind: None,
+            error_code: None,
+            os_errno: None,
+            cluster_id: None,
+            message: "connect failed with Bearer sk-ant-secret-999999".to_owned(),
+            detail: None,
+            callsite: None,
+            thread_name: None,
+            span_trace: Vec::new(),
+            session_id: None,
+            app_version: None,
+            schema_version: None,
+            origin: clustivo_types::AppErrorLogOrigin::Live,
+            occurrence_count: 1,
+            first_seen_epoch_ms: None,
+            last_seen_epoch_ms: None,
+        });
+        let _ = apply_action_local(&mut gui, &mut tx, GuiAction::AskAiAboutErrorLog(77));
+        assert_eq!(gui.active_view, ActiveView::AiPanel);
+        assert!(
+            !gui.widgets
+                .ai_prompt_edit
+                .text
+                .contains("sk-ant-secret-999999")
+        );
+        assert!(gui.widgets.ai_prompt_edit.text.contains("[REDACTED]"));
+    }
 }

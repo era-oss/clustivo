@@ -7,15 +7,19 @@
 pub mod ai_panel;
 pub mod argocd;
 pub mod attack_paths;
+pub mod auth_health;
 pub mod autoscaling;
 pub mod capacity;
 pub mod catalog;
 pub mod compliance;
+pub mod crossplane;
 pub mod device_resources;
+pub mod dns_probe;
 pub mod error_logs;
 pub mod external_secrets;
 pub mod federation;
 pub mod fleet;
+pub mod flux_dag;
 pub mod fluxcd;
 pub mod gitops_pr;
 pub mod heatmap;
@@ -44,16 +48,18 @@ pub mod templates_preview;
 pub mod terminal;
 pub mod timeline;
 pub mod topology;
+pub mod traces;
 pub mod upgrade;
+pub mod what_if;
 pub mod xray;
 
 use clustivo_i18n::format_age;
-use clustivo_types::{HealthLevel, Language};
+use clustivo_types::{HealthLevel, Language, ObjectKey};
 use rune::{Color, El, Icon, Tx, col, el, icon, row, spacer, text};
-use rune_kit::StateColors;
+use rune_kit::{Button, ButtonVariant, ControlSize, StateColors};
 
 use crate::host::GuiHost;
-use crate::state::{ActiveView, GuiAction, GuiState, now_epoch_ms};
+use crate::state::{ActiveView, GuiAction, GuiState, InspectorTab, now_epoch_ms};
 use crate::theme::ClustivoTheme;
 
 /// Immutable render context passed into every workspace, inspector, and dock view.
@@ -139,6 +145,11 @@ pub fn render_view_by_kind<S: GuiHost>(
         ActiveView::ArgoCd => argocd::render(ctx, layer),
         ActiveView::FluxCd => fluxcd::render(ctx, layer),
         ActiveView::ExternalSecrets => external_secrets::render(ctx, layer),
+        ActiveView::Crossplane => crossplane::render(ctx, layer),
+        ActiveView::WhatIf => what_if::render(ctx, layer),
+        ActiveView::Traces => traces::render(ctx, layer),
+        ActiveView::DnsProbe => dns_probe::render(ctx, layer),
+        ActiveView::AuthHealth => auth_health::render(ctx, layer),
     }
 }
 
@@ -179,6 +190,56 @@ pub fn chip_pill(label: &str, theme: &ClustivoTheme) -> El {
         .fill(k.c.layer_02)
         .border(1.0, k.c.border_weak)
         .child(text(label).font(theme.ty_mono_num).color(k.c.text_muted))
+}
+
+/// Clickable cross-view resource jump chip (`U-01`) opening the Inspector on `tab`.
+pub fn resource_jump_chip<S: GuiHost>(
+    label: &str,
+    key: ObjectKey,
+    tab: InspectorTab,
+    element_key: impl Into<String>,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let dispatch = ctx.dispatch;
+    Button::new(label)
+        .variant(ButtonVariant::Outline)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::OpenInspector {
+                    key: key.clone(),
+                    tab,
+                },
+            );
+        })
+        .build(&ctx.theme.kit)
+        .key(element_key.into())
+}
+
+/// Compact 1-click button jumping to the resource's Ego Map in Inspector (`U-01`).
+pub fn resource_ego_map_button<S: GuiHost>(
+    key: ObjectKey,
+    element_key: impl Into<String>,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let dispatch = ctx.dispatch;
+    Button::new("Ego Map")
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(
+                s,
+                tx,
+                GuiAction::OpenInspector {
+                    key: key.clone(),
+                    tab: InspectorTab::EgoMap,
+                },
+            );
+        })
+        .build(&ctx.theme.kit)
+        .key(element_key.into())
 }
 
 /// Elevated card surface with theme-aware border and shadow.

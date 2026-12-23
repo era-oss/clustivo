@@ -1074,6 +1074,8 @@ fn filename_matches(candidate: &str, asset_name: &str) -> bool {
 }
 
 /// Parses a SHA-256 checksum document (GNU, BSD, or bare single-digest) for `asset_name`.
+///
+/// Fails closed (`None`) if the manifest contains conflicting digests for the same `asset_name`.
 #[must_use]
 pub fn parse_sha256_checksum(raw: &str, asset_name: &str) -> Option<String> {
     let lines: Vec<&str> = raw
@@ -1084,25 +1086,42 @@ pub fn parse_sha256_checksum(raw: &str, asset_name: &str) -> Option<String> {
     if lines.is_empty() {
         return None;
     }
+    let mut matched_hash: Option<String> = None;
     for line in &lines {
-        if let Some(rest) = line
+        let candidate_hash = if let Some(rest) = line
             .strip_prefix("SHA256 (")
             .or_else(|| line.strip_prefix("sha256 ("))
             && let Some((name_part, hash_part)) = rest.split_once(") =")
         {
             let hash = hash_part.trim();
-            if filename_matches(name_part, asset_name) && is_sha256_hex(hash) {
-                return Some(hash.to_ascii_lowercase());
+            (filename_matches(name_part, asset_name) && is_sha256_hex(hash))
+                .then(|| hash.to_ascii_lowercase())
+        } else {
+            let mut parts = line.split_whitespace();
+            if let Some(first) = parts.next()
+                && is_sha256_hex(first)
+                && let Some(second) = parts.next()
+                && filename_matches(second, asset_name)
+            {
+                Some(first.to_ascii_lowercase())
+            } else {
+                None
+            }
+        };
+
+        if let Some(hash) = candidate_hash {
+            if let Some(ref prev) = matched_hash {
+                if prev != &hash {
+                    // Fail closed on conflicting duplicate checksum entries.
+                    return None;
+                }
+            } else {
+                matched_hash = Some(hash);
             }
         }
-        let mut parts = line.split_whitespace();
-        if let Some(first) = parts.next()
-            && is_sha256_hex(first)
-            && let Some(second) = parts.next()
-            && filename_matches(second, asset_name)
-        {
-            return Some(first.to_ascii_lowercase());
-        }
+    }
+    if matched_hash.is_some() {
+        return matched_hash;
     }
     if lines.len() == 1 {
         let mut parts = lines[0].split_whitespace();
@@ -1747,6 +1766,21 @@ mod tests {
         let sums = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  clustivo-gui-x86_64-unknown-linux-gnu.tar.xz\n";
         assert_eq!(
             parse_sha256_checksum(sums, "clustivo-gui-x86_64-unknown-linux-gnu.tar.xz").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        // Conflicting duplicate entries for the same asset must fail closed
+        let conflicting = concat!(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  clustivo.tar.xz\n",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  clustivo.tar.xz\n"
+        );
+        assert_eq!(parse_sha256_checksum(conflicting, "clustivo.tar.xz"), None);
+        // Identical duplicate entries still succeed
+        let identical_dup = concat!(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  clustivo.tar.xz\n",
+            "BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD  dist/clustivo.tar.xz\n"
+        );
+        assert_eq!(
+            parse_sha256_checksum(identical_dup, "clustivo.tar.xz").as_deref(),
             Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
         );
         assert!(

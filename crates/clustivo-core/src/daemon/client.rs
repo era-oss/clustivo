@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use clustivo_platform::daemon_transport::{
@@ -258,6 +258,7 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::InspectDeviceResources { .. }
         | CoreCommand::InspectArgoCd { .. }
         | CoreCommand::InspectFluxCd { .. }
+        | CoreCommand::LoadFavorites
         // v0.2.0 read-only queries (F-21.1–F-21.8, F-22.1–F-22.4)
         | CoreCommand::BuildImageInventory { .. }
         | CoreCommand::CheckOutdatedImagesAndCharts { .. }
@@ -269,7 +270,12 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::GenerateAutoFixPatch { .. }
         | CoreCommand::InspectVClusterLineage { .. }
         | CoreCommand::TailContainerFile { .. }
-        | CoreCommand::InspectExternalSecrets { .. } => true,
+        | CoreCommand::InspectExternalSecrets { .. }
+        | CoreCommand::InspectCrossplane { .. }
+        | CoreCommand::RunWhatIfSimulation(_)
+        | CoreCommand::GetOtlpTracesReport
+        | CoreCommand::RunDnsProbeStatic { .. }
+        | CoreCommand::InspectAuthHealth { .. } => true,
 
         // --- Cluster mutations, stateful sessions, local disk/SQLite/keychain/config writes ---
         CoreCommand::DisconnectCluster { .. }
@@ -323,7 +329,10 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::ArgoCdHardRefresh { .. }
         | CoreCommand::ArgoCdTerminateOperation { .. }
         | CoreCommand::FluxForceSync { .. }
+        | CoreCommand::FluxPullSource { .. }
+        | CoreCommand::ToggleFavorite(_)
         | CoreCommand::ExternalSecretForceRefresh { .. }
+        | CoreCommand::CrossplaneMutateAnnotation { .. }
         | CoreCommand::ConfigureExternalPrometheus { .. }
         | CoreCommand::ExportServiceAccountKubeconfig { .. }
         | CoreCommand::ImportCloudCluster { .. }
@@ -384,7 +393,12 @@ pub const fn is_idempotent_retryable_command(cmd: &CoreCommand) -> bool {
         | CoreCommand::UploadContainerFile { .. }
         | CoreCommand::ExportSlicedGitOpsDirectory { .. }
         | CoreCommand::SaveCustomTheme(_)
-        | CoreCommand::TestDesktopNotification { .. } => false,
+        | CoreCommand::TestDesktopNotification { .. }
+        | CoreCommand::StartOtlpReceiver { .. }
+        | CoreCommand::StopOtlpReceiver
+        | CoreCommand::ClearOtlpTraces
+        | CoreCommand::ExportOtlpTracesJson { .. }
+        | CoreCommand::RunDnsProbeActive(_) => false,
     }
 }
 
@@ -2029,6 +2043,7 @@ impl DaemonCoreBackend {
                 if let Ok(mut guard) = self.session.cached_config.write() {
                     *guard = next_cfg.clone();
                 }
+                let settings_for_state = next_cfg.update_settings.clone();
                 if let Some(conn) = self.session.current_connected() {
                     let (noop_tx, _noop_rx) = mpsc::channel(4);
                     drop(
@@ -2041,11 +2056,9 @@ impl DaemonCoreBackend {
                         .await,
                     );
                 }
-                let state = UpdateState::UpToDate {
-                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    checked_at_epoch_ms: Some(current_epoch_ms()),
-                    from_cache: true,
-                };
+                let state = self
+                    .local_updater
+                    .state_after_skip_change(&settings_for_state);
                 let snapshot = self.local_updater.status_snapshot(state.clone());
                 drop(
                     events
@@ -2061,6 +2074,7 @@ impl DaemonCoreBackend {
             }
             CoreCommand::SetUpdateSettings { settings } => {
                 let mut next_cfg = self.config();
+                let prev_settings = next_cfg.update_settings.clone();
                 next_cfg.update_settings = settings;
                 let paths = self.session.paths.clone();
                 let cfg_save = next_cfg.clone();
@@ -2085,13 +2099,22 @@ impl DaemonCoreBackend {
                         .await,
                     );
                 }
-                let state = self.local_updater.cancel_active_update(&settings_for_state);
-                let snapshot = self.local_updater.status_snapshot(state);
-                drop(
-                    events
-                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
-                        .await,
-                );
+                if let Some(state) = self
+                    .local_updater
+                    .apply_settings_update(&prev_settings, &settings_for_state)
+                {
+                    let snapshot = self.local_updater.status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                }
                 Ok(())
             }
             _ => Err(AppError::internal("unexpected non-updater command")),
@@ -2632,13 +2655,6 @@ async fn prepare_daemon_for_self_update_endpoint_with_counts(
             ))
         }
     }
-}
-
-fn current_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
-        .unwrap_or(1_766_000_000_000)
 }
 
 #[cfg(test)]

@@ -51,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 use crate::CoreBackend;
 use crate::ai_acp::AiApprovalStore;
 use crate::mcp::LocalMcpServer;
+use crate::otlp_receiver::OtlpLocalReceiver;
 use crate::real_helpers::{
     LogStreamIndex, ShardedClusterSnapshot, SnapshotShardMap,
     apply_watch_batch_to_indexed_snapshot, build_local_pty_env_and_path, cached_events_for_pod,
@@ -115,6 +116,7 @@ pub struct RealCoreBackend {
     web_server_backend: RwLock<Option<Weak<dyn CoreBackend>>>,
     runtime_alerts: Arc<RuntimeAlertRing>,
     falco_webhook: Arc<FalcoWebhookReceiver>,
+    otlp_receiver: Arc<OtlpLocalReceiver>,
     runtime_stream_gen_seq: AtomicU64,
     runtime_stream_cancels: RwLock<BTreeMap<ClusterId, (u64, CancellationToken)>>,
     hubble_gen_seq: AtomicU64,
@@ -393,6 +395,7 @@ impl RealCoreBackend {
         }
         let runtime_alerts = Arc::new(RuntimeAlertRing::new());
         let falco_webhook = Arc::new(FalcoWebhookReceiver::new(Arc::clone(&runtime_alerts)));
+        let otlp_receiver = Arc::new(OtlpLocalReceiver::new());
         Ok(Self {
             paths,
             profile,
@@ -422,6 +425,7 @@ impl RealCoreBackend {
             web_server_backend: RwLock::new(None),
             runtime_alerts,
             falco_webhook,
+            otlp_receiver,
             runtime_stream_gen_seq: AtomicU64::new(0),
             runtime_stream_cancels: RwLock::new(BTreeMap::new()),
             hubble_gen_seq: AtomicU64::new(0),
@@ -774,6 +778,12 @@ impl RealCoreBackend {
     #[must_use]
     pub fn falco_webhook(&self) -> &Arc<FalcoWebhookReceiver> {
         &self.falco_webhook
+    }
+
+    /// Returns the opt-in local OTLP receiver (strictly OFF by default; zero sockets at startup).
+    #[must_use]
+    pub fn otlp_receiver(&self) -> &Arc<OtlpLocalReceiver> {
+        &self.otlp_receiver
     }
 
     pub(crate) fn runtime_stream_cancels(
@@ -2334,6 +2344,7 @@ impl RealCoreBackend {
         let session_cancel = cancel.child_token();
         let target_cluster_id = match &target {
             TerminalTarget::LocalContextShell { cluster_id, .. }
+            | TerminalTarget::AiAgentShell { cluster_id, .. }
             | TerminalTarget::PodExec { cluster_id, .. }
             | TerminalTarget::PodAttach { cluster_id, .. }
             | TerminalTarget::NodeDebugShell { cluster_id, .. } => Some(cluster_id.clone()),
@@ -2351,10 +2362,109 @@ impl RealCoreBackend {
                 _session_link_guard = Some(guard);
                 linked
             }
-            TerminalTarget::LocalContextShell { .. } => session_cancel.clone(),
+            TerminalTarget::LocalContextShell { .. } | TerminalTarget::AiAgentShell { .. } => {
+                session_cancel.clone()
+            }
         };
 
+        // Keep Read-Only Loopback K8s Proxy & ephemeral MCP config alive for the entire PTY
+        // session lifetime (dropped cleanly on terminal close or cancellation).
+        let mut _ai_ro_proxy_guard: Option<crate::k8s_ro_proxy::K8sReadOnlyProxyHandle> = None;
+        let mut _ai_mcp_cfg_guard: Option<crate::ai_acp::EphemeralMcpConfigGuard> = None;
+
         let snapshot = match target {
+            TerminalTarget::AiAgentShell {
+                cluster_id,
+                namespace,
+                agent_id,
+                model,
+                initial_prompt: _,
+                session_resume_id,
+            } => {
+                let login_path = resolve_login_shell_path().await;
+                let cfg = self.config();
+                let mut ephemeral_kubeconfig: Option<Arc<EphemeralKubeconfigGuard>> = None;
+
+                // Prefer Read-Only Loopback K8s Proxy (`127.0.0.1:0`) with zero real creds on disk!
+                if cfg.ai_config.use_ro_proxy
+                    && let Ok(sess) = self.pool.session(&cluster_id)
+                {
+                    let upstream = Arc::new(crate::k8s_ro_proxy::ClusterSessionUpstream::new(sess));
+                    if let Ok(handle) = crate::k8s_ro_proxy::K8sReadOnlyProxyHandle::start(
+                        crate::k8s_ro_proxy::K8sReadOnlyProxyConfig {
+                            cluster_id: cluster_id.clone(),
+                            default_namespace: namespace.clone(),
+                            allowed_namespaces: cfg.ai_config.allowed_namespaces.clone(),
+                            io_timeout: None,
+                        },
+                        upstream,
+                    )
+                    .await
+                    {
+                        ephemeral_kubeconfig = Some(Arc::clone(handle.kubeconfig_guard()));
+                        _ai_ro_proxy_guard = Some(handle);
+                    }
+                }
+
+                // Auto-attach ephemeral `--mcp-config` (`0o600`) when LocalMcpServer is running.
+                if cfg.ai_config.auto_mcp_config {
+                    let mcp_status = self.mcp_server().status();
+                    if mcp_status.running && mcp_status.port > 0 {
+                        _ai_mcp_cfg_guard = self.mcp_server().active_auth_token().and_then(|tok| {
+                            crate::ai_acp::EphemeralMcpConfigGuard::for_http_mcp(
+                                mcp_status.port,
+                                &tok,
+                            )
+                            .ok()
+                        });
+                    }
+                }
+
+                let opts = crate::ai_acp::AcpCliLaunchOptions {
+                    model: model.or_else(|| cfg.ai_config.model.clone()),
+                    read_only: true,
+                    mcp_config_path: _ai_mcp_cfg_guard.as_ref().map(|g| g.path().to_path_buf()),
+                    session_resume_id,
+                };
+                let resolved_bin = crate::ai_acp::resolve_ai_cli_binary(&agent_id).await;
+                let (shell_bin, args) = if let Some(bin) = resolved_bin {
+                    let cli_args =
+                        crate::ai_acp::build_interactive_ai_terminal_args(&agent_id, &opts)
+                            .unwrap_or_default();
+                    (Some(bin.display().to_string()), cli_args)
+                } else {
+                    // Honest fallback to context-scoped shell if the requested CLI isn't installed
+                    (None, Vec::new())
+                };
+
+                let mut pty_env = BTreeMap::new();
+                pty_env.insert("CLUSTIVO_AI_READ_ONLY".to_owned(), "1".to_owned());
+                pty_env.insert("CLUSTIVO_AI_AGENT".to_owned(), agent_id);
+                if let Some(ref mcp_g) = _ai_mcp_cfg_guard {
+                    pty_env.insert(
+                        "CLUSTIVO_MCP_CONFIG".to_owned(),
+                        mcp_g.path().display().to_string(),
+                    );
+                }
+
+                let pty_cfg = LocalPtyConfig {
+                    shell: shell_bin,
+                    args,
+                    size,
+                    kubeconfig_path: None,
+                    ephemeral_kubeconfig,
+                    login_path,
+                    context_name: Some(cluster_id.0),
+                    namespace,
+                    env: pty_env,
+                    // Never pass host/keychain secrets into an external AI agent PTY!
+                    secret_env: BTreeMap::new(),
+                    ..LocalPtyConfig::default()
+                };
+                self.terminals
+                    .open_local_with_notify(session_id.clone(), pty_cfg, Arc::clone(&output_signal))
+                    .await?
+            }
             TerminalTarget::LocalContextShell {
                 cluster_id,
                 namespace,
@@ -3086,15 +3196,82 @@ impl RealCoreBackend {
 
         let series = self.merge_and_store_metrics(&cluster_id, series);
         // Hydrate PodMetrics & NodeMetrics onto cached `snapshot.resources_by_kind` (`T3-17`).
+        let mut cached_nodes: Vec<String> = Vec::new();
         let shard = self.snapshot_shard(&cluster_id);
         if let Ok(mut entry) = shard.write() {
             hydrate_metrics_onto_snapshot(&mut entry.snapshot, &series);
+            cached_nodes = entry
+                .snapshot
+                .resources_by_kind
+                .iter()
+                .filter(|(k, _)| k.ends_with("/Node"))
+                .flat_map(|(_, rows)| rows.iter())
+                .map(|r| r.key.name.clone())
+                .take(32)
+                .collect();
         }
         drop(
             events
-                .send(CoreEvent::MetricsUpdated { cluster_id, series })
+                .send(CoreEvent::MetricsUpdated {
+                    cluster_id: cluster_id.clone(),
+                    series,
+                })
                 .await,
         );
+
+        // Best-effort read-only scrape of kubelet `/stats/summary` for cached Nodes so the Node
+        // table & Inspector show live disk usage. Short-circuits on RBAC 403 with zero ERROR spam.
+        if !cached_nodes.is_empty() && self.pool.session(&cluster_id).is_ok() {
+            let mut rbac_denied = false;
+            for node_name in cached_nodes {
+                if rbac_denied {
+                    let fallback = clustivo_types::KubeletNodeStats {
+                        cluster_id: cluster_id.clone(),
+                        node_name,
+                        stats_unavailable_reason: Some("RBAC denied (nodes/proxy GET)".to_owned()),
+                        collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                        ..clustivo_types::KubeletNodeStats::default()
+                    };
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(fallback)));
+                    continue;
+                }
+                match self
+                    .pool
+                    .fetch_kubelet_node_stats(&cluster_id, &node_name)
+                    .await
+                {
+                    Ok(stats) => {
+                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(stats)));
+                    }
+                    Err(err) if err.kind == clustivo_types::ErrorKind::Forbidden => {
+                        rbac_denied = true;
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            node = %node_name,
+                            "kubelet stats/summary denied (403); falling back to ephemeral-storage"
+                        );
+                        let fallback = clustivo_types::KubeletNodeStats {
+                            cluster_id: cluster_id.clone(),
+                            node_name,
+                            stats_unavailable_reason: Some(
+                                "RBAC denied (nodes/proxy GET)".to_owned(),
+                            ),
+                            collected_at_epoch_ms: crate::real_helpers::current_epoch_ms(),
+                            ..clustivo_types::KubeletNodeStats::default()
+                        };
+                        drop(events.try_send(CoreEvent::KubeletNodeStatsReady(fallback)));
+                    }
+                    Err(err) => {
+                        tracing::debug!(
+                            cluster = %cluster_id,
+                            node = %node_name,
+                            kind = ?err.kind,
+                            "kubelet stats/summary unavailable during metrics poll"
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3487,6 +3664,9 @@ impl RealCoreBackend {
                 } else {
                     None
                 };
+                let provenance =
+                    clustivo_analysis::trace_gitops_provenance(&snap, &key, Some(&raw_json));
+                let prov_key = key.clone();
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
@@ -3495,6 +3675,14 @@ impl RealCoreBackend {
                             triage,
                             used_by,
                             raw_json,
+                        })
+                        .await,
+                );
+                drop(
+                    events
+                        .send(CoreEvent::GitOpsProvenanceReady {
+                            key: prov_key,
+                            chain: provenance,
                         })
                         .await,
                 );
@@ -4928,12 +5116,10 @@ impl RealCoreBackend {
                 tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
                     .await
                     .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
+                let state = self
+                    .updater
+                    .state_after_skip_change(&next_cfg.update_settings);
                 self.replace_in_memory_config(next_cfg);
-                let state = clustivo_types::UpdateState::UpToDate {
-                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    checked_at_epoch_ms: Some(current_epoch_ms()),
-                    from_cache: true,
-                };
                 let snapshot = self.updater.status_snapshot(state.clone());
                 drop(
                     events
@@ -4949,20 +5135,30 @@ impl RealCoreBackend {
             }
             CoreCommand::SetUpdateSettings { settings } => {
                 let mut next_cfg = self.config();
+                let prev_settings = next_cfg.update_settings.clone();
                 next_cfg.update_settings = settings;
                 let paths = self.paths.clone();
                 let cfg_save = next_cfg.clone();
                 tokio::task::spawn_blocking(move || save_config_atomic(&paths, &cfg_save))
                     .await
                     .map_err(|e| AppError::internal(format!("save_config task failed: {e}")))??;
-                let state = self.updater.cancel_active_update(&next_cfg.update_settings);
-                let snapshot = self.updater.status_snapshot(state);
+                let changed_state = self
+                    .updater
+                    .apply_settings_update(&prev_settings, &next_cfg.update_settings);
                 self.replace_in_memory_config(next_cfg);
-                drop(
-                    events
-                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
-                        .await,
-                );
+                if let Some(state) = changed_state {
+                    let snapshot = self.updater.status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                }
                 Ok(())
             }
 
@@ -5112,6 +5308,11 @@ impl RealCoreBackend {
             | CoreCommand::InspectVClusterLineage { .. }
             | CoreCommand::TestDesktopNotification { .. }) => {
                 self.execute_v020_command(other, events, cancel).await
+            }
+            other @ (CoreCommand::InspectCrossplane { .. }
+            | CoreCommand::CrossplaneMutateAnnotation { .. }
+            | CoreCommand::RunWhatIfSimulation(_)) => {
+                self.execute_xplane_whatif_command(other, events).await
             }
             other => self.execute_f20_f23_command(other, events, cancel).await,
         }
@@ -5393,6 +5594,16 @@ impl RealCoreBackend {
             CoreCommand::StopFalcoWebhookReceiver => {
                 Box::pin(async move { self.handle_stop_falco_webhook_receiver(&events).await })
             }
+            other @ (CoreCommand::StartOtlpReceiver { .. }
+            | CoreCommand::StopOtlpReceiver
+            | CoreCommand::ClearOtlpTraces
+            | CoreCommand::GetOtlpTracesReport
+            | CoreCommand::ExportOtlpTracesJson { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }) => {
+                self.execute_obs_net_command(other, events, cancel)
+            }
             CoreCommand::InspectFederation {
                 cluster_id,
                 namespace,
@@ -5489,6 +5700,20 @@ impl RealCoreBackend {
                     self.handle_flux_force_sync(&cmd_owned, &key_owned, &events)
                         .await
                 })
+            }
+            ref cmd_ref @ CoreCommand::FluxPullSource { ref key } => {
+                let cmd_owned = cmd_ref.clone();
+                let key_owned = key.clone();
+                Box::pin(async move {
+                    self.handle_flux_pull_source(&cmd_owned, &key_owned, &events)
+                        .await
+                })
+            }
+            CoreCommand::LoadFavorites => {
+                Box::pin(async move { self.handle_load_favorites(&events).await })
+            }
+            CoreCommand::ToggleFavorite(fav) => {
+                Box::pin(async move { self.handle_toggle_favorite(fav, &events).await })
             }
             CoreCommand::InspectExternalSecrets {
                 cluster_id,

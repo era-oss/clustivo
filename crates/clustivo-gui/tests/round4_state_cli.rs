@@ -769,6 +769,34 @@ fn gui15_count_for_kind_preserves_cluster_scoped_and_node_bar_sorting() {
     assert_eq!(rows_mem[0].record.key.name, "node-a");
     assert_eq!(rows_mem[1].record.key.name, "node-b");
 
+    // Sort descending by node_disk_bar puts higher disk utilization first (node-b 85% > node-a 40%)
+    let gib = 1024_u64 * 1024 * 1024;
+    gui.apply_core_event(CoreEvent::KubeletNodeStatsReady(
+        clustivo_types::KubeletNodeStats {
+            cluster_id: ClusterId::from("dev"),
+            node_name: "node-a".to_owned(),
+            fs_used_bytes: 40 * gib,
+            fs_capacity_bytes: 100 * gib,
+            fs_available_bytes: 60 * gib,
+            ..clustivo_types::KubeletNodeStats::default()
+        },
+    ));
+    gui.apply_core_event(CoreEvent::KubeletNodeStatsReady(
+        clustivo_types::KubeletNodeStats {
+            cluster_id: ClusterId::from("dev"),
+            node_name: "node-b".to_owned(),
+            fs_used_bytes: 85 * gib,
+            fs_capacity_bytes: 100 * gib,
+            fs_available_bytes: 15 * gib,
+            ..clustivo_types::KubeletNodeStats::default()
+        },
+    ));
+    gui.sort_column = "node_disk_bar".to_owned();
+    gui.sort_dir = TableSortDir::Descending;
+    let rows_disk = gui.filtered_resources(1_735_000_000_000);
+    assert_eq!(rows_disk[0].record.key.name, "node-b");
+    assert_eq!(rows_disk[1].record.key.name, "node-a");
+
     // Sort by "kind" in :all sweep mode
     gui.sweep_all.active = true;
     gui.sweep_all.result = Some(clustivo_types::SweepAllResult {
@@ -1986,8 +2014,8 @@ fn wave_c1_f19_f20_f23_views_k9s_aliases_events_and_break_glass() {
         YamlBlameReport,
     };
 
-    // 1. All 36 ActiveView variants round-trip via slug & have non-empty EN+VI labels
-    assert_eq!(ActiveView::ALL.len(), 38);
+    // 1. All 43 ActiveView variants round-trip via slug & have non-empty EN+VI labels
+    assert_eq!(ActiveView::ALL.len(), 43);
     for view in ActiveView::ALL {
         let slug = view.as_slug();
         assert_eq!(

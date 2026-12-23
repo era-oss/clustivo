@@ -202,6 +202,24 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
         dark: true,
     },
     PreviewSceneMeta {
+        id: "traces",
+        title: "Local OTLP Receiver & Trace Waterfall UI (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "dns_probe",
+        title: "Live DNS & Connectivity Prober Matrix (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "auth_health",
+        title: "Multi-Cluster Kubeconfig Auth Health & Expiry Hygiene (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
         id: "settings_full",
         title: "Tabbed Settings Workbench (Dark)",
         viewport: (1280.0, 800.0),
@@ -246,6 +264,18 @@ pub const PREVIEW_SCENES: &[PreviewSceneMeta] = &[
     PreviewSceneMeta {
         id: "error_logs",
         title: "Application Error & Diagnostic Logs (Broomie-Grade F-18)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "crossplane",
+        title: "Crossplane Composition / Claim / XR / Function DAG (Dark)",
+        viewport: (1280.0, 800.0),
+        dark: true,
+    },
+    PreviewSceneMeta {
+        id: "what_if",
+        title: "Pre-Flight What-If 6-Dimension Impact Card (Dark)",
         viewport: (1280.0, 800.0),
         dark: true,
     },
@@ -371,7 +401,7 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             },
             CoreCommand::FetchKubeletNodeStats {
                 cluster_id: prod.clone(),
-                node_name: "prod-node-1".to_owned(),
+                node_name: "ip-10-0-12-41.ec2.internal".to_owned(),
             },
             CoreCommand::RunUpgradeReadinessScan {
                 cluster_id: prod.clone(),
@@ -429,6 +459,21 @@ pub fn hydrate_gui_from_mock(backend: &MockCoreBackend) -> GuiState {
             },
             CoreCommand::ListConfigSnapshots {
                 cluster_id: prod.clone(),
+            },
+            CoreCommand::InspectCrossplane {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
+            CoreCommand::RunWhatIfSimulation(clustivo_core::default_what_if_preview_request(
+                prod.clone(),
+            )),
+            CoreCommand::GetOtlpTracesReport,
+            CoreCommand::RunDnsProbeStatic {
+                cluster_id: prod.clone(),
+                namespace: None,
+            },
+            CoreCommand::InspectAuthHealth {
+                kubeconfig_paths: Vec::new(),
             },
             CoreCommand::OpenTerminal {
                 session_id: TerminalSessionId::new(format!("local:{prod}")),
@@ -1047,6 +1092,25 @@ pub fn apply_scene_preset(state: &mut GuiState, scene_id: &str) {
             if let Some(first_id) = state.app_error_logs.first().map(|e| e.id) {
                 state.selected_app_error_id = Some(first_id);
             }
+        }
+        "crossplane" => {
+            state.active_view = ActiveView::Crossplane;
+            state.crossplane_sub_tab = crate::state::CrossplaneSubTab::Dag;
+            state.crossplane_selected_node_id =
+                Some("claim:payments/PostgreSQLInstance/orders-db".to_owned());
+        }
+        "what_if" => {
+            state.active_view = ActiveView::WhatIf;
+            state.what_if_ui.action_mode = crate::state::WhatIfActionMode::Apply;
+        }
+        "traces" => {
+            state.active_view = ActiveView::Traces;
+        }
+        "dns_probe" => {
+            state.active_view = ActiveView::DnsProbe;
+        }
+        "auth_health" => {
+            state.active_view = ActiveView::AuthHealth;
         }
         _ => {
             state.active_view = ActiveView::Workloads;

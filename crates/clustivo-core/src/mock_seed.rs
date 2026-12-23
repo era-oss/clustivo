@@ -608,6 +608,21 @@ fn make_node(
     if gpu > 0 {
         extras.insert("GPU".to_owned(), format!("nvidia.com/gpu: {gpu}"));
     }
+    let disk_cap_gib: u64 = if cpu_alloc >= 16_000 || gpu > 0 {
+        200
+    } else if mem_alloc <= 8 * GIB {
+        80
+    } else {
+        100
+    };
+    let disk_alloc_gib = (disk_cap_gib * 92) / 100;
+    let pod_cap: u32 = if cpu_alloc >= 16_000 {
+        58
+    } else if gpu > 0 {
+        24
+    } else {
+        29
+    };
     ResourceRecord {
         key: key_for(cid, ResourceKindRef::node(), None, name, uid),
         resource_version: "1001".to_owned(),
@@ -634,9 +649,24 @@ fn make_node(
             "kind": "Node",
             "metadata": { "name": name, "uid": uid },
             "status": {
+                "nodeInfo": {
+                    "kubeletVersion": "v1.31.6-eks",
+                    "osImage": "Bottlerocket OS 1.32.0",
+                    "containerRuntimeVersion": "containerd://1.7.25",
+                    "kernelVersion": "6.1.119-129.201.amzn2023.x86_64"
+                },
+                "capacity": {
+                    "cpu": format!("{cpu_alloc}m"),
+                    "memory": format!("{}Mi", mem_alloc / MIB),
+                    "ephemeral-storage": format!("{disk_cap_gib}Gi"),
+                    "pods": pod_cap.to_string(),
+                    "nvidia.com/gpu": gpu.to_string()
+                },
                 "allocatable": {
                     "cpu": format!("{cpu_alloc}m"),
                     "memory": format!("{}Mi", mem_alloc / MIB),
+                    "ephemeral-storage": format!("{disk_alloc_gib}Gi"),
+                    "pods": pod_cap.to_string(),
                     "nvidia.com/gpu": gpu.to_string()
                 }
             }
@@ -998,13 +1028,29 @@ fn build_prod_cluster(now: i64) -> MockClusterState {
     ];
 
     for (ns, name, uid, phase, health, ratio, derived) in dep_specs {
+        let mut dep_labels = labels(&[("app", name)]);
+        if name == "billing-worker" {
+            dep_labels.insert(
+                "kustomize.toolkit.fluxcd.io/name".to_owned(),
+                "apps".to_owned(),
+            );
+            dep_labels.insert(
+                "kustomize.toolkit.fluxcd.io/namespace".to_owned(),
+                "payments".to_owned(),
+            );
+        } else if name == "checkout-api" {
+            dep_labels.insert(
+                "argocd.argoproj.io/instance".to_owned(),
+                "checkout".to_owned(),
+            );
+        }
         push_rec(
             &mut r,
             ResourceRecord {
                 key: key_for(&cid, ResourceKindRef::deployment(), Some(ns), name, uid),
                 resource_version: "1800".to_owned(),
                 created_at_epoch_ms: now - 30 * DAY,
-                labels: labels(&[("app", name)]),
+                labels: dep_labels,
                 annotations: labels(&[("deployment.kubernetes.io/revision", "12")]),
                 status_phase: phase.to_owned(),
                 health,
@@ -5905,6 +5951,60 @@ fn seed_lens_2026_ecosystem(
         &[],
         ResourceCategory::Custom,
     );
+    let k_flux_report = kind(
+        "fluxcd.controlplane.io",
+        "v1",
+        "FluxReport",
+        "fluxreports",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_flux_resourceset = kind(
+        "fluxcd.controlplane.io",
+        "v1",
+        "ResourceSet",
+        "resourcesets",
+        true,
+        &["rset"],
+        ResourceCategory::Custom,
+    );
+    let k_flux_input_provider = kind(
+        "fluxcd.controlplane.io",
+        "v1",
+        "ResourceSetInputProvider",
+        "resourcesetinputproviders",
+        true,
+        &["rsip"],
+        ResourceCategory::Custom,
+    );
+    let k_flux_img_repo = kind(
+        "image.toolkit.fluxcd.io",
+        "v1",
+        "ImageRepository",
+        "imagerepositories",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_flux_img_policy = kind(
+        "image.toolkit.fluxcd.io",
+        "v1",
+        "ImagePolicy",
+        "imagepolicies",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
+    let k_flux_img_auto = kind(
+        "image.toolkit.fluxcd.io",
+        "v1",
+        "ImageUpdateAutomation",
+        "imageupdateautomations",
+        true,
+        &[],
+        ResourceCategory::Custom,
+    );
 
     let k_eso_es = kind(
         "external-secrets.io",
@@ -5978,9 +6078,39 @@ fn seed_lens_2026_ecosystem(
         &[],
         ResourceCategory::Custom,
     );
+    let k_xplane_xrd = kind(
+        "apiextensions.crossplane.io",
+        "v1",
+        "CompositeResourceDefinition",
+        "compositeresourcedefinitions",
+        false,
+        &["xrd"],
+        ResourceCategory::Custom,
+    );
+    let k_xplane_comp = kind(
+        "apiextensions.crossplane.io",
+        "v1",
+        "Composition",
+        "compositions",
+        false,
+        &["comp"],
+        ResourceCategory::Custom,
+    );
+    let k_xplane_fn = kind(
+        "pkg.crossplane.io",
+        "v1beta1",
+        "Function",
+        "functions",
+        false,
+        &[],
+        ResourceCategory::Custom,
+    );
 
     for k in [
         &k_keda_so,
+        &k_xplane_xrd,
+        &k_xplane_comp,
+        &k_xplane_fn,
         &k_argo_app,
         &k_argo_appset,
         &k_argo_proj,
@@ -5995,6 +6125,12 @@ fn seed_lens_2026_ecosystem(
         &k_flux_alert,
         &k_flux_provider,
         &k_flux_receiver,
+        &k_flux_report,
+        &k_flux_resourceset,
+        &k_flux_input_provider,
+        &k_flux_img_repo,
+        &k_flux_img_policy,
+        &k_flux_img_auto,
         &k_eso_es,
         &k_eso_ss,
         &k_eso_css,
@@ -6820,7 +6956,12 @@ fn seed_lens_2026_ecosystem(
             "metadata": { "name": "flux-system", "namespace": flux_ns, "uid": format!("{prefix}-flux-git") },
             "spec": { "url": "https://github.com/clustivo/fleet-gitops.git", "ref": { "branch": "main" }, "interval": "1m" },
             "status": {
-                "artifact": { "revision": "main@sha1:a1b2c3d4e5" },
+                "artifact": {
+                    "revision": "main@sha1:a1b2c3d4e5",
+                    "size": 3_879_731,
+                    "digest": "sha256:a1b2c3d4e5f60718293a",
+                    "lastUpdateTime": "2026-12-23T17:40:00Z"
+                },
                 "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded", "message": "stored artifact for revision main@sha1:a1b2c3d4e5" }]
             }
         }),
@@ -6839,7 +6980,12 @@ fn seed_lens_2026_ecosystem(
             "metadata": { "name": "bitnami", "namespace": flux_ns, "uid": format!("{prefix}-flux-helmrepo") },
             "spec": { "url": "https://charts.bitnami.com/bitnami", "interval": "10m" },
             "status": {
-                "artifact": { "revision": "sha256:99887766" },
+                "artifact": {
+                    "revision": "sha256:99887766",
+                    "size": 42_467_328,
+                    "digest": "sha256:99887766554433221100",
+                    "lastUpdateTime": "2026-12-23T17:35:00Z"
+                },
                 "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded" }]
             }
         }),
@@ -6858,19 +7004,32 @@ fn seed_lens_2026_ecosystem(
             "metadata": { "name": "infrastructure", "namespace": flux_ns, "uid": format!("{prefix}-flux-ks-infra") },
             "spec": {
                 "interval": "10m",
+                "timeout": "5m",
                 "path": "./infra",
+                "targetNamespace": "ingress-nginx",
+                "serviceAccountName": "kustomize-controller",
                 "sourceRef": { "kind": "GitRepository", "name": "flux-system" }
             },
             "status": {
                 "lastAppliedRevision": "main@sha1:a1b2c3d4e5",
-                "conditions": [{ "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Applied revision main@sha1:a1b2c3d4e5" }]
+                "lastAttemptedRevision": "main@sha1:a1b2c3d4e5",
+                "inventory": {
+                    "entries": [
+                        { "id": "ingress-nginx_ingress-nginx-controller_apps_Deployment", "v": "v1" },
+                        { "id": "default_web-frontend_apps_Deployment", "v": "v1" }
+                    ]
+                },
+                "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Applied revision main@sha1:a1b2c3d4e5", "lastTransitionTime": "2026-12-23T17:38:00Z" },
+                    { "type": "Healthy", "status": "True", "reason": "HealthCheckSucceeded", "message": "All 2 workloads are current", "lastTransitionTime": "2026-12-23T17:38:05Z" }
+                ]
             }
         }),
     );
     push_json_rec(
         r,
         cid,
-        k_flux_kustom,
+        k_flux_kustom.clone(),
         &format!("{prefix}-flux-ks-apps"),
         now - 10 * DAY,
         "Failed",
@@ -6881,13 +7040,60 @@ fn seed_lens_2026_ecosystem(
             "metadata": { "name": "apps", "namespace": app_ns, "uid": format!("{prefix}-flux-ks-apps") },
             "spec": {
                 "interval": "5m",
+                "timeout": "3m",
                 "path": "./apps",
+                "targetNamespace": app_ns,
+                "serviceAccountName": "apps-reconciler",
                 "dependsOn": [{ "name": "infrastructure", "namespace": flux_ns }],
                 "sourceRef": { "kind": "GitRepository", "name": "flux-system", "namespace": flux_ns }
             },
             "status": {
+                "lastAppliedRevision": "main@sha1:89ab01cd23",
                 "lastAttemptedRevision": "main@sha1:a1b2c3d4e5",
-                "conditions": [{ "type": "Ready", "status": "False", "reason": "ReconciliationFailed", "message": "Health check failed for Deployment/billing-worker" }]
+                "inventory": {
+                    "entries": [
+                        { "id": format!("{app_ns}_billing-worker_apps_Deployment"), "v": "v1" },
+                        { "id": format!("{app_ns}_checkout-api_apps_Deployment"), "v": "v1" }
+                    ]
+                },
+                "conditions": [
+                    { "type": "Ready", "status": "False", "reason": "HealthCheckFailed", "message": "Health check failed for Deployment/billing-worker", "lastTransitionTime": "2026-12-23T17:42:00Z" },
+                    { "type": "Healthy", "status": "False", "reason": "OOMKilled", "message": "Container billing-worker exited with code 137", "lastTransitionTime": "2026-12-23T17:42:00Z" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_kustom,
+        &format!("{prefix}-flux-ks-legacy"),
+        now - 12 * DAY,
+        "Suspended",
+        HealthLevel::Unknown,
+        json!({
+            "apiVersion": "kustomize.toolkit.fluxcd.io/v1",
+            "kind": "Kustomization",
+            "metadata": {
+                "name": "legacy-batch",
+                "namespace": app_ns,
+                "uid": format!("{prefix}-flux-ks-legacy"),
+                "annotations": {
+                    "clustivo.io/suspendedBy": "alice",
+                    "clustivo.io/suspendedAt": "2026-12-21T09:15:00Z"
+                }
+            },
+            "spec": {
+                "interval": "15m",
+                "path": "./legacy",
+                "suspend": true,
+                "sourceRef": { "kind": "GitRepository", "name": "flux-system", "namespace": flux_ns }
+            },
+            "status": {
+                "lastAppliedRevision": "main@sha1:77aa66bb55",
+                "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Paused for Q4 freeze" }
+                ]
             }
         }),
     );
@@ -6905,17 +7111,204 @@ fn seed_lens_2026_ecosystem(
             "metadata": { "name": "redis", "namespace": app_ns, "uid": format!("{prefix}-flux-hr-redis") },
             "spec": {
                 "interval": "5m",
+                "timeout": "5m",
+                "targetNamespace": app_ns,
                 "chart": {
                     "spec": {
                         "chart": "redis",
                         "version": "19.5.0",
                         "sourceRef": { "kind": "HelmRepository", "name": "bitnami", "namespace": flux_ns }
                     }
-                }
+                },
+                "values": {
+                    "architecture": "replication",
+                    "auth": { "enabled": true, "password": "super-secret-inline-password" },
+                    "replica": { "replicaCount": 3 }
+                },
+                "valuesFrom": [
+                    { "kind": "ConfigMap", "name": "redis-tuning", "valuesKey": "values.yaml" },
+                    { "kind": "Secret", "name": "redis-auth", "valuesKey": "auth.yaml", "optional": false }
+                ]
             },
             "status": {
                 "lastAppliedRevision": "19.5.0",
-                "conditions": [{ "type": "Ready", "status": "True", "reason": "InstallSucceeded" }]
+                "lastAttemptedRevision": "19.5.0",
+                "history": [
+                    {
+                        "version": 4,
+                        "chartName": "redis",
+                        "chartVersion": "19.5.0",
+                        "appVersion": "7.2.5",
+                        "configDigest": "sha256:44556677aabb",
+                        "status": "deployed",
+                        "firstDeployed": "2026-12-20T12:00:00Z",
+                        "lastDeployed": "2026-12-23T17:00:00Z"
+                    },
+                    {
+                        "version": 3,
+                        "chartName": "redis",
+                        "chartVersion": "19.4.1",
+                        "appVersion": "7.2.4",
+                        "configDigest": "sha256:11223344ccdd",
+                        "status": "superseded",
+                        "firstDeployed": "2026-12-01T08:30:00Z",
+                        "lastDeployed": "2026-12-01T08:30:00Z"
+                    }
+                ],
+                "conditions": [
+                    { "type": "Ready", "status": "True", "reason": "UpgradeSucceeded", "message": "Helm upgrade succeeded for release payments/redis.v4", "lastTransitionTime": "2026-12-23T17:00:12Z" },
+                    { "type": "Released", "status": "True", "reason": "UpgradeSucceeded", "message": "Release revision 4 deployed", "lastTransitionTime": "2026-12-23T17:00:12Z" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_report,
+        &format!("{prefix}-flux-report"),
+        now - HOUR,
+        "Installed",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "fluxcd.controlplane.io/v1",
+            "kind": "FluxReport",
+            "metadata": { "name": "flux", "namespace": flux_ns, "uid": format!("{prefix}-flux-report") },
+            "spec": {
+                "distribution": {
+                    "version": "v2.6.0",
+                    "status": "Installed",
+                    "managedBy": "flux-operator"
+                },
+                "sync": {
+                    "path": "clusters/prod-us-east",
+                    "source": "main@sha1:a1b2c3d4e5",
+                    "status": "Ready"
+                },
+                "components": [
+                    { "name": "source-controller", "ready": true, "image": "ghcr.io/fluxcd/source-controller:v1.5.0@sha256:aaa111" },
+                    { "name": "kustomize-controller", "ready": true, "image": "ghcr.io/fluxcd/kustomize-controller:v1.5.1@sha256:bbb222" },
+                    { "name": "helm-controller", "ready": true, "image": "ghcr.io/fluxcd/helm-controller:v1.2.0@sha256:ccc333" },
+                    { "name": "notification-controller", "ready": true, "image": "ghcr.io/fluxcd/notification-controller:v1.5.0@sha256:ddd444" },
+                    { "name": "image-automation-controller", "ready": true, "image": "ghcr.io/fluxcd/image-automation-controller:v0.40.0@sha256:eee555" }
+                ]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_resourceset,
+        &format!("{prefix}-flux-rset-tenants"),
+        now - 8 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "fluxcd.controlplane.io/v1",
+            "kind": "ResourceSet",
+            "metadata": { "name": "tenant-apps", "namespace": flux_ns, "uid": format!("{prefix}-flux-rset-tenants") },
+            "spec": {
+                "inputs": [
+                    { "tenant": "payments", "tier": "gold" },
+                    { "tenant": "search", "tier": "silver" },
+                    { "tenant": "analytics", "tier": "bronze" }
+                ],
+                "inputsFrom": [
+                    { "kind": "ResourceSetInputProvider", "name": "github-prs" }
+                ],
+                "schedule": [
+                    { "cron": "0 9 * * 1-4", "timeZone": "UTC", "window": "8h" }
+                ]
+            },
+            "status": {
+                "lastAppliedRevision": "sha256:rset001122",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Applied 3 tenant inputs" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_input_provider,
+        &format!("{prefix}-flux-rsip-prs"),
+        now - 8 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "fluxcd.controlplane.io/v1",
+            "kind": "ResourceSetInputProvider",
+            "metadata": { "name": "github-prs", "namespace": flux_ns, "uid": format!("{prefix}-flux-rsip-prs") },
+            "spec": {
+                "type": "GitHubPullRequest",
+                "url": "https://github.com/clustivo/fleet-gitops"
+            },
+            "status": {
+                "exportedInputs": [
+                    { "id": "pr-412" },
+                    { "id": "pr-419" }
+                ],
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "ReconciliationSucceeded", "message": "Exported 2 PR preview inputs" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_img_repo,
+        &format!("{prefix}-flux-img-repo"),
+        now - 10 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "image.toolkit.fluxcd.io/v1",
+            "kind": "ImageRepository",
+            "metadata": { "name": "billing-img", "namespace": flux_ns, "uid": format!("{prefix}-flux-img-repo") },
+            "spec": { "image": "ghcr.io/clustivo/billing-worker", "interval": "5m" },
+            "status": {
+                "lastScanResult": { "tagCount": 48, "scanTime": "2026-12-23T17:41:00Z" },
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded", "message": "successful scan: found 48 tags" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_img_policy,
+        &format!("{prefix}-flux-img-policy"),
+        now - 10 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "image.toolkit.fluxcd.io/v1",
+            "kind": "ImagePolicy",
+            "metadata": { "name": "billing-semver", "namespace": flux_ns, "uid": format!("{prefix}-flux-img-policy") },
+            "spec": { "imageRepositoryRef": { "name": "billing-img" }, "policy": { "semver": { "range": ">=4.0.0 <5.0.0" } } },
+            "status": {
+                "latestRef": { "name": "ghcr.io/clustivo/billing-worker", "tag": "v4.19.0" },
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded", "message": "Latest image tag resolved to v4.19.0" }]
+            }
+        }),
+    );
+    push_json_rec(
+        r,
+        cid,
+        k_flux_img_auto,
+        &format!("{prefix}-flux-img-auto"),
+        now - 10 * DAY,
+        "Ready",
+        HealthLevel::Healthy,
+        json!({
+            "apiVersion": "image.toolkit.fluxcd.io/v1",
+            "kind": "ImageUpdateAutomation",
+            "metadata": { "name": "fleet-auto", "namespace": flux_ns, "uid": format!("{prefix}-flux-img-auto") },
+            "spec": {
+                "sourceRef": { "kind": "GitRepository", "name": "flux-system" },
+                "git": { "checkout": { "ref": { "branch": "main" } }, "push": { "branch": "main" } }
+            },
+            "status": {
+                "lastPushCommit": "a1b2c3d4",
+                "lastPushTime": "2026-12-23T17:30:00Z",
+                "conditions": [{ "type": "Ready", "status": "True", "reason": "Succeeded", "message": "Committed image update billing-worker:v4.19.0" }]
             }
         }),
     );

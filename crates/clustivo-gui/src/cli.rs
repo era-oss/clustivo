@@ -14,8 +14,8 @@ use clustivo_core::daemon::{
     prepare_daemon_for_self_update_endpoint, resolve_daemon_endpoint,
 };
 use clustivo_core::{
-    CoreBackend, MockCoreBackend, PROD_CLUSTER_ID, RealCoreBackend, WebConsoleServer,
-    validate_web_server_config,
+    CoreBackend, MockCoreBackend, PROD_CLUSTER_ID, RealCoreBackend, StaticMcpDataSource,
+    WebConsoleServer, serve_mcp_stdio_sync, validate_web_server_config,
 };
 use clustivo_platform::updater::trampoline::{
     cleanup_stale_update_artifacts, confirm_post_update_boot, handoff_manifest_path,
@@ -85,6 +85,8 @@ pub struct CliArgs {
     pub web_tls_key: Option<PathBuf>,
     pub web_read_only: bool,
     pub web_allow_mutations: bool,
+    // Read-Only MCP JSON-RPC 2.0 stdio transport (`clustivo --mcp-stdio`)
+    pub mcp_stdio: bool,
 }
 
 impl CliArgs {
@@ -131,6 +133,7 @@ Options:\n\
       --web-tls-key <PATH>            PEM private key path for native TLS\n\
       --web-read-only                 Enforce read-only web console mode (default)\n\
       --web-allow-mutations           Allow explicit cluster mutations through web console\n\
+      --mcp-stdio                     Run read-only MCP JSON-RPC 2.0 server over stdio\n\
       --apply-staged-update           Run F-17 staged-update trampoline (requires --manifest)\n\
       --manifest <PATH>               Handoff manifest path for --apply-staged-update\n\
       --post-update-handoff           Extend single-instance lock retry window after update"
@@ -294,6 +297,7 @@ Options:\n\
                 }
                 "--web-read-only" => parsed.web_read_only = true,
                 "--web-allow-mutations" => parsed.web_allow_mutations = true,
+                "--mcp-stdio" => parsed.mcp_stdio = true,
                 other => {
                     return Err(format!("unknown argument `{other}`"));
                 }
@@ -1497,6 +1501,148 @@ pub async fn run_headless_sanitize_with_backend_timeout(
     Ok((score, findings))
 }
 
+/// Runs the Read-Only MCP JSON-RPC 2.0 server over `stdin`/`stdout` (`clustivo --mcp-stdio`).
+///
+/// Loads a read-only cluster snapshot from the target `--context` (or `--demo` mock cluster)
+/// and serves all 19+ read-only MCP analysis/inspection tools over newline-delimited JSON-RPC
+/// without opening any TCP listener or writing credentials to disk.
+pub fn run_mcp_stdio_foreground(cli: &CliArgs) -> Result<(), AppError> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| AppError::internal(format!("failed starting MCP stdio runtime: {e}")))?;
+
+    rt.block_on(async move {
+        let (backend, is_demo) = build_headless_backend(cli).await?;
+        let cluster_id =
+            resolve_target_cluster(backend.as_ref(), cli.context.as_deref(), is_demo).await?;
+        let ds = collect_mcp_stdio_data_source(backend.as_ref(), cluster_id).await?;
+        let mut mcp_cfg = backend.config().mcp_config;
+        mcp_cfg.enabled = true;
+        mcp_cfg.read_only = true;
+        let res = tokio::task::spawn_blocking(move || {
+            let stdin = std::io::stdin();
+            let stdout = std::io::stdout();
+            serve_mcp_stdio_sync(stdin.lock(), stdout.lock(), &ds, &mcp_cfg)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("MCP stdio worker failed: {e}")))?;
+        backend.shutdown().await;
+        res
+    })
+}
+
+async fn collect_mcp_stdio_data_source(
+    backend: &dyn CoreBackend,
+    cluster_id: ClusterId,
+) -> Result<StaticMcpDataSource, AppError> {
+    let (tx, mut rx) = mpsc::channel::<CoreEvent>(256);
+    let root_cancel = CancellationToken::new();
+    let active_watch_cancels: Arc<Mutex<HashMap<String, CancellationToken>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let watch_cancels_collector = Arc::clone(&active_watch_cancels);
+
+    let cid_clone = cluster_id.clone();
+    let collector = tokio::spawn(async move {
+        let mut snap = clustivo_types::ClusterSnapshot {
+            cluster_id: cid_clone,
+            read_only: true,
+            ..Default::default()
+        };
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                CoreEvent::ClusterStateChanged { version, .. } if version.is_some() => {
+                    snap.server_version = version;
+                }
+                CoreEvent::NamespacesUpdated { namespaces, .. } => {
+                    snap.namespaces = namespaces;
+                }
+                CoreEvent::ControlPlaneUpdated { health, .. } => {
+                    snap.control_plane = Some(health);
+                }
+                CoreEvent::ResourceBatch {
+                    kind,
+                    is_reset,
+                    upserts,
+                    ..
+                } => {
+                    let key = kind.canonical_key();
+                    let entry = snap.resources_by_kind.entry(key.clone()).or_default();
+                    if is_reset {
+                        entry.clear();
+                    }
+                    entry.extend(upserts);
+                    if is_reset
+                        && let Ok(map) = watch_cancels_collector.lock()
+                        && let Some(tok) = map.get(&key)
+                    {
+                        tok.cancel();
+                    }
+                }
+                _ => {}
+            }
+        }
+        snap
+    });
+
+    for cmd in [
+        CoreCommand::ConnectCluster {
+            cluster_id: cluster_id.clone(),
+        },
+        CoreCommand::ProbeControlPlane {
+            cluster_id: cluster_id.clone(),
+        },
+    ] {
+        if let Err(err) = backend.execute(cmd, tx.clone(), root_cancel.clone()).await {
+            drop(tx);
+            drop(collector.await);
+            return Err(err);
+        }
+    }
+
+    let watch_kinds = [
+        ResourceKindRef::node(),
+        ResourceKindRef::pod(),
+        ResourceKindRef::deployment(),
+        ResourceKindRef::replica_set(),
+        ResourceKindRef::service(),
+        ResourceKindRef::event(),
+        ResourceKindRef::config_map(),
+    ];
+    for kind in watch_kinds {
+        let canonical = kind.canonical_key();
+        let kind_cancel = root_cancel.child_token();
+        if let Ok(mut map) = active_watch_cancels.lock() {
+            map.insert(canonical.clone(), kind_cancel.clone());
+        }
+        let cmd = CoreCommand::WatchResourceKind {
+            cluster_ids: vec![cluster_id.clone()],
+            kind,
+            namespace: None,
+        };
+        let timed = tokio::time::timeout(
+            SNAPSHOT_KIND_TIMEOUT,
+            backend.execute(cmd, tx.clone(), kind_cancel.clone()),
+        )
+        .await;
+        if let Ok(mut map) = active_watch_cancels.lock() {
+            map.remove(&canonical);
+        }
+        if timed.is_err() {
+            kind_cancel.cancel();
+        }
+    }
+
+    drop(tx);
+    let snap = collector
+        .await
+        .map_err(|e| AppError::internal(format!("mcp-stdio collector task failed: {e}")))?;
+
+    let mut ds = StaticMcpDataSource::default();
+    ds.snapshots.insert(cluster_id, snap);
+    Ok(ds)
+}
+
 /// Top-level synchronous entrypoint executing headless `--diff`, `--snapshot`, and `--sanitize`
 /// flags and returning a process exit code (`0` on success, `1` on error).
 pub fn execute_headless_cli(cli: &CliArgs) -> Result<String, AppError> {
@@ -1931,5 +2077,46 @@ mod tests {
             .expect_err("explicit missing kubeconfig must fail closed");
         assert_eq!(kc_err.kind, ErrorKind::NotFound);
         assert!(kc_err.message.contains("--demo"));
+    }
+
+    #[tokio::test]
+    async fn cli_parses_mcp_stdio_and_collects_demo_snapshot_for_stdio_roundtrip() {
+        let cli = CliArgs::parse_from(["--mcp-stdio", "--demo"]).expect("parse --mcp-stdio --demo");
+        assert!(cli.mcp_stdio);
+        assert!(cli.demo);
+        assert!(CliArgs::usage().contains("--mcp-stdio"));
+
+        let backend = MockCoreBackend::new();
+        let cid = ClusterId::from(PROD_CLUSTER_ID);
+        let ds = collect_mcp_stdio_data_source(&backend, cid)
+            .await
+            .expect("collect demo snapshot");
+        let (client_in, server_in) = tokio::io::duplex(16 * 1024);
+        let (server_out, client_out) = tokio::io::duplex(16 * 1024);
+        let mut cfg = backend.config().mcp_config;
+        cfg.enabled = true;
+        cfg.read_only = true;
+        let srv = tokio::spawn(async move {
+            clustivo_core::serve_mcp_stdio(
+                tokio::io::BufReader::new(server_in),
+                server_out,
+                Arc::new(ds),
+                cfg,
+            )
+            .await
+        });
+
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let mut w = client_in;
+        let mut r = tokio::io::BufReader::new(client_out);
+        w.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}\n")
+            .await
+            .unwrap();
+        drop(w);
+        let mut resp = String::new();
+        r.read_line(&mut resp).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(resp.trim()).unwrap();
+        assert!(parsed["result"]["tools"].as_array().unwrap().len() >= 19);
+        srv.await.unwrap().unwrap();
     }
 }

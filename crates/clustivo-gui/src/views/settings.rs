@@ -1,8 +1,6 @@
 //! Tabbed Settings Workbench (`F-01.9`, `F-01.10`, `F-02.4`, `F-07.4`, `F-10.4`, `F-14.2`,
 //! `F-15.1`, `F-15.3`, `F-15.4`, `F-16.4`, `F-17.6`).
 
-use std::sync::{Mutex, OnceLock};
-
 use clustivo_i18n::{format_age, tr, tr_fmt};
 use clustivo_types::{
     AiProviderKind, CloudProviderKind, ClusterWorkspaceDef, DiagnosticExportFormat, Language,
@@ -18,24 +16,6 @@ use crate::state::{ActiveView, GuiAction, SettingsSubTab};
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, h_divider, kv_row, status_pill, view_header,
 };
-
-fn alias_scope_cluster_store() -> &'static Mutex<bool> {
-    static STORE: OnceLock<Mutex<bool>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(false))
-}
-
-fn is_alias_scope_cluster() -> bool {
-    alias_scope_cluster_store()
-        .lock()
-        .map(|g| *g)
-        .unwrap_or(false)
-}
-
-fn set_alias_scope_cluster(per_cluster: bool) {
-    if let Ok(mut guard) = alias_scope_cluster_store().lock() {
-        *guard = per_cluster;
-    }
-}
 
 /// Allocates the next unused local SOCKS5 port (`>= 1080`) across existing SSH bastion
 /// [`NetworkProfile`] entries so simultaneous SSH bastions never collide on port `1080` (`BUG-P1-03`).
@@ -2767,7 +2747,8 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .active_cluster
         .as_ref()
         .map(|c| gui.cluster_display_name(c));
-    let per_cluster_scope = is_alias_scope_cluster() && active_cluster_key.is_some();
+    let per_cluster_scope =
+        gui.view_states.settings.alias_scope_per_cluster && active_cluster_key.is_some();
     let active_cid_for_add = active_cluster_key.clone();
     let mut aliases_card = card_shell(theme)
         .key("settings-aliases-card")
@@ -2855,7 +2836,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     })
                     .control_size(ControlSize::Small)
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        set_alias_scope_cluster(false);
+                        s.gui_mut().view_states.settings.alias_scope_per_cluster = false;
                         s.gui_mut().bump_revision();
                     })
                     .build(k)
@@ -2874,7 +2855,7 @@ fn render_keymaps<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                     .control_size(ControlSize::Small)
                     .disabled(active_cluster_key.is_none())
                     .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                        set_alias_scope_cluster(true);
+                        s.gui_mut().view_states.settings.alias_scope_per_cluster = true;
                         s.gui_mut().bump_revision();
                     })
                     .build(k)
@@ -3323,6 +3304,7 @@ fn render_ecosystem<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                             );
                         })
                         .build(k)
+                        .key("settings-ai-enable-switch")
                         .label("Enable Opt-In AI Agent"),
                 ),
         )
@@ -4016,7 +3998,7 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             status_pill(tr(lang, "update.error_title"), theme.k8s.failed, theme),
             tr(lang, "update.not_checked").to_owned(),
         ),
-        UpdateState::ExternallyManaged { origin, .. } => (
+        UpdateState::ExternallyManaged { origin, release } => (
             status_pill(
                 &tr_fmt(
                     lang,
@@ -4031,7 +4013,10 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 theme.k8s.pending,
                 theme,
             ),
-            "—".to_owned(),
+            release
+                .as_ref()
+                .map(|r| format!("v{}", r.latest_version))
+                .unwrap_or_else(|| "—".to_owned()),
         ),
         _ => (
             status_pill(tr(lang, "update.not_checked"), theme.k8s.neutral, theme),
@@ -4098,6 +4083,58 @@ fn render_updates<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                         })
                         .build(k)
                         .key("settings-update-retry-btn"),
+                ),
+        );
+    }
+
+    if let UpdateState::ExternallyManaged { origin, release } = &gui.update_state
+        && let Some(cmd_text) = origin.guided_upgrade_command()
+    {
+        let release_url = release
+            .as_ref()
+            .map(|r| r.release_url.clone())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "https://github.com/era-oss/clustivo/releases".to_owned());
+        card = card.child(
+            row()
+                .key("settings-update-external-cmd-row")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .padding(8.0)
+                .radius(6.0)
+                .fill(k.c.bg_deep)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    text(cmd_text)
+                        .font(theme.ty_mono_code)
+                        .color(k.c.text_accent)
+                        .selectable(true)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(140.0),
+                )
+                .child(
+                    Button::new(tr(lang, "update.copy_command_btn"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::CopyExternalUpgradeCommand);
+                        })
+                        .build(k)
+                        .key("settings-update-copy-cmd-btn"),
+                )
+                .child(
+                    Button::new(tr(lang, "update.open_release_btn"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::OpenExternalUrl(release_url.clone()));
+                        })
+                        .build(k),
                 ),
         );
     }

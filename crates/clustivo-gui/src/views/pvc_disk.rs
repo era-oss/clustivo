@@ -8,10 +8,12 @@ use clustivo_types::{Language, MetricsSourceKind, PvcDiskUsageRow};
 use rune::{El, ScrollSpec, Tx, col, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, ControlSize, Progress, ScrollBar};
 
+use crate::correlation::{resolve_node_key, resolve_pod_key};
 use crate::host::GuiHost;
 use crate::state::{ConfirmActionKind, GuiAction, InspectorTab};
 use crate::views::{
-    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
+    ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, resource_jump_chip, status_pill,
+    view_header,
 };
 
 fn format_bytes(bytes: u64) -> String {
@@ -281,6 +283,69 @@ fn render_pvc_row<S: GuiHost>(
         meta_bar = meta_bar.child(chip_pill(&format!("VAC: {vac}"), theme));
     }
 
+    let mut mounted_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .flex_wrap()
+        .shrink()
+        .center_y();
+    if let Some(pod_name) = &item.pod_name {
+        let pod_key = resolve_pod_key(
+            ctx.gui,
+            &item.pvc_key.cluster_id,
+            item.pvc_key.namespace.as_deref(),
+            pod_name,
+        );
+        let pod_key_logs = pod_key.clone();
+        mounted_row = mounted_row
+            .child(resource_jump_chip(
+                &format!("Pod: {pod_name}"),
+                pod_key.clone(),
+                InspectorTab::Overview,
+                format!("pvc-disk-pod-inspect-{idx}"),
+                ctx,
+            ))
+            .child(resource_jump_chip(
+                "Files",
+                pod_key,
+                InspectorTab::Files,
+                format!("pvc-disk-pod-files-{idx}"),
+                ctx,
+            ))
+            .child(
+                Button::new("Logs")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: pod_key_logs.clone(),
+                                previous: false,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key(format!("pvc-disk-pod-logs-{idx}")),
+            );
+    } else {
+        mounted_row = mounted_row.child(chip_pill("Pod: —", theme));
+    }
+    if let Some(node_name) = &item.node_name {
+        let node_key = resolve_node_key(ctx.gui, &item.pvc_key.cluster_id, node_name);
+        mounted_row = mounted_row.child(resource_jump_chip(
+            &format!("Node: {node_name}"),
+            node_key,
+            InspectorTab::Overview,
+            format!("pvc-disk-node-inspect-{idx}"),
+            ctx,
+        ));
+    } else {
+        mounted_row = mounted_row.child(chip_pill("Node: —", theme));
+    }
+
     let mut card = card_shell(theme)
         .key(format!("pvc-disk-row-{idx}"))
         .child(
@@ -295,7 +360,7 @@ fn render_pvc_row<S: GuiHost>(
                     col()
                         .grow(1.0)
                         .min_w(160.0)
-                        .gap(2.0)
+                        .gap(4.0)
                         .child(
                             text(format!("{ns_label}/{}", item.pvc_key.name))
                                 .font(k.ty.small_medium)
@@ -304,18 +369,7 @@ fn render_pvc_row<S: GuiHost>(
                                 .shrink()
                                 .min_w(0.0),
                         )
-                        .child(
-                            text(format!(
-                                "Pod: {} • Node: {}",
-                                item.pod_name.as_deref().unwrap_or("—"),
-                                item.node_name.as_deref().unwrap_or("—")
-                            ))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_muted)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                        ),
+                        .child(mounted_row),
                 )
                 .child(spacer())
                 .child(

@@ -14,7 +14,7 @@ use clustivo_platform::{
 use clustivo_types::{
     AppConfig, AppErrorLogEntry, AppErrorLogFilter, AppErrorLogOrigin, AppErrorSessionFilter,
     AppErrorSeverity, AppErrorSource, ClusterId, CoreCommand, CoreEvent, DiagnosticBreadcrumb,
-    DiagnosticBreadcrumbKind, DiagnosticExportFormat, ErrorKind,
+    DiagnosticBreadcrumbKind, DiagnosticExportFormat, ErrorKind, ResourceKindRef,
 };
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -485,4 +485,60 @@ async fn mock_backend_seeds_four_entries_and_supports_filter_export_clear_and_no
         })
         .unwrap();
     assert_eq!(deleted, 4);
+}
+
+#[tokio::test]
+async fn real_backend_unwatch_disconnected_cluster_is_clean_and_ai_config_persists_live() {
+    let tmp = tempfile::tempdir().unwrap();
+    let paths = StandardPaths::for_home(tmp.path().to_path_buf());
+    paths.ensure_private_dirs().unwrap();
+    let backend =
+        RealCoreBackend::new_with_paths(paths.clone(), Arc::new(MockKeychainBackend::new()))
+            .unwrap();
+    let (tx, mut rx) = mpsc::channel(32);
+
+    // 1. UnwatchResourceKind on never-connected clusters must succeed with ZERO error logs.
+    for id in ["fspa-uat-v2", "getx-dev", "arn-aws-eks", "cvx-dev-fke"] {
+        backend
+            .execute(
+                CoreCommand::UnwatchResourceKind {
+                    cluster_id: ClusterId::from(id),
+                    kind: ResourceKindRef::pod(),
+                },
+                tx.clone(),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("UnwatchResourceKind on unconnected cluster must be a clean no-op");
+    }
+    let events = drain_events(&mut rx);
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, CoreEvent::AppErrorLogRecorded(_))),
+        "unwatching unconnected clusters must not record any AppErrorLogRecorded entry"
+    );
+
+    // 2. Enabling ai_config.enabled via SaveConfig immediately updates live backend config
+    //    AND persists to config.toml across reloads.
+    assert!(!backend.config().ai_config.enabled);
+    let mut next_cfg = backend.config();
+    next_cfg.ai_config.enabled = true;
+    backend
+        .execute(
+            CoreCommand::SaveConfig(next_cfg),
+            tx.clone(),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("SaveConfig with ai_config.enabled=true");
+    assert!(
+        backend.config().ai_config.enabled,
+        "live backend config must reflect ai_config.enabled=true immediately"
+    );
+    let reloaded = clustivo_platform::load_config_or_default(&paths).unwrap();
+    assert!(
+        reloaded.ai_config.enabled,
+        "config.toml must persist ai_config.enabled=true"
+    );
 }

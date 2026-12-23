@@ -15,11 +15,14 @@ use clustivo_types::{
 use rune::{
     Color, El, LineCap, Path, ScrollSpec, Shape, Tx, canvas_with, col, el, row, spacer, text,
 };
-use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors};
+use rune_kit::{Button, ButtonVariant, ControlSize, ScrollBar, StateColors, TextInput};
 
 use crate::host::GuiHost;
-use crate::state::{ActiveView, ArgoCdSubTab, ConfirmActionKind, GuiAction, InspectorTab};
+use crate::state::{
+    ActiveView, ArgoCdSubTab, ConfirmActionKind, FluxStatusFilter, GuiAction, InspectorTab,
+};
 use crate::theme::ClustivoTheme;
+use crate::views::flux_dag::flux_item_matches_search_and_status;
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, kv_row, status_pill, view_header,
 };
@@ -363,6 +366,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         gui.argocd_sub_tab
     };
 
+    let fav_count = report
+        .apps
+        .iter()
+        .filter(|app| gui.is_favorite(&argo_app_object_key(ctx, app)))
+        .count();
+
     let mut tab_bar = row()
         .key("argo-subtab-bar")
         .w_full()
@@ -377,6 +386,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
             None,
             active_tab == ArgoCdSubTab::Dashboard,
             ArgoCdSubTab::Dashboard,
+            ctx,
+        ))
+        .child(tab_button(
+            "argo-tab-favorites",
+            tr(lang, "argo.tab_favorites"),
+            Some(fav_count),
+            active_tab == ArgoCdSubTab::Favorites,
+            ArgoCdSubTab::Favorites,
             ctx,
         ))
         .child(tab_button(
@@ -429,6 +446,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
     let read_only = gui.is_read_only(gui.active_cluster.as_ref());
     let body = match active_tab {
         ArgoCdSubTab::Dashboard => render_dashboard(report, read_only, ctx),
+        ArgoCdSubTab::Favorites => render_argo_favorites(report, read_only, ctx),
         ArgoCdSubTab::Applications => render_applications(report, read_only, ctx),
         ArgoCdSubTab::AppSets => render_app_sets(report, ctx),
         ArgoCdSubTab::Projects => render_projects(report, ctx),
@@ -881,6 +899,55 @@ fn render_dashboard<S: GuiHost>(
     body.child(triage_card)
 }
 
+fn render_argo_favorites<S: GuiHost>(
+    report: &ArgoCdDashboardReport,
+    read_only: bool,
+    ctx: &ViewRenderCtx<'_, S>,
+) -> El {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let favs: Vec<&GitOpsAppSummary> = report
+        .apps
+        .iter()
+        .filter(|app| ctx.gui.is_favorite(&argo_app_object_key(ctx, app)))
+        .collect();
+    if favs.is_empty() {
+        return empty_state(
+            "★ Argo CD Watchlist Empty",
+            "Click ☆ on any Argo CD Application to pin it to your persistent local Watchlist.",
+            theme,
+        );
+    }
+    let mut list = card_shell(theme)
+        .key("argo-favorites-table")
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text("★ Favorite Argo CD Applications")
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(chip_pill(&favs.len().to_string(), theme)),
+        );
+    for (idx, app) in favs.iter().enumerate() {
+        if idx > 0 {
+            list = list.child(h_divider(k.c.border_weak));
+        }
+        list = list.child(render_app_row("argo-fav", idx, app, read_only, ctx));
+    }
+    list
+}
+
 fn render_applications<S: GuiHost>(
     report: &ArgoCdDashboardReport,
     read_only: bool,
@@ -888,12 +955,79 @@ fn render_applications<S: GuiHost>(
 ) -> El {
     let theme = ctx.theme;
     let k = &theme.kit;
+    let dispatch = ctx.dispatch;
 
     if report.apps.is_empty() {
         return empty_state(
             "No Applications",
             "No argoproj.io/v1alpha1 Application objects found in the selected scope.",
             theme,
+        );
+    }
+
+    let filtered: Vec<&GitOpsAppSummary> = report
+        .apps
+        .iter()
+        .filter(|app| {
+            let key = argo_app_object_key(ctx, app);
+            let health = match app.health_status.to_ascii_lowercase().as_str() {
+                "healthy" => HealthLevel::Healthy,
+                "degraded" | "missing" | "failed" | "error" => HealthLevel::Error,
+                "progressing" | "suspended" => HealthLevel::Pending,
+                _ => HealthLevel::Unknown,
+            };
+            let status_str = format!("{} {}", app.sync_status, app.health_status);
+            flux_item_matches_search_and_status(
+                &app.name,
+                &app.namespace,
+                &app.revision,
+                app.message.as_deref(),
+                &status_str,
+                health,
+                app.suspended,
+                ctx.gui.is_favorite(&key),
+                &ctx.gui.argo_search_query,
+                ctx.gui.argo_status_filter,
+            )
+        })
+        .collect();
+
+    let search_input = TextInput::new(&ctx.gui.widgets.argo_search_edit)
+        .placeholder("Search Argo CD apps (use !term to exclude)...")
+        .label("Filter Argo CD applications")
+        .on_edit(|s: &mut S| &mut s.gui_mut().widgets.argo_search_edit)
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            let val = s.gui().widgets.argo_search_edit.text.clone();
+            dispatch(s, tx, GuiAction::SetArgoSearchQuery(val));
+        })
+        .build(k)
+        .key("argo-search-input")
+        .grow(1.0)
+        .min_w(180.0);
+
+    let mut chips_row = row().gap(4.0).flex_wrap().shrink().min_w(0.0).center_y();
+    for (f, lbl) in [
+        (FluxStatusFilter::All, "All"),
+        (FluxStatusFilter::Failing, "OutOfSync / Degraded"),
+        (FluxStatusFilter::Reconciling, "Progressing"),
+        (FluxStatusFilter::Suspended, "Suspended"),
+        (FluxStatusFilter::Ready, "Synced"),
+        (FluxStatusFilter::Favorites, "★ Favorites"),
+    ] {
+        let active = ctx.gui.argo_status_filter == f;
+        chips_row = chips_row.child(
+            Button::new(lbl)
+                .variant(if active {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Outline
+                })
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::SetArgoStatusFilter(f));
+                })
+                .build(k)
+                .key(format!("argo-filter-{lbl}")),
         );
     }
 
@@ -916,10 +1050,36 @@ fn render_applications<S: GuiHost>(
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(chip_pill(&report.apps.len().to_string(), theme)),
+                .child(chip_pill(
+                    &format!("{}/{}", filtered.len(), report.apps.len()),
+                    theme,
+                )),
+        )
+        .child(
+            row()
+                .key("argo-filter-bar")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(search_input)
+                .child(chips_row),
         );
 
-    for (idx, app) in report.apps.iter().enumerate() {
+    if filtered.is_empty() {
+        return list.child(
+            text("No Argo CD Applications match the current search or status filter.")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
+        );
+    }
+
+    for (idx, app) in filtered.iter().enumerate() {
         if idx > 0 {
             list = list.child(h_divider(k.c.border_weak));
         }
@@ -950,6 +1110,8 @@ fn render_app_row<S: GuiHost>(
     let key_refresh = key.clone();
     let key_hard_refresh = key.clone();
     let key_terminate = key.clone();
+    let key_fav = key.clone();
+    let is_fav = ctx.gui.is_favorite(&key);
     let key_inspect = key;
 
     let mut header = row()
@@ -959,6 +1121,25 @@ fn render_app_row<S: GuiHost>(
         .flex_wrap()
         .shrink()
         .center_y()
+        .child(
+            Button::new(if is_fav { "★" } else { "☆" })
+                .variant(if is_fav {
+                    ButtonVariant::Submit
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .help(if is_fav {
+                    "Remove from ★ Favorites watchlist"
+                } else {
+                    "Add to ★ Favorites watchlist"
+                })
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleFavoriteResource(key_fav.clone()));
+                })
+                .build(k)
+                .key(format!("{key_scope}-star")),
+        )
         .child(
             text(format!("{}/{}", app.namespace, app.name))
                 .font(k.ty.small_medium)

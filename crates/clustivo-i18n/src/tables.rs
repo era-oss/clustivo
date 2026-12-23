@@ -173,8 +173,10 @@ define_i18n_catalog! {
     ColNamespace => ("col.namespace", "Namespace", "Namespace"),
     ColCluster => ("col.cluster", "Cluster", "Cụm"),
     ColStatus => ("col.status", "Status", "Trạng thái"),
+    ColContainers => ("col.containers", "Containers", "Container"),
     ColReady => ("col.ready", "Ready", "Sẵn sàng"),
     ColRestarts => ("col.restarts", "Restarts", "Khởi động lại"),
+    ColControlledBy => ("col.controlled_by", "Controlled By", "Quản lý bởi"),
     ColNode => ("col.node", "Node", "Node"),
     ColIp => ("col.ip", "IP", "IP"),
     ColCpu => ("col.cpu", "CPU", "CPU"),
@@ -546,6 +548,20 @@ define_i18n_catalog! {
         "Proposed Diff (Secrets Redacted)",
         "Bản So Sánh Đề Xuất (Đã Che Bí Mật)"
     ),
+    AiAskInTerminal => ("ai.ask_in_terminal", "+ Ask AI", "+ Hỏi AI"),
+    AiOpenTerminalTab => (
+        "ai.open_terminal_tab",
+        "Open in Terminal Tab",
+        "Mở trong Tab Terminal"
+    ),
+    AiReadOnlyProxyBadge => (
+        "ai.ro_proxy_badge",
+        "Read-Only K8s Proxy",
+        "Proxy K8s Chỉ Đọc"
+    ),
+    AiAnalyzeLogs => ("ai.analyze_logs", "Ask AI", "Hỏi AI"),
+    AiExplainError => ("ai.explain_error", "Explain with AI", "Giải Thích Bằng AI"),
+    AiDiagnoseSelected => ("ai.diagnose_selected", "Ask AI", "Hỏi AI"),
 
     McpTitle => ("mcp.title", "Local Read-Only MCP Server", "Máy Chủ MCP Chỉ Đọc Cục Bộ"),
     McpStart => ("mcp.start", "Start MCP Server", "Khởi Động MCP"),
@@ -2266,6 +2282,22 @@ define_i18n_catalog! {
         "Cảnh Báo & Lỗi"
     ),
     OverviewEventsAll => ("overview.events_all", "All Events", "Tất Cả Sự Kiện"),
+    OverviewCoresUnit => ("overview.cores_unit", "cores", "lõi"),
+    OverviewUsageNaReqAlloc => (
+        "overview.usage_na_req_alloc",
+        "Usage N/A (Req/Alloc)",
+        "Chưa Có Mức Dùng (YC/Cấp Phát)"
+    ),
+    OverviewPodsActiveRatio => (
+        "overview.pods_active_ratio",
+        "{active} / {cap} active",
+        "{active} / {cap} đang hoạt động"
+    ),
+    OverviewPodsFreeSlots => (
+        "overview.pods_free_slots",
+        "{count} free slots",
+        "{count} chỗ trống"
+    ),
 
     // Wave 1B: Dock / Logs Modal / Updater
     DockPopoutLogs => ("dock.popout_logs", "Pop Out Modal", "Mở Cửa Sổ Lớn"),
@@ -2521,20 +2553,38 @@ define_i18n_catalog! {
 
     // Flux CD
     FluxTabDashboard => ("flux.tab_dashboard", "Dashboard", "Tổng quan"),
+    FluxTabFavorites => ("flux.tab_favorites", "★ Favorites", "★ Yêu thích"),
     FluxTabHelmReleases => ("flux.tab_helm_releases", "Helm Releases", "Helm Releases"),
     FluxTabKustomizations => ("flux.tab_kustomizations", "Kustomizations", "Kustomizations"),
+    FluxTabResourceSets => ("flux.tab_resource_sets", "ResourceSets", "ResourceSets"),
+    FluxTabImageAuto => ("flux.tab_image_auto", "Image Auto", "Ảnh tự động"),
     FluxTabNotifications => ("flux.tab_notifications", "Notifications", "Thông báo"),
     FluxTabSources => ("flux.tab_sources", "Sources", "Nguồn (Sources)"),
+    FluxTabGraph => ("flux.tab_graph", "Graph", "Đồ thị DAG"),
     FluxLineageTitle => (
         "flux.lineage_title",
         "Source → Reconciler Lineage",
         "Luồng Nguồn → Bộ Đồng Bộ"
     ),
     FluxActionReconcile => ("flux.action_reconcile", "Reconcile", "Đồng bộ lại"),
+    FluxActionPullSource => ("flux.action_pull_source", "Pull Source", "Kéo nguồn"),
     FluxActionForceSync => ("flux.action_force_sync", "Force-Sync", "Ép đồng bộ kèm nguồn"),
     FluxActionSuspend => ("flux.action_suspend", "Suspend", "Tạm dừng"),
     FluxActionResume => ("flux.action_resume", "Resume", "Tiếp tục"),
     FluxOpenDecodedHelm => ("flux.open_decoded_helm", "Open Helm Release", "Mở Helm Release"),
+    FluxControllersTitle => ("flux.controllers_title", "Flux Controllers", "Flux Controllers"),
+    FluxInventoryTitle => ("flux.inventory_title", "Managed Inventory", "Tài nguyên quản lý"),
+    FluxDeepDiveTitle => (
+        "flux.deep_dive_title",
+        "Conditions, History & Values",
+        "Điều kiện, Lịch sử & Values"
+    ),
+    GitOpsProvenanceTitle => (
+        "gitops.provenance_title",
+        "GitOps Provenance",
+        "Nguồn gốc GitOps"
+    ),
+    ArgoTabFavorites => ("argo.tab_favorites", "★ Favorites", "★ Yêu thích"),
     FluxNotInstalledTitle => (
         "flux.not_installed_title",
         "Flux CD is not installed on this cluster",
@@ -2650,6 +2700,11 @@ define_i18n_catalog! {
     ),
     NotifyTest => ("notify.test", "Send Test Alert", "Gửi thông báo thử"),
     SidebarPinnedTitle => ("sidebar.pinned_section", "PINNED", "ĐÃ GHIM"),
+    SidebarAddonsSection => (
+        "sidebar.addons_section",
+        "Add-ons & Ecosystem",
+        "Tiện Ích & Hệ Sinh Thái"
+    ),
     InspectorOverflowMenu => ("inspector.more_actions", "More", "Thêm"),
     InspectorTearOut => ("inspector.tear_out", "Pop out window", "Tách cửa sổ riêng"),
     LogsClearBuffer => ("logs.clear_buffer", "Clear", "Xoá log"),
@@ -2775,6 +2830,126 @@ define_i18n_catalog! {
         "actions.danger_note",
         "Protected by SafetyGuard: blocked in Read-Only mode; Production requires typing the resource name.",
         "Được bảo vệ bởi SafetyGuard: bị khoá ở chế độ Chỉ-đọc; Production bắt buộc nhập tên tài nguyên."
+    ),
+
+    // v0.3.0 Crossplane Composition DAG (:crossplane) & Pre-Flight What-If Impact Card (:what-if)
+    NavCrossplane => ("nav.crossplane", "Crossplane DAG", "Crossplane DAG"),
+    NavWhatIf => ("nav.what_if", "What-If Impact", "Mô Phỏng Tác Động"),
+    CrossplaneSubtitle => (
+        "crossplane.subtitle",
+        "Claim -> XR -> Composition -> Pipeline Functions -> Managed Resource DAG",
+        "DAG Claim -> XR -> Composition -> Pipeline Function -> Managed Resource"
+    ),
+    CrossplaneTabDag => ("crossplane.tab_dag", "DAG Canvas", "Sơ Đồ DAG"),
+    CrossplaneTabPipeline => ("crossplane.tab_pipeline", "Pipelines & Packages", "Pipeline & Gói"),
+    CrossplaneTabXrds => ("crossplane.tab_xrds", "XRDs & Compositions", "XRD & Composition"),
+    CrossplaneNotInstalledTitle => (
+        "crossplane.not_installed_title",
+        "Crossplane CRDs not detected on this cluster",
+        "Không phát hiện CRD Crossplane trên cụm này"
+    ),
+    CrossplaneNotInstalledBody => (
+        "crossplane.not_installed_body",
+        "Install Crossplane (apiextensions.crossplane.io / pkg.crossplane.io) to visualize Claim -> XR -> Composition -> Function -> Managed Resource DAGs.",
+        "Cài đặt Crossplane (apiextensions.crossplane.io / pkg.crossplane.io) để trực quan hóa DAG Claim -> XR -> Composition -> Function -> Managed Resource."
+    ),
+    WhatIfSubtitle => (
+        "what_if.subtitle",
+        "Pre-flight 6-dimension simulation before any mutation hits the cluster",
+        "Mô phỏng trước 6 chiều trước khi thay đổi chạm tới cụm"
+    ),
+    WhatIfRunBtn => ("what_if.run", "Run Simulation", "Chạy Mô Phỏng"),
+    WhatIfActionApply => ("what_if.action_apply", "Apply YAML", "Áp Dụng YAML"),
+    WhatIfActionScale => ("what_if.action_scale", "Scale Workload", "Thay Đổi Replica"),
+    WhatIfActionDelete => ("what_if.action_delete", "Delete Resource", "Xóa Tài Nguyên"),
+    WhatIfMitigationTitle => ("what_if.mitigations", "Actionable Mitigation Tips", "Gợi Ý Giảm Thiểu Rủi Ro"),
+    WhatIfAffectedTitle => ("what_if.affected", "Affected Downstream Resources", "Tài Nguyên Hạ Lưu Bị Ảnh Hưởng"),
+
+    // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
+    NavTraces => ("nav.traces", "OTLP Traces", "OTLP Traces"),
+    NavDnsProbe => ("nav.dns_probe", "DNS & Net Probe", "Kiểm Tra DNS & Mạng"),
+    NavAuthHealth => ("nav.auth_health", "Auth Health", "Sức Khỏe Xác Thực"),
+
+    TracesTitle => (
+        "traces.title",
+        "Local OTLP Traces & Waterfall",
+        "OTLP Traces Cục Bộ & Waterfall"
+    ),
+    TracesSubtitle => (
+        "traces.subtitle",
+        "Opt-in loopback-only OTLP gRPC (:4317) + HTTP/JSON (:4318) receiver — OFF by default (zero listening sockets)",
+        "Trình nhận OTLP gRPC (:4317) + HTTP/JSON (:4318) chỉ loopback — TẮT mặc định (không mở cổng)"
+    ),
+    TracesStartReceiver => ("traces.start_receiver", "Start Receiver", "Bật Trình Nhận"),
+    TracesStopReceiver => ("traces.stop_receiver", "Stop Receiver", "Dừng Trình Nhận"),
+    TracesClear => ("traces.clear", "Clear Traces", "Xoá Traces"),
+    TracesExportJson => ("traces.export_json", "Export JSON", "Xuất JSON"),
+    TracesListening => ("traces.listening", "Listening (127.0.0.1)", "Đang Lắng Nghe (127.0.0.1)"),
+    TracesStopped => ("traces.stopped", "Stopped (Zero Sockets)", "Đã Dừng (0 Cổng Mở)"),
+    TracesErrorsOnly => ("traces.errors_only", "Errors Only", "Chỉ Lỗi"),
+    TracesAllServices => ("traces.all_services", "All Services", "Mọi Dịch Vụ"),
+    TracesEmptyTitle => (
+        "traces.empty_title",
+        "No OTLP traces buffered yet",
+        "Chưa có OTLP trace nào trong bộ đệm"
+    ),
+    TracesEmptyDetail => (
+        "traces.empty_detail",
+        "Click Start Receiver to bind 127.0.0.1:4317 (gRPC) and 127.0.0.1:4318 (HTTP /v1/traces), then point OTEL_EXPORTER_OTLP_ENDPOINT at localhost.",
+        "Nhấn Bật Trình Nhận để mở 127.0.0.1:4317 (gRPC) và 127.0.0.1:4318 (HTTP /v1/traces), sau đó trỏ OTEL_EXPORTER_OTLP_ENDPOINT về localhost."
+    ),
+
+    DnsProbeTitle => (
+        "dns_probe.title",
+        "DNS & Connectivity Prober",
+        "Kiểm Tra DNS & Kết Nối"
+    ),
+    DnsProbeSubtitle => (
+        "dns_probe.subtitle",
+        "100% read-only CoreDNS, Service -> Endpoints -> NetworkPolicy -> Pod readiness matrix & ndots audit (+ opt-in SafetyGuard active probe)",
+        "Phân tích 100% chỉ-đọc CoreDNS, ma trận Service -> Endpoints -> NetworkPolicy -> Pod & ndots (+ probe chủ động qua SafetyGuard)"
+    ),
+    DnsProbeTabMatrix => ("dns_probe.tab_matrix", "Readiness Matrix", "Ma Trận Sẵn Sàng"),
+    DnsProbeTabNdots => ("dns_probe.tab_ndots", "ndots & Search", "ndots & Tìm Kiếm"),
+    DnsProbeTabFindings => ("dns_probe.tab_findings", "Findings", "Phát Hiện"),
+    DnsProbeActiveTitle => (
+        "dns_probe.active_title",
+        "Optional Active In-Cluster Probe (Ephemeral Debug Pod)",
+        "Probe Chủ Động Trong Cụm (Debug Pod Tạm Thời)"
+    ),
+    DnsProbeRunActive => ("dns_probe.run_active", "Run Active Probe", "Chạy Probe Chủ Động"),
+    DnsProbeEmptyTitle => (
+        "dns_probe.empty_title",
+        "DNS & Connectivity Analysis Ready",
+        "Sẵn Sàng Phân Tích DNS & Kết Nối"
+    ),
+    DnsProbeEmptyDetail => (
+        "dns_probe.empty_detail",
+        "Select a connected cluster and click Refresh to inspect CoreDNS, Service selectors, EndpointSlices, NetworkPolicies, and ndots.",
+        "Chọn một cụm đã kết nối và nhấn Làm mới để kiểm tra CoreDNS, selector Service, EndpointSlice, NetworkPolicy và ndots."
+    ),
+
+    AuthHealthTitle => (
+        "auth_health.title",
+        "Multi-Cluster Kubeconfig Auth Health",
+        "Sức Khỏe Xác Thực Kubeconfig Đa Cụm"
+    ),
+    AuthHealthSubtitle => (
+        "auth_health.subtitle",
+        "100% offline read-only X.509 cert expiry, exec binary PATH & TLS hygiene audit — never mutates kubeconfig or runs binaries",
+        "Kiểm toán 100% ngoại tuyến chỉ-đọc hạn chứng chỉ X.509, binary exec trên PATH & TLS — không bao giờ sửa kubeconfig hay chạy binary"
+    ),
+    AuthHealthRescan => ("auth_health.rescan", "Re-Scan Kubeconfigs", "Quét Lại Kubeconfig"),
+    AuthHealthCopyRemediation => ("auth_health.copy_cmd", "Copy Command", "Sao Chép Lệnh"),
+    AuthHealthEmptyTitle => (
+        "auth_health.empty_title",
+        "No kubeconfig contexts scanned",
+        "Chưa quét được context kubeconfig nào"
+    ),
+    AuthHealthEmptyDetail => (
+        "auth_health.empty_detail",
+        "Click Re-Scan Kubeconfigs to audit ~/.kube/ and $KUBECONFIG offline without executing credential plugins.",
+        "Nhấn Quét Lại Kubeconfig để kiểm toán ~/.kube/ và $KUBECONFIG ngoại tuyến mà không chạy plugin xác thực."
     ),
 }
 

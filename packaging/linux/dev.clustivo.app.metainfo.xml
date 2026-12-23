@@ -51,6 +51,19 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="0.3.0" date="2026-12-24">
+      <description>
+        <p>
+          Clustivo 0.3.0 introduces the Cluster Triad brand icon, Lens-style Pods columns
+          and generic bulk multi-select, 3-phase AI Agent integration (RO loopback K8s
+          proxy, 19-tool MCP + stdio, ACP streaming), Flux Operator Web UI with ZoomPan
+          DAG and GitOps Provenance, Crossplane Composition DAG (:crossplane), Pre-Flight
+          What-If Impact Card (:what-if), Local OTLP Traces (:traces), DNS &amp; Connectivity
+          Prober (:dns-probe), Offline Kubeconfig Auth Health (:auth-health), Node Disk
+          usage, and U-01/U-10/U-12 core upgrades.
+        </p>
+      </description>
+    </release>
     <release version="0.2.0" date="2026-12-23">
       <description>
         <p>

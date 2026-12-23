@@ -83,10 +83,12 @@ pub enum SidebarSectionId {
     K8sRbac,
     K8sDra,
     K8sCrds,
+    EcosystemAddons,
     EcoDeviceResources,
     EcoArgoCd,
     EcoFluxCd,
     EcoExternalSecrets,
+    EcoCrossplane,
     DomainObserve,
     DomainDelivery,
     DomainSecurity,
@@ -101,7 +103,11 @@ impl SidebarSectionId {
         matches!(
             (self, persona),
             (
-                Self::Pinned | Self::K8sWorkloads | Self::K8sNetworking | Self::K8sCluster,
+                Self::Pinned
+                    | Self::K8sWorkloads
+                    | Self::K8sNetworking
+                    | Self::K8sCluster
+                    | Self::EcosystemAddons,
                 _
             ) | (
                 Self::K8sConfig | Self::DomainDelivery,
@@ -124,10 +130,12 @@ impl SidebarSectionId {
             Self::K8sRbac => "sidebar-section-rbac",
             Self::K8sDra => "sidebar-section-dra",
             Self::K8sCrds => "sidebar-crds-header",
+            Self::EcosystemAddons => "sidebar-section-addons",
             Self::EcoDeviceResources => "sidebar-section-device-resources",
             Self::EcoArgoCd => "sidebar-section-argocd",
             Self::EcoFluxCd => "sidebar-section-fluxcd",
             Self::EcoExternalSecrets => "sidebar-section-external-secrets",
+            Self::EcoCrossplane => "sidebar-section-crossplane",
             Self::DomainObserve => "sidebar-section-observe",
             Self::DomainDelivery => "sidebar-section-delivery",
             Self::DomainSecurity => "sidebar-section-security",
@@ -150,10 +158,12 @@ impl SidebarSectionId {
             Self::K8sRbac => "k8s_rbac",
             Self::K8sDra => "k8s_dra",
             Self::K8sCrds => "k8s_crds",
+            Self::EcosystemAddons => "eco_addons",
             Self::EcoDeviceResources => "eco_device_resources",
             Self::EcoArgoCd => "eco_argocd",
             Self::EcoFluxCd => "eco_fluxcd",
             Self::EcoExternalSecrets => "eco_external_secrets",
+            Self::EcoCrossplane => "eco_crossplane",
             Self::DomainObserve => "domain_observe",
             Self::DomainDelivery => "domain_delivery",
             Self::DomainSecurity => "domain_security",
@@ -176,10 +186,12 @@ impl SidebarSectionId {
             "k8s_rbac" => Self::K8sRbac,
             "k8s_dra" => Self::K8sDra,
             "k8s_crds" => Self::K8sCrds,
+            "eco_addons" => Self::EcosystemAddons,
             "eco_device_resources" => Self::EcoDeviceResources,
             "eco_argocd" => Self::EcoArgoCd,
             "eco_fluxcd" => Self::EcoFluxCd,
             "eco_external_secrets" => Self::EcoExternalSecrets,
+            "eco_crossplane" => Self::EcoCrossplane,
             "domain_observe" => Self::DomainObserve,
             "domain_delivery" => Self::DomainDelivery,
             "domain_security" => Self::DomainSecurity,
@@ -3497,6 +3509,11 @@ pub fn active_view_to_slug(view: ActiveView) -> &'static str {
         ActiveView::ArgoCd => "argocd",
         ActiveView::FluxCd => "fluxcd",
         ActiveView::ExternalSecrets => "external_secrets",
+        ActiveView::Crossplane => "crossplane",
+        ActiveView::WhatIf => "what_if",
+        ActiveView::Traces => "traces",
+        ActiveView::DnsProbe => "dns_probe",
+        ActiveView::AuthHealth => "auth_health",
     }
 }
 
@@ -3541,6 +3558,13 @@ pub fn active_view_from_slug(slug: &str) -> Option<ActiveView> {
         "argocd" | "argo" | "rollouts" => ActiveView::ArgoCd,
         "fluxcd" | "flux" => ActiveView::FluxCd,
         "external_secrets" | "eso" => ActiveView::ExternalSecrets,
+        "crossplane" | "xplane" | "xp" => ActiveView::Crossplane,
+        "what_if" | "what-if" | "whatif" | "preflight" => ActiveView::WhatIf,
+        "traces" | "otlp" | "trace" => ActiveView::Traces,
+        "dns_probe" | "dns-probe" | "dnsprobe" | "dns" => ActiveView::DnsProbe,
+        "auth_health" | "auth-health" | "authhealth" | "kubeconfig-health" => {
+            ActiveView::AuthHealth
+        }
         _ => return None,
     })
 }
@@ -3554,6 +3578,54 @@ pub enum AutoScalingAttentionFilter {
     AtLimit,
     Pending,
     Drifted,
+}
+
+/// Interactive UI state for `:traces` (OTLP Receiver & Span Waterfall).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TracesViewState {
+    pub selected_trace_id: Option<String>,
+    pub selected_span_id: Option<String>,
+    pub service_filter: Option<String>,
+    pub errors_only: bool,
+    pub min_duration_ms: Option<f64>,
+}
+
+/// Sub-tabs inside `:dns-probe`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DnsProbeSubTab {
+    #[default]
+    Matrix,
+    Ndots,
+    Findings,
+}
+
+/// Interactive UI state for `:dns-probe`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DnsProbeViewState {
+    pub sub_tab: DnsProbeSubTab,
+    pub severity_filter: Option<clustivo_types::DnsProbeSeverity>,
+    pub selected_service_key: Option<String>,
+    /// Explicit user opt-in confirmation toggle before spawning an ephemeral debug pod.
+    pub active_confirmed: bool,
+}
+
+/// Category filter pills inside `:auth-health`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AuthHealthFilter {
+    #[default]
+    All,
+    Critical,
+    Warning,
+    CertExpiry,
+    MissingExec,
+    InsecureTls,
+}
+
+/// Interactive UI state for `:auth-health`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AuthHealthViewState {
+    pub filter: AuthHealthFilter,
+    pub selected_context_key: Option<String>,
 }
 
 /// Active sub-tab inside `ActiveView::DeviceResources`.
@@ -3572,6 +3644,7 @@ pub enum DeviceResourcesSubTab {
 pub enum ArgoCdSubTab {
     #[default]
     Dashboard,
+    Favorites,
     Applications,
     AppSets,
     Projects,
@@ -3584,10 +3657,34 @@ pub enum ArgoCdSubTab {
 pub enum FluxCdSubTab {
     #[default]
     Dashboard,
+    Favorites,
     HelmReleases,
     Kustomizations,
+    ResourceSets,
+    ImageAuto,
     Notifications,
     Sources,
+    Graph,
+}
+
+/// Status filter chips shared by Flux CD & Argo CD search bars (`FL-08`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FluxStatusFilter {
+    #[default]
+    All,
+    Failing,
+    Reconciling,
+    Suspended,
+    Ready,
+    Favorites,
+}
+
+/// Lineage presentation toggle on the Flux CD Dashboard (`FL-04`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FluxLineageDisplayMode {
+    #[default]
+    Graph,
+    Tree,
 }
 
 /// Active sub-tab inside `ActiveView::ExternalSecrets`.
@@ -3600,6 +3697,52 @@ pub enum ExternalSecretsSubTab {
     ClusterExternalSecrets,
     PushSecrets,
     Generators,
+}
+
+/// Active sub-tab inside `ActiveView::Crossplane`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossplaneSubTab {
+    #[default]
+    Dag,
+    PipelinesAndPackages,
+    XrdsAndCompositions,
+}
+
+/// Readiness filter pill inside `ActiveView::Crossplane`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossplaneReadinessFilter {
+    #[default]
+    All,
+    Ready,
+    Degraded,
+    Orphaned,
+}
+
+/// Action mode selector inside `ActiveView::WhatIf`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WhatIfActionMode {
+    #[default]
+    Apply,
+    Scale,
+    Delete,
+}
+
+/// Per-instance UI state for `:what-if` (zero static globals!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhatIfUiState {
+    pub action_mode: WhatIfActionMode,
+    pub selected_target: Option<ObjectKey>,
+    pub scale_replicas: i32,
+}
+
+impl Default for WhatIfUiState {
+    fn default() -> Self {
+        Self {
+            action_mode: WhatIfActionMode::Apply,
+            selected_target: None,
+            scale_replicas: 2,
+        }
+    }
 }
 
 /// Active sub-tab inside the redesigned `ActiveView::Catalog`.

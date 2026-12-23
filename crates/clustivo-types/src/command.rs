@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::autoscaling::{AutoScalingReport, DetectedEcosystemModules};
 use crate::config::{
     AppConfig, BreakGlassDuration, BreakGlassUnlockState, ClusterWorkspaceDef,
-    ExternalPrometheusConfig, KeymapBinding,
+    ExternalPrometheusConfig, FavoriteResourceRef, KeymapBinding,
 };
+use crate::crossplane::{CrossplaneMutationAction, CrossplaneReport};
 use crate::daemon::DaemonStatusInfo;
 use crate::dra::DeviceResourcesReport;
 use crate::ecosystem::{
@@ -34,8 +35,8 @@ use crate::expansion::{
 };
 use crate::helm::{
     ArgoCdDashboardReport, ArgoRolloutAction, ArgoSyncOptions, FluxDashboardReport,
-    GitOpsFleetMatrix, GitOpsTool, HelmChartReadme, HelmChartSearchHit, HelmInstallSpec,
-    HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
+    GitOpsFleetMatrix, GitOpsProvenanceChain, GitOpsTool, HelmChartReadme, HelmChartSearchHit,
+    HelmInstallSpec, HelmReleaseDetail, HelmReleaseSummary, HelmRepoEntry, HelmRevisionDiff,
     HelmTemplateDryRunResult, HelmUpgradeSpec,
 };
 use crate::identity::{ClusterId, ObjectKey, ResourceKindRef, ResourceUid};
@@ -49,6 +50,10 @@ use crate::metrics::{
     CapacityRow, ControlPlaneHealth, KubeletNodeStats, MetricsSeries, OpenCostAllocation,
     PromQlQueryResult, PromQlQuerySpec, PrometheusAlert, PvcDiskUsageRow,
     RightsizingRecommendation, SavedPromQlSnippet,
+};
+use crate::obs_net::{
+    ActiveDnsProbeSpec, DnsProbeReport, KubeconfigAuthHealthReport, OtlpReceiverConfig,
+    TraceAnalyticsReport,
 };
 use crate::ops::{
     AppProject, AuditHistoryItem, ConfigSnapshotDiff, ConfigSnapshotMeta, ContainerFileContent,
@@ -78,6 +83,7 @@ use crate::v020::{
     ImageInventoryReport, ProgressiveDeliveryAction, SlicedExportResult, StrandedCapacityReport,
     VClusterLineageReport,
 };
+use crate::what_if::{WhatIfImpactReport, WhatIfSimulationRequest};
 
 /// Secret string wrapper that always redacts its value in `Debug` output and scrubs its buffer
 /// on drop without adding runtime dependencies to `clustivo-types`.
@@ -848,6 +854,11 @@ pub enum CoreCommand {
     FluxForceSync {
         key: ObjectKey,
     },
+    FluxPullSource {
+        key: ObjectKey,
+    },
+    LoadFavorites,
+    ToggleFavorite(FavoriteResourceRef),
     InspectExternalSecrets {
         cluster_id: ClusterId,
         namespace: Option<String>,
@@ -928,6 +939,39 @@ pub enum CoreCommand {
         body: String,
     },
 
+    // v0.3.0 Crossplane DAG & Pre-Flight What-If Simulator
+    InspectCrossplane {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    CrossplaneMutateAnnotation {
+        key: ObjectKey,
+        action: CrossplaneMutationAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        confirmation_name: Option<String>,
+    },
+    RunWhatIfSimulation(WhatIfSimulationRequest),
+
+    // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
+    StartOtlpReceiver {
+        config: OtlpReceiverConfig,
+    },
+    StopOtlpReceiver,
+    ClearOtlpTraces,
+    GetOtlpTracesReport,
+    ExportOtlpTracesJson {
+        output_path: String,
+    },
+    RunDnsProbeStatic {
+        cluster_id: ClusterId,
+        namespace: Option<String>,
+    },
+    /// Mutating active in-cluster ephemeral debug pod probe (SafetyGuard-gated!).
+    RunDnsProbeActive(ActiveDnsProbeSpec),
+    InspectAuthHealth {
+        kubeconfig_paths: Vec<String>,
+    },
+
     // Config & Keychain Persistence
     StoreNetworkProfileSecret {
         secret_ref: String,
@@ -971,19 +1015,24 @@ impl CoreCommand {
             | Self::ArgoCdHardRefresh { .. }
             | Self::ArgoCdTerminateOperation { .. }
             | Self::FluxForceSync { .. }
+            | Self::FluxPullSource { .. }
             | Self::ExternalSecretForceRefresh { .. }
+            | Self::CrossplaneMutateAnnotation { .. }
             | Self::VeleroTriggerBackup { .. }
             | Self::FlaggerCanaryAction { .. }
             | Self::UploadContainerFile { .. }
             | Self::DeleteOrphanedResources { .. }
             | Self::ResizePodInPlace { .. }
             | Self::UpdatePvcVolumeAttributesClass { .. }
-            | Self::LaunchTrafficIntercept { .. } => true,
+            | Self::LaunchTrafficIntercept { .. }
+            | Self::RunDnsProbeActive(_) => true,
             Self::OpenTerminal { target, .. } => match target {
                 TerminalTarget::NodeDebugShell { .. }
                 | TerminalTarget::PodExec { .. }
                 | TerminalTarget::PodAttach { .. } => true,
-                TerminalTarget::LocalContextShell { .. } => false,
+                TerminalTarget::LocalContextShell { .. } | TerminalTarget::AiAgentShell { .. } => {
+                    false
+                }
             },
             Self::DrainNode { options, .. } => !options.dry_run,
             Self::HelmInstall(spec) => !spec.dry_run,
@@ -1019,6 +1068,8 @@ impl CoreCommand {
             | Self::SavePortForwardPreset(_)
             | Self::DeletePortForwardPreset { .. }
             | Self::LoadSavedPortForwards
+            | Self::LoadFavorites
+            | Self::ToggleFavorite(_)
             | Self::RunHttpBenchmark(_)
             | Self::BuildChangeTimeline { .. }
             | Self::BuildNodeTopology { .. }
@@ -1145,6 +1196,8 @@ impl CoreCommand {
             | Self::InspectArgoCd { .. }
             | Self::InspectFluxCd { .. }
             | Self::InspectExternalSecrets { .. }
+            | Self::InspectCrossplane { .. }
+            | Self::RunWhatIfSimulation(_)
             | Self::BuildImageInventory { .. }
             | Self::CheckOutdatedImagesAndCharts { .. }
             | Self::RunComplianceScorecard { .. }
@@ -1160,6 +1213,13 @@ impl CoreCommand {
             | Self::GenerateAutoFixPatch { .. }
             | Self::InspectVClusterLineage { .. }
             | Self::TestDesktopNotification { .. }
+            | Self::StartOtlpReceiver { .. }
+            | Self::StopOtlpReceiver
+            | Self::ClearOtlpTraces
+            | Self::GetOtlpTracesReport
+            | Self::ExportOtlpTracesJson { .. }
+            | Self::RunDnsProbeStatic { .. }
+            | Self::InspectAuthHealth { .. }
             | Self::RenderTemplatePreview(_)
             | Self::InstallWasmExtension(_)
             | Self::SetWasmExtensionEnabled { .. }
@@ -1236,6 +1296,7 @@ impl CoreCommand {
             | Self::InspectClusterApi { cluster_id, .. }
             | Self::InspectPipelines { cluster_id, .. }
             | Self::InspectRuntimeSecurity { cluster_id, .. }
+            | Self::RunDnsProbeStatic { cluster_id, .. }
             | Self::StartRuntimeSecurityStream { cluster_id, .. }
             | Self::StopRuntimeSecurityStream { cluster_id }
             | Self::InspectFederation { cluster_id, .. }
@@ -1244,6 +1305,7 @@ impl CoreCommand {
             | Self::InspectArgoCd { cluster_id, .. }
             | Self::InspectFluxCd { cluster_id, .. }
             | Self::InspectExternalSecrets { cluster_id, .. }
+            | Self::InspectCrossplane { cluster_id, .. }
             | Self::BuildImageInventory { cluster_id, .. }
             | Self::CheckOutdatedImagesAndCharts { cluster_id, .. }
             | Self::RunComplianceScorecard { cluster_id, .. }
@@ -1288,7 +1350,9 @@ impl CoreCommand {
             | Self::ArgoCdHardRefresh { key }
             | Self::ArgoCdTerminateOperation { key }
             | Self::FluxForceSync { key }
+            | Self::FluxPullSource { key }
             | Self::ExternalSecretForceRefresh { key }
+            | Self::CrossplaneMutateAnnotation { key, .. }
             | Self::FlaggerCanaryAction { key, .. }
             | Self::TailContainerFile { key, .. }
             | Self::DownloadContainerTarArchive { key, .. }
@@ -1311,6 +1375,7 @@ impl CoreCommand {
                 Some(&filter.cluster_id)
             }
             Self::CreateGitOpsPr(req) => Some(&req.cluster_id),
+            Self::RunWhatIfSimulation(req) => Some(&req.cluster_id),
             Self::RunLocalClusterAction(spec) => spec.host_cluster_id.as_ref(),
             Self::PreviewTrafficIntercept(spec) | Self::LaunchTrafficIntercept { spec, .. } => {
                 Some(&spec.target.cluster_id)
@@ -1321,11 +1386,13 @@ impl CoreCommand {
                 crate::terminal::TerminalTarget::LocalContextShell { cluster_id, .. }
                 | crate::terminal::TerminalTarget::PodExec { cluster_id, .. }
                 | crate::terminal::TerminalTarget::PodAttach { cluster_id, .. }
-                | crate::terminal::TerminalTarget::NodeDebugShell { cluster_id, .. } => {
+                | crate::terminal::TerminalTarget::NodeDebugShell { cluster_id, .. }
+                | crate::terminal::TerminalTarget::AiAgentShell { cluster_id, .. } => {
                     Some(cluster_id)
                 }
             },
             Self::StartFalcoWebhookReceiver { cluster_id, .. } => cluster_id.as_ref(),
+            Self::RunDnsProbeActive(spec) => Some(&spec.cluster_id),
             Self::ReloadKubeconfigs
             | Self::WatchResourceKind { .. }
             | Self::SweepAllResources { .. }
@@ -1336,6 +1403,8 @@ impl CoreCommand {
             | Self::StopPortForward { .. }
             | Self::DeletePortForwardPreset { .. }
             | Self::LoadSavedPortForwards
+            | Self::LoadFavorites
+            | Self::ToggleFavorite(_)
             | Self::RunHttpBenchmark(_)
             | Self::DiffConfigSnapshots { .. }
             | Self::SaveAppProject(_)
@@ -1375,6 +1444,12 @@ impl CoreCommand {
             | Self::LoadKeymaps
             | Self::LoadAliases
             | Self::SaveAliases { .. }
+            | Self::StartOtlpReceiver { .. }
+            | Self::StopOtlpReceiver
+            | Self::ClearOtlpTraces
+            | Self::GetOtlpTracesReport
+            | Self::ExportOtlpTracesJson { .. }
+            | Self::InspectAuthHealth { .. }
             | Self::ListAppErrorLogs { .. }
             | Self::RecordAppErrorLog { .. }
             | Self::ClearAppErrorLogs { .. }
@@ -1739,6 +1814,11 @@ pub enum CoreEvent {
     DeviceResourcesReportReady(DeviceResourcesReport),
     ArgoCdDashboardReady(ArgoCdDashboardReport),
     FluxCdDashboardReady(FluxDashboardReport),
+    FavoritesUpdated(Vec<FavoriteResourceRef>),
+    GitOpsProvenanceReady {
+        key: ObjectKey,
+        chain: GitOpsProvenanceChain,
+    },
     ExternalSecretsDashboardReady(EsoDashboardReport),
 
     // v0.2.0 Expansion Events (F-21.1–F-21.8, F-22.1–F-22.4)
@@ -1762,6 +1842,20 @@ pub enum CoreEvent {
     AutoFixPatchReady(AutoFixPatchProposal),
     VClusterLineageReady(VClusterLineageReport),
     DesktopAlertTriggered(DesktopAlertPayload),
+
+    // v0.3.0 Crossplane DAG & Pre-Flight What-If Events
+    CrossplaneReportReady(CrossplaneReport),
+    WhatIfReportReady(WhatIfImpactReport),
+
+    // v0.3.0 Observability & Networking (:traces, :dns-probe, :auth-health)
+    OtlpTracesUpdated(TraceAnalyticsReport),
+    OtlpTracesExported {
+        output_path: String,
+        trace_count: usize,
+        span_count: usize,
+    },
+    DnsProbeReportReady(DnsProbeReport),
+    AuthHealthReportReady(KubeconfigAuthHealthReport),
 
     WarningToast(String),
     Error(AppError),
@@ -2308,6 +2402,12 @@ impl std::fmt::Debug for CoreEvent {
             Self::FluxCdDashboardReady(v) => {
                 f.debug_tuple("FluxCdDashboardReady").field(v).finish()
             }
+            Self::FavoritesUpdated(v) => f.debug_tuple("FavoritesUpdated").field(v).finish(),
+            Self::GitOpsProvenanceReady { key, chain } => f
+                .debug_struct("GitOpsProvenanceReady")
+                .field("key", key)
+                .field("chain", chain)
+                .finish(),
             Self::ExternalSecretsDashboardReady(v) => f
                 .debug_tuple("ExternalSecretsDashboardReady")
                 .field(v)
@@ -2353,6 +2453,25 @@ impl std::fmt::Debug for CoreEvent {
             }
             Self::DesktopAlertTriggered(v) => {
                 f.debug_tuple("DesktopAlertTriggered").field(v).finish()
+            }
+            Self::CrossplaneReportReady(v) => {
+                f.debug_tuple("CrossplaneReportReady").field(v).finish()
+            }
+            Self::WhatIfReportReady(v) => f.debug_tuple("WhatIfReportReady").field(v).finish(),
+            Self::OtlpTracesUpdated(v) => f.debug_tuple("OtlpTracesUpdated").field(v).finish(),
+            Self::OtlpTracesExported {
+                output_path,
+                trace_count,
+                span_count,
+            } => f
+                .debug_struct("OtlpTracesExported")
+                .field("output_path", output_path)
+                .field("trace_count", trace_count)
+                .field("span_count", span_count)
+                .finish(),
+            Self::DnsProbeReportReady(v) => f.debug_tuple("DnsProbeReportReady").field(v).finish(),
+            Self::AuthHealthReportReady(v) => {
+                f.debug_tuple("AuthHealthReportReady").field(v).finish()
             }
             Self::WarningToast(v) => f.debug_tuple("WarningToast").field(v).finish(),
             Self::Error(v) => f.debug_tuple("Error").field(v).finish(),

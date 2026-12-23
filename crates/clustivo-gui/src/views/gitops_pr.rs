@@ -4,9 +4,6 @@
 //! diff preview, repo/branch/Draft PR form with Dry-Run Preview & Create PR actions, and
 //! protected-branch warning (`main`, `master`, `prod`, `production`, `release/*`).
 
-use std::collections::BTreeSet;
-use std::sync::{Mutex, OnceLock};
-
 use clustivo_i18n::tr;
 use clustivo_types::{
     ClusterId, GitForgeCliKind, GitOpsPrRequest, Language, OptimizationCategory,
@@ -23,41 +20,6 @@ use crate::theme::ClustivoTheme;
 use crate::views::{
     ViewRenderCtx, card_shell, chip_pill, empty_state, h_divider, status_pill, view_header,
 };
-
-#[derive(Clone, Debug)]
-struct GitOpsFormOptions {
-    forge_cli: GitForgeCliKind,
-    draft: bool,
-    excluded_proposal_ids: BTreeSet<String>,
-}
-
-impl Default for GitOpsFormOptions {
-    fn default() -> Self {
-        Self {
-            forge_cli: GitForgeCliKind::GitHubGh,
-            draft: true,
-            excluded_proposal_ids: BTreeSet::new(),
-        }
-    }
-}
-
-fn form_options_store() -> &'static Mutex<GitOpsFormOptions> {
-    static STORE: OnceLock<Mutex<GitOpsFormOptions>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(GitOpsFormOptions::default()))
-}
-
-fn read_form_options() -> GitOpsFormOptions {
-    form_options_store()
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default()
-}
-
-fn mutate_form_options(f: impl FnOnce(&mut GitOpsFormOptions)) {
-    if let Ok(mut guard) = form_options_store().lock() {
-        f(&mut guard);
-    }
-}
 
 fn forge_label(forge: GitForgeCliKind, lang: Language) -> &'static str {
     match forge {
@@ -207,10 +169,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .active_cluster_state()
         .and_then(|cs| cs.last_gitops_pr.as_ref());
 
-    let opts = read_form_options();
+    let opts = &gui.view_states.gitops_pr;
     let branch_text = gui.widgets.gitops_pr_branch_edit.text.clone();
     let repo_text = gui.widgets.gitops_pr_repo_edit.text.clone();
-    let base_branch_raw = gui.widgets.form_service_name_edit.text.trim().to_owned();
+    let base_branch_raw = gui
+        .widgets
+        .gitops_pr_base_branch_edit
+        .text
+        .trim()
+        .to_owned();
     let base_branch = if base_branch_raw.is_empty() {
         "main".to_owned()
     } else {
@@ -291,7 +258,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    mutate_form_options(|o| o.forge_cli = forge);
+                    s.gui_mut().view_states.gitops_pr.forge_cli = forge;
                     s.gui_mut().bump_revision();
                 })
                 .build(k)
@@ -308,7 +275,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .child(
             Switch::new(opts.draft)
                 .on_toggle_tx(move |s: &mut S, _tx: &mut Tx| {
-                    mutate_form_options(|o| o.draft = !o.draft);
+                    let st = &mut s.gui_mut().view_states.gitops_pr;
+                    st.draft = !st.draft;
                     s.gui_mut().bump_revision();
                 })
                 .build(k)
@@ -324,14 +292,14 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
         .shrink()
         .center_y()
         .child(
-            TextInput::new(&gui.widgets.form_service_name_edit)
+            TextInput::new(&gui.widgets.gitops_pr_base_branch_edit)
                 .placeholder("main")
                 .label(if lang == Language::Vi {
                     "Nhánh Gốc (Base Branch)"
                 } else {
                     "Base Branch"
                 })
-                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.form_service_name_edit)
+                .on_edit(|s: &mut S| &mut s.gui_mut().widgets.gitops_pr_base_branch_edit)
                 .build(k)
                 .key("gitops-pr-base-branch-input")
                 .grow(1.0)
@@ -348,7 +316,7 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, _layer: &mut Vec<El>) -> E
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    s.gui_mut().widgets.form_service_name_edit = rune::TextEdit::new(preset);
+                    s.gui_mut().widgets.gitops_pr_base_branch_edit = rune::TextEdit::new(preset);
                     s.gui_mut().bump_revision();
                 })
                 .build(k)
@@ -647,11 +615,10 @@ fn render_proposal_card<S: GuiHost>(
                 })
                 .control_size(ControlSize::Small)
                 .on_press_tx(move |s: &mut S, _tx: &mut Tx| {
-                    mutate_form_options(|o| {
-                        if !o.excluded_proposal_ids.remove(&prop_id_toggle) {
-                            o.excluded_proposal_ids.insert(prop_id_toggle.clone());
-                        }
-                    });
+                    s.gui_mut()
+                        .view_states
+                        .gitops_pr
+                        .toggle_proposal_excluded(&prop_id_toggle);
                     s.gui_mut().bump_revision();
                 })
                 .build(k)

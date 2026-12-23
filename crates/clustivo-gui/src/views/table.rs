@@ -10,12 +10,15 @@
 //! - RBAC-aware button gating + tooltips (`F-13.3`)
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
-use clustivo_types::{ResourceRecord, WebhookKind, WebhookRiskLevel};
-use rune::{Align, El, Tx, col, el, row, spacer, text};
+use clustivo_types::{
+    ClusterId, KubeletNodeStats, ObjectKey, ResourceRecord, WebhookKind, WebhookRiskLevel,
+    resolve_node_disk_summary,
+};
+use rune::{Align, Cursor, El, Tx, col, el, row, spacer, text};
 use rune_kit::{
     Button, ButtonVariant, Cell, ControlSize, SortDir, Table, TableColumn, TableStyle, TextInput,
     Tooltip,
@@ -23,11 +26,15 @@ use rune_kit::{
 
 use crate::host::GuiHost;
 use crate::state::{
-    ConfirmActionKind, FilteredResourceRow, GuiAction, InspectorTab, RbacPerm, TableSortDir,
-    collect_dynamic_extra_columns, effective_status_label, tokenize_filter_chips,
+    BulkTableActionKind, ConfirmActionKind, FilteredResourceRow, GuiAction, InspectorTab, RbacPerm,
+    TableSortDir, collect_dynamic_extra_columns, effective_status_label, tokenize_filter_chips,
 };
 use crate::theme::ClustivoTheme;
 use crate::views::{ViewRenderCtx, chip_pill, empty_state, format_record_age, status_pill};
+
+const TABLE_VIEWPORT_KEY: &str = "resources-table/viewport-scroll-area/viewport";
+const TABLE_CONTENT_KEY: &str = "resources-table/viewport-scroll-area/viewport/content";
+const MAX_CONTAINER_DOTS: usize = 8;
 
 /// Renders the virtualized Kubernetes resource table and all Round 1 interactive toolbars.
 pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El {
@@ -284,6 +291,51 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     if let Some(btn) = live_newest_btn {
         filter_bar = filter_bar.child(btn);
+    }
+
+    let pinned_top = gui.table_pinned_top;
+    let stick_top_btn = Button::new(if pinned_top {
+        "Stick Top ●"
+    } else {
+        "↑ Top"
+    })
+    .variant(if pinned_top {
+        ButtonVariant::Ghost
+    } else {
+        ButtonVariant::Outline
+    })
+    .control_size(ControlSize::Small)
+    .help(if pinned_top {
+        "Sticky-top active: live updates keep top row in view (scroll down to pause)"
+    } else {
+        "Sticky-top paused after scrolling down — click to jump back to top & resume"
+    })
+    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+        dispatch(s, tx, GuiAction::JumpTableToTop);
+        tx.scroll_to_y(TABLE_VIEWPORT_KEY, 0.0);
+    })
+    .build(k)
+    .key("table-stick-top-btn");
+    filter_bar = filter_bar.child(stick_top_btn);
+
+    if let Some(sel_key) = gui.selected_key.clone() {
+        filter_bar = filter_bar.child(
+            Button::new(tr(lang, "ai.diagnose_selected"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::AskAiAboutTarget {
+                            key: sel_key.clone(),
+                            prompt_prefix: "Diagnose and summarize".to_owned(),
+                        },
+                    );
+                })
+                .build(k)
+                .key("table-ask-ai-btn"),
+        );
     }
 
     if has_custom_view_cols {
@@ -986,9 +1038,141 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             .map(|cid| (cid.0.clone(), gui.cluster_display_name(cid)))
             .collect(),
     );
+    let node_kubelet_stats: Rc<HashMap<(ClusterId, String), KubeletNodeStats>> =
+        Rc::new(if kind_name == "Node" {
+            gui.clusters
+                .iter()
+                .flat_map(|(cid, cs)| {
+                    cs.kubelet_stats
+                        .iter()
+                        .map(|st| ((cid.clone(), st.node_name.clone()), st.clone()))
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        });
     let cell_tooltip_layer: Rc<std::cell::RefCell<Vec<El>>> =
         Rc::new(std::cell::RefCell::new(Vec::new()));
     let cell_tooltip_layer_for_cell = Rc::clone(&cell_tooltip_layer);
+    let owner_index: Rc<BTreeMap<(String, String), (ObjectKey, String)>> =
+        if !sweep_mode && kind_name == "Pod" {
+            Rc::new(build_owner_index(gui))
+        } else {
+            Rc::new(BTreeMap::new())
+        };
+    let selected_uids: Rc<BTreeSet<(String, String)>> = Rc::new(
+        gui.table_selected_keys
+            .iter()
+            .map(|k| (k.cluster_id.0.clone(), k.uid.0.clone()))
+            .collect(),
+    );
+    let visible_selected_count = rows
+        .iter()
+        .filter(|r| {
+            selected_uids.contains(&(
+                r.record.key.cluster_id.0.clone(),
+                r.record.key.uid.0.clone(),
+            ))
+        })
+        .count();
+    let all_visible_selected = !rows.is_empty() && visible_selected_count == rows.len();
+    let some_visible_selected = visible_selected_count > 0 && !all_visible_selected;
+    let total_selected_count = gui.table_selected_keys.len();
+
+    // Generic contextual bulk action bar across ALL resource kinds when rows are selected
+    if total_selected_count > 0 {
+        let delete_gate = gui.bulk_action_gate_reason(BulkTableActionKind::Delete);
+        let can_restart_all = gui.bulk_selection_all_restartable();
+        let restart_gate = can_restart_all
+            .then(|| gui.bulk_action_gate_reason(BulkTableActionKind::Restart))
+            .flatten();
+
+        let mut bulk_bar = row()
+            .key("table-bulk-action-bar")
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(6.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .fill(k.c.bg_accent.alpha(0.10))
+            .border(1.0, k.c.border_focus.alpha(0.45))
+            .child(status_pill(
+                &format!("{total_selected_count} selected"),
+                theme.k8s.creating,
+                theme,
+            ))
+            .child(
+                Button::new(if all_visible_selected {
+                    "Unselect All"
+                } else {
+                    "Select All"
+                })
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleTableSelectAllVisible);
+                })
+                .build(k)
+                .key("table-bulk-select-all-btn"),
+            )
+            .child(
+                Button::new("Clear")
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ClearTableSelection);
+                    })
+                    .build(k)
+                    .key("table-bulk-clear-btn"),
+            )
+            .child(spacer());
+
+        if can_restart_all {
+            let mut restart_btn = Button::new(format!("Restart Selected ({total_selected_count})"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .disabled(restart_gate.is_some())
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::RequestBulkTableAction(BulkTableActionKind::Restart),
+                    );
+                })
+                .build(k)
+                .key("table-bulk-restart-btn");
+            if let Some(reason) = restart_gate {
+                restart_btn = restart_btn.help(reason);
+            }
+            bulk_bar = bulk_bar.child(restart_btn);
+        }
+
+        let mut delete_btn = Button::new(format!("Delete Selected ({total_selected_count})"))
+            .variant(ButtonVariant::Danger)
+            .control_size(ControlSize::Small)
+            .disabled(delete_gate.is_some())
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::RequestBulkTableAction(BulkTableActionKind::Delete),
+                );
+            })
+            .build(k)
+            .key("table-bulk-delete-btn");
+        if let Some(reason) = delete_gate {
+            delete_btn = delete_btn.help(reason);
+        }
+        bulk_bar = bulk_bar.child(delete_btn);
+        if let Some(reason) = delete_gate {
+            bulk_bar = bulk_bar.child(chip_pill(reason, theme));
+        }
+
+        container = container.child(bulk_bar);
+    }
 
     let mut table = Table::new(
         |s: &S| &s.gui().widgets.resources_table,
@@ -1002,9 +1186,15 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         },
     )
     .column(
+        TableColumn::new("select", "")
+            .width(34.0)
+            .min(34.0)
+            .align(Align::Center),
+    )
+    .column(
         TableColumn::new("name", tr(lang, "col.name"))
-            .flex(2.2)
-            .min(180.0)
+            .flex(2.0)
+            .min(156.0)
             .sortable(),
     );
 
@@ -1035,8 +1225,8 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
 
     table = table.column(
         TableColumn::new("status", tr(lang, "col.status"))
-            .width(178.0)
-            .min(116.0)
+            .width(154.0)
+            .min(110.0)
             .sortable(),
     );
 
@@ -1045,31 +1235,41 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
             "Pod" => {
                 table = table
                     .column(
+                        TableColumn::new("containers", tr(lang, "col.containers"))
+                            .width(96.0)
+                            .min(72.0),
+                    )
+                    .column(
                         TableColumn::new("ready", tr(lang, "col.ready"))
-                            .width(66.0)
-                            .min(54.0)
+                            .width(60.0)
+                            .min(48.0)
                             .align(Align::End),
                     )
                     .column(
                         TableColumn::new("restarts", tr(lang, "col.restarts"))
-                            .width(74.0)
-                            .min(60.0)
+                            .width(72.0)
+                            .min(56.0)
                             .align(Align::End)
                             .sortable(),
                     )
                     .column(
                         TableColumn::new("cpu", tr(lang, "col.cpu"))
+                            .width(64.0)
+                            .min(50.0)
+                            .align(Align::End)
+                            .sortable(),
+                    )
+                    .column(
+                        TableColumn::new("memory", tr(lang, "col.memory"))
                             .width(74.0)
                             .min(56.0)
                             .align(Align::End)
                             .sortable(),
                     )
                     .column(
-                        TableColumn::new("memory", tr(lang, "col.memory"))
-                            .width(82.0)
-                            .min(64.0)
-                            .align(Align::End)
-                            .sortable(),
+                        TableColumn::new("controlled_by", tr(lang, "col.controlled_by"))
+                            .width(122.0)
+                            .min(88.0),
                     )
                     .column(
                         TableColumn::new("node", tr(lang, "col.node"))
@@ -1132,6 +1332,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         TableColumn::new("node_mem_bar", "Mem Alloc")
                             .width(136.0)
                             .min(108.0)
+                            .sortable(),
+                    )
+                    .column(
+                        TableColumn::new("node_disk_bar", "Disk")
+                            .width(142.0)
+                            .min(112.0)
                             .sortable(),
                     );
             }
@@ -1212,11 +1418,92 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
         .zebra(!theme.high_contrast)
         .scroll_wide(true)
         .scroll_bar(true)
+        .header_cell(move |_s: &S, col_id: &str, hk: &rune_kit::Kit| {
+            if col_id != "select" {
+                return None;
+            }
+            let glyph = if all_visible_selected {
+                "☑"
+            } else if some_visible_selected {
+                "⊟"
+            } else {
+                "☐"
+            };
+            let color = if all_visible_selected || some_visible_selected {
+                hk.c.text_accent
+            } else {
+                hk.c.text_muted
+            };
+            Some(
+                row()
+                    .key("table-select-all-checkbox")
+                    .role("checkbox")
+                    .label(if all_visible_selected {
+                        "Unselect all visible rows"
+                    } else {
+                        "Select all visible rows"
+                    })
+                    .size(24.0, 22.0)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::ToggleTableSelectAllVisible);
+                    })
+                    .child(
+                        text(glyph)
+                            .font(hk.ty.text_small)
+                            .color(color)
+                            .a11y_hidden(),
+                    ),
+            )
+        })
         .cell(move |_s: &S, idx: usize, col_id: &str| {
             let Some(row_data) = rows_for_cell.get(idx) else {
                 return Cell::text("");
             };
             let rec = &row_data.record;
+            if col_id == "select" {
+                let checked =
+                    selected_uids.contains(&(rec.key.cluster_id.0.clone(), rec.key.uid.0.clone()));
+                let key_for_cb = rec.key.clone();
+                let glyph = if checked { "☑" } else { "☐" };
+                let color = if checked {
+                    theme_cloned.kit.c.text_accent
+                } else {
+                    theme_cloned.kit.c.text_muted
+                };
+                return Cell::el(
+                    row()
+                        .key(format!("table-row-cb-{}", rec.key.uid.0))
+                        .role("checkbox")
+                        .label(format!(
+                            "{} {}",
+                            if checked { "Deselect" } else { "Select" },
+                            rec.key.name
+                        ))
+                        .size(24.0, 22.0)
+                        .center()
+                        .cursor(Cursor::Pointer)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            let mods = tx.mods();
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::ToggleTableRowSelection {
+                                    key: key_for_cb.clone(),
+                                    shift: mods.shift,
+                                    multi: mods.ctrl || mods.cmd,
+                                },
+                            );
+                        })
+                        .child(
+                            text(glyph)
+                                .font(theme_cloned.kit.ty.text_small)
+                                .color(color)
+                                .a11y_hidden(),
+                        ),
+                );
+            }
             if let Some(extra_key) = col_id.strip_prefix("extra:") {
                 let val = rec
                     .extra_columns
@@ -1434,6 +1721,35 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         None => Cell::text("N/A").muted(),
                     }
                 }
+                "node_disk_bar" => {
+                    let st =
+                        node_kubelet_stats.get(&(rec.key.cluster_id.clone(), rec.key.name.clone()));
+                    match resolve_node_disk_summary(rec.summary_json.as_ref(), st) {
+                        Some(disk) => {
+                            match (disk.used_bytes, disk.total_bytes, disk.used_percent) {
+                                (Some(used), Some(total), Some(pct)) => {
+                                    Cell::el(render_disk_usage_bar(
+                                        &format!(
+                                            "{}/{} ({:.0}%)",
+                                            format_bytes(lang, used),
+                                            format_bytes(lang, total),
+                                            pct
+                                        ),
+                                        pct,
+                                        &theme_cloned,
+                                    ))
+                                }
+                                (_, Some(total), _) => {
+                                    Cell::text(format!("N/A / {}", format_bytes(lang, total)))
+                                        .mono()
+                                        .muted()
+                                }
+                                _ => Cell::text("N/A").muted(),
+                            }
+                        }
+                        None => Cell::text("N/A").muted(),
+                    }
+                }
                 "jsonpath_val" => {
                     let matched = jp_result_rc
                         .as_ref()
@@ -1442,6 +1758,129 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                         .map(|r| r.values.join(", "))
                         .unwrap_or_else(|| "—".to_owned());
                     Cell::text(matched).mono()
+                }
+                "containers" => {
+                    let chips = extract_pod_containers(rec);
+                    if chips.is_empty() {
+                        return Cell::text("—").muted();
+                    }
+                    let tooltip_text = chips
+                        .iter()
+                        .map(|c| c.tooltip.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    let mut squares = row()
+                        .gap(3.0)
+                        .center_y()
+                        .flex_wrap()
+                        .shrink()
+                        .min_w(0.0)
+                        .label(tooltip_text.clone());
+                    let init_count = chips.iter().filter(|c| c.is_init).count();
+                    let app_count = chips.len() - init_count;
+                    let mut prev_was_init = false;
+                    for (ci, chip) in chips.iter().take(MAX_CONTAINER_DOTS).enumerate() {
+                        if ci > 0 && prev_was_init && !chip.is_init && app_count > 0 {
+                            squares = squares.child(
+                                el().size(1.0, 9.0)
+                                    .fill(theme_cloned.kit.c.border_strong)
+                                    .a11y_hidden(),
+                            );
+                        }
+                        prev_was_init = chip.is_init;
+                        let fill = match chip.state {
+                            PodContainerStateKind::RunningReady => theme_cloned.k8s.running.fg,
+                            PodContainerStateKind::Warning => theme_cloned.k8s.pending.fg,
+                            PodContainerStateKind::Completed => theme_cloned.k8s.creating.fg,
+                            PodContainerStateKind::Error => theme_cloned.k8s.failed.fg,
+                        };
+                        let side = if chip.is_init { 7.0 } else { 8.5 };
+                        let mut dot = el()
+                            .size(side, side)
+                            .radius(2.0)
+                            .fill(fill)
+                            .shrink_by(0.0)
+                            .a11y_hidden();
+                        if chip.is_init {
+                            dot = dot.border(1.0, theme_cloned.kit.c.bg_base.alpha(0.65));
+                        }
+                        squares = squares.child(dot);
+                    }
+                    if chips.len() > MAX_CONTAINER_DOTS {
+                        squares = squares.child(
+                            text(format!("+{}", chips.len() - MAX_CONTAINER_DOTS))
+                                .font(theme_cloned.ty_mono_num)
+                                .color(theme_cloned.kit.c.text_faint)
+                                .shrink_by(0.0),
+                        );
+                    }
+                    let tipped = Tooltip::new(format!("tt-ct-{}", rec.key.uid.0))
+                        .trigger(squares)
+                        .text(&theme_cloned.kit, tooltip_text)
+                        .build(
+                            &theme_cloned.kit,
+                            &mut cell_tooltip_layer_for_cell.borrow_mut(),
+                        );
+                    Cell::el(tipped)
+                }
+                "controlled_by" => {
+                    let Some(ctrl) = extract_pod_controller(rec, &owner_index) else {
+                        return Cell::text("—").muted();
+                    };
+                    let tooltip_text = format!("{}/{}", ctrl.kind, ctrl.name);
+                    let mut pill = row()
+                        .shrink()
+                        .min_w(0.0)
+                        .center_y()
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(theme_cloned.kit.c.layer_02)
+                        .border(
+                            1.0,
+                            if ctrl.owner_key.is_some() {
+                                theme_cloned.kit.c.border_focus.alpha(0.55)
+                            } else {
+                                theme_cloned.kit.c.border_weak
+                            },
+                        )
+                        .child(
+                            text(&ctrl.kind)
+                                .font(theme_cloned.ty_mono_num)
+                                .color(if ctrl.owner_key.is_some() {
+                                    theme_cloned.kit.c.text_accent
+                                } else {
+                                    theme_cloned.kit.c.text_muted
+                                })
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        );
+                    if let Some(target_key) = ctrl.owner_key {
+                        pill = pill
+                            .key(format!("pod-owner-{}", rec.key.uid.0))
+                            .role("button")
+                            .label(format!("Inspect {}", tooltip_text))
+                            .cursor(Cursor::Pointer)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::OpenInspector {
+                                        key: target_key.clone(),
+                                        tab: InspectorTab::Overview,
+                                    },
+                                );
+                            });
+                    }
+                    let tipped = Tooltip::new(format!("tt-cb-{}", rec.key.uid.0))
+                        .trigger(pill)
+                        .text(&theme_cloned.kit, tooltip_text)
+                        .build(
+                            &theme_cloned.kit,
+                            &mut cell_tooltip_layer_for_cell.borrow_mut(),
+                        );
+                    Cell::el(tipped)
                 }
                 "ready" => {
                     let txt = rec
@@ -1509,14 +1948,27 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
                 .find(|r| r.record.key.uid.0 == row_uid)
             {
                 let key = found.record.key.clone();
-                dispatch(
-                    s,
-                    tx,
-                    GuiAction::OpenInspector {
-                        key,
-                        tab: s.gui().inspector.tab,
-                    },
-                );
+                let mods = tx.mods();
+                if mods.shift || mods.ctrl || mods.cmd {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::ToggleTableRowSelection {
+                            key,
+                            shift: mods.shift,
+                            multi: mods.ctrl || mods.cmd,
+                        },
+                    );
+                } else {
+                    dispatch(
+                        s,
+                        tx,
+                        GuiAction::OpenInspector {
+                            key,
+                            tab: s.gui().inspector.tab,
+                        },
+                    );
+                }
             }
         })
         .on_open(move |s: &mut S, row_uid: &str, tx: &mut Tx| {
@@ -1535,23 +1987,62 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, layer: &mut Vec<El>) -> El
     let table_el = table.build(ctx.host, k).grow(1.0).h_full().min_h(0.0);
     layer.extend(cell_tooltip_layer.borrow_mut().drain(..));
 
-    container.child(
-        col()
-            .w_full()
-            .grow(1.0)
-            .h_full()
-            .min_w(0.0)
-            .min_h(0.0)
-            .child(table_el),
-    )
+    // Mount explicit SafetyGuard confirmation modal for bulk Delete/Restart actions
+    if let Some(modal) = &gui.bulk_table_modal {
+        mount_bulk_table_modal(ctx, modal, layer);
+    }
+
+    // Track vertical scroll offset for sticky-top auto-scroll without modifying rune-kit internals
+    let table_wrap = col()
+        .key("resources-table-scroll-watch")
+        .w_full()
+        .grow(1.0)
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .on_layout_tx(move |s: &mut S, _rect: [f32; 4], tx: &mut Tx| {
+            if s.gui().table_pending_scroll_top {
+                dispatch(s, tx, GuiAction::AckTablePendingScrollTop);
+                tx.scroll_to_y(TABLE_VIEWPORT_KEY, 0.0);
+                return;
+            }
+            if let (Some(vp_y), Some(ct_y)) = (
+                rune::memo::layout_with(TABLE_VIEWPORT_KEY, |r| r[1]),
+                rune::memo::layout_with(TABLE_CONTENT_KEY, |r| r[1]),
+            ) {
+                let scroll_y = (vp_y - ct_y).max(0.0);
+                let prev = s.gui().table_scroll_y;
+                if (scroll_y - prev).abs() >= 1.0 {
+                    dispatch(s, tx, GuiAction::UpdateTableScrollOffset(scroll_y));
+                }
+            }
+        })
+        .child(table_el);
+
+    container.child(table_wrap)
 }
 
 /// Renders an inline Node allocatable bar colored amber at >=80% and red at >=95% (`F-04.4`).
 fn render_allocatable_bar(label: &str, pct: f32, theme: &ClustivoTheme) -> El {
+    render_inline_usage_bar(label, pct, 80.0, 95.0, theme)
+}
+
+/// Renders an inline Node disk bar colored amber at >=80% and red at >=90%.
+fn render_disk_usage_bar(label: &str, pct: f32, theme: &ClustivoTheme) -> El {
+    render_inline_usage_bar(label, pct, 80.0, 90.0, theme)
+}
+
+fn render_inline_usage_bar(
+    label: &str,
+    pct: f32,
+    warn_pct: f32,
+    crit_pct: f32,
+    theme: &ClustivoTheme,
+) -> El {
     let k = &theme.kit;
-    let fill_col = if pct >= 95.0 {
+    let fill_col = if pct >= crit_pct {
         theme.k8s.failed.fg
-    } else if pct >= 80.0 {
+    } else if pct >= warn_pct {
         theme.k8s.pending.fg
     } else {
         theme.k8s.running.fg
@@ -2020,4 +2511,790 @@ fn color_coded_scope_chip(label: &str, theme: &ClustivoTheme) -> El {
                 .shrink()
                 .min_w(0.0),
         )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PodContainerStateKind {
+    RunningReady,
+    Warning,
+    Completed,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PodContainerChip {
+    name: String,
+    is_init: bool,
+    state: PodContainerStateKind,
+    tooltip: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PodControllerRef {
+    kind: String,
+    name: String,
+    owner_key: Option<ObjectKey>,
+}
+
+fn is_error_waiting_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "CrashLoopBackOff"
+            | "ImagePullBackOff"
+            | "ErrImagePull"
+            | "CreateContainerConfigError"
+            | "CreateContainerError"
+            | "InvalidImageName"
+            | "RunContainerError"
+            | "OOMKilled"
+            | "Error"
+            | "StartError"
+    )
+}
+
+fn classify_container_status(obj: &serde_json::Value, is_init: bool) -> Option<PodContainerChip> {
+    let name = obj.get("name").and_then(serde_json::Value::as_str)?;
+    let ready = obj
+        .get("ready")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let prefix = if is_init { "[init] " } else { "" };
+
+    let (state, detail) = if let Some(waiting) = obj.pointer("/state/waiting") {
+        let reason = waiting
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Waiting");
+        let kind = if is_error_waiting_reason(reason) {
+            PodContainerStateKind::Error
+        } else {
+            PodContainerStateKind::Warning
+        };
+        (kind, format!("Waiting ({reason})"))
+    } else if let Some(term) = obj.pointer("/state/terminated") {
+        let exit_code = term.get("exitCode").and_then(serde_json::Value::as_i64);
+        let reason = term
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("Terminated");
+        if exit_code == Some(0) {
+            (
+                PodContainerStateKind::Completed,
+                format!("{reason} (exit 0)"),
+            )
+        } else {
+            let code_txt = exit_code.map_or_else(String::new, |c| format!(" (exit {c})"));
+            (PodContainerStateKind::Error, format!("{reason}{code_txt}"))
+        }
+    } else if obj.pointer("/state/running").is_some() {
+        if ready {
+            (
+                PodContainerStateKind::RunningReady,
+                "Running (ready)".to_owned(),
+            )
+        } else {
+            (
+                PodContainerStateKind::Warning,
+                "Running (not ready)".to_owned(),
+            )
+        }
+    } else if ready {
+        (PodContainerStateKind::RunningReady, "Ready".to_owned())
+    } else {
+        (PodContainerStateKind::Warning, "Pending".to_owned())
+    };
+
+    Some(PodContainerChip {
+        name: name.to_owned(),
+        is_init,
+        state,
+        tooltip: format!("{prefix}{name}: {detail}"),
+    })
+}
+
+/// Extracts Lens-style container status squares from `status.initContainerStatuses` and
+/// `status.containerStatuses`, falling back cleanly to `ready_ratio` + `status_phase` when
+/// live container statuses are absent.
+fn extract_pod_containers(rec: &ResourceRecord) -> Vec<PodContainerChip> {
+    let mut chips = Vec::new();
+    if let Some(summary) = &rec.summary_json {
+        if let Some(inits) = summary
+            .pointer("/status/initContainerStatuses")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in inits {
+                if let Some(c) = classify_container_status(item, true) {
+                    chips.push(c);
+                }
+            }
+        }
+        if let Some(apps) = summary
+            .pointer("/status/containerStatuses")
+            .and_then(serde_json::Value::as_array)
+        {
+            for item in apps {
+                if let Some(c) = classify_container_status(item, false) {
+                    chips.push(c);
+                }
+            }
+        }
+    }
+    if !chips.is_empty() {
+        return chips;
+    }
+
+    // Fallback from `ready_ratio`, `spec.containers`, and `status_phase`/`health`
+    let spec_names: Vec<&str> = rec
+        .summary_json
+        .as_ref()
+        .and_then(|s| s.pointer("/spec/containers"))
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.get("name").and_then(serde_json::Value::as_str))
+                .collect()
+        })
+        .unwrap_or_default();
+    let (ready, ratio_total) = rec.ready_ratio.unwrap_or((0, 0));
+    let total = ratio_total.max(spec_names.len() as u32).min(24);
+    if total == 0 {
+        return chips;
+    }
+    let phase = rec.status_phase.as_str();
+    let is_completed = matches!(phase, "Completed" | "Succeeded");
+    let is_error = is_error_waiting_reason(phase)
+        || matches!(phase, "Failed" | "Evicted")
+        || rec.health == clustivo_types::HealthLevel::Error;
+    let fallback_name = rec
+        .extra_columns
+        .get("CONTAINER")
+        .map(String::as_str)
+        .unwrap_or("container");
+
+    for idx in 0..total {
+        let name = spec_names
+            .get(idx as usize)
+            .copied()
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                if total == 1 {
+                    fallback_name.to_owned()
+                } else {
+                    format!("{fallback_name}-{}", idx + 1)
+                }
+            });
+        let (state, detail) = if is_completed {
+            (PodContainerStateKind::Completed, phase.to_owned())
+        } else if idx < ready {
+            (
+                PodContainerStateKind::RunningReady,
+                "Running (ready)".to_owned(),
+            )
+        } else if is_error {
+            (PodContainerStateKind::Error, phase.to_owned())
+        } else {
+            (PodContainerStateKind::Warning, phase.to_owned())
+        };
+        chips.push(PodContainerChip {
+            tooltip: format!("{name}: {detail}"),
+            name,
+            is_init: false,
+            state,
+        });
+    }
+    chips
+}
+
+/// Builds a `(cluster_id, uid) -> (ObjectKey, kind)` map for resolving Pod controlling owners.
+fn build_owner_index(
+    gui: &crate::state::GuiState,
+) -> BTreeMap<(String, String), (ObjectKey, String)> {
+    let mut map = BTreeMap::new();
+    for cid in gui.active_table_clusters() {
+        let Some(cs) = gui.clusters.get(&cid) else {
+            continue;
+        };
+        for records in cs.resources_by_kind.values() {
+            for r in records {
+                if r.key.uid.0.is_empty() {
+                    continue;
+                }
+                map.insert(
+                    (cid.0.clone(), r.key.uid.0.clone()),
+                    (r.key.clone(), r.key.kind.kind.clone()),
+                );
+            }
+        }
+    }
+    map
+}
+
+/// Extracts a Pod's controlling owner (`controller: true` preferred, else first ownerRef, else
+/// UID lookup in `owner_index`).
+fn extract_pod_controller(
+    rec: &ResourceRecord,
+    owner_index: &BTreeMap<(String, String), (ObjectKey, String)>,
+) -> Option<PodControllerRef> {
+    if let Some(refs) = rec
+        .summary_json
+        .as_ref()
+        .and_then(|s| s.pointer("/metadata/ownerReferences"))
+        .and_then(serde_json::Value::as_array)
+    {
+        let chosen = refs
+            .iter()
+            .find(|r| r.get("controller").and_then(serde_json::Value::as_bool) == Some(true))
+            .or_else(|| refs.first());
+        if let Some(owner) = chosen {
+            let kind = owner
+                .get("kind")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let name = owner
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if !kind.is_empty() && !name.is_empty() {
+                let uid = owner
+                    .get("uid")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                let owner_key = (!uid.is_empty())
+                    .then(|| {
+                        owner_index
+                            .get(&(rec.key.cluster_id.0.clone(), uid.to_owned()))
+                            .map(|(k, _)| k.clone())
+                    })
+                    .flatten();
+                return Some(PodControllerRef {
+                    kind: kind.to_owned(),
+                    name: name.to_owned(),
+                    owner_key,
+                });
+            }
+        }
+    }
+
+    for uid in &rec.owner_uids {
+        if let Some((owner_key, kind)) =
+            owner_index.get(&(rec.key.cluster_id.0.clone(), uid.0.clone()))
+        {
+            return Some(PodControllerRef {
+                kind: kind.clone(),
+                name: owner_key.name.clone(),
+                owner_key: Some(owner_key.clone()),
+            });
+        }
+    }
+    None
+}
+
+/// Renders the explicit `SafetyGuard` confirmation modal for bulk Delete/Restart actions.
+fn mount_bulk_table_modal<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    modal: &crate::state::BulkTableModalState,
+    layer: &mut Vec<El>,
+) {
+    let gui = ctx.gui;
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let dispatch = ctx.dispatch;
+    let count = modal.keys.len();
+    let verb = modal.action.label();
+    let title = if modal.is_production {
+        format!("Production Bulk {verb}: {count} {}", modal.kind_label)
+    } else {
+        format!("Confirm Bulk {verb}: {count} {}", modal.kind_label)
+    };
+
+    let mut target_list = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(8.0)
+        .gap(4.0)
+        .radius(6.0)
+        .fill(k.c.layer_02)
+        .border(1.0, k.c.border_weak);
+    for key in modal.keys.iter().take(6) {
+        let cluster_name = gui.cluster_display_name(&key.cluster_id);
+        let ns_txt = key.namespace.as_deref().unwrap_or("cluster");
+        target_list = target_list.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .center_y()
+                .child(chip_pill(ns_txt, theme))
+                .child(
+                    text(&key.name)
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(
+                    text(cluster_name)
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                ),
+        );
+    }
+    if count > 6 {
+        target_list = target_list.child(
+            text(format!("… and {} more", count - 6))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
+        );
+    }
+
+    let mut card = col()
+        .key("bulk-table-confirm-modal")
+        .role("dialog")
+        .label(title.clone())
+        .w(460.0)
+        .max_w(520.0)
+        .padding(16.0)
+        .gap(12.0)
+        .radius(10.0)
+        .fill(k.c.layer_01)
+        .border(
+            1.5,
+            if modal.is_production {
+                theme.k8s.prod_lock.border
+            } else {
+                k.c.border_strong
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .center_y()
+                .child(
+                    text(title)
+                        .font(theme.ty_section)
+                        .color(k.c.text_base)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                )
+                .child(if modal.is_production {
+                    status_pill("PRODUCTION", theme.k8s.prod_lock, theme)
+                } else {
+                    chip_pill(verb, theme)
+                }),
+        )
+        .child(
+            text(if modal.is_production {
+                format!(
+                    "This will permanently {verb} {count} {} on a PRODUCTION cluster. Verify every target below before continuing.",
+                    modal.kind_label
+                )
+            } else {
+                format!(
+                    "{verb} {count} selected {}? This action will be submitted individually and reported with per-resource results.",
+                    modal.kind_label
+                )
+            })
+            .font(k.ty.small)
+            .color(if modal.is_production {
+                theme.k8s.prod_lock.fg
+            } else {
+                k.c.text_muted
+            })
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        )
+        .child(target_list);
+
+    if let Some(expected) = &modal.requires_typed_confirmation {
+        card = card
+            .child(
+                text(format!("Type `{expected}` to confirm:"))
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            )
+            .child(
+                TextInput::new(&gui.widgets.bulk_confirm_input_edit)
+                    .placeholder(expected.clone())
+                    .label("Production confirmation")
+                    .on_edit(|s: &mut S| &mut s.gui_mut().widgets.bulk_confirm_input_edit)
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        let val = s.gui().widgets.bulk_confirm_input_edit.text.clone();
+                        dispatch(s, tx, GuiAction::SetBulkTableConfirmInput(val));
+                    })
+                    .build(k)
+                    .key("bulk-table-confirm-input")
+                    .w_full(),
+            );
+    }
+
+    let can_submit = modal.can_confirm();
+    card = card.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .center_y()
+            .child(spacer())
+            .child(
+                Button::new("Cancel")
+                    .variant(ButtonVariant::Outline)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::DismissBulkTableModal);
+                    })
+                    .build(k)
+                    .key("bulk-table-cancel-btn"),
+            )
+            .child(
+                Button::new(format!("{verb} {count} {}", modal.kind_label))
+                    .variant(if modal.action == BulkTableActionKind::Delete {
+                        ButtonVariant::Danger
+                    } else {
+                        ButtonVariant::Submit
+                    })
+                    .disabled(!can_submit)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::SubmitBulkTableModal);
+                    })
+                    .build(k)
+                    .key("bulk-table-submit-btn"),
+            ),
+    );
+
+    layer.push(
+        el().key("bulk-table-modal-backdrop")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .fill(rune::Color::BLACK.alpha(0.55))
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::DismissBulkTableModal);
+            })
+            .a11y_hidden(),
+    );
+    layer.push(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .child(k.elevate(card, &k.elevation.overlay)),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clustivo_types::{
+        AppConfig, ClusterId, CoreCommand, CoreEvent, HealthLevel, NamespaceScope, PlatformProfile,
+        ResourceKindRef, ResourceUid,
+    };
+    use serde_json::json;
+
+    fn mk_pod(name: &str, uid: &str, summary: Option<serde_json::Value>) -> ResourceRecord {
+        ResourceRecord {
+            key: ObjectKey {
+                cluster_id: ClusterId::from("dev"),
+                kind: ResourceKindRef::pod(),
+                namespace: Some("default".to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::from(uid),
+            },
+            resource_version: "1".to_owned(),
+            status_phase: "Running".to_owned(),
+            health: HealthLevel::Healthy,
+            ready_ratio: Some((1, 1)),
+            summary_json: summary,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn extract_pod_containers_classifies_all_states_and_init_containers() {
+        let pod = mk_pod(
+            "api-0",
+            "p0",
+            Some(json!({
+                "status": {
+                    "initContainerStatuses": [
+                        { "name": "migrate", "ready": true, "state": { "terminated": { "exitCode": 0, "reason": "Completed" } } },
+                        { "name": "wait-db", "ready": false, "state": { "waiting": { "reason": "PodInitializing" } } }
+                    ],
+                    "containerStatuses": [
+                        { "name": "app", "ready": true, "state": { "running": {} } },
+                        { "name": "sidecar", "ready": false, "state": { "running": {} } },
+                        { "name": "broken", "ready": false, "state": { "waiting": { "reason": "CrashLoopBackOff" } } },
+                        { "name": "bad-exit", "ready": false, "state": { "terminated": { "exitCode": 137, "reason": "OOMKilled" } } }
+                    ]
+                }
+            })),
+        );
+        let chips = extract_pod_containers(&pod);
+        assert_eq!(chips.len(), 6);
+        assert!(chips[0].is_init);
+        assert_eq!(chips[0].state, PodContainerStateKind::Completed);
+        assert!(
+            chips[0]
+                .tooltip
+                .contains("[init] migrate: Completed (exit 0)")
+        );
+        assert!(chips[1].is_init);
+        assert_eq!(chips[1].state, PodContainerStateKind::Warning);
+        assert_eq!(chips[2].state, PodContainerStateKind::RunningReady);
+        assert_eq!(chips[3].state, PodContainerStateKind::Warning);
+        assert_eq!(chips[4].state, PodContainerStateKind::Error);
+        assert!(chips[4].tooltip.contains("CrashLoopBackOff"));
+        assert_eq!(chips[5].state, PodContainerStateKind::Error);
+        assert!(chips[5].tooltip.contains("exit 137"));
+    }
+
+    #[test]
+    fn extract_pod_containers_falls_back_to_ready_ratio_and_phase() {
+        let mut pod = mk_pod("worker", "p1", None);
+        pod.ready_ratio = Some((1, 2));
+        pod.status_phase = "CrashLoopBackOff".to_owned();
+        pod.health = HealthLevel::Error;
+        let chips = extract_pod_containers(&pod);
+        assert_eq!(chips.len(), 2);
+        assert_eq!(chips[0].state, PodContainerStateKind::RunningReady);
+        assert_eq!(chips[1].state, PodContainerStateKind::Error);
+
+        let mut done = mk_pod("job-pod", "p2", None);
+        done.ready_ratio = Some((0, 1));
+        done.status_phase = "Completed".to_owned();
+        let done_chips = extract_pod_containers(&done);
+        assert_eq!(done_chips.len(), 1);
+        assert_eq!(done_chips[0].state, PodContainerStateKind::Completed);
+    }
+
+    #[test]
+    fn extract_pod_controller_prefers_controller_true_and_resolves_owner_uids() {
+        let rs_key = ObjectKey {
+            cluster_id: ClusterId::from("dev"),
+            kind: ResourceKindRef {
+                group: "apps".to_owned(),
+                version: "v1".to_owned(),
+                kind: "ReplicaSet".to_owned(),
+                plural: "replicasets".to_owned(),
+                namespaced: true,
+                short_names: vec!["rs".to_owned()],
+                category: clustivo_types::ResourceCategory::Workloads,
+            },
+            namespace: Some("default".to_owned()),
+            name: "api-7d9f".to_owned(),
+            uid: ResourceUid::from("rs-uid"),
+        };
+        let mut idx = BTreeMap::new();
+        idx.insert(
+            ("dev".to_owned(), "rs-uid".to_owned()),
+            (rs_key.clone(), "ReplicaSet".to_owned()),
+        );
+
+        let pod = mk_pod(
+            "api-7d9f-abc",
+            "p1",
+            Some(json!({
+                "metadata": {
+                    "ownerReferences": [
+                        { "kind": "ConfigMap", "name": "cfg", "uid": "cfg-uid", "controller": false },
+                        { "kind": "ReplicaSet", "name": "api-7d9f", "uid": "rs-uid", "controller": true }
+                    ]
+                }
+            })),
+        );
+        let ctrl = extract_pod_controller(&pod, &idx).expect("controller");
+        assert_eq!(ctrl.kind, "ReplicaSet");
+        assert_eq!(ctrl.name, "api-7d9f");
+        assert_eq!(ctrl.owner_key, Some(rs_key.clone()));
+
+        // Fallback via owner_uids when summary_json omits ownerReferences
+        let mut fallback = mk_pod("api-7d9f-def", "p2", None);
+        fallback.owner_uids = vec![ResourceUid::from("rs-uid")];
+        let fb = extract_pod_controller(&fallback, &idx).expect("owner_uid fallback");
+        assert_eq!(fb.kind, "ReplicaSet");
+        assert_eq!(fb.owner_key, Some(rs_key));
+
+        // Standalone pod has no controller
+        let naked = mk_pod("manual-debug", "p3", None);
+        assert!(extract_pod_controller(&naked, &idx).is_none());
+    }
+
+    #[test]
+    fn bulk_multiselect_works_across_pods_deployments_and_configmaps_with_safety_guard() {
+        let cfg = AppConfig {
+            global_read_only: false,
+            ..Default::default()
+        };
+        let mut gui = crate::state::GuiState::new(PlatformProfile::default(), cfg);
+        let dev = ClusterId::from("dev");
+        let prod = ClusterId::from("prod");
+        gui.select_cluster_local(dev.clone());
+
+        let mk_key =
+            |cid: &ClusterId, kind: ResourceKindRef, ns: &str, name: &str, uid: &str| ObjectKey {
+                cluster_id: cid.clone(),
+                kind,
+                namespace: Some(ns.to_owned()),
+                name: name.to_owned(),
+                uid: ResourceUid::from(uid),
+            };
+        let cm_kind = ResourceKindRef {
+            group: String::new(),
+            version: "v1".to_owned(),
+            kind: "ConfigMap".to_owned(),
+            plural: "configmaps".to_owned(),
+            namespaced: true,
+            short_names: vec!["cm".to_owned()],
+            category: clustivo_types::ResourceCategory::Config,
+        };
+        let pods = vec![
+            mk_key(&dev, ResourceKindRef::pod(), "default", "p1", "u1"),
+            mk_key(&dev, ResourceKindRef::pod(), "default", "p2", "u2"),
+            mk_key(&dev, ResourceKindRef::pod(), "default", "p3", "u3"),
+        ];
+
+        // Single toggle + Shift-range + select-all toggle
+        gui.toggle_table_row_selection(pods[0].clone(), false, false, &pods);
+        assert_eq!(gui.table_selected_keys.len(), 1);
+        gui.toggle_table_row_selection(pods[2].clone(), true, false, &pods);
+        assert_eq!(gui.table_selected_keys.len(), 3);
+        gui.toggle_select_all_visible(&pods);
+        assert!(gui.table_selected_keys.is_empty());
+        gui.toggle_select_all_visible(&pods);
+        assert_eq!(gui.table_selected_keys.len(), 3);
+
+        // Namespace change clears selection
+        gui.set_namespace_scope(NamespaceScope::Named("payments".to_owned()));
+        assert!(gui.table_selected_keys.is_empty());
+
+        // Deployments support both Restart and Delete; ConfigMaps only Delete
+        let deps = vec![mk_key(
+            &dev,
+            ResourceKindRef::deployment(),
+            "default",
+            "api",
+            "d1",
+        )];
+        gui.toggle_table_row_selection(deps[0].clone(), false, false, &deps);
+        assert!(gui.bulk_selection_all_restartable());
+        gui.clear_table_selection();
+
+        let cms = vec![mk_key(&dev, cm_kind, "default", "app-cfg", "c1")];
+        gui.toggle_table_row_selection(cms[0].clone(), false, false, &cms);
+        assert!(!gui.bulk_selection_all_restartable());
+        assert!(
+            gui.request_bulk_table_action(BulkTableActionKind::Restart)
+                .is_err()
+        );
+        gui.request_bulk_table_action(BulkTableActionKind::Delete)
+            .expect("configmap bulk delete modal opens");
+        let cmds = gui
+            .submit_bulk_table_modal()
+            .expect("non-prod submit succeeds");
+        assert_eq!(cmds.len(), 1);
+        assert!(matches!(cmds[0], CoreCommand::DeleteResource { .. }));
+
+        // Read-only mode blocks bulk delete
+        gui.config.global_read_only = true;
+        gui.toggle_table_row_selection(pods[0].clone(), false, false, &pods);
+        assert!(
+            gui.request_bulk_table_action(BulkTableActionKind::Delete)
+                .is_err()
+        );
+        assert!(gui.bulk_table_modal.is_none());
+
+        // Production cluster requires explicit typed cluster confirmation
+        gui.config.global_read_only = false;
+        gui.config.cluster_overrides.insert(
+            prod.clone(),
+            clustivo_types::ClusterUserSettings {
+                environment: clustivo_types::ClusterEnvironment::Production,
+                ..Default::default()
+            },
+        );
+        gui.select_cluster_local(prod.clone());
+        let prod_pods = vec![
+            mk_key(&prod, ResourceKindRef::pod(), "payments", "pay-1", "pp1"),
+            mk_key(&prod, ResourceKindRef::pod(), "payments", "pay-2", "pp2"),
+        ];
+        gui.toggle_select_all_visible(&prod_pods);
+        gui.request_bulk_table_action(BulkTableActionKind::Delete)
+            .expect("prod bulk delete opens modal");
+        assert!(gui.submit_bulk_table_modal().is_err());
+        let expected = gui
+            .bulk_table_modal
+            .as_ref()
+            .unwrap()
+            .requires_typed_confirmation
+            .clone()
+            .expect("prod requires typed confirmation");
+        gui.bulk_table_modal.as_mut().unwrap().typed_input = expected;
+        let prod_cmds = gui
+            .submit_bulk_table_modal()
+            .expect("confirmed prod bulk delete passes SafetyGuard");
+        assert_eq!(prod_cmds.len(), 2);
+
+        // Partial failure reporting toast
+        gui.apply_core_event(CoreEvent::MutationCompleted {
+            action: "delete".to_owned(),
+            summary: "deleted pay-1".to_owned(),
+        });
+        gui.apply_core_event(CoreEvent::Error(clustivo_types::AppError::internal(
+            "pay-2 conflict",
+        )));
+        let toast = gui.toasts.last().expect("summary toast");
+        assert!(toast.message.contains("1 succeeded, 1 failed"));
+    }
+
+    #[test]
+    fn sticky_top_tracks_scroll_and_preserves_manual_scroll_down() {
+        let mut gui = crate::state::GuiState::new(PlatformProfile::default(), AppConfig::default());
+        let cid = ClusterId::from("dev");
+        gui.select_cluster_local(cid.clone());
+        gui.active_view = crate::state::ActiveView::Workloads;
+        gui.active_kind = ResourceKindRef::pod();
+        gui.table_pending_scroll_top = false;
+        assert!(gui.table_pinned_top);
+
+        // Pod batch while pinned requests scroll-to-top
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid.clone(),
+            kind: ResourceKindRef::pod(),
+            is_reset: false,
+            upserts: vec![mk_pod("new-pod", "np1", None)],
+            deletes: Vec::new(),
+        });
+        assert!(gui.table_pending_scroll_top);
+
+        // User scrolls down -> sticky-top pauses
+        gui.table_pending_scroll_top = false;
+        gui.update_table_scroll_offset(120.0);
+        assert!(!gui.table_pinned_top);
+
+        // Subsequent Pod batch MUST NOT yank user back to top
+        gui.apply_core_event(CoreEvent::ResourceBatch {
+            cluster_id: cid,
+            kind: ResourceKindRef::pod(),
+            is_reset: false,
+            upserts: vec![mk_pod("newer-pod", "np2", None)],
+            deletes: Vec::new(),
+        });
+        assert!(!gui.table_pending_scroll_top);
+
+        // Scrolling manually back near top re-engages sticky-top
+        gui.update_table_scroll_offset(2.0);
+        assert!(gui.table_pinned_top);
+    }
 }

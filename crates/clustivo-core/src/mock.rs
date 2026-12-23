@@ -125,6 +125,37 @@ impl MockTerminalState {
                 "kube-system".to_owned(),
                 cluster_id.clone(),
             ),
+            TerminalTarget::AiAgentShell {
+                cluster_id,
+                namespace,
+                agent_id,
+                initial_prompt,
+                ..
+            } => {
+                let ns = namespace.clone().unwrap_or_else(|| "default".to_owned());
+                let mut lines = vec![
+                    format!(
+                        "Clustivo Ask AI Terminal [{agent_id}] (Read-Only K8s Proxy active: GET/HEAD/OPTIONS only, /secrets & /exec blocked)"
+                    ),
+                    format!(
+                        "Cluster: {cluster_id} | Namespace: {ns} | Zero real credentials on disk"
+                    ),
+                ];
+                if let Some(prompt) = initial_prompt
+                    && !prompt.trim().is_empty()
+                {
+                    let short: String = prompt.chars().take(160).collect();
+                    lines.push(format!("Seed context: {short}"));
+                }
+                lines.push("Type a prompt or `exit` to close.".to_owned());
+                (
+                    format!("ai:{agent_id} ({cluster_id})"),
+                    format!("{agent_id}[ro]:{cluster_id}/{ns}> "),
+                    lines,
+                    ns,
+                    cluster_id.clone(),
+                )
+            }
         };
         Self {
             size,
@@ -284,6 +315,8 @@ pub struct MockCoreBackend {
     pub(crate) team_sync_spaces: RwLock<Vec<TeamSyncSpaceSummary>>,
     pub(crate) wasm_extensions: RwLock<Vec<WasmExtensionSummary>>,
     pub(crate) last_opt_plans: RwLock<BTreeMap<ClusterId, OptimizationPlan>>,
+    pub(crate) mock_otlp_status: RwLock<clustivo_types::OtlpReceiverStatus>,
+    pub(crate) mock_otlp_spans: RwLock<Vec<clustivo_types::TraceSpan>>,
 }
 
 impl Drop for MockCoreBackend {
@@ -398,6 +431,10 @@ impl MockCoreBackend {
             team_sync_spaces: RwLock::new(seed_mock_team_sync_spaces(now_epoch_ms)),
             wasm_extensions: RwLock::new(seed_mock_wasm_extensions()),
             last_opt_plans: RwLock::new(BTreeMap::new()),
+            mock_otlp_status: RwLock::new(crate::obs_net_handlers::default_mock_otlp_status()),
+            mock_otlp_spans: RwLock::new(crate::obs_net_handlers::seed_mock_otlp_spans(
+                now_epoch_ms,
+            )),
         }
     }
 
@@ -475,6 +512,41 @@ impl MockCoreBackend {
             snap.next_check_epoch_ms = self.next_update_check_ms.read().ok().and_then(|g| *g);
         }
         snap
+    }
+
+    fn mock_state_after_skip_change(&self) -> UpdateState {
+        let cfg = self.config();
+        let origin = self
+            .update_origin
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let last_rel = self.last_update_release.read().ok().and_then(|g| g.clone());
+        match last_rel {
+            Some(info) => {
+                if !origin.is_self_updatable() {
+                    UpdateState::ExternallyManaged {
+                        origin,
+                        release: Some(Box::new(info)),
+                    }
+                } else if info.update_available
+                    && !cfg.update_settings.is_version_skipped(&info.latest_version)
+                {
+                    UpdateState::Available(Box::new(info))
+                } else {
+                    UpdateState::UpToDate {
+                        current_version: info.current_version,
+                        checked_at_epoch_ms: info.checked_at_epoch_ms,
+                        from_cache: info.from_cache,
+                    }
+                }
+            }
+            None if !origin.is_self_updatable() => UpdateState::ExternallyManaged {
+                origin,
+                release: None,
+            },
+            None => UpdateState::Idle,
+        }
     }
 
     fn mock_restored_update_state_after_cancel(&self) -> UpdateState {
@@ -1400,6 +1472,100 @@ impl CoreBackend for MockCoreBackend {
         let current_cfg = self.config();
         SafetyGuard::check_command_with_break_glass(&cmd, &current_cfg, &self.break_glass, now_ms)?;
 
+        // Keep `execute` stack frame compact on debug threads by boxing each sub-dispatcher.
+        match cmd {
+            other @ (CoreCommand::InspectAutoScaling { .. }
+            | CoreCommand::PauseKedaScaledObject { .. }
+            | CoreCommand::InspectDeviceResources { .. }
+            | CoreCommand::InspectArgoCd { .. }
+            | CoreCommand::ArgoRolloutMutate { .. }
+            | CoreCommand::ArgoCdHardRefresh { .. }
+            | CoreCommand::ArgoCdTerminateOperation { .. }
+            | CoreCommand::InspectFluxCd { .. }
+            | CoreCommand::FluxForceSync { .. }
+            | CoreCommand::FluxPullSource { .. }
+            | CoreCommand::LoadFavorites
+            | CoreCommand::ToggleFavorite(_)
+            | CoreCommand::InspectExternalSecrets { .. }
+            | CoreCommand::ExternalSecretForceRefresh { .. }) => {
+                self.execute_lens_2026_command(other, events).await
+            }
+            other @ (CoreCommand::BuildImageInventory { .. }
+            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
+            | CoreCommand::RunComplianceScorecard { .. }
+            | CoreCommand::AnalyzeStrandedCapacity { .. }
+            | CoreCommand::VeleroTriggerBackup { .. }
+            | CoreCommand::FlaggerCanaryAction { .. }
+            | CoreCommand::LoadCustomViews
+            | CoreCommand::SaveCustomViews { .. }
+            | CoreCommand::TailContainerFile { .. }
+            | CoreCommand::DownloadContainerTarArchive { .. }
+            | CoreCommand::UploadContainerFile { .. }
+            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
+            | CoreCommand::ListCustomThemes
+            | CoreCommand::SaveCustomTheme(_)
+            | CoreCommand::InspectAiWorkloads { .. }
+            | CoreCommand::GenerateAutoFixPatch { .. }
+            | CoreCommand::InspectVClusterLineage { .. }
+            | CoreCommand::TestDesktopNotification { .. }) => {
+                self.execute_v020_command(other, events).await
+            }
+            other @ (CoreCommand::InspectCrossplane { .. }
+            | CoreCommand::CrossplaneMutateAnnotation { .. }
+            | CoreCommand::RunWhatIfSimulation(_)) => {
+                self.execute_xplane_whatif_command(other, events).await
+            }
+            other @ (CoreCommand::StartOtlpReceiver { .. }
+            | CoreCommand::StopOtlpReceiver
+            | CoreCommand::ClearOtlpTraces
+            | CoreCommand::GetOtlpTracesReport
+            | CoreCommand::ExportOtlpTracesJson { .. }
+            | CoreCommand::RunDnsProbeStatic { .. }
+            | CoreCommand::RunDnsProbeActive(_)
+            | CoreCommand::InspectAuthHealth { .. }) => {
+                self.execute_obs_net_command(other, events).await
+            }
+            CoreCommand::ApproveAiAction {
+                proposal_id,
+                confirmation_name,
+            } => {
+                Box::pin(self.mock_approve_ai_action(
+                    proposal_id,
+                    confirmation_name,
+                    &events,
+                    cancel,
+                ))
+                .await
+            }
+            other => Box::pin(self.execute_mock_part1(other, events, cancel)).await,
+        }
+    }
+
+    fn profile(&self) -> PlatformProfile {
+        self.profile.clone()
+    }
+
+    fn config(&self) -> AppConfig {
+        self.config
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    fn paths(&self) -> StandardPaths {
+        self.paths.clone()
+    }
+}
+
+impl MockCoreBackend {
+    #[inline(never)]
+    async fn execute_mock_part1(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        let now_ms = current_epoch_ms();
         match cmd {
             CoreCommand::ReloadKubeconfigs => {
                 drop(
@@ -1625,6 +1791,11 @@ impl CoreBackend for MockCoreBackend {
             } => {
                 let (yaml, triage, used_by, raw_json) =
                     self.build_resource_full_payload(&key, strip_managed_fields)?;
+                let provenance = self
+                    .mock_cluster_snapshot(&key.cluster_id)
+                    .ok()
+                    .map(|s| clustivo_analysis::trace_gitops_provenance(&s, &key, Some(&raw_json)));
+                let prov_key = key.clone();
                 drop(
                     events
                         .send(CoreEvent::ResourceFullLoaded {
@@ -1636,6 +1807,16 @@ impl CoreBackend for MockCoreBackend {
                         })
                         .await,
                 );
+                if let Some(chain) = provenance {
+                    drop(
+                        events
+                            .send(CoreEvent::GitOpsProvenanceReady {
+                                key: prov_key,
+                                chain,
+                            })
+                            .await,
+                    );
+                }
                 Ok(())
             }
             CoreCommand::DiffResources {
@@ -2525,24 +2706,33 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::PollMetrics { cluster_id, .. } => {
-                let series = {
+                let (series, node_names) = {
                     let world = self
                         .world
                         .read()
                         .map_err(|_| AppError::internal("mock world lock poisoned"))?;
-                    world
-                        .clusters
-                        .get(&cluster_id)
-                        .map(|c| c.metrics.clone())
-                        .ok_or_else(|| {
-                            AppError::not_found(format!("unknown cluster `{cluster_id}`"))
-                        })?
+                    let cluster = world.clusters.get(&cluster_id).ok_or_else(|| {
+                        AppError::not_found(format!("unknown cluster `{cluster_id}`"))
+                    })?;
+                    let nodes = cluster
+                        .resources
+                        .get(&ResourceKindRef::node().canonical_key())
+                        .map(|rows| rows.iter().map(|r| r.key.name.clone()).collect::<Vec<_>>())
+                        .unwrap_or_default();
+                    (cluster.metrics.clone(), nodes)
                 };
                 drop(
                     events
-                        .send(CoreEvent::MetricsUpdated { cluster_id, series })
+                        .send(CoreEvent::MetricsUpdated {
+                            cluster_id: cluster_id.clone(),
+                            series,
+                        })
                         .await,
                 );
+                for node_name in node_names {
+                    let stats = self.build_mock_kubelet_node_stats(cluster_id.clone(), node_name);
+                    drop(events.try_send(CoreEvent::KubeletNodeStatsReady(stats)));
+                }
                 Ok(())
             }
             CoreCommand::StoreNetworkProfileSecret { secret_ref, secret } => {
@@ -2586,7 +2776,18 @@ impl CoreBackend for MockCoreBackend {
                 );
                 Ok(())
             }
+            other => Box::pin(self.execute_mock_part2(other, events, cancel)).await,
+        }
+    }
 
+    #[inline(never)]
+    async fn execute_mock_part2(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        match cmd {
             // --- Round 1 Extended Resources, Mutations & Node Operations ---
             CoreCommand::SweepAllResources { filter } => {
                 self.mock_sweep_all_resources(filter, &events).await
@@ -3098,13 +3299,6 @@ impl CoreBackend for MockCoreBackend {
                 )
                 .await
             }
-            CoreCommand::ApproveAiAction {
-                proposal_id,
-                confirmation_name,
-            } => {
-                self.mock_approve_ai_action(proposal_id, confirmation_name, &events, cancel)
-                    .await
-            }
             CoreCommand::DenyAiAction { proposal_id } => {
                 self.mock_deny_ai_action(proposal_id, &events).await
             }
@@ -3114,7 +3308,19 @@ impl CoreBackend for MockCoreBackend {
             CoreCommand::GetEphemeralAuthToken { service } => {
                 self.mock_get_ephemeral_auth_token(service, &events).await
             }
+            other => Box::pin(self.execute_mock_part3(other, events, cancel)).await,
+        }
+    }
 
+    #[inline(never)]
+    async fn execute_mock_part3(
+        &self,
+        cmd: CoreCommand,
+        events: mpsc::Sender<CoreEvent>,
+        cancel: CancellationToken,
+    ) -> Result<(), AppError> {
+        let now_ms = current_epoch_ms();
+        match cmd {
             // --- Auto-Updater (F-17 Mock Flow) ---
             CoreCommand::CheckForUpdates { force } => {
                 drop(
@@ -3324,11 +3530,7 @@ impl CoreBackend for MockCoreBackend {
                 if let Ok(mut cfg) = self.config.write() {
                     cfg.update_settings.skipped_version = (!norm.is_empty()).then_some(norm);
                 }
-                let state = clustivo_types::UpdateState::UpToDate {
-                    current_version: env!("CARGO_PKG_VERSION").to_owned(),
-                    checked_at_epoch_ms: Some(current_epoch_ms()),
-                    from_cache: true,
-                };
+                let state = self.mock_state_after_skip_change();
                 let snapshot = self.mock_update_status_snapshot(state.clone());
                 drop(
                     events
@@ -3343,16 +3545,40 @@ impl CoreBackend for MockCoreBackend {
                 Ok(())
             }
             CoreCommand::SetUpdateSettings { settings } => {
+                let prev = self.config().update_settings;
                 if let Ok(mut cfg) = self.config.write() {
-                    cfg.update_settings = settings;
+                    cfg.update_settings = settings.clone();
                 }
-                let snapshot = self
-                    .mock_update_status_snapshot(self.mock_restored_update_state_after_cancel());
-                drop(
-                    events
-                        .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
-                        .await,
-                );
+                if prev.channel != settings.channel {
+                    if let Ok(mut g) = self.last_update_release.write() {
+                        *g = None;
+                    }
+                    let state = clustivo_types::UpdateState::Idle;
+                    let snapshot = self.mock_update_status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                } else if prev.skipped_version != settings.skipped_version {
+                    let state = self.mock_state_after_skip_change();
+                    let snapshot = self.mock_update_status_snapshot(state.clone());
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStateChanged(Box::new(state)))
+                            .await,
+                    );
+                    drop(
+                        events
+                            .send(CoreEvent::UpdateStatusSnapshot(Box::new(snapshot)))
+                            .await,
+                    );
+                }
                 Ok(())
             }
 
@@ -3823,56 +4049,10 @@ impl CoreBackend for MockCoreBackend {
                 self.mock_dispatch_wasm_extension_readonly(req, &events)
                     .await
             }
-            // --- Lens 2026 Sprints 2-3 (boxed to keep `execute` stack frame compact on debug threads) ---
-            other @ (CoreCommand::InspectAutoScaling { .. }
-            | CoreCommand::PauseKedaScaledObject { .. }
-            | CoreCommand::InspectDeviceResources { .. }
-            | CoreCommand::InspectArgoCd { .. }
-            | CoreCommand::ArgoRolloutMutate { .. }
-            | CoreCommand::ArgoCdHardRefresh { .. }
-            | CoreCommand::ArgoCdTerminateOperation { .. }
-            | CoreCommand::InspectFluxCd { .. }
-            | CoreCommand::FluxForceSync { .. }
-            | CoreCommand::InspectExternalSecrets { .. }
-            | CoreCommand::ExternalSecretForceRefresh { .. }) => {
-                self.execute_lens_2026_command(other, events).await
-            }
-            other @ (CoreCommand::BuildImageInventory { .. }
-            | CoreCommand::CheckOutdatedImagesAndCharts { .. }
-            | CoreCommand::RunComplianceScorecard { .. }
-            | CoreCommand::AnalyzeStrandedCapacity { .. }
-            | CoreCommand::VeleroTriggerBackup { .. }
-            | CoreCommand::FlaggerCanaryAction { .. }
-            | CoreCommand::LoadCustomViews
-            | CoreCommand::SaveCustomViews { .. }
-            | CoreCommand::TailContainerFile { .. }
-            | CoreCommand::DownloadContainerTarArchive { .. }
-            | CoreCommand::UploadContainerFile { .. }
-            | CoreCommand::ExportSlicedGitOpsDirectory { .. }
-            | CoreCommand::ListCustomThemes
-            | CoreCommand::SaveCustomTheme(_)
-            | CoreCommand::InspectAiWorkloads { .. }
-            | CoreCommand::GenerateAutoFixPatch { .. }
-            | CoreCommand::InspectVClusterLineage { .. }
-            | CoreCommand::TestDesktopNotification { .. }) => {
-                self.execute_v020_command(other, events).await
-            }
+            other => Err(AppError::internal(format!(
+                "unhandled mock command in part3: {other:?}"
+            ))),
         }
-    }
-
-    fn profile(&self) -> PlatformProfile {
-        self.profile.clone()
-    }
-
-    fn config(&self) -> AppConfig {
-        self.config
-            .read()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
-    }
-
-    fn paths(&self) -> StandardPaths {
-        self.paths.clone()
     }
 }
 

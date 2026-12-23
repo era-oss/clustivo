@@ -10,15 +10,15 @@
 
 use clustivo_i18n::{format_bytes, format_millicores, tr};
 use clustivo_types::{
-    HealthLevel, LocalDriftStatus, ObjectKey, OpenApiFieldDoc, PolicyReportResult,
-    ResourceCategory, ResourceKindRef, ResourceRecord, ResourceUid, TlsCertInfo, TlsCertStatus,
-    YamlTemplateCategory,
+    CpuMillicores, HealthLevel, LocalDriftStatus, MemoryBytes, ObjectKey, OpenApiFieldDoc,
+    PodTriageCause, PolicyReportResult, ResourceCategory, ResourceKindRef, ResourceRecord,
+    ResourceUid, TlsCertInfo, TlsCertStatus, YamlTemplateCategory, resolve_node_disk_summary,
 };
-use rune::{El, ScrollSpec, Tx, col, el, row, spacer, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, spacer, text};
 use rune_kit::diff::DiffView;
 use rune_kit::{
-    Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, DescriptionList,
-    ScrollBar, SegmentedControl, TextInput,
+    Button, ButtonVariant, CodeEditor, CodeView, Collapsible, ControlSize, ScrollBar,
+    SegmentedControl, StateColors, TextInput,
 };
 
 use crate::host::GuiHost;
@@ -247,9 +247,10 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     let is_wide = gui.inspector.presentation == InspectorPresentationMode::WideModal;
     let is_pinned = !gui.inspector_click_outside_close;
 
-    // Sticky 2-Row Inspector Header (~72px):
-    // Row 1: [←] [Kind] Truncated Name (click copies) · Health Pill · [⤢/⤡] [⤓] [📌] [×]
-    let mut row1 = row().w_full().min_w(0.0).gap(5.0).center_y();
+    // Status-Anchored Modern Inspector Header:
+    // Top 2px semantic status accent bar + Row 1 (readable title + window controls)
+    // + Row 2 (status pill + context breadcrumb + safety badges) + Row 3 (quick action strip).
+    let mut row1 = row().w_full().min_w(0.0).gap(6.0).center_y();
 
     if !gui.inspector.back_stack.is_empty() {
         row1 = row1.child(
@@ -267,9 +268,108 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
     }
 
     let copy_name = key.name.clone();
-    let full_name_help = key.name.clone();
+    let full_name_help = format!("{} (click to copy)", key.name);
+    let is_fav = gui.is_favorite(&key);
+    let fav_key = key.clone();
+    let mut win_controls = row().gap(2.0).shrink_by(0.0).center_y().child(
+        Button::new(if is_fav { "★" } else { "☆" })
+            .variant(if is_fav {
+                ButtonVariant::Submit
+            } else {
+                ButtonVariant::Ghost
+            })
+            .control_size(ControlSize::Small)
+            .help(if is_fav {
+                "Remove from ★ Favorites watchlist"
+            } else {
+                "Add to ★ Favorites watchlist"
+            })
+            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                dispatch(s, tx, GuiAction::ToggleFavoriteResource(fav_key.clone()));
+            })
+            .build(k)
+            .key("inspector-favorite-btn")
+            .label("Toggle Favorite"),
+    );
+    if !is_wide {
+        win_controls = win_controls.child(
+            Button::new("⤢")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(tr(lang, "inspector.expand_modal"))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleInspectorWideModal);
+                })
+                .build(k)
+                .key("inspector-wide-toggle-btn")
+                .label(tr(lang, "inspector.expand_modal")),
+        );
+    }
+    win_controls = win_controls
+        .child(
+            Button::new("⤓")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(tr(lang, "inspector.minimize_to_dock"))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::MinimizeInspectorToDock);
+                })
+                .build(k)
+                .key("inspector-minimize-btn")
+                .label(tr(lang, "a11y.minimize_inspector")),
+        )
+        .child(
+            Button::new("📌")
+                .variant(if is_pinned {
+                    ButtonVariant::Outline
+                } else {
+                    ButtonVariant::Ghost
+                })
+                .control_size(ControlSize::Small)
+                .help(if is_pinned {
+                    tr(lang, "inspector.unpin_drawer")
+                } else {
+                    tr(lang, "inspector.pin_drawer")
+                })
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::ToggleInspectorPin);
+                })
+                .build(k)
+                .key("inspector-pin-btn")
+                .label(if is_pinned {
+                    tr(lang, "inspector.unpin_drawer")
+                } else {
+                    tr(lang, "inspector.pin_drawer")
+                }),
+        )
+        .child(
+            Button::new("⧉")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .help(tr(lang, "inspector.tear_out"))
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::TearOutCurrentTabToWindow);
+                })
+                .build(k)
+                .key("inspector-tear-out-btn")
+                .label(tr(lang, "inspector.tear_out")),
+        );
+    if !is_wide {
+        win_controls = win_controls.child(
+            Button::new("×")
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    dispatch(s, tx, GuiAction::CloseInspector);
+                })
+                .build(k)
+                .key("inspector-close-btn")
+                .label(tr(lang, "a11y.close_inspector")),
+        );
+    }
+
     row1 = row1
-        .child(chip_pill(short_kind_label(&key.kind.kind), theme))
+        .child(kind_accent_pill(short_kind_label(&key.kind.kind), theme))
         .child(
             row()
                 .role("button")
@@ -291,101 +391,20 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
                 })
                 .child(
                     text(key.name.clone())
-                        .font(theme.ty_section)
+                        .font(if is_wide {
+                            theme.ty_page_title
+                        } else {
+                            theme.ty_section
+                        })
                         .color(k.c.text_base)
                         .truncate()
                         .shrink()
                         .min_w(0.0),
                 ),
         )
-        .child(status_pill(&status_label, status_colors, theme))
-        .child(
-            row()
-                .gap(2.0)
-                .shrink_by(0.0)
-                .center_y()
-                .child(
-                    Button::new(if is_wide { "⤡" } else { "⤢" })
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .help(if is_wide {
-                            tr(lang, "inspector.dock_side")
-                        } else {
-                            tr(lang, "inspector.expand_modal")
-                        })
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleInspectorWideModal);
-                        })
-                        .build(k)
-                        .key("inspector-wide-toggle-btn")
-                        .label(if is_wide {
-                            tr(lang, "inspector.dock_side")
-                        } else {
-                            tr(lang, "inspector.expand_modal")
-                        }),
-                )
-                .child(
-                    Button::new("⤓")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .help(tr(lang, "inspector.minimize_to_dock"))
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::MinimizeInspectorToDock);
-                        })
-                        .build(k)
-                        .key("inspector-minimize-btn")
-                        .label(tr(lang, "a11y.minimize_inspector")),
-                )
-                .child(
-                    Button::new("📌")
-                        .variant(if is_pinned {
-                            ButtonVariant::Outline
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .control_size(ControlSize::Small)
-                        .help(if is_pinned {
-                            tr(lang, "inspector.unpin_drawer")
-                        } else {
-                            tr(lang, "inspector.pin_drawer")
-                        })
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::ToggleInspectorPin);
-                        })
-                        .build(k)
-                        .key("inspector-pin-btn")
-                        .label(if is_pinned {
-                            tr(lang, "inspector.unpin_drawer")
-                        } else {
-                            tr(lang, "inspector.pin_drawer")
-                        }),
-                )
-                .child(
-                    Button::new("⧉")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .help(tr(lang, "inspector.tear_out"))
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::TearOutCurrentTabToWindow);
-                        })
-                        .build(k)
-                        .key("inspector-tear-out-btn")
-                        .label(tr(lang, "inspector.tear_out")),
-                )
-                .child(
-                    Button::new("×")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(s, tx, GuiAction::CloseInspector);
-                        })
-                        .build(k)
-                        .key("inspector-close-btn")
-                        .label(tr(lang, "a11y.close_inspector")),
-                ),
-        );
+        .child(win_controls);
 
-    // Row 2: Muted single-line context (`cluster · ns · age` + PROD/RO when active) + <=4 contextual actions
+    // Row 2: Health status pill + safety badges + breadcrumb context (`cluster · ns · age`)
     let age_str = record
         .map(|r| format_record_age(lang, r.created_at_epoch_ms, ctx.now_ms))
         .unwrap_or_else(|| "—".to_owned());
@@ -394,49 +413,80 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         gui.cluster_display_name(&key.cluster_id),
         key.namespace.as_deref().unwrap_or("cluster")
     );
-    let mut row2 = row()
-        .w_full()
-        .min_w(0.0)
-        .gap(6.0)
+    let mut status_badges = row()
+        .gap(5.0)
         .flex_wrap()
         .shrink()
+        .min_w(0.0)
         .center_y()
-        .child(
-            text(context_str)
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .truncate()
-                .grow(1.0)
-                .min_w(110.0),
-        );
+        .child(status_pill(&status_label, status_colors, theme));
     if is_prod {
-        row2 = row2.child(status_pill(
+        status_badges = status_badges.child(status_pill(
             tr(lang, "shell.prod_badge"),
             theme.k8s.prod_lock,
             theme,
         ));
     }
     if ro {
-        row2 = row2.child(status_pill(
+        status_badges = status_badges.child(status_pill(
             tr(lang, "shell.read_only_badge"),
             theme.k8s.read_only,
             theme,
         ));
     }
-    row2 = row2.child(render_header_primary_actions(ctx, &key, record, ro));
+
+    let primary_actions = render_header_primary_actions(ctx, &key, record, ro);
+    let mut header_inner = col()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .pt(8.0)
+        .pb(8.0)
+        .gap(6.0)
+        .child(row1);
+    if is_wide {
+        let wide_row2 = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_badges)
+            .child(
+                text(context_str)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(140.0),
+            )
+            .child(primary_actions);
+        header_inner = header_inner.child(wide_row2);
+    } else {
+        let context_row = row().w_full().min_w(0.0).center_y().child(
+            text(context_str)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+        header_inner = header_inner
+            .child(status_badges)
+            .child(context_row)
+            .child(primary_actions);
+    }
 
     let header = col()
         .key("inspector-header")
         .w_full()
         .min_w(0.0)
-        .px(12.0)
-        .py(8.0)
-        .gap(5.0)
         .fill(k.c.layer_01)
-        .child(row1)
-        .child(row2);
+        .child(el().w_full().h(2.0).fill(status_colors.fg).a11y_hidden())
+        .child(header_inner);
 
-    // Smart Contextual Tabs (4–5 tabs max, ZERO dead-end tabs!)
+    // Modern IDE Underline Tab Strip (4–5 smart contextual tabs, ZERO dead-end tabs!)
     let (event_count, has_warn_events) = count_matching_events(gui, &key);
     let visible_tabs = visible_inspector_tabs(&key.kind.kind);
     let mut tab_bar = row()
@@ -444,12 +494,12 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
         .w_full()
         .min_w(0.0)
         .px(10.0)
-        .py(5.0)
-        .gap(4.0)
+        .pt(4.0)
+        .gap(2.0)
         .flex_wrap()
         .shrink()
         .center_y()
-        .fill(k.c.bg_deep);
+        .fill(k.c.layer_01);
     for tab in visible_tabs {
         let active = if tab == InspectorTab::Yaml {
             matches!(
@@ -460,43 +510,85 @@ pub fn render<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>) -> El {
             gui.inspector.tab == tab
         };
         let label = match tab {
-            InspectorTab::Overview => tr(lang, "inspector.overview").to_owned(),
-            InspectorTab::Secrets => tr(lang, "inspector.data").to_owned(),
-            InspectorTab::Yaml => tr(lang, "inspector.yaml").to_owned(),
-            InspectorTab::Events => {
-                if event_count > 0 {
-                    format!("{} ({event_count})", tr(lang, "inspector.events"))
-                } else {
-                    tr(lang, "inspector.events").to_owned()
-                }
-            }
-            InspectorTab::Files => tr(lang, "inspector.files").to_owned(),
-            InspectorTab::Actions => tr(lang, "inspector.actions").to_owned(),
-            InspectorTab::Form => tr(lang, "inspector.form").to_owned(),
-            InspectorTab::Diff => tr(lang, "inspector.diff").to_owned(),
-            InspectorTab::EgoMap => tr(lang, "inspector.ego_map").to_owned(),
+            InspectorTab::Overview => tr(lang, "inspector.overview"),
+            InspectorTab::Secrets => tr(lang, "inspector.data"),
+            InspectorTab::Yaml => tr(lang, "inspector.yaml"),
+            InspectorTab::Events => tr(lang, "inspector.events"),
+            InspectorTab::Files => tr(lang, "inspector.files"),
+            InspectorTab::Actions => tr(lang, "inspector.actions"),
+            InspectorTab::Form => tr(lang, "inspector.form"),
+            InspectorTab::Diff => tr(lang, "inspector.diff"),
+            InspectorTab::EgoMap => tr(lang, "inspector.ego_map"),
         };
-        let mut tab_el = Button::new(label)
-            .variant(if active {
-                ButtonVariant::Submit
+
+        let mut tab_label_row = row()
+            .shrink_by(0.0)
+            .center_y()
+            .gap(5.0)
+            .px(10.0)
+            .py(6.0)
+            .child(
+                text(label)
+                    .font(if active {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(if active {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    }),
+            );
+        if tab == InspectorTab::Events && event_count > 0 {
+            let badge_cols = if has_warn_events {
+                theme.k8s.pending
             } else {
-                ButtonVariant::Ghost
+                theme.k8s.neutral
+            };
+            tab_label_row = tab_label_row.child(
+                row()
+                    .shrink_by(0.0)
+                    .center_y()
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(999.0)
+                    .fill(badge_cols.bg)
+                    .border(1.0, badge_cols.border)
+                    .child(
+                        text(event_count.to_string())
+                            .font(theme.ty_overline)
+                            .color(badge_cols.fg),
+                    ),
+            );
+        }
+
+        let tab_el = col()
+            .key(format!("inspector-tab-{tab:?}"))
+            .role("tab")
+            .label(label)
+            .shrink_by(0.0)
+            .radius(5.0)
+            .fill(if active {
+                k.c.layer_02
+            } else {
+                Color::TRANSPARENT
             })
-            .control_size(ControlSize::Small)
             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
                 dispatch(s, tx, GuiAction::SetInspectorTab(tab));
             })
-            .build(k)
-            .key(format!("inspector-tab-{tab:?}"));
-        if tab == InspectorTab::Events && has_warn_events && !active {
-            tab_el = row()
-                .shrink_by(0.0)
-                .center_y()
-                .radius(6.0)
-                .fill(theme.k8s.pending.bg)
-                .border(1.0, theme.k8s.pending.border)
-                .child(tab_el);
-        }
+            .child(tab_label_row)
+            .child(
+                el().w_full()
+                    .h(2.0)
+                    .radius(1.0)
+                    .fill(if active {
+                        k.c.text_accent
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .a11y_hidden(),
+            );
         tab_bar = tab_bar.child(tab_el);
     }
 
@@ -540,7 +632,234 @@ fn short_kind_label(kind: &str) -> &str {
         "PersistentVolume" => "PV",
         "ConfigMap" => "CM",
         "ServiceAccount" => "SA",
+        "HorizontalPodAutoscaler" => "HPA",
+        "NetworkPolicy" => "NetPol",
         other => other,
+    }
+}
+
+/// Crisp tinted Kind badge used in the Inspector header so the resource kind stands out cleanly.
+fn kind_accent_pill(label: &str, theme: &crate::theme::ClustivoTheme) -> El {
+    let info = theme.kit.c.info;
+    row()
+        .shrink_by(0.0)
+        .center_y()
+        .px(7.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(info.bg)
+        .border(1.0, info.border)
+        .child(text(label).font(theme.ty_overline).color(info.fg))
+}
+
+/// Compact inline clickable reference chip (Node, ServiceAccount, Owner, Image) without Ghost padding shift.
+fn inline_link_chip<S: GuiHost>(
+    label: &str,
+    help: &str,
+    accent: bool,
+    theme: &crate::theme::ClustivoTheme,
+    on_press: impl Fn(&mut S, &mut Tx) + 'static,
+) -> El {
+    let k = &theme.kit;
+    let (bg, border, fg) = if accent {
+        (k.c.info.bg, k.c.info.border, k.c.info.fg)
+    } else {
+        (k.c.layer_02, k.c.border_weak, k.c.text_base)
+    };
+    row()
+        .role("button")
+        .label(label)
+        .help(help)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .gap(4.0)
+        .px(7.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(bg)
+        .border(1.0, border)
+        .on_press_tx(on_press)
+        .child(
+            text(label)
+                .font(theme.ty_mono_num)
+                .color(fg)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+}
+
+/// Compact metric tile for the Inspector Hero KPI Strip (supports optional micro progress bar).
+fn kpi_metric_tile(
+    label: &str,
+    value: &str,
+    sublabel: Option<&str>,
+    value_color: Color,
+    bar: Option<(f32, Color)>,
+    theme: &crate::theme::ClustivoTheme,
+) -> El {
+    let k = &theme.kit;
+    let mut tile = col()
+        .grow(1.0)
+        .min_w(116.0)
+        .px(10.0)
+        .py(8.0)
+        .gap(4.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
+        .child(
+            text(label)
+                .font(theme.ty_overline)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(value)
+                .font(theme.ty_section)
+                .color(value_color)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    if let Some((frac, bar_col)) = bar {
+        let clamped = frac.clamp(0.0, 1.0);
+        tile = tile.child(
+            row()
+                .w_full()
+                .h(4.0)
+                .radius(2.0)
+                .fill(k.c.layer_03)
+                .child(
+                    el().grow(clamped.max(0.02))
+                        .h_full()
+                        .radius(2.0)
+                        .fill(bar_col)
+                        .a11y_hidden(),
+                )
+                .child(el().grow((1.0 - clamped).max(0.0)).h_full().a11y_hidden()),
+        );
+    }
+    if let Some(sub) = sublabel.filter(|s| !s.is_empty()) {
+        tile = tile.child(
+            text(sub)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        );
+    }
+    tile
+}
+
+/// Clean section container card (`layer_01` + hairline border, zero box-in-box clutter).
+fn inspector_section_card(theme: &crate::theme::ClustivoTheme) -> El {
+    let k = &theme.kit;
+    col()
+        .w_full()
+        .min_w(0.0)
+        .padding(11.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
+}
+
+/// Aligned metadata row inside an Inspector section card supporting arbitrary value elements.
+fn meta_kv_el(label: &str, value_el: El, theme: &crate::theme::ClustivoTheme) -> El {
+    let k = &theme.kit;
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .py(2.0)
+        .child(
+            text(label)
+                .w(102.0)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate()
+                .shrink_by(0.0),
+        )
+        .child(row().grow(1.0).min_w(0.0).center_y().child(value_el))
+}
+
+/// Compact monospaced metadata row inside an Inspector section card.
+fn meta_kv_mono(label: &str, value: &str, theme: &crate::theme::ClustivoTheme) -> El {
+    let k = &theme.kit;
+    meta_kv_el(
+        label,
+        text(value)
+            .font(theme.ty_mono_num)
+            .color(k.c.text_base)
+            .selectable(true)
+            .wrap()
+            .w_full()
+            .min_w(0.0),
+        theme,
+    )
+}
+
+/// UTF-8-safe character-boundary truncation adding `…` when `s` exceeds `max_chars` Unicode scalar values.
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    match s.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => format!("{}…", &s[..byte_idx]),
+        None => s.to_owned(),
+    }
+}
+
+/// Formats an ISO-8601 timestamp (`2026-12-23T08:21:08Z`) into a compact readable UTC stamp.
+fn compact_iso_timestamp(ts: &str) -> String {
+    let trimmed = ts.trim();
+    if let Some((date, time_part)) = trimmed.split_once('T') {
+        let hhmmss = time_part
+            .trim_end_matches('Z')
+            .split('.')
+            .next()
+            .unwrap_or(time_part);
+        if date.len() >= 10 {
+            return format!("{} {}Z", &date[5..10], hhmmss);
+        }
+        return format!("{hhmmss}Z");
+    }
+    trimmed.to_owned()
+}
+
+/// Semantic utilization bar color (accent <70%, pending 70–89%, failed >=90%).
+fn util_bar_color(frac: f32, theme: &crate::theme::ClustivoTheme) -> Color {
+    if frac >= 0.90 {
+        theme.k8s.failed.fg
+    } else if frac >= 0.70 {
+        theme.k8s.pending.fg
+    } else {
+        theme.kit.c.text_accent
+    }
+}
+
+/// Semantic disk utilization bar color (healthy <80%, warning 80–89%, critical >=90%).
+fn disk_util_bar_color(frac: f32, theme: &crate::theme::ClustivoTheme) -> Color {
+    if frac >= 0.90 {
+        theme.k8s.failed.fg
+    } else if frac >= 0.80 {
+        theme.k8s.pending.fg
+    } else {
+        theme.k8s.running.fg
+    }
+}
+
+/// Semantic QoS pill colors for Kubernetes Pod QoS classes.
+fn qos_colors(qos: &str, theme: &crate::theme::ClustivoTheme) -> StateColors {
+    if qos.eq_ignore_ascii_case("Guaranteed") {
+        theme.k8s.running
+    } else if qos.eq_ignore_ascii_case("Burstable") {
+        theme.kit.c.info
+    } else {
+        theme.k8s.pending
     }
 }
 
@@ -1157,6 +1476,121 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
 
     let mut content = col().w_full().min_w(0.0).padding(12.0).gap(10.0);
 
+    // FL-03: Unified GitOps Provenance Breadcrumb (Flux CD / Argo CD / Native Helm)
+    if let Some(chain) = &gui.inspector.gitops_provenance
+        && !chain.unmanaged
+        && !chain.hops.is_empty()
+    {
+        let tool_badge = match chain.tool {
+            clustivo_types::GitOpsProvenanceTool::FluxCd => "Flux CD",
+            clustivo_types::GitOpsProvenanceTool::ArgoCd => "Argo CD",
+            clustivo_types::GitOpsProvenanceTool::Helm => "Helm",
+            clustivo_types::GitOpsProvenanceTool::Unmanaged => "Unmanaged",
+        };
+        let ro = gui.is_read_only(Some(&key.cluster_id));
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(
+                text(tr(lang, "gitops.provenance_title"))
+                    .font(theme.ty_overline)
+                    .color(k.c.text_muted),
+            )
+            .child(status_pill(tool_badge, theme.k8s.running, theme));
+        if let Some(rev) = &chain.revision {
+            hdr = hdr.child(chip_pill(rev, theme));
+        }
+        if let (Some(rec_key), Some(rec_tool)) = (&chain.reconciler_key, chain.reconciler_tool) {
+            let rk = rec_key.clone();
+            hdr = hdr.child(spacer()).child(
+                Button::new("Pull & Reconcile")
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(ro)
+                    .help(if ro {
+                        "Blocked by Read-Only Lock (SafetyGuard)"
+                    } else {
+                        "Trigger GitOps reconciliation on managing controller"
+                    })
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        let action = match rec_tool {
+                            clustivo_types::GitOpsTool::FluxKustomization
+                            | clustivo_types::GitOpsTool::FluxHelmRelease => {
+                                ConfirmActionKind::FluxForceSync { key: rk.clone() }
+                            }
+                            _ => ConfirmActionKind::GitOpsReconcile {
+                                key: rk.clone(),
+                                tool: rec_tool,
+                            },
+                        };
+                        dispatch(s, tx, GuiAction::RequestMutation(action));
+                    })
+                    .build(k)
+                    .key("inspector-gitops-reconcile-btn"),
+            );
+        }
+
+        let mut trail = row()
+            .key("inspector-gitops-provenance-trail")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .flex_wrap()
+            .shrink()
+            .center_y();
+        for (h_idx, hop) in chain.hops.iter().enumerate() {
+            if h_idx > 0 {
+                trail = trail.child(
+                    text("›")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .shrink_by(0.0),
+                );
+            }
+            let hop_label = match hop.detail.as_deref().filter(|d| !d.is_empty()) {
+                Some(det) => format!("{}: {} ({det})", hop.kind, hop.name),
+                None => format!("{}: {}", hop.kind, hop.name),
+            };
+            if let Some(hop_key) = hop.key.clone() {
+                trail = trail.child(
+                    Button::new(hop_label)
+                        .variant(if h_idx + 1 == chain.hops.len() {
+                            ButtonVariant::Submit
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: hop_key.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        })
+                        .build(k)
+                        .key(format!("inspector-prov-hop-{h_idx}")),
+                );
+            } else {
+                trail = trail.child(chip_pill(&hop_label, theme));
+            }
+        }
+
+        content = content.child(
+            card_shell(theme)
+                .key("inspector-gitops-provenance-card")
+                .gap(6.0)
+                .child(hdr)
+                .child(trail),
+        );
+    }
+
     // F-23.8 Active Runtime Security Alerts Banner for this Pod/Workload
     if let Some(cs) = gui.clusters.get(&key.cluster_id)
         && let Some(rt) = cs.runtime_security.as_ref()
@@ -1244,92 +1678,149 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     if let Some(triage) = &gui.inspector.triage {
         let prev_key = key.clone();
         let live_key = key.clone();
-        let mut triage_card = col()
-            .key("inspector-triage-card")
+        let cause_label = match triage.cause {
+            PodTriageCause::OomKilled => "OOMKilled",
+            PodTriageCause::CrashLoopBackOff => "CrashLoopBackOff",
+            PodTriageCause::ImagePullBackOff => "ImagePullBackOff",
+            PodTriageCause::CreateContainerConfigError => "ConfigError",
+            PodTriageCause::Unschedulable => "Unschedulable",
+            PodTriageCause::ProbeFailure => "ProbeFailure",
+            PodTriageCause::TerminatingStuck => "Terminating",
+            PodTriageCause::Healthy => "Healthy",
+            PodTriageCause::UnknownFailure => "Failure",
+        };
+        let mut badge_row = row()
             .w_full()
             .min_w(0.0)
-            .padding(12.0)
             .gap(6.0)
-            .radius(8.0)
-            .fill(theme.k8s.failed.bg)
-            .border(1.0, theme.k8s.failed.border)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(cause_label, theme.k8s.failed, theme));
+        if let Some(cname) = &triage.container_name {
+            badge_row = badge_row.child(chip_pill(cname, theme));
+        }
+        if let Some(code) = triage.exit_code {
+            badge_row = badge_row.child(chip_pill(&format!("Exit {code}"), theme));
+        }
+
+        let mut triage_body = col()
+            .grow(1.0)
+            .min_w(0.0)
+            .padding(11.0)
+            .gap(6.0)
+            .child(badge_row)
             .child(
-                row().w_full().min_w(0.0).gap(6.0).center_y().child(
-                    text(format!("Triage: {}", triage.headline))
-                        .font(theme.ty_section)
-                        .color(theme.k8s.failed.fg)
-                        .wrap()
-                        .grow(1.0)
-                        .min_w(0.0),
-                ),
-            )
-            .child(
-                text(triage.explanation.clone())
-                    .font(k.ty.small)
+                text(triage.headline.clone())
+                    .font(theme.ty_section)
                     .color(k.c.text_base)
                     .wrap()
                     .w_full()
                     .min_w(0.0),
-            );
-        if let Some(code) = triage.exit_code {
-            triage_card = triage_card.child(
-                text(format!("Last exit code: {code}"))
-                    .font(theme.ty_mono_num)
-                    .color(theme.k8s.failed.fg),
-            );
-        }
-        for step in &triage.suggested_actions {
-            triage_card = triage_card.child(
-                text(format!("• {step}"))
+            )
+            .child(
+                text(triage.explanation.clone())
                     .font(k.ty.small)
                     .color(k.c.text_muted)
                     .wrap()
                     .w_full()
                     .min_w(0.0),
             );
+        if !triage.suggested_actions.is_empty() {
+            let mut steps_col = col().w_full().min_w(0.0).gap(3.0).pt(2.0);
+            for step in &triage.suggested_actions {
+                steps_col = steps_col.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .child(text("→").font(k.ty.small).color(theme.k8s.failed.fg))
+                        .child(
+                            text(step.clone())
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .grow(1.0)
+                                .min_w(0.0),
+                        ),
+                );
+            }
+            triage_body = triage_body.child(steps_col);
         }
-        triage_card = triage_card.child(
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .pt(4.0)
-                .child(
-                    Button::new(tr(lang, "logs.previous"))
-                        .variant(ButtonVariant::Submit)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::StartLogsForKey {
-                                    key: prev_key.clone(),
-                                    previous: true,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .key("inspector-triage-prev-logs-btn"),
-                )
-                .child(
-                    Button::new(tr(lang, "action.logs"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::StartLogsForKey {
-                                    key: live_key.clone(),
-                                    previous: false,
-                                },
-                            );
-                        })
-                        .build(k),
-                ),
-        );
+
+        let mut action_row = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .pt(4.0)
+            .child(
+                Button::new(tr(lang, "logs.previous"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: prev_key.clone(),
+                                previous: true,
+                            },
+                        );
+                    })
+                    .build(k)
+                    .key("inspector-triage-prev-logs-btn"),
+            )
+            .child(
+                Button::new(tr(lang, "action.logs"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::StartLogsForKey {
+                                key: live_key.clone(),
+                                previous: false,
+                            },
+                        );
+                    })
+                    .build(k),
+            );
+        if triage.cause == PodTriageCause::OomKilled && key.kind.kind == "Pod" {
+            let resize_key = key.clone();
+            let write_disabled = gui.is_read_only(Some(&key.cluster_id))
+                || gui
+                    .action_gate_reason(Some(&key.cluster_id), RbacPerm::MutateWorkloads, true)
+                    .is_some();
+            action_row = action_row.child(
+                Button::new(tr(lang, "resize.btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .disabled(write_disabled)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(s, tx, GuiAction::OpenPodResizeModal(resize_key.clone()));
+                    })
+                    .build(k),
+            );
+        }
+        triage_body = triage_body.child(action_row);
+
+        let triage_card = row()
+            .key("inspector-triage-card")
+            .w_full()
+            .min_w(0.0)
+            .radius(8.0)
+            .fill(theme.k8s.failed.bg)
+            .border(1.0, theme.k8s.failed.border)
+            .child(
+                el().w(3.0)
+                    .radius(2.0)
+                    .fill(theme.k8s.failed.fg)
+                    .a11y_hidden(),
+            )
+            .child(triage_body);
         content = content.child(triage_card);
     }
 
@@ -1341,16 +1832,19 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     let is_wide = gui.inspector.presentation == InspectorPresentationMode::WideModal;
     let raw_json = gui.inspector.raw_json.as_ref();
 
-    // Compact 2-Column Summary (`rune_kit::DescriptionList`, zero outer card box, no redundant Name/Namespace)
+    // At-a-Glance Hero KPI Metric Strip (Pod resources/readiness/restarts or Kind-specific KPIs)
+    let kpi_strip = render_hero_kpi_strip(ctx, key, record, raw_json);
+
+    // Structured Identity & Metadata Card (kind-aware, zero redundant Name/Namespace)
     let summary_section = render_overview_summary_list(ctx, key, record, raw_json);
 
-    // Single-Row Wrapping Conditions Pill Strip (`tr(lang, "inspector.conditions")`)
+    // Structured Conditions Card (`tr(lang, "inspector.conditions")`)
     let conditions_section = render_conditions_strip(ctx, raw_json);
 
-    // Interactive Pod Containers `(ready/total)` OR Workload Derived Health / Service Quick Ops
+    // Interactive Pod Containers `(ready/total)` OR Workload Derived Health + Pod Template Spec
     let primary_kind_section = render_primary_kind_section(ctx, key, record, raw_json);
 
-    // Pod Startup Latency Waterfall (collapsed by default when healthy; auto-open when unhealthy or slow)
+    // Pod Startup Latency Waterfall (auto-opened when unhealthy or slow >10s)
     let waterfall_section = render_startup_waterfall_section(ctx, key, record);
 
     // TLS Cert Section (`BUG-12`, flat inner content inside hairline collapsible — ZERO box-in-box!)
@@ -1365,38 +1859,32 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         ))
     } else if key.kind.kind == "Secret" || key.kind.kind == "Ingress" {
         Some(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .child(h_divider(k.c.border_weak))
-                .child(
-                    row()
-                        .w_full()
-                        .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .center_y()
-                        .py(4.0)
-                        .child(
-                            text(tr(lang, "inspector.tls_expiry"))
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_muted)
-                                .grow(1.0)
-                                .min_w(0.0),
-                        )
-                        .child(
-                            Button::new(tr(lang, "inspector.inspect_tls_certs"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(s, tx, GuiAction::InspectTlsCerts);
-                                })
-                                .build(k)
-                                .key("inspector-inspect-tls-btn"),
-                        ),
-                ),
+            inspector_section_card(theme).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(tr(lang, "inspector.tls_expiry"))
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_muted)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    )
+                    .child(
+                        Button::new(tr(lang, "inspector.inspect_tls_certs"))
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(s, tx, GuiAction::InspectTlsCerts);
+                            })
+                            .build(k)
+                            .key("inspector-inspect-tls-btn"),
+                    ),
+            ),
         )
     } else {
         None
@@ -1412,7 +1900,8 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     let external_links_section = render_external_links_section(ctx, key, record, raw_json);
 
     if is_wide {
-        // Wide Modal 2-Column Split (`45%` Summary/Conditions/Metadata/Relationships | `55%` Containers/Waterfall/Events)
+        // Wide Modal Layout: Full-width Hero KPI Strip across top, then balanced 2-Column Split
+        // (`46%` Alerts/Triage/Metadata/Conditions/Labels/Relationships | `54%` Containers/Template/Waterfall/Events)
         let mut left_col = content.child(summary_section);
         if let Some(cond) = conditions_section {
             left_col = left_col.child(cond);
@@ -1434,15 +1923,24 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
         }
         right_col = right_col.child(render_wide_recent_events_preview(ctx, key));
 
-        let split_body = row()
+        let mut wide_outer = col()
             .key("inspector-overview-wide-split")
             .w_full()
             .min_w(0.0)
             .padding(14.0)
-            .gap(16.0)
-            .child(left_col.grow(45.0).min_w(0.0).padding(0.0))
-            .child(el().w(1.0).h_full().fill(k.c.border_weak).a11y_hidden())
-            .child(right_col.grow(55.0).min_w(0.0));
+            .gap(12.0);
+        if let Some(kpi) = kpi_strip {
+            wide_outer = wide_outer.child(kpi);
+        }
+        wide_outer = wide_outer.child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(14.0)
+                .child(left_col.grow(46.0).min_w(0.0).padding(0.0))
+                .child(el().w(1.0).h_full().fill(k.c.border_weak).a11y_hidden())
+                .child(right_col.grow(54.0).min_w(0.0)),
+        );
 
         col()
             .w_full()
@@ -1453,9 +1951,12 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .child(split_body)
+            .child(wide_outer)
             .scroll_bar(k)
     } else {
+        if let Some(kpi) = kpi_strip {
+            content = content.child(kpi);
+        }
         content = content.child(summary_section);
         if let Some(cond) = conditions_section {
             content = content.child(cond);
@@ -1488,7 +1989,7 @@ fn render_overview<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types:
     }
 }
 
-/// Flat hairline collapsible section (`Collapsible::ghost()`, ZERO heavy outer card border).
+/// Clean framed collapsible section card (`layer_01` + hairline border, zero box-in-box nesting).
 /// Supports both `default_open = true` and `default_open = false` using `collapsed_inspector_cards`
 /// as a symmetric user-toggle set keyed by `(gvk, card_id)`.
 fn flat_collapsible_section<S: GuiHost>(
@@ -1499,7 +2000,8 @@ fn flat_collapsible_section<S: GuiHost>(
     trailing: Option<El>,
     body: El,
 ) -> El {
-    let k = &ctx.theme.kit;
+    let theme = ctx.theme;
+    let k = &theme.kit;
     let dispatch = ctx.dispatch;
     let gvk_prefix = ctx
         .gui
@@ -1520,7 +2022,7 @@ fn flat_collapsible_section<S: GuiHost>(
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             dispatch(s, tx, GuiAction::ToggleInspectorCard(scoped_id.clone()));
         })
-        .child(col().w_full().min_w(0.0).pt(6.0).gap(6.0).child(body));
+        .child(col().w_full().min_w(0.0).pt(8.0).gap(8.0).child(body));
     if let Some(tr_el) = trailing {
         coll = coll.trailing(tr_el);
     }
@@ -1529,9 +2031,790 @@ fn flat_collapsible_section<S: GuiHost>(
         .key(format!("inspector-card-{card_id}"))
         .w_full()
         .min_w(0.0)
-        .gap(4.0)
-        .child(h_divider(k.c.border_weak))
+        .px(11.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(k.c.layer_01)
+        .border(if theme.high_contrast { 1.5 } else { 1.0 }, k.c.border_weak)
         .child(coll.build(k))
+}
+
+/// At-a-Glance Hero KPI Metric Strip tailored to Pod and every generic Kubernetes resource kind.
+fn render_hero_kpi_strip<S: GuiHost>(
+    ctx: &ViewRenderCtx<'_, S>,
+    key: &ObjectKey,
+    record: Option<&ResourceRecord>,
+    raw_json: Option<&serde_json::Value>,
+) -> Option<El> {
+    let theme = ctx.theme;
+    let k = &theme.kit;
+    let lang = ctx.lang;
+    let mut tiles: Vec<El> = Vec::new();
+
+    match key.kind.kind.as_str() {
+        "Pod" => {
+            let containers = extract_pod_container_details(raw_json);
+            let main_and_sidecar: Vec<_> = containers.iter().filter(|c| c.role != "init").collect();
+            let init_cnt = containers.iter().filter(|c| c.role == "init").count();
+            let sidecar_cnt = containers.iter().filter(|c| c.role == "sidecar").count();
+            let ready_cnt = main_and_sidecar.iter().filter(|c| c.ready).count();
+            let total_cnt = main_and_sidecar.len();
+
+            if total_cnt > 0 {
+                let mut sub_parts = Vec::new();
+                if init_cnt > 0 {
+                    sub_parts.push(format!("+{init_cnt} init"));
+                }
+                if sidecar_cnt > 0 {
+                    sub_parts.push(format!("{sidecar_cnt} sidecar"));
+                }
+                let sub = if sub_parts.is_empty() {
+                    if ready_cnt == total_cnt {
+                        "All ready".to_owned()
+                    } else {
+                        format!("{} unready", total_cnt.saturating_sub(ready_cnt))
+                    }
+                } else {
+                    sub_parts.join(" · ")
+                };
+                let col_ready = if ready_cnt == total_cnt {
+                    theme.k8s.running.fg
+                } else if ready_cnt == 0 {
+                    theme.k8s.failed.fg
+                } else {
+                    theme.k8s.pending.fg
+                };
+                tiles.push(kpi_metric_tile(
+                    "READY",
+                    &format!("{ready_cnt} / {total_cnt}"),
+                    Some(&sub),
+                    col_ready,
+                    Some((ready_cnt as f32 / total_cnt.max(1) as f32, col_ready)),
+                    theme,
+                ));
+            } else if let Some(rec) = record
+                && let Some((rdy, tot)) = rec.ready_ratio
+            {
+                let col_ready = if rdy >= tot && tot > 0 {
+                    theme.k8s.running.fg
+                } else {
+                    theme.k8s.pending.fg
+                };
+                tiles.push(kpi_metric_tile(
+                    "READY",
+                    &format!("{rdy} / {tot}"),
+                    None,
+                    col_ready,
+                    Some((rdy as f32 / tot.max(1) as f32, col_ready)),
+                    theme,
+                ));
+            }
+
+            let total_restarts = if !containers.is_empty() {
+                containers.iter().map(|c| c.restarts).sum::<u64>()
+            } else {
+                u64::from(record.and_then(|r| r.restarts).unwrap_or(0))
+            };
+            let last_term_sub = containers.iter().find_map(|c| {
+                c.last_termination.as_ref().map(|lt| {
+                    if let Some(ec) = lt.exit_code {
+                        format!("{} · Exit {ec}", lt.reason)
+                    } else {
+                        lt.reason.clone()
+                    }
+                })
+            });
+            let restart_col = if total_restarts >= 3 {
+                theme.k8s.failed.fg
+            } else if total_restarts > 0 {
+                theme.k8s.pending.fg
+            } else {
+                k.c.text_base
+            };
+            tiles.push(kpi_metric_tile(
+                "RESTARTS",
+                &format!("{total_restarts}↺"),
+                last_term_sub.as_deref().or(Some(if total_restarts == 0 {
+                    "Clean run"
+                } else {
+                    "Recent restarts"
+                })),
+                restart_col,
+                None,
+                theme,
+            ));
+
+            // CPU tile (aggregate container specs as fallback when record requests/limits unset)
+            let (spec_cpu_req, spec_cpu_lim, spec_mem_req, spec_mem_lim) =
+                sum_pod_container_resources(&containers);
+            let cpu_usage = record.and_then(|r| r.cpu_usage_m);
+            let cpu_req = record.and_then(|r| r.cpu_request_m).or(spec_cpu_req);
+            let cpu_lim = record.and_then(|r| r.cpu_limit_m).or(spec_cpu_lim);
+            let cpu_val = cpu_usage
+                .map(|u| format_millicores(lang, u))
+                .or_else(|| cpu_req.map(|r| format!("req {}", format_millicores(lang, r))))
+                .unwrap_or_else(|| "—".to_owned());
+            let cpu_bar = match (cpu_usage, cpu_lim.or(cpu_req)) {
+                (Some(u), Some(den)) if den > 0 => {
+                    let frac = (u as f32 / den as f32).clamp(0.0, 1.0);
+                    Some((frac, util_bar_color(frac, theme)))
+                }
+                _ => None,
+            };
+            let cpu_sub = match (cpu_req, cpu_lim) {
+                (Some(rq), Some(lm)) => format!(
+                    "req {} · lim {}",
+                    format_millicores(lang, rq),
+                    format_millicores(lang, lm)
+                ),
+                (Some(rq), None) => format!("req {} · no limit", format_millicores(lang, rq)),
+                (None, Some(lm)) => format!("lim {}", format_millicores(lang, lm)),
+                (None, None) => "No limits set".to_owned(),
+            };
+            tiles.push(kpi_metric_tile(
+                "CPU",
+                &cpu_val,
+                Some(&cpu_sub),
+                cpu_bar.map(|(_, c)| c).unwrap_or(k.c.text_base),
+                cpu_bar,
+                theme,
+            ));
+
+            let mem_usage = record.and_then(|r| r.mem_usage_bytes);
+            let mem_req = record.and_then(|r| r.mem_request_bytes).or(spec_mem_req);
+            let mem_lim = record.and_then(|r| r.mem_limit_bytes).or(spec_mem_lim);
+            let mem_val = mem_usage
+                .map(|u| format_bytes(lang, u))
+                .or_else(|| mem_req.map(|r| format!("req {}", format_bytes(lang, r))))
+                .unwrap_or_else(|| "—".to_owned());
+            let mem_bar = match (mem_usage, mem_lim.or(mem_req)) {
+                (Some(u), Some(den)) if den > 0 => {
+                    let frac = (u as f32 / den as f32).clamp(0.0, 1.0);
+                    Some((frac, util_bar_color(frac, theme)))
+                }
+                _ => None,
+            };
+            let mem_sub = match (mem_req, mem_lim) {
+                (Some(rq), Some(lm)) => {
+                    format!(
+                        "req {} · lim {}",
+                        format_bytes(lang, rq),
+                        format_bytes(lang, lm)
+                    )
+                }
+                (Some(rq), None) => format!("req {} · no limit", format_bytes(lang, rq)),
+                (None, Some(lm)) => format!("lim {}", format_bytes(lang, lm)),
+                (None, None) => "No limits set".to_owned(),
+            };
+            tiles.push(kpi_metric_tile(
+                "MEMORY",
+                &mem_val,
+                Some(&mem_sub),
+                mem_bar.map(|(_, c)| c).unwrap_or(k.c.text_base),
+                mem_bar,
+                theme,
+            ));
+        }
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
+            let desired = raw_json
+                .and_then(|v| v.pointer("/spec/replicas"))
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| record.and_then(|r| r.ready_ratio.map(|(_, d)| u64::from(d))))
+                .unwrap_or(0);
+            let ready = raw_json
+                .and_then(|v| {
+                    v.pointer("/status/readyReplicas")
+                        .or_else(|| v.pointer("/status/numberReady"))
+                })
+                .and_then(serde_json::Value::as_u64)
+                .or_else(|| record.and_then(|r| r.ready_ratio.map(|(rd, _)| u64::from(rd))))
+                .unwrap_or(0);
+            let updated = raw_json
+                .and_then(|v| v.pointer("/status/updatedReplicas"))
+                .and_then(serde_json::Value::as_u64);
+            let unavail = raw_json
+                .and_then(|v| v.pointer("/status/unavailableReplicas"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let rep_col = if desired > 0 && ready >= desired && unavail == 0 {
+                theme.k8s.running.fg
+            } else if ready == 0 && desired > 0 {
+                theme.k8s.failed.fg
+            } else {
+                theme.k8s.pending.fg
+            };
+            let mut rep_sub = Vec::new();
+            if let Some(u) = updated {
+                rep_sub.push(format!("{u} updated"));
+            }
+            if unavail > 0 {
+                rep_sub.push(format!("{unavail} unavail"));
+            }
+            tiles.push(kpi_metric_tile(
+                "REPLICAS",
+                &format!("{ready} / {desired}"),
+                if rep_sub.is_empty() {
+                    Some("Ready / Desired")
+                } else {
+                    None
+                }
+                .or(Some(rep_sub.join(" · ").as_str())),
+                rep_col,
+                Some((ready as f32 / desired.max(1) as f32, rep_col)),
+                theme,
+            ));
+
+            if let Some(rec) = record
+                && let Some(derived) = rec.derived_pod_health.as_ref()
+            {
+                let worst_health = derived
+                    .breakdown
+                    .first()
+                    .map(|b| b.health)
+                    .unwrap_or(rec.health);
+                let d_col = theme
+                    .status_colors(&derived.compact_label(), worst_health)
+                    .fg;
+                tiles.push(kpi_metric_tile(
+                    "POD HEALTH",
+                    &derived.compact_label(),
+                    Some(&format!(
+                        "{}/{} pods ready",
+                        derived.ready_pods, derived.total_pods
+                    )),
+                    d_col,
+                    None,
+                    theme,
+                ));
+                let rst_col = if derived.total_restarts >= 5 {
+                    theme.k8s.failed.fg
+                } else if derived.total_restarts > 0 {
+                    theme.k8s.pending.fg
+                } else {
+                    k.c.text_base
+                };
+                tiles.push(kpi_metric_tile(
+                    "RESTARTS",
+                    &format!("{}↺", derived.total_restarts),
+                    Some("Across child pods"),
+                    rst_col,
+                    None,
+                    theme,
+                ));
+            }
+
+            let strategy = raw_json
+                .and_then(|v| {
+                    v.pointer("/spec/strategy/type")
+                        .or_else(|| v.pointer("/spec/updateStrategy/type"))
+                })
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("RollingUpdate");
+            let rev = raw_json
+                .and_then(|v| v.pointer("/metadata/annotations/deployment.kubernetes.io~1revision"))
+                .and_then(serde_json::Value::as_str);
+            let generation = raw_json
+                .and_then(|v| v.pointer("/metadata/generation"))
+                .and_then(serde_json::Value::as_u64);
+            let obs_gen = raw_json
+                .and_then(|v| v.pointer("/status/observedGeneration"))
+                .and_then(serde_json::Value::as_u64);
+            let rollout_sub = match (rev, generation, obs_gen) {
+                (Some(r), Some(g), Some(o)) => format!("Rev {r} · Gen {o}/{g}"),
+                (Some(r), _, _) => format!("Revision {r}"),
+                (None, Some(g), Some(o)) => format!("Gen {o}/{g}"),
+                _ => key.kind.api_version(),
+            };
+            tiles.push(kpi_metric_tile(
+                "STRATEGY",
+                strategy,
+                Some(&rollout_sub),
+                k.c.text_base,
+                None,
+                theme,
+            ));
+        }
+        "Service" => {
+            let stype = raw_json
+                .and_then(|v| v.pointer("/spec/type"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("ClusterIP");
+            let cip = raw_json
+                .and_then(|v| v.pointer("/spec/clusterIP"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("—");
+            let ports_cnt = raw_json
+                .and_then(|v| v.pointer("/spec/ports"))
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            let sel_cnt = raw_json
+                .and_then(|v| v.pointer("/spec/selector"))
+                .and_then(serde_json::Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            tiles.push(kpi_metric_tile(
+                "TYPE",
+                stype,
+                None,
+                k.c.info.fg,
+                None,
+                theme,
+            ));
+            tiles.push(kpi_metric_tile(
+                "CLUSTER IP",
+                cip,
+                None,
+                k.c.text_base,
+                None,
+                theme,
+            ));
+            tiles.push(kpi_metric_tile(
+                "PORTS",
+                &ports_cnt.to_string(),
+                Some("Exposed mappings"),
+                k.c.text_base,
+                None,
+                theme,
+            ));
+            tiles.push(kpi_metric_tile(
+                "SELECTORS",
+                &sel_cnt.to_string(),
+                Some("Target match labels"),
+                k.c.text_base,
+                None,
+                theme,
+            ));
+        }
+        "Node" => {
+            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+            let kubelet_stats = ctx
+                .gui
+                .clusters
+                .get(&key.cluster_id)
+                .and_then(|cs| cs.kubelet_stats.iter().find(|s| s.node_name == key.name));
+            let disk = resolve_node_disk_summary(node_json, kubelet_stats);
+
+            if let Some(rec) = record {
+                if let Some(cpu_a) = rec.cpu_limit_m {
+                    let cpu_bar = rec.cpu_usage_m.map(|u| {
+                        let f = (u as f32 / cpu_a.max(1) as f32).clamp(0.0, 1.0);
+                        (f, util_bar_color(f, theme))
+                    });
+                    let val = rec
+                        .cpu_usage_m
+                        .map(|u| format_millicores(lang, u))
+                        .unwrap_or_else(|| format_millicores(lang, cpu_a));
+                    tiles.push(kpi_metric_tile(
+                        "CPU",
+                        &val,
+                        Some(&format!("alloc {}", format_millicores(lang, cpu_a))),
+                        cpu_bar.map(|(_, c)| c).unwrap_or(k.c.text_base),
+                        cpu_bar,
+                        theme,
+                    ));
+                }
+                if let Some(mem_a) = rec.mem_limit_bytes {
+                    let mem_bar = rec.mem_usage_bytes.map(|u| {
+                        let f = (u as f32 / mem_a.max(1) as f32).clamp(0.0, 1.0);
+                        (f, util_bar_color(f, theme))
+                    });
+                    let val = rec
+                        .mem_usage_bytes
+                        .map(|u| format_bytes(lang, u))
+                        .unwrap_or_else(|| format_bytes(lang, mem_a));
+                    tiles.push(kpi_metric_tile(
+                        "MEMORY",
+                        &val,
+                        Some(&format!("alloc {}", format_bytes(lang, mem_a))),
+                        mem_bar.map(|(_, c)| c).unwrap_or(k.c.text_base),
+                        mem_bar,
+                        theme,
+                    ));
+                }
+            }
+
+            // DISK KPI tile: live kubelet `used / total` + semantic bar, or graceful `N/A / total`.
+            let disk_tile = match &disk {
+                Some(d) => match (d.used_bytes, d.total_bytes, d.used_percent) {
+                    (Some(used), Some(total), Some(pct)) => {
+                        let frac = (pct / 100.0).clamp(0.0, 1.0);
+                        let col = disk_util_bar_color(frac, theme);
+                        let sub = match d.available_bytes {
+                            Some(avail) => {
+                                format!("{pct:.0}% used · {} free", format_bytes(lang, avail))
+                            }
+                            None => format!("{pct:.0}% used"),
+                        };
+                        kpi_metric_tile(
+                            "DISK",
+                            &format!(
+                                "{} / {}",
+                                format_bytes(lang, used),
+                                format_bytes(lang, total)
+                            ),
+                            Some(&sub),
+                            col,
+                            Some((frac, col)),
+                            theme,
+                        )
+                    }
+                    (_, Some(total), _) => {
+                        let basis = if d.ephemeral_allocatable_bytes.is_some() {
+                            "Used: N/A · ephemeral alloc"
+                        } else {
+                            "Used: N/A · ephemeral cap"
+                        };
+                        kpi_metric_tile(
+                            "DISK",
+                            &format!("N/A / {}", format_bytes(lang, total)),
+                            Some(basis),
+                            k.c.text_muted,
+                            None,
+                            theme,
+                        )
+                    }
+                    _ => kpi_metric_tile(
+                        "DISK",
+                        "N/A",
+                        Some("Used: N/A · stats unavailable"),
+                        k.c.text_muted,
+                        None,
+                        theme,
+                    ),
+                },
+                None => kpi_metric_tile(
+                    "DISK",
+                    "N/A",
+                    Some("Used: N/A"),
+                    k.c.text_muted,
+                    None,
+                    theme,
+                ),
+            };
+            tiles.push(disk_tile.key("inspector-node-disk-kpi"));
+
+            let taint_cnt = extract_node_taints(raw_json).len();
+            let pod_alloc = node_json
+                .and_then(|v| v.pointer("/status/allocatable/pods"))
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .filter(|&p| p > 0);
+            if let Some(pod_cap) = pod_alloc {
+                let pod_count = ctx
+                    .gui
+                    .clusters
+                    .get(&key.cluster_id)
+                    .and_then(|cs| {
+                        cs.resources_by_kind
+                            .get(&ResourceKindRef::pod().canonical_key())
+                    })
+                    .map(|pods| {
+                        pods.iter()
+                            .filter(|p| p.node_name.as_deref() == Some(key.name.as_str()))
+                            .count() as u64
+                    })
+                    .unwrap_or(0);
+                let frac = (pod_count as f32 / pod_cap as f32).clamp(0.0, 1.0);
+                let pod_col = util_bar_color(frac, theme);
+                let sub = if taint_cnt == 0 {
+                    format!("{:.0}% · Schedulable", frac * 100.0)
+                } else {
+                    format!("{:.0}% · {taint_cnt} taints", frac * 100.0)
+                };
+                tiles.push(kpi_metric_tile(
+                    "PODS",
+                    &format!("{pod_count} / {pod_cap}"),
+                    Some(&sub),
+                    pod_col,
+                    Some((frac, pod_col)),
+                    theme,
+                ));
+            } else {
+                let kubelet = node_json
+                    .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        record.and_then(|r| r.extra_columns.get("Version").map(String::as_str))
+                    })
+                    .unwrap_or("—");
+                let sub = if taint_cnt == 0 {
+                    "Schedulable".to_owned()
+                } else {
+                    format!("{taint_cnt} taints")
+                };
+                tiles.push(kpi_metric_tile(
+                    "KUBELET",
+                    kubelet,
+                    Some(&sub),
+                    k.c.info.fg,
+                    None,
+                    theme,
+                ));
+            }
+        }
+        "PersistentVolumeClaim" => {
+            let cap = raw_json
+                .and_then(|v| v.pointer("/status/capacity/storage"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    record.and_then(|r| r.extra_columns.get("Capacity").map(String::as_str))
+                })
+                .unwrap_or("—");
+            let sc = raw_json
+                .and_then(|v| v.pointer("/spec/storageClassName"))
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    record.and_then(|r| r.extra_columns.get("StorageClass").map(String::as_str))
+                })
+                .unwrap_or("default");
+            let modes = raw_json
+                .and_then(|v| v.pointer("/spec/accessModes"))
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(short_access_mode)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .unwrap_or_else(|| "—".to_owned());
+            tiles.push(kpi_metric_tile(
+                "CAPACITY",
+                cap,
+                None,
+                k.c.info.fg,
+                None,
+                theme,
+            ));
+            tiles.push(kpi_metric_tile(
+                "STORAGE CLASS",
+                sc,
+                None,
+                k.c.text_base,
+                None,
+                theme,
+            ));
+            tiles.push(kpi_metric_tile(
+                "ACCESS",
+                &modes,
+                None,
+                k.c.text_base,
+                None,
+                theme,
+            ));
+        }
+        "ConfigMap" | "Secret" => {
+            let data_cnt = raw_json
+                .and_then(|v| v.get("data"))
+                .and_then(serde_json::Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            let bin_cnt = raw_json
+                .and_then(|v| v.get("binaryData"))
+                .and_then(serde_json::Value::as_object)
+                .map_or(0, serde_json::Map::len);
+            tiles.push(kpi_metric_tile(
+                "DATA KEYS",
+                &(data_cnt + bin_cnt).to_string(),
+                Some(if bin_cnt > 0 {
+                    "Includes binary keys"
+                } else {
+                    "Key-value entries"
+                }),
+                k.c.info.fg,
+                None,
+                theme,
+            ));
+            if key.kind.kind == "Secret" {
+                let stype = raw_json
+                    .and_then(|v| v.get("type"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Opaque");
+                tiles.push(kpi_metric_tile(
+                    "TYPE",
+                    stype,
+                    None,
+                    k.c.text_base,
+                    None,
+                    theme,
+                ));
+            }
+            let used_cnt = ctx.gui.inspector.used_by.len();
+            tiles.push(kpi_metric_tile(
+                "USED BY",
+                &used_cnt.to_string(),
+                Some(if used_cnt == 0 {
+                    "No references"
+                } else {
+                    "Active workloads"
+                }),
+                if used_cnt == 0 {
+                    theme.k8s.pending.fg
+                } else {
+                    theme.k8s.running.fg
+                },
+                None,
+                theme,
+            ));
+        }
+        _ => {
+            let conds = parse_status_conditions(raw_json);
+            let generation = raw_json
+                .and_then(|v| v.pointer("/metadata/generation"))
+                .and_then(serde_json::Value::as_u64);
+            let obs_gen = raw_json
+                .and_then(|v| v.pointer("/status/observedGeneration"))
+                .and_then(serde_json::Value::as_u64);
+            tiles.push(kpi_metric_tile(
+                "API VERSION",
+                &key.kind.api_version(),
+                Some(&key.kind.kind),
+                k.c.info.fg,
+                None,
+                theme,
+            ));
+            if let Some(g) = generation {
+                let gen_txt = match obs_gen {
+                    Some(o) => format!("{o} / {g}"),
+                    None => g.to_string(),
+                };
+                let synced = obs_gen.is_none_or(|o| o == g);
+                tiles.push(kpi_metric_tile(
+                    "GENERATION",
+                    &gen_txt,
+                    Some(if synced { "Synced" } else { "Reconciling" }),
+                    if synced {
+                        theme.k8s.running.fg
+                    } else {
+                        theme.k8s.pending.fg
+                    },
+                    None,
+                    theme,
+                ));
+            }
+            if !conds.is_empty() {
+                let ok = conds
+                    .iter()
+                    .filter(|c| {
+                        matches!(
+                            c.bucket,
+                            ConditionBucket::HealthyPositive | ConditionBucket::InactiveNegative
+                        )
+                    })
+                    .count();
+                let total = conds.len();
+                let c_col = if ok == total {
+                    theme.k8s.running.fg
+                } else {
+                    theme.k8s.failed.fg
+                };
+                tiles.push(kpi_metric_tile(
+                    "CONDITIONS",
+                    &format!("{ok} / {total}"),
+                    Some(if ok == total {
+                        "All healthy"
+                    } else {
+                        "Attention needed"
+                    }),
+                    c_col,
+                    Some((ok as f32 / total.max(1) as f32, c_col)),
+                    theme,
+                ));
+            }
+        }
+    }
+
+    if tiles.is_empty() {
+        return None;
+    }
+
+    let is_wide = ctx.gui.inspector.presentation == InspectorPresentationMode::WideModal;
+    if !is_wide && tiles.len() == 4 {
+        let mut iter = tiles.into_iter();
+        let (Some(t0), Some(t1), Some(t2), Some(t3)) =
+            (iter.next(), iter.next(), iter.next(), iter.next())
+        else {
+            return None;
+        };
+        return Some(
+            col()
+                .key("inspector-kpi-strip")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(row().w_full().min_w(0.0).gap(8.0).child(t0).child(t1))
+                .child(row().w_full().min_w(0.0).gap(8.0).child(t2).child(t3)),
+        );
+    }
+
+    let mut strip = row()
+        .key("inspector-kpi-strip")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .flex_wrap()
+        .shrink();
+    for t in tiles {
+        strip = strip.child(t);
+    }
+    Some(strip)
+}
+
+fn short_access_mode(mode: &str) -> &str {
+    match mode {
+        "ReadWriteOnce" => "RWO",
+        "ReadOnlyMany" => "ROX",
+        "ReadWriteMany" => "RWX",
+        "ReadWriteOncePod" => "RWOP",
+        other => other,
+    }
+}
+
+fn sum_pod_container_resources(
+    containers: &[PodContainerDetail],
+) -> (Option<u64>, Option<u64>, Option<u64>, Option<u64>) {
+    let mut cpu_req = 0u64;
+    let mut cpu_lim = 0u64;
+    let mut mem_req = 0u64;
+    let mut mem_lim = 0u64;
+    let mut has_cr = false;
+    let mut has_cl = false;
+    let mut has_mr = false;
+    let mut has_ml = false;
+
+    for c in containers.iter().filter(|c| c.role != "init") {
+        if let Some(s) = &c.cpu_req
+            && let Ok(m) = CpuMillicores::parse_k8s(s)
+        {
+            cpu_req = cpu_req.saturating_add(m.as_millicores());
+            has_cr = true;
+        }
+        if let Some(s) = &c.cpu_lim
+            && let Ok(m) = CpuMillicores::parse_k8s(s)
+        {
+            cpu_lim = cpu_lim.saturating_add(m.as_millicores());
+            has_cl = true;
+        }
+        if let Some(s) = &c.mem_req
+            && let Ok(b) = MemoryBytes::parse_k8s(s)
+        {
+            mem_req = mem_req.saturating_add(b.as_bytes());
+            has_mr = true;
+        }
+        if let Some(s) = &c.mem_lim
+            && let Ok(b) = MemoryBytes::parse_k8s(s)
+        {
+            mem_lim = mem_lim.saturating_add(b.as_bytes());
+            has_ml = true;
+        }
+    }
+
+    (
+        has_cr.then_some(cpu_req),
+        has_cl.then_some(cpu_lim),
+        has_mr.then_some(mem_req),
+        has_ml.then_some(mem_lim),
+    )
 }
 
 /// Finds PolicyReport findings targeting `key` (`BUG-16`).
@@ -1671,39 +2954,69 @@ fn render_policy_violations_banner<S: GuiHost>(
     Some(card)
 }
 
-/// Compact flat 2-column summary using `rune_kit::DescriptionList` (omits redundant Name/Namespace).
+/// Structured Identity & Runtime Card replacing raw flat `DescriptionList`.
+/// Properly aligns clickable Node/SA chips, shows kind-specific details (Ingress rules,
+/// ConfigMap keys, Node taints, CRD spec/status), and puts click-to-copy UID in the header.
 fn render_overview_summary_list<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     key: &ObjectKey,
     record: Option<&ResourceRecord>,
     raw_json: Option<&serde_json::Value>,
 ) -> El {
+    let gui = ctx.gui;
     let theme = ctx.theme;
     let k = &theme.kit;
     let lang = ctx.lang;
     let dispatch = ctx.dispatch;
 
-    let mut list = DescriptionList::new()
-        .key("inspector-summary-list")
-        .control_size(ControlSize::Small)
-        .label_width(104.0)
-        .dividers(false)
-        .selectable(true)
-        .item_mono("API", key.kind.api_version());
+    let mut hdr = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(
+            text(if key.kind.kind == "Pod" {
+                "POD RUNTIME"
+            } else {
+                "RESOURCE DETAILS"
+            })
+            .font(theme.ty_overline)
+            .color(k.c.text_muted),
+        )
+        .child(spacer());
 
-    if let Some(rec) = record {
-        list = list.item_mono(
-            "Age",
-            format_record_age(lang, rec.created_at_epoch_ms, ctx.now_ms),
-        );
+    if !key.uid.0.is_empty() {
+        let uid_copy = key.uid.0.clone();
+        let uid_short = format!("UID {} ⧉", truncate_chars(&key.uid.0, 14));
+        hdr = hdr.child(inline_link_chip(
+            &uid_short,
+            &format!("Copy UID: {}", key.uid.0),
+            false,
+            theme,
+            move |s: &mut S, tx: &mut Tx| {
+                dispatch(
+                    s,
+                    tx,
+                    GuiAction::CopyText {
+                        label: "UID".to_owned(),
+                        text: uid_copy.clone(),
+                        sensitive: false,
+                    },
+                );
+            },
+        ));
     }
+
+    let mut rows = col().w_full().min_w(0.0).gap(3.0);
 
     match key.kind.kind.as_str() {
         "Pod" => {
             if let Some(node_name) = record.and_then(|r| r.node_name.as_deref()).or_else(|| {
                 raw_json
                     .and_then(|v| v.pointer("/spec/nodeName"))
-                    .and_then(|s| s.as_str())
+                    .and_then(serde_json::Value::as_str)
             }) {
                 let node_key = ObjectKey {
                     cluster_id: key.cluster_id.clone(),
@@ -1712,12 +3025,14 @@ fn render_overview_summary_list<S: GuiHost>(
                     name: node_name.to_owned(),
                     uid: ResourceUid::new(String::new()),
                 };
-                list = list.item_el(
+                rows = rows.child(meta_kv_el(
                     "Node",
-                    Button::new(format!("{node_name} ↗"))
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                    inline_link_chip(
+                        &format!("{node_name} ↗"),
+                        &format!("Inspect Node/{node_name}"),
+                        true,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
                             dispatch(
                                 s,
                                 tx,
@@ -1726,282 +3041,545 @@ fn render_overview_summary_list<S: GuiHost>(
                                     tab: InspectorTab::Overview,
                                 },
                             );
-                        })
-                        .build(k),
-                );
+                        },
+                    ),
+                    theme,
+                ));
             }
+
             let pod_ip = record.and_then(|r| r.pod_ip.as_deref()).or_else(|| {
                 raw_json
                     .and_then(|v| v.pointer("/status/podIP"))
-                    .and_then(|s| s.as_str())
+                    .and_then(serde_json::Value::as_str)
             });
             let host_ip = raw_json
                 .and_then(|v| v.pointer("/status/hostIP"))
-                .and_then(|s| s.as_str());
+                .and_then(serde_json::Value::as_str);
             if let Some(ip) = pod_ip {
-                let ip_val = match host_ip {
-                    Some(h) if !h.is_empty() && h != ip => format!("{ip}  (Host {h})"),
-                    _ => ip.to_owned(),
-                };
-                list = list.item_mono(tr(lang, "col.ip"), ip_val);
+                let mut ip_row = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text(ip)
+                            .font(theme.ty_mono_num)
+                            .color(k.c.text_base)
+                            .selectable(true),
+                    );
+                if let Some(h) = host_ip
+                    && !h.is_empty()
+                    && h != ip
+                {
+                    ip_row = ip_row.child(chip_pill(&format!("Host {h}"), theme));
+                }
+                rows = rows.child(meta_kv_el(tr(lang, "col.ip"), ip_row, theme));
             }
+
             if let Some(qos) = raw_json
                 .and_then(|v| v.pointer("/status/qosClass"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("QoS", qos);
+                rows = rows.child(meta_kv_el(
+                    "QoS Class",
+                    status_pill(qos, qos_colors(qos, theme), theme),
+                    theme,
+                ));
             }
+
             if let Some(sa) = raw_json
                 .and_then(|v| v.pointer("/spec/serviceAccountName"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("ServiceAccount", sa);
+                let sa_key = resolve_yaml_cross_ref_key(gui, key, "ServiceAccount", sa);
+                rows = rows.child(meta_kv_el(
+                    "ServiceAccount",
+                    inline_link_chip(
+                        &format!("{sa} ↗"),
+                        &format!("Inspect ServiceAccount/{sa}"),
+                        false,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: sa_key.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        },
+                    ),
+                    theme,
+                ));
+            }
+
+            let restart_policy = raw_json
+                .and_then(|v| v.pointer("/spec/restartPolicy"))
+                .and_then(serde_json::Value::as_str);
+            let dns_policy = raw_json
+                .and_then(|v| v.pointer("/spec/dnsPolicy"))
+                .and_then(serde_json::Value::as_str);
+            let prio_class = raw_json
+                .and_then(|v| v.pointer("/spec/priorityClassName"))
+                .and_then(serde_json::Value::as_str);
+            if restart_policy.is_some() || dns_policy.is_some() || prio_class.is_some() {
+                let mut pol_chips = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                if let Some(rp) = restart_policy {
+                    pol_chips = pol_chips.child(chip_pill(&format!("Restart: {rp}"), theme));
+                }
+                if let Some(dp) = dns_policy {
+                    pol_chips = pol_chips.child(chip_pill(&format!("DNS: {dp}"), theme));
+                }
+                if let Some(pc) = prio_class {
+                    pol_chips = pol_chips.child(chip_pill(pc, theme));
+                }
+                rows = rows.child(meta_kv_el("Policies", pol_chips, theme));
+            }
+
+            if let Some(started) = raw_json
+                .and_then(|v| v.pointer("/status/startTime"))
+                .and_then(serde_json::Value::as_str)
+            {
+                rows = rows.child(meta_kv_mono(
+                    "Started",
+                    &compact_iso_timestamp(started),
+                    theme,
+                ));
             }
         }
-        "Deployment" | "StatefulSet" | "DaemonSet" => {
-            if let Some(rec) = record
-                && let Some((ready, desired)) = rec.ready_ratio
-            {
-                list = list.item_mono("Replicas", format!("{ready} / {desired} ready"));
-            }
+        "Deployment" | "StatefulSet" | "DaemonSet" | "ReplicaSet" => {
             if let Some(strategy) = raw_json
                 .and_then(|v| {
                     v.pointer("/spec/strategy/type")
                         .or_else(|| v.pointer("/spec/updateStrategy/type"))
                 })
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("Strategy", strategy);
+                let mut strategy_chips = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(chip_pill(strategy, theme));
+                if let Some(surge) = raw_json
+                    .and_then(|v| v.pointer("/spec/strategy/rollingUpdate/maxSurge"))
+                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                {
+                    strategy_chips =
+                        strategy_chips.child(chip_pill(&format!("maxSurge {surge}"), theme));
+                }
+                if let Some(unavail) = raw_json
+                    .and_then(|v| v.pointer("/spec/strategy/rollingUpdate/maxUnavailable"))
+                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                {
+                    strategy_chips =
+                        strategy_chips.child(chip_pill(&format!("maxUnavail {unavail}"), theme));
+                }
+                rows = rows.child(meta_kv_el("Rollout", strategy_chips, theme));
             }
+
             if let Some(sel_obj) = raw_json
                 .and_then(|v| v.pointer("/spec/selector/matchLabels"))
-                .and_then(|v| v.as_object())
+                .and_then(serde_json::Value::as_object)
+                && !sel_obj.is_empty()
             {
-                let sel_str: String = sel_obj
-                    .iter()
-                    .filter_map(|(sk, sv)| sv.as_str().map(|val| format!("{sk}={val}")))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                if !sel_str.is_empty() {
-                    list = list.item_mono("Selector", sel_str);
+                let mut sel_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                for (sk, sv) in sel_obj {
+                    if let Some(val) = sv.as_str() {
+                        sel_bar = sel_bar.child(chip_pill(&format!("{sk}={val}"), theme));
+                    }
                 }
+                rows = rows.child(meta_kv_el("Selector", sel_bar, theme));
+            }
+
+            if let Some(sa) = raw_json
+                .and_then(|v| v.pointer("/spec/template/spec/serviceAccountName"))
+                .and_then(serde_json::Value::as_str)
+            {
+                let sa_key = resolve_yaml_cross_ref_key(gui, key, "ServiceAccount", sa);
+                rows = rows.child(meta_kv_el(
+                    "ServiceAccount",
+                    inline_link_chip(
+                        &format!("{sa} ↗"),
+                        &format!("Inspect ServiceAccount/{sa}"),
+                        false,
+                        theme,
+                        move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::OpenInspector {
+                                    key: sa_key.clone(),
+                                    tab: InspectorTab::Overview,
+                                },
+                            );
+                        },
+                    ),
+                    theme,
+                ));
             }
         }
         "Service" => {
-            if let Some(st) = raw_json
-                .and_then(|v| v.pointer("/spec/type"))
-                .and_then(|s| s.as_str())
-            {
-                list = list.item_mono("Type", st);
-            }
-            if let Some(cip) = raw_json
-                .and_then(|v| v.pointer("/spec/clusterIP"))
-                .and_then(|s| s.as_str())
-            {
-                list = list.item_mono("Cluster IP", cip);
-            }
             if let Some(ports) = raw_json
                 .and_then(|v| v.pointer("/spec/ports"))
-                .and_then(|v| v.as_array())
+                .and_then(serde_json::Value::as_array)
+                && !ports.is_empty()
             {
-                let summary: Vec<String> = ports
-                    .iter()
-                    .filter_map(|p| {
-                        let port = p.get("port")?.as_u64()?;
+                let mut p_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                for p in ports {
+                    if let Some(port) = p.get("port").and_then(serde_json::Value::as_u64) {
                         let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
                         let target = p
                             .get("targetPort")
-                            .map(|t| match t {
-                                serde_json::Value::Number(n) => n.to_string(),
-                                serde_json::Value::String(s) => s.clone(),
-                                _ => port.to_string(),
-                            })
+                            .map(|t| t.to_string().trim_matches('"').to_owned())
                             .unwrap_or_else(|| port.to_string());
-                        Some(format!("{port}→{target}/{proto}"))
-                    })
-                    .collect();
-                if !summary.is_empty() {
-                    list = list.item_mono("Ports", summary.join(", "));
+                        let pname = p.get("name").and_then(serde_json::Value::as_str);
+                        let lbl = match pname {
+                            Some(n) if !n.is_empty() => format!("{n}: {port}→{target}/{proto}"),
+                            _ => format!("{port}→{target}/{proto}"),
+                        };
+                        p_bar = p_bar.child(chip_pill(&lbl, theme));
+                    }
                 }
+                rows = rows.child(meta_kv_el("Ports", p_bar, theme));
+            }
+            if let Some(aff) = raw_json
+                .and_then(|v| v.pointer("/spec/sessionAffinity"))
+                .and_then(serde_json::Value::as_str)
+            {
+                rows = rows.child(meta_kv_mono("Affinity", aff, theme));
+            }
+            if let Some(sel) = raw_json
+                .and_then(|v| v.pointer("/spec/selector"))
+                .and_then(serde_json::Value::as_object)
+                && !sel.is_empty()
+            {
+                let mut sel_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                for (sk, sv) in sel {
+                    if let Some(val) = sv.as_str() {
+                        sel_bar = sel_bar.child(chip_pill(&format!("{sk}={val}"), theme));
+                    }
+                }
+                rows = rows.child(meta_kv_el("Selector", sel_bar, theme));
             }
         }
         "Ingress" => {
             let live_class = raw_json
                 .and_then(|v| v.pointer("/spec/ingressClassName"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
                 .or_else(|| {
                     raw_json
                         .and_then(|v| {
                             v.pointer("/metadata/annotations/kubernetes.io~1ingress.class")
                         })
-                        .and_then(|s| s.as_str())
+                        .and_then(serde_json::Value::as_str)
                 })
                 .unwrap_or("—");
-            list = list.item_mono("IngressClass", live_class);
+            rows = rows.child(meta_kv_el(
+                "IngressClass",
+                chip_pill(live_class, theme),
+                theme,
+            ));
             if let Some(rules) = raw_json
                 .and_then(|v| v.pointer("/spec/rules"))
-                .and_then(|v| v.as_array())
+                .and_then(serde_json::Value::as_array)
+                && !rules.is_empty()
             {
-                let hosts: Vec<&str> = rules
-                    .iter()
-                    .filter_map(|r| r.get("host").and_then(|h| h.as_str()))
-                    .collect();
-                if !hosts.is_empty() {
-                    list = list.item_mono("Hosts", hosts.join(", "));
+                let mut rules_col = col().w_full().min_w(0.0).gap(4.0);
+                for rule in rules.iter().take(6) {
+                    let host = rule
+                        .get("host")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("*");
+                    if let Some(paths) = rule
+                        .pointer("/http/paths")
+                        .and_then(serde_json::Value::as_array)
+                    {
+                        for p in paths.iter().take(4) {
+                            let path = p
+                                .get("path")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("/");
+                            let svc = p
+                                .pointer("/backend/service/name")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("—");
+                            let port = p
+                                .pointer("/backend/service/port/number")
+                                .map(|n| n.to_string())
+                                .or_else(|| {
+                                    p.pointer("/backend/service/port/name")
+                                        .and_then(serde_json::Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .unwrap_or_default();
+                            let dest = if port.is_empty() {
+                                svc.to_owned()
+                            } else {
+                                format!("{svc}:{port}")
+                            };
+                            rules_col = rules_col.child(
+                                row()
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .gap(5.0)
+                                    .flex_wrap()
+                                    .shrink()
+                                    .center_y()
+                                    .child(chip_pill(&format!("{host}{path}"), theme))
+                                    .child(text("→").font(k.ty.small).color(k.c.text_faint))
+                                    .child(
+                                        text(dest)
+                                            .font(theme.ty_mono_num)
+                                            .color(k.c.text_accent)
+                                            .truncate()
+                                            .shrink()
+                                            .min_w(0.0),
+                                    ),
+                            );
+                        }
+                    }
                 }
+                rows = rows.child(meta_kv_el("Routes", rules_col, theme));
             }
         }
         "IngressClass" => {
             if let Some(ctrl) = raw_json
                 .and_then(|v| v.pointer("/spec/controller"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("Controller", ctrl);
+                rows = rows.child(meta_kv_mono("Controller", ctrl, theme));
             }
             let is_default = raw_json
                 .and_then(|v| {
                     v.pointer("/metadata/annotations/ingressclass.kubernetes.io~1is-default-class")
                 })
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
                 .is_some_and(|v| v.eq_ignore_ascii_case("true"));
-            list = list.item_mono("Default Class", if is_default { "Yes" } else { "No" });
+            rows = rows.child(meta_kv_el(
+                "Default Class",
+                status_pill(
+                    if is_default { "Yes" } else { "No" },
+                    if is_default {
+                        theme.k8s.running
+                    } else {
+                        theme.k8s.neutral
+                    },
+                    theme,
+                ),
+                theme,
+            ));
         }
         "Node" => {
-            if let Some(kubelet) = raw_json
+            let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+            if let Some(kubelet) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/kubeletVersion"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
                 .or_else(|| record.and_then(|r| r.extra_columns.get("Version").map(String::as_str)))
             {
-                list = list.item_mono("Kubelet", kubelet);
+                rows = rows.child(meta_kv_mono("Kubelet", kubelet, theme));
             }
-            if let Some(os_img) = raw_json
+            if let Some(os_img) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/osImage"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("OS", os_img);
+                rows = rows.child(meta_kv_mono("OS", os_img, theme));
             }
-            if let Some(rt) = raw_json
+            if let Some(rt) = node_json
                 .and_then(|v| v.pointer("/status/nodeInfo/containerRuntimeVersion"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("Runtime", rt);
+                rows = rows.child(meta_kv_mono("Runtime", rt, theme));
             }
-            if let Some(rec) = record {
-                if let Some(cpu_a) = rec.cpu_limit_m {
-                    list = list.item_mono("Alloc CPU", format_millicores(lang, cpu_a));
+            if let Some(kern) = node_json
+                .and_then(|v| v.pointer("/status/nodeInfo/kernelVersion"))
+                .and_then(serde_json::Value::as_str)
+            {
+                rows = rows.child(meta_kv_mono("Kernel", kern, theme));
+            }
+            let taints = extract_node_taints(node_json);
+            if !taints.is_empty() {
+                let mut t_bar = row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                for t in taints.iter().take(6) {
+                    let lbl = match &t.value {
+                        Some(v) if !v.is_empty() => format!("{}={}:{}", t.key, v, t.effect),
+                        _ => format!("{}:{}", t.key, t.effect),
+                    };
+                    t_bar = t_bar.child(status_pill(&lbl, theme.k8s.pending, theme));
                 }
-                if let Some(mem_a) = rec.mem_limit_bytes {
-                    list = list.item_mono("Alloc Mem", format_bytes(lang, mem_a));
-                }
+                rows = rows.child(meta_kv_el("Taints", t_bar, theme));
             }
         }
         "PersistentVolumeClaim" => {
-            if let Some(sc) = raw_json
-                .and_then(|v| v.pointer("/spec/storageClassName"))
-                .and_then(|s| s.as_str())
-                .or_else(|| {
-                    record.and_then(|r| r.extra_columns.get("StorageClass").map(String::as_str))
-                })
-            {
-                list = list.item_mono("StorageClass", sc);
-            }
-            if let Some(cap) = raw_json
-                .and_then(|v| v.pointer("/status/capacity/storage"))
-                .and_then(|s| s.as_str())
-                .or_else(|| {
-                    record.and_then(|r| r.extra_columns.get("Capacity").map(String::as_str))
-                })
-            {
-                list = list.item_mono("Capacity", cap);
-            }
             if let Some(vol) = raw_json
                 .and_then(|v| v.pointer("/spec/volumeName"))
-                .and_then(|s| s.as_str())
+                .and_then(serde_json::Value::as_str)
             {
-                list = list.item_mono("Volume", vol);
+                rows = rows.child(meta_kv_mono("Volume", vol, theme));
+            }
+            if let Some(mode) = raw_json
+                .and_then(|v| v.pointer("/spec/volumeMode"))
+                .and_then(serde_json::Value::as_str)
+            {
+                rows = rows.child(meta_kv_mono("VolumeMode", mode, theme));
             }
         }
-        "Secret" => {
-            if let Some(sec_type) = raw_json
-                .and_then(|v| v.get("type"))
-                .and_then(|s| s.as_str())
-                .or_else(|| record.and_then(|r| r.extra_columns.get("Type").map(String::as_str)))
-            {
-                list = list.item_mono("Type", sec_type);
-            }
-            if let Some(n_keys) = raw_json
+        "ConfigMap" => {
+            if let Some(data) = raw_json
                 .and_then(|v| v.get("data"))
-                .and_then(|d| d.as_object())
-                .map(serde_json::Map::len)
+                .and_then(serde_json::Value::as_object)
+                && !data.is_empty()
             {
-                list = list.item_mono("Keys", format!("{n_keys} keys"));
+                let mut keys_col = col().w_full().min_w(0.0).gap(4.0);
+                for (dk, dv) in data.iter().take(6) {
+                    let val_str = dv.as_str().unwrap_or("");
+                    let size_lbl = format_bytes(lang, val_str.len() as u64);
+                    let snippet = val_str.lines().next().unwrap_or("");
+                    let compact_snip = truncate_chars(snippet, 42);
+                    keys_col = keys_col.child(
+                        row()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(6.0)
+                            .flex_wrap()
+                            .shrink()
+                            .center_y()
+                            .child(chip_pill(dk, theme))
+                            .child(chip_pill(&size_lbl, theme))
+                            .child(
+                                text(compact_snip)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            ),
+                    );
+                }
+                rows = rows.child(meta_kv_el("Data Keys", keys_col, theme));
             }
         }
-        _ => {}
+        "CronJob" | "Job" => {
+            if let Some(sched) = raw_json
+                .and_then(|v| v.pointer("/spec/schedule"))
+                .and_then(serde_json::Value::as_str)
+            {
+                rows = rows.child(meta_kv_el("Schedule", chip_pill(sched, theme), theme));
+            }
+            if let Some(susp) = raw_json
+                .and_then(|v| v.pointer("/spec/suspend"))
+                .and_then(serde_json::Value::as_bool)
+            {
+                rows = rows.child(meta_kv_el(
+                    "Suspended",
+                    status_pill(
+                        if susp { "Paused" } else { "Active" },
+                        if susp {
+                            theme.k8s.pending
+                        } else {
+                            theme.k8s.running
+                        },
+                        theme,
+                    ),
+                    theme,
+                ));
+            }
+            if let Some(last) = raw_json
+                .and_then(|v| v.pointer("/status/lastScheduleTime"))
+                .and_then(serde_json::Value::as_str)
+            {
+                rows = rows.child(meta_kv_mono(
+                    "Last Run",
+                    &compact_iso_timestamp(last),
+                    theme,
+                ));
+            }
+        }
+        _ => {
+            // Generic / CRD auto-extracted scalar Spec & Status summary rows
+            if let Some(spec_obj) = raw_json
+                .and_then(|v| v.get("spec"))
+                .and_then(serde_json::Value::as_object)
+            {
+                let mut shown = 0usize;
+                for (sk, sv) in spec_obj {
+                    if let Some(val) = format_compact_scalar(sv) {
+                        rows = rows.child(meta_kv_mono(sk, &val, theme));
+                        shown += 1;
+                        if shown >= 5 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(st_obj) = raw_json
+                .and_then(|v| v.get("status"))
+                .and_then(serde_json::Value::as_object)
+            {
+                let mut shown = 0usize;
+                for (sk, sv) in st_obj {
+                    if sk == "conditions" || sk == "observedGeneration" {
+                        continue;
+                    }
+                    if let Some(val) = format_compact_scalar(sv) {
+                        rows = rows.child(meta_kv_mono(sk, &val, theme));
+                        shown += 1;
+                        if shown >= 4 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    if let Some(rec) = record {
-        let mut res_parts = Vec::new();
-        if let Some(cpu) = rec.cpu_usage_m {
-            res_parts.push(format!("CPU {}", format_millicores(lang, cpu)));
-        } else if let Some(cpu_req) = rec.cpu_request_m {
-            res_parts.push(format!("CPU req {}", format_millicores(lang, cpu_req)));
-        }
-        if let Some(mem) = rec.mem_usage_bytes {
-            res_parts.push(format!("Mem {}", format_bytes(lang, mem)));
-        } else if let Some(mem_req) = rec.mem_request_bytes {
-            res_parts.push(format!("Mem req {}", format_bytes(lang, mem_req)));
-        }
-        if !res_parts.is_empty() {
-            list = list.item_mono("Resources", res_parts.join(" · "));
-        }
+    // Subtle footer line for API Version + Age + Finalizers (if any)
+    let age_val = record
+        .map(|r| format_record_age(lang, r.created_at_epoch_ms, ctx.now_ms))
+        .unwrap_or_else(|| "—".to_owned());
+    let mut meta_footer = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .pt(3.0)
+        .child(chip_pill(&key.kind.api_version(), theme))
+        .child(chip_pill(&format!("Age {age_val}"), theme));
+    if let Some(fins) = raw_json
+        .and_then(|v| v.pointer("/metadata/finalizers"))
+        .and_then(serde_json::Value::as_array)
+        && !fins.is_empty()
+    {
+        meta_footer = meta_footer.child(status_pill(
+            &format!("{} finalizer(s)", fins.len()),
+            theme.k8s.pending,
+            theme,
+        ));
     }
 
-    if !key.uid.0.is_empty() {
-        let uid_copy = key.uid.0.clone();
-        let uid_short = if key.uid.0.len() > 18 {
-            format!("{}…", &key.uid.0[..18])
-        } else {
-            key.uid.0.clone()
-        };
-        list = list.item_el(
-            "UID",
-            row()
-                .w_full()
-                .min_w(0.0)
-                .gap(4.0)
-                .center_y()
-                .child(
-                    text(uid_short)
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    Button::new("⧉")
-                        .variant(ButtonVariant::Ghost)
-                        .control_size(ControlSize::Small)
-                        .help(key.uid.0.clone())
-                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                            dispatch(
-                                s,
-                                tx,
-                                GuiAction::CopyText {
-                                    label: "UID".to_owned(),
-                                    text: uid_copy.clone(),
-                                    sensitive: false,
-                                },
-                            );
-                        })
-                        .build(k)
-                        .label(format!("{}: UID", tr(lang, "action.copy"))),
-                ),
-        );
-    }
+    inspector_section_card(theme)
+        .key("inspector-summary-list")
+        .gap(6.0)
+        .child(hdr)
+        .child(h_divider(k.c.border_muted))
+        .child(rows)
+        .child(meta_footer)
+}
 
-    list.build(k)
+fn format_compact_scalar(v: &serde_json::Value) -> Option<String> {
+    match v {
+        serde_json::Value::String(s) if !s.is_empty() => Some(truncate_chars(s, 64)),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 /// Semantic display bucket for a `/status/conditions` entry.
@@ -2033,15 +3611,19 @@ struct ParsedCondition {
 fn is_inverted_condition(ctype: &str) -> bool {
     ctype.ends_with("Pressure")
         || ctype.starts_with("Frequent")
+        || ctype.ends_with("Problem")
+        || ctype.ends_with("Unavailable")
+        || ctype.ends_with("Unhealthy")
+        || ctype.ends_with("Failure")
+        || ctype.ends_with("Full")
+        || ctype.ends_with("Deadlock")
+        || ctype.ends_with("Corruption")
         || matches!(
             ctype,
-            "ReplicaFailure"
-                | "NetworkUnavailable"
-                | "KernelDeadlock"
+            "OutOfDisk"
+                | "KernelOops"
                 | "ReadonlyFilesystem"
                 | "CorruptDockerOverlay2"
-                | "DiskFull"
-                | "ContainerRuntimeUnhealthy"
                 | "Unschedulable"
                 | "Degraded"
                 | "Stalled"
@@ -2127,9 +3709,9 @@ fn format_condition_tooltip(cond: &ParsedCondition) -> String {
     tip
 }
 
-/// Structured Conditions section separating active issues, unknown states,
-/// healthy positive conditions (`Ready = True`), and inactive negative conditions
-/// (`MemoryPressure = False`, `DiskPressure = False`, etc.).
+/// Structured Conditions section prioritizing `Healthy` positive conditions (`Ready = True`)
+/// and healthy inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`)
+/// at the top, followed by `Not Met` / active fault / unknown conditions below.
 fn render_conditions_strip<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     raw_json: Option<&serde_json::Value>,
@@ -2155,6 +3737,34 @@ fn render_conditions_strip<S: GuiHost>(
             ConditionBucket::InactiveNegative => inactive_negative.push(cond),
         }
     }
+
+    // Deterministic ordering within every group:
+    // - Healthy positive: `Ready` pinned first, then alphabetical by condition type.
+    // - Inactive negative, active issues, unknown: alphabetical by condition type.
+    healthy_positive.sort_by(|a, b| {
+        let a_ready = a.ctype.eq_ignore_ascii_case("Ready");
+        let b_ready = b.ctype.eq_ignore_ascii_case("Ready");
+        b_ready.cmp(&a_ready).then_with(|| {
+            a.ctype
+                .to_ascii_lowercase()
+                .cmp(&b.ctype.to_ascii_lowercase())
+        })
+    });
+    inactive_negative.sort_by(|a, b| {
+        a.ctype
+            .to_ascii_lowercase()
+            .cmp(&b.ctype.to_ascii_lowercase())
+    });
+    active_issues.sort_by(|a, b| {
+        a.ctype
+            .to_ascii_lowercase()
+            .cmp(&b.ctype.to_ascii_lowercase())
+    });
+    unknown_conds.sort_by(|a, b| {
+        a.ctype
+            .to_ascii_lowercase()
+            .cmp(&b.ctype.to_ascii_lowercase())
+    });
 
     let active_count = active_issues.len();
     let unknown_count = unknown_conds.len();
@@ -2205,99 +3815,12 @@ fn render_conditions_strip<S: GuiHost>(
         }
     }
 
-    let mut section = col()
+    let mut section = inspector_section_card(theme)
         .key("inspector-conditions-strip")
-        .w_full()
-        .min_w(0.0)
         .gap(8.0)
-        .child(h_divider(k.c.border_weak))
         .child(header);
 
-    // 1. Active / Abnormal / Unknown conditions rendered as full-width alert rows with inline reason & message.
-    if issue_count > 0 {
-        let mut issues_col = col()
-            .key("inspector-conditions-active")
-            .w_full()
-            .min_w(0.0)
-            .gap(5.0);
-        for cond in active_issues.into_iter().chain(unknown_conds) {
-            let (badge_label, colors) = match cond.bucket {
-                ConditionBucket::Unknown => (
-                    tr(lang, "inspector.conditions.state_unknown"),
-                    theme.k8s.pending,
-                ),
-                ConditionBucket::ActiveIssue if cond.inverted => (
-                    tr(lang, "inspector.conditions.state_active"),
-                    theme.k8s.failed,
-                ),
-                _ => (
-                    tr(lang, "inspector.conditions.state_false"),
-                    theme.k8s.failed,
-                ),
-            };
-            let mut top = row()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .flex_wrap()
-                .shrink()
-                .center_y()
-                .child(status_pill(badge_label, colors, theme))
-                .child(
-                    text(&cond.ctype)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(
-                    text(format!("= {}", cond.status))
-                        .font(theme.ty_mono_num)
-                        .color(colors.fg),
-                );
-            if !cond.reason.is_empty() {
-                top = top.child(
-                    text(&cond.reason)
-                        .font(theme.ty_mono_num)
-                        .color(k.c.text_muted)
-                        .truncate()
-                        .shrink()
-                        .min_w(0.0),
-                );
-            }
-            let mut body = col()
-                .grow(1.0)
-                .min_w(0.0)
-                .px(9.0)
-                .py(7.0)
-                .gap(3.0)
-                .child(top);
-            if !cond.message.is_empty() {
-                body = body.child(
-                    text(&cond.message)
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
-                );
-            }
-            let issue_row = row()
-                .w_full()
-                .min_w(0.0)
-                .radius(6.0)
-                .fill(colors.bg)
-                .border(1.0, colors.border)
-                .child(el().w(3.0).radius(2.0).fill(colors.fg).a11y_hidden())
-                .child(body)
-                .help(format_condition_tooltip(&cond));
-            issues_col = issues_col.child(issue_row);
-        }
-        section = section.child(issues_col);
-    }
-
-    // 2. Healthy positive conditions (`Ready = True`, `PodScheduled = True`, etc.).
+    // 1. Healthy positive conditions FIRST (`Ready = True`, `PodScheduled = True`, etc.).
     let show_group_labels = issue_count > 0 || !inactive_negative.is_empty();
     if !healthy_positive.is_empty() {
         let mut group = col()
@@ -2354,8 +3877,8 @@ fn render_conditions_strip<S: GuiHost>(
         section = section.child(group.child(chips));
     }
 
-    // 3. Inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`, etc.)
-    //    rendered quietly in neutral style so they are never confused with active faults or `Ready ✓`.
+    // 2. Healthy inactive negative conditions (`MemoryPressure = False`, `DiskPressure = False`, etc.)
+    //    rendered quietly in neutral style below positive `Healthy` chips and above `Not Met` alerts.
     if !inactive_negative.is_empty() {
         let mut group = col()
             .key("inspector-conditions-inactive")
@@ -2411,23 +3934,463 @@ fn render_conditions_strip<S: GuiHost>(
         section = section.child(group);
     }
 
+    // 3. `Not Met` / Active fault / Unknown conditions placed BELOW healthy conditions.
+    if issue_count > 0 {
+        let mut issues_col = col()
+            .key("inspector-conditions-active")
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0);
+        for cond in active_issues.into_iter().chain(unknown_conds) {
+            let (badge_label, colors) = match cond.bucket {
+                ConditionBucket::Unknown => (
+                    tr(lang, "inspector.conditions.state_unknown"),
+                    theme.k8s.pending,
+                ),
+                ConditionBucket::ActiveIssue if cond.inverted => (
+                    tr(lang, "inspector.conditions.state_active"),
+                    theme.k8s.failed,
+                ),
+                _ => (
+                    tr(lang, "inspector.conditions.state_false"),
+                    theme.k8s.failed,
+                ),
+            };
+            let mut top = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(badge_label, colors, theme))
+                .child(
+                    text(&cond.ctype)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    text(format!("= {}", cond.status))
+                        .font(theme.ty_mono_num)
+                        .color(colors.fg),
+                );
+            if !cond.reason.is_empty() {
+                top = top.child(chip_pill(&cond.reason, theme));
+            }
+            if !cond.last_transition.is_empty() {
+                top = top.child(
+                    text(compact_iso_timestamp(&cond.last_transition))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_faint),
+                );
+            }
+            let mut body = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .gap(3.0)
+                .child(top);
+            if !cond.message.is_empty() {
+                body = body.child(
+                    text(&cond.message)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+            let issue_row = row()
+                .w_full()
+                .min_w(0.0)
+                .radius(6.0)
+                .fill(colors.bg)
+                .border(1.0, colors.border)
+                .child(el().w(3.0).radius(2.0).fill(colors.fg).a11y_hidden())
+                .child(body)
+                .help(format_condition_tooltip(&cond));
+            issues_col = issues_col.child(issue_row);
+        }
+        section = section.child(issues_col);
+    }
+
     Some(section)
+}
+
+struct ContainerTermination {
+    reason: String,
+    exit_code: Option<i64>,
+    finished_at: Option<String>,
+}
+
+struct ContainerProbe {
+    kind: &'static str,
+    spec: String,
+    timing: Option<String>,
+}
+
+struct ContainerMount {
+    name: String,
+    mount_path: String,
+    read_only: bool,
+    source_kind: Option<String>,
+}
+
+struct ContainerEnvVar {
+    name: String,
+    value_display: String,
+    is_ref: bool,
 }
 
 struct PodContainerDetail {
     name: String,
-    role: &'static str, // "main" | "sidecar" | "init"
+    role: &'static str, // "main" | "sidecar" | "init" | "ephemeral"
     image: String,
+    image_pull_policy: Option<String>,
     ready: bool,
     restarts: u64,
     state_label: String,
     state_health: HealthLevel,
     state_detail: Option<String>,
+    last_termination: Option<ContainerTermination>,
     ports: Vec<String>,
-    requests_summary: Option<String>,
-    limits_summary: Option<String>,
-    probes: Vec<String>,
-    mounts: Vec<String>,
+    cpu_req: Option<String>,
+    cpu_lim: Option<String>,
+    mem_req: Option<String>,
+    mem_lim: Option<String>,
+    probes: Vec<ContainerProbe>,
+    mounts: Vec<ContainerMount>,
+    env_vars: Vec<ContainerEnvVar>,
+    env_from: Vec<String>,
+}
+
+fn volume_source_kind_map(spec: &serde_json::Value) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(vols) = spec.get("volumes").and_then(serde_json::Value::as_array) else {
+        return map;
+    };
+    for v in vols {
+        let Some(vname) = v.get("name").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let source = if v.get("configMap").is_some() {
+            "ConfigMap"
+        } else if v.get("secret").is_some() {
+            "Secret"
+        } else if v.get("persistentVolumeClaim").is_some() {
+            "PVC"
+        } else if v.get("emptyDir").is_some() {
+            "EmptyDir"
+        } else if v.get("hostPath").is_some() {
+            "HostPath"
+        } else if v.get("projected").is_some() {
+            "Projected"
+        } else if v.get("downwardAPI").is_some() {
+            "DownwardAPI"
+        } else if v.get("csi").is_some() {
+            "CSI"
+        } else {
+            "Volume"
+        };
+        map.insert(vname.to_owned(), source.to_owned());
+    }
+    map
+}
+
+fn parse_container_spec_entry(
+    c: &serde_json::Value,
+    role: &'static str,
+    statuses: &std::collections::HashMap<&str, &serde_json::Value>,
+    vol_sources: &std::collections::HashMap<String, String>,
+) -> Option<PodContainerDetail> {
+    let name = c.get("name")?.as_str()?.to_owned();
+    let image = c
+        .get("image")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("—")
+        .to_owned();
+    let image_pull_policy = c
+        .get("imagePullPolicy")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let st = statuses.get(name.as_str()).copied();
+    let ready = st
+        .and_then(|s| s.get("ready"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let restarts = st
+        .and_then(|s| s.get("restartCount"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    let (state_label, state_health, state_detail) =
+        if let Some(state_obj) = st.and_then(|s| s.get("state")) {
+            if state_obj.get("running").is_some() {
+                (
+                    if ready {
+                        "Running".to_owned()
+                    } else {
+                        "Running (NotReady)".to_owned()
+                    },
+                    if ready {
+                        HealthLevel::Healthy
+                    } else {
+                        HealthLevel::Pending
+                    },
+                    None,
+                )
+            } else if let Some(w) = state_obj.get("waiting") {
+                let reason = w
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Waiting");
+                let msg = w
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned);
+                let h = if reason.contains("CrashLoop")
+                    || reason.contains("Err")
+                    || reason.contains("Invalid")
+                {
+                    HealthLevel::Error
+                } else {
+                    HealthLevel::Pending
+                };
+                (reason.to_owned(), h, msg)
+            } else if let Some(t) = state_obj.get("terminated") {
+                let reason = t
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("Terminated");
+                let code = t.get("exitCode").and_then(serde_json::Value::as_i64);
+                let msg = t
+                    .get("message")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| code.map(|ec| format!("Exit code {ec}")));
+                let h = if code == Some(0) || reason.eq_ignore_ascii_case("Completed") {
+                    HealthLevel::Healthy
+                } else {
+                    HealthLevel::Error
+                };
+                (reason.to_owned(), h, msg)
+            } else {
+                ("Unknown".to_owned(), HealthLevel::Unknown, None)
+            }
+        } else {
+            ("Configured".to_owned(), HealthLevel::Unknown, None)
+        };
+
+    let last_termination = st
+        .and_then(|s| s.pointer("/lastState/terminated"))
+        .map(|t| ContainerTermination {
+            reason: t
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Terminated")
+                .to_owned(),
+            exit_code: t.get("exitCode").and_then(serde_json::Value::as_i64),
+            finished_at: t
+                .get("finishedAt")
+                .and_then(serde_json::Value::as_str)
+                .map(compact_iso_timestamp),
+        });
+
+    let ports = c
+        .get("ports")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|p| {
+                    let port = p.get("containerPort")?.as_u64()?;
+                    let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
+                    let pname = p.get("name").and_then(|v| v.as_str());
+                    Some(match pname {
+                        Some(n) if !n.is_empty() => format!("{port}/{proto} ({n})"),
+                        _ => format!("{port}/{proto}"),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let cpu_req = c
+        .pointer("/resources/requests/cpu")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let cpu_lim = c
+        .pointer("/resources/limits/cpu")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mem_req = c
+        .pointer("/resources/requests/memory")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+    let mem_lim = c
+        .pointer("/resources/limits/memory")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
+
+    let mut probes = Vec::new();
+    for (label, field) in [
+        ("Liveness", "livenessProbe"),
+        ("Readiness", "readinessProbe"),
+        ("Startup", "startupProbe"),
+    ] {
+        if let Some(p) = c.get(field) {
+            let spec_str = if let Some(http) = p.get("httpGet") {
+                let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
+                let port = http
+                    .get("port")
+                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                    .unwrap_or_default();
+                format!("HTTP :{port}{path}")
+            } else if let Some(tcp) = p.get("tcpSocket") {
+                let port = tcp
+                    .get("port")
+                    .map(|v| v.to_string().trim_matches('"').to_owned())
+                    .unwrap_or_default();
+                format!("TCP :{port}")
+            } else if p.get("exec").is_some() {
+                "exec".to_owned()
+            } else if p.get("grpc").is_some() {
+                "gRPC".to_owned()
+            } else {
+                "configured".to_owned()
+            };
+            let period = p.get("periodSeconds").and_then(serde_json::Value::as_u64);
+            let fail_th = p
+                .get("failureThreshold")
+                .and_then(serde_json::Value::as_u64);
+            let timing = match (period, fail_th) {
+                (Some(per), Some(ft)) => Some(format!("{per}s · ×{ft}")),
+                (Some(per), None) => Some(format!("{per}s")),
+                (None, Some(ft)) => Some(format!("×{ft}")),
+                (None, None) => None,
+            };
+            probes.push(ContainerProbe {
+                kind: label,
+                spec: spec_str,
+                timing,
+            });
+        }
+    }
+
+    let mounts = c
+        .get("volumeMounts")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let vn = m.get("name")?.as_str()?.to_owned();
+                    let mp = m.get("mountPath")?.as_str()?.to_owned();
+                    let ro = m
+                        .get("readOnly")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    let source_kind = vol_sources.get(&vn).cloned();
+                    Some(ContainerMount {
+                        name: vn,
+                        mount_path: mp,
+                        read_only: ro,
+                        source_kind,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let env_vars = c
+        .get("env")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| {
+                    let ename = e.get("name")?.as_str()?.to_owned();
+                    if let Some(val) = e.get("value").and_then(serde_json::Value::as_str) {
+                        let clipped = truncate_chars(val, 48);
+                        Some(ContainerEnvVar {
+                            name: ename,
+                            value_display: clipped,
+                            is_ref: false,
+                        })
+                    } else if let Some(vf) = e.get("valueFrom") {
+                        let ref_desc = if let Some(sr) = vf.get("secretKeyRef") {
+                            let sn = sr.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                            let sk = sr.get("key").and_then(|v| v.as_str()).unwrap_or("?");
+                            format!("Secret {sn}/{sk}")
+                        } else if let Some(cm) = vf.get("configMapKeyRef") {
+                            let cn = cm.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+                            let ck = cm.get("key").and_then(|v| v.as_str()).unwrap_or("?");
+                            format!("ConfigMap {cn}/{ck}")
+                        } else if let Some(fp) =
+                            vf.pointer("/fieldRef/fieldPath").and_then(|v| v.as_str())
+                        {
+                            format!("fieldRef:{fp}")
+                        } else if let Some(rf) = vf
+                            .pointer("/resourceFieldRef/resource")
+                            .and_then(|v| v.as_str())
+                        {
+                            format!("resource:{rf}")
+                        } else {
+                            "valueFrom".to_owned()
+                        };
+                        Some(ContainerEnvVar {
+                            name: ename,
+                            value_display: ref_desc,
+                            is_ref: true,
+                        })
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let env_from = c
+        .get("envFrom")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|ef| {
+                    if let Some(cm) = ef.pointer("/configMapRef/name").and_then(|v| v.as_str()) {
+                        Some(format!("ConfigMap/{cm}"))
+                    } else {
+                        ef.pointer("/secretRef/name")
+                            .and_then(|v| v.as_str())
+                            .map(|sec| format!("Secret/{sec}"))
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(PodContainerDetail {
+        name,
+        role,
+        image,
+        image_pull_policy,
+        ready,
+        restarts,
+        state_label,
+        state_health,
+        state_detail,
+        last_termination,
+        ports,
+        cpu_req,
+        cpu_lim,
+        mem_req,
+        mem_lim,
+        probes,
+        mounts,
+        env_vars,
+        env_from,
+    })
 }
 
 fn extract_pod_container_details(raw_json: Option<&serde_json::Value>) -> Vec<PodContainerDetail> {
@@ -2450,190 +4413,13 @@ fn extract_pod_container_details(raw_json: Option<&serde_json::Value>) -> Vec<Po
     };
     let main_statuses = status_map("/status/containerStatuses");
     let init_statuses = status_map("/status/initContainerStatuses");
-
-    let parse_one = |c: &serde_json::Value,
-                     role: &'static str,
-                     statuses: &std::collections::HashMap<&str, &serde_json::Value>|
-     -> Option<PodContainerDetail> {
-        let name = c.get("name")?.as_str()?.to_owned();
-        let image = c
-            .get("image")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("—")
-            .to_owned();
-        let st = statuses.get(name.as_str()).copied();
-        let ready = st
-            .and_then(|s| s.get("ready"))
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
-        let restarts = st
-            .and_then(|s| s.get("restartCount"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-
-        let (state_label, state_health, state_detail) =
-            if let Some(state_obj) = st.and_then(|s| s.get("state")) {
-                if state_obj.get("running").is_some() {
-                    (
-                        if ready {
-                            "Running".to_owned()
-                        } else {
-                            "Running (NotReady)".to_owned()
-                        },
-                        if ready {
-                            HealthLevel::Healthy
-                        } else {
-                            HealthLevel::Pending
-                        },
-                        None,
-                    )
-                } else if let Some(w) = state_obj.get("waiting") {
-                    let reason = w
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("Waiting");
-                    let msg = w
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned);
-                    let h = if reason.contains("CrashLoop")
-                        || reason.contains("Err")
-                        || reason.contains("Invalid")
-                    {
-                        HealthLevel::Error
-                    } else {
-                        HealthLevel::Pending
-                    };
-                    (reason.to_owned(), h, msg)
-                } else if let Some(t) = state_obj.get("terminated") {
-                    let reason = t
-                        .get("reason")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("Terminated");
-                    let code = t.get("exitCode").and_then(serde_json::Value::as_i64);
-                    let msg = t
-                        .get("message")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| code.map(|ec| format!("Exit code {ec}")));
-                    let h = if code == Some(0) || reason.eq_ignore_ascii_case("Completed") {
-                        HealthLevel::Healthy
-                    } else {
-                        HealthLevel::Error
-                    };
-                    (reason.to_owned(), h, msg)
-                } else {
-                    ("Unknown".to_owned(), HealthLevel::Unknown, None)
-                }
-            } else {
-                ("Configured".to_owned(), HealthLevel::Unknown, None)
-            };
-
-        let ports = c
-            .get("ports")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let port = p.get("containerPort")?.as_u64()?;
-                        let proto = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("TCP");
-                        let pname = p.get("name").and_then(|v| v.as_str());
-                        Some(match pname {
-                            Some(n) if !n.is_empty() => format!("{port}/{proto} ({n})"),
-                            _ => format!("{port}/{proto}"),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let fmt_res = |ptr: &str| -> Option<String> {
-            let cpu = c.pointer(&format!("{ptr}/cpu")).and_then(|v| v.as_str());
-            let mem = c.pointer(&format!("{ptr}/memory")).and_then(|v| v.as_str());
-            match (cpu, mem) {
-                (Some(cp), Some(mm)) => Some(format!("CPU {cp} · Mem {mm}")),
-                (Some(cp), None) => Some(format!("CPU {cp}")),
-                (None, Some(mm)) => Some(format!("Mem {mm}")),
-                (None, None) => None,
-            }
-        };
-        let requests_summary = fmt_res("/resources/requests");
-        let limits_summary = fmt_res("/resources/limits");
-
-        let mut probes = Vec::new();
-        for (label, field) in [
-            ("Liveness", "livenessProbe"),
-            ("Readiness", "readinessProbe"),
-            ("Startup", "startupProbe"),
-        ] {
-            if let Some(p) = c.get(field) {
-                let desc = if let Some(http) = p.get("httpGet") {
-                    let path = http.get("path").and_then(|v| v.as_str()).unwrap_or("/");
-                    let port = http
-                        .get("port")
-                        .map(|v| v.to_string().trim_matches('"').to_owned())
-                        .unwrap_or_default();
-                    format!("{label}: HTTP :{port}{path}")
-                } else if let Some(tcp) = p.get("tcpSocket") {
-                    let port = tcp
-                        .get("port")
-                        .map(|v| v.to_string().trim_matches('"').to_owned())
-                        .unwrap_or_default();
-                    format!("{label}: TCP :{port}")
-                } else if p.get("exec").is_some() {
-                    format!("{label}: exec")
-                } else if p.get("grpc").is_some() {
-                    format!("{label}: gRPC")
-                } else {
-                    format!("{label}: configured")
-                };
-                probes.push(desc);
-            }
-        }
-
-        let mounts = c
-            .get("volumeMounts")
-            .and_then(serde_json::Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|m| {
-                        let vn = m.get("name")?.as_str()?;
-                        let mp = m.get("mountPath")?.as_str()?;
-                        let ro = m
-                            .get("readOnly")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false);
-                        Some(if ro {
-                            format!("{vn} → {mp} (ro)")
-                        } else {
-                            format!("{vn} → {mp}")
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Some(PodContainerDetail {
-            name,
-            role,
-            image,
-            ready,
-            restarts,
-            state_label,
-            state_health,
-            state_detail,
-            ports,
-            requests_summary,
-            limits_summary,
-            probes,
-            mounts,
-        })
-    };
+    let ephem_statuses = status_map("/status/ephemeralContainerStatuses");
+    let vol_sources = volume_source_kind_map(spec);
 
     let mut out = Vec::new();
     if let Some(mains) = spec.get("containers").and_then(serde_json::Value::as_array) {
         for c in mains {
-            if let Some(det) = parse_one(c, "main", &main_statuses) {
+            if let Some(det) = parse_container_spec_entry(c, "main", &main_statuses, &vol_sources) {
                 out.push(det);
             }
         }
@@ -2648,7 +4434,19 @@ fn extract_pod_container_details(raw_json: Option<&serde_json::Value>) -> Vec<Po
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|rp| rp.eq_ignore_ascii_case("Always"));
             let role = if is_sidecar { "sidecar" } else { "init" };
-            if let Some(det) = parse_one(c, role, &init_statuses) {
+            if let Some(det) = parse_container_spec_entry(c, role, &init_statuses, &vol_sources) {
+                out.push(det);
+            }
+        }
+    }
+    if let Some(ephems) = spec
+        .get("ephemeralContainers")
+        .and_then(serde_json::Value::as_array)
+    {
+        for c in ephems {
+            if let Some(det) =
+                parse_container_spec_entry(c, "ephemeral", &ephem_statuses, &vol_sources)
+            {
                 out.push(det);
             }
         }
@@ -2656,7 +4454,110 @@ fn extract_pod_container_details(raw_json: Option<&serde_json::Value>) -> Vec<Po
     out
 }
 
-/// Kind-specific primary interactive section: Pod Containers, Workload Derived Health, or Service Quick Ops.
+/// Extracts Pod Template containers from Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, or CronJobs.
+fn extract_workload_template_containers(
+    raw_json: Option<&serde_json::Value>,
+) -> Vec<PodContainerDetail> {
+    let Some(raw) = raw_json else {
+        return Vec::new();
+    };
+    let Some(pod_spec) = raw
+        .pointer("/spec/template/spec")
+        .or_else(|| raw.pointer("/spec/jobTemplate/spec/template/spec"))
+    else {
+        return Vec::new();
+    };
+    let empty_statuses = std::collections::HashMap::new();
+    let vol_sources = volume_source_kind_map(pod_spec);
+    let mut out = Vec::new();
+    if let Some(mains) = pod_spec
+        .get("containers")
+        .and_then(serde_json::Value::as_array)
+    {
+        for c in mains {
+            if let Some(det) = parse_container_spec_entry(c, "main", &empty_statuses, &vol_sources)
+            {
+                out.push(det);
+            }
+        }
+    }
+    if let Some(inits) = pod_spec
+        .get("initContainers")
+        .and_then(serde_json::Value::as_array)
+    {
+        for c in inits {
+            let is_sidecar = c
+                .get("restartPolicy")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|rp| rp.eq_ignore_ascii_case("Always"));
+            let role = if is_sidecar { "sidecar" } else { "init" };
+            if let Some(det) = parse_container_spec_entry(c, role, &empty_statuses, &vol_sources) {
+                out.push(det);
+            }
+        }
+    }
+    out
+}
+
+/// Renders a structured CPU or Memory allocation mini-card inside an expanded container panel.
+fn render_container_resource_box(
+    title: &str,
+    req: Option<&str>,
+    lim: Option<&str>,
+    theme: &crate::theme::ClustivoTheme,
+) -> El {
+    let k = &theme.kit;
+    let unbounded = lim.is_none();
+    col()
+        .grow(1.0)
+        .min_w(130.0)
+        .px(8.0)
+        .py(6.0)
+        .gap(3.0)
+        .radius(6.0)
+        .fill(k.c.bg_deep)
+        .border(1.0, k.c.border_muted)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .center_y()
+                .child(text(title).font(theme.ty_overline).color(k.c.text_muted))
+                .child(spacer())
+                .child(if unbounded {
+                    text("no limit")
+                        .font(k.ty.small)
+                        .color(theme.k8s.pending.fg)
+                } else {
+                    text("bounded").font(k.ty.small).color(k.c.text_faint)
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .flex_wrap()
+                .shrink()
+                .child(
+                    text(format!("req {}", req.unwrap_or("—")))
+                        .font(theme.ty_mono_num)
+                        .color(k.c.text_base),
+                )
+                .child(
+                    text(format!("lim {}", lim.unwrap_or("—")))
+                        .font(theme.ty_mono_num)
+                        .color(if unbounded {
+                            theme.k8s.pending.fg
+                        } else {
+                            k.c.text_accent
+                        }),
+                ),
+        )
+}
+
+/// Kind-specific primary interactive section: Pod Containers, Workload Derived Health + Pod Template, or Service Quick Ops.
 fn render_primary_kind_section<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     key: &ObjectKey,
@@ -2671,8 +4572,12 @@ fn render_primary_kind_section<S: GuiHost>(
 
     if key.kind.kind == "Pod" {
         let containers = extract_pod_container_details(raw_json);
-        let ready_cnt = containers.iter().filter(|c| c.ready).count();
-        let total_cnt = containers.len();
+        let runtime_total = containers.iter().filter(|c| c.role != "init").count();
+        let runtime_ready = containers
+            .iter()
+            .filter(|c| c.role != "init" && c.ready)
+            .count();
+        let init_cnt = containers.iter().filter(|c| c.role == "init").count();
         let exec_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::ExecPods, true);
         let pf_gate = gui.action_gate_reason(Some(&key.cluster_id), RbacPerm::PortForward, false);
 
@@ -2682,7 +4587,7 @@ fn render_primary_kind_section<S: GuiHost>(
             .key("inspector-f20-f23-quick-bar")
             .w_full()
             .min_w(0.0)
-            .gap(6.0)
+            .gap(8.0)
             .child(
                 row()
                     .w_full()
@@ -2732,9 +4637,11 @@ fn render_primary_kind_section<S: GuiHost>(
                 let toggle_name = c.name.clone();
                 let logs_key = key.clone();
                 let logs_container = c.name.clone();
+                let prev_logs_key = key.clone();
+                let prev_logs_container = c.name.clone();
                 let sh_key = key.clone();
-                let dot_col = theme.status_colors(&c.state_label, c.state_health).fg;
-                let image_short = c.image.rsplit('/').next().unwrap_or(&c.image).to_owned();
+                let state_cols = theme.status_colors(&c.state_label, c.state_health);
+                let image_copy = c.image.clone();
 
                 let mut c_hdr = row()
                     .w_full()
@@ -2748,7 +4655,7 @@ fn render_primary_kind_section<S: GuiHost>(
                             .role("button")
                             .label(format!("Container {} ({})", c.name, c.state_label))
                             .grow(1.0)
-                            .min_w(120.0)
+                            .min_w(110.0)
                             .gap(6.0)
                             .center_y()
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2766,13 +4673,13 @@ fn render_primary_kind_section<S: GuiHost>(
                             .child(
                                 el().size(7.0, 7.0)
                                     .radius(4.0)
-                                    .fill(dot_col)
+                                    .fill(state_cols.fg)
                                     .shrink_by(0.0)
                                     .a11y_hidden(),
                             )
                             .child(
                                 text(c.name.clone())
-                                    .font(theme.ty_mono_num)
+                                    .font(k.ty.small_medium)
                                     .color(k.c.text_base)
                                     .truncate()
                                     .shrink()
@@ -2784,7 +4691,11 @@ fn render_primary_kind_section<S: GuiHost>(
                     c_hdr = c_hdr.child(status_pill(tr(lang, "pod.role_sidecar"), k.c.info, theme));
                 } else if c.role == "init" {
                     c_hdr = c_hdr.child(chip_pill("init", theme));
+                } else if c.role == "ephemeral" {
+                    c_hdr = c_hdr.child(status_pill("debug", k.c.info, theme));
                 }
+
+                c_hdr = c_hdr.child(status_pill(&c.state_label, state_cols, theme));
 
                 if c.restarts > 0 {
                     c_hdr = c_hdr.child(status_pill(
@@ -2798,17 +4709,26 @@ fn render_primary_kind_section<S: GuiHost>(
                     ));
                 }
 
-                c_hdr = c_hdr
-                    .child(
-                        text(image_short)
-                            .font(k.ty.small)
-                            .color(k.c.text_faint)
-                            .truncate()
-                            .shrink()
-                            .min_w(0.0),
-                    )
-                    .child(
-                        Button::new("Logs")
+                let mut act_cluster = row().gap(3.0).shrink_by(0.0).center_y().child(
+                    Button::new("Logs")
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::StartContainerLogs {
+                                    key: logs_key.clone(),
+                                    container: Some(logs_container.clone()),
+                                    previous: false,
+                                },
+                            );
+                        })
+                        .build(k),
+                );
+                if c.restarts > 0 {
+                    act_cluster = act_cluster.child(
+                        Button::new("Prev")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
                             .on_press_tx(move |s: &mut S, tx: &mut Tx| {
@@ -2816,16 +4736,17 @@ fn render_primary_kind_section<S: GuiHost>(
                                     s,
                                     tx,
                                     GuiAction::StartContainerLogs {
-                                        key: logs_key.clone(),
-                                        container: Some(logs_container.clone()),
-                                        previous: false,
+                                        key: prev_logs_key.clone(),
+                                        container: Some(prev_logs_container.clone()),
+                                        previous: true,
                                     },
                                 );
                             })
                             .build(k),
                     );
+                }
                 if c.role != "init" {
-                    c_hdr = c_hdr.child(
+                    act_cluster = act_cluster.child(
                         Button::new("Sh")
                             .variant(ButtonVariant::Ghost)
                             .control_size(ControlSize::Small)
@@ -2842,43 +4763,140 @@ fn render_primary_kind_section<S: GuiHost>(
                             .build(k),
                     );
                 }
+                c_hdr = c_hdr.child(act_cluster);
 
-                let mut c_box = col()
-                    .key(format!("inspector-container-row-{}", c.name))
+                // Always-visible compact image sub-row with click-to-copy + pull policy badge
+                let mut img_sub = row()
                     .w_full()
                     .min_w(0.0)
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(5.0)
-                    .radius(6.0)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
-                    .child(c_hdr);
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .pl(15.0)
+                    .child(
+                        row()
+                            .role("button")
+                            .label(format!("Copy image {}", c.image))
+                            .help(format!("{} (click to copy)", c.image))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .center_y()
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::CopyText {
+                                        label: "Image".to_owned(),
+                                        text: image_copy.clone(),
+                                        sensitive: false,
+                                    },
+                                );
+                            })
+                            .child(
+                                text(c.image.clone())
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
+                    );
+                if let Some(policy) = &c.image_pull_policy {
+                    img_sub = img_sub.child(chip_pill(policy, theme));
+                }
+
+                let mut inner = col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(9.0)
+                    .py(7.0)
+                    .gap(6.0)
+                    .child(c_hdr)
+                    .child(img_sub);
 
                 if expanded {
-                    let mut det = col()
-                        .w_full()
-                        .min_w(0.0)
-                        .pl(12.0)
-                        .gap(4.0)
-                        .child(kv_row("State", &c.state_label, theme))
-                        .child(kv_row("Image", &c.image, theme));
-                    if let Some(msg) = &c.state_detail {
-                        det = det.child(
-                            text(msg.clone())
-                                .font(k.ty.small)
-                                .color(theme.k8s.failed.fg)
-                                .wrap()
+                    let mut det = col().w_full().min_w(0.0).gap(8.0);
+
+                    // 1. Active Fault / Last Termination Diagnostics callout
+                    if c.state_detail.is_some() || c.last_termination.is_some() {
+                        let mut diag = col()
+                            .w_full()
+                            .min_w(0.0)
+                            .px(9.0)
+                            .py(7.0)
+                            .gap(4.0)
+                            .radius(6.0)
+                            .fill(theme.k8s.failed.bg)
+                            .border(1.0, theme.k8s.failed.border);
+                        if let Some(lt) = &c.last_termination {
+                            let mut lt_row = row()
                                 .w_full()
-                                .min_w(0.0),
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .center_y()
+                                .child(
+                                    text("Last Terminated:")
+                                        .font(theme.ty_overline)
+                                        .color(theme.k8s.failed.fg),
+                                )
+                                .child(status_pill(&lt.reason, theme.k8s.failed, theme));
+                            if let Some(ec) = lt.exit_code {
+                                lt_row = lt_row.child(chip_pill(&format!("Exit {ec}"), theme));
+                            }
+                            if let Some(fin) = &lt.finished_at {
+                                lt_row = lt_row.child(
+                                    text(fin.clone())
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_muted),
+                                );
+                            }
+                            diag = diag.child(lt_row);
+                        }
+                        if let Some(msg) = &c.state_detail {
+                            diag = diag.child(
+                                text(msg.clone())
+                                    .font(k.ty.small)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
+                            );
+                        }
+                        det = det.child(diag);
+                    }
+
+                    // 2. Side-by-side CPU & Memory resource allocation cards
+                    if c.cpu_req.is_some()
+                        || c.cpu_lim.is_some()
+                        || c.mem_req.is_some()
+                        || c.mem_lim.is_some()
+                    {
+                        det = det.child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .child(render_container_resource_box(
+                                    "CPU",
+                                    c.cpu_req.as_deref(),
+                                    c.cpu_lim.as_deref(),
+                                    theme,
+                                ))
+                                .child(render_container_resource_box(
+                                    "MEMORY",
+                                    c.mem_req.as_deref(),
+                                    c.mem_lim.as_deref(),
+                                    theme,
+                                )),
                         );
                     }
-                    if let Some(req) = &c.requests_summary {
-                        det = det.child(kv_row(tr(lang, "overview.requests"), req, theme));
-                    }
-                    if let Some(lim) = &c.limits_summary {
-                        det = det.child(kv_row(tr(lang, "overview.limits"), lim, theme));
-                    }
+
+                    // 3. Ports + quick Port Forward action
                     if !c.ports.is_empty() {
                         let pf_key = key.clone();
                         let mut p_row = row()
@@ -2888,12 +4906,12 @@ fn render_primary_kind_section<S: GuiHost>(
                             .flex_wrap()
                             .shrink()
                             .center_y()
-                            .child(text("Ports:").font(k.ty.small).color(k.c.text_muted));
+                            .child(text("PORTS").font(theme.ty_overline).color(k.c.text_muted));
                         for p in &c.ports {
                             p_row = p_row.child(chip_pill(p, theme));
                         }
                         p_row = p_row.child(
-                            Button::new("PF")
+                            Button::new("Forward")
                                 .variant(ButtonVariant::Outline)
                                 .control_size(ControlSize::Small)
                                 .disabled(pf_gate.is_some())
@@ -2908,53 +4926,239 @@ fn render_primary_kind_section<S: GuiHost>(
                         );
                         det = det.child(p_row);
                     }
+
+                    // 4. Structured Health Probes strip
                     if !c.probes.is_empty() {
-                        det = det.child(kv_row("Probes", &c.probes.join(" · "), theme));
+                        let mut probe_col =
+                            col().w_full().min_w(0.0).gap(4.0).child(
+                                text("PROBES").font(theme.ty_overline).color(k.c.text_muted),
+                            );
+                        let mut probe_chips =
+                            row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                        for pr in &c.probes {
+                            let probe_color = match pr.kind {
+                                "Readiness" => theme.k8s.running.fg,
+                                "Liveness" => k.c.info.fg,
+                                _ => theme.k8s.creating.fg,
+                            };
+                            let mut chip = row()
+                                .shrink()
+                                .min_w(0.0)
+                                .center_y()
+                                .gap(5.0)
+                                .px(7.0)
+                                .py(3.0)
+                                .radius(5.0)
+                                .fill(k.c.bg_deep)
+                                .border(1.0, k.c.border_weak)
+                                .child(
+                                    el().size(6.0, 6.0)
+                                        .radius(3.0)
+                                        .fill(probe_color)
+                                        .shrink_by(0.0)
+                                        .a11y_hidden(),
+                                )
+                                .child(text(pr.kind).font(k.ty.small_medium).color(k.c.text_base))
+                                .child(
+                                    text(pr.spec.clone())
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_muted)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                );
+                            if let Some(t) = &pr.timing {
+                                chip = chip.child(
+                                    text(format!("({t})"))
+                                        .font(k.ty.small)
+                                        .color(k.c.text_faint),
+                                );
+                            }
+                            probe_chips = probe_chips.child(chip);
+                        }
+                        probe_col = probe_col.child(probe_chips);
+                        det = det.child(probe_col);
                     }
+
+                    // 5. Structured Volume Mounts rows with resolved volume source badges
                     if !c.mounts.is_empty() {
-                        det = det.child(kv_row("Mounts", &c.mounts.join(", "), theme));
+                        let mut m_col = col().w_full().min_w(0.0).gap(4.0).child(
+                            text(format!("VOLUME MOUNTS ({})", c.mounts.len()))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        );
+                        for m in c.mounts.iter().take(8) {
+                            let mut m_row = row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .center_y()
+                                .px(7.0)
+                                .py(4.0)
+                                .radius(5.0)
+                                .fill(k.c.bg_deep)
+                                .border(1.0, k.c.border_muted)
+                                .child(
+                                    text(m.mount_path.clone())
+                                        .font(theme.ty_mono_num)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(100.0),
+                                )
+                                .child(chip_pill(if m.read_only { "ro" } else { "rw" }, theme));
+                            let vol_lbl = match &m.source_kind {
+                                Some(src) => format!("{} · {src}", m.name),
+                                None => m.name.clone(),
+                            };
+                            m_row = m_row.child(chip_pill(&vol_lbl, theme));
+                            m_col = m_col.child(m_row);
+                        }
+                        det = det.child(m_col);
                     }
-                    c_box = c_box.child(h_divider(k.c.border_muted)).child(det);
+
+                    // 6. Environment Variables & EnvFrom (redacting Secret refs cleanly!)
+                    if !c.env_vars.is_empty() || !c.env_from.is_empty() {
+                        let total_env = c.env_vars.len() + c.env_from.len();
+                        let mut env_col = col().w_full().min_w(0.0).gap(4.0).child(
+                            text(format!("ENVIRONMENT ({total_env})"))
+                                .font(theme.ty_overline)
+                                .color(k.c.text_muted),
+                        );
+                        if !c.env_from.is_empty() {
+                            let mut ef_bar =
+                                row().w_full().min_w(0.0).gap(5.0).flex_wrap().shrink();
+                            for ef in &c.env_from {
+                                ef_bar = ef_bar.child(chip_pill(&format!("envFrom: {ef}"), theme));
+                            }
+                            env_col = env_col.child(ef_bar);
+                        }
+                        for ev in c.env_vars.iter().take(6) {
+                            let val_el = if ev.is_ref {
+                                let is_sec = ev.value_display.starts_with("Secret ");
+                                status_pill(
+                                    &ev.value_display,
+                                    if is_sec { theme.k8s.pending } else { k.c.info },
+                                    theme,
+                                )
+                            } else {
+                                text(ev.value_display.clone())
+                                    .font(theme.ty_mono_num)
+                                    .color(k.c.text_muted)
+                                    .truncate()
+                                    .shrink()
+                                    .min_w(0.0)
+                            };
+                            env_col = env_col.child(
+                                row()
+                                    .w_full()
+                                    .min_w(0.0)
+                                    .gap(6.0)
+                                    .flex_wrap()
+                                    .shrink()
+                                    .center_y()
+                                    .px(7.0)
+                                    .py(3.0)
+                                    .radius(5.0)
+                                    .fill(k.c.bg_deep)
+                                    .child(
+                                        text(ev.name.clone())
+                                            .font(theme.ty_mono_num)
+                                            .color(k.c.text_accent)
+                                            .truncate()
+                                            .shrink()
+                                            .min_w(0.0),
+                                    )
+                                    .child(text("=").font(k.ty.small).color(k.c.text_faint))
+                                    .child(val_el),
+                            );
+                        }
+                        if c.env_vars.len() > 6 {
+                            env_col = env_col.child(
+                                text(format!(
+                                    "+{} more variables (inspect YAML tab for full list)",
+                                    c.env_vars.len() - 6
+                                ))
+                                .font(k.ty.small)
+                                .color(k.c.text_faint),
+                            );
+                        }
+                        det = det.child(env_col);
+                    }
+
+                    inner = inner.child(h_divider(k.c.border_muted)).child(det);
                 }
+
+                let c_box = row()
+                    .key(format!("inspector-container-row-{}", c.name))
+                    .w_full()
+                    .min_w(0.0)
+                    .radius(7.0)
+                    .fill(k.c.layer_02)
+                    .border(1.0, k.c.border_weak)
+                    .child(el().w(3.0).radius(2.0).fill(state_cols.fg).a11y_hidden())
+                    .child(inner);
 
                 body = body.child(c_box);
             }
         }
 
-        let title = if total_cnt > 0 {
+        let title = if runtime_total > 0 {
             format!(
-                "{} ({ready_cnt}/{total_cnt})",
+                "{} ({runtime_ready}/{runtime_total})",
                 tr(lang, "inspector.containers")
             )
         } else {
             tr(lang, "inspector.containers").to_owned()
         };
+        let trailing = (init_cnt > 0).then(|| chip_pill(&format!("+{init_cnt} init"), theme));
         return Some(flat_collapsible_section(
             ctx,
             "containers",
             &title,
             true,
-            None,
+            trailing,
             body,
         ));
     }
 
+    // Workload (Deployment / StatefulSet / DaemonSet / ReplicaSet / CronJob / Job):
+    // Derived Child Pod Health (proportional health bar + breakdown) AND Pod Template Spec card!
+    let template_containers = extract_workload_template_containers(raw_json);
+    let mut stack = col().w_full().min_w(0.0).gap(10.0);
+    let mut has_any = false;
+
     if let Some(rec) = record
         && let Some(derived) = &rec.derived_pod_health
     {
-        let mut pod_body = col().w_full().min_w(0.0).gap(6.0);
-        pod_body = pod_body
-            .child(kv_row("Worst State", &derived.compact_label(), theme))
-            .child(kv_row(
-                "Ready Pods",
-                &format!("{}/{}", derived.ready_pods, derived.total_pods),
-                theme,
-            ))
-            .child(kv_row(
-                "Total Restarts",
-                &derived.total_restarts.to_string(),
-                theme,
-            ));
+        has_any = true;
+        let mut pod_body = col().w_full().min_w(0.0).gap(8.0);
+
+        // Proportional visual health bar across child pod states
+        let total_p = derived.total_pods.max(1) as f32;
+        if !derived.breakdown.is_empty() {
+            let mut seg_bar = row()
+                .w_full()
+                .h(7.0)
+                .gap(2.0)
+                .radius(4.0)
+                .fill(k.c.layer_03);
+            for item in &derived.breakdown {
+                let frac = (item.count as f32 / total_p).max(0.04);
+                let col_seg = theme.status_colors(&item.state, item.health).fg;
+                seg_bar = seg_bar.child(
+                    el().grow(frac)
+                        .h_full()
+                        .radius(3.0)
+                        .fill(col_seg)
+                        .a11y_hidden(),
+                );
+            }
+            pod_body = pod_body.child(seg_bar);
+        }
+
         if !derived.breakdown.is_empty() {
             let mut pills = row().w_full().min_w(0.0).gap(6.0).flex_wrap().shrink();
             for item in &derived.breakdown {
@@ -2967,13 +5171,178 @@ fn render_primary_kind_section<S: GuiHost>(
             }
             pod_body = pod_body.child(pills);
         }
+
+        let mut foot = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(chip_pill(
+                &format!("Ready {}/{}", derived.ready_pods, derived.total_pods),
+                theme,
+            ))
+            .child(chip_pill(
+                &format!("Restarts {}↺", derived.total_restarts),
+                theme,
+            ));
         if matches!(
             key.kind.kind.as_str(),
             "Deployment" | "StatefulSet" | "DaemonSet" | "Service"
         ) {
             let intercept_key = key.clone();
-            pod_body = pod_body.child(
+            foot = foot.child(spacer()).child(
+                Button::new(tr(lang, "intercept.btn"))
+                    .variant(ButtonVariant::Outline)
+                    .control_size(ControlSize::Small)
+                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                        dispatch(
+                            s,
+                            tx,
+                            GuiAction::OpenTrafficInterceptModal(intercept_key.clone()),
+                        );
+                    })
+                    .build(k)
+                    .key("inspector-traffic-intercept-btn"),
+            );
+        }
+        pod_body = pod_body.child(foot);
+
+        let worst_health = derived
+            .breakdown
+            .first()
+            .map(|b| b.health)
+            .unwrap_or(rec.health);
+        let worst_pill = status_pill(
+            &derived.compact_label(),
+            theme.status_colors(&derived.compact_label(), worst_health),
+            theme,
+        );
+        stack = stack.child(flat_collapsible_section(
+            ctx,
+            "derived_pods",
+            tr(lang, "inspector.derived_pod_health"),
+            true,
+            Some(worst_pill),
+            pod_body,
+        ));
+    }
+
+    if !template_containers.is_empty() {
+        has_any = true;
+        let mut tpl_body = col().w_full().min_w(0.0).gap(6.0);
+        for c in &template_containers {
+            let img_copy = c.image.clone();
+            let mut row_top = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(
+                    text(c.name.clone())
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base),
+                );
+            if c.role != "main" {
+                row_top = row_top.child(chip_pill(c.role, theme));
+            }
+            for p in &c.ports {
+                row_top = row_top.child(chip_pill(p, theme));
+            }
+            let mut card = col()
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(7.0)
+                .gap(5.0)
+                .radius(6.0)
+                .fill(k.c.layer_02)
+                .border(1.0, k.c.border_weak)
+                .child(row_top)
+                .child(
+                    row()
+                        .role("button")
+                        .label(format!("Copy image {}", c.image))
+                        .help(format!("{} (click to copy)", c.image))
+                        .w_full()
+                        .min_w(0.0)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(
+                                s,
+                                tx,
+                                GuiAction::CopyText {
+                                    label: "Image".to_owned(),
+                                    text: img_copy.clone(),
+                                    sensitive: false,
+                                },
+                            );
+                        })
+                        .child(
+                            text(c.image.clone())
+                                .font(theme.ty_mono_num)
+                                .color(k.c.text_muted)
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        ),
+                );
+            if c.cpu_req.is_some()
+                || c.cpu_lim.is_some()
+                || c.mem_req.is_some()
+                || c.mem_lim.is_some()
+            {
+                card = card.child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .flex_wrap()
+                        .shrink()
+                        .child(render_container_resource_box(
+                            "CPU",
+                            c.cpu_req.as_deref(),
+                            c.cpu_lim.as_deref(),
+                            theme,
+                        ))
+                        .child(render_container_resource_box(
+                            "MEMORY",
+                            c.mem_req.as_deref(),
+                            c.mem_lim.as_deref(),
+                            theme,
+                        )),
+                );
+            }
+            tpl_body = tpl_body.child(card);
+        }
+        stack = stack.child(flat_collapsible_section(
+            ctx,
+            "pod_template",
+            "Pod Template",
+            true,
+            Some(chip_pill(
+                &format!("{} container(s)", template_containers.len()),
+                theme,
+            )),
+            tpl_body,
+        ));
+    }
+
+    if has_any {
+        return Some(stack);
+    }
+
+    if matches!(
+        key.kind.kind.as_str(),
+        "Deployment" | "StatefulSet" | "DaemonSet" | "Service"
+    ) {
+        let intercept_key = key.clone();
+        return Some(
+            inspector_section_card(theme).child(
                 row()
+                    .key("inspector-f20-f23-quick-bar")
                     .w_full()
                     .min_w(0.0)
                     .gap(6.0)
@@ -2993,60 +5362,198 @@ fn render_primary_kind_section<S: GuiHost>(
                             .build(k)
                             .key("inspector-traffic-intercept-btn"),
                     ),
-            );
-        }
-        return Some(flat_collapsible_section(
-            ctx,
-            "derived_pods",
-            tr(lang, "inspector.derived_pod_health"),
-            true,
-            None,
-            pod_body,
-        ));
+            ),
+        );
     }
 
-    if matches!(
-        key.kind.kind.as_str(),
-        "Deployment" | "StatefulSet" | "DaemonSet" | "Service"
-    ) {
-        let intercept_key = key.clone();
-        return Some(
-            col()
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .child(h_divider(k.c.border_weak))
-                .child(
-                    row()
-                        .key("inspector-f20-f23-quick-bar")
+    if key.kind.kind == "Node" {
+        let node_json = raw_json.or_else(|| record.and_then(|r| r.summary_json.as_ref()));
+        let kubelet_stats = gui
+            .clusters
+            .get(&key.cluster_id)
+            .and_then(|cs| cs.kubelet_stats.iter().find(|s| s.node_name == key.name));
+        let disk = resolve_node_disk_summary(node_json, kubelet_stats);
+        let refresh_node = key.name.clone();
+
+        let source_badge = if disk.as_ref().is_some_and(|d| d.from_kubelet_stats) {
+            status_pill("kubelet stats/summary", k.c.info, theme)
+        } else {
+            chip_pill("ephemeral-storage baseline", theme)
+        };
+
+        let mut card = inspector_section_card(theme)
+            .key("inspector-node-storage-card")
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .flex_wrap()
+                    .shrink()
+                    .center_y()
+                    .child(
+                        text("DISK & STORAGE")
+                            .font(theme.ty_overline)
+                            .color(k.c.text_muted),
+                    )
+                    .child(source_badge)
+                    .child(spacer())
+                    .child(
+                        Button::new("Refresh")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                                dispatch(
+                                    s,
+                                    tx,
+                                    GuiAction::FetchKubeletNodeStats(refresh_node.clone()),
+                                );
+                            })
+                            .build(k)
+                            .key("inspector-node-disk-refresh-btn"),
+                    ),
+            );
+
+        if let Some(d) = disk {
+            if let (Some(used), Some(total), Some(pct)) =
+                (d.used_bytes, d.total_bytes, d.used_percent)
+            {
+                let frac = (pct / 100.0).clamp(0.0, 1.0);
+                let bar_col = disk_util_bar_color(frac, theme);
+                card = card.child(
+                    col()
                         .w_full()
                         .min_w(0.0)
-                        .gap(6.0)
-                        .flex_wrap()
-                        .shrink()
-                        .py(4.0)
+                        .gap(4.0)
                         .child(
-                            Button::new(tr(lang, "intercept.btn"))
-                                .variant(ButtonVariant::Outline)
-                                .control_size(ControlSize::Small)
-                                .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                                    dispatch(
-                                        s,
-                                        tx,
-                                        GuiAction::OpenTrafficInterceptModal(intercept_key.clone()),
-                                    );
-                                })
-                                .build(k)
-                                .key("inspector-traffic-intercept-btn"),
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .gap(6.0)
+                                .flex_wrap()
+                                .shrink()
+                                .center_y()
+                                .child(
+                                    text("Root Filesystem (node.fs)")
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .truncate()
+                                        .shrink()
+                                        .min_w(0.0),
+                                )
+                                .child(spacer())
+                                .child(
+                                    text(format!(
+                                        "{} / {} ({:.0}%)",
+                                        format_bytes(lang, used),
+                                        format_bytes(lang, total),
+                                        pct
+                                    ))
+                                    .font(theme.ty_mono_num)
+                                    .color(bar_col),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .h(6.0)
+                                .radius(3.0)
+                                .fill(k.c.layer_03)
+                                .child(
+                                    el().grow(frac.max(0.02))
+                                        .h_full()
+                                        .radius(3.0)
+                                        .fill(bar_col)
+                                        .a11y_hidden(),
+                                )
+                                .child(el().grow((1.0 - frac).max(0.0)).h_full().a11y_hidden()),
                         ),
-                ),
-        );
+                );
+                card = card.child(meta_kv_mono("Used", &format_bytes(lang, used), theme));
+                if let Some(avail) = d.available_bytes {
+                    card = card.child(meta_kv_mono("Available", &format_bytes(lang, avail), theme));
+                }
+                if let Some(fs_cap) = d.fs_capacity_bytes {
+                    card = card.child(meta_kv_mono(
+                        "Root FS Capacity",
+                        &format_bytes(lang, fs_cap),
+                        theme,
+                    ));
+                }
+            } else {
+                card = card.child(meta_kv_mono("Used", "N/A", theme));
+            }
+
+            if let Some(eph_cap) = d.ephemeral_capacity_bytes {
+                card = card.child(meta_kv_mono(
+                    "Ephemeral Cap",
+                    &format_bytes(lang, eph_cap),
+                    theme,
+                ));
+            }
+            if let Some(eph_alloc) = d.ephemeral_allocatable_bytes {
+                card = card.child(meta_kv_mono(
+                    "Ephemeral Alloc",
+                    &format_bytes(lang, eph_alloc),
+                    theme,
+                ));
+            }
+            if let Some(img_used) = d.image_fs_used_bytes {
+                let img_lbl = match d.image_fs_capacity_bytes {
+                    Some(img_cap) if img_cap > 0 => format!(
+                        "{} used / {}",
+                        format_bytes(lang, img_used),
+                        format_bytes(lang, img_cap)
+                    ),
+                    _ => format!("{} used", format_bytes(lang, img_used)),
+                };
+                card = card.child(meta_kv_mono("Image Filesystem", &img_lbl, theme));
+            }
+            if !d.from_kubelet_stats {
+                let note = match &d.stats_unavailable_reason {
+                    Some(reason) => format!(
+                        "Used: N/A — {reason}. Displaying Node status.ephemeral-storage baseline."
+                    ),
+                    None => "Used: N/A — kubelet stats/summary unavailable. Displaying Node status.ephemeral-storage baseline.".to_owned(),
+                };
+                card = card.child(
+                    text(note)
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
+                        .min_w(0.0),
+                );
+            }
+        } else {
+            card = card.child(
+                text("Disk metrics unavailable for this Node.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
+        }
+
+        return Some(card);
     }
 
     None
 }
 
-/// Pod Startup Latency Waterfall (auto-opened only when unhealthy/NotReady or slow >10s).
+/// Formats milliseconds cleanly (`420 ms` or `8.94 s`).
+fn format_duration_ms_compact(ms: u64) -> String {
+    if ms >= 10_000 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else if ms >= 1_000 {
+        format!("{:.2} s", ms as f64 / 1000.0)
+    } else {
+        format!("{ms} ms")
+    }
+}
+
+/// Pod Startup Latency Waterfall (Gantt-offset timeline bars; auto-opened when unhealthy or slow >10s).
 fn render_startup_waterfall_section<S: GuiHost>(
     ctx: &ViewRenderCtx<'_, S>,
     key: &ObjectKey,
@@ -3079,30 +5586,18 @@ fn render_startup_waterfall_section<S: GuiHost>(
         .inspector
         .startup_waterfall
         .as_ref()
-        .map(|wf| chip_pill(&format!("{} ms", wf.total_duration_ms), theme));
+        .map(|wf| chip_pill(&format_duration_ms_compact(wf.total_duration_ms), theme));
 
-    let mut wf_body = col().w_full().min_w(0.0).gap(6.0).child(
-        row()
-            .w_full()
-            .min_w(0.0)
-            .gap(6.0)
-            .flex_wrap()
-            .shrink()
-            .center_y()
-            .child(
-                Button::new(tr(lang, "shell.refresh"))
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                        dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
-                    })
-                    .build(k)
-                    .key("inspector-waterfall-refresh-btn"),
-            ),
-    );
+    let mut wf_body = col().w_full().min_w(0.0).gap(8.0);
 
     if let Some(wf) = &gui.inspector.startup_waterfall {
         let total_ms = wf.total_duration_ms.max(1);
+        let min_start = wf
+            .phases
+            .iter()
+            .map(|p| p.start_epoch_ms)
+            .min()
+            .unwrap_or(0);
         wf_body = wf_body.child(
             row()
                 .w_full()
@@ -3110,11 +5605,12 @@ fn render_startup_waterfall_section<S: GuiHost>(
                 .gap(6.0)
                 .flex_wrap()
                 .shrink()
+                .center_y()
                 .child(chip_pill(
                     &format!(
-                        "{}: {} ms",
+                        "{}: {}",
                         tr(lang, "waterfall.total"),
-                        wf.total_duration_ms
+                        format_duration_ms_compact(wf.total_duration_ms)
                     ),
                     theme,
                 ))
@@ -3130,10 +5626,25 @@ fn render_startup_waterfall_section<S: GuiHost>(
                         theme.k8s.pending
                     },
                     theme,
-                )),
+                ))
+                .child(spacer())
+                .child(
+                    Button::new(tr(lang, "shell.refresh"))
+                        .variant(ButtonVariant::Ghost)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
+                        })
+                        .build(k)
+                        .key("inspector-waterfall-refresh-btn"),
+                ),
         );
         for phase in &wf.phases {
-            let frac = (phase.duration_ms as f32 / total_ms as f32).clamp(0.04, 1.0);
+            let offset_ms = phase.start_epoch_ms.saturating_sub(min_start).max(0) as u64;
+            let lead_frac = (offset_ms as f32 / total_ms as f32).clamp(0.0, 0.94);
+            let bar_frac =
+                (phase.duration_ms as f32 / total_ms as f32).clamp(0.04, 1.0 - lead_frac);
+            let tail_frac = (1.0 - lead_frac - bar_frac).max(0.0);
             let bar_col = if phase.bottleneck {
                 theme.k8s.failed.fg
             } else {
@@ -3165,13 +5676,22 @@ fn render_startup_waterfall_section<S: GuiHost>(
                 .center_y()
                 .child(
                     text(phase_display)
-                        .font(theme.ty_mono_num)
+                        .font(k.ty.small_medium)
                         .color(k.c.text_base)
                         .truncate()
                         .shrink()
                         .min_w(0.0),
                 )
-                .child(chip_pill(&format!("{} ms", phase.duration_ms), theme));
+                .child(spacer())
+                .child(
+                    text(format_duration_ms_compact(phase.duration_ms))
+                        .font(theme.ty_mono_num)
+                        .color(if phase.bottleneck {
+                            theme.k8s.failed.fg
+                        } else {
+                            k.c.text_muted
+                        }),
+                );
             if phase.bottleneck {
                 ph_hdr = ph_hdr.child(status_pill(
                     tr(lang, "waterfall.bottleneck"),
@@ -3179,27 +5699,27 @@ fn render_startup_waterfall_section<S: GuiHost>(
                     theme,
                 ));
             }
+            let mut track = row().w_full().h(6.0).radius(3.0).fill(k.c.layer_03);
+            if lead_frac > 0.005 {
+                track = track.child(el().grow(lead_frac).h_full().a11y_hidden());
+            }
+            track = track.child(
+                el().grow(bar_frac)
+                    .h_full()
+                    .radius(3.0)
+                    .fill(bar_col)
+                    .a11y_hidden(),
+            );
+            if tail_frac > 0.005 {
+                track = track.child(el().grow(tail_frac).h_full().a11y_hidden());
+            }
             wf_body = wf_body.child(
                 col()
                     .w_full()
                     .min_w(0.0)
                     .gap(3.0)
                     .child(ph_hdr)
-                    .child(
-                        row()
-                            .w_full()
-                            .h(5.0)
-                            .radius(3.0)
-                            .fill(k.c.layer_03)
-                            .child(
-                                el().grow(frac)
-                                    .h_full()
-                                    .radius(3.0)
-                                    .fill(bar_col)
-                                    .a11y_hidden(),
-                            )
-                            .child(el().grow((1.0 - frac).max(0.0)).h_full().a11y_hidden()),
-                    )
+                    .child(track)
                     .child(
                         text(phase.detail.clone())
                             .font(k.ty.small)
@@ -3211,14 +5731,27 @@ fn render_startup_waterfall_section<S: GuiHost>(
             );
         }
     } else {
-        wf_body = wf_body.child(
-            text("Click Refresh to compute Pod scheduling, image pull, and readiness phase latencies.")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full()
-                .min_w(0.0),
-        );
+        wf_body = wf_body
+            .child(
+                row().w_full().min_w(0.0).gap(6.0).center_y().child(
+                    Button::new(tr(lang, "shell.refresh"))
+                        .variant(ButtonVariant::Outline)
+                        .control_size(ControlSize::Small)
+                        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+                            dispatch(s, tx, GuiAction::ComputePodStartupWaterfall(wf_key.clone()));
+                        })
+                        .build(k)
+                        .key("inspector-waterfall-refresh-btn"),
+                ),
+            )
+            .child(
+                text("Click Refresh to compute Pod scheduling, image pull, and readiness phase latencies.")
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .w_full()
+                    .min_w(0.0),
+            );
     }
 
     Some(flat_collapsible_section(
@@ -3321,11 +5854,7 @@ fn render_labels_and_annotations_section<S: GuiHost>(
                     .color(k.c.text_faint),
             );
             for (ak, av) in annotations.iter().take(12) {
-                let compact_val = if av.len() > 80 {
-                    format!("{}…", &av[..80])
-                } else {
-                    av.clone()
-                };
+                let compact_val = truncate_chars(av, 80);
                 ann_col = ann_col.child(kv_row(ak, &compact_val, theme));
             }
             body = body.child(ann_col);
@@ -3612,73 +6141,89 @@ fn render_wide_recent_events_preview<S: GuiHost>(
         .take(5)
         .collect();
 
-    let mut body = col().w_full().min_w(0.0).gap(5.0);
+    let mut body = col().w_full().min_w(0.0).gap(6.0);
     if events.is_empty() {
         body = body.child(
             text(tr(lang, "inspector.no_events"))
                 .font(k.ty.small)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap()
+                .w_full()
+                .min_w(0.0),
         );
     } else {
         for ev in events {
             let colors = theme.status_colors(&ev.status_phase, ev.health);
+            let reason = ev
+                .extra_columns
+                .get("Reason")
+                .or_else(|| ev.extra_columns.get("reason"))
+                .cloned();
             let msg = ev
                 .extra_columns
                 .get("Message")
                 .or_else(|| ev.extra_columns.get("message"))
                 .cloned()
                 .unwrap_or_else(|| ev.key.name.clone());
+            let mut top = row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .flex_wrap()
+                .shrink()
+                .center_y()
+                .child(status_pill(&ev.status_phase, colors, theme));
+            if let Some(r) = reason.filter(|r| !r.is_empty() && r != &ev.status_phase) {
+                top = top.child(chip_pill(&r, theme));
+            }
+            top = top.child(spacer()).child(
+                text(format_record_age(lang, ev.created_at_epoch_ms, ctx.now_ms))
+                    .font(theme.ty_mono_num)
+                    .color(k.c.text_muted),
+            );
             body = body.child(
-                col()
+                row()
                     .w_full()
                     .min_w(0.0)
-                    .px(8.0)
-                    .py(5.0)
-                    .gap(3.0)
-                    .radius(5.0)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
+                    .radius(6.0)
+                    .fill(k.c.bg_deep)
+                    .border(1.0, k.c.border_muted)
+                    .child(el().w(3.0).radius(2.0).fill(colors.fg).a11y_hidden())
                     .child(
-                        row()
-                            .w_full()
+                        col()
+                            .grow(1.0)
                             .min_w(0.0)
-                            .gap(6.0)
-                            .center_y()
-                            .child(status_pill(&ev.status_phase, colors, theme))
-                            .child(spacer())
+                            .px(8.0)
+                            .py(6.0)
+                            .gap(3.0)
+                            .child(top)
                             .child(
-                                text(format_record_age(lang, ev.created_at_epoch_ms, ctx.now_ms))
-                                    .font(theme.ty_mono_num)
-                                    .color(k.c.text_muted),
+                                text(msg)
+                                    .font(k.ty.small)
+                                    .color(k.c.text_base)
+                                    .wrap()
+                                    .w_full()
+                                    .min_w(0.0),
                             ),
-                    )
-                    .child(
-                        text(msg)
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full()
-                            .min_w(0.0),
                     ),
             );
         }
     }
-    body = body.child(
-        Button::new(format!("{} →", tr(lang, "inspector.events")))
-            .variant(ButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .on_press_tx(move |s: &mut S, tx: &mut Tx| {
-                dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Events));
-            })
-            .build(k),
-    );
+
+    let view_all_btn = Button::new(format!("{} →", tr(lang, "inspector.events")))
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .on_press_tx(move |s: &mut S, tx: &mut Tx| {
+            dispatch(s, tx, GuiAction::SetInspectorTab(InspectorTab::Events));
+        })
+        .build(k);
 
     flat_collapsible_section(
         ctx,
         "wide_recent_events",
         tr(lang, "inspector.events"),
         true,
-        None,
+        Some(view_all_btn),
         body,
     )
 }
@@ -5912,7 +8457,41 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
         );
     }
 
-    let mut list = col().w_full().min_w(0.0).padding(10.0).gap(8.0);
+    let warn_cnt = events
+        .iter()
+        .filter(|e| matches!(e.health, HealthLevel::Warning | HealthLevel::Error))
+        .count();
+    let normal_cnt = events.len().saturating_sub(warn_cnt);
+
+    let mut summary = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .flex_wrap()
+        .shrink()
+        .center_y()
+        .child(chip_pill(&format!("{} total", events.len()), theme));
+    if warn_cnt > 0 {
+        summary = summary.child(status_pill(
+            &format!("{warn_cnt} Warning"),
+            theme.k8s.pending,
+            theme,
+        ));
+    }
+    if normal_cnt > 0 {
+        summary = summary.child(status_pill(
+            &format!("{normal_cnt} Normal"),
+            theme.k8s.running,
+            theme,
+        ));
+    }
+
+    let mut list = col()
+        .w_full()
+        .min_w(0.0)
+        .padding(10.0)
+        .gap(8.0)
+        .child(summary);
     for ev in events {
         let colors = theme.status_colors(&ev.status_phase, ev.health);
         // T4-16: Read capitalized "Message" first (with lowercase fallback)
@@ -5922,33 +8501,64 @@ fn render_events<S: GuiHost>(ctx: &ViewRenderCtx<'_, S>, key: &clustivo_types::O
             .or_else(|| ev.extra_columns.get("message"))
             .cloned()
             .unwrap_or_else(|| ev.key.name.clone());
+        let reason = ev
+            .extra_columns
+            .get("Reason")
+            .or_else(|| ev.extra_columns.get("reason"))
+            .cloned();
+        let count_str = ev
+            .extra_columns
+            .get("Count")
+            .or_else(|| ev.extra_columns.get("count"))
+            .cloned();
+
+        let mut hdr = row()
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .flex_wrap()
+            .shrink()
+            .center_y()
+            .child(status_pill(&ev.status_phase, colors, theme));
+        if let Some(r) = reason.filter(|r| !r.is_empty() && r != &ev.status_phase) {
+            hdr = hdr.child(chip_pill(&r, theme));
+        }
+        if let Some(cnt) = count_str.filter(|c| !c.is_empty() && c != "1") {
+            hdr = hdr.child(chip_pill(&format!("×{cnt}"), theme));
+        }
+        hdr = hdr.child(spacer()).child(
+            text(format_record_age(
+                ctx.lang,
+                ev.created_at_epoch_ms,
+                ctx.now_ms,
+            ))
+            .font(theme.ty_mono_num)
+            .color(k.c.text_muted),
+        );
+
         list = list.child(
-            card_shell(theme)
+            row()
+                .w_full()
+                .min_w(0.0)
+                .radius(8.0)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(el().w(3.0).radius(2.0).fill(colors.fg).a11y_hidden())
                 .child(
-                    row()
-                        .w_full()
+                    col()
+                        .grow(1.0)
                         .min_w(0.0)
-                        .gap(6.0)
-                        .center_y()
-                        .child(status_pill(&ev.status_phase, colors, theme))
-                        .child(spacer())
+                        .padding(10.0)
+                        .gap(5.0)
+                        .child(hdr)
                         .child(
-                            text(format_record_age(
-                                ctx.lang,
-                                ev.created_at_epoch_ms,
-                                ctx.now_ms,
-                            ))
-                            .font(theme.ty_mono_num)
-                            .color(k.c.text_muted),
+                            text(message_text)
+                                .font(k.ty.small)
+                                .color(k.c.text_base)
+                                .wrap()
+                                .w_full()
+                                .min_w(0.0),
                         ),
-                )
-                .child(
-                    text(message_text)
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .w_full()
-                        .min_w(0.0),
                 ),
         );
     }
@@ -8349,5 +10959,144 @@ mod tests {
             classify_condition("Initialized", "True").1,
             ConditionBucket::HealthyPositive
         );
+        // Node Problem Detector inverted conditions (`False` = healthy inactive, `True` = active issue).
+        assert_eq!(
+            classify_condition("NTPProblem", "False").1,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            classify_condition("OutOfDisk", "False").1,
+            ConditionBucket::InactiveNegative
+        );
+        assert_eq!(
+            classify_condition("KernelOops", "True").1,
+            ConditionBucket::ActiveIssue
+        );
+    }
+
+    #[test]
+    fn pod_and_workload_rich_detail_extraction_handles_terminations_mounts_env_and_resources() {
+        let pod_raw = serde_json::json!({
+            "spec": {
+                "volumes": [
+                    { "name": "cfg", "configMap": { "name": "app-cfg" } },
+                    { "name": "tls", "secret": { "secretName": "app-tls" } }
+                ],
+                "containers": [
+                    {
+                        "name": "api",
+                        "image": "ghcr.io/acme/api:v2",
+                        "imagePullPolicy": "IfNotPresent",
+                        "livenessProbe": {
+                            "httpGet": { "path": "/healthz", "port": 8080 },
+                            "periodSeconds": 10,
+                            "failureThreshold": 3
+                        },
+                        "resources": {
+                            "requests": { "cpu": "250m", "memory": "256Mi" },
+                            "limits": { "cpu": "500m", "memory": "512Mi" }
+                        },
+                        "volumeMounts": [
+                            { "name": "cfg", "mountPath": "/etc/cfg", "readOnly": true },
+                            { "name": "tls", "mountPath": "/var/tls", "readOnly": true }
+                        ],
+                        "env": [
+                            { "name": "RUST_LOG", "value": "info" },
+                            { "name": "DB_PASS", "valueFrom": { "secretKeyRef": { "name": "db-sec", "key": "pw" } } }
+                        ]
+                    }
+                ]
+            },
+            "status": {
+                "containerStatuses": [
+                    {
+                        "name": "api",
+                        "ready": false,
+                        "restartCount": 3,
+                        "state": { "waiting": { "reason": "CrashLoopBackOff", "message": "back-off 40s" } },
+                        "lastState": { "terminated": { "reason": "OOMKilled", "exitCode": 137, "finishedAt": "2026-12-23T08:21:08Z" } }
+                    }
+                ]
+            }
+        });
+        let details = extract_pod_container_details(Some(&pod_raw));
+        assert_eq!(details.len(), 1);
+        let api = &details[0];
+        assert_eq!(api.image_pull_policy.as_deref(), Some("IfNotPresent"));
+        let lt = api.last_termination.as_ref().expect("last termination");
+        assert_eq!(lt.reason, "OOMKilled");
+        assert_eq!(lt.exit_code, Some(137));
+        assert_eq!(lt.finished_at.as_deref(), Some("12-23 08:21:08Z"));
+        assert_eq!(api.probes.len(), 1);
+        assert_eq!(api.probes[0].timing.as_deref(), Some("10s · ×3"));
+        assert_eq!(api.mounts.len(), 2);
+        assert_eq!(api.mounts[0].source_kind.as_deref(), Some("ConfigMap"));
+        assert_eq!(api.mounts[1].source_kind.as_deref(), Some("Secret"));
+        assert_eq!(api.env_vars.len(), 2);
+        assert!(!api.env_vars[0].is_ref);
+        assert!(api.env_vars[1].is_ref);
+        assert_eq!(api.env_vars[1].value_display, "Secret db-sec/pw");
+
+        let (cr, cl, mr, ml) = sum_pod_container_resources(&details);
+        assert_eq!(cr, Some(250));
+        assert_eq!(cl, Some(500));
+        assert_eq!(mr, Some(256 * 1024 * 1024));
+        assert_eq!(ml, Some(512 * 1024 * 1024));
+
+        let deploy_raw = serde_json::json!({
+            "spec": {
+                "template": {
+                    "spec": {
+                        "containers": [
+                            { "name": "web", "image": "nginx:1.27", "ports": [{ "containerPort": 80 }] }
+                        ]
+                    }
+                }
+            }
+        });
+        let tpl = extract_workload_template_containers(Some(&deploy_raw));
+        assert_eq!(tpl.len(), 1);
+        assert_eq!(tpl[0].name, "web");
+        assert_eq!(tpl[0].ports, vec!["80/TCP"]);
+
+        assert_eq!(format_duration_ms_compact(420), "420 ms");
+        assert_eq!(format_duration_ms_compact(8_940), "8.94 s");
+        assert_eq!(format_duration_ms_compact(14_280), "14.3 s");
+    }
+
+    #[test]
+    fn utf8_multibyte_truncation_never_panics_across_inspector_display_paths() {
+        // Vietnamese diacritics + CJK + 4-byte emoji crossing byte boundaries 14, 42, 48, 64, 80.
+        let vi_uid = "định-danh-tài-nguyên-tiếng-việt-🚀";
+        assert_eq!(truncate_chars(vi_uid, 14).chars().count(), 15);
+        assert!(truncate_chars(vi_uid, 14).ends_with('…'));
+
+        let vi_long = "Cấu hình ứng dụng thanh toán sản phẩm — Tiếng Việt 日本語 🚀🔥 — độ dài vượt quá mọi giới hạn hiển thị 42, 48, 64 và 80 ký tự.";
+        for limit in [14, 42, 48, 64, 80] {
+            let clipped = truncate_chars(vi_long, limit);
+            assert!(clipped.ends_with('…'));
+            assert_eq!(clipped.chars().count(), limit + 1);
+        }
+        assert_eq!(truncate_chars("ngắn gọn 🚀", 42), "ngắn gọn 🚀");
+
+        // Verify `format_compact_scalar` and container `env` extraction on multi-byte UTF-8 values.
+        let scalar = format_compact_scalar(&serde_json::Value::String(vi_long.to_owned()))
+            .expect("scalar truncated cleanly");
+        assert_eq!(scalar.chars().count(), 65);
+        assert!(scalar.ends_with('…'));
+
+        let pod_raw = serde_json::json!({
+            "spec": {
+                "containers": [{
+                    "name": "vn-app",
+                    "image": "ghcr.io/acme/vn:1",
+                    "env": [{ "name": "GREETING", "value": vi_long }]
+                }]
+            }
+        });
+        let details = extract_pod_container_details(Some(&pod_raw));
+        assert_eq!(details.len(), 1);
+        assert_eq!(details[0].env_vars[0].value_display.chars().count(), 49);
+        assert!(details[0].env_vars[0].value_display.ends_with('…'));
     }
 }
